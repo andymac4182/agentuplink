@@ -683,3 +683,103 @@ sh scripts/m1-harness-verify.sh
 sh scripts/m2-harness-verify.sh
 sh scripts/m7-harness-verify.sh
 ```
+### Opt-in consumer staging
+
+[`mesh-consumer-update.py`](../scripts/mesh-consumer-update.py) stages one
+consumer proposal from the checked #381 bundle. It calls the same bundle and
+manifest verifier used by
+[`mesh-release-recovery-plan.py`](../scripts/mesh-release-recovery-plan.py),
+then reads the consumer's committed `.agentuplink-mesh.toml` declaration at a
+chosen base commit. The consumer must set `opt_in = true`, provide a state file
+with its exact current release, source commit, package and patch pins, and
+declare every dependency file, coupled protocol patch, and affected lockfile.
+The workflow supports literal, exactly-once replacements for each declared
+reference. If a consumer uses the HTTP/3 patches, it declares the complete
+`h3`, `h3-quinn`, and `quinn-proto` set together.
+
+The config also names the consumer's verification command as an argument array,
+plus release-specific migration and rollback note paths. The command runs only
+with `--stage`, in a detached temporary worktree of the committed consumer base.
+It receives the candidate and predecessor identities through
+`AGENTUPLINK_MESH_*` environment variables. It must update and check the
+consumer-owned lockfiles and exit successfully. Output from the verifier is
+suppressed because it may contain consumer-local details. A failed or timed-out
+check leaves no proposal branch. The updater rejects verifier changes to the
+declared dependency and patch references; the verifier may regenerate only the
+declared lockfiles.
+
+Pass each local #382 marker file, or a directory containing the marker files,
+through `--withdrawal-marker`. A marker must have the recovery planner's exact
+schema, kind, status, policy and identity fields. A marker matching the
+candidate release, full source commit and manifest SHA-256 refuses the update;
+malformed markers fail closed. A consumer already at that exact release is a
+no-op after its state file, reference lines and lockfile digests agree.
+
+By default the command only prints an eligibility preview. `--stage` creates a
+local branch named for the release and source revision, runs consumer
+verification, and commits only the declared dependency, patch, lockfile, state
+and note paths. A dirty caller worktree remains untouched. Migration notes list
+package and patch version changes, verified release evidence and consumer
+guidance. Rollback notes record the consumer's exact prior source revision and
+the manifest predecessor, then tell the consumer to revert and rerun its own
+lockfile verification.
+
+The branch and proposal key are deterministic per consumer and release. A
+retry reuses a matching existing local branch; a conflicting branch is refused.
+The workflow does not push or call a hosting service, so no pull request is
+created here. A consumer-side host adapter should look up the existing open
+proposal by that head branch before creating one. There is no auto-merge,
+deployment, or consumer adoption. The synthetic tests use temporary local Git
+repositories and a fake local host record only; they do not establish a first
+actual shared release, real consumer adoption, hosted permission, or downstream
+build results.
+
+```sh
+python3 -I -B scripts/mesh-consumer-update.py \
+  --source-repository /path/to/agentuplink \
+  --release-bundle /path/to/checked-candidate-bundle \
+  --consumer-repository /path/to/consumer \
+  --config .agentuplink-mesh.toml \
+  --withdrawal-marker /path/to/local/mesh-withdrawals \
+  --stage
+```
+
+The consumer declaration is committed before staging. For example, its
+reference entries can use `{current_source_commit}` and
+`{current_package:mesh-cache:version}` as exact old values, and
+`{source_commit}` and `{package:mesh-cache:version}` as candidate values. A
+patch reference uses `{current_patch:quinn-proto:version}` and
+`{protocol_patch:quinn-proto:version}`. Review and run the consumer's normal
+tests before adopting the branch.
+
+```toml
+[mesh_update]
+schema = 1
+opt_in = true
+consumer = "example-consumer"
+state_file = ".agentuplink-mesh.json"
+migration_notes = "docs/mesh-migration-{release}.md"
+rollback_notes = "docs/mesh-rollback-{release}.md"
+dependency_files = ["Cargo.toml"]
+patch_files = ["Cargo.toml"]
+lockfiles = ["Cargo.lock"]
+packages = ["mesh-cache"]
+protocol_patches = ["h3", "h3-quinn", "quinn-proto"]
+verify = ["python3", "-I", "-B", "scripts/verify-shared-mesh.py"]
+migration_guidance = "Explain the consumer-specific API changes."
+rollback_guidance = "Revert the proposal and rerun consumer verification."
+
+[[mesh_update.references]]
+kind = "package"
+name = "mesh-cache"
+path = "Cargo.toml"
+expected = 'mesh-cache = { git = "https://example.invalid/agentuplink", rev = "{current_source_commit}", version = "={current_package:mesh-cache:version}" }'
+replacement = 'mesh-cache = { git = "https://example.invalid/agentuplink", rev = "{source_commit}", version = "={package:mesh-cache:version}" }'
+```
+
+Repeat the reference entry for every declared package and each patch in the
+complete coupled patch set. The initial `.agentuplink-mesh.json` state records
+the consumer's exact predecessor release, the corresponding package and patch
+tree IDs, and a SHA-256 digest for each declared consumer lockfile. After
+verification, the staged state records the candidate pins and refreshed
+consumer lockfile digests.
