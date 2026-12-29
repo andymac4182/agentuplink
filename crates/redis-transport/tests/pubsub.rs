@@ -65,12 +65,45 @@ async fn expect(peer: &mut DuplexStream, wire: &[u8]) {
 }
 
 fn encode_subscription(command: &[u8], subject: &[u8]) -> Vec<u8> {
-    let mut wire = format!("*2\r\n${}\r\n", command.len()).into_bytes();
+    encode_command(command, &[subject])
+}
+
+fn encode_command(command: &[u8], subjects: &[&[u8]]) -> Vec<u8> {
+    let mut wire = format!("*{}\r\n${}\r\n", subjects.len() + 1, command.len()).into_bytes();
     wire.extend_from_slice(command);
-    wire.extend_from_slice(format!("\r\n${}\r\n", subject.len()).as_bytes());
-    wire.extend_from_slice(subject);
+    wire.extend_from_slice(b"\r\n");
+    for subject in subjects {
+        wire.extend_from_slice(format!("${}\r\n", subject.len()).as_bytes());
+        wire.extend_from_slice(subject);
+        wire.extend_from_slice(b"\r\n");
+    }
+    wire
+}
+
+fn encode_noarg(command: &[u8]) -> Vec<u8> {
+    let mut wire = format!("*1\r\n${}\r\n", command.len()).into_bytes();
+    wire.extend_from_slice(command);
     wire.extend_from_slice(b"\r\n");
     wire
+}
+
+fn assert_ack(
+    frame: &redis_transport::PubSubFrame,
+    label: &[u8],
+    target: Option<&[u8]>,
+    count: i64,
+) {
+    let Value::Array(mut fields) = frame.value() else {
+        panic!("acknowledgement must be a RESP2 array");
+    };
+    assert!(matches!(fields.next(), Some(Value::Bulk(value)) if value == label));
+    match (target, fields.next()) {
+        (Some(expected), Some(Value::Bulk(actual))) => assert_eq!(actual, expected),
+        (None, Some(Value::Null)) => {}
+        _ => panic!("acknowledgement target did not match the operation"),
+    }
+    assert!(matches!(fields.next(), Some(Value::Integer(actual)) if actual == count));
+    assert!(fields.next().is_none());
 }
 
 async fn verified(peer: &mut DuplexStream) {
@@ -239,6 +272,196 @@ async fn pattern_and_shard_subscriptions_use_their_resp2_wire_shapes() {
         );
         server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn mixed_families_validate_global_counts_shard_counts_and_noarg_unsubscribe() {
+    let (factory, mut peers) = factory();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        verified(&mut peer).await;
+
+        expect(&mut peer, &encode_subscription(b"SUBSCRIBE", b"channel")).await;
+        peer.write_all(b"*3\r\n$9\r\nsubscribe\r\n$7\r\nchannel\r\n:1\r\n")
+            .await
+            .unwrap();
+        expect(&mut peer, &encode_subscription(b"PSUBSCRIBE", b"events:*")).await;
+        peer.write_all(b"*3\r\n$10\r\npsubscribe\r\n$7\r\nevents:*\r\n:2\r\n")
+            .await
+            .unwrap();
+        expect(&mut peer, &encode_subscription(b"SSUBSCRIBE", b"shard")).await;
+        peer.write_all(b"*3\r\n$10\r\nssubscribe\r\n$5\r\nshard\r\n:1\r\n")
+            .await
+            .unwrap();
+        peer.write_all(
+            b"*3\r\n$7\r\nmessage\r\n$7\r\nchannel\r\n$1\r\nc\r\n*4\r\n$8\r\npmessage\r\n$7\r\nevents:*\r\n$7\r\nchannel\r\n$1\r\np\r\n*3\r\n$8\r\nsmessage\r\n$5\r\nshard\r\n$1\r\ns\r\n",
+        )
+        .await
+        .unwrap();
+
+        expect(&mut peer, &encode_noarg(b"UNSUBSCRIBE")).await;
+        peer.write_all(b"*3\r\n$11\r\nunsubscribe\r\n$7\r\nchannel\r\n:1\r\n")
+            .await
+            .unwrap();
+        expect(&mut peer, &encode_noarg(b"PUNSUBSCRIBE")).await;
+        peer.write_all(b"*3\r\n$12\r\npunsubscribe\r\n$7\r\nevents:*\r\n:0\r\n")
+            .await
+            .unwrap();
+        expect(&mut peer, &encode_noarg(b"SUNSUBSCRIBE")).await;
+        peer.write_all(b"*3\r\n$12\r\nsunsubscribe\r\n$5\r\nshard\r\n:0\r\n")
+            .await
+            .unwrap();
+
+        for command in [
+            b"UNSUBSCRIBE".as_slice(),
+            b"PUNSUBSCRIBE".as_slice(),
+            b"SUNSUBSCRIBE".as_slice(),
+        ] {
+            expect(&mut peer, &encode_noarg(command)).await;
+            let (label, label_len) = match command {
+                b"UNSUBSCRIBE" => (b"unsubscribe".as_slice(), 11),
+                b"PUNSUBSCRIBE" => (b"punsubscribe".as_slice(), 12),
+                _ => (b"sunsubscribe".as_slice(), 12),
+            };
+            let mut acknowledgement = format!("*3\r\n${label_len}\r\n").into_bytes();
+            acknowledgement.extend_from_slice(label);
+            acknowledgement.extend_from_slice(b"\r\n$-1\r\n:0\r\n");
+            peer.write_all(&acknowledgement).await.unwrap();
+        }
+    });
+
+    let mut subscriber = factory
+        .connect(deadline())
+        .await
+        .unwrap()
+        .pubsub(PubSubConfig::default());
+    for (mode, subject, label, count) in [
+        (
+            PubSubMode::Channels,
+            b"channel".as_slice(),
+            b"subscribe".as_slice(),
+            1,
+        ),
+        (
+            PubSubMode::Patterns,
+            b"events:*".as_slice(),
+            b"psubscribe".as_slice(),
+            2,
+        ),
+        (
+            PubSubMode::Shards,
+            b"shard".as_slice(),
+            b"ssubscribe".as_slice(),
+            1,
+        ),
+    ] {
+        subscriber
+            .subscribe(mode, &[subject], deadline())
+            .await
+            .unwrap();
+        let acknowledgement = subscriber.next(deadline()).await.unwrap();
+        assert_eq!(acknowledgement.kind(), PubSubFrameKind::Subscribed(mode));
+        assert_ack(&acknowledgement, label, Some(subject), count);
+    }
+    assert_eq!(subscriber.active_subscriptions(), 1);
+    assert_eq!(subscriber.active_subscriptions_by_mode(), (1, 1, 1));
+
+    for (mode, label) in [
+        (PubSubMode::Channels, b"message".as_slice()),
+        (PubSubMode::Patterns, b"pmessage".as_slice()),
+        (PubSubMode::Shards, b"smessage".as_slice()),
+    ] {
+        let message = subscriber.next(deadline()).await.unwrap();
+        assert_eq!(message.kind(), PubSubFrameKind::Message(mode));
+        let Value::Array(mut fields) = message.value() else {
+            panic!("message must be a RESP2 array");
+        };
+        assert!(matches!(fields.next(), Some(Value::Bulk(actual)) if actual == label));
+        assert!(fields.next().is_some());
+    }
+
+    for (mode, label, target, count) in [
+        (
+            PubSubMode::Channels,
+            b"unsubscribe".as_slice(),
+            Some(b"channel".as_slice()),
+            1,
+        ),
+        (
+            PubSubMode::Patterns,
+            b"punsubscribe".as_slice(),
+            Some(b"events:*".as_slice()),
+            0,
+        ),
+        (
+            PubSubMode::Shards,
+            b"sunsubscribe".as_slice(),
+            Some(b"shard".as_slice()),
+            0,
+        ),
+    ] {
+        subscriber.unsubscribe(mode, &[], deadline()).await.unwrap();
+        let acknowledgement = subscriber.next(deadline()).await.unwrap();
+        assert_eq!(acknowledgement.kind(), PubSubFrameKind::Unsubscribed(mode));
+        assert_ack(&acknowledgement, label, target, count);
+    }
+    assert_eq!(subscriber.active_subscriptions_by_mode(), (0, 0, 0));
+
+    for (mode, label) in [
+        (PubSubMode::Channels, b"unsubscribe".as_slice()),
+        (PubSubMode::Patterns, b"punsubscribe".as_slice()),
+        (PubSubMode::Shards, b"sunsubscribe".as_slice()),
+    ] {
+        subscriber.unsubscribe(mode, &[], deadline()).await.unwrap();
+        let acknowledgement = subscriber.next(deadline()).await.unwrap();
+        assert_eq!(acknowledgement.kind(), PubSubFrameKind::Unsubscribed(mode));
+        assert_ack(&acknowledgement, label, None, 0);
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cluster_cross_slot_error_is_returned_without_retry_or_resubscribe() {
+    let (factory, mut peers) = factory();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        verified(&mut peer).await;
+        expect(
+            &mut peer,
+            &encode_command(b"SSUBSCRIBE", &[b"{one}a", b"{two}b"]),
+        )
+        .await;
+        peer.write_all(b"-CROSSSLOT Keys in request don't hash to the same slot\r\n")
+            .await
+            .unwrap();
+        let mut byte = [0];
+        let read = tokio::time::timeout(SECOND, peer.read(&mut byte)).await;
+        assert_eq!(
+            read.expect("rejected shard subscription left the socket open")
+                .unwrap(),
+            0
+        );
+    });
+
+    let mut subscriber = factory
+        .connect(deadline())
+        .await
+        .unwrap()
+        .pubsub(PubSubConfig::default());
+    subscriber
+        .subscribe(PubSubMode::Shards, &[b"{one}a", b"{two}b"], deadline())
+        .await
+        .unwrap();
+    let error = subscriber.next(deadline()).await.unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        Kind::Server(server) if server.code() == Some("CROSSSLOT")
+    ));
+    assert!(matches!(
+        subscriber.next(deadline()).await.unwrap_err().kind(),
+        Kind::Closed
+    ));
+    server.await.unwrap();
 }
 
 #[tokio::test]

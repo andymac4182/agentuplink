@@ -73,6 +73,12 @@ def labelFamily (label : Nat) : Option Mode :=
 def acceptsLabel (mode : Mode) (label : Nat) : Prop :=
   labelFamily label = some mode
 
+def wireCount (family : Mode) (channels patterns shards : Nat) : Nat :=
+  match family with
+  | .channels => channels + patterns
+  | .patterns => channels + patterns
+  | .shards => shards
+
 theorem low_labels_are_channel_family (label : Nat) (low : label < 3) :
     labelFamily label = some .channels := by
   simp [labelFamily, low]
@@ -98,58 +104,105 @@ theorem one_label_cannot_classify_as_two_families
   have same : some first = some second := firstAccepted.symm.trans secondAccepted
   simpa using same
 
+theorem channel_acknowledgement_counts_channels_and_patterns
+    (channels patterns shards : Nat) :
+    wireCount .channels channels patterns shards = channels + patterns := by
+  rfl
+
+theorem pattern_acknowledgement_counts_channels_and_patterns
+    (channels patterns shards : Nat) :
+    wireCount .patterns channels patterns shards = channels + patterns := by
+  rfl
+
+theorem shard_acknowledgement_counts_only_shard_channels
+    (channels patterns shards : Nat) :
+    wireCount .shards channels patterns shards = shards := by
+  rfl
+
+def registryCount (family : Mode) (channels patterns shards : Nat) : Nat :=
+  match family with
+  | .channels => channels
+  | .patterns => patterns
+  | .shards => shards
+
 inductive State where
   | fresh
-  | selected (mode : Mode) (active : Nat) (pending : Option (Action × Nat))
+  | selected (channels patterns shards : Nat)
+      (pending : Option (Mode × Action × Nat))
   | closed
   deriving DecidableEq
 
 inductive Event where
-  | begin (mode : Mode) (action : Action) (acknowledgements : Nat)
-  | acknowledged (mode : Mode) (action : Action) (active : Nat)
-  | message (mode : Mode)
+  | begin (family : Mode) (action : Action) (acknowledgements : Nat)
+  | acknowledged (family : Mode) (action : Action) (familyCount wireCount : Nat)
+  | message (family : Mode)
   | failed
 
 def transition (state : State) (event : Event) (maximum : Nat) : Option State :=
   match state, event with
   | _, .failed => some .closed
-  | .fresh, .begin mode .subscribe acknowledgements =>
+  | .fresh, .begin family action acknowledgements =>
       if 0 < acknowledgements && acknowledgements ≤ maximum then
-        some (.selected mode 0 (some (.subscribe, acknowledgements)))
+        some (.selected 0 0 0 (some (family, action, acknowledgements)))
       else none
-  | .selected current active none, .begin mode action acknowledgements =>
-      if current = mode && 0 < acknowledgements && acknowledgements ≤ maximum &&
-          (action = .unsubscribe || active + acknowledgements ≤ maximum) then
-        some (.selected mode active (some (action, acknowledgements)))
+  | .selected channels patterns shards none, .begin family action acknowledgements =>
+      if 0 < acknowledgements && acknowledgements ≤ maximum &&
+          (action = .unsubscribe ∨ channels + patterns + shards + acknowledgements ≤ maximum) then
+        some (.selected channels patterns shards (some (family, action, acknowledgements)))
       else none
-  | .selected current _ (some (pending, remaining)), .acknowledged mode action active =>
-      if current = mode && pending = action && active ≤ maximum then
-        some (.selected mode active
-          (if remaining ≤ 1 then none else some (action, remaining - 1)))
+  | .selected channels patterns shards (some (pendingFamily, pendingAction, remaining)),
+      .acknowledged family action familyCount reported =>
+      let nextChannels := if family = .channels then familyCount else channels
+      let nextPatterns := if family = .patterns then familyCount else patterns
+      let nextShards := if family = .shards then familyCount else shards
+      if pendingFamily = family && pendingAction = action && familyCount ≤ maximum &&
+          reported = wireCount family nextChannels nextPatterns nextShards then
+        some (.selected nextChannels nextPatterns nextShards
+          (if remaining ≤ 1 then none else some (family, action, remaining - 1)))
       else none
-  | .selected current active pending, .message mode =>
-      if current = mode then some (.selected current active pending) else none
+  | .selected channels patterns shards pending, .message family =>
+      if 0 < registryCount family channels patterns shards then
+        some (.selected channels patterns shards pending)
+      else none
   | _, _ => none
 
-theorem begin_refuses_a_different_subscription_family
-    (mode other : Mode) (action : Action) (count maximum : Nat)
-    (different : other ≠ mode) :
-    transition (.selected mode 0 none) (.begin other action count) maximum = none := by
-  have modes : mode ≠ other := Ne.symm different
-  cases action <;> simp [transition, modes]
+theorem begin_allows_another_family_after_prior_acknowledgements :
+    transition (.selected 1 0 0 none) (.begin .patterns .subscribe 1) 4 =
+      some (.selected 1 0 0 (some (.patterns, .subscribe, 1))) := by
+  simp [transition, wireCount]
 
-theorem one_ack_clears_the_pending_operation
-    (mode : Mode) (action : Action) (active maximum : Nat)
-    (bounded : active ≤ maximum) :
-    transition (.selected mode 0 (some (action, 1)))
-      (.acknowledged mode action active) maximum = some (.selected mode active none) := by
-  simp [transition, bounded]
+theorem begin_refuses_subscriptions_that_exceed_the_total_bound
+    (channels patterns shards acknowledgements maximum : Nat)
+    (tooMany : channels + patterns + shards + acknowledgements > maximum) :
+    transition (.selected channels patterns shards none)
+      (.begin .shards .subscribe acknowledgements) maximum = none := by
+  simp [transition]
+  omega
+
+theorem empty_family_unsubscribe_schedules_one_null_ack :
+    transition .fresh (.begin .channels .unsubscribe 1) 4 =
+      some (.selected 0 0 0 (some (.channels, .unsubscribe, 1))) := by
+  simp [transition]
+
+theorem one_channel_pattern_ack_updates_the_shared_count
+    (patterns shards maximum : Nat) (bounded : 1 + patterns ≤ maximum) :
+    transition (.selected 0 patterns shards (some (.channels, .subscribe, 1)))
+      (.acknowledged .channels .subscribe 1 (1 + patterns)) maximum =
+        some (.selected 1 patterns shards none) := by
+  have oneBound : 1 ≤ maximum := by omega
+  simp [transition, wireCount, bounded, oneBound]
 
 theorem an_ack_after_completion_is_refused
-    (mode : Mode) (action : Action) (active maximum : Nat) :
-    transition (.selected mode active none)
-      (.acknowledged mode action active) maximum = none := by
+    (channels patterns shards count maximum : Nat) :
+    transition (.selected channels patterns shards none)
+      (.acknowledged .channels .subscribe count count) maximum = none := by
   simp [transition]
+
+theorem message_requires_an_active_subscription_in_its_family (maximum : Nat) :
+    transition (.selected 0 1 0 none) (.message .channels) maximum = none ∧
+    transition (.selected 0 1 0 none) (.message .patterns) maximum =
+      some (.selected 0 1 0 none) := by
+  simp [transition, registryCount]
 
 end RedisPubSub
 

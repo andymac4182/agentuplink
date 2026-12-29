@@ -21,11 +21,14 @@ nesting, all malformed byte strings, the general command classifier, I/O,
 subscription delivery, cluster routing, retry scheduling or connection
 reuse. The transport tests cover those runtime paths at their stated scope.
 
-The Pub/Sub slice imports the production pure mode state and wire-label
-classifier. Kani candidates cover channel, pattern and shard command names
-and frame-label separation, subscription-family exclusivity, and
-acknowledgement sequencing. Lean states the same family and transition
-properties. Synthetic duplex tests
+The Pub/Sub slice imports the production pure state and wire-label classifier.
+Kani candidates cover channel, pattern and shard frame labels, Redis's shared
+channel/pattern acknowledgement count versus its independent shard count,
+mixed-family transitions, exact acknowledgement order, and the empty-family
+null acknowledgement. Kani also checks that active subscriptions and pending
+acknowledgements stay within the configured maximum. Lean states the count
+split, mixed-family admission, total bound and empty unsubscribe
+acknowledgement. Synthetic duplex tests
 cover the exclusive pull API, RESP2 pattern and shard frame shapes, bounded
 command admission, read-ahead retention, and `PUBLISH` on the shared lane.
 The short Redis 8.10.3 supervised trial exercises those shapes against
@@ -36,6 +39,12 @@ does not move its body twice. Kani calls the production width calculation at
 the 9-to-10 and 99-to-100 transitions and checks repeat measurement. Rust
 unit tests exercise the full buffer path, command classification after
 measurement, retry copies and pipelining.
+
+The prior RESP2 base passed 19 Lean theorems and 15 Kani harnesses with 48
+covers. The mixed-family Pub/Sub source and its new Lean/Kani inventory are a
+later source-only delta and have not been run; the added synthetic and
+supervised Redis cases also remain unrun. Do not attribute the base counts to
+this delta.
 
 The MONITOR slice imports the production pure connection state into Kani and
 checks that startup and each record read own the socket exclusively, while
@@ -80,3 +89,5 @@ These proofs cover only budget arithmetic. They do not prove async cancellation,
 TCP/TLS behavior, marker search, Redis compatibility, or replication command
 semantics. Synthetic duplex tests cover wire framing, and a live Redis run is a
 separate verification gate.
+
+The mixed-family Pub/Sub implementation and expanded Lean/Kani inventory were added after these recorded proof results. They have not been run; the updated proof suite remains awaiting verification.

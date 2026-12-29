@@ -10,9 +10,15 @@ theorems = [
     "RedisPubSub.middle_labels_are_pattern_family",
     "RedisPubSub.high_labels_are_shard_family",
     "RedisPubSub.one_label_cannot_classify_as_two_families",
-    "RedisPubSub.begin_refuses_a_different_subscription_family",
-    "RedisPubSub.one_ack_clears_the_pending_operation",
+    "RedisPubSub.channel_acknowledgement_counts_channels_and_patterns",
+    "RedisPubSub.pattern_acknowledgement_counts_channels_and_patterns",
+    "RedisPubSub.shard_acknowledgement_counts_only_shard_channels",
+    "RedisPubSub.begin_allows_another_family_after_prior_acknowledgements",
+    "RedisPubSub.begin_refuses_subscriptions_that_exceed_the_total_bound",
+    "RedisPubSub.empty_family_unsubscribe_schedules_one_null_ack",
+    "RedisPubSub.one_channel_pattern_ack_updates_the_shared_count",
     "RedisPubSub.an_ack_after_completion_is_refused",
+    "RedisPubSub.message_requires_an_active_subscription_in_its_family",
     "RedisMonitor.startup_acknowledgement_activates_the_owned_socket",
     "RedisMonitor.each_record_read_returns_to_active",
     "RedisMonitor.record_reads_require_the_active_socket",
@@ -41,8 +47,11 @@ scanner_accepts_null_bulk = 1
 scanner_accepts_null_array = 1
 scanner_accepts_empty_array = 1
 bounded_scanner_refuses_resp3_top_level_markers = 10
-pubsub_frame_labels_are_confined_to_their_subscription_family = 4
-pubsub_transition_serializes_acknowledgements_and_rejects_mode_switches = 3
+pubsub_frame_labels_classify_all_families_independently = 3
+pubsub_ack_counts_keep_global_and_shard_families_separate = 3
+pubsub_transition_accepts_mixed_families_and_empty_family_unsubscribe = 4
+pubsub_transitions_keep_pending_and_active_counts_bounded = 4
+pubsub_transition_serializes_acknowledgements_and_rejects_wrong_order = 2
 pubsub_command_names_follow_the_selected_family_and_action = 6
 measuring_again_does_not_add_array_header_bytes = 4
 monitor_state_requires_one_owned_operation_at_a_time = 6

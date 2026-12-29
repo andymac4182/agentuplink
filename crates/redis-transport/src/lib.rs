@@ -52,7 +52,7 @@ pub use pipeline::{
     Admission, Held, InFlight, Occupied, PipelineLimits, Queued, bounded_request, command_len,
     encode_command, encode_prefixed, prefixed_command_len,
 };
-pub use pubsub::{PubSub, PubSubConfig, PubSubFrame, PubSubFrameKind, PubSubMode};
+pub use pubsub::{PubSub, PubSubConfig, PubSubFamily, PubSubFrame, PubSubFrameKind, PubSubMode};
 pub use replication::{
     PsyncCursor, ReplicationChunk, ReplicationChunkKind, ReplicationId, ReplicationLimits,
     ReplicationRequest, ReplicationResponse, ReplicationSession, SnapshotFraming,

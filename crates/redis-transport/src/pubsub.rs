@@ -14,13 +14,13 @@ use crate::{
     request::Request,
 };
 
-pub use state::PubSubMode;
 use state::{Action, Event, FrameKind, State, command_name, frame_kind, transition};
+pub use state::{PubSubFamily, PubSubMode};
 
 /// Bounds each subscription request and each message read from Redis.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PubSubConfig {
-    /// Maximum subscribed channels, patterns or shard channels on this socket.
+    /// Maximum total distinct subscriptions across all families on this socket.
     pub max_subscriptions: usize,
     /// Maximum bytes in one binary channel or pattern name.
     pub max_subject_bytes: usize,
@@ -103,6 +103,7 @@ pub struct PubSub<S, I> {
     identity: I,
     config: PubSubConfig,
     state: State,
+    last_ack_count: usize,
 }
 
 impl<S, I> Verified<S, I> {
@@ -117,6 +118,7 @@ impl<S, I> Verified<S, I> {
             identity: self.identity,
             config,
             state: State::Fresh,
+            last_ack_count: 0,
         }
     }
 }
@@ -128,19 +130,35 @@ impl<S, I> PubSub<S, I> {
         &self.identity
     }
 
-    /// The number of active subscriptions reported in the most recent ack.
+    /// The count from the most recent acknowledgement, with Redis's
+    /// family-specific wire semantics. It is zero before an acknowledgement
+    /// and after the connection is closed.
     #[must_use]
     pub fn active_subscriptions(&self) -> usize {
-        match self.state {
-            State::Selected { active, .. } => active,
+        match &self.state {
+            State::Selected { .. } => self.last_ack_count,
             State::Fresh | State::Closed => 0,
+        }
+    }
+
+    /// Active distinct subscriptions as `(channels, patterns, shards)`.
+    #[must_use]
+    pub fn active_subscriptions_by_mode(&self) -> (usize, usize, usize) {
+        match &self.state {
+            State::Selected { active, .. } => {
+                let counts = active.counts();
+                (counts.channels, counts.patterns, counts.shards)
+            }
+            State::Fresh | State::Closed => (0, 0, 0),
         }
     }
 
     /// Send a `SUBSCRIBE`, `PSUBSCRIBE` or `SSUBSCRIBE` command.
     ///
     /// The command is bounded before encoding. Acknowledgements are read by
-    /// `next`; messages may arrive between acknowledgements.
+    /// `next`; messages may arrive between acknowledgements. Any of the three
+    /// families can be added after the previous command's acknowledgements
+    /// have all been pulled.
     pub async fn subscribe(
         &mut self,
         mode: PubSubMode,
@@ -155,7 +173,8 @@ impl<S, I> PubSub<S, I> {
     }
 
     /// Send an `UNSUBSCRIBE`, `PUNSUBSCRIBE` or `SUNSUBSCRIBE` command for
-    /// the named subscriptions. Empty subject lists are refused.
+    /// the named subscriptions. An empty list sends Redis's actual no-argument
+    /// command, which unsubscribes that family or returns its null-name ack.
     pub async fn unsubscribe(
         &mut self,
         mode: PubSubMode,
@@ -176,8 +195,8 @@ impl<S, I> PubSub<S, I> {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
-        let mode = match self.state {
-            State::Selected { mode, .. } => mode,
+        match &self.state {
+            State::Selected { .. } => {}
             State::Fresh => {
                 return Err(Error::unsent(
                     Kind::Refused("Pub/Sub must be started before reading"),
@@ -185,13 +204,20 @@ impl<S, I> PubSub<S, I> {
                 ));
             }
             State::Closed => return Err(Error::unsent(Kind::Closed, Stage::Reply)),
-        };
-        let previous = self.state;
+        }
+        let previous = self.state.clone();
         let mut line = self.take_line()?;
         let bytes = line.read_stream_reply(deadline).await?;
-        let (kind, event) = parse_frame(mode, &bytes)?;
+        let (kind, event) = parse_frame(&bytes)?;
+        let last_ack_count = match &event {
+            Event::Acknowledged { count, .. } => Some(*count),
+            Event::Message { .. } | Event::Begin { .. } | Event::Failed => None,
+        };
         self.state = transition(previous, event, self.config.max_subscriptions)
             .ok_or_else(protocol_error)?;
+        if let Some(count) = last_ack_count {
+            self.last_ack_count = count;
+        }
         self.line = Some(line);
         Ok(PubSubFrame { bytes, kind })
     }
@@ -207,9 +233,9 @@ impl<S, I> PubSub<S, I> {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         let command = command_name(mode, action);
-        if subjects.is_empty() {
+        if action == Action::Subscribe && subjects.is_empty() {
             return Err(Error::unsent(
-                Kind::Refused("Pub/Sub commands require explicit subjects"),
+                Kind::Refused("Pub/Sub subscribe requires explicit subjects"),
                 Stage::Check,
             ));
         }
@@ -221,13 +247,14 @@ impl<S, I> PubSub<S, I> {
             return Err(Error::unsent(Kind::TooLarge, Stage::Check));
         }
         let event = Event::Begin {
-            mode,
+            family: mode,
             action,
-            acknowledgements: subjects.len(),
+            targets: subjects.iter().map(|subject| subject.to_vec()).collect(),
         };
-        let Some(next) = transition(self.state, event, self.config.max_subscriptions) else {
+        let Some(next) = transition(self.state.clone(), event, self.config.max_subscriptions)
+        else {
             return Err(Error::unsent(
-                Kind::Refused("Pub/Sub mode or acknowledgement sequence is not ready"),
+                Kind::Refused("Pub/Sub acknowledgement sequence or subscription bound is invalid"),
                 Stage::Check,
             ));
         };
@@ -249,7 +276,8 @@ impl<S, I> PubSub<S, I> {
     // The in-progress future owns the socket. An error or cancellation leaves
     // no socket in the connection and drops the transport immediately.
     fn take_line(&mut self) -> Result<Line<S>, Error> {
-        self.state = transition(self.state, Event::Failed, self.config.max_subscriptions)
+        let state = std::mem::replace(&mut self.state, State::Closed);
+        self.state = transition(state, Event::Failed, self.config.max_subscriptions)
             .unwrap_or(State::Closed);
         self.line
             .take()
@@ -285,7 +313,7 @@ fn command_size(
     Ok(bytes)
 }
 
-fn parse_frame(mode: PubSubMode, bytes: &[u8]) -> Result<(PubSubFrameKind, Event), Error> {
+fn parse_frame(bytes: &[u8]) -> Result<(PubSubFrameKind, Event), Error> {
     let Some(value) = Values::new(bytes, 1).next() else {
         return Err(protocol_error());
     };
@@ -297,46 +325,50 @@ fn parse_frame(mode: PubSubMode, bytes: &[u8]) -> Result<(PubSubFrameKind, Event
     let Some(Value::Bulk(label)) = fields.next() else {
         return Err(protocol_error());
     };
-    let Some(frame) = frame_kind(mode, label) else {
+    let Some((family, frame)) = frame_kind(label) else {
         return Err(protocol_error());
     };
     let (public, event) = match frame {
         FrameKind::Subscribed => {
-            if !matches!(fields.next(), Some(Value::Bulk(_))) {
+            let Some(Value::Bulk(target)) = fields.next() else {
                 return Err(protocol_error());
-            }
+            };
             let Some(Value::Integer(count)) = fields.next() else {
                 return Err(protocol_error());
             };
             let count = usize::try_from(count).map_err(|_| protocol_error())?;
             (
-                PubSubFrameKind::Subscribed(mode),
+                PubSubFrameKind::Subscribed(family),
                 Event::Acknowledged {
-                    mode,
+                    family,
                     action: Action::Subscribe,
-                    active: count,
+                    target: Some(target.to_vec()),
+                    count,
                 },
             )
         }
         FrameKind::Unsubscribed => {
-            if !matches!(fields.next(), Some(Value::Bulk(_))) {
-                return Err(protocol_error());
-            }
+            let target = match fields.next() {
+                Some(Value::Bulk(target)) => Some(target.to_vec()),
+                Some(Value::Null) => None,
+                _ => return Err(protocol_error()),
+            };
             let Some(Value::Integer(count)) = fields.next() else {
                 return Err(protocol_error());
             };
             let count = usize::try_from(count).map_err(|_| protocol_error())?;
             (
-                PubSubFrameKind::Unsubscribed(mode),
+                PubSubFrameKind::Unsubscribed(family),
                 Event::Acknowledged {
-                    mode,
+                    family,
                     action: Action::Unsubscribe,
-                    active: count,
+                    target,
+                    count,
                 },
             )
         }
         FrameKind::Message => {
-            let fields_ok = match mode {
+            let fields_ok = match family {
                 PubSubMode::Channels | PubSubMode::Shards => {
                     matches!(fields.next(), Some(Value::Bulk(_)))
                         && matches!(fields.next(), Some(Value::Bulk(_)))
@@ -350,7 +382,7 @@ fn parse_frame(mode: PubSubMode, bytes: &[u8]) -> Result<(PubSubFrameKind, Event
             if !fields_ok {
                 return Err(protocol_error());
             }
-            (PubSubFrameKind::Message(mode), Event::Message { mode })
+            (PubSubFrameKind::Message(family), Event::Message { family })
         }
     };
     if fields.next().is_some() {
@@ -372,50 +404,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn each_family_accepts_only_its_resp2_event_labels() {
-        for (mode, yes, no) in [
+    fn classifier_recognizes_all_families_independently() {
+        for (label, family, kind) in [
             (
+                b"subscribe".as_slice(),
                 PubSubMode::Channels,
-                b"message".as_slice(),
-                b"pmessage".as_slice(),
+                FrameKind::Subscribed,
             ),
             (
+                b"unsubscribe".as_slice(),
+                PubSubMode::Channels,
+                FrameKind::Unsubscribed,
+            ),
+            (
+                b"message".as_slice(),
+                PubSubMode::Channels,
+                FrameKind::Message,
+            ),
+            (
+                b"psubscribe".as_slice(),
                 PubSubMode::Patterns,
-                b"pmessage".as_slice(),
-                b"smessage".as_slice(),
+                FrameKind::Subscribed,
             ),
             (
+                b"punsubscribe".as_slice(),
+                PubSubMode::Patterns,
+                FrameKind::Unsubscribed,
+            ),
+            (
+                b"pmessage".as_slice(),
+                PubSubMode::Patterns,
+                FrameKind::Message,
+            ),
+            (
+                b"ssubscribe".as_slice(),
                 PubSubMode::Shards,
+                FrameKind::Subscribed,
+            ),
+            (
+                b"sunsubscribe".as_slice(),
+                PubSubMode::Shards,
+                FrameKind::Unsubscribed,
+            ),
+            (
                 b"smessage".as_slice(),
-                b"message".as_slice(),
+                PubSubMode::Shards,
+                FrameKind::Message,
             ),
         ] {
-            assert_eq!(frame_kind(mode, yes), Some(FrameKind::Message));
-            assert_eq!(frame_kind(mode, no), None);
+            assert_eq!(frame_kind(label), Some((family, kind)));
         }
+        assert_eq!(frame_kind(b"invalidate"), None);
     }
 
     #[test]
-    fn events_require_the_exact_mode_specific_resp2_shape() {
+    fn parser_checks_each_message_shape_and_empty_family_ack() {
         let channel = b"*3\r\n$7\r\nmessage\r\n$5\r\ntopic\r\n$0\r\n\r\n";
         assert!(matches!(
-            parse_frame(PubSubMode::Channels, channel),
+            parse_frame(channel),
             Ok((
                 PubSubFrameKind::Message(PubSubMode::Channels),
                 Event::Message { .. }
             ))
         ));
-        assert!(parse_frame(PubSubMode::Patterns, channel).is_err());
         let pattern = b"*4\r\n$8\r\npmessage\r\n$3\r\na:*\r\n$5\r\ntopic\r\n$3\r\nmsg\r\n";
-        assert!(parse_frame(PubSubMode::Patterns, pattern).is_ok());
-        assert!(parse_frame(PubSubMode::Channels, pattern).is_err());
+        assert!(parse_frame(pattern).is_ok());
         let shard = b"*3\r\n$8\r\nsmessage\r\n$5\r\ntopic\r\n$3\r\nmsg\r\n";
-        assert!(parse_frame(PubSubMode::Shards, shard).is_ok());
-        assert!(parse_frame(PubSubMode::Channels, shard).is_err());
+        assert!(parse_frame(shard).is_ok());
+        let null_ack = b"*3\r\n$11\r\nunsubscribe\r\n$-1\r\n:0\r\n";
+        assert!(matches!(
+            parse_frame(null_ack),
+            Ok((
+                PubSubFrameKind::Unsubscribed(PubSubMode::Channels),
+                Event::Acknowledged {
+                    target: None,
+                    count: 0,
+                    ..
+                }
+            ))
+        ));
     }
 
     #[test]
-    fn channel_pattern_and_shard_acknowledgements_match_their_wire_names() {
+    fn parser_preserves_each_ack_family_and_operation() {
         for (mode, label, action) in [
             (
                 PubSubMode::Channels,
@@ -451,88 +522,18 @@ mod tests {
             let mut bytes = format!("*3\r\n${}\r\n", label.len()).into_bytes();
             bytes.extend_from_slice(label);
             bytes.extend_from_slice(b"\r\n$5\r\ntopic\r\n:1\r\n");
-            let (kind, event) = parse_frame(mode, &bytes).unwrap();
-            assert!(
-                matches!(event, Event::Acknowledged { action: found, active: 1, .. } if found == action)
-            );
-            assert!(matches!(
+            let (kind, event) = parse_frame(&bytes).unwrap();
+            assert_eq!(
                 kind,
-                PubSubFrameKind::Subscribed(_) | PubSubFrameKind::Unsubscribed(_)
-            ));
+                match action {
+                    Action::Subscribe => PubSubFrameKind::Subscribed(mode),
+                    Action::Unsubscribe => PubSubFrameKind::Unsubscribed(mode),
+                }
+            );
+            assert!(
+                matches!(event, Event::Acknowledged { family, action: found, count: 1, target: Some(_)} if family == mode && found == action)
+            );
         }
-    }
-
-    #[test]
-    fn state_requires_ordered_acknowledgements_and_one_family() {
-        let state = transition(
-            State::Fresh,
-            Event::Begin {
-                mode: PubSubMode::Patterns,
-                action: Action::Subscribe,
-                acknowledgements: 2,
-            },
-            4,
-        )
-        .unwrap();
-        assert!(
-            transition(
-                state,
-                Event::Begin {
-                    mode: PubSubMode::Channels,
-                    action: Action::Subscribe,
-                    acknowledgements: 1,
-                },
-                4,
-            )
-            .is_none()
-        );
-        let state = transition(
-            state,
-            Event::Acknowledged {
-                mode: PubSubMode::Patterns,
-                action: Action::Subscribe,
-                active: 1,
-            },
-            4,
-        )
-        .unwrap();
-        assert!(matches!(
-            state,
-            State::Selected {
-                pending: Some(_),
-                ..
-            }
-        ));
-        let state = transition(
-            state,
-            Event::Acknowledged {
-                mode: PubSubMode::Patterns,
-                action: Action::Subscribe,
-                active: 2,
-            },
-            4,
-        )
-        .unwrap();
-        assert!(matches!(
-            state,
-            State::Selected {
-                pending: None,
-                active: 2,
-                ..
-            }
-        ));
-        assert!(
-            transition(
-                state,
-                Event::Acknowledged {
-                    mode: PubSubMode::Patterns,
-                    action: Action::Subscribe,
-                    active: 2,
-                },
-                4,
-            )
-            .is_none()
-        );
     }
 
     #[test]
