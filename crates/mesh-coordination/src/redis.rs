@@ -1,6 +1,7 @@
 //! Redis-backed fenced leases and bounded singleflight results.
 //!
-//! Each mutation is one Lua script on the caller-supplied `redis_transport::Shared`.
+//! Each mutation is one Lua script on the caller-supplied shared transport or
+//! managed `redis_transport::Owner`.
 //! The transport does not replay a write after an ambiguous reply; callers receive
 //! `OperationCertainty::Unknown` and can reconcile with the read methods.
 //! Eligible scripts reserve top-level `NOSCRIPT` for Redis itself when
@@ -13,7 +14,7 @@ use crate::{
     PublishedOutcome, PublishedValue,
 };
 use bytes::Bytes;
-use redis_transport::{Error as RedisError, Request, Script, Sent, Shared, Value};
+use redis_transport::{Error as RedisError, Owner, Request, Script, Sent, Shared, Value};
 use std::time::Duration;
 use tokio::time::Instant;
 use uuid::Uuid;
@@ -136,20 +137,40 @@ if ttl<0 or ttl>30000 then return -1 end
 local value=redis.call('GET',KEYS[1])
 return {value,ttl}"#;
 
-/// A cloneable Redis backend. The shared transport is supplied by the caller so
-/// the application controls connection setup, deadlines, and replacement.
+/// A cloneable Redis backend over caller-selected Redis transport.
 #[derive(Clone)]
 pub struct RedisBackend {
-    shared: Shared,
+    connection: RedisConnection,
     timeout: Duration,
     prepared_scripts: bool,
+}
+
+#[derive(Clone)]
+enum RedisConnection {
+    Shared(Shared),
+    Managed(Owner),
 }
 
 impl RedisBackend {
     /// Build a backend over an established RESP2 shared transport.
     pub fn new(shared: Shared) -> Self {
         Self {
-            shared,
+            connection: RedisConnection::Shared(shared),
+            timeout: DEFAULT_TIMEOUT,
+            prepared_scripts: false,
+        }
+    }
+
+    /// Build a backend over the managed Redis owner.
+    ///
+    /// The owner's factory runs the caller's `Verify` check on every new
+    /// connection. Pin the expected Redis authority in that check if a
+    /// reconnect must remain on the same authority. Backend scripts are sent
+    /// with the owner's no-replay policy; a mutation with an uncertain result
+    /// remains uncertain for the caller to reconcile.
+    pub fn with_managed_owner(owner: Owner) -> Self {
+        Self {
+            connection: RedisConnection::Managed(owner),
             timeout: DEFAULT_TIMEOUT,
             prepared_scripts: false,
         }
@@ -233,7 +254,12 @@ impl RedisBackend {
             })?;
             let mut hash = [0u8; 40];
             let script = Script::prepare(source_str, &mut hash);
-            self.shared.script(script, keys, args, deadline).await
+            match &self.connection {
+                RedisConnection::Shared(shared) => {
+                    shared.script(script, keys, args, deadline).await
+                }
+                RedisConnection::Managed(owner) => owner.script(script, keys, args, deadline).await,
+            }
         } else {
             let key_count: &'static [u8] = match keys.len() {
                 1 => b"1",
@@ -252,7 +278,10 @@ impl RedisBackend {
                 .arg(key_count)
                 .args(keys)
                 .args(args);
-            self.shared.run(request, deadline).await
+            match &self.connection {
+                RedisConnection::Shared(shared) => shared.run(request, deadline).await,
+                RedisConnection::Managed(owner) => owner.run(request, deadline).await,
+            }
         };
         match reply {
             Ok(reply) => project(reply.value()),
@@ -686,8 +715,14 @@ fn redis_error(operation: BackendOperation, cause: &RedisError, write: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redis_transport::{SharedConfig, share_verified};
+    use redis_transport::{
+        ConnectConfig, Dial, Error as TransportError, Factory, Fresh, Login, OwnerConfig,
+        SharedConfig, Verify, share_verified,
+    };
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+    use tokio::task::JoinSet;
 
     async fn read_command(peer: &mut DuplexStream) -> Vec<Vec<u8>> {
         let mut head = [0u8; 1];
@@ -730,6 +765,72 @@ mod tests {
             words.push(body);
         }
         words
+    }
+
+    struct DuplexDialer {
+        peers: UnboundedSender<DuplexStream>,
+    }
+
+    impl Dial for DuplexDialer {
+        type Stream = DuplexStream;
+
+        async fn dial(&self, deadline: Instant) -> Result<Self::Stream, TransportError> {
+            if deadline <= Instant::now() {
+                return Err(TransportError::refused("test dial deadline elapsed"));
+            }
+            let (ours, theirs) = duplex(64 * 1024);
+            self.peers
+                .send(theirs)
+                .map_err(|_| TransportError::refused("test peer receiver closed"))?;
+            Ok(ours)
+        }
+    }
+
+    struct PinnedRedisAuthority {
+        expected: &'static [u8],
+    }
+
+    impl Verify for PinnedRedisAuthority {
+        type Identity = ();
+
+        async fn verify(
+            &self,
+            connection: &mut Fresh<'_>,
+        ) -> Result<Self::Identity, TransportError> {
+            let reply = connection
+                .run(Request::new("GET").arg("authority-id"))
+                .await?;
+            match reply.value() {
+                Value::Bulk(identity) if identity == self.expected => Ok(()),
+                _ => Err(TransportError::refused("Redis authority continuity failed")),
+            }
+        }
+    }
+
+    fn managed_owner(expected: &'static [u8]) -> (Owner, UnboundedReceiver<DuplexStream>) {
+        let (sender, peers) = unbounded_channel();
+        let factory = Arc::new(Factory::new(
+            DuplexDialer { peers: sender },
+            Login::default(),
+            PinnedRedisAuthority { expected },
+            ConnectConfig::default(),
+        ));
+        let owner = Owner::new(
+            factory,
+            OwnerConfig {
+                backoff: Duration::from_millis(1),
+                max_backoff: Duration::from_millis(5),
+                ..OwnerConfig::default()
+            },
+        );
+        (owner, peers)
+    }
+
+    async fn write_bulk(peer: &mut DuplexStream, value: &[u8]) {
+        let mut response = format!("${}\r\n", value.len()).into_bytes();
+        response.extend_from_slice(value);
+        response.extend_from_slice(b"\r\n");
+        peer.write_all(&response).await.unwrap();
     }
 
     #[tokio::test]
@@ -797,5 +898,231 @@ mod tests {
         drop(peer);
         let err = task.await.unwrap().unwrap_err();
         assert_eq!(err.certainty, OperationCertainty::Unknown);
+    }
+
+    #[tokio::test]
+    async fn managed_owner_rechecks_authority_before_reconnect_mutations() {
+        let (owner, mut peers) = managed_owner(b"approved-primary");
+        let backend = RedisBackend::with_managed_owner(owner.clone());
+        let key = LeaseKey::new("ns", "k").unwrap();
+        let acquiring = {
+            let backend = backend.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                backend
+                    .acquire(&key, LeaseToken::new(), Duration::from_secs(5))
+                    .await
+            })
+        };
+
+        let mut first = peers.recv().await.unwrap();
+        assert_eq!(read_command(&mut first).await[0], b"GET");
+        write_bulk(&mut first, b"approved-primary").await;
+        assert_eq!(read_command(&mut first).await[0], b"EVAL");
+        first
+            .write_all(b"*2\r\n$8\r\nACQUIRED\r\n$1\r\n1\r\n")
+            .await
+            .unwrap();
+        let lease = match acquiring.await.unwrap().unwrap() {
+            AcquireOutcome::Acquired(lease) => lease,
+            AcquireOutcome::Busy(_) => panic!("the isolated fake authority must be empty"),
+        };
+
+        drop(first);
+        let read_error = backend.read_published(&key).await.unwrap_err();
+        assert_eq!(read_error.operation, BackendOperation::ReadPublished);
+        assert_eq!(read_error.certainty, OperationCertainty::NotApplied);
+
+        let releasing = {
+            let backend = backend.clone();
+            tokio::spawn(async move { backend.release(&lease).await })
+        };
+        let mut replacement = peers.recv().await.unwrap();
+        assert_eq!(read_command(&mut replacement).await[0], b"GET");
+        write_bulk(&mut replacement, b"different-primary").await;
+        let error = releasing.await.unwrap().unwrap_err();
+        assert_eq!(error.operation, BackendOperation::Release);
+        assert_eq!(error.certainty, OperationCertainty::NotApplied);
+
+        let mut extra = [0u8; 1];
+        let no_mutation = match tokio::time::timeout(
+            Duration::from_millis(20),
+            replacement.read_exact(&mut extra),
+        )
+        .await
+        {
+            Err(_) | Ok(Err(_)) => true,
+            Ok(Ok(_)) => false,
+        };
+        assert!(
+            no_mutation,
+            "unapproved reconnect received a Redis mutation"
+        );
+        owner
+            .shutdown(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn generation_counters_remain_isolated_by_namespace() {
+        let first = LeaseKey::new("tenant-a", "same-object").unwrap();
+        let first_other_object = LeaseKey::new("tenant-a", "other-object").unwrap();
+        let other_namespace = LeaseKey::new("tenant-b", "same-object").unwrap();
+        let (first_owner, first_generation, first_result) = RedisBackend::keys(&first).unwrap();
+        let (other_owner, other_generation, other_result) =
+            RedisBackend::keys(&other_namespace).unwrap();
+        let (same_namespace_owner, same_namespace_generation, same_namespace_result) =
+            RedisBackend::keys(&first_other_object).unwrap();
+
+        assert_ne!(first_owner, other_owner);
+        assert_ne!(first_generation, other_generation);
+        assert_ne!(first_result, other_result);
+        assert_ne!(first_owner, same_namespace_owner);
+        assert_ne!(first_result, same_namespace_result);
+        assert_eq!(first_generation, same_namespace_generation);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn managed_owner_keeps_one_winner_for_one_hundred_acquire_callers() {
+        let (owner, mut peers) = managed_owner(b"approved-primary");
+        let backend = RedisBackend::with_managed_owner(owner.clone());
+        let key = LeaseKey::new("tenant-a", "singleflight").unwrap();
+        let mut callers = JoinSet::new();
+        for _ in 0..100 {
+            let backend = backend.clone();
+            let key = key.clone();
+            callers.spawn(async move {
+                backend
+                    .acquire(&key, LeaseToken::new(), Duration::from_secs(5))
+                    .await
+            });
+        }
+
+        let mut peer = peers.recv().await.unwrap();
+        assert_eq!(read_command(&mut peer).await[0], b"GET");
+        write_bulk(&mut peer, b"approved-primary").await;
+        let mut holder = None;
+        for index in 0..100 {
+            let command = read_command(&mut peer).await;
+            assert_eq!(command[0], b"EVAL");
+            assert_eq!(command[1], ACQUIRE);
+            if index == 0 {
+                holder = Some([command[5].as_slice(), b":1"].concat());
+                peer.write_all(b"*2\r\n$8\r\nACQUIRED\r\n$1\r\n1\r\n")
+                    .await
+                    .unwrap();
+            } else {
+                let owner_value = holder.as_ref().unwrap();
+                let mut response =
+                    format!("*3\r\n$4\r\nBUSY\r\n${}\r\n", owner_value.len()).into_bytes();
+                response.extend_from_slice(owner_value);
+                response.extend_from_slice(b"\r\n:5000\r\n");
+                peer.write_all(&response).await.unwrap();
+            }
+        }
+
+        let mut acquired = None;
+        let mut busy = Vec::new();
+        while let Some(result) = callers.join_next().await {
+            match result.unwrap().unwrap() {
+                AcquireOutcome::Acquired(lease) => {
+                    assert!(acquired.replace(lease).is_none());
+                }
+                AcquireOutcome::Busy(holder) => busy.push(holder),
+            }
+        }
+        let winner = acquired.expect("one caller must acquire the lease");
+        assert_eq!(busy.len(), 99);
+        assert!(busy.iter().all(|candidate| {
+            candidate.token == winner.token && candidate.generation == winner.generation
+        }));
+
+        owner
+            .shutdown(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_owner_does_not_replay_an_uncertain_acquire() {
+        let (owner, mut peers) = managed_owner(b"approved-primary");
+        let backend = RedisBackend::with_managed_owner(owner.clone());
+        let key = LeaseKey::new("ns", "k").unwrap();
+        let acquiring = {
+            let backend = backend.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                backend
+                    .acquire(&key, LeaseToken::new(), Duration::from_secs(5))
+                    .await
+            })
+        };
+
+        let mut first = peers.recv().await.unwrap();
+        assert_eq!(read_command(&mut first).await[0], b"GET");
+        write_bulk(&mut first, b"approved-primary").await;
+        let acquire = read_command(&mut first).await;
+        assert_eq!(acquire[0], b"EVAL");
+        assert_eq!(acquire[1], ACQUIRE);
+        drop(first);
+        let error = acquiring.await.unwrap().unwrap_err();
+        assert_eq!(error.operation, BackendOperation::Acquire);
+        assert_eq!(error.certainty, OperationCertainty::Unknown);
+
+        let reading = {
+            let backend = backend.clone();
+            let key = key.clone();
+            tokio::spawn(async move { backend.read_published(&key).await })
+        };
+        let mut replacement = peers.recv().await.unwrap();
+        assert_eq!(read_command(&mut replacement).await[0], b"GET");
+        write_bulk(&mut replacement, b"approved-primary").await;
+        let read = read_command(&mut replacement).await;
+        assert_eq!(read[0], b"EVAL");
+        assert_eq!(read[1], READ_PUBLISHED);
+        replacement.write_all(b"$-1\r\n").await.unwrap();
+        assert!(reading.await.unwrap().unwrap().is_none());
+
+        owner
+            .shutdown(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn managed_owner_keeps_operation_deadline_across_noscript_fallback() {
+        let (owner, mut peers) = managed_owner(b"approved-primary");
+        let backend = RedisBackend::with_managed_owner(owner.clone())
+            .with_prepared_scripts()
+            .with_timeout(Duration::from_millis(100));
+        let key = LeaseKey::new("ns", "k").unwrap();
+        let started = Instant::now();
+        let mut reading = tokio::spawn(async move { backend.holder_advertisement(&key).await });
+
+        let mut peer = peers.recv().await.unwrap();
+        assert_eq!(read_command(&mut peer).await[0], b"GET");
+        write_bulk(&mut peer, b"approved-primary").await;
+        assert_eq!(read_command(&mut peer).await[0], b"EVALSHA");
+        tokio::time::advance(Duration::from_millis(80)).await;
+        peer.write_all(b"-NOSCRIPT not cached\r\n").await.unwrap();
+        let fallback = read_command(&mut peer).await;
+        assert_eq!(fallback[0], b"EVAL");
+        assert_eq!(fallback[1], HOLDER);
+
+        tokio::time::advance(Duration::from_millis(21)).await;
+        let completed = tokio::time::timeout(Duration::from_millis(1), &mut reading).await;
+        assert!(
+            completed.is_ok(),
+            "NOSCRIPT fallback reset the backend deadline"
+        );
+        let error = completed.unwrap().unwrap().unwrap_err();
+        assert_eq!(error.operation, BackendOperation::ReadHolder);
+        assert_eq!(error.certainty, OperationCertainty::NotApplied);
+        assert!(started.elapsed() <= Duration::from_millis(101));
+        owner
+            .shutdown(Instant::now() + Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 }

@@ -60,14 +60,22 @@ same advertisement. A stale withdrawal leaves a replacement untouched.
 
 ## Redis backend
 
-With the `redis` feature enabled, construct `RedisBackend` around a
-caller-supplied `redis_twin::Lane`; the application owns connection setup and
-replacement. The scripts require one Redis primary and are not a Redis Cluster
-multi-slot implementation. A namespace-wide generation counter is persistent
-coordination state: keep it non-expiring, never evict or delete it, and do not
-restore it from a snapshot that can move it backwards. Lease holders and
-published results expire independently, but restoring owner state without the
-matching non-decreasing generation history can invalidate fencing assumptions.
+With the `redis` feature enabled, `RedisBackend::new(shared)` keeps the existing
+single-connection path. Applications that want managed reconnects can pass an
+existing `redis_transport::Owner` to `RedisBackend::with_managed_owner(owner)`.
+The owner reruns the caller's `Verify` check on every new connection; that check
+must pin the expected Redis authority if reconnects must preserve authority
+continuity. Mutating scripts use the owner's no-replay path, so uncertain writes
+remain `OperationCertainty::Unknown` and callers reconcile them through the
+read methods. Prepared-script `NOSCRIPT` fallback remains on the same connection
+and under the operation's original deadline.
+
+The scripts require one Redis primary and are not a Redis Cluster multi-slot
+implementation. A namespace-wide generation counter is persistent coordination
+state: keep it non-expiring, never evict or delete it, and do not restore it
+from a snapshot that can move it backwards. Lease holders and published
+results expire independently, but restoring owner state without the matching
+non-decreasing generation history can invalidate fencing assumptions.
 
 Enable and check the adapter with:
 

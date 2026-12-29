@@ -3,13 +3,15 @@ use std::{
     fs,
     net::{SocketAddr, TcpListener},
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use bytes::Bytes;
 use mesh_coordination::{
     AcquireOutcome, AdvertisementAcquireOutcome, HolderAdvertisements, Lease, LeaseBackend,
-    LeaseKey, LeaseToken, MutationOutcome, PublishedOutcome, PublishedValue, redis::RedisBackend,
+    LeaseKey, LeaseToken, MutationOutcome, OperationCertainty, PublishedOutcome, PublishedValue,
+    redis::RedisBackend,
 };
 use mesh_test_support::{
     qualification::{
@@ -19,12 +21,15 @@ use mesh_test_support::{
     redis_process::RedisProcess,
     resp::parse_command,
 };
-use redis_transport::{Request, SharedConfig, Value, share_verified};
+use redis_transport::{
+    ConnectConfig, Dial, Error as TransportError, Factory, Fresh, Login, Owner, OwnerConfig,
+    Request, SharedConfig, Value, Verify, share_verified,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream},
     task::JoinHandle,
-    time::{Instant as TokioInstant, sleep, timeout},
+    time::{Instant as TokioInstant, sleep, timeout, timeout_at},
 };
 use uuid::Uuid;
 
@@ -219,8 +224,24 @@ impl RedisRestartScenario {
         self.observe("redis_pid_before", identity_before.process_id);
         self.observe("redis_run_id_before", &identity_before.run_id);
 
-        let owner_before = backend(address_before, BACKEND_TIMEOUT).await?;
-        let observer_before = backend(address_before, BACKEND_TIMEOUT).await?;
+        let authority_key = format!("{namespace}:authority-id").into_bytes();
+        let authority_value = format!("authority-{}", Uuid::new_v4()).into_bytes();
+        set_authority_marker(address_before, &authority_key, &authority_value).await?;
+
+        let owner_before = backend(
+            address_before,
+            BACKEND_TIMEOUT,
+            &authority_key,
+            &authority_value,
+        )
+        .await?;
+        let observer_before = backend(
+            address_before,
+            BACKEND_TIMEOUT,
+            &authority_key,
+            &authority_value,
+        )
+        .await?;
         let old_lease = match owner_before
             .acquire(&key, LeaseToken::new(), LEASE_TTL)
             .await
@@ -300,7 +321,13 @@ impl RedisRestartScenario {
             task: Some(task),
         });
 
-        let late_backend = backend(proxy_address, LATE_BACKEND_TIMEOUT).await?;
+        let late_backend = backend(
+            proxy_address,
+            LATE_BACKEND_TIMEOUT,
+            &authority_key,
+            &authority_value,
+        )
+        .await?;
         let late_lease = old_lease.clone();
         self.late_publish = Some(tokio::spawn(async move {
             late_backend
@@ -355,9 +382,27 @@ impl RedisRestartScenario {
         self.observe("restart_outage_ms", restart.outage.as_millis());
 
         let reconnect_started = Instant::now();
-        let owner_after = backend(address_after, BACKEND_TIMEOUT).await?;
-        let observer_after = backend(address_after, BACKEND_TIMEOUT).await?;
-        let contender_after = backend(address_after, BACKEND_TIMEOUT).await?;
+        let owner_after = backend(
+            address_after,
+            BACKEND_TIMEOUT,
+            &authority_key,
+            &authority_value,
+        )
+        .await?;
+        let observer_after = backend(
+            address_after,
+            BACKEND_TIMEOUT,
+            &authority_key,
+            &authority_value,
+        )
+        .await?;
+        let contender_after = backend(
+            address_after,
+            BACKEND_TIMEOUT,
+            &authority_key,
+            &authority_value,
+        )
+        .await?;
         let holder_after = observer_after
             .holder_advertisement(&key)
             .await
@@ -444,7 +489,13 @@ impl RedisRestartScenario {
             .as_ref()
             .ok_or_else(|| "lost-history control was not started".to_owned())?
             .address();
-        let control = backend(control_address, BACKEND_TIMEOUT).await?;
+        let control = backend(
+            control_address,
+            BACKEND_TIMEOUT,
+            &authority_key,
+            &authority_value,
+        )
+        .await?;
         let known_owner_still_active = observer_after
             .holder_advertisement(&key)
             .await
@@ -452,17 +503,17 @@ impl RedisRestartScenario {
             .is_some_and(|holder| {
                 holder.token == old_lease.token && holder.generation == old_lease.generation
             });
-        let control_holder = control
+        let control_holder_refused = control
             .holder_advertisement(&key)
             .await
-            .map_err(|error| format!("lost-history holder observation: {error:?}"))?;
-        let control_publication = control
+            .is_err_and(|error| error.certainty == OperationCertainty::NotApplied);
+        let control_publication_refused = control
             .read_published(&key)
             .await
-            .map_err(|error| format!("lost-history result observation: {error:?}"))?;
+            .is_err_and(|error| error.certainty == OperationCertainty::NotApplied);
         self.require(
-            "lost_history_control_stops_before_any_mutation",
-            known_owner_still_active && control_holder.is_none() && control_publication.is_none(),
+            "lost_history_authority_is_refused_before_coordination_scripts",
+            known_owner_still_active && control_holder_refused && control_publication_refused,
         )?;
         self.observe(
             "lost_history_control",
@@ -470,7 +521,7 @@ impl RedisRestartScenario {
         );
         self.observe("lost_history_control_mutations", 0);
 
-        let ads_after = HolderAdvertisements::new(std::sync::Arc::new(owner_after.clone()));
+        let ads_after = HolderAdvertisements::new(Arc::new(owner_after.clone()));
         self.require(
             "valid_predecessor_advertisement_withdrawal_applies",
             ads_after
@@ -788,18 +839,88 @@ impl ReplyProxy {
     }
 }
 
-async fn backend(address: SocketAddr, operation_timeout: Duration) -> Result<RedisBackend, String> {
-    let stream = timeout(Duration::from_secs(2), TokioTcpStream::connect(address))
-        .await
-        .map_err(|_| "Redis connection deadline elapsed".to_owned())?
-        .map_err(|error| format!("connect to disposable Redis: {error}"))?;
+async fn backend(
+    address: SocketAddr,
+    operation_timeout: Duration,
+    authority_key: &[u8],
+    authority_value: &[u8],
+) -> Result<RedisBackend, String> {
+    let factory = Arc::new(Factory::new(
+        LocalRedisDialer { address },
+        Login::default(),
+        PinnedAuthority {
+            key: authority_key.to_vec(),
+            expected: authority_value.to_vec(),
+        },
+        ConnectConfig::default(),
+    ));
     // The delayed-reply fixture must keep its lane open for the same
     // deadline as the operation whose response the proxy is holding.
-    let config = SharedConfig {
-        silence: operation_timeout,
-        ..SharedConfig::default()
-    };
-    Ok(RedisBackend::new(share_verified(stream, config)).with_timeout(operation_timeout))
+    let owner = Owner::new(
+        factory,
+        OwnerConfig {
+            shared: SharedConfig {
+                silence: operation_timeout,
+                ..SharedConfig::default()
+            },
+            ..OwnerConfig::default()
+        },
+    );
+    Ok(RedisBackend::with_managed_owner(owner).with_timeout(operation_timeout))
+}
+
+struct LocalRedisDialer {
+    address: SocketAddr,
+}
+
+impl Dial for LocalRedisDialer {
+    type Stream = TokioTcpStream;
+
+    async fn dial(&self, deadline: TokioInstant) -> Result<Self::Stream, TransportError> {
+        timeout_at(deadline, TokioTcpStream::connect(self.address))
+            .await
+            .map_err(|_| TransportError::refused("disposable Redis dial deadline elapsed"))?
+            .map_err(|_| TransportError::refused("disposable Redis dial failed"))
+    }
+}
+
+struct PinnedAuthority {
+    key: Vec<u8>,
+    expected: Vec<u8>,
+}
+
+impl Verify for PinnedAuthority {
+    type Identity = Vec<u8>;
+
+    async fn verify(&self, connection: &mut Fresh<'_>) -> Result<Self::Identity, TransportError> {
+        let reply = connection.run(Request::new("GET").arg(&self.key)).await?;
+        match reply.value() {
+            Value::Bulk(identity) if identity == self.expected.as_slice() => {
+                Ok(self.expected.clone())
+            }
+            _ => Err(TransportError::refused("Redis authority continuity failed")),
+        }
+    }
+}
+
+async fn set_authority_marker(address: SocketAddr, key: &[u8], value: &[u8]) -> Result<(), String> {
+    let stream = timeout(Duration::from_secs(2), TokioTcpStream::connect(address))
+        .await
+        .map_err(|_| "Redis authority marker deadline elapsed".to_owned())?
+        .map_err(|error| format!("connect to disposable Redis for authority marker: {error}"))?;
+    let shared = share_verified(stream, SharedConfig::default());
+    let reply = shared
+        .run(
+            Request::new("SET").arg(key).arg(value),
+            TokioInstant::now() + Duration::from_secs(2),
+        )
+        .await
+        .map_err(|error| format!("write disposable authority marker: {error}"))?;
+    if matches!(reply.value(), Value::Status(b"OK")) {
+        Ok(())
+    } else {
+        Err("disposable Redis did not accept its authority marker".into())
+    }
 }
 
 struct RedisIdentity {
@@ -901,6 +1022,36 @@ async fn capture_one_reply(
         .await
         .map_err(|_| "late reply proxy did not receive the client".to_owned())?
         .map_err(|error| format!("accept late reply client: {error}"))?;
+    let mut upstream = timeout(
+        Duration::from_secs(2),
+        TokioTcpStream::connect(redis_address),
+    )
+    .await
+    .map_err(|_| "late reply proxy upstream deadline elapsed".to_owned())?
+    .map_err(|error| format!("connect late reply proxy upstream: {error}"))?;
+
+    let verification = read_client_command(&mut client).await?;
+    upstream
+        .write_all(&verification)
+        .await
+        .map_err(|error| format!("forward authority verification: {error}"))?;
+    let verification_reply = read_bulk_reply(&mut upstream).await?;
+    client
+        .write_all(&verification_reply)
+        .await
+        .map_err(|error| format!("return authority verification: {error}"))?;
+
+    let command = read_client_command(&mut client).await?;
+    upstream
+        .write_all(&command)
+        .await
+        .map_err(|error| format!("forward pre-restart publish: {error}"))?;
+    let reply = read_bulk_reply(&mut upstream).await?;
+    drop(upstream);
+    Ok((client, reply))
+}
+
+async fn read_client_command(client: &mut TokioTcpStream) -> Result<Vec<u8>, String> {
     let mut command = Vec::new();
     loop {
         let mut chunk = [0; 8 * 1024];
@@ -919,24 +1070,9 @@ async fn capture_one_reply(
             if consumed != command.len() {
                 return Err("late reply proxy received pipelined commands".into());
             }
-            break;
+            return Ok(command);
         }
     }
-
-    let mut upstream = timeout(
-        Duration::from_secs(2),
-        TokioTcpStream::connect(redis_address),
-    )
-    .await
-    .map_err(|_| "late reply proxy upstream deadline elapsed".to_owned())?
-    .map_err(|error| format!("connect late reply proxy upstream: {error}"))?;
-    upstream
-        .write_all(&command)
-        .await
-        .map_err(|error| format!("forward pre-restart command: {error}"))?;
-    let reply = read_bulk_reply(&mut upstream).await?;
-    drop(upstream);
-    Ok((client, reply))
 }
 
 async fn read_bulk_reply(stream: &mut TokioTcpStream) -> Result<Vec<u8>, String> {
