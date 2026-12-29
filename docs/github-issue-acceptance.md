@@ -91,3 +91,7 @@ The repository task tracker records local follow-ups and proof coverage.
 - [#2](https://github.com/andymac4182/agentuplink/issues/2#issuecomment-8182417359)
   The hosted M2 job at `8a1dcbc8` passed the fault suite and three
   rotations in each of the accelerated and actual default modes.
+- [#375](https://github.com/andymac4182/agentuplink/issues/375#issuecomment-8183158961)
+  Independent mesh library versions and four local versioning controls passed
+  at `5960a771`. Rust 1.95 consumer qualification and API compatibility retain
+  their separate issue criteria.
