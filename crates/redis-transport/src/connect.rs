@@ -70,6 +70,12 @@ trait Ask {
         request: Request,
         deadline: Instant,
     ) -> Pin<Box<dyn Future<Output = Result<Reply, Error>> + Send + 'a>>;
+
+    fn setup<'a>(
+        &'a mut self,
+        request: Request,
+        deadline: Instant,
+    ) -> Pin<Box<dyn Future<Output = Result<Reply, Error>> + Send + 'a>>;
 }
 
 impl<S: AsyncRead + AsyncWrite + Send + Unpin> Ask for Line<S> {
@@ -80,12 +86,39 @@ impl<S: AsyncRead + AsyncWrite + Send + Unpin> Ask for Line<S> {
     ) -> Pin<Box<dyn Future<Output = Result<Reply, Error>> + Send + 'a>> {
         Box::pin(self.run(request, Place::Shared, deadline, Stage::Verify(0)))
     }
+
+    fn setup<'a>(
+        &'a mut self,
+        request: Request,
+        deadline: Instant,
+    ) -> Pin<Box<dyn Future<Output = Result<Reply, Error>> + Send + 'a>> {
+        Box::pin(self.run(request, Place::Setup, deadline, Stage::Verify(0)))
+    }
 }
 
 impl Fresh<'_> {
+    /// Run a command that is safe on any connection while checking this one.
+    ///
+    /// Commands that alter the connection belong in [`Self::setup`].
     pub async fn run(&mut self, request: Request) -> Result<Reply, Error> {
         let deadline = self.deadline.min(Instant::now() + self.step);
         let reply = self.line.ask(request, deadline).await?;
+        self.answered = self.answered.saturating_add(1);
+        Ok(reply)
+    }
+
+    /// Configure this fresh connection before it becomes shared or leased.
+    ///
+    /// A request must include a command classified as connection setup, and
+    /// no command in it may be leased or refused. The same connection is used
+    /// after verification; setup commands cannot be run through [`Shared`] or
+    /// [`crate::Leased`].
+    pub async fn setup(&mut self, request: Request) -> Result<Reply, Error> {
+        if request.place() != Place::Setup {
+            return Err(Error::refused("the request is not for connection setup"));
+        }
+        let deadline = self.deadline.min(Instant::now() + self.step);
+        let reply = self.line.setup(request, deadline).await?;
         self.answered = self.answered.saturating_add(1);
         Ok(reply)
     }

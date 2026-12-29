@@ -44,6 +44,61 @@ impl Verify for Named {
     }
 }
 
+/// Negotiates the supported protocol before the check uses the connection.
+struct Resp2Named(&'static str);
+
+impl Verify for Resp2Named {
+    type Identity = String;
+
+    async fn verify(&self, connection: &mut Fresh<'_>) -> Result<String, Error> {
+        let shared_path = connection
+            .run(Request::new("HELLO").arg("2"))
+            .await
+            .expect_err("setup commands must not use the shared check path");
+        assert!(matches!(shared_path.kind(), Kind::Refused(_)));
+        assert_eq!(shared_path.sent(), Sent::No);
+
+        let hello = connection.setup(Request::new("HELLO").arg("2")).await?;
+        let Value::Array(mut fields) = hello.value() else {
+            return Err(Error::refused("HELLO 2 did not return a RESP2 array"));
+        };
+        let mut protocol_two = false;
+        while let Some(key) = fields.next() {
+            let Some(value) = fields.next() else {
+                return Err(Error::refused("HELLO 2 returned an incomplete field pair"));
+            };
+            if matches!(key, Value::Bulk(name) if name == b"proto") {
+                protocol_two = matches!(value, Value::Integer(2))
+                    || matches!(value, Value::Bulk(number) if number == b"2");
+                break;
+            }
+        }
+        if !protocol_two {
+            return Err(Error::refused("HELLO 2 did not select RESP2"));
+        }
+
+        let leased = connection
+            .setup(Request::new("WATCH").arg("key"))
+            .await
+            .expect_err("leased commands must not use the setup path");
+        assert!(matches!(leased.kind(), Kind::Refused(_)));
+        assert_eq!(leased.sent(), Sent::No);
+
+        let refused = connection
+            .setup(Request::new("HELLO").arg("3"))
+            .await
+            .expect_err("RESP3 negotiation must be refused before dispatch");
+        assert!(matches!(refused.kind(), Kind::Refused(_)));
+        assert_eq!(refused.sent(), Sent::No);
+
+        let reply = connection.run(Request::new("ID")).await?;
+        match reply.value() {
+            Value::Bulk(name) if name == self.0.as_bytes() => Ok(self.0.to_owned()),
+            _ => Err(Error::refused("another server")),
+        }
+    }
+}
+
 fn factory(login: Login) -> (Factory<Named, Door>, UnboundedReceiver<DuplexStream>) {
     let (sender, peers) = unbounded_channel();
     let config = ConnectConfig::default();
@@ -67,6 +122,7 @@ fn login() -> Login {
 
 const LOGIN: &str =
     "*3\r\n$4\r\nAUTH\r\n$5\r\nrelay\r\n$7\r\nhunter2\r\n*2\r\n$6\r\nSELECT\r\n$1\r\n3\r\n";
+const HELLO2: &str = "*2\r\n$5\r\nHELLO\r\n$1\r\n2\r\n";
 const ID: &str = "*1\r\n$2\r\nID\r\n";
 
 async fn expect(peer: &mut DuplexStream, wire: &str) {
@@ -77,13 +133,23 @@ async fn expect(peer: &mut DuplexStream, wire: &str) {
 
 #[tokio::test(start_paused = true)]
 async fn a_connection_logs_in_and_is_checked_before_its_first_use() {
-    let (factory, mut peers) = factory(login());
+    let (sender, mut peers) = unbounded_channel();
+    let factory = Factory::new(
+        Door(sender),
+        login(),
+        Resp2Named("one"),
+        ConnectConfig::default(),
+    );
     tokio::spawn(async move {
         for _ in 0..2 {
             let mut peer = peers.recv().await.unwrap();
             tokio::spawn(async move {
                 expect(&mut peer, LOGIN).await;
                 peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+                expect(&mut peer, HELLO2).await;
+                peer.write_all(b"*2\r\n$5\r\nproto\r\n:2\r\n")
+                    .await
+                    .unwrap();
                 expect(&mut peer, ID).await;
                 peer.write_all(b"$3\r\none\r\n").await.unwrap();
                 expect(&mut peer, "*1\r\n$4\r\nPING\r\n").await;

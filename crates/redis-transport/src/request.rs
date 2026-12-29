@@ -717,7 +717,7 @@ fn place_by_name(name: &[u8]) -> Option<Place> {
     match (first, name.len()) {
         (b'e', 5..) | (b'f' | b'g' | b'i' | b'l' | b't' | b'z', _) => Some(Place::Shared),
         (b'h' | b'm', ..=4) | (b's', ..=3) => Some(Place::Shared),
-        (b'c' | b's' | b'x', 5..) => None,
+        (b'c' | b'h' | b's' | b'x', 5..) => None,
         _ => Some(place_of(std::iter::once(name))),
     }
 }
@@ -760,6 +760,7 @@ fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
             Place::Shared
         }
         b"AUTH" | b"SELECT" => Place::Setup,
+        b"HELLO" if next_is(&mut arguments, &["2"]) => Place::Setup,
         b"ASKING" | b"HELLO" | b"MONITOR" | b"PSUBSCRIBE" | b"PSYNC" | b"PUNSUBSCRIBE"
         | b"QUIT" | b"READONLY" | b"READWRITE" | b"REPLCONF" | b"RESET" | b"SSUBSCRIBE"
         | b"SUBSCRIBE" | b"SUNSUBSCRIBE" | b"SYNC" | b"UNSUBSCRIBE" => Place::Refused,
@@ -1204,6 +1205,9 @@ mod tests {
             (&["sunsubscribe", "x"], Place::Refused),
             (&["punsubscribe", "x"], Place::Refused),
             (&["HELLO", "3"], Place::Refused),
+            (&["HELLO", "2"], Place::Setup),
+            (&["hello", "2", "AUTH", "user", "password"], Place::Setup),
+            (&["HELLO"], Place::Refused),
             (&["a-longer-name-than-any"], Place::Shared),
             (&[""], Place::Shared),
         ] {

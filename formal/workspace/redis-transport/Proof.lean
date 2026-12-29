@@ -27,3 +27,26 @@ theorem final_reply_can_exhaust_both_budgets :
   simp [laterRepliesFit]
 
 end RedisReplyAllowance
+
+namespace RedisResp2
+
+def resp2Marker (marker : Nat) : Bool :=
+  marker == 43 || marker == 45 || marker == 58 || marker == 36 || marker == 42
+
+def resp3Marker (marker : Nat) : Bool :=
+  marker == 95 || marker == 35 || marker == 44 || marker == 40 || marker == 37 ||
+    marker == 126 || marker == 33 || marker == 61 || marker == 62 || marker == 124
+
+theorem resp2_marker_set_is_exact (marker : Nat) :
+    resp2Marker marker = true ↔
+      marker = 43 ∨ marker = 45 ∨ marker = 58 ∨ marker = 36 ∨ marker = 42 := by
+  simp [resp2Marker]
+
+theorem resp3_markers_are_disjoint_from_resp2 (marker : Nat) :
+    resp3Marker marker = true → resp2Marker marker = false := by
+  intro h
+  simp [resp3Marker] at h
+  simp [resp2Marker]
+  omega
+
+end RedisResp2

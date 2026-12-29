@@ -18,7 +18,7 @@ use disposable::{Owner, Redis, TlsFiles};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use redis_transport::{
     self, ConnectConfig, Dial, Endpoint, Error, Factory, Fresh, Kind, LeaseConfig, Leases, Login,
-    Place, Request, Script, SharedConfig, Stage, TlsFailure, Value, Verify,
+    Place, Request, Script, Sent, SharedConfig, Stage, TlsFailure, Value, Verify,
 };
 use tokio::time::{Instant, sleep};
 use tokio_rustls::rustls::{
@@ -412,7 +412,7 @@ async fn another_live_redis_cannot_supply_the_first_run_id() {
     let crossed = first.checked(other.plain(), Login::default(), None);
     let error = crossed.connect(soon()).await.unwrap_err();
     assert_eq!(error.kind(), &Kind::Refused("another Redis child"));
-    assert_eq!(error.stage(), Stage::Verify(1));
+    assert_eq!(error.stage(), Stage::Verify(2));
     let factory = first.factory(Login::default());
     let run = factory.connect(soon()).await.unwrap().identity().clone();
     assert_eq!(factory.connect(soon()).await.unwrap().identity(), &run);
@@ -430,10 +430,39 @@ struct RunId {
     expected: Option<String>,
 }
 
+fn hello_selects_resp2(value: Value<'_>) -> bool {
+    let Value::Array(mut fields) = value else {
+        return false;
+    };
+    while let Some(key) = fields.next() {
+        let Some(value) = fields.next() else {
+            return false;
+        };
+        if matches!(key, Value::Bulk(name) if name == b"proto") {
+            return matches!(value, Value::Integer(2))
+                || matches!(value, Value::Bulk(number) if number == b"2");
+        }
+    }
+    false
+}
+
 impl Verify for RunId {
     type Identity = String;
 
     async fn verify(&self, connection: &mut Fresh<'_>) -> Result<String, Error> {
+        let hello = connection.setup(Request::new("HELLO").arg("2")).await?;
+        if !hello_selects_resp2(hello.value()) {
+            return Err(Error::refused("HELLO 2 did not select RESP2"));
+        }
+        let hello_three = connection.setup(Request::new("HELLO").arg("3")).await;
+        let refused = match hello_three {
+            Err(error) => error,
+            Ok(_) => return Err(Error::refused("HELLO 3 was not refused")),
+        };
+        if !matches!(refused.kind(), Kind::Refused(_)) || refused.sent() != Sent::No {
+            return Err(Error::refused("HELLO 3 was not refused before dispatch"));
+        }
+
         let run = owned::child_run(&self.owner, connection).await?;
         match &self.expected {
             Some(wanted) if *wanted != run => Err(Error::refused("another run")),
@@ -597,6 +626,87 @@ async fn every_command_of_this_redis_has_a_place() {
         .await
         .unwrap()
         .share(SharedConfig::default());
+
+    // RESP2's five wire types and binary bulk payloads survive the shared
+    // path. Redis error replies stay values, and a pipeline keeps each reply
+    // in command order.
+    let hello_after_share = shared
+        .run(Request::new("HELLO").arg("2"), soon())
+        .await
+        .unwrap_err();
+    assert!(matches!(hello_after_share.kind(), Kind::Refused(_)));
+    assert_eq!(hello_after_share.sent(), Sent::No);
+    assert!(matches!(
+        shared
+            .run(Request::new("PING"), soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"PONG")
+    ));
+    let binary = b"resp2\0line\r\n\xff";
+    assert!(matches!(
+        shared
+            .run(Request::new("ECHO").arg(binary.as_slice()), soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Bulk(bytes) if bytes == binary
+    ));
+    assert!(matches!(
+        shared
+            .run(Request::new("GET").arg("resp2:missing"), soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Null
+    ));
+    shared
+        .run(Request::new("SET").arg("resp2:string").arg("value"), soon())
+        .await
+        .unwrap();
+    let wrong_type = shared
+        .run(Request::new("LPUSH").arg("resp2:string").arg("x"), soon())
+        .await
+        .unwrap();
+    assert!(matches!(
+        wrong_type.value(),
+        Value::Error(error) if error.code() == Some("WRONGTYPE")
+    ));
+    let integer = shared
+        .run(Request::new("INCR").arg("resp2:counter"), soon())
+        .await
+        .unwrap();
+    assert!(matches!(integer.value(), Value::Integer(1)));
+    let array = shared
+        .run(
+            Request::new("MGET")
+                .arg("resp2:string")
+                .arg("resp2:missing"),
+            soon(),
+        )
+        .await
+        .unwrap();
+    let Value::Array(mut values) = array.value() else {
+        panic!("{array:?}")
+    };
+    assert!(matches!(values.next(), Some(Value::Bulk(b"value"))));
+    assert!(matches!(values.next(), Some(Value::Null)));
+    let pipeline = shared
+        .run(
+            Request::new("INCR")
+                .arg("resp2:pipeline")
+                .and("INCR")
+                .arg("resp2:pipeline"),
+            soon(),
+        )
+        .await
+        .unwrap();
+    let mut values = pipeline.values();
+    assert!(matches!(values.next(), Some(Value::Integer(1))));
+    assert!(matches!(values.next(), Some(Value::Integer(2))));
+    assert!(values.next().is_none());
+
     let reply = shared.run(Request::new("COMMAND"), soon()).await.unwrap();
     let Value::Array(commands) = reply.value() else {
         panic!("{reply:?}")
