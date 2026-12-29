@@ -1,8 +1,9 @@
-"""Synthetic relay_groups stdout based on ec563616. No live traffic, Redis or Cargo."""
+"""Synthetic relay_groups stdout based on 79d507dc. No live traffic, Redis or Cargo."""
 
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import io
+from itertools import product
 import json
 from pathlib import Path
 import runpy
@@ -12,7 +13,8 @@ import unittest
 from unittest.mock import patch
 
 
-main = runpy.run_path(str(Path(__file__).with_name("check-shard-capacity.py")))["main"]
+checker = runpy.run_path(str(Path(__file__).with_name("check-shard-capacity.py")))
+main = checker["main"]
 SMALL = ("--target-exits-per-host", "3", "--target-rps-per-host", "10", "--profile", "echo")
 COUNTERS = (
     "offered", "verified", "failed", "lost", "rejected", "invalid", "expired", "not_sent",
@@ -114,6 +116,11 @@ def bucket(events, phase):
         return [e["facts"] for e in events[1 + 4 * phase:5 + 4 * phase]]
     drain = events[-1]["facts"]
     return [r[phase] for r in [*drain["relays"], drain["aggregate"]]]
+
+
+def set_sessions(events, second, minima, pooled):
+    for row, value in zip(bucket(events, second), (*minima, pooled)):
+        row["sessions_min"] = value
 
 
 def reconcile_sums(events, *phases):
@@ -302,6 +309,7 @@ class Capacity(unittest.TestCase):
 
     def test_minimum_of_aligned_sums_can_exceed_sum_of_minima(self):
         events = trial()
+        events[0]["facts"]["placement"] = "any"
         # Hosts 0 and 1 exchange one session between slots. Neither has
         # enough in both slots, although each aligned sum reaches 60,000.
         a, b, c, total = bucket(events, 0)
@@ -316,6 +324,123 @@ class Capacity(unittest.TestCase):
         for impossible in (59_998, 60_001):
             total["sessions_min"] = impossible
             self.run_check(events, code=2)
+
+    def test_ten_fixed_exits_keep_global_order_across_uneven_holders(self):
+        # Three holders start at global indices 0, 4, 8. Six requested
+        # holders yield five two-exit chunks. Zero means in-process.
+        for processes in (0, 1, 3, 6, 11):
+            with self.subTest(processes=processes):
+                events = trial(5, small=True)
+                events[0]["facts"].update(exits=10, requested_exit_processes=processes,
+                                          shares=[0, 7, 1])
+                for second in range(5):
+                    set_sessions(events, second, (4, 3, 3), 10)
+                self.run_check(events, *SMALL, seconds=5)
+                # One middle second contradicts otherwise healthy receipts.
+                set_sessions(events, 2, (3, 4, 3), 10)
+                self.run_check(events, *SMALL, seconds=5, code=2, reason="second 2 relay 1")
+                set_sessions(events, 2, (3, 3, 3), 10)
+                self.run_check(events, *SMALL, seconds=5, code=2, reason="second 2: aggregate")
+                set_sessions(events, 2, (3, 3, 3), 9)
+                report = self.run_check(events, *SMALL, seconds=5)
+                self.assertEqual(report["seconds"][2]["aggregate"]["recomputed_sessions_min"], 9)
+
+    def test_fixed_ceilings_match_producer_chunk_rotation(self):
+        for exits, processes in product(range(1, 13), range(15)):
+            size = (exits + processes - 1) // processes if processes else exits
+            assigned = [0, 0, 0]
+            for first in range(0, exits, size):
+                # run.rs rotates the plan before hold.rs assigns local indices.
+                ports = [0, 1, 2]
+                offset = first % len(ports)
+                ports = ports[offset:] + ports[:offset]
+                for local in range(min(size, exits - first)):
+                    assigned[ports[local % len(ports)]] += 1
+            maximum = checker["fixed_session_ceiling"](exits, assigned, "fixture")
+            self.assertEqual(maximum, exits, (exits, processes, assigned))
+
+    def test_fixed_staggered_dips_have_two_attainable_endpoints(self):
+        events = trial(small=True)
+        events[0]["facts"].update(exits=10, target_exits_per_host=2)
+        flags = ("--target-exits-per-host", "2", "--target-rps-per-host", "10")
+        # Aligned readings [3,3,3] and [4,2,3] have a pooled minimum
+        # of nine. Simultaneous dips can give eight with the same minima.
+        for pooled in (8, 9):
+            set_sessions(events, 0, (3, 2, 3), pooled)
+            total = self.run_check(events, *flags)["seconds"][0]["aggregate"]
+            self.assertEqual(total["sessions_min_sum"], 8)
+            self.assertIsNone(total["recomputed_sessions_min"])
+        for pooled in (7, 10):
+            set_sessions(events, 0, (3, 2, 3), pooled)
+            self.run_check(events, *flags, code=2, reason="aggregate sessions")
+        # The same possible counts still miss a three-exit target.
+        set_sessions(events, 0, (3, 2, 3), 9)
+        events[0]["facts"]["target_exits_per_host"] = 3
+        failed_control(events, targets_met=False)
+        result = self.run_check(events, *SMALL, code=1)
+        self.assertEqual(result["failures"], ["second 0 relay 1: sessions_min below target"])
+
+    def test_fixed_three_dips_cannot_all_be_in_different_slots(self):
+        events = trial(small=True)
+        events[0]["facts"]["exits"] = 15
+        # Each of three relays dips from five to three. At least two
+        # dips must coincide, so the lower of the two sums is at most 11.
+        for pooled in (9, 10, 11):
+            set_sessions(events, 0, (3, 3, 3), pooled)
+            self.run_check(events, *SMALL)
+        set_sessions(events, 0, (3, 3, 3), 12)
+        self.run_check(events, *SMALL, code=2, reason="aggregate sessions")
+
+    def test_fixed_ceilings_require_two_complete_samples_on_each_transport(self):
+        for transport in ("websocket", "masque", "masque-h2"):
+            with self.subTest(transport=transport):
+                events = trial(small=True)
+                events[0]["facts"].update(exits=12, transport=transport)
+                set_sessions(events, 0, (5, 3, 3), 11)
+                self.run_check(events, *SMALL, code=2, reason="relay 0")
+                row = bucket(events, 0)[0]
+                row.update(samples=1, observed_ms=[4501, None], sessions_min=None, ready=False)
+                self.run_check(events, *SMALL, code=3, reason="observed_ms")
+                row.update(samples=3, observed_ms=[4501, 5102, 5123])
+                self.run_check(events, *SMALL, code=2, reason="observation slots")
+
+    def test_only_fixed_assignment_has_round_robin_ceilings(self):
+        events = trial(small=True)
+        window = events[0]["facts"]
+        window["exits"] = 11
+        set_sessions(events, 0, (4, 4, 3), 11)
+        self.run_check(events, *SMALL)
+        set_sessions(events, 0, (4, 3, 4), 11)
+        self.run_check(events, *SMALL, code=2, reason="relay 2")
+        for placement in ("any", "same", "direct"):
+            with self.subTest(placement=placement):
+                window["placement"] = placement
+                self.run_check(events, *SMALL)
+                set_sessions(events, 1, (3, 3, 3), 12)
+                self.run_check(events, *SMALL, code=2, reason="registered exits")
+                set_sessions(events, 1, (3, 3, 3), 8)
+                self.run_check(events, *SMALL, code=2, reason="below sum")
+                set_sessions(events, 1, (3, 3, 3), 9)
+
+    def test_fixed_bounds_match_all_pairs_of_small_rounds(self):
+        checked = values = 0
+        for exits in range(1, 13):
+            # Generate the observations directly, without using the bound.
+            allocation = [0, 0, 0]
+            for device in range(exits):
+                allocation[device % 3] += 1
+            slots = list(product(*(range(n + 1) for n in allocation)))
+            seen = {}
+            for first, second in product(slots, repeat=2):
+                minima = tuple(map(min, first, second))
+                seen.setdefault(minima, set()).add(min(sum(first), sum(second)))
+            for minima in slots:
+                ceiling = checker["fixed_session_ceiling"](exits, minima, "fixture")
+                self.assertEqual(seen[minima], set(range(sum(minima), ceiling + 1)),
+                                 (exits, minima))
+                checked += 1
+                values += len(seen[minima])
+        self.assertEqual((checked, values), (524, 1479))
 
     def test_two_fresh_slots_and_matching_aggregate_readiness(self):
         events = trial()
@@ -506,6 +631,7 @@ class Capacity(unittest.TestCase):
                 self.run_check(events, code=2)
         events = trial()
         bucket(events, 1)[0]["sessions_min"] -= 1
+        bucket(events, 1)[-1]["sessions_min"] -= 1
         self.run_check(events, code=2, reason="targets_met")
 
     def test_missing_handoff_or_join_evidence_never_defaults_to_success(self):
