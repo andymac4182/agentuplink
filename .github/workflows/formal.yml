@@ -31,5 +31,4 @@ jobs:
           sh "$RUNNER_TEMP/install-proof-tools.sh" "$RUNNER_TEMP/proof-tools"
       - name: Inventory and verify workspace suites
         run: |
-          python3 -I -B formal/workspace/verify.py --inventory
-          python3 -I -B formal/workspace/verify.py --tools "$RUNNER_TEMP/proof-tools"
+          python3 -I -B formal/workspace/verify.py --require-all --tools "$RUNNER_TEMP/proof-tools"
