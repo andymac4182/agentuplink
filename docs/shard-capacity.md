@@ -155,6 +155,14 @@ and five state volume snapshots were deleted. The existing demo continued
 to report the pinned version and passed the hosted guest smoke, including
 both hosted exits, token exchange, both Envoys and sign-out.
 
+A 30 December Brisbane-time guest smoke passed the same checks. The demo
+on ports 443 and 8443 and its T3 tenant on port 443 negotiated TLS 1.3 with
+verified hostnames and trust chains. The two demo ports served certificates
+expiring 16 March 2027 UTC, and the public T3 tenant certificate had
+an expiry of 11 July 2027 UTC. The T3 origin certificate
+had an expiry of 25 March 2027 UTC. Its renewal timer was enabled and
+active, with a successful last scheduled check.
+
 A separate preflight on the demonstration stack matched the running relay
 and both running exit processes to the attested Linux arm64 archive. A
 fresh rollback backup matched the deployed commit, executable hashes and
