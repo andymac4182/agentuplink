@@ -1,0 +1,8 @@
+theorems = [
+    "Supervisor.shutdown_keeps_attempt_and_drops_live_state",
+    "Supervisor.shutdown_is_terminal",
+]
+
+[harnesses]
+shutdown_preserves_attempt_and_clears_live_state = 3
+terminal_phase_rejects_all_events = 3
