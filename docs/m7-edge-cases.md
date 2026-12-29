@@ -992,3 +992,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-30T02:27:57+10:00 — [CRATE-19](tasks.md) adds the synthetic HTTP/2 preferred-carrier queued-open regression to the P component inventory.
 
 - 2026-12-30T05:01:56+10:00 — Re-verified EC-019 from [M7-C275](tasks.md) after the pin-admission and preferred-replacement changes. The previous completion was 2026-12-17T04:41:00+10:00. [Peer carrier qualification](shared-mesh.md#peer-carrier-retirement-and-live-trust-qualification).
+
+- 2026-12-30T05:30:00+10:00 — [MESH-CANCEL-01 and MESH-CANCEL-02](tasks.md) verify queued admission, staged transfer and flow-control cancellation on H2 and H3. The sibling and resource-reclamation witnesses supplement EC-051 and EC-052. [Joined cache cancellation](mesh-qualification.md#cache-cancellation-qualification-360).

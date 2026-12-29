@@ -557,5 +557,10 @@ default `mesh-transport` excludes the two optional mesh dependencies.
 
 The saturated HTTP/2 run revealed that the `h2` DATA-capacity poll can end
 before exposing the reset reason. The shared adapter now checks for an
-already-observed cancellation when DATA capacity ends. The application
-workspace and release qualification are recorded separately.
+already-observed cancellation when DATA capacity ends. At `e7dea477` the pinned
+application workspace passed Rust 1.100.1 formatting, strict all-target
+Clippy, and 6,676 tests with 429 ignored. The atomic ledger source at this
+revision passed the three targeted Kani harnesses and five covers. The full
+formal sweep at `d44f433c` checked 253 Lean theorems and 121 Kani harnesses
+with 439 covers. The final atomic API change was checked again under Rust
+1.95 and in the production-linked ledger suite.
