@@ -737,6 +737,128 @@ async fn a_newer_identity_drains_the_link_and_a_refused_one_is_replaced() {
     net.assert_reclaimed().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_replacement_drains_slow_work_while_cancelled_waiter_and_shutdown_dial_are_bounded() {
+    let max_links = 3;
+    let net = Net::new(PoolLimits {
+        max_links,
+        max_draining: 1,
+        ..limits()
+    });
+    let to = key(1, "peer.test");
+    let old = net.checkout(to.clone(), Plan::Connect).await.unwrap();
+
+    let stream = old
+        .link()
+        .usage()
+        .streams()
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    let (finish_stream, wait_for_finish) = oneshot::channel();
+    let completions = Arc::new(AtomicUsize::new(0));
+    let recorded = Arc::clone(&completions);
+    let admitted = tokio::spawn(async move {
+        let _stream = stream;
+        wait_for_finish
+            .await
+            .expect("test releases the admitted stream");
+        recorded.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let newer = Fake {
+        epoch: 1,
+        min_epoch: 0,
+    };
+    let replacing_net = net.clone();
+    let replacing_key = to.clone();
+    let replacing = tokio::spawn(async move {
+        replacing_net
+            .checkout_as(replacing_key, Plan::WhenReleased, newer)
+            .await
+    });
+    settle().await;
+    assert_eq!(net.dials(), 2);
+    assert_eq!(net.pool.draining(), 1);
+    assert!(!old.link().is_closed(), "the admitted stream was cut off");
+
+    let cancelled_net = net.clone();
+    let cancelled_key = to.clone();
+    let cancelled = tokio::spawn(async move {
+        cancelled_net
+            .checkout_as(cancelled_key, Plan::Connect, newer)
+            .await
+    });
+    settle().await;
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+
+    let waiting_net = net.clone();
+    let waiting_key = to.clone();
+    let waiting = tokio::spawn(async move {
+        waiting_net
+            .checkout_as(waiting_key, Plan::Connect, newer)
+            .await
+    });
+    settle().await;
+    assert_eq!(net.dials(), 2, "waiters share the outstanding replacement");
+
+    net.release.notify_one();
+    let replacement = replacing.await.unwrap().unwrap();
+    let waiting = waiting.await.unwrap().unwrap();
+    assert!(Arc::ptr_eq(replacement.link(), waiting.link()));
+    assert_eq!(replacement.link().epoch, 1);
+    assert_eq!(net.pool.draining(), 1);
+    assert!(!old.link().is_closed(), "the admitted stream was cut off");
+    assert_eq!(completions.load(Ordering::SeqCst), 0);
+
+    // The retiring link, its replacement and one unrelated in-flight dial
+    // fill the configured bound. No fourth link permit can be issued.
+    let late = net.spawn(key(2, "late.test"), Plan::WhenReleased);
+    settle().await;
+    assert_eq!(net.dials(), 3);
+    assert_eq!(net.dialing.load(Ordering::SeqCst), 1);
+    assert_eq!(net.permits.available_permits(), 0);
+    assert_eq!(
+        net.pool
+            .link_permit(Instant::now() + DIAL)
+            .await
+            .unwrap_err(),
+        PoolError::Capacity
+    );
+    assert_eq!(net.dials(), 3);
+
+    finish_stream
+        .send(())
+        .expect("admitted stream is still held");
+    admitted.await.unwrap();
+    assert_eq!(completions.load(Ordering::SeqCst), 1);
+    settle().await;
+    tokio::time::advance(END * 2).await;
+    settle().await;
+    assert!(old.link().is_closed(), "the drained link stayed open");
+    drop(old);
+    assert_eq!(net.permits.available_permits(), 1);
+
+    // This dialer deliberately ignores cancellation. Its late success must
+    // be closed and joined, without being recorded as a pooled connection.
+    net.pool.shutdown().await.unwrap();
+    assert!(replacement.link().is_closed());
+    assert!(net.pool.links().await.is_empty());
+    net.release.notify_one();
+    assert_eq!(late.await.unwrap().unwrap_err(), PoolError::Cancelled);
+    assert_eq!(net.connected.load(Ordering::SeqCst), 2);
+    assert!(net.pool.links().await.is_empty());
+    assert_eq!(completions.load(Ordering::SeqCst), 1);
+
+    drop((replacement, waiting));
+    let permits = Arc::clone(&net.permits);
+    drop(net);
+    tokio::time::sleep(END * 2).await;
+    assert_eq!(permits.available_permits(), max_links);
+    assert_eq!(alive_tasks(), 0, "a link or pool task is left");
+}
+
 /// A peer that takes no more requests on a link gets another one, while the
 /// link finishes what it has. The dialer is told, so it can say why it failed.
 #[tokio::test(start_paused = true)]
