@@ -2115,6 +2115,8 @@ struct OwnerBacklogDrain {
     // Direct catalog calls borrow these slots. The actor's bequest keeps
     // the exact token and its backlog charge across an interrupted await.
     in_flight: Vec<Option<OwnerCleanupItem>>,
+    // Actor, supervisor and runtime fallback spend one shared budget.
+    deadline: Option<tokio::time::Instant>,
     bound: Arc<OwnerBacklogBound>,
 }
 
@@ -2172,6 +2174,7 @@ impl OwnerBacklog {
             OwnerBacklogDrain {
                 rx,
                 in_flight: Vec::new(),
+                deadline: None,
                 bound,
             },
         )
@@ -2252,6 +2255,12 @@ impl OwnerBacklog {
 }
 
 impl OwnerBacklogDrain {
+    fn release_deadline(&mut self) -> tokio::time::Instant {
+        *self
+            .deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + CLEANUP_SHUTDOWN_TIMEOUT)
+    }
+
     fn taken(&self, item: OwnerCleanupItem) -> OwnerCleanupItem {
         self.bound.kept.fetch_sub(1, Ordering::AcqRel);
         item
@@ -2564,7 +2573,7 @@ impl StrandedClaimRelease {
             );
             return (0, 0);
         };
-        let deadline = tokio::time::Instant::now() + CLEANUP_SHUTDOWN_TIMEOUT;
+        let deadline = state.backlog.release_deadline();
         let owners = release_backlog_until(catalog, &mut state.backlog, deadline, true).await;
         log_stranded_owner_release(owners.settled, owners.unsettled_count());
         let claims = release_parked_until(&mut state.claims, deadline, |item| async move {
@@ -2628,6 +2637,7 @@ impl Drop for StrandedClaimRelease {
         let Some(mut state) = self.state.take() else {
             return;
         };
+        let deadline = state.backlog.release_deadline();
         let mut items = Vec::new();
         while let Some(item) = state.backlog.pop_front_or_seal() {
             items.push(item);
@@ -2661,28 +2671,46 @@ impl Drop for StrandedClaimRelease {
             let catalog = self.catalog.clone();
             let counters = self.counters.clone();
             runtime.spawn(async move {
-                let deadline = tokio::time::Instant::now() + CLEANUP_SHUTDOWN_TIMEOUT;
+                use futures_util::{StreamExt as _, stream};
                 let mut released = 0_usize;
                 let mut total = items.len();
+                let mut late = late;
+                let mut found = |count| {
+                    total = total.saturating_add(count);
+                    counters.aborted_found.fetch_add(count, Ordering::AcqRel);
+                    counters.aborted_owners.fetch_add(count, Ordering::AcqRel);
+                };
                 let _ = tokio::time::timeout_at(deadline, async {
-                    for item in &items {
-                        if settled_before_deadline(&catalog, item, deadline).await {
-                            released = released.saturating_add(1);
-                        }
-                    }
-                    let Some(mut late) = late else {
-                        return;
-                    };
-                    while let Some(item) = late.next_after_seal().await {
-                        total = total.saturating_add(1);
-                        counters.aborted_found.fetch_add(1, Ordering::AcqRel);
-                        counters.aborted_owners.fetch_add(1, Ordering::AcqRel);
-                        if settled_before_deadline(&catalog, &item, deadline).await {
+                    // A producer already sending at the seal can still
+                    // deliver. Account for it as soon as we take the item,
+                    // under the same concurrency limit as the known work.
+                    let arrivals = stream::unfold(late.as_mut(), |state| async move {
+                        let remaining = state?;
+                        let item = remaining.next_after_seal().await?;
+                        Some((item, Some(remaining)))
+                    })
+                    .inspect(|_| found(1));
+                    let catalog = &catalog;
+                    let releases = stream::iter(items)
+                        .chain(arrivals)
+                        .map(|item| async move {
+                            settled_before_deadline(catalog, &item, deadline).await
+                        })
+                        .buffer_unordered(OWNER_RELEASE_CONCURRENCY);
+                    let mut releases = std::pin::pin!(releases);
+                    while let Some(settled) = releases.next().await {
+                        if settled {
                             released = released.saturating_add(1);
                         }
                     }
                 })
                 .await;
+                // A full wave may have occupied every slot up to the
+                // deadline. Count sends that finished behind it without
+                // starting any more catalog calls.
+                if let Some(mut late) = late {
+                    found(abandon_after_seal(&mut late).await);
+                }
                 let abandoned = total.saturating_sub(released);
                 counters.record_stranded(released, abandoned);
                 log_stranded_release(released, abandoned);
@@ -24619,7 +24647,7 @@ impl RelayActor {
                 "relay actor is closing"
             );
         }
-        let deadline = tokio::time::Instant::now() + CLEANUP_SHUTDOWN_TIMEOUT;
+        let deadline = self.cleanup_state.backlog.release_deadline();
         // From here on no exit is listened to. Otherwise its last words could
         // cost it what is still queued for it.
         if self.stops_as_planned() {
