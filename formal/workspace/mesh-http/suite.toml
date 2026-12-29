@@ -1,0 +1,8 @@
+theorems = [
+  "MeshHttp.connection_refusal_rolls_back_stream",
+  "MeshHttp.accepted_state_respects_both_limits",
+]
+source_check = true
+
+[harnesses]
+body_reservation_bounds_both_counters_and_rolls_back_refusal = 4

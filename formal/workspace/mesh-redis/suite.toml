@@ -1,0 +1,9 @@
+theorems = [
+  "MeshRedis.three_digit_decimal_reconstruction",
+  "MeshRedis.supported_short_header_length_is_exactly_four_five_or_six",
+]
+source_check = false
+
+[harnesses]
+short_bulk_header_round_trips_one_to_three_decimal_digits = 3
+short_bulk_header_rejects_non_decimal_header_bytes = 1

@@ -1,0 +1,11 @@
+theorems = [
+  "MeshCoordination.accepted_lengths_are_nonempty_and_bounded",
+  "MeshCoordination.maximum_public_lengths_are_accepted",
+  "MeshCoordination.empty_namespace_is_rejected",
+  "MeshCoordination.overlong_name_is_rejected",
+]
+source_check = true
+
+[harnesses]
+public_lease_key_lengths_and_precedence_are_enforced = 7
+reserved_namespace_and_invalid_segments_are_refused = 3

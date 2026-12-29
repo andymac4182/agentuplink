@@ -1,0 +1,12 @@
+theorems = [
+  "MeshCache.reserve_success_is_bounded",
+  "MeshCache.reserve_rejection_is_over_limit",
+  "MeshCache.observing_two_deadlines_records_the_minimum",
+  "MeshCache.deadline_is_due_at_equality",
+  "MeshCache.deadline_is_not_due_before_it",
+]
+source_check = false
+
+[harnesses]
+reserve_acq_rel_never_overbooks_or_changes_rejected_state = 3
+expiry_hint_tracks_the_minimum_and_uses_an_inclusive_cutoff = 2

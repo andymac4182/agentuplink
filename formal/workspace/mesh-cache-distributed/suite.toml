@@ -1,0 +1,9 @@
+theorems = [
+  "MeshCacheDistributed.insertion_keeps_the_pair_sorted",
+  "MeshCacheDistributed.insertion_head_is_minimum_of_previous_head_and_candidate",
+  "MeshCacheDistributed.equal_scores_break_ties_by_peer_id",
+]
+source_check = true
+
+[harnesses]
+preferred_pair_returns_distinct_lowest_ranked_peers = 3
