@@ -36,6 +36,25 @@ fn approved_holder<'a, P: AsRef<[u8]>>(
 }
 // END SOURCE: approved_holder
 
+const INLINE_LIMIT: u64 = 64 * 1024;
+const MAX_VALUE_BYTES: usize = 64 * 1024;
+const REFERENCE_TAG: &[u8] = b"mesh-reference-v1\0";
+
+// BEGIN SOURCE: reference_stage_bytes
+fn reference_stage_bytes(expected: u64, maximum: u64) -> Option<usize> {
+    if expected <= INLINE_LIMIT || expected > maximum {
+        return None;
+    }
+    usize::try_from(expected).ok()
+}
+// END SOURCE: reference_stage_bytes
+
+// BEGIN SOURCE: reference_payload_fits
+fn reference_payload_fits(encoded_len: usize) -> bool {
+    encoded_len <= MAX_VALUE_BYTES - REFERENCE_TAG.len()
+}
+// END SOURCE: reference_payload_fits
+
 #[kani::proof]
 #[kani::unwind(8)]
 fn preferred_pair_returns_distinct_lowest_ranked_peers() {
@@ -113,4 +132,44 @@ fn holder_discovery_resolves_only_canonical_bounded_approved_peers() {
     kani::cover!(observed == 0 && holder.is_some());
     kani::cover!(observed == 1 && holder.is_some());
     kani::cover!(max_peer_id_bytes > 0 && observed > 1 && holder.is_none());
+}
+
+#[kani::proof]
+#[kani::unwind(1)]
+fn reference_stage_admission_excludes_inline_and_oversized_lengths() {
+    let expected = kani::any::<u64>();
+    let maximum = kani::any::<u64>();
+    let admitted = reference_stage_bytes(expected, maximum);
+    if let Some(bytes) = admitted {
+        assert!(expected > INLINE_LIMIT);
+        assert!(expected <= maximum);
+        assert_eq!(bytes as u64, expected);
+    } else {
+        assert!(
+            expected <= INLINE_LIMIT
+                || expected > maximum
+                || usize::try_from(expected).is_err()
+        );
+    }
+
+    kani::cover!(expected == INLINE_LIMIT);
+    kani::cover!(expected > INLINE_LIMIT && expected <= maximum);
+    kani::cover!(expected > maximum);
+}
+
+#[kani::proof]
+#[kani::unwind(1)]
+fn encoded_reference_and_type_tag_never_exceed_inline_publication_limit() {
+    let encoded_len = kani::any::<usize>();
+    let fits = reference_payload_fits(encoded_len);
+    assert_eq!(
+        fits,
+        encoded_len <= MAX_VALUE_BYTES - REFERENCE_TAG.len()
+    );
+    if fits {
+        assert!(encoded_len + REFERENCE_TAG.len() <= MAX_VALUE_BYTES);
+    }
+
+    kani::cover!(fits);
+    kani::cover!(!fits);
 }

@@ -9,6 +9,8 @@ pub mod peers;
 pub mod read;
 #[cfg(feature = "redis")]
 pub mod redis;
+#[cfg(feature = "coordination")]
+pub mod reference;
 pub mod stream;
 #[cfg(feature = "disk")]
 pub use mesh_cache::disk;

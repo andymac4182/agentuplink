@@ -29,6 +29,11 @@ impl<W> Verified<W> {
         self.bytes
     }
 
+    /// Borrow the flushed private stage while retaining verification state.
+    pub fn as_inner(&self) -> &W {
+        &self.stage
+    }
+
     /// Take the stage for publication after this read wins.
     pub fn into_inner(self) -> W {
         self.stage

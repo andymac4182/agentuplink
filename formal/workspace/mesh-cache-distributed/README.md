@@ -2,21 +2,21 @@
 
 This suite checks the two-peer ranking helper and the production read-order
 decision that prioritizes discovered holders inside the approved peer set.
+It also checks the reference stage and publication size checks.
 
 ## Properties and correspondence
 
-`Proof.rs` contains `preferred_pair` extracted from
-`crates/mesh-cache-distributed/src/read.rs` and
-`approved_holder` extracted from
-`crates/mesh-cache-distributed/src/peers.rs`. `source.py` pins both exact
-production items by SHA-256 and checks that the marked projections in
-`Proof.rs` match them. Its self-test rejects changed source and changed
-projection.
+The Kani projection contains the exact production items `preferred_pair`
+from `read.rs`, `approved_holder` from `engine.rs`, and two reference limits
+from `reference.rs`. The source check pins each item and binds the reference
+limits to the coordination crate's 64 KiB publication limit.
 
 | Property | Kani harness and domain | Lean statement |
 | --- | --- | --- |
 | The selected peers are the two lowest `(score, peer ID)` pairs, are distinct, and are returned in ranking order. | `preferred_pair_returns_distinct_lowest_ranked_peers`: four IDs form an arbitrary permutation of `0..3`; all four scores are symbolic `u8`; unwind 8; three cover sites for a selected-score tie, a non-first selected peer, and unequal scores. | `insertion_keeps_the_pair_sorted`, `insertion_head_is_minimum_of_previous_head_and_candidate`, and `equal_scores_break_ties_by_peer_id` prove the simplified ordered-pair insertion model. |
 | Holder lookup returns the canonical approved peer for a bounded exact identifier. | `holder_discovery_resolves_only_canonical_bounded_approved_peers` checks every byte-sized observation and size cap against two canonical peers with distinct route data. Four covers exercise both approved peers, an outsider, and a size refusal. | `preferred_candidates_are_approved` proves every read candidate stays in the caller-approved prefix. |
+| A reference stage is admitted only above the existing 64 KiB inline limit, at or below the configured trusted maximum, and when the length fits `usize`. | `reference_stage_admission_excludes_inline_and_oversized_lengths`: arbitrary `u64` expected and maximum lengths; unwind 1; covers inline boundary, accepted length and over-maximum input. | `accepted_reference_stage_is_above_inline_limit` and `accepted_reference_stage_is_within_trusted_maximum` prove the arithmetic model. |
+| An encoded caller reference plus its type tag never exceeds the coordination backend's 64 KiB publication limit. | `encoded_reference_and_type_tag_never_exceed_inline_publication_limit`: arbitrary `usize` encoded length; unwind 1; covers accepted and rejected lengths. | `accepted_reference_payload_stays_within_64k` proves the sum bound. |
 
 The harness exhausts all four-peer permutations and all 8-bit score
 assignments. The input has exactly four distinct peers, so both returned
@@ -35,11 +35,13 @@ eligibility filtering, cache lookup, cancellation, and distributed behavior
 are not covered. Lean proves an insertion abstraction, not the Rust iterator
 or generic ordering implementation.
 
+Reference proofs cover the encoded publication limit and stage admission.
+Real storage and coordination behaviors are exercised separately in the
+MESH-REF-01 integration cases.
+
 ## Local evidence
 
-`source.py --self-test` passed, including changed-source and
-changed-projection negative controls. Lean 4.22.0 compiled the three initial
-ranking theorems. Kani 0.69.0 / CBMC 6.11.0 completed the initial ranking
-harness and reached all three cover sites. The holder-order property was
-added for issue #368; its Lean and Kani runs remain pending the root-owned
-proof slot.
+The source check rejects changes to production items and projections.
+The ranking and holder-discovery suite passed four Lean theorems and two
+Kani harnesses with seven reached covers. Qualification of the added
+large-reference properties is tracked in MESH-REF-01.

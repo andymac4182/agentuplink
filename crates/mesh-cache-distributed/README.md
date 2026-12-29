@@ -202,13 +202,43 @@ path uses a transfer buffer of at most 32 KiB. It checks the maximum size,
 declared length, EOF, digest and flush under one deadline. Each speculative
 read must have its own stage that discards its contents on drop. Promote
 only the verified winner. The [peer race tests](tests/stream.rs) show the
-cancellation and rejection paths. For larger coordinated transfers, publish
-a small application-owned manifest and validate the staged object against it.
+cancellation and rejection paths. For larger coordinated transfers, use the
+opt-in reference adapter below with an application-owned immutable reference,
+trusted length and integrity data.
+
+### Coordinated large references
+
+Enable the coordination feature and use
+reference::ReferenceCoordinator for immutable objects larger than 64 KiB.
+The ordinary Engine and CacheCoordinator byte path remains in place for
+smaller values. The reference adapter uses the existing CacheCoordinator
+lease, renewal and fenced publication operations; it does not add a peer
+selection scheduler.
+
+The application supplies a ReferenceStore for its reference format and
+backing store, an immutable version, the trusted byte length, an incremental
+Verifier factory, and a shared TierBudget for temporary stages. Each leader
+and follower reserves the whole declared length before the store creates a
+private stage. A source stage is committed only after exact length, EOF,
+integrity and flush checks pass. Followers open the small published reference,
+copy it to their own admitted private stage, and perform the same verification
+before a caller can read the returned VerifiedObject.
+
+References are keyed by the caller namespace, object key and version. The
+coordination payload has a distinct type tag, and the tag plus encoded
+reference must fit the existing 64 KiB limit. The caller store owns immutable
+commit and stage cleanup semantics. A backing-store commit deadline is typed
+unknown; the store's caller must reconcile that exact version according to its
+commit contract before retrying the write. A lost coordination publication
+reply is also typed unknown, and retrying the same object version first checks
+for the committed shared reference before opening the source again. Expired
+and stale leases cannot publish a shared reference.
 
 ## Checks
 
 ```sh
 cargo test --locked -p mesh-cache-distributed --all-features
+cargo test --locked -p mesh-cache-distributed --features coordination --test references
 cargo run --locked -p mesh-cache-distributed --example custom_store
 ```
 

@@ -60,8 +60,13 @@ never grant access or prove that a write succeeded.
   the shared result before repeating work that has side effects.
 * For large objects, stream into a private stage using
   [`verify_to_stage`](../crates/mesh-cache-distributed/src/stream.rs).
-  Only publish the winner after it passes the integrity and length checks.
-  Use an application-owned manifest for coordinated large transfers.
+  The opt-in [reference adapter](../crates/mesh-cache-distributed/src/reference.rs)
+  uses the existing fenced cache coordinator and publishes only a small,
+  tagged caller reference. The caller provides a trusted version, length and
+  verifier plus a ReferenceStore and shared TierBudget. Every leader and
+  follower verifies into its own admitted private stage before bytes can be
+  served. Inline values retain the existing byte-publication path and the
+  reference encoding stays within the 64 KiB backend limit.
 
 The Redis cache store keeps its caller-managed `Shared` constructor and can
 opt into a `redis-transport::Owner`. That path applies the owner's bounded

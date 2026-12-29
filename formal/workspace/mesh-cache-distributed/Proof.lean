@@ -84,4 +84,33 @@ theorem preferred_candidates_are_approved
     exact mem_of_mem_eraseDups (of_decide_eq_true (List.mem_filter.mp hfiltered).2)
   · exact mem_of_mem_eraseDups hallowed
 
+def inlineLimit : Nat := 65536
+
+def referenceStageBytes (expected maximum : Nat) : Option Nat :=
+  if expected ≤ inlineLimit || maximum < expected then none else some expected
+
+theorem accepted_reference_stage_is_above_inline_limit
+    {expected maximum bytes : Nat}
+    (h : referenceStageBytes expected maximum = some bytes) :
+    inlineLimit < bytes := by
+  simp [referenceStageBytes, inlineLimit] at h
+  omega
+
+theorem accepted_reference_stage_is_within_trusted_maximum
+    {expected maximum bytes : Nat}
+    (h : referenceStageBytes expected maximum = some bytes) :
+    bytes ≤ maximum := by
+  simp [referenceStageBytes] at h
+  omega
+
+def referencePayloadFits (encoded tagLength : Nat) : Bool :=
+  decide (encoded + tagLength ≤ 65536)
+
+theorem accepted_reference_payload_stays_within_64k
+    {encoded tagLength : Nat}
+    (h : referencePayloadFits encoded tagLength = true) :
+    encoded + tagLength ≤ 65536 := by
+  simp [referencePayloadFits] at h
+  exact h
+
 end MeshCacheDistributed

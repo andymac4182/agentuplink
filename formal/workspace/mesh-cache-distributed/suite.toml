@@ -3,9 +3,14 @@ theorems = [
   "MeshCacheDistributed.insertion_head_is_minimum_of_previous_head_and_candidate",
   "MeshCacheDistributed.equal_scores_break_ties_by_peer_id",
   "MeshCacheDistributed.preferred_candidates_are_approved",
+  "MeshCacheDistributed.accepted_reference_stage_is_above_inline_limit",
+  "MeshCacheDistributed.accepted_reference_stage_is_within_trusted_maximum",
+  "MeshCacheDistributed.accepted_reference_payload_stays_within_64k",
 ]
 source_check = true
 
 [harnesses]
 preferred_pair_returns_distinct_lowest_ranked_peers = 3
 holder_discovery_resolves_only_canonical_bounded_approved_peers = 4
+reference_stage_admission_excludes_inline_and_oversized_lengths = 3
+encoded_reference_and_type_tag_never_exceed_inline_publication_limit = 2
