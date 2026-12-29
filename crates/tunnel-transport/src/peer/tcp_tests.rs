@@ -8,6 +8,68 @@ use super::*;
 const REQUESTS: usize = 2_000;
 const AT_ONCE: usize = 64;
 
+#[test]
+fn diagnostics_keep_closed_peers_until_a_later_registration_and_reuse_their_slots() {
+    use super::super::{PeerLink, PeerServerDiagnostics};
+    use tokio::sync::Semaphore;
+    use tokio_util::sync::WaitForCancellationFuture;
+
+    let (stats, mut free) = PeerServerDiagnostics::new(3);
+    let mut register = |link: &TcpLink, closed: Pin<&mut WaitForCancellationFuture<'_>>| {
+        let slot = DiagnosticsSlot {
+            diagnostics: stats.clone(),
+            index: free.try_recv().expect("free cell"),
+        };
+        slot.register(
+            "peer",
+            None,
+            &PeerLink::Tcp(link.clone()),
+            closed,
+            Arc::new(Semaphore::new(1)),
+            1,
+        )
+        .expect("recorded");
+        slot
+    };
+    let visible = || {
+        stats
+            .snapshot()
+            .connections
+            .into_iter()
+            .map(|row| row.connection_id)
+            .collect::<Vec<_>>()
+    };
+    let a = TcpLink::new(Heard::new());
+    let b = TcpLink::new(Heard::new());
+    let c = TcpLink::new(Heard::new());
+    let d = TcpLink::new(Heard::new());
+    let closed_a = std::pin::pin!(a.close.cancelled());
+    let closed_b = std::pin::pin!(b.close.cancelled());
+    let closed_c = std::pin::pin!(c.close.cancelled());
+    let closed_d = std::pin::pin!(d.close.cancelled());
+    let first = register(&a, closed_a);
+    let second = register(&b, closed_b);
+    a.close();
+    // B registered while A was open. Keep A's final drain counters.
+    assert_eq!(visible(), [1, 2]);
+    let third = register(&c, closed_c);
+    assert_eq!(visible(), [2, 3]);
+    drop(third);
+    // Removing the replacement cannot make the old row reappear.
+    assert_eq!(visible(), [2]);
+    d.close();
+    let fourth = register(&d, closed_d);
+    // Even an already closed transport stays visible until replaced.
+    assert_eq!(visible(), [2, 4]);
+    drop(first);
+    let e = TcpLink::new(Heard::new());
+    let closed_e = std::pin::pin!(e.close.cancelled());
+    let fifth = register(&e, closed_e);
+    assert_eq!(visible(), [5, 2]);
+    drop((second, fourth, fifth));
+    assert!(visible().is_empty());
+}
+
 /// A peer that always has another request, sent before it is asked for.
 struct Eager {
     unread: Vec<u8>,

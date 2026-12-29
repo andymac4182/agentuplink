@@ -14,6 +14,7 @@ on:
           - latency
           - path
           - capacity
+          - peer-fleet
           - caller
           - http-windows
           - concurrency
@@ -78,8 +79,28 @@ jobs:
             node --version
             printf '```\n\n'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify one host with 20,000 HTTP/3 peers
+        if: inputs.suite == 'peer-fleet'
+        shell: bash
+        env:
+          TOKIO_WORKER_THREADS: '4'
+          PEER_RPS: '12000'
+        run: |
+          set -euo pipefail
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          ulimit -Sn "$(ulimit -Hn)"
+          mkdir -p "$RUNNER_TEMP/http-load"
+          cargo test --release --locked -p tunnel-transport --test peer_stalls --no-run \
+            --message-format=json-render-diagnostics > "$RUNNER_TEMP/peer-build.jsonl"
+          binary=$(python3 -I -c 'import json,sys
+          paths = [item["executable"] for line in sys.stdin if (item := json.loads(line)).get("executable")
+                   and item["target"]["name"] == "peer_stalls"]
+          [path] = paths
+          print(path)' < "$RUNNER_TEMP/peer-build.jsonl")
+          python3 -IB scripts/peer-connection-cost.py --capacity peer "$binary" \
+            | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
       - name: Build the locked release binaries
-        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
+        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -138,7 +159,7 @@ jobs:
           cp "$RUNNER_TEMP/round-trips.md" "$reports/comparison.md"
           cat "$reports/comparison.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure validated requests and reconcile origin receipts
-        if: ${{ inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' && inputs.suite != 'http-windows' && inputs.suite != 'concurrency' && inputs.suite != 'transports' }}
+        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' && inputs.suite != 'http-windows' && inputs.suite != 'concurrency' && inputs.suite != 'transports' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -250,6 +271,7 @@ jobs:
             ${{ runner.temp }}/http-load/round-trips/comparison.md
             ${{ runner.temp }}/http-load/round-trips/serial-*/report.json
             ${{ runner.temp }}/http-load/round-trips/serial-*/report.html
+            ${{ runner.temp }}/http-load/peer-fleet.jsonl
             ${{ runner.temp }}/http-load/caller/direct.jsonl
             ${{ runner.temp }}/http-load/sockets/transport.txt
             ${{ runner.temp }}/http-load/sockets/depth.txt

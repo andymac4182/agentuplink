@@ -212,12 +212,9 @@ impl std::task::Wake for DialChanged {
 enum DialSlot<A: PoolAdapter> {
     /// No dial in flight: the next checkout is answered at once.
     Idle,
-    /// One caller holds the turn. `outcome` resolves when the turn ends: with
-    /// the dialed link, or with an error when it was dropped. Checkouts that
-    /// arrive meanwhile wait, in arrival order; there is one entry for each
-    /// suspended caller.
+    /// One caller holds the turn. Its outcome is in the directory's active
+    /// queue. Checkouts that arrive meanwhile wait in arrival order.
     Dialing {
-        outcome: oneshot::Receiver<DialOutcome<A>>,
         waiters: VecDeque<Waiter<A>>,
         changed: Option<Arc<DialChanged>>,
     },
@@ -234,10 +231,7 @@ impl<A: PoolAdapter> DialSlot<A> {
     /// Drop callers that are gone from a dial that seems to have no room for
     /// one more beside `room`.
     fn refresh_full_dial(&mut self, room: usize) {
-        let Self::Dialing {
-            waiters, changed, ..
-        } = self
-        else {
+        let Self::Dialing { waiters, changed } = self else {
             return;
         };
         if waiters.is_empty() || waiters.len() + 1 < room {
@@ -311,6 +305,7 @@ enum Served<A: PoolAdapter> {
 }
 
 type Slots<A> = HashMap<AdapterKey<A>, DialSlot<A>>;
+type Turns<A> = VecDeque<(AdapterKey<A>, oneshot::Receiver<DialOutcome<A>>)>;
 
 /// One owned slot for each link. Only secondary links can be retired by
 /// another peer's checkout. Keep them separate so a busy peer does not force
@@ -318,6 +313,10 @@ type Slots<A> = HashMap<AdapterKey<A>, DialSlot<A>>;
 struct DialDirectory<A: PoolAdapter> {
     primary: Slots<A>,
     secondary: Slots<A>,
+    /// Exactly one receiver per Dialing slot, so a poll never walks idle
+    /// slots. Only the pool task grants a turn or retires its receiver.
+    primary_turns: Turns<A>,
+    secondary_turns: Turns<A>,
     /// If both classes keep completing, alternate which is observed first.
     secondary_first: bool,
 }
@@ -327,6 +326,8 @@ impl<A: PoolAdapter> DialDirectory<A> {
         Self {
             primary: HashMap::new(),
             secondary: HashMap::new(),
+            primary_turns: VecDeque::new(),
+            secondary_turns: VecDeque::new(),
             secondary_first: false,
         }
     }
@@ -388,9 +389,6 @@ pub(super) struct PoolTask<A: PoolAdapter> {
     links: HashMap<AdapterKey<A>, Arc<A::Link>>,
     /// One slot for each admitted key; see [`DialSlot`].
     dials: DialDirectory<A>,
-    /// Only Dialing slots have an outcome to poll. The actor owns every
-    /// transition, including a cancelled turn immediately granted again.
-    active_dials: usize,
     /// Replaced links that still carry streams. Bounded by
     /// [`PoolLimits::max_draining`]; each is closed when its streams finish,
     /// at the drain budget, or when its epoch is retired.
@@ -416,7 +414,6 @@ impl<A: PoolAdapter> PoolTask<A> {
             cancel,
             links: HashMap::new(),
             dials: DialDirectory::new(),
-            active_dials: 0,
             draining: Vec::new(),
             draining_view,
             permits,
@@ -508,10 +505,7 @@ impl<A: PoolAdapter> PoolTask<A> {
                 }
                 // The turn's holder counts as one more than the line.
                 slot.refresh_full_dial(max_waiters.saturating_add(1));
-                let DialSlot::Dialing {
-                    waiters, changed, ..
-                } = slot
-                else {
+                let DialSlot::Dialing { waiters, changed } = slot else {
                     return;
                 };
                 if waiters.len() >= max_waiters {
@@ -774,10 +768,7 @@ impl<A: PoolAdapter> PoolTask<A> {
     /// as a carrier that works.
     fn finish_turn(&mut self, key: AdapterKey<A>, outcome: Option<DialOutcome<A>>) {
         let waiters = match self.dials.remove(&key) {
-            Some(DialSlot::Dialing { waiters, .. }) => {
-                self.active_dials -= 1;
-                waiters
-            }
+            Some(DialSlot::Dialing { waiters, .. }) => waiters,
             Some(DialSlot::Idle) | None => VecDeque::new(),
         };
         let mut connected = false;
@@ -841,13 +832,23 @@ impl<A: PoolAdapter> PoolTask<A> {
         waiters: VecDeque<Waiter<A>>,
     ) {
         let slot = DialSlot::Dialing {
-            outcome,
             waiters,
             changed: None,
         };
-        let previous = self.dials.insert(key, slot);
-        debug_assert!(matches!(previous, None | Some(DialSlot::Idle)));
-        self.active_dials += 1;
+        // The initial checkout already indexed its key. Only a regrant
+        // needs to reinsert it after finish_turn took the queue.
+        if let Some(current) = self.dials.get_mut(&key) {
+            debug_assert!(matches!(current, DialSlot::Idle));
+            *current = slot;
+        } else {
+            self.dials.insert(key.clone(), slot);
+        }
+        let turns = if key.link == 0 {
+            &mut self.dials.primary_turns
+        } else {
+            &mut self.dials.secondary_turns
+        };
+        turns.push_back((key, outcome));
     }
 
     /// Decide one checkout against the pooled link for its key.
@@ -1051,22 +1052,27 @@ impl<A: PoolAdapter> PoolTask<A> {
         std::future::poll_fn(|context| {
             // The command arm can start a dial. The actor then creates a
             // fresh turn_ended future before polling the next command.
-            if self.active_dials == 0 {
+            let primaries = &mut self.dials.primary_turns;
+            let secondaries = &mut self.dials.secondary_turns;
+            if primaries.is_empty() && secondaries.is_empty() {
                 return std::task::Poll::Pending;
             }
-            let primaries = self.dials.primary.iter_mut();
-            let secondaries = self.dials.secondary.iter_mut();
-            let (first, second) = if self.dials.secondary_first {
-                (secondaries, primaries)
+            let order = if self.dials.secondary_first {
+                [secondaries, primaries]
             } else {
-                (primaries, secondaries)
+                [primaries, secondaries]
             };
-            for (key, slot) in first.chain(second) {
-                if let DialSlot::Dialing { outcome, .. } = slot
-                    && let std::task::Poll::Ready(result) = Pin::new(outcome).poll(context)
-                {
-                    self.dials.secondary_first = key.link == 0;
-                    return std::task::Poll::Ready((key.clone(), result.ok()));
+            for turns in order {
+                for (index, (_, outcome)) in turns.iter_mut().enumerate() {
+                    #[cfg(test)]
+                    steps::count(0, 1);
+                    if let std::task::Poll::Ready(result) = Pin::new(outcome).poll(context) {
+                        // Keep the others in grant order. A cancelled turn
+                        // regranted by finish_turn goes to the back.
+                        let (key, _) = turns.remove(index).expect("turn just polled");
+                        self.dials.secondary_first = key.link == 0;
+                        return std::task::Poll::Ready((key, result.ok()));
+                    }
                 }
             }
             std::task::Poll::Pending
@@ -1097,8 +1103,8 @@ pub(super) async fn run<A: PoolAdapter>(
     }
 }
 
-/// What [`PoolTask::link_with_room`] does, counted, because a time says little
-/// on a busy machine.
+/// Link selection and dial polling work, counted because a time says
+/// little on a busy machine.
 #[cfg(test)]
 mod steps {
     use std::cell::Cell;
@@ -1107,7 +1113,7 @@ mod steps {
         static TAKEN: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
     }
 
-    /// Keys compared, and links looked at closely.
+    /// Keys compared, and links examined or dial outcomes polled.
     pub(super) fn count(compared: usize, looked_at: usize) {
         let (a, b) = TAKEN.get();
         TAKEN.set((a + compared, b + looked_at));

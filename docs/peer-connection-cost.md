@@ -280,3 +280,40 @@ was 37,021 and 39,085 echoes/s respectively. The median paired change was
 paired change of +2.60%. Neither run resolves an end-to-end throughput
 difference on this host. The isolated codec savings do not justify a
 fleet capacity change.
+
+## Sustained 20,000-connection transport test
+
+The ignored `sustained_peer_capacity` test keeps one authenticated
+HTTP/3 connection per destination and rotates 1 KiB echoes through all
+of them. The client and server share the process. This isolates the
+transport from the [full relay workload](relay-capacity.md#single-host-20000-exit-and-10000-rps-test).
+The server must keep the same population with no replacements. All
+links must return a verified echo during the measurement. Each of 60
+whole seconds must reach at least 10,000 successful responses.
+
+```sh
+TOKIO_WORKER_THREADS=4 cargo test --release --locked -p tunnel-transport \
+  --test peer_stalls -- --exact sustained_peer_capacity --ignored --nocapture
+```
+
+Defaults are 20,000 links, 8 concurrent dials, 12 idle seconds, 5 warmup
+seconds, 11,000 offers/s and up to 256 outstanding calls. For a short
+functional rehearsal set `PEER_LINKS=64 PEER_RPS=1200 PEER_MIN_RPS=1000
+PEER_SECONDS=3 PEER_WARMUP_SECONDS=1 PEER_IDLE_SECONDS=1`. Use the full
+defaults for a capacity result. The latency clock starts at each
+scheduled offer. The report separates unsent requests and responses
+that finished after the measurement.
+
+On Linux and macOS the executable path printed by Cargo's `--no-run` can instead
+be passed to `python3 -I -B scripts/peer-connection-cost.py --capacity
+peer /path/to/peer_stalls`. The sampler excludes setup, warmup and drain.
+It reports process-wide costs including both endpoints. At a fixed
+population, per-pair numbers divide those totals by the link count.
+The `--capacity 9p` variant runs the corresponding mount-rs
+`protocol_integration` executable.
+
+
+The manual **HTTP load test** workflow also provides a `peer-fleet`
+suite. It offers 12,000 requests/s with four Tokio workers. Check the
+per-second completion log and the `peer-fleet.jsonl` artifact together.
+The threshold remains 10,000 verified responses in every full second.

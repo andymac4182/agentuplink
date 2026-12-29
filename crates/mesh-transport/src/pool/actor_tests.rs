@@ -111,7 +111,14 @@ async fn observe_ended_turn(pool: &mut Task) {
 }
 
 fn assert_active_dials(pool: &Task, expected: usize) {
-    assert_eq!(pool.active_dials, expected);
+    let dials = &pool.dials;
+    assert_eq!(
+        dials.primary_turns.len() + dials.secondary_turns.len(),
+        expected
+    );
+    for (key, _) in dials.primary_turns.iter().chain(&dials.secondary_turns) {
+        assert!(matches!(dials.get(key), Some(DialSlot::Dialing { .. })));
+    }
     assert_eq!(
         pool.dials
             .values()
@@ -119,6 +126,74 @@ fn assert_active_dials(pool: &Task, expected: usize) {
             .count(),
         expected
     );
+}
+
+/// A poll while one dial is outstanding used to walk both entire maps.
+#[tokio::test]
+async fn dial_pool_polls_only_active_turns_among_twenty_thousand_idle_slots() {
+    fn pending(pool: &mut Task, count: usize) {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        steps::take();
+        assert!(std::pin::pin!(pool.turn_ended()).poll(&mut cx).is_pending());
+        assert_eq!(steps::take(), (0, count));
+    }
+
+    let mut pool = dial_pool(20_003);
+    for port in 1..=10_000 {
+        let to = key(port, "idle.test");
+        pool.dials.insert(on_link(&to, 1), DialSlot::Idle);
+        pool.dials.insert(to, DialSlot::Idle);
+    }
+    pending(&mut pool, 0);
+    let a = key(1, "busy.test");
+    let b = key(2, "busy.test");
+    let extra = on_link(&a, 1);
+    let owner = granted_turn(&mut checkout(&mut pool, &a)).unwrap();
+    let second = granted_turn(&mut checkout(&mut pool, &b)).unwrap();
+    let sibling = granted_turn(&mut checkout(&mut pool, &extra)).unwrap();
+    let mut queued = checkout(&mut pool, &b);
+    pending(&mut pool, 3);
+
+    // The first dial is still pending. Completing another one in its
+    // class must remove the right receiver and rearm its successor.
+    drop(second);
+    observe_ended_turn(&mut pool).await;
+    let replacement = granted_turn(&mut queued).unwrap();
+    assert_active_dials(&pool, 3);
+    pending(&mut pool, 3);
+    drop(sibling);
+    observe_ended_turn(&mut pool).await;
+    pending(&mut pool, 2);
+    drop(replacement);
+    observe_ended_turn(&mut pool).await;
+    pending(&mut pool, 1);
+    drop(owner);
+    observe_ended_turn(&mut pool).await;
+    pending(&mut pool, 0);
+    assert_active_dials(&pool, 0);
+    assert_eq!(pool.dials.len(), 20_000);
+}
+
+#[tokio::test]
+async fn dial_pool_regrant_does_not_overtake_an_older_ready_turn_in_its_class() {
+    let mut pool = dial_pool(3);
+    let peers = [1, 2, 3].map(|port| key(port, "peer.test"));
+    let owners = peers
+        .each_ref()
+        .map(|to| granted_turn(&mut checkout(&mut pool, to)).unwrap());
+    let mut follower = checkout(&mut pool, &peers[0]);
+    drop(owners);
+    observe_ended_turn(&mut pool).await;
+    drop(granted_turn(&mut follower).unwrap());
+    for expected in [&peers[1], &peers[2], &peers[0]] {
+        let (to, result) = timeout(Duration::from_secs(5), pool.turn_ended())
+            .await
+            .unwrap();
+        assert_eq!(&to, expected);
+        pool.finish_turn(to, result);
+    }
+    assert_active_dials(&pool, 0);
+    assert!(pool.dials.is_empty());
 }
 
 #[tokio::test]
