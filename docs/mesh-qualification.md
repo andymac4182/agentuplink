@@ -59,6 +59,33 @@ when it observes those failures and all cleanup checks pass. No command starts
 an unowned descendant process. Consumer scenarios run in a supervised process
 group so the parent can stop their owned child fixtures on timeout.
 
+## Shared cache pressure qualification
+
+The consumer test at
+crates/mesh-cache/tests/pressure_qualification.rs runs production MemoryStore,
+DiskStore and TierBudget instances through this runner. It checks memory and
+disk byte limits, entry limits and combined limits; two independent stores
+share each memory budget, and two disk stores race to reserve one shared
+budget. Disk cases hold pinned readers while admission and eviction compete,
+use an atomic synthetic free-space probe, cancel a staged write, force the
+atomic promotion to fail, and reopen a store with one committed record and an
+abandoned stage file. The same concurrent offer is repeated with room for both
+writes as the unconstrained control. A refused admission under pressure and no
+refusals in the control are required for a pass.
+
+Run the focused case with the pinned workspace toolchain:
+
+    cargo +1.100.1 test --locked -p mesh-cache --all-features \
+      --test pressure_qualification -- \
+      --exact shared_memory_and_disk_pressure_emits_a_reproducible_report --nocapture
+
+The report uses the runner's ScenarioRecord evidence field for admission
+totals, charged byte and entry peaks, pending headroom bytes and reservation
+count, free-space observations and refusal events, and freed occupancy. Its
+accounting is the application's TierBudget reservations; it does not measure
+process RSS. Both fixtures are local and synthetic. The runner records scenario
+scratch cleanup in its usual cleanup fields.
+
 ## Durable Redis restart qualification
 
 `mesh-coordination` implements the `redis-restart` case through the same

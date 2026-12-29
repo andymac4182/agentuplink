@@ -90,6 +90,11 @@ using Unix `statvfs`. On restart, valid files charge byte and entry capacity
 once without charging their already allocated space again as pending
 headroom.
 
+The pending_headroom_bytes and pending_headroom_reservations methods are
+read-only diagnostic snapshots for a budget with a free-space probe. They
+return Some(0) when no staged write is pending and None when headroom
+accounting is not configured.
+
 Writes use a private staging file beside the committed file, sync its contents,
 and atomically rename it into a key-hash filename. A cancelled write removes
 its staging file if it has not reached the rename. Cancellation can race after

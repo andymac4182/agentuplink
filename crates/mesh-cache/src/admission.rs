@@ -16,6 +16,7 @@ type FreeSpaceProbe = dyn Fn() -> Option<usize> + Send + Sync + 'static;
 struct Headroom {
     minimum_free: usize,
     pending: AtomicUsize,
+    pending_reservations: AtomicUsize,
     free_space: Arc<FreeSpaceProbe>,
 }
 
@@ -24,6 +25,10 @@ impl std::fmt::Debug for Headroom {
         f.debug_struct("Headroom")
             .field("minimum_free", &self.minimum_free)
             .field("pending", &self.pending.load(Ordering::Relaxed))
+            .field(
+                "pending_reservations",
+                &self.pending_reservations.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -33,6 +38,10 @@ impl Headroom {
         // Reserve before observing free space. A probe taken before the
         // reservation can miss a write which commits in between those steps.
         let captured_total = reserve_total(&self.pending, bytes)?;
+        if reserve_total(&self.pending_reservations, 1).is_none() {
+            self.pending.fetch_sub(bytes, Ordering::Release);
+            return None;
+        }
         let charge = HeadroomCharge {
             headroom: Arc::clone(self),
             bytes,
@@ -74,6 +83,9 @@ impl HeadroomCharge {
 impl Drop for HeadroomCharge {
     fn drop(&mut self) {
         self.shrink_to(0);
+        self.headroom
+            .pending_reservations
+            .fetch_sub(1, Ordering::Release);
     }
 }
 
@@ -125,6 +137,7 @@ impl TierBudget {
             headroom: Some(Arc::new(Headroom {
                 minimum_free: minimum_free_bytes,
                 pending: AtomicUsize::new(0),
+                pending_reservations: AtomicUsize::new(0),
                 free_space: Arc::new(free_space),
             })),
         }
@@ -213,6 +226,25 @@ impl TierBudget {
     /// diagnostics; only `try_admit` reserves space.
     pub fn available_bytes(&self) -> usize {
         self.bytes.available()
+    }
+
+    /// Bytes reserved against a configured filesystem headroom floor.
+    ///
+    /// `Some(0)` means the budget has a headroom probe and no write is
+    /// currently pending. `None` means this budget does not track filesystem
+    /// headroom. This is a diagnostic snapshot; only admission reserves space.
+    pub fn pending_headroom_bytes(&self) -> Option<usize> {
+        self.headroom
+            .as_ref()
+            .map(|headroom| headroom.pending.load(Ordering::Acquire))
+    }
+
+    /// Number of live reservations against a configured filesystem headroom
+    /// floor. This is a diagnostic snapshot.
+    pub fn pending_headroom_reservations(&self) -> Option<usize> {
+        self.headroom
+            .as_ref()
+            .map(|headroom| headroom.pending_reservations.load(Ordering::Acquire))
     }
 
     /// Configured byte capacity. This does not include filesystem free-space
@@ -339,13 +371,21 @@ mod tests {
             Some(source.load(Ordering::Acquire))
         });
         let held = budget.try_admit(60).unwrap();
+        assert_eq!(budget.pending_headroom_bytes(), Some(60));
+        assert_eq!(budget.pending_headroom_reservations(), Some(1));
         assert!(budget.try_admit(1).is_none());
         free.store(120, Ordering::Release);
         let next = budget.try_admit(20).unwrap();
         assert_eq!(budget.available_bytes(), 120);
+        assert_eq!(budget.pending_headroom_bytes(), Some(80));
+        assert_eq!(budget.pending_headroom_reservations(), Some(2));
         drop(held);
+        assert_eq!(budget.pending_headroom_bytes(), Some(20));
+        assert_eq!(budget.pending_headroom_reservations(), Some(1));
         assert!(budget.try_admit(1).is_some());
         drop(next);
+        assert_eq!(budget.pending_headroom_bytes(), Some(0));
+        assert_eq!(budget.pending_headroom_reservations(), Some(0));
     }
 
     #[test]
@@ -356,6 +396,11 @@ mod tests {
         let failed = TierBudget::with_headroom_probe(10, 2, 0, || None);
         assert!(failed.try_admit(1).is_none());
         assert_eq!(failed.available_entries(), 2);
+        assert_eq!(failed.pending_headroom_bytes(), Some(0));
+        assert_eq!(failed.pending_headroom_reservations(), Some(0));
+        let plain = TierBudget::new(10, 2);
+        assert_eq!(plain.pending_headroom_bytes(), None);
+        assert_eq!(plain.pending_headroom_reservations(), None);
     }
 
     #[test]
@@ -365,9 +410,13 @@ mod tests {
         assert!(budget.try_admit(20).is_none());
         let new = budget.try_admit(10).unwrap();
         assert_eq!(budget.available_bytes(), 60);
+        assert_eq!(budget.pending_headroom_bytes(), Some(10));
+        assert_eq!(budget.pending_headroom_reservations(), Some(1));
         drop(existing);
         drop(new);
         assert_eq!(budget.available_bytes(), 100);
+        assert_eq!(budget.pending_headroom_bytes(), Some(0));
+        assert_eq!(budget.pending_headroom_reservations(), Some(0));
     }
 
     #[test]

@@ -2073,6 +2073,7 @@ dependencies = [
  "arc-swap",
  "bytes",
  "crossbeam-queue",
+ "mesh-test-support",
  "rustix",
  "sha2",
  "tempfile",
