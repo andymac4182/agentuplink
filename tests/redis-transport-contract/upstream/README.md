@@ -546,3 +546,13 @@ own child. The [combined plan](../../../docs/testing.md#redis-contract-fixture-r
 now runs Twin's two doctests and all crate cases in separate processes,
 with formatting and strict Clippy for both clients and both feature sets.
 The ignored cases remain on hold.
+
+## Explicit replication acknowledgements
+
+The Redis 8.10.3 archive run used Linux aarch64 with the Redis modules and
+Rust 1.100.1. Archive revision `4f68da98` contained the replication ACK
+implementation and the TLS fixture cleanup control. Each of the two pinned
+redis-rs revisions passed 222 corpus checks, nine fixture checks, 255 internal
+crate checks and 78 probes. The replication proof run used revision
+`ca7d4f42` and checked 38 Lean theorems and 25 Kani harnesses with 89 reached
+covers. The integrated production ACK change is `548d59e5`.
