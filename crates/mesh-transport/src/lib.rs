@@ -15,6 +15,7 @@ pub mod h3_body;
 pub mod pins;
 pub mod pool;
 pub mod requests;
+pub mod silence;
 pub use diagnostics::{AcceptedSocketDiagnostics, RecordSocketDiagnostics};
 
 /// Maximum number of TLS handshakes and HTTP connections supervised at once.

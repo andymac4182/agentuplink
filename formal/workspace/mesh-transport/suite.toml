@@ -1,0 +1,10 @@
+theorems = [
+    "PeerSilence.progress_resets_suspicion",
+    "PeerSilence.idle_connection_stays_answering",
+    "PeerSilence.no_followup_cannot_close",
+    "PeerSilence.followup_must_outlast_both_answer_bounds",
+]
+
+[harnesses]
+initial_suspicion_waits_for_notice_and_round_trips = 2
+closure_requires_an_unanswered_followup_and_progress_resets_the_clock = 3

@@ -128,6 +128,24 @@ the pool's cancellation token.
 
 Membership, owner routing and authorization stay with the caller.
 
+## Peer silence detection
+
+[`mesh_transport::silence`](../crates/mesh-transport/src/silence.rs)
+classifies progress observations as answering, silent or gone. An idle
+connection stays answering while its adapter supplies no outstanding
+question. Receive progress clears suspicion. The default notice is one
+second. Closure requires an unanswered question after the four-second
+cutoff and an additional answer window. That window is at least two
+250 ms steps. The measured round trip can extend both bounds.
+
+The QUIC adapter supplies received datagrams and sent frames that
+require acknowledgements. The HTTP/2 adapter supplies read progress
+and counts an outstanding PING at each step. Both use delayed ticks so
+a local scheduling pause contributes one observation on resumption.
+The relay's carrier adapters apply the decision to admission, existing
+waiters and connection closure. See [cluster liveness](cluster.md) for
+the relay outcomes and retry contract.
+
 ## Buffers and latency
 
 On receive, detach slices from larger buffers and release empty frames
