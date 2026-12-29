@@ -80,33 +80,24 @@ documented race between a read reply and its invalidation.
 
 Official wire references: [CLIENT TRACKING](https://redis.io/docs/latest/commands/client-tracking/), [CLIENT CACHING](https://redis.io/docs/latest/commands/client-caching/), [CLIENT ID](https://redis.io/docs/latest/commands/client-id/), and [client-side caching](https://redis.io/docs/latest/develop/reference/client-side-caching/). `CLIENT NO-EVICT` and `CLIENT NO-TOUCH` remain refused because they are separate persistent connection settings. `SCRIPT DEBUG` remains refused because it starts Redis's Lua debugger protocol.
 
-The Pub/Sub qualification passed 238 enabled Redis Transport tests and
-strict Clippy on Rust 1.95. The production-linked suite passed 12 Lean
-theorems and 13 Kani harnesses with 38 reached covers. The tests include
-coalesced RESP2 acknowledgements and messages, binary arguments, a slow
-read cancelled at the caller, and the resulting socket closure. The
-compiled Redis 7+ contract case requires the supervised fixture trial.
+The maintained supervised trial on Redis 8.10.3 passed 29 cases, including
+mixed-family Pub/Sub, MONITOR, terminal commands, reply modes, replication,
+tracking and Cluster connection modes. The tracking tests covered key and
+flush invalidations through the actual redirected socket. The combined
+production-linked suite checked 46 named Lean theorems and 29 Kani harnesses
+with 104 reached covers for the scoped invariants it lists.
+See the [formal inventory](../../formal/workspace/redis-transport/README.md).
 
-The mixed-family extension adds synthetic state and wire coverage for the
-shared channel/pattern count, independent shard count, family-wide unsubscribe
-order, null-name empty acknowledgements, and a surfaced `CROSSSLOT` response.
-Its ignored supervised Redis case checks all three registries together. This
-delta has only source, format and diff review so far; Cargo, Lean, Kani and live
-Redis remain unrun under the held build slot.
+The [pinned redis-rs corpus](../../tests/redis-transport-contract/upstream/README.md)
+maps broader command families and exclusions by source assertion. Both
+pinned corpora passed 222 full checks, nine fixture checks, 255 Transport
+crate checks and 78 baseline probes each on Linux aarch64 with Redis 8.10.3
+and its modules. This run covered the replication acknowledgement change.
+See the [RESP2 tracker](../../docs/tasks.md#shared-mesh-and-performance).
 
-The MONITOR source adds synthetic cases for the exact startup acknowledgement,
-typed server errors, status-only records, coalesced read-ahead, frame limits,
-cancellation and generic shared/leased refusal. Its Lean theorems and Kani
-harness import or model the production-owned stream state. These additions are
-source-only at this checkpoint: no Cargo, Lean or Kani execution has been run.
-
-The pinned redis-rs corpus in
-[`tests/redis-transport-contract/upstream`](../../tests/redis-transport-contract/upstream/README.md)
-maps the broader command families and exclusions by source assertion. Its
-live full-audit commands remain subject to the fixture review documented
-there.
-
-It keeps a Rust 1.95 minimum and uses the workspace-pinned Rust 1.100.1 and Tokio 1.55.1. The real Redis cases are opt-in and use the disposable supervisor in `tests/support/disposable.rs`; follow the current fixture-review hold in `docs/testing.md` before running them.
+The crate has a Rust 1.95 minimum. Repository qualification uses locked
+dependencies on Rust 1.100.1. Live Redis cases use an opt-in disposable
+supervisor. Follow the [fixture instructions](../../docs/testing.md#maintained-transport-trial-result).
 
 ## Exclusive replication
 
