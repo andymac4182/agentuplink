@@ -7,6 +7,7 @@
 
 use std::{
     fs, io,
+    io::{BufRead, BufReader, Read, Write},
     net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -19,6 +20,7 @@ const START_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(50);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const START_ATTEMPTS: usize = 8;
+const MAX_INFO_BYTES: usize = 16 * 1024;
 static TEMP_DIRECTORY_ID: AtomicU64 = AtomicU64::new(1);
 
 /// One loopback-only Redis server process whose exact child is reaped on stop.
@@ -84,7 +86,13 @@ impl RedisProcess {
         {
             fs::create_dir_all(parent)?;
         }
-        fs::create_dir(&data_dir)?;
+        let mut directory = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            directory.mode(0o700);
+        }
+        directory.create(&data_dir)?;
         let mut last_error = None;
         for _ in 0..START_ATTEMPTS {
             let reservation = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
@@ -222,18 +230,48 @@ fn wait_until_ready(child: &mut Child, address: SocketAddr) -> io::Result<()> {
                 "owned Redis process exited before loopback readiness: {status}"
             )));
         }
-        if TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).is_ok() {
+        if TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)
+            .and_then(|stream| listener_matches_child(stream, child.id()))
+            .unwrap_or(false)
+        {
             return Ok(());
         }
         if Instant::now() >= deadline {
             let _ = terminate_and_reap(child);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "owned Redis process did not accept a loopback connection",
+                "owned Redis process did not confirm its identity on loopback",
             ));
         }
         thread::sleep(POLL_INTERVAL);
     }
+}
+
+fn listener_matches_child(mut stream: TcpStream, child_pid: u32) -> io::Result<bool> {
+    stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+    stream.write_all(b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n")?;
+
+    let mut reader = BufReader::new(stream);
+    let mut header = String::new();
+    reader.by_ref().take(32).read_line(&mut header)?;
+    let Some(size) = header
+        .strip_prefix('$')
+        .and_then(|length| length.strip_suffix("\r\n"))
+        .and_then(|length| length.parse::<usize>().ok())
+        .filter(|size| *size <= MAX_INFO_BYTES)
+    else {
+        return Ok(false);
+    };
+    let mut body = vec![0; size];
+    reader.read_exact(&mut body)?;
+    Ok(std::str::from_utf8(&body).is_ok_and(|info| {
+        info.lines().any(|line| {
+            line.strip_prefix("process_id:")
+                .and_then(|pid| pid.parse::<u32>().ok())
+                == Some(child_pid)
+        })
+    }))
 }
 
 fn terminate_and_reap(child: &mut Child) -> io::Result<()> {
