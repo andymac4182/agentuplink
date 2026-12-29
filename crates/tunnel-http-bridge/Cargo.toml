@@ -16,7 +16,7 @@ mesh-http = { path = "../mesh-http" }
 bytes = "1.12.2"
 http = "1.6.0"
 http-body = "1.1.0"
-tokio = { version = "1.54.2", features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio = { version = "1.55.1", features = ["io-util", "macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7.20", default-features = false }
 tunnel-http-forward = { path = "../tunnel-http-forward" }
 tunnel-protocol = { path = "../tunnel-protocol" }
@@ -24,7 +24,7 @@ zstd = { workspace = true }
 
 [dev-dependencies]
 http-body-util = "0.1.5"
-tokio = { version = "1.54.2", features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+tokio = { version = "1.55.1", features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
 
 [features]
 # Minutes in place of hours and days, for `accept.mjs limits` alone

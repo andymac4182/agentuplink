@@ -37,7 +37,7 @@ serde_json = "1.0.157"
 # exactly this reason.
 tunnel-acp-export = { path = "../tunnel-acp-export" }
 tunnel-deadman = { path = "../tunnel-deadman" }
-tokio = { version = "1.54.2", features = [
+tokio = { version = "1.55.1", features = [
     "io-std",
     "io-util",
     "macros",
@@ -75,11 +75,11 @@ tokio = { version = "1.54.2", features = [
 # names, so `serde_json/preserve_order` (M8-C04) is still unified workspace-wide
 # and is unaffected by this feature.
 [dependencies.agent-client-protocol]
-version = "=5.9.0"
+version = "=5.10.0"
 optional = true
 
 [dependencies.agent-client-protocol-http]
-version = "=5.9.0"
+version = "=5.10.0"
 default-features = false
 features = ["client"]
 optional = true
@@ -121,7 +121,7 @@ tunnel-http-bridge = { path = "../tunnel-http-bridge" }
 [target.'cfg(unix)'.dependencies]
 # `setsid` through a maintained safe wrapper, so the fixture that deliberately
 # escapes its process group still keeps `forbid(unsafe_code)`.
-rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }
+rustix = { version = "1.1.7", default-features = false, features = ["process", "std"] }
 
 [lints]
 workspace = true

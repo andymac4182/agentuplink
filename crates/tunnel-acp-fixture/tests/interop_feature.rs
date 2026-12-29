@@ -22,8 +22,8 @@ fn manifest() -> toml::Value {
 /// The dependencies that carry the pinned ACP client, and the exact versions
 /// they are pinned at.
 const INTEROP_DEPENDENCIES: [(&str, &str); 3] = [
-    ("agent-client-protocol", "=5.9.0"),
-    ("agent-client-protocol-http", "=5.9.0"),
+    ("agent-client-protocol", "=5.10.0"),
+    ("agent-client-protocol-http", "=5.10.0"),
     // Not an ACP crate: it is the transport `agent-client-protocol-http`'s
     // `client` feature requires, and the one that carries `rustls/aws-lc-rs`.
     ("reqwest", "0.13.5"),

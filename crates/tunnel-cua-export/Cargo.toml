@@ -14,7 +14,7 @@ publish.workspace = true
 # here. That is not only tidiness: a probe implemented in this crate would give
 # it a socket, and the only backend Lane A may speak to is the fixture.
 [dependencies]
-tokio = { version = "1.54.2", features = ["fs", "macros", "rt", "sync", "time"] }
+tokio = { version = "1.55.1", features = ["fs", "macros", "rt", "sync", "time"] }
 tunnel-child-process = { path = "../tunnel-child-process" }
 tunnel-cua = { path = "../tunnel-cua" }
 
@@ -27,7 +27,7 @@ tunnel-cua = { path = "../tunnel-cua" }
 # `Dispatch`, never from a body.
 serde_json = "1.0.157"
 tempfile = "3.27.0"
-tokio = { version = "1.54.2", features = [
+tokio = { version = "1.55.1", features = [
     "fs",
     "macros",
     "rt",

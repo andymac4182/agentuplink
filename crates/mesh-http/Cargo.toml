@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 mesh-cache = { path = "../mesh-cache", version = "0.1.0", default-features = false }
 http = "1"
-bytes = "1.10.1"
+bytes = "1.12.2"
 
 [lints.rust]
 unsafe_code = "forbid"

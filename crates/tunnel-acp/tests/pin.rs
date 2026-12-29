@@ -2,7 +2,7 @@
 //!
 //! `src/pin.rs` records what was pinned.  These tests read the workspace's own
 //! `Cargo.lock` and manifests and compare, so the record cannot drift from the
-//! artifact: a `cargo update` that moved either SDK crate, or a manifest that
+//! artifact: a `cargo update` that moved an ACP SDK artifact, or a manifest that
 //! turned on one of the two refused draft features, turns a test red instead
 //! of leaving a stale sentence in a document.
 //!
@@ -60,6 +60,7 @@ const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 fn each_pinned_crate_is_in_the_lockfile_exactly_once_at_its_recorded_checksum() {
     for (name, version, checksum) in [
         (pin::CORE_CRATE, pin::CORE_VERSION, pin::CORE_CHECKSUM),
+        (pin::DERIVE_CRATE, pin::DERIVE_VERSION, pin::DERIVE_CHECKSUM),
         (pin::HTTP_CRATE, pin::HTTP_VERSION, pin::HTTP_CHECKSUM),
         (pin::SCHEMA_CRATE, pin::SCHEMA_VERSION, pin::SCHEMA_CHECKSUM),
     ] {

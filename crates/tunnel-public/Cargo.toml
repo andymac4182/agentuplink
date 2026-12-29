@@ -21,7 +21,7 @@ hyper = { version = "1.13.1", features = ["client", "http1", "http2", "server"] 
 hyper-util = { version = "0.1.22", features = ["client-legacy", "http1", "service", "tokio"] }
 jsonwebtoken = { version = "12.0.0", features = ["aws_lc_rs"] }
 rcgen.workspace = true
-redis = { version = "1.8.5", default-features = false, features = ["connection-manager", "script", "tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+redis = { version = "1.8.6", default-features = false, features = ["connection-manager", "script", "tokio-comp", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json = "1.0.157"
@@ -29,7 +29,7 @@ serde_path_to_error = "0.1.20"
 serde_urlencoded = "0.7.1"
 sha2 = "0.11.3"
 sync_wrapper = "1.0.3"
-tokio = { version = "1.54.2", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { version = "1.55.1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tokio-rustls.workspace = true
 tokio-util = { version = "0.7.20", features = ["rt"] }
 toml.workspace = true
@@ -43,13 +43,13 @@ tunnel-http-forward = { path = "../tunnel-http-forward", features = ["serde"] }
 tunnel-identity = { path = "../tunnel-identity" }
 tunnel-rush = { path = "../tunnel-rush" }
 url = "2.5.9"
-uuid = { version = "1.29.3", features = ["serde", "v4"] }
+uuid = { version = "1.30.0", features = ["serde", "v4"] }
 webauthn-rs = { version = "0.6.3", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation"] }
 webpki-root-certs = "1.0.12"
 zeroize = "1.9.2"
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "test-util"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "test-util"] }
 
 [features]
 # Minutes in place of hours and days, for `accept.mjs limits` alone

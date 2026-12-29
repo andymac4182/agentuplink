@@ -3,7 +3,7 @@
 This demo runs one [Agent Client Protocol](../acp.md) session from a consumer,
 through a real local relay, to an ACP agent running as a stdio child on a
 device. The consumer is the **official ACP client**
-(`agent-client-protocol` / `agent-client-protocol-http` `=2.1.0`, the versions
+(`agent-client-protocol` / `agent-client-protocol-http` `=5.10.0`, the versions
 `crates/tunnel-acp` pins). It shows, in order:
 
 1. `initialize` and `session/new`;
@@ -104,7 +104,7 @@ demo: sending session/cancel
 demo: update permission-outcome:cancelled:
 demo: ok prompt-cancel stopReason=cancelled
 demo: PASS initialize, session, streaming, permission and cancel through the relay
-m8-acp-demo ok nonce=... namespace=m8-acp-demo-... client=agent-client-protocol-http=2.1.0 streaming=end_turn permission=selected:permit-one cancel=cancelled cancel_at_agent=cancelled elapsed_ms=...
+m8-acp-demo ok nonce=... namespace=m8-acp-demo-... client=agent-client-protocol-http=5.10.0 streaming=end_turn permission=selected:permit-one cancel=cancelled cancel_at_agent=cancelled elapsed_ms=...
 demo-acp: ok
 ```
 

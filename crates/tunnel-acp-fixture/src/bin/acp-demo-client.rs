@@ -2,7 +2,7 @@
 //! The ACP demo consumer: the **official pinned ACP client** running one
 //! session through a relay (`docs/demo/acp.md`).
 //!
-//! It is `agent-client-protocol` / `agent-client-protocol-http` `=5.9.0`, the
+//! It is `agent-client-protocol` / `agent-client-protocol-http` `=5.10.0`, the
 //! same artifacts `tunnel-acp` pins, speaking HTTP/2 over TLS to a relay's
 //! consumer listener with a bearer token.  Nothing here talks to the device:
 //! every byte goes consumer → relay → device data WebSocket → the device's ACP

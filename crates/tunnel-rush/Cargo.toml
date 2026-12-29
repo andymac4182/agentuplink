@@ -9,10 +9,10 @@ publish.workspace = true
 
 [dependencies]
 mesh-cache = { path = "../mesh-cache", default-features = false }
-tokio = { version = "1.54.2", features = ["sync", "time"] }
+tokio = { version = "1.55.1", features = ["sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["macros", "rt", "test-util"] }
+tokio = { version = "1.55.1", features = ["macros", "rt", "test-util"] }
 
 [lints]
 workspace = true

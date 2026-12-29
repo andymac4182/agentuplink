@@ -564,8 +564,151 @@ CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 PIN,
-                '"850c00c4b4b8c11da040463d1ccffa079e2714e19179c3d859a4fdb9c662e186"',
+                '"66ced73f124af0757e04b871b75ab9496d1f14a7e49e6c56cab77eeb5283daa2"',
                 '"0000000000000000000000000000000000000000000000000000000000000000"',
+            )
+        ],
+        False,
+    ),
+    (
+        "the HTTP checksum is the lockfile's",
+        [
+            (
+                PIN,
+                '"d7e3657406ea1706725aa0ae3bd7ecabe0655e1a83b4ed1cd87cefb155d79f5b"',
+                '"0000000000000000000000000000000000000000000000000000000000000000"',
+            )
+        ],
+        False,
+    ),
+    (
+        "the derive checksum is the lockfile's",
+        [
+            (
+                PIN,
+                '"c1162a949199ec1707ef3ffcb394dbf18fded196f6f8c5d47ed6add589bbff02"',
+                '"0000000000000000000000000000000000000000000000000000000000000000"',
+            )
+        ],
+        False,
+    ),
+    (
+        "the schema checksum is the lockfile's",
+        [
+            (
+                PIN,
+                '"b4bc17cc5ef7b062a8c228d97758de7564a1e0c9695e40c1afeee5c71ca1223a"',
+                '"0000000000000000000000000000000000000000000000000000000000000000"',
+            )
+        ],
+        False,
+    ),
+    (
+        "the SDK VCS commit is the archive's",
+        [
+            (
+                PIN,
+                '"151bff6f3ff60d19efc940103cf9bfbe5445b0b6"',
+                '"0000000000000000000000000000000000000000"',
+            )
+        ],
+        False,
+    ),
+    (
+        "the schema VCS commit is the archive's",
+        [
+            (
+                PIN,
+                '"5ae7a2a51d74f0856c2d4264db21bd23ef3c93fd"',
+                '"0000000000000000000000000000000000000000"',
+            )
+        ],
+        False,
+    ),
+    (
+        "the core VCS path is the archive's",
+        [
+            (
+                PIN,
+                'pub const CORE_VCS_PATH: &str = "src/agent-client-protocol";',
+                'pub const CORE_VCS_PATH: &str = "wrong-path";',
+            )
+        ],
+        False,
+    ),
+    (
+        "the derive VCS path is the archive's",
+        [
+            (
+                PIN,
+                'pub const DERIVE_VCS_PATH: &str = "src/agent-client-protocol-derive";',
+                'pub const DERIVE_VCS_PATH: &str = "wrong-path";',
+            )
+        ],
+        False,
+    ),
+    (
+        "the HTTP VCS path is the archive's",
+        [
+            (
+                PIN,
+                'pub const HTTP_VCS_PATH: &str = "src/agent-client-protocol-http";',
+                'pub const HTTP_VCS_PATH: &str = "wrong-path";',
+            )
+        ],
+        False,
+    ),
+    (
+        "the schema VCS path is the archive's",
+        [
+            (
+                PIN,
+                'pub const SCHEMA_VCS_PATH: &str = "agent-client-protocol-schema";',
+                'pub const SCHEMA_VCS_PATH: &str = "wrong-path";',
+            )
+        ],
+        False,
+    ),
+    (
+        "the core version matches the recorded release",
+        [
+            (
+                PIN,
+                'pub const CORE_VERSION: &str = "5.10.0";',
+                'pub const CORE_VERSION: &str = "5.9.0";',
+            )
+        ],
+        False,
+    ),
+    (
+        "the derive version matches the recorded release",
+        [
+            (
+                PIN,
+                'pub const DERIVE_VERSION: &str = "5.10.0";',
+                'pub const DERIVE_VERSION: &str = "5.9.0";',
+            )
+        ],
+        False,
+    ),
+    (
+        "the HTTP version matches the recorded release",
+        [
+            (
+                PIN,
+                'pub const HTTP_VERSION: &str = "5.10.0";',
+                'pub const HTTP_VERSION: &str = "5.9.0";',
+            )
+        ],
+        False,
+    ),
+    (
+        "the schema version matches the recorded release",
+        [
+            (
+                PIN,
+                'pub const SCHEMA_VERSION: &str = "1.26.1";',
+                'pub const SCHEMA_VERSION: &str = "1.25.0";',
             )
         ],
         False,
@@ -575,8 +718,19 @@ CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 MANIFEST,
-                'agent-client-protocol = { version = "=5.9.0", default-features = false }',
-                'agent-client-protocol = { version = "5.9.0", default-features = false }',
+                'agent-client-protocol = { version = "=5.10.0", default-features = false }',
+                'agent-client-protocol = { version = "5.10.0", default-features = false }',
+            )
+        ],
+        False,
+    ),
+    (
+        "the HTTP manifest requires the exact version",
+        [
+            (
+                MANIFEST,
+                'agent-client-protocol-http = { version = "=5.10.0", default-features = false }',
+                'agent-client-protocol-http = { version = "5.10.0", default-features = false }',
             )
         ],
         False,
@@ -589,8 +743,8 @@ CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 MANIFEST,
-                'agent-client-protocol = { version = "=5.9.0", default-features = false }',
-                'agent-client-protocol = { version = "=5.9.0", default-features = false, '
+                'agent-client-protocol = { version = "=5.10.0", default-features = false }',
+                'agent-client-protocol = { version = "=5.10.0", default-features = false, '
                 'features = ["unstable_mcp_over_acp"] }',
             )
         ],
@@ -602,12 +756,27 @@ CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 MANIFEST,
-                'agent-client-protocol = { version = "=5.9.0", default-features = false }',
-                'agent-client-protocol = { version = "=5.9.0", default-features = false, '
+                'agent-client-protocol = { version = "=5.10.0", default-features = false }',
+                'agent-client-protocol = { version = "=5.10.0", default-features = false, '
                 'features = ["unstable_protocol_v2"] }',
             )
         ],
         True,
+    ),
+    (
+        # The umbrella feature exercises every remaining feature-gated method
+        # surface. The manifest must stay at default-features=false with no
+        # explicit feature selection.
+        "other unstable method surfaces stay off",
+        [
+            (
+                MANIFEST,
+                'agent-client-protocol = { version = "=5.10.0", default-features = false }',
+                'agent-client-protocol = { version = "=5.10.0", default-features = false, '
+                'features = ["unstable"] }',
+            )
+        ],
+        False,
     ),
 ]
 
@@ -3010,9 +3179,24 @@ WITNESSES: dict[tuple[str, str], frozenset[str]] = {
     ('m8c1', "the RFD's request_permission shorthand is not an accepted method"): frozenset({'message::tests::an_unaccepted_method_is_refused_before_anything_is_dispatched', 'tests::the_method_set_is_exact_and_comes_from_the_pinned_schema', 'tests::the_rfd_shorthand_resolves_but_is_not_itself_an_accepted_method'}),
     ('m8c1', 'the jsonrpc member must be exactly "2.0"'): frozenset({'message::tests::the_jsonrpc_member_must_be_exactly_2_0'}),
     ('m8c1', 'the manifest requires the exact version'): frozenset({'the_manifest_requires_the_exact_versions_with_no_default_features'}),
+    ('m8c1', 'the HTTP manifest requires the exact version'): frozenset({'the_manifest_requires_the_exact_versions_with_no_default_features'}),
     ('m8c1', 'the nesting depth bound'): frozenset({'json::tests::the_scanner_refuses_duplicate_names_trailing_data_and_deep_nesting'}),
     ('m8c1', 'the profile accepts HTTP/2 only'): frozenset({'tests::only_http_2_is_accepted_and_http_1_1_is_an_unsupported_feature'}),
+    ('m8c1', 'other unstable method surfaces stay off'): frozenset({'pin::tests::mcp_over_acp_is_not_enabled_in_this_build', 'pin::tests::no_unstable_method_surface_is_enabled_in_this_build', 'the_manifest_requires_the_exact_versions_with_no_default_features'}),
     ('m8c1', "the recorded checksum is the lockfile's"): frozenset({'each_pinned_crate_is_in_the_lockfile_exactly_once_at_its_recorded_checksum'}),
+    ('m8c1', "the HTTP checksum is the lockfile's"): frozenset({'each_pinned_crate_is_in_the_lockfile_exactly_once_at_its_recorded_checksum'}),
+    ('m8c1', "the derive checksum is the lockfile's"): frozenset({'each_pinned_crate_is_in_the_lockfile_exactly_once_at_its_recorded_checksum'}),
+    ('m8c1', "the schema checksum is the lockfile's"): frozenset({'each_pinned_crate_is_in_the_lockfile_exactly_once_at_its_recorded_checksum'}),
+    ('m8c1', 'the SDK VCS commit is the archive\'s'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
+    ('m8c1', 'the schema VCS commit is the archive\'s'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
+    ('m8c1', 'the core VCS path is the archive\'s'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
+    ('m8c1', 'the derive VCS path is the archive\'s'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
+    ('m8c1', 'the HTTP VCS path is the archive\'s'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
+    ('m8c1', 'the schema VCS path is the archive\'s'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
+    ('m8c1', 'the core version matches the recorded release'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
+    ('m8c1', 'the derive version matches the recorded release'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
+    ('m8c1', 'the HTTP version matches the recorded release'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
+    ('m8c1', 'the schema version matches the recorded release'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
     ('m8c1', 'the session header and params.sessionId must agree'): frozenset({'message::tests::a_session_scoped_post_needs_both_headers_and_a_body_that_agrees'}),
     ('m8c1', 'the shorthand resolves against the normative v1 name'): frozenset({'tests::the_rfd_shorthand_resolves_but_is_not_itself_an_accepted_method'}),
     ('m8c1', 'the top level classifies `[` as an array'): frozenset({'json::tests::the_top_level_is_classified_from_the_first_non_whitespace_byte'}),

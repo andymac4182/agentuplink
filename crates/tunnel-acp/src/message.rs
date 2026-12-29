@@ -279,9 +279,9 @@ const EVENT_STREAM: &str = "text/event-stream";
 ///
 /// **This is where the profile selects its session routing, and it
 /// deliberately does not reuse the pinned HTTP crate's table** (task row
-/// M8-C03).  `agent-client-protocol-http` 5.9.0's
+/// M8-C03).  `agent-client-protocol-http` 5.10.0's
 /// `protocol::method_requires_session_header` is maintained by hand and names
-/// `session/set_model`, a method `agent-client-protocol-schema` 1.25.0 does not
+/// `session/set_model`, a method `agent-client-protocol-schema` 1.26.1 does not
 /// define, so it is not a normative source for which methods are
 /// session-scoped.  A later change that routes by the SDK's table instead of
 /// the schema's names must first reconcile that entry.

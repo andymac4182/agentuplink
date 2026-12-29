@@ -223,7 +223,7 @@ fn neighbouring_header_spellings_are_refused_in_both_directions() {
 
 #[test]
 fn the_session_header_refusal_is_a_disclosed_divergence_from_the_pinned_sdk() {
-    // `agent-client-protocol-http` 5.9.0 `http_server.rs` inserts
+    // `agent-client-protocol-http` 5.10.0 `http_server.rs` inserts
     // `HEADER_SESSION_ID` on every session-scoped SSE response `handle_get`
     // serves.  This profile follows the RFD instead and refuses it.
     //
@@ -411,6 +411,8 @@ fn the_method_set_is_exact_and_comes_from_the_pinned_schema() {
         agent.session_resume,
         agent.session_set_mode,
         agent.session_set_config_option,
+        // Schema 1.26.1 made this stable; the fixed export still does not route it.
+        agent.session_options,
         agent.authenticate,
         agent.logout,
         client.fs_read_text_file,

@@ -758,6 +758,27 @@ fn zero_rtt_rejection() {
     let _ = chunks.finalize();
 }
 
+// These packet-count, Retry and padding tests require one Initial. The AWS-LC
+// default hybrid key share spans two. Keep all other clients on provider defaults.
+fn single_initial_client(cert: Option<CertificateDer<'static>>) -> ClientConfig {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(cert.unwrap_or_else(|| CERTIFIED_KEY.cert.der().clone()))
+        .unwrap();
+    let mut provider = default_provider();
+    provider
+        .kx_groups
+        .retain(|group| group.name() == rustls::NamedGroup::X25519);
+    let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.enable_early_data = true;
+    let crypto = crate::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+    ClientConfig::new(Arc::new(crypto))
+}
+
 fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: F) {
     // caller sets the server limit to 4000 bytes
     // the client writes 8000 bytes
@@ -772,7 +793,7 @@ fn test_zero_rtt_incoming_limit<F: FnOnce(&mut ServerConfig)>(configure_server: 
     let mut server_config = server_config();
     configure_server(&mut server_config);
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
-    let config = client_config();
+    let config = single_initial_client(None);
 
     // Establish normal connection
     let client_ch = pair.begin_connect(config.clone());
@@ -2820,7 +2841,7 @@ fn server_can_send_3_inital_packets() {
 
     let (cert, key) = big_cert_and_key();
     let server = server_config_with_cert(cert.clone(), key);
-    let client = client_config_with_certs(vec![cert]);
+    let client = single_initial_client(Some(cert));
     let mut pair = Pair::new(Default::default(), server);
 
     let client_ch = pair.begin_connect(client);
@@ -3763,7 +3784,7 @@ fn validate_then_reject_manually() {
     });
 
     // The server should now retry and reject incoming connections.
-    let client_ch = pair.begin_connect(client_config());
+    let client_ch = pair.begin_connect(single_initial_client(None));
     pair.drive();
     pair.server.assert_no_accept();
     let client = pair.client.connections.get_mut(&client_ch).unwrap();
@@ -3889,7 +3910,7 @@ fn pad_initial_to_min_mtu() {
             .initial_mtu(1452)
             .min_mtu(min_mtu)
             .mtu_discovery_config(None);
-        let mut config = client_config();
+        let mut config = single_initial_client(None);
         config.transport_config(Arc::new(transport));
         let mut pair = Pair::default();
         let client_ch = pair.begin_connect(config);
@@ -4049,7 +4070,7 @@ fn pad_server_initial_to_min_mtu() {
     let mut config = server_config();
     config.transport_config(Arc::new(transport));
     let mut pair = Pair::new(Default::default(), config);
-    let client_ch = pair.begin_connect(client_config());
+    let client_ch = pair.begin_connect(single_initial_client(None));
     pair.drive_client();
     pair.server.drive(pair.time, pair.client.addr);
     let (transmit, data) = pair.server.outbound.front().unwrap();

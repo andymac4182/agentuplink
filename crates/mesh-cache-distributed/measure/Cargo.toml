@@ -20,4 +20,4 @@ cpu = []
 bytes = "1"
 mesh-cache = { path = "../../mesh-cache", features = ["store"] }
 mesh-cache-distributed = { path = ".." }
-tokio = { version = "1.47", default-features = false, features = ["rt", "sync", "time"] }
+tokio = { version = "1.55", default-features = false, features = ["rt", "sync", "time"] }

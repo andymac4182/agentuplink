@@ -200,3 +200,11 @@ without reporting a stream opening, including after 0-RTT rejection.
 The first use of a high stream ID can still allocate the full negotiated
 window. Map capacity and recycled receive state can remain after a burst.
 Run the stream tests, idle layout reports and peer stall checks when updating.
+
+## Single-packet Initial fixtures
+
+With rustls 0.23.49 the default AWS-LC hybrid key share splits the
+ClientHello across two Initial packets. The seven padding, amplification,
+incoming-buffer and Retry cases that count packets or pending connections
+use a test client that offers only X25519 to preserve their single-Initial
+precondition. Other tests and all production clients keep their defaults.

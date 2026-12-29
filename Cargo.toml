@@ -169,11 +169,11 @@ publish = false
 
 [workspace.dependencies]
 serde = { version = "1.0.230", features = ["derive"] }
-toml = "1.0"
+toml = "1.2"
 tunnel-core = { path = "crates/tunnel-core" }
 # Only tunnel-http-bridge uses this. `no_asm` keeps the shipped C code the same
 # as the code the sanitizers test.
-zstd = { version = "0.13.6", default-features = false, features = ["no_asm"] }
+zstd = { version = "0.14.6", default-features = false, features = ["no_asm"] }
 
 # Share one cryptographic backend. The TLS listeners explicitly require
 # TLS 1.3. The managed Redis client can also negotiate TLS 1.2.
