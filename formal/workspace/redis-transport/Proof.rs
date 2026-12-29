@@ -569,6 +569,9 @@ fn asking_target_requires_the_ack_and_cannot_be_started_twice() {
     kani::cover!(in_flight == Some(AskingPhase::TargetInFlight));
 }
 
+#[path = "../../../crates/redis-transport/src/replication/ack.rs"]
+mod ack;
+
 #[path = "../../../crates/redis-transport/src/replication/limits.rs"]
 mod replication_limits;
 
