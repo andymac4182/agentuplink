@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T23:36:15+10:00
+Last updated: 2026-12-29T23:43:31+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6416,3 +6416,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-29T23:29:48+10:00 | T3C-74 | reference settings inventory (row stays open) | Added pinned reference defaults and acceptance cases for managed versus publish-only links, client visibility, route ordering, desktop remote-only mode, and notification preferences. Recorded load-balancing bounds and the implicit weight. Deploy and exercise the new cases with the supported clients. |
 | 2026-12-29T23:32:33+10:00 | REDIS-RESP2-01, CRATE-BUILD-01, CRATE-13 | new scope | Added RESP2 operation compatibility and measured Rust build artifact reuse to the acceptance backlog. Every shared crate remains subject to the same Lean and Kani requirement as the rest of the workspace. |
 | 2026-12-29T23:36:15+10:00 | T3C-74 | deployed host settings evidence (row stays open) | An isolated AWS demo tenant linked a clean T3 Code fork snapshot at `9c005d9c4c` with the released macOS connector. The authorized client verified defaults and read/write behavior for device approval, preview and name, rejected a 65-character name, and verified name and preview persistence and the same environment ID after host restart. Full behavior parity remains open. |
+| 2026-12-29T23:43:31+10:00 | T3C-74 | deployed preview toggle (row stays open) | An isolated AWS demo tenant verified preview response bytes, closure at the viewer and synthetic service on disable, refusal of a fresh preview without contacting the service, successful ordinary settings calls while previews were disabled, and recovery on re-enable. The temporary tenant was removed. |

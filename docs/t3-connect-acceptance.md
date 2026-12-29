@@ -98,8 +98,16 @@ environment name was empty. The host trimmed a valid name and rejected a
 After a restart the synthetic host kept the same environment ID, the changed
 name, and the disabled preview setting. The client then enabled and read
 back the device approval setting and restored the three original values.
-Device approval enforcement, preview forwarding, and the remaining settings
-and clients in the parity matrix still need their own checks.
+A second isolated tenant exercised the preview toggle against a synthetic
+HTTP service listened to only on the test host's loopback. With previews on,
+the remote client received HTTP 200 and the expected response bytes. Switching
+previews off closed the active preview on the client and at the service.
+A new preview was refused before reaching the service, while the client's
+ordinary settings calls still worked. Re-enabling previews restored the
+expected response. The temporary tenant was then removed.
+
+Device approval enforcement, managed policy overrides, and the remaining
+settings and clients in the parity matrix still need their own checks.
 
 ## Self-service passkey signup
 
