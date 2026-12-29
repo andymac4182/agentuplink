@@ -102,6 +102,16 @@ The repository task tracker records local follow-ups and proof coverage.
 
 ## Verified closures
 
+- [#336](https://github.com/andymac4182/agentuplink/issues/336#issuecomment-8187663439)
+  Caller-owned mutual TLS passed valid, invalid and independent-configuration
+  loopback cases. The implementation is on main at `18f60e25`.
+- [#337](https://github.com/andymac4182/agentuplink/issues/337#issuecomment-8187663869)
+  The shared HTTP/2 adapter passed 85 Rust 1.95 tests and the external
+  executable. The relay passed 87 carrier, stall, liveness and GOAWAY tests.
+- [#341](https://github.com/andymac4182/agentuplink/issues/341#issuecomment-8187663052)
+  Both carriers passed the shared detector's loopback acceptance. The
+  evidence records measured notice and closure, recovery, isolation and
+  no replay after a persistent blackhole.
 - [#1](https://github.com/andymac4182/agentuplink/issues/1#issuecomment-8182416874)
   Merged in #10. The Linux and macOS M1 real-socket Redis jobs passed
   at `8a1dcbc8`, including the Linux AOF restart.
