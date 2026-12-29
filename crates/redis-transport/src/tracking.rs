@@ -473,13 +473,13 @@ fn parse_invalidation(bytes: &[u8], maximum: usize) -> Result<Invalidation, Erro
     }
     let invalidation = match fields.next() {
         Some(Value::Null | Value::NullArray) => Invalidation::All,
-        Some(Value::Array(mut keys)) => {
+        Some(Value::Array(keys)) => {
             let count = keys.len();
             if !state::invalidation_count_allowed(count, maximum) {
                 return Err(limit_error());
             }
             let mut copied = Vec::with_capacity(count);
-            while let Some(key) = keys.next() {
+            for key in keys {
                 let Value::Bulk(key) = key else {
                     return Err(protocol_error());
                 };

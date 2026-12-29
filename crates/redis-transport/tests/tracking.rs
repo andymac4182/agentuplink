@@ -172,13 +172,13 @@ async fn redirects_to_the_subscribed_client_and_caches_one_same_socket_command()
         .await
         .unwrap_err();
     assert!(matches!(refused.kind(), Kind::Refused(_)));
-    assert_eq!(
+    assert!(matches!(
         data.cache_next(Request::new("GET").arg("k"), deadline())
             .await
             .unwrap()
             .value(),
         Value::Bulk(b"v")
-    );
+    ));
     assert_eq!(
         invalidations.next(deadline()).await.unwrap(),
         Invalidation::Keys(vec![b"a".to_vec(), b"b".to_vec()])

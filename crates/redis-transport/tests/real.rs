@@ -1142,6 +1142,70 @@ async fn exclusive_resp2_monitor_observes_commands_on_a_separate_socket() {
 
 #[tokio::test]
 #[ignore = "requires redis-server"]
+async fn exclusive_resp2_tracking_redirects_key_and_flush_invalidations() {
+    use redis_transport::{Invalidation, TrackingConfig};
+
+    let redis = Redis::launch(&[], None).await;
+    let factory = redis.factory(Login::default());
+    let config = TrackingConfig::default();
+    let subscriber = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_invalidations(config, soon())
+        .await
+        .unwrap();
+    let (mut data, mut invalidations) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .client_tracking(subscriber, config, soon())
+        .await
+        .unwrap()
+        .split();
+    let (producer, _) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .share(SharedConfig::default());
+
+    let key = "tracking:fixture";
+    producer
+        .run(Request::new("SET").arg(key).arg("before"), soon())
+        .await
+        .unwrap();
+    assert!(matches!(
+        data.cache_next(Request::new("GET").arg(key), soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Bulk(b"before")
+    ));
+    producer
+        .run(Request::new("SET").arg(key).arg("after"), soon())
+        .await
+        .unwrap();
+    assert_eq!(
+        invalidations.next(soon()).await.unwrap(),
+        Invalidation::Keys(vec![key.as_bytes().to_vec()])
+    );
+
+    assert!(matches!(
+        data.cache_next(Request::new("GET").arg(key), soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Bulk(b"after")
+    ));
+    producer.run(Request::new("FLUSHDB"), soon()).await.unwrap();
+    assert_eq!(invalidations.next(soon()).await.unwrap(), Invalidation::All);
+
+    drop((data, invalidations, producer, factory));
+    redis.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
 async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
     use redis_transport::{
         PsyncCursor, ReplicationAck, ReplicationChunkKind, ReplicationLimits, ReplicationRequest,

@@ -45,7 +45,7 @@ FIXTURE_MODULES = {"upstream": "server::disposable", "real": "disposable",
                    "upstream_tls": "tls_disposable", "redis": "disposable",
                    "cluster_modes": "disposable"}
 TRANSPORT = {"redis_transport", "connect", "lease", "shared", "modes", "reply_control", "pubsub",
-             "real", "upstream_tls", "cluster_modes"}
+             "real", "upstream_tls", "cluster_modes", "tracking"}
 TWIN = {"redis_twin", "redis"}
 CONTRACT_GUARDS = {"setup::guarded_login", "server::replacement"}
 TLS_GUARD = "cancelled_tls_dial_cannot_redirect_a_reconnect"

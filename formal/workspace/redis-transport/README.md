@@ -111,3 +111,8 @@ undelivered offsets, and monotone acknowledgement history. Lean checks the
 corresponding arithmetic bounds. At `ca7d4f42`, the combined replication,
 Pub/Sub, and transport suite checked 38 named Lean theorems and 25 Kani
 harnesses with 89 reached covers.
+
+The combined suite with tracking passed 46 named Lean theorems and 29 Kani
+harnesses with 104 reached covers. A supervised Redis 8.10.3 fixture confirmed
+the two-socket redirect, key invalidation after a separate writer, and the
+flush marker.
