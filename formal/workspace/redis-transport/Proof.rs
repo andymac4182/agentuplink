@@ -1,3 +1,6 @@
+#[path = "../../../crates/redis-transport/src/request/arity.rs"]
+mod arity;
+
 #[path = "../../../crates/redis-transport/src/reply/allowance.rs"]
 mod allowance;
 
@@ -301,4 +304,24 @@ fn pubsub_command_names_follow_the_selected_family_and_action() {
     kani::cover!(mode == PubSubMode::Patterns && action == Action::Unsubscribe);
     kani::cover!(mode == PubSubMode::Shards && action == Action::Subscribe);
     kani::cover!(mode == PubSubMode::Shards && action == Action::Unsubscribe);
+}
+
+#[kani::proof]
+fn measuring_again_does_not_add_array_header_bytes() {
+    let boundary = kani::any::<u8>() % 4;
+    let (previous, arguments, expected_width, expected_growth) = match boundary {
+        0 => (9, 10, 2, 1),
+        1 => (10, 11, 2, 0),
+        2 => (99, 100, 3, 1),
+        _ => (100, 100, 3, 0),
+    };
+    let previous_width = arity::digits(previous);
+    let (width, growth) = arity::count_update(previous_width, arguments);
+    assert_eq!((width, growth), (expected_width, expected_growth));
+    assert_eq!(arity::count_update(width, arguments), (width, 0));
+
+    kani::cover!(boundary == 0);
+    kani::cover!(boundary == 1);
+    kani::cover!(boundary == 2);
+    kani::cover!(boundary == 3);
 }

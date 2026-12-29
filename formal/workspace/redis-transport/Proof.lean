@@ -152,3 +152,23 @@ theorem an_ack_after_completion_is_refused
   simp [transition]
 
 end RedisPubSub
+
+
+namespace RedisRequestArity
+
+def finishOffset (offset previousWidth countWidth : Nat) : Nat :=
+  offset + (countWidth - previousWidth)
+
+theorem refinishing_keeps_the_body_offset
+    (offset previousWidth countWidth : Nat) :
+    finishOffset (finishOffset offset previousWidth countWidth) countWidth countWidth =
+      finishOffset offset previousWidth countWidth := by
+  simp [finishOffset]
+
+theorem growing_the_count_moves_only_the_body
+    (start previousWidth countWidth : Nat) (grows : previousWidth ≤ countWidth) :
+    finishOffset (start + previousWidth) previousWidth countWidth = start + countWidth := by
+  unfold finishOffset
+  omega
+
+end RedisRequestArity

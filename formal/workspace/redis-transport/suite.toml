@@ -1,4 +1,6 @@
 theorems = [
+    "RedisRequestArity.refinishing_keeps_the_body_offset",
+    "RedisRequestArity.growing_the_count_moves_only_the_body",
     "RedisReplyAllowance.declared_items_require_their_full_wire_budget",
     "RedisReplyAllowance.later_replies_require_bytes_and_values",
     "RedisReplyAllowance.final_reply_can_exhaust_both_budgets",
@@ -27,3 +29,4 @@ bounded_scanner_refuses_resp3_top_level_markers = 10
 pubsub_frame_labels_are_confined_to_their_subscription_family = 4
 pubsub_transition_serializes_acknowledgements_and_rejects_mode_switches = 3
 pubsub_command_names_follow_the_selected_family_and_action = 6
+measuring_again_does_not_add_array_header_bytes = 4

@@ -28,5 +28,11 @@ acknowledgement sequencing. Lean states the same family and transition
 properties. Synthetic duplex tests
 cover the exclusive pull API, RESP2 pattern and shard frame shapes, bounded
 command admission, read-ahead retention, and `PUBLISH` on the shared lane.
-These additions do not establish full command compatibility or Redis server
-version support; the crate tests and applicable-server matrix remain pending.
+The short Redis 8.10.3 supervised trial exercises those shapes against
+live Redis. The complete command and applicable-version matrix remains open.
+
+The request arity model checks that measuring an encoded command twice
+does not move its body twice. Kani calls the production width calculation at
+the 9-to-10 and 99-to-100 transitions and checks repeat measurement. Rust
+unit tests exercise the full buffer path, command classification after
+measurement, retry copies and pipelining.

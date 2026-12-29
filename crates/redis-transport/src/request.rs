@@ -4,6 +4,9 @@
 //! buffer, and the way back, are kept for the next command of the same
 //! thread, so a command on a warm thread allocates nothing.
 
+mod arity;
+
+use arity::{digits, finish_count};
 use std::{cell::RefCell, io::Write, sync::Arc};
 
 use tokio::time::Instant;
@@ -330,8 +333,10 @@ impl Caller {
 /// script or a password.
 pub struct Request {
     caller: Option<Caller>,
-    /// Where the last command begins, and its arguments so far.
+    /// Where the last command begins, its encoded count width, and its
+    /// arguments so far.
     head: usize,
+    head_digits: usize,
     arguments: usize,
     /// Where its commands may run by their names, and whether that takes a
     /// look at their arguments too.
@@ -363,6 +368,7 @@ impl Request {
         let mut request = Self {
             caller: Some(Caller::take()),
             head: 0,
+            head_digits: 1,
             arguments: 0,
             place: Place::Shared,
             look: false,
@@ -419,6 +425,7 @@ impl Request {
         let mut copy = Self {
             caller: Some(Caller::take()),
             head: self.head,
+            head_digits: self.head_digits,
             arguments: self.arguments,
             place: self.place,
             look: self.look,
@@ -504,6 +511,7 @@ impl Request {
             None => self.look = true,
         }
         self.arguments = 0;
+        self.head_digits = 1;
         self.short_get = name == "GET"
             && self
                 .caller
@@ -585,6 +593,7 @@ impl Request {
             parcel.commands = 1;
         }
         self.head = 0;
+        self.head_digits = 1;
         self.arguments = 0;
         self.push(b"GET");
         self.push(key);
@@ -605,24 +614,9 @@ impl Request {
             self.short_get = false;
             return;
         }
-        let (head, arguments) = (self.head, self.arguments);
-        let Some(parcel) = self.parcel() else {
-            return;
-        };
-        if arguments < 10 {
-            // One digit, always there.
-            parcel.bytes[head + 1] = b'0' + arguments as u8;
-        } else {
-            // Make room for the other digits.
-            let more = digits(arguments) - 1;
-            let end = parcel.bytes.len();
-            parcel.bytes.resize(end + more, 0);
-            parcel.bytes.copy_within(head + 2..end, head + 2 + more);
-            let mut rest = arguments;
-            for digit in parcel.bytes[head + 1..=head + 1 + more].iter_mut().rev() {
-                *digit = b'0' + (rest % 10) as u8;
-                rest /= 10;
-            }
+        let (head, arguments, width) = (self.head, self.arguments, self.head_digits);
+        if let Some(parcel) = self.parcel() {
+            self.head_digits = finish_count(&mut parcel.bytes, head, width, arguments);
         }
     }
 
@@ -651,13 +645,12 @@ impl Request {
         let Some(parcel) = parcel else {
             return Place::Refused;
         };
+        let arguments = self.head + HEAD + self.head_digits - 1;
         if parcel.commands == 1 {
-            // Its head is not written yet, and nothing after it needs it.
-            return place_of(Arguments(&parcel.bytes[HEAD..]));
+            return place_of(Arguments(&parcel.bytes[arguments..]));
         }
-        // The last one's count is not written yet either.
         let earlier = Values::new(&parcel.bytes[..self.head], parcel.commands - 1);
-        let mut place = place_of(Arguments(&parcel.bytes[self.head + HEAD..]));
+        let mut place = place_of(Arguments(&parcel.bytes[arguments..]));
         for command in earlier {
             if let Value::Array(words) = command {
                 let words = words.filter_map(|word| match word {
@@ -795,10 +788,6 @@ fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
         }
         _ => Place::Shared,
     }
-}
-
-fn digits(number: usize) -> usize {
-    number.checked_ilog10().unwrap_or(0) as usize + 1
 }
 
 /// `*2\r\n$3\r\nGET\r\n$<len>\r\n<key>\r\n` for a key shorter than 100 bytes.
@@ -1126,6 +1115,46 @@ mod tests {
                 [plain(&words), plain(&[b"PING"]), plain(&words)].concat()
             );
         }
+    }
+
+    #[test]
+    fn measuring_and_duplicating_a_wide_request_preserves_its_arity() {
+        let words = [
+            b"XREAD".as_slice(),
+            b"COUNT",
+            b"10",
+            b"BLOCK",
+            b"0",
+            b"STREAMS",
+            b"a",
+            b"b",
+            b"c",
+            b"0",
+            b"0",
+            b"0",
+        ];
+        let expected = plain(&words);
+        let mut request = Request::new("XREAD").args(&words[1..]);
+        assert_eq!(request.encoded_len(), expected.len());
+        assert_eq!(request.encoded_len(), expected.len());
+        assert_eq!(request.place(), Place::Leased);
+        assert_eq!(frame(request.duplicate().unwrap()), expected);
+        assert_eq!(frame(request), expected);
+    }
+
+    #[test]
+    fn a_measured_count_can_grow_and_precede_another_command() {
+        let mut request = Request::new("MGET");
+        let mut words = vec![b"MGET".as_slice()];
+        for count in [8, 1, 89, 1] {
+            words.extend(std::iter::repeat_n(b"k".as_slice(), count));
+            request = request.args(std::iter::repeat_n(b"k", count));
+            assert_eq!(request.encoded_len(), plain(&words).len());
+        }
+        assert_eq!(
+            frame(request.and("PING")),
+            [plain(&words), plain(&[b"PING"])].concat()
+        );
     }
 
     fn stream_placement(command: &str, expected: Place) {
