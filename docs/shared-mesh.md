@@ -278,3 +278,39 @@ cargo test --locked -p tunnel-connector --lib
 cargo test --locked -p tunnel-exit-node forward_command
 cargo test --locked -p tunnel-relay --test public -- --ignored --exact connect::datagrams_reach_what_the_device_allows
 ```
+
+## Library versioning
+
+The [workspace inventory](../Cargo.toml) separates supported library releases,
+compatibility dependencies, test fixtures and vendored protocol patches. All
+three crate groups have explicit package versions. Release consumers take a
+coherent set from one immutable Agent Uplink source revision and keep the
+appropriate HTTP/3 and QUIC patches at that revision. The registry publication
+setting is independent of this version policy.
+
+`mesh-redis` stays available as the Rust 1.95 RESP codec used by the
+`redis-twin` comparison and existing source consumers. It is a compatibility
+dependency. New coordinated cache and catalog integrations use
+`redis-transport` for connection management and outcome tracking.
+`mesh-test-support` provides development fixtures.
+
+Before 1.0, each library increments the patch number for backward-compatible
+changes and the minor number for an incompatible public Rust API, supported
+feature removal, incompatible dependency exposed through public types, or
+higher minimum Rust version. Starting at 1.0, use SemVer's patch, minor and
+major version meanings. Include migration instructions when a supported
+profile breaks. Wire and on-disk compatibility have their own acceptance gates.
+
+A crate that depends on a sibling declares both its local path and its supported
+version requirement. A compatible sibling patch leaves callers' versions
+unchanged unless they need the newer behavior. Changing a requirement to stop
+supporting an earlier compatible release needs a version change in the
+dependent. If the change makes that dependent's public API, supported features,
+or minimum Rust version incompatible, use its breaking increment. Update the
+affected crates and locks together when preparing the next immutable revision.
+
+Run `python3 scripts/check-mesh-versions.py` to validate package metadata and use
+Cargo's locked resolver to check requirements. The
+[version controls](../scripts/test_mesh_versions.py) exercise a one-crate patch,
+an incompatible sibling revision and its coordinated upgrade, and invalid
+metadata.

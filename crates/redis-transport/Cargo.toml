@@ -2,7 +2,7 @@
 name = "redis-transport"
 description = "Bounded RESP2 transport for Redis and Valkey: batched shared connections and leased ones"
 edition.workspace = true
-version.workspace = true
+version = "0.1.0"
 # Another program builds it with an older compiler and Tokio than ours.
 rust-version = "1.95"
 license.workspace = true

@@ -227,6 +227,10 @@ jobs:
       - name: Check independent Rust consumers
         if: runner.os == 'Linux'
         run: python3 -P scripts/check-crate-boundaries.py --compile
+      - name: Verify independent mesh versions
+        run: |
+          python3 -P scripts/check-mesh-versions.py
+          python3 -P scripts/test_mesh_versions.py
       - name: Check the opt-in MASQUE client and harness
         if: runner.os == 'Linux'
         run: |

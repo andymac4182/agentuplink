@@ -146,6 +146,20 @@ ci-only-targets = []
 # inverted constant.  See AGENTS.md and docs/tasks.md row M6-C01.
 repository-visibility = "public"
 
+[workspace.metadata.mesh-libraries]
+libraries = [
+    "mesh-cache",
+    "mesh-cache-distributed",
+    "mesh-coordination",
+    "mesh-http",
+    "mesh-transport",
+    "ninep-wire",
+    "redis-transport",
+]
+compatibility = ["mesh-redis"]
+fixtures = ["mesh-test-support"]
+protocol-patches = ["h3", "h3-quinn", "quinn-proto"]
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
