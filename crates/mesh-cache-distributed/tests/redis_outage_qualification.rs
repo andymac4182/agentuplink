@@ -39,7 +39,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
     task::{JoinHandle, JoinSet},
-    time::{Instant, timeout},
+    time::{Instant, timeout, timeout_at},
 };
 
 const CACHE_KEY: &[u8] = b"qualification/object-v1";
@@ -806,7 +806,7 @@ async fn run_owner_faults(deadline: Instant) -> Result<OutageEvidence, String> {
         joined += 1;
         let result = result.map_err(|error| format!("safe-read task failed to join: {error}"))?;
         match result {
-            Ok(reply) if reply.value() == &Value::Bulk(b"0") => succeeded += 1,
+            Ok(reply) if matches!(reply.value(), Value::Bulk(b"0")) => succeeded += 1,
             Ok(_) => all_within_deadline = false,
             Err(error) if error.sent() == Sent::No && matches!(error.kind(), Kind::Refused(_)) => {
                 queue_refused += 1;
@@ -838,7 +838,7 @@ async fn run_owner_faults(deadline: Instant) -> Result<OutageEvidence, String> {
         )
         .await;
     evidence.recovered_read =
-        matches!(recovery, Ok(ref reply) if reply.value() == &Value::Bulk(b"0"));
+        matches!(recovery, Ok(ref reply) if matches!(reply.value(), Value::Bulk(b"0")));
     evidence.recovery_elapsed_ms = recovery_started.elapsed().as_millis() as u64;
 
     let mutation_started = Instant::now();
@@ -860,7 +860,7 @@ async fn run_owner_faults(deadline: Instant) -> Result<OutageEvidence, String> {
             RetryPolicy::SafeRead,
         )
         .await;
-    evidence.recovered_counter = matches!(counter, Ok(ref reply) if reply.value() == &Value::Bulk(b"1"))
+    evidence.recovered_counter = matches!(counter, Ok(ref reply) if matches!(reply.value(), Value::Bulk(b"1")))
         && state.value.load(Ordering::SeqCst) == 1;
     evidence.mutation_recovery_ms = mutation_recovery_started.elapsed().as_millis() as u64;
 
