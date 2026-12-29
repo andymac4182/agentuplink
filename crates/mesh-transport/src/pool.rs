@@ -527,13 +527,16 @@ impl<A: PoolAdapter> Pool<A> {
 
     /// End a dial turn with the link it made.
     ///
+    /// The pool checks admission again before installing the dialed link.
+    /// It closes a refused link, and this caller joins its tasks.
+    ///
     /// A dial that finishes after [`Self::shutdown`] began is not pooled: the
     /// pool closes it, this joins its tasks as shutdown joins the others, and
     /// the caller gets the same `Cancelled` a dial interrupted by shutdown
     /// gets. Its permit is released with it.
     async fn finish(
         &self,
-        turn: DialTurn<A::Link>,
+        turn: DialTurn<A>,
         link: Arc<A::Link>,
     ) -> Result<Handle<A::Link>, PoolError> {
         // Held before the link is pooled, so it is never pooled without its

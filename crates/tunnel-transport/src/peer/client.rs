@@ -237,7 +237,7 @@ impl PeerClient {
             key: destination.into_key(self.policy),
             any_link: spread,
             admission: PeerAdmission {
-                pins: current_pins,
+                pin_provider: self.pin_provider.clone(),
                 local_identity: self.local_identity.clone(),
             },
             deadline,
@@ -246,6 +246,18 @@ impl PeerClient {
             .pool()
             .checkout(request, |dial| self.dial_in_turn(dial))
             .await?;
+        if let Err(error) = self.pin_provider.snapshot().verify(&handle.link().identity) {
+            // The pool's dial turn can finish after the per-carrier handshake
+            // check. Remove every connection refused by the latest revision
+            // before returning, so the old dial cannot seed later checkouts.
+            self.pool()
+                .close_refused(PeerAdmission {
+                    pin_provider: self.pin_provider.clone(),
+                    local_identity: None,
+                })
+                .await?;
+            return Err(map_probe_error(error));
+        }
         if try_better {
             self.try_earlier_carriers(handle.link());
         }
@@ -755,7 +767,7 @@ impl PeerClient {
     /// callers an explicit joined cleanup point after publishing a snapshot.
     pub async fn refresh_pins(&self) -> Result<usize, PeerTransportError> {
         let current = PeerAdmission {
-            pins: self.pin_provider.snapshot(),
+            pin_provider: self.pin_provider.clone(),
             local_identity: None,
         };
         self.pool().close_refused(current).await

@@ -22,7 +22,7 @@ use rcgen::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
-    sync::{Notify, watch},
+    sync::{Notify, oneshot, watch},
     task::JoinHandle,
     time::{Instant, sleep, timeout},
 };
@@ -390,6 +390,124 @@ async fn exchange(
     // An error of either ends the other, which could otherwise wait for it.
     let ((), received) = tokio::try_join!(sending, receiving)?;
     Ok(received)
+}
+
+/// A TCP proxy that holds the first TLS ClientHello until the test publishes
+/// a new pin revision. The bytes remain in the socket receive buffer, so the
+/// production H2 adapter completes the same handshake after release.
+struct HeldClientHello {
+    address: SocketAddr,
+    started: oneshot::Receiver<()>,
+    release: Option<oneshot::Sender<()>>,
+    task: JoinHandle<TestResult>,
+}
+
+impl HeldClientHello {
+    async fn start(server: SocketAddr) -> TestResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (started_tx, started) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let (mut near, _) = listener.accept().await?;
+            let mut far = TcpStream::connect(server).await?;
+            let mut first = [0_u8; 1];
+            let seen = timeout(PATIENCE, near.peek(&mut first)).await??;
+            if seen == 0 {
+                return Err(std::io::Error::other("client closed before TLS").into());
+            }
+            let _ = started_tx.send(());
+            released.await?;
+            tokio::io::copy_bidirectional(&mut near, &mut far).await?;
+            Ok(())
+        });
+        Ok(Self {
+            address,
+            started,
+            release: Some(release),
+            task,
+        })
+    }
+
+    async fn wait_for_client_hello(&mut self) -> TestResult {
+        timeout(PATIENCE, &mut self.started).await??;
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
+
+    async fn finish(mut self) -> TestResult {
+        self.release();
+        timeout(PATIENCE, self.task).await???;
+        Ok(())
+    }
+}
+
+/// A QUIC listener that pauses between receiving the first Initial packet and
+/// accepting it, keeping the client's TLS handshake in flight across a pin
+/// publication.
+struct HeldQuicHandshake {
+    address: SocketAddr,
+    started: oneshot::Receiver<()>,
+    release: Option<oneshot::Sender<()>>,
+    task: JoinHandle<TestResult>,
+}
+
+impl HeldQuicHandshake {
+    fn start(pki: &Pki, leaf: &Leaf, limits: &PeerTransportLimits) -> TestResult<Self> {
+        let identity = pki.identity(leaf);
+        let mut config = identity.quinn_server_config(pki.ca.pem().as_bytes())?;
+        limits.apply_to_server_config(&mut config)?;
+        let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse()?)?;
+        let address = endpoint.local_addr()?;
+        let (started_tx, started) = oneshot::channel();
+        let (release, released) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let incoming = endpoint
+                .accept()
+                .await
+                .ok_or_else(|| std::io::Error::other("endpoint closed before handshake"))?;
+            let _ = started_tx.send(());
+            released.await?;
+            match incoming.accept()?.await {
+                Ok(connection) => {
+                    connection.closed().await;
+                }
+                Err(quinn::ConnectionError::ConnectionClosed(close))
+                    if close.error_code == quinn::TransportErrorCode::APPLICATION_ERROR => {}
+                Err(error) => return Err(error.into()),
+            }
+            endpoint.close(quinn::VarInt::from_u32(0), b"test complete");
+            Ok(())
+        });
+        Ok(Self {
+            address,
+            started,
+            release: Some(release),
+            task,
+        })
+    }
+
+    async fn wait_for_initial(&mut self) -> TestResult {
+        timeout(PATIENCE, &mut self.started).await??;
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        if let Some(release) = self.release.take() {
+            let _ = release.send(());
+        }
+    }
+
+    async fn finish(mut self) -> TestResult {
+        self.release();
+        timeout(PATIENCE, self.task).await???;
+        Ok(())
+    }
 }
 
 /// A TCP forwarder that keeps what passed and can go silent.
@@ -860,6 +978,241 @@ async fn withdrawing_a_key_ends_its_streams_at_once() -> TestResult {
             server.stop().await?;
         }
     }
+    Ok(())
+}
+
+async fn open_active(
+    client: &PeerClient,
+    address: SocketAddr,
+) -> Result<PeerClientStream, PeerTransportError> {
+    let mut stream = client
+        .open(PeerDestination::new(address, SERVER_NAME), post("/echo"))
+        .await?;
+    stream.recv_response().await?;
+    Ok(stream)
+}
+
+async fn finish_active_echo(
+    mut stream: PeerClientStream,
+    body: &'static [u8],
+) -> Result<Vec<u8>, PeerTransportError> {
+    stream.send_chunk(Bytes::from_static(body)).await?;
+    stream.finish().await?;
+    let mut answer = Vec::new();
+    while let Some(chunk) = stream.recv_chunk().await? {
+        answer.extend_from_slice(chunk.as_bytes());
+    }
+    Ok(answer)
+}
+
+async fn server_pin_revocation_keeps_an_unrelated_peer(
+    pki: &Pki,
+    a: &Leaf,
+    b: &Leaf,
+    c: &Leaf,
+    carrier: PeerCarrier,
+) -> TestResult {
+    let limits = PeerTransportLimits::default();
+    let server = Server::start(pki, b, pins(&[a, c]), limits.clone(), &TCP).await?;
+    let (revoked, _) = client(pki, a, pins(&[b]), limits.clone(), carrier)?;
+    let (healthy, _) = client(pki, c, pins(&[b]), limits.clone(), carrier)?;
+    let destination = server.address(carrier);
+    let mut revoked_stream = open_active(&revoked, destination).await?;
+    let healthy_stream = open_active(&healthy, destination).await?;
+    let healthy_incarnation = healthy
+        .connect(PeerDestination::new(destination, SERVER_NAME))
+        .await?
+        .incarnation();
+
+    server.pins.replace([c.pin])?;
+    let ended = timeout(Duration::from_secs(2), revoked_stream.recv_chunk()).await?;
+    assert!(ended.is_err(), "revoked peer still reads over {carrier}");
+    assert_eq!(
+        finish_active_echo(healthy_stream, b"survivor").await?,
+        b"survivor".to_vec(),
+        "the unrelated active peer must finish over {carrier}"
+    );
+    assert_eq!(
+        healthy
+            .connect(PeerDestination::new(destination, SERVER_NAME))
+            .await?
+            .incarnation(),
+        healthy_incarnation,
+        "the healthy peer must keep its pooled connection over {carrier}"
+    );
+    assert_eq!(
+        exchange(&healthy, destination, "/echo", b"still-live").await?,
+        b"still-live"
+    );
+    let refused = timeout(Duration::from_secs(2), async {
+        let mut stream = revoked
+            .open(
+                PeerDestination::new(destination, SERVER_NAME),
+                post("/echo"),
+            )
+            .await?;
+        stream.recv_response().await
+    })
+    .await?;
+    assert!(
+        refused.is_err(),
+        "revoked peer opened a new {carrier} stream"
+    );
+    server.stop().await
+}
+
+async fn client_pin_revocation_keeps_an_unrelated_peer(
+    pki: &Pki,
+    a: &Leaf,
+    b: &Leaf,
+    c: &Leaf,
+    carrier: PeerCarrier,
+) -> TestResult {
+    let limits = PeerTransportLimits::default();
+    let server_b = Server::start(pki, b, pins(&[a]), limits.clone(), &TCP).await?;
+    let server_c = Server::start(pki, c, pins(&[a]), limits.clone(), &TCP).await?;
+    let approved = pins(&[b, c]);
+    let (client, _) = client(pki, a, approved.clone(), limits, carrier)?;
+    let destination_b = server_b.address(carrier);
+    let destination_c = server_c.address(carrier);
+    let mut revoked_stream = open_active(&client, destination_b).await?;
+    let healthy_stream = open_active(&client, destination_c).await?;
+    let healthy_incarnation = client
+        .connect(PeerDestination::new(destination_c, SERVER_NAME))
+        .await?
+        .incarnation();
+
+    approved.replace([c.pin])?;
+    let ended = timeout(Duration::from_secs(2), revoked_stream.recv_chunk()).await?;
+    assert!(
+        ended.is_err(),
+        "withdrawn remote peer still reads over {carrier}"
+    );
+    assert_eq!(
+        finish_active_echo(healthy_stream, b"survivor").await?,
+        b"survivor".to_vec(),
+        "the unrelated active peer must finish over {carrier}"
+    );
+    assert_eq!(
+        client
+            .connect(PeerDestination::new(destination_c, SERVER_NAME))
+            .await?
+            .incarnation(),
+        healthy_incarnation,
+        "the healthy remote must keep its pooled connection over {carrier}"
+    );
+    assert_eq!(
+        exchange(&client, destination_c, "/echo", b"still-live").await?,
+        b"still-live"
+    );
+    let refused = timeout(Duration::from_secs(2), async {
+        let mut stream = client
+            .open(
+                PeerDestination::new(destination_b, SERVER_NAME),
+                post("/echo"),
+            )
+            .await?;
+        stream.recv_response().await
+    })
+    .await?;
+    assert!(
+        refused.is_err(),
+        "withdrawn remote peer opened a new {carrier} stream"
+    );
+    server_b.stop().await?;
+    server_c.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn active_pin_revocation_keeps_unrelated_peers_usable_on_both_carriers() -> TestResult {
+    let pki = Pki::new();
+    let (a, b, c) = (
+        pki.relay("relay-a"),
+        pki.relay("relay-b"),
+        pki.relay("relay-c"),
+    );
+    for carrier in [PeerCarrier::Http2, PeerCarrier::Http3] {
+        server_pin_revocation_keeps_an_unrelated_peer(&pki, &a, &b, &c, carrier).await?;
+        client_pin_revocation_keeps_an_unrelated_peer(&pki, &a, &b, &c, carrier).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h2_handshake_started_before_pin_replacement_is_revalidated() -> TestResult {
+    let pki = Pki::new();
+    let (a, b, c) = (
+        pki.relay("relay-a"),
+        pki.relay("relay-b"),
+        pki.relay("relay-c"),
+    );
+    let limits = PeerTransportLimits::default();
+    let server =
+        Server::start(&pki, &b, pins(&[&a]), limits.clone(), &[PeerCarrier::Http2]).await?;
+    let mut gate = HeldClientHello::start(server.tcp).await?;
+    let approved = pins(&[&b]);
+    let (client, _) = client(&pki, &a, approved.clone(), limits, PeerCarrier::Http2)?;
+    let destination = PeerDestination::new(gate.address, SERVER_NAME);
+    let in_flight = {
+        let client = client.clone();
+        let destination = destination.clone();
+        tokio::spawn(async move { client.connect(destination).await })
+    };
+
+    gate.wait_for_client_hello().await?;
+    approved.replace([c.pin])?;
+    gate.release();
+    let result = timeout(PATIENCE, in_flight).await??;
+    assert!(result.is_err(), "the old H2 peer pin must not be admitted");
+    let error = result.err().expect("checked above");
+    assert!(
+        matches!(&error, PeerTransportError::Authentication(_)),
+        "{error}"
+    );
+    assert!(!error.to_string().contains(b.chain.as_str()));
+    assert!(!error.to_string().contains(b.key.as_str()));
+    assert!(client.pool_stats_for(&destination).await.is_none());
+
+    gate.finish().await?;
+    client.shutdown().await?;
+    server.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h3_handshake_started_before_pin_replacement_is_revalidated() -> TestResult {
+    let pki = Pki::new();
+    let (a, b, c) = (
+        pki.relay("relay-a"),
+        pki.relay("relay-b"),
+        pki.relay("relay-c"),
+    );
+    let limits = PeerTransportLimits::default();
+    let mut gate = HeldQuicHandshake::start(&pki, &b, &limits)?;
+    let approved = pins(&[&b]);
+    let (client, _) = client(&pki, &a, approved.clone(), limits, PeerCarrier::Http3)?;
+    let destination = PeerDestination::new(gate.address, SERVER_NAME);
+    let in_flight = {
+        let client = client.clone();
+        let destination = destination.clone();
+        tokio::spawn(async move { client.connect(destination).await })
+    };
+
+    gate.wait_for_initial().await?;
+    approved.replace([c.pin])?;
+    gate.release();
+    let result = timeout(PATIENCE, in_flight).await??;
+    assert!(result.is_err(), "the old H3 peer pin must not be admitted");
+    let error = result.err().expect("checked above");
+    assert!(
+        matches!(&error, PeerTransportError::Authentication(_)),
+        "{error}"
+    );
+    assert!(!error.to_string().contains(b.chain.as_str()));
+    assert!(!error.to_string().contains(b.key.as_str()));
+    assert!(client.pool_stats_for(&destination).await.is_none());
+
+    gate.finish().await?;
+    client.shutdown().await?;
     Ok(())
 }
 

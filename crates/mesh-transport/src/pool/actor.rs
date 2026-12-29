@@ -96,7 +96,7 @@ pub(super) enum Decision<A: PoolAdapter> {
     /// The pooled link is usable as it is.
     Reuse(Checkout<A::Link>),
     /// The caller holds the link's dial turn.
-    Dial(DialTurn<A::Link>, Granted<A>),
+    Dial(DialTurn<A>, Granted<A>),
 }
 
 /// What the holder of a dial turn needs to know.
@@ -119,25 +119,30 @@ pub(super) struct Granted<A: PoolAdapter> {
 /// -- a failed dial, an expired deadline, a cancelled caller -- ends it as
 /// well: the pool's task observes either without the holder awaiting
 /// anything, so a turn is released from synchronous code and from `Drop`.
-pub(super) struct DialTurn<L> {
-    outcome: oneshot::Sender<DialOutcome<L>>,
+pub(super) struct DialTurn<A: PoolAdapter> {
+    outcome: oneshot::Sender<DialOutcome<A>>,
+    admission: A::Admission,
 }
 
-impl<L> DialTurn<L> {
-    /// Hand the dialed link to the pool. The receiver resolves with whether
-    /// the pool kept it: `false` once the pool has begun shutting down or the
-    /// link has ended, in which case the pool closed it and the caller joins
-    /// it. It resolves with an error only when the pool's task is gone.
-    pub(super) fn connected(self, link: Arc<L>) -> oneshot::Receiver<bool> {
+impl<A: PoolAdapter> DialTurn<A> {
+    /// Hand the dialed link and its admission policy to the pool. The
+    /// receiver reports whether the pool kept it. On a refusal the pool
+    /// closes the link and the caller joins it.
+    pub(super) fn connected(self, link: Arc<A::Link>) -> oneshot::Receiver<bool> {
         let (pooled, answer) = oneshot::channel();
-        let _ = self.outcome.send(DialOutcome { link, pooled });
+        let _ = self.outcome.send(DialOutcome {
+            link,
+            admission: self.admission,
+            pooled,
+        });
         answer
     }
 }
 
 /// What a successful dial turn hands back to the pool.
-struct DialOutcome<L> {
-    link: Arc<L>,
+struct DialOutcome<A: PoolAdapter> {
+    link: Arc<A::Link>,
+    admission: A::Admission,
     /// Told whether the pool kept the link.
     pooled: oneshot::Sender<bool>,
 }
@@ -212,7 +217,7 @@ enum DialSlot<A: PoolAdapter> {
     /// arrive meanwhile wait, in arrival order; there is one entry for each
     /// suspended caller.
     Dialing {
-        outcome: oneshot::Receiver<DialOutcome<A::Link>>,
+        outcome: oneshot::Receiver<DialOutcome<A>>,
         waiters: VecDeque<Waiter<A>>,
         changed: Option<Arc<DialChanged>>,
     },
@@ -300,7 +305,7 @@ enum Served<A: PoolAdapter> {
     /// The pooled link was usable.
     Reused,
     /// The caller was given the dial turn.
-    TurnGranted(oneshot::Receiver<DialOutcome<A::Link>>),
+    TurnGranted(oneshot::Receiver<DialOutcome<A>>),
     /// The pool decided to dial but the caller had stopped waiting.
     TurnAbandoned,
 }
@@ -773,7 +778,7 @@ impl<A: PoolAdapter> PoolTask<A> {
     /// dropped. It is closed here instead and its dialer, told so, joins it.
     /// One that ended before it got here is not pooled either, nor remembered
     /// as a carrier that works.
-    fn finish_turn(&mut self, key: AdapterKey<A>, outcome: Option<DialOutcome<A::Link>>) {
+    fn finish_turn(&mut self, key: AdapterKey<A>, outcome: Option<DialOutcome<A>>) {
         let waiters = match self.dials.remove(&key) {
             Some(DialSlot::Dialing { waiters, .. }) => {
                 self.active_dials -= 1;
@@ -782,8 +787,13 @@ impl<A: PoolAdapter> PoolTask<A> {
             Some(DialSlot::Idle) | None => VecDeque::new(),
         };
         let mut connected = false;
-        if let Some(DialOutcome { link, pooled }) = outcome {
-            if self.cancel.is_cancelled() || has_ended(&*link) {
+        if let Some(DialOutcome {
+            link,
+            admission,
+            pooled,
+        }) = outcome
+        {
+            if self.cancel.is_cancelled() || has_ended(&*link) || !admission.admits(&link) {
                 link.close();
             } else {
                 self.adapter.connected(&key, &link);
@@ -833,7 +843,7 @@ impl<A: PoolAdapter> PoolTask<A> {
     fn start_turn(
         &mut self,
         key: AdapterKey<A>,
-        outcome: oneshot::Receiver<DialOutcome<A::Link>>,
+        outcome: oneshot::Receiver<DialOutcome<A>>,
         waiters: VecDeque<Waiter<A>>,
     ) {
         let slot = DialSlot::Dialing {
@@ -917,7 +927,8 @@ impl<A: PoolAdapter> PoolTask<A> {
             begin_with: self.adapter.begin_with(key),
             peer_closes,
         };
-        match reply.send(Ok(Decision::Dial(DialTurn { outcome }, granted))) {
+        let turn = DialTurn { outcome, admission };
+        match reply.send(Ok(Decision::Dial(turn, granted))) {
             Ok(()) => Served::TurnGranted(turn_ended),
             Err(_) => Served::TurnAbandoned,
         }
@@ -1042,7 +1053,7 @@ impl<A: PoolAdapter> PoolTask<A> {
 
     /// Resolve when a dial turn ends, with its key and what it dialed (`None`
     /// when the turn was dropped). Pending while no turn is out.
-    async fn turn_ended(&mut self) -> (AdapterKey<A>, Option<DialOutcome<A::Link>>) {
+    async fn turn_ended(&mut self) -> (AdapterKey<A>, Option<DialOutcome<A>>) {
         std::future::poll_fn(|context| {
             // The command arm can start a dial. The actor then creates a
             // fresh turn_ended future before polling the next command.

@@ -17,8 +17,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    CAPACITY_RELEASE_GRACE, ClientConnection, PeerDestination, PeerPinSnapshot, PeerTransportError,
-    PeerTransportLimits, VerifyPinSnapshot, choice::Choices,
+    CAPACITY_RELEASE_GRACE, ClientConnection, PeerDestination, PeerTransportError,
+    PeerTransportLimits, SharedPeerPins, VerifyPinSnapshot, choice::Choices,
 };
 
 /// One client's connections. Started by the first asynchronous use of the
@@ -123,16 +123,20 @@ impl From<PoolError> for PeerTransportError {
     }
 }
 
-/// What a caller trusts: its pin snapshot, taken when its checkout began, and
-/// the local identity to present.
+/// What a caller trusts when the pool decides whether a connection can be
+/// checked out. Pin membership is read at each decision so a dial that began
+/// under an earlier revision cannot be admitted after a replacement.
 pub(super) struct PeerAdmission {
-    pub(super) pins: PeerPinSnapshot,
+    pub(super) pin_provider: SharedPeerPins,
     pub(super) local_identity: Option<Arc<crate::RotatingPeerIdentity>>,
 }
 
 impl Admission<ClientConnection> for PeerAdmission {
     fn admits(&self, connection: &ClientConnection) -> bool {
-        self.pins.verify(&connection.identity).is_ok()
+        self.pin_provider
+            .snapshot()
+            .verify(&connection.identity)
+            .is_ok()
     }
 
     fn epoch(&self) -> u64 {

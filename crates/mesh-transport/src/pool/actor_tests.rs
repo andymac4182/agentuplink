@@ -4,7 +4,7 @@
 use tokio::time::timeout;
 
 use super::*;
-use crate::pool::tests::{Fake, FakeAdapter, FakeLink, Key, key, limits};
+use crate::pool::tests::{Fake, FakeAdapter, Key, key, limits};
 
 type Task = PoolTask<FakeAdapter>;
 
@@ -90,7 +90,7 @@ fn checkout(
 /// The dial turn a checkout was answered with, when it was.
 fn granted_turn(
     answer: &mut oneshot::Receiver<Result<Decision<FakeAdapter>, PoolError>>,
-) -> Option<DialTurn<FakeLink>> {
+) -> Option<DialTurn<FakeAdapter>> {
     match answer.try_recv() {
         Ok(Ok(Decision::Dial(turn, Granted { previous, .. }))) => {
             assert!(previous.is_none());

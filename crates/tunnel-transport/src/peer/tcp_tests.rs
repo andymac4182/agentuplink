@@ -252,12 +252,110 @@ async fn check_queued_h2_goaway() {
     }
 }
 
+fn test_pool_link(
+    dial: mesh_transport::pool::Dial<super::super::choice::Choices>,
+    incarnation: u64,
+    identity: TlsIdentity,
+    pins: SharedPeerPins,
+    sender: shared_h2::Client,
+    limits: &PeerTransportLimits,
+) -> Arc<super::super::ClientConnection> {
+    use super::super::{ClientConnection, PeerLink, RequestSender};
+    use mesh_transport::pool::LinkUsage;
+
+    Arc::new(ClientConnection {
+        incarnation,
+        destination: PeerDestination::from_key(dial.key),
+        identity,
+        pin_provider: pins,
+        connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
+        sender: RequestSender::Http2 { sender },
+        tasks: Default::default(),
+        usage: LinkUsage::new(limits.max_streams_per_connection),
+        connection_bytes: Arc::default(),
+        limits: limits.clone(),
+        cancel: CancellationToken::new(),
+        phase: Arc::default(),
+        last_look: LastLook::default(),
+        local_generation: 0,
+        carrier: 0,
+        runs_over: PeerCarrier::Http2,
+        _connection_permit: dial.permit,
+    })
+}
+
+#[tokio::test]
+async fn pin_replacement_before_pool_admission_refuses_the_completed_dial() {
+    use super::super::{PeerAdmission, PeerPolicyId, choice};
+    use mesh_transport::pool::{Pool, Request};
+    use tokio::sync::{Semaphore, oneshot};
+
+    let limits = PeerTransportLimits {
+        max_connections: 1,
+        max_destinations: 1,
+        ..PeerTransportLimits::default()
+    };
+    let capacity = Arc::new(Semaphore::new(1));
+    let pool = Pool::start(
+        limits.pool(),
+        capacity.clone(),
+        CancellationToken::new(),
+        choice::Choices::new(&[choice::Dialer::Quic], &limits),
+    )
+    .unwrap();
+    let (identity, pins) = peer();
+    let (replacement, _) = peer();
+    let key = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test")
+        .into_key(PeerPolicyId::unique());
+    let (stream, _other) = tokio::io::duplex(4096);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let handshake = shared_h2::client_handshake(
+        stream,
+        test_peer_identity(),
+        shared_http2_limits(&limits),
+        deadline,
+    )
+    .await
+    .unwrap();
+    let request = Request {
+        key: key.clone(),
+        any_link: false,
+        admission: PeerAdmission {
+            pin_provider: pins.clone(),
+            local_identity: None,
+        },
+        deadline,
+    };
+    let (started, dial_ready) = oneshot::channel();
+    let (release, released) = oneshot::channel();
+    let dial = |dial| async {
+        let link = test_pool_link(dial, 1, identity, pins.clone(), handshake.client, &limits);
+        started.send(()).unwrap();
+        released.await.unwrap();
+        Ok::<_, PeerTransportError>(link)
+    };
+    let replace = async {
+        dial_ready.await.unwrap();
+        pins.replace([replacement.spki_sha256()]).unwrap();
+        release.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(pool.checkout(request, dial), replace);
+    assert!(
+        result.is_err(),
+        "the pool admitted a link using a superseded pin"
+    );
+    assert!(
+        pool.get(key).await.is_none(),
+        "the refused link entered the pool"
+    );
+    pool.shutdown().await.unwrap();
+    assert_eq!(capacity.available_permits(), 1);
+}
+
 #[tokio::test]
 async fn dial_pool_checks_silence_on_the_requested_link_after_primary_lookup() {
-    use super::super::{
-        ClientConnection, PeerAdmission, PeerLink, PeerPolicyId, RequestSender, choice,
-    };
-    use mesh_transport::pool::{LinkUsage, Pool, Request};
+    use super::super::{PeerAdmission, PeerPolicyId, choice};
+    use mesh_transport::pool::{Pool, Request};
     use tokio::sync::Semaphore;
 
     let limits = PeerTransportLimits {
@@ -291,35 +389,22 @@ async fn dial_pool_checks_silence_on_the_requested_link_after_primary_lookup() {
         key: primary.clone().on_link(link).into_key(policy),
         any_link,
         admission: PeerAdmission {
-            pins: pins.snapshot(),
+            pin_provider: pins.clone(),
             local_identity: None,
         },
         deadline: Instant::now() + Duration::from_secs(5),
     };
     let mut pooled = Vec::new();
     for link in 0..2 {
-        let dial = |dial: mesh_transport::pool::Dial<choice::Choices>| {
-            let connection = Arc::new(ClientConnection {
-                incarnation: 1 + link as u64,
-                destination: PeerDestination::from_key(dial.key),
-                identity: identity.clone(),
-                pin_provider: pins.clone(),
-                connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
-                sender: RequestSender::Http2 {
-                    sender: sender.clone(),
-                },
-                tasks: Default::default(),
-                usage: LinkUsage::new(limits.max_streams_per_connection),
-                connection_bytes: Arc::default(),
-                limits: limits.clone(),
-                cancel: CancellationToken::new(),
-                phase: Arc::default(),
-                last_look: LastLook::default(),
-                local_generation: 0,
-                carrier: 0,
-                runs_over: PeerCarrier::Http2,
-                _connection_permit: dial.permit,
-            });
+        let dial = |dial| {
+            let connection = test_pool_link(
+                dial,
+                1 + link as u64,
+                identity.clone(),
+                pins.clone(),
+                sender.clone(),
+                &limits,
+            );
             async move { Ok::<_, PeerTransportError>(connection) }
         };
         let made = pool.checkout(request(link, false), dial).await.unwrap();

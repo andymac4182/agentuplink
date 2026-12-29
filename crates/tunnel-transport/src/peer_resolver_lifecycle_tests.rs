@@ -755,7 +755,7 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
         key: destination.clone().into_key(client.policy),
         any_link: false,
         admission: PeerAdmission {
-            pins: client.pin_provider.snapshot(),
+            pin_provider: client.pin_provider.clone(),
             local_identity: None,
         },
         deadline: Instant::now() + BOUND,
