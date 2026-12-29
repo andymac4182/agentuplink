@@ -123,8 +123,9 @@ The repository task tracker records local follow-ups and proof coverage.
   advertises it when the export enables it.
 
 - [#8](https://github.com/andymac4182/agentuplink/issues/8) passed the
-  local ACP real-path and three-relay rotation scenarios at `bb30c8c0`.
-  The process-based relay rekey gate also passed. Platform process-tree
+  local ACP real-path and three-relay rotation scenarios at `28e191d9`.
+  The process-based relay rekey gate passed on the earlier `bb30c8c0`
+  baseline. Platform process-tree
   cleanup evidence and the joined rerun on the current revision remain
   pending.
 - [#341](https://github.com/andymac4182/agentuplink/issues/341) shares the
