@@ -106,8 +106,9 @@ diskless capability negotiation is sent for PSYNC. The PSYNC path needs a
 server that accepts REPLCONF capabilities; Redis 2.8-only PSYNC without
 REPLCONF is unsupported. No version fallback is attempted if REPLCONF or
 PSYNC is refused. No `REPLCONF listening-port` is sent because this outbound
-stream reader has no replica listener to announce. Only synthetic duplex wires
-are used by the new tests.
+stream reader has no replica listener to announce. Synthetic duplex tests cover response framing and cancellation. A separate
+supervised Redis 8.10.3 fixture verifies fixed SYNC, fixed PSYNC and diskless
+PSYNC snapshots.
 
 Protocol references: [Redis replication](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/),
 [`PSYNC`](https://redis.io/docs/latest/commands/psync/),
