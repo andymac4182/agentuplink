@@ -812,7 +812,7 @@ independent Rust 1.95 consumer under
 It drives the shared HTTP/2 and HTTP/3 adapters directly over synthetic
 mutual-TLS loopback peers. Each protocol case holds a predecessor request,
 crosses an approved overlap with an in-flight successor dial, completes that
-request on the successor, then withdraws the predecessor. Warm and fresh
+request on the successor, then withdraws the predecessor. Warm, resumed and fresh
 predecessor access and a dial completed after withdrawal must fail before an
 HTTP request is dispatched. The case also checks empty and unrelated pin
 scopes and keeps a separate control peer live.
@@ -823,9 +823,9 @@ path already covered for [#339](https://github.com/andymac4182/agentuplink/issue
 or [#342](https://github.com/andymac4182/agentuplink/issues/342). The pins
 are synthetic leaf-DER values supplied to the generic shared pin publisher;
 the fixture does not implement production SPKI derivation, membership or
-authorization. Session-ticket resumption is also outside this case. Every
-connection uses a fresh client TLS configuration and HTTP/3 endpoint, so the
-withdrawal paths exercised are warm connection reuse and a fresh handshake.
+authorization. For both carriers, one server-side certificate-signing selection
+distinguishes a full handshake from a completed session-ticket resumption.
+The fixture requires a second full handshake with a fresh client as a control.
 
 Reproduce both protocol cases with:
 
@@ -835,8 +835,6 @@ cargo +1.95.0 run --locked \
   --revision "$(git rev-parse HEAD)" --protocol both
 ```
 
-At the source checkpoint based on the exact pushed carrier acceptance commit
-`40adee3320d33e836357e9d030e53e53142954cb`, Rust formatting and Cargo metadata
-checks passed. The executable was not built or run; live HTTP/2 and HTTP/3
-qualification, strict Clippy, full workspace checks and M7 acceptance reruns
-remain with the root verifier.
+Rust 1.95.0 strict Clippy passed and ten consecutive runs passed both
+carriers, with 200 checks in total. See the
+[fixture evidence](../tests/peer-identity-rotation/README.md).

@@ -35,13 +35,20 @@ checks empty and unrelated trust scopes, and sends through an unaffected
 control peer. The server-side request counts must remain unchanged for every
 refused path.
 
-This is a transport qualification, not a second relay integration test. It
-does not use Redis, relay state, the production peer pool or the application
-path already qualified for #339 and #342. It covers warm connection reuse and
-a fresh handshake; TLS 1.3 ticket resumption is not asserted. Each dial builds
-a fresh client TLS configuration and HTTP/3 endpoint, so the run has no
-session-ticket reuse. The JSONL evidence records that limitation explicitly.
+Each protocol also reconnects with the original client and server TLS session
+stores after withdrawal. The initial handshake selects one server
+CertificateVerify signer. The completed resumed handshake retains the
+predecessor's authenticated identity and performs no second signer selection.
+A fresh client configuration then completes a full handshake and increments
+the same counter. Both requests are refused against the withdrawal snapshot
+before dispatch. The adapter wrappers disable early data.
 
-Source and static metadata checks were completed for this implementation.
-Cargo execution on Rust 1.95, live H2/H3 results, strict Clippy, and the full
-relay acceptance reruns remain pending for the root verifier.
+At `c12119dd964a1535dfea7ba37fe4fc9195165d7a`, Rust 1.95.0 strict
+Clippy passed and ten consecutive runs each passed both protocol scenarios.
+Each scenario recorded ten checks, including exactly one admitted request
+for each of the predecessor, successor, and control identities and zero
+requests on refused paths. The independently locked fixture uses the same
+three vendored HTTP/3 patches as the application. This scenario exercises
+shared adapters and synthetic pin scopes. The relay's production pool,
+SPKI extraction, membership and authorization have separate #339 and #342
+qualification evidence.
