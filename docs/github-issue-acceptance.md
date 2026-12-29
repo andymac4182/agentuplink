@@ -5,7 +5,7 @@ owns its acceptance criteria. Record the verified revision, command or
 hosted run, and any remaining criteria on the issue before closing it.
 The repository task tracker records local follow-ups and proof coverage.
 
-The 2026-12-30 GitHub inventory has 46 open issues after #365, #366 and #367 closed. The links
+The 2026-12-30 GitHub inventory has 45 open issues after #363, #365, #366 and #367 closed. The links
 below preserve the original baseline and its completed issues. Follow the
 recorded closure receipts and [the current GitHub issue list](https://github.com/andymac4182/agentuplink/issues?q=is%3Aissue%20is%3Aopen)
 for the live backlog.
@@ -106,6 +106,12 @@ for the live backlog.
 - [#389 Qualify shared peer transport in an HTTP/2-only gateway](https://github.com/andymac4182/agentuplink/issues/389)
 
 ## Verified closures
+
+- [#363](https://github.com/andymac4182/agentuplink/issues/363#issuecomment-8193689812)
+  The joined corruption fixture verified trusted-length and digest checking,
+  peer fallback without origin traffic, replacement-safe cleanup, valid-only
+  publication and recovery after disk reopen. The tested source is
+  `5e6eadce` and the evidence is on main at `6186da1f`.
 
 - [#367](https://github.com/andymac4182/agentuplink/issues/367#issuecomment-8192977858)
   The replica maintenance worker registers the exact committed version and

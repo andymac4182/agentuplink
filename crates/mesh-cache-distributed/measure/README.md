@@ -238,7 +238,7 @@ range and the paired candidate-minus-baseline delta and percent change. It
 does not apply a performance threshold. Establish a separate calibration for
 each host, architecture, compiler and build profile before introducing a
 budget; do not copy allocation results or historical CPU results into this
-record. No shared CPU measurement or calibrated CPU budget is recorded yet.
+record. The matched measurement below records a calibration candidate for this host and profile.
 
 On non-macOS targets the same synthetic operations are verified and reported,
 but every CPU evidence object has `cpu_status=unsupported`, an explicit
@@ -263,3 +263,34 @@ cargo +1.95.0 test --release --locked --features cpu \
 
 python3 -I -B crates/mesh-cache-distributed/measure/tests/test_compare_shared_cpu.py
 ```
+
+
+### Matched macOS arm64 measurement
+
+On macOS arm64 with Rust 1.95.0 release code and CPU instrumentation only,
+two rounds used opposite variant orders. Each round comprised five repeats
+of 16,384 verified operations per case after 256 warmup operations. The
+baseline production source was `cf533f98`. Its measurement overlay
+(`2024bb40`, local witness) used the identical benchmark sources from
+candidate `42d61a62`: the measure directory,
+`mesh-test-support/src/measurement.rs`, and `redis-twin/measure/src/meter.rs`.
+Both rounds used one host with the same workload bounds and compared every
+record with the profile checker.
+
+These are retired instructions per verified operation. Values are the median
+and min–max range over ten repeats per revision.
+
+| Workload | Baseline median (range) | Candidate median (range) |
+| --- | ---: | ---: |
+| Warm cache hit, 64 B | 579.36 (579.35–580.47) | 579.36 (579.36–587.33) |
+| Warm cache hit, 16 KiB | 579.36 (579.35–579.68) | 579.36 (579.35–581.11) |
+| Peer body handoff, 64 B | 1,325.36 (1,325.35–1,328.80) | 1,292.04 (1,258.36–1,326.69) |
+| Peer body handoff, 16 KiB | 4,446.44 (4,440.36–4,460.10) | 4,440.69 (4,440.36–4,442.63) |
+| Coordination published read, 64 B | 5,826.44 (5,825.61–5,878.80) | 5,792.12 (5,758.29–5,831.69) |
+
+The paired median for the small handoff moved by about 67 instructions in
+the first round and less than one instruction in the reverse-order round.
+The deliberate four-million-iteration control increased measured
+instructions, with allocation instrumentation disabled. These measurements
+record observed variation. The integrated release thresholds are tracked in
+[#374](https://github.com/andymac4182/agentuplink/issues/374).
