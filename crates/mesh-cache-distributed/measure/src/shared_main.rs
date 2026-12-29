@@ -2,6 +2,10 @@
 //! only into this standalone measurement binary, never into a product library.
 
 #[path = "../../../redis-twin/measure/src/meter.rs"]
+#[allow(
+    dead_code,
+    reason = "this binary uses the meter samples and its own JSONL reporter"
+)]
 mod meter;
 
 use bytes::Bytes;
@@ -23,10 +27,7 @@ use std::{
     hint::black_box,
     pin::{Pin, pin},
     process::ExitCode,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::AtomicUsize},
     task::{Context, Poll, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
