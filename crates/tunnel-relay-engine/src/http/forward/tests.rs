@@ -337,7 +337,7 @@ async fn m6c190_a_refused_actor_write_resets_the_stream() {
     let (handle, mut ops) =
         RelayHandle::refusing_http_writes_for_test("REVERSE_CHANNEL_UNAVAILABLE");
     let writer = ActorWriter {
-        handle,
+        handle: Arc::new(handle),
         key: SessionKey {
             tenant_id: Uuid::from_u128(1),
             device_id: Uuid::from_u128(2),
@@ -391,7 +391,7 @@ async fn m6c190_a_filesystem_writer_does_not_reset_on_a_refused_write() {
     use crate::actor::ScriptedHttpOp;
     let (handle, mut ops) = RelayHandle::refusing_http_writes_for_test("AUTHORIZATION_EXPIRED");
     let registration_writer = ActorWriter {
-        handle,
+        handle: Arc::new(handle),
         key: SessionKey {
             tenant_id: Uuid::from_u128(1),
             device_id: Uuid::from_u128(2),

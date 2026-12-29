@@ -396,7 +396,7 @@ pub(in crate::http) async fn at_owner(
     pump(
         Box::pin(output),
         Box::pin(input),
-        handle.clone(),
+        Arc::new(handle.clone()),
         session,
         access.expires_at,
     )

@@ -729,6 +729,16 @@ impl RelayActor {
     }
 
     async fn run(mut self) {
+        // Keep waiters registered across ordinary commands. Otherwise every
+        // frame would remove and reinsert three waiters, including one on the
+        // cancellation token shared by the whole relay. Only a consumed
+        // notification needs rearming. The shutdown signal is terminal.
+        let cleanup = self.terminal_cleanup_notify.clone();
+        let backlog = self.owner_backlog_notify.clone();
+        let cleanup_ready = cleanup.notified();
+        let backlog_ready = backlog.notified();
+        let shutdown_requested = self.options.shutdown.clone().cancelled_owned();
+        tokio::pin!(cleanup_ready, backlog_ready, shutdown_requested);
         // How many other events go before the next batch of cleanups.  After a
         // full batch it is as many: ended sockets come first, and still at most
         // one batch goes before a command, and one more for every 64 commands
@@ -738,17 +748,19 @@ impl RelayActor {
             others = others.saturating_sub(1);
             tokio::select! {
                 biased;
-                _ = self.terminal_cleanup_notify.notified(), if others == 0 => {
+                _ = &mut cleanup_ready, if others == 0 => {
+                    cleanup_ready.set(cleanup.notified());
                     if self.terminal_cleanup_overflowed.load(Ordering::Acquire) {
                         self.stop(StopCause::CleanupOverflow);
                     } else if self.drain_terminal_cleanup().await {
                         others = TERMINAL_CLEANUP_BATCH + 1;
                     }
                 }
-                _ = self.options.shutdown.cancelled() => {
+                _ = &mut shutdown_requested => {
                     self.stop(StopCause::Requested);
                 }
-                () = self.owner_backlog_notify.notified() => {
+                () = &mut backlog_ready => {
+                    backlog_ready.set(backlog.notified());
                     self.offer_owner_backlog();
                 }
                 background = self.background_tasks.join_next(), if !self.background_tasks.is_empty() => {

@@ -305,7 +305,12 @@ impl RelayActor {
         // An HTTP stream carries raw record bytes: no length prefix, and a
         // write completes when its chunk is sequenced.
         let raw = stream.http.is_some();
-        if !raw && matches!(response, StreamWriteReply::Http(_)) {
+        if !raw
+            && matches!(
+                response,
+                StreamWriteReply::Http(_) | StreamWriteReply::HttpLast(_)
+            )
+        {
             let _ = response.send(Err(EchoOutcome::Failure {
                 code: "STREAM_NOT_FOUND",
                 execution: "not_dispatched",
@@ -325,7 +330,7 @@ impl RelayActor {
             && stream.pending_records.is_empty()
             && data_tx.is_none_or(|tx| !tx.is_closed())
             && http_stream::waits(&queue_budget, body.len())
-            && let StreamWriteReply::Http(reply) = response
+            && let (StreamWriteReply::Http(reply) | StreamWriteReply::HttpLast(reply)) = response
         {
             let _ = reply.send(HttpWrite::wait(
                 key,
@@ -484,14 +489,46 @@ impl RelayActor {
                 body,
             ) {
                 Ok(()) => {
+                    // A FIN that was already in the bridge can follow the
+                    // DATA in this turn. Leave a busy session's ACKs,
+                    // terminals, credit and parked writers their usual turn
+                    // before the pump submits a separate FIN.
+                    let room_for_fin = matches!(response, StreamWriteReply::HttpLast(_))
+                        && stream.pending_records.is_empty()
+                        && stream.pending_terminal.is_none()
+                        && Self::http_chunk_fits_replay(
+                            stream.sequence.direction(Direction::RelayToConnector),
+                            0,
+                        )
+                        && session.owed_acks.is_empty()
+                        && session.http_credit_waiting.is_empty()
+                        && !session.terminal_fin_failure_deadline.is_armed()
+                        && data_tx.capacity() != 0
+                        && !data_tx.is_closed()
+                        && queue_budget
+                            .data_limit()
+                            .saturating_sub(queue_budget.used())
+                            >= tunnel_protocol::HEADER_LEN;
                     if starts_early {
                         let count = &mut self.http_maintenance.openings[2];
                         *count = count.saturating_add(1);
                     }
-                    let _ = response.send(Ok(Vec::new()));
                     self.http_maintenance.clear_writer_held(&key, stream_id);
                     self.record_application_dispatch();
                     self.note_freeze_data(&key, DataWay::Request, generation, stream_id);
+                    match response {
+                        StreamWriteReply::HttpLast(reply)
+                            if room_for_fin
+                                && !self.http_maintenance.is_writer_held_session(&key)
+                                && !reply.is_closed() =>
+                        {
+                            let queued = self.finish_http_stream(&key, stream_id, &operation_id);
+                            let _ = reply.send(Ok(HttpWrite::Finished(queued)));
+                        }
+                        reply => {
+                            let _ = reply.send(Ok(Vec::new()));
+                        }
+                    }
                     return;
                 }
                 Err(http_stream::HttpQueueError::WriterFull(body)) => body,
@@ -777,8 +814,10 @@ impl RelayActor {
                     let needs_writer = if raw {
                         writer.capacity()
                             < record_len.div_ceil(tunnel_protocol::MAX_PAYLOAD_LEN).max(1)
-                            || (matches!(response, StreamWriteReply::Http(_))
-                                && !writer.is_closed()
+                            || (matches!(
+                                response,
+                                StreamWriteReply::Http(_) | StreamWriteReply::HttpLast(_)
+                            ) && !writer.is_closed()
                                 && http_stream::temporarily_full(
                                     &session.queue_budget,
                                     record_len,

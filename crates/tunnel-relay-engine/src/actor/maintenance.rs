@@ -339,15 +339,7 @@ impl RelayActor {
         let wall = Utc::now();
         self.ask_for_device_changes();
         let mut keys = Vec::new();
-        let park_keys: Vec<SessionKey> = self
-            .sessions
-            .values()
-            .filter(|session| session.idle_park.is_selected())
-            .map(|session| session.key.clone())
-            .collect();
-        for key in park_keys {
-            self.maintain_idle_park(&key, Instant::now());
-        }
+        self.maintain_idle_parks(now);
         let mut maintenance_epoch = Vec::with_capacity(self.sessions.len());
         let mut oldest_confirmed_lease_age = Duration::ZERO;
         if let Some(pause) = self.pause_watch.tick(now, wall) {

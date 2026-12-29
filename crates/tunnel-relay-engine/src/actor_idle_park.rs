@@ -14,7 +14,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 
 use super::freeze_hold::HeldKind;
 use super::{
-    DeviceSession, DispatchRequest, EchoOutcome, RelayActor, RelayError, SessionKey,
+    DeviceSession, DispatchRequest, EchoOutcome, IssuedSet, RelayActor, RelayError, SessionKey,
     StreamAdmissionReply, StreamOpenContext, Ticket, TicketAuthority, TicketKind, TicketPhase,
 };
 use tunnel_catalog::AuthenticatedConsumer;
@@ -295,56 +295,53 @@ impl RelayActor {
         super::freeze_hold::Admission::Held
     }
 
-    pub(super) fn maintain_idle_park(&mut self, key: &SessionKey, now: Instant) {
+    /// Sample the fleet once per tick. The actor handles no admissions during
+    /// this pass, so the same instant applies to every session. Park directly
+    /// on the borrowed session, without copying every session ID or looking
+    /// the session up again.
+    pub(super) fn maintain_idle_parks(&mut self, now: Instant) {
         let park_after = Duration::from_secs(self.options.idle_data_park_seconds);
         if park_after.is_zero() {
             return;
         }
-        let action = {
-            let Some(session) = self.session_for(key) else {
-                return;
-            };
-            if !session.idle_park.is_selected() {
-                return;
-            }
-            if session.idle_park.phase == ParkPhase::Waking
-                && session
-                    .idle_park
-                    .wake_deadline
-                    .is_some_and(|deadline| now >= deadline)
-            {
-                2
-            } else if session_idle_for_park(session) {
-                if session.idle_park.idle_for(now, park_after) {
-                    1
-                } else {
-                    0
+        let mut expired = IssuedSet::default();
+        for session in self.sessions.values_mut() {
+            match session.idle_park.phase {
+                ParkPhase::Active => {
+                    if !session_idle_for_park(session) {
+                        session.idle_park.note_busy();
+                    } else if session.idle_park.idle_for(now, park_after) {
+                        Self::begin_idle_park(session);
+                    } else {
+                        session.idle_park.note_idle(now);
+                    }
                 }
-            } else {
-                0
-            }
-        };
-        if let Some(session) = self.session_mut(key) {
-            if session_idle_for_park(session) {
-                session.idle_park.note_idle(now);
-            } else if session.idle_park.phase == ParkPhase::Active {
-                session.idle_park.note_busy();
+                ParkPhase::Waking
+                    if session
+                        .idle_park
+                        .wake_deadline
+                        .is_some_and(|deadline| now >= deadline) =>
+                {
+                    Self::fail_waking_session(session, "DEVICE_OFFLINE");
+                    expired.insert((session.key.session_id.as_str(), session.key.epoch));
+                }
+                ParkPhase::Disabled
+                | ParkPhase::Parking
+                | ParkPhase::Parked
+                | ParkPhase::Waking => {}
             }
         }
-        match action {
-            1 => self.begin_idle_park(key),
-            2 => self.fail_park_wake(key, "DEVICE_OFFLINE"),
-            _ => {}
+        // A burst of wake timeouts costs one ticket scan. No other command
+        // can redeem a ticket until this synchronous pass has returned.
+        if !expired.is_empty() {
+            self.tickets.retain(|_, ticket| {
+                ticket.kind != TicketKind::Wake
+                    || !expired.contains(&(ticket.session_id.as_str(), ticket.epoch))
+            });
         }
     }
 
-    fn begin_idle_park(&mut self, key: &SessionKey) {
-        let Some(session) = self.session_mut(key) else {
-            return;
-        };
-        if !session_idle_for_park(session) {
-            return;
-        }
+    fn begin_idle_park(session: &mut DeviceSession) {
         let message = crate::wire::data_park(
             &session.key.session_id,
             session.key.epoch,
@@ -582,24 +579,24 @@ impl RelayActor {
         );
     }
 
-    pub(super) fn finish_park_wake(&mut self, key: &SessionKey) {
-        self.drain_park_holds(key, None);
-    }
-
-    pub(super) fn fail_park_wake(&mut self, key: &SessionKey, code: &'static str) {
-        if let Some(session) = self.session_mut(key)
-            && session.idle_park.phase == ParkPhase::Waking
-        {
+    fn fail_waking_session(session: &mut DeviceSession, code: &'static str) {
+        if session.idle_park.phase == ParkPhase::Waking {
             let _ = session.idle_park.transition(ParkEvent::WakeFailed);
             session.idle_park.wake_deadline = None;
             Self::drop_parked_rotation(session);
         }
+        Self::refuse_park_holds(session, code);
+    }
+
+    pub(super) fn fail_park_wake(&mut self, key: &SessionKey, code: &'static str) {
         self.tickets.retain(|_, ticket| {
             !(ticket.session_id == key.session_id
                 && ticket.epoch == key.epoch
                 && matches!(ticket.kind, TicketKind::Wake))
         });
-        self.drain_park_holds(key, Some(code));
+        if let Some(session) = self.session_mut(key) {
+            Self::fail_waking_session(session, code);
+        }
     }
 
     pub(super) fn complete_idle_park(&mut self, key: &SessionKey) {
@@ -637,7 +634,7 @@ impl RelayActor {
         }
     }
 
-    fn drain_park_holds(&mut self, key: &SessionKey, refuse: Option<&'static str>) {
+    pub(super) fn finish_park_wake(&mut self, key: &SessionKey) {
         let held = self
             .session_mut(key)
             .map(|session| std::mem::take(&mut session.idle_park.held))
@@ -645,14 +642,7 @@ impl RelayActor {
         for item in held {
             match item {
                 HeldKind::Echo(request) => {
-                    if let Some(code) = refuse {
-                        let _ = request.response.send(EchoOutcome::Failure {
-                            code,
-                            execution: "not_dispatched",
-                        });
-                    } else {
-                        let _ = self.admit_unary_echo(request, true);
-                    }
+                    let _ = self.admit_unary_echo(request, true);
                 }
                 HeldKind::Stream {
                     consumer,
@@ -663,31 +653,31 @@ impl RelayActor {
                     request_id,
                     response,
                 } => {
-                    if refuse.is_some() {
-                        let _ = response.send(Err(RelayError::DeviceOffline));
-                    } else {
-                        let _ = self.admit_consumer_stream(
-                            consumer,
-                            device_id,
-                            service_id,
-                            context,
-                            consumer_expires_at,
-                            request_id,
-                            response,
-                            true,
-                        );
-                    }
+                    let _ = self.admit_consumer_stream(
+                        consumer,
+                        device_id,
+                        service_id,
+                        context,
+                        consumer_expires_at,
+                        request_id,
+                        response,
+                        true,
+                    );
                 }
             }
         }
     }
 
     pub(super) fn refuse_park_holds_on_close(&mut self, session: &mut DeviceSession) {
-        for item in session.idle_park.held.drain(..) {
+        Self::refuse_park_holds(session, "DEVICE_OFFLINE");
+    }
+
+    fn refuse_park_holds(session: &mut DeviceSession, code: &'static str) {
+        for item in std::mem::take(&mut session.idle_park.held) {
             match item {
                 HeldKind::Echo(request) => {
                     let _ = request.response.send(EchoOutcome::Failure {
-                        code: "DEVICE_OFFLINE",
+                        code,
                         execution: "not_dispatched",
                     });
                 }
@@ -702,6 +692,113 @@ impl RelayActor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::actor::{
+        fleet_maintenance_tests::{identity, key},
+        stream_identity_tests::{admitted_control_actor, enable_active_rotation},
+    };
+
+    #[test]
+    fn idle_park_sweep_restarts_busy_window_and_parks_only_once() {
+        let active = key(0);
+        let (mut actor, control) = admitted_control_actor(identity(&active, 0), active.clone());
+        enable_active_rotation(&mut actor, &active);
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let session = actor.session_mut(&active).unwrap();
+        session.attach_data_for_test(tx);
+        session.idle_park = SessionPark::selected(true);
+        let start = Instant::now();
+        let window = Duration::from_secs(60);
+        actor.options.idle_data_park_seconds = 0;
+        actor.maintain_idle_parks(start);
+        assert_eq!(actor.sessions[&active.scope()].idle_park.idle_since, None);
+
+        actor.options.idle_data_park_seconds = window.as_secs();
+        actor.maintain_idle_parks(start);
+        assert_eq!(
+            actor.sessions[&active.scope()].idle_park.idle_since,
+            Some(start)
+        );
+        actor.session_mut(&active).unwrap().queued_bytes = 1;
+        actor.maintain_idle_parks(start + window);
+        assert_eq!(actor.sessions[&active.scope()].idle_park.idle_since, None);
+        actor.session_mut(&active).unwrap().queued_bytes = 0;
+        let restart = start + window + Duration::from_millis(500);
+        actor.maintain_idle_parks(restart);
+        actor.maintain_idle_parks(restart + window - Duration::from_millis(1));
+        assert!(control.rx.is_empty());
+        actor.maintain_idle_parks(restart + window);
+        actor.maintain_idle_parks(restart + window * 2);
+        assert_eq!(control.rx.len(), 1);
+        let park = &actor.sessions[&active.scope()].idle_park;
+        assert_eq!(park.phase, ParkPhase::Parking);
+        assert_eq!(park.idle_since, None);
+    }
+
+    #[test]
+    fn idle_park_sweep_expires_only_due_wakes_and_their_tickets() {
+        let start = Instant::now();
+        let later = start + Duration::from_millis(500);
+        let parked = key(0);
+        let (mut actor, _control) = admitted_control_actor(identity(&parked, 0), parked.clone());
+        actor.options.idle_data_park_seconds = 60;
+        actor.session_mut(&parked).unwrap().idle_park = SessionPark::selected_lazy();
+        for (index, deadline) in [(1, start), (2, start), (3, later)] {
+            let waking = key(index);
+            let (mut donor, _control) =
+                admitted_control_actor(identity(&waking, index), waking.clone());
+            enable_active_rotation(&mut donor, &waking);
+            donor.session_mut(&waking).unwrap().idle_park = SessionPark::selected_lazy();
+            donor.begin_park_wake(&waking);
+            let session = donor.session_mut(&waking).unwrap();
+            assert_eq!(session.idle_park.phase, ParkPhase::Waking);
+            session.idle_park.wake_deadline = Some(deadline);
+            actor.sessions.extend(donor.sessions);
+            actor.tickets.extend(donor.tickets);
+        }
+        assert_eq!(actor.tickets.len(), 3);
+        // The same session can have other ticket kinds. A different epoch
+        // must survive even if it has the same session text and ticket kind.
+        let mut initial = actor
+            .tickets
+            .values()
+            .find(|ticket| ticket.session_id == key(1).session_id)
+            .unwrap()
+            .clone();
+        let mut other_epoch = initial.clone();
+        other_epoch.epoch += 1;
+        other_epoch.value = "other-epoch".to_owned();
+        actor.tickets.insert(other_epoch.value.clone(), other_epoch);
+        initial.kind = TicketKind::Initial;
+        initial.value = "initial".to_owned();
+        actor.tickets.insert(initial.value.clone(), initial);
+
+        actor.maintain_idle_parks(start);
+        assert_eq!(
+            actor.sessions[&parked.scope()].idle_park.phase,
+            ParkPhase::Parked
+        );
+        for index in [1, 2] {
+            let session = &actor.sessions[&key(index).scope()];
+            assert_eq!(session.idle_park.phase, ParkPhase::Parked);
+            assert_eq!(session.idle_park.wake_deadline, None);
+            assert!(session.rotation.is_none());
+            assert!(session.parked_rotation.is_some());
+        }
+        let pending = &actor.sessions[&key(3).scope()];
+        assert_eq!(pending.idle_park.phase, ParkPhase::Waking);
+        assert_eq!(pending.idle_park.wake_deadline, Some(later));
+        assert_eq!(actor.tickets.len(), 3);
+        assert!(
+            actor
+                .tickets
+                .values()
+                .any(|ticket| ticket.session_id == key(3).session_id)
+        );
+        actor.maintain_idle_parks(later);
+        assert_eq!(actor.tickets.len(), 2);
+        assert!(actor.tickets.contains_key("initial"));
+        assert!(actor.tickets.contains_key("other-epoch"));
+    }
 
     #[test]
     fn park_transition_table_covers_every_legal_and_illegal_pair() {

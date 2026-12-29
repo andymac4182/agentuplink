@@ -19,10 +19,10 @@ async fn short_http_request_between_samples_restarts_idle_park_window() {
     let idle_start = std::time::Instant::now();
     let park_after = StdDuration::from_secs(60);
     let old_deadline = idle_start + park_after;
-    fixture.actor.maintain_idle_park(&key, idle_start);
+    fixture.actor.maintain_idle_parks(idle_start);
     fixture
         .actor
-        .maintain_idle_park(&key, old_deadline - StdDuration::from_millis(500));
+        .maintain_idle_parks(old_deadline - StdDuration::from_millis(500));
     assert!(fixture.drain_control().is_empty());
 
     // Drive the ordinary HTTP OPEN, authorization, response and reclamation
@@ -71,17 +71,17 @@ async fn short_http_request_between_samples_restarts_idle_park_window() {
     ));
     assert!(fixture.actor.sessions[&key.scope()].streams.is_empty());
 
-    fixture.actor.maintain_idle_park(&key, old_deadline);
+    fixture.actor.maintain_idle_parks(old_deadline);
     assert!(fixture.drain_control().is_empty(), "old idle deadline");
     let new_deadline = old_deadline + park_after;
     fixture
         .actor
-        .maintain_idle_park(&key, new_deadline - StdDuration::from_millis(1));
+        .maintain_idle_parks(new_deadline - StdDuration::from_millis(1));
     assert!(
         fixture.drain_control().is_empty(),
         "new idle window still running"
     );
-    fixture.actor.maintain_idle_park(&key, new_deadline);
+    fixture.actor.maintain_idle_parks(new_deadline);
     assert!(matches!(
         fixture.drain_control().as_slice(),
         [ControlMessage::DataPark(park)] if park.generation == GENERATION
@@ -216,6 +216,51 @@ async fn only_a_negotiated_bodyless_read_can_request_a_standard_offer() {
         assert!(!open.metadata.contains_key(http_open::POST_BYTES_KEY));
         assert!(!fixture.stream(open.stream_id).authorization_in_flight);
     }
+}
+
+#[tokio::test]
+async fn http_last_write_waits_for_authorization_then_uses_one_actor_turn() {
+    use tunnel_http_bridge::{OutboundEnd, channel, pump_outbound};
+
+    let (mut fixture, open, authorization) = HttpFixture::reserved_read().await;
+    let handle = Arc::new(fixture.command_handle().await);
+    let registration = fixture.registrations.pop().unwrap();
+    let (writer, _reader, signal, _pause) =
+        crate::http::forward::actor_carriers(&handle, registration);
+    assert_eq!(Arc::strong_count(&handle), 3, "both pumps share the handle");
+    let (bridge, rx, _) = channel(tunnel_http_bridge::HANDOFF_CAPACITY);
+    let request = request_bytes();
+    bridge.send_data(request.clone().into()).await.unwrap();
+    bridge.finish().unwrap();
+    drop(bridge);
+    let mut pump = Box::pin(pump_outbound(rx, writer));
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    let write = fixture.actor.rx.try_recv().unwrap();
+    assert!(matches!(write, Command::WriteEchoStream { .. }));
+    fixture.actor.handle(write).await;
+    assert!(futures_util::poll!(&mut pump).is_pending());
+    assert!(fixture.drain_data().is_empty());
+    assert!(fixture.actor.rx.is_empty());
+
+    fixture.actor.handle(authorization).await;
+    assert!(matches!(
+        fixture.recv_control().await,
+        ControlMessage::AuthorizationConfirmed(_)
+    ));
+    assert_eq!(
+        futures_util::poll!(&mut pump),
+        std::task::Poll::Ready(OutboundEnd::Finished)
+    );
+    assert!(fixture.actor.rx.is_empty(), "no separate FIN command");
+    let frames = fixture.drain_data();
+    assert_eq!(frames.len(), 2);
+    assert_eq!((frames[0].kind, frames[0].sequence), (FrameKind::Data, 1));
+    assert_eq!(frames[0].payload, request);
+    assert_eq!((frames[1].kind, frames[1].sequence), (FrameKind::Fin, 2));
+    assert!(fixture.stream(2).admission.open_pending());
+    fixture.acknowledge_read(&open).await;
+    assert!(fixture.drain_data().is_empty());
+    signal.abort();
 }
 
 #[tokio::test]
