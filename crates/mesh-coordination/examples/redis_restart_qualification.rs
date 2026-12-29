@@ -794,10 +794,13 @@ async fn backend(address: SocketAddr, operation_timeout: Duration) -> Result<Red
         .await
         .map_err(|_| "Redis connection deadline elapsed".to_owned())?
         .map_err(|error| format!("connect to disposable Redis: {error}"))?;
-    Ok(
-        RedisBackend::new(share_verified(stream, SharedConfig::default()))
-            .with_timeout(operation_timeout),
-    )
+    // The delayed-reply fixture must keep its lane open for the same
+    // deadline as the operation whose response the proxy is holding.
+    let config = SharedConfig {
+        silence: operation_timeout,
+        ..SharedConfig::default()
+    };
+    Ok(RedisBackend::new(share_verified(stream, config)).with_timeout(operation_timeout))
 }
 
 struct RedisIdentity {
