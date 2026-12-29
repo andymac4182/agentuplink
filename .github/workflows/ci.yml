@@ -256,6 +256,9 @@ jobs:
         run: |
           python3 -P scripts/check-mesh-versions.py
           python3 -P scripts/test_mesh_versions.py
+      - name: Verify mesh release manifest reproducibility
+        if: runner.os == 'Linux'
+        run: python3 -P scripts/test_mesh_release_manifest.py
       - name: Check the opt-in MASQUE client and harness
         if: runner.os == 'Linux'
         run: |

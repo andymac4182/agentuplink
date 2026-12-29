@@ -340,3 +340,27 @@ Cargo's locked resolver to check requirements. The
 [version controls](../scripts/test_mesh_versions.py) exercise a one-crate patch,
 an incompatible sibling revision and its coordinated upgrade, and invalid
 metadata.
+
+### Release manifest
+
+Generate the manifest from a local Git checkout that contains both immutable
+commits. Use the compiled Rust 1.95 report from the standalone consumer
+matrix and the benchmark JSONL from the same candidate. The benchmark driver
+records the full source ID alongside its abbreviated display label. Keep the
+reports with the manifest under their original filenames.
+
+```sh
+python3.11 scripts/mesh-release-manifest.py \
+  --release "$RELEASE" --candidate "$CANDIDATE_COMMIT" \
+  --previous-release "$PREVIOUS_RELEASE" --previous-commit "$PREVIOUS_COMMIT" \
+  --notes docs/mesh-release-notes.md \
+  --compatibility compatibility.json --benchmark benchmark.jsonl > mesh-release.json
+```
+
+In a clean consumer checkout, repeat the command with
+`--repository /path/to/agentuplink` and `--check mesh-release.json` instead of
+shell redirection. Verification resolves both full commit IDs, reconstructs
+the crate versions and coupled protocol patch trees, and checks the locked
+consumer profiles and benchmark report against the candidate. The notes path
+names a Markdown file committed in that candidate. The manifest stores
+artifact digests and source identities for the separate release gates.

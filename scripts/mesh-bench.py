@@ -279,7 +279,8 @@ def main():
     # retain a simulator that discards jumbo packets.
     if any(link != "veth" for link in options.link):
         run("cc", "-O2", "-o", str(work / "mesh-link"), str(LINK_SOURCE), "-lpthread")
-    commit = run("git", "-C", str(ROOT), "rev-parse", "--short=8", "HEAD").strip()
+    source_commit = run("git", "-C", str(ROOT), "rev-parse", "HEAD").strip()
+    commit = run("git", "-C", str(ROOT), "rev-parse", "--short=8", source_commit).strip()
     variants = [parse_variant(text) for text in options.variant]
     failures = 0
     order = random.Random(1)
@@ -307,7 +308,7 @@ def main():
                             result.setdefault("failed", issue)
                         failures += int("failed" in result)
                         result.update(variant=variant["name"], settings=variant["text"], link=link,
-                                      round=turn, commit=commit, network=counters,
+                                      round=turn, commit=commit, source_commit=source_commit, network=counters,
                                       rate_mbit=options.rate, mtu=network.mtu)
                         out.write(json.dumps(result) + "\n")
                     out.flush()

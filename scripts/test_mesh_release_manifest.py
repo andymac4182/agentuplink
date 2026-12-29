@@ -1,0 +1,156 @@
+"""Exercise mesh manifest generation and rejection from a clean consumer checkout."""
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT = Path(__file__).resolve().with_name("mesh-release-manifest.py")
+
+
+class MeshReleaseManifestTests(unittest.TestCase):
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", self.source, *args], text=True).strip()
+
+    def write(self, root, file, content):
+        path = root / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        return path
+
+    def commit(self):
+        self.git("add", ".")
+        self.git("commit", "-qm", "synthetic release source")
+        return self.git("rev-parse", "HEAD")
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="mesh-release-test-")
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = self.root / "source"
+        self.source.mkdir()
+        self.git("init", "-q")
+        self.git("config", "user.email", "fixture@example.invalid")
+        self.git("config", "user.name", "Mesh release fixture")
+        packages = ["mesh-cache", "mesh-transport", "ninep-wire", "redis-transport", "mesh-redis", "mesh-test-support"]
+        patches = ["h3", "h3-quinn", "quinn-proto"]
+        cargo = self.write(self.source, "Cargo.toml", "\n".join([
+            "[workspace]",
+            f"members = {json.dumps([f'crates/{name}' for name in packages])}",
+            "[workspace.metadata.mesh-libraries]",
+            f"libraries = {json.dumps(packages[:4])}",
+            'compatibility = ["mesh-redis"]',
+            'fixtures = ["mesh-test-support"]',
+            f"protocol-patches = {json.dumps(patches)}",
+            "[patch.crates-io]",
+            *[f'{name} = {{ path = "vendor/{name}" }}' for name in patches],
+        ]))
+        for group, names in [("crates", packages), ("vendor", patches)]:
+            for name in names:
+                self.write(self.source, f"{group}/{name}/Cargo.toml", f'''[package]
+name = "{name}"
+version = "0.1.0"
+rust-version = "1.95"
+''')
+        lock = self.write(self.source, "Cargo.lock", "version = 4\n")
+        self.previous = self.commit()
+        self.write(self.source, "vendor/quinn-proto/src/lib.rs", "// Patched candidate\n")
+        self.notes = "docs/mesh-release-notes.md"
+        self.write(self.source, self.notes, "# Synthetic candidate notes\n")
+        self.candidate = self.commit()
+
+        self.compatibility = self.root / "compatibility.json"
+        self.report = {
+            "schema": 1,
+            "candidate": {"commit": self.candidate},
+            "workspace_manifest_sha256": hashlib.sha256(cargo.read_bytes()).hexdigest(),
+            "workspace_lock_sha256": hashlib.sha256(lock.read_bytes()).hexdigest(),
+            "compile": True,
+            "status": "passed",
+            "pending_profiles": [],
+            "required_profiles_missing": [],
+            "toolchain": "1.95.0",
+            "rustc": "rustc 1.95.0",
+            "profiles": [
+                {
+                    "name": name,
+                    "compile": True,
+                    "status": "passed",
+                    "features": {},
+                    "default_features": {},
+                    "dependencies": [],
+                    "target": "aarch64-apple-darwin",
+                }
+                for name in (
+                    "mesh-cache-default-consumer", "mesh-cache-minimal-consumer",
+                    "mesh-transport-http2-consumer", "mesh-transport-http3-consumer",
+                    "mesh-transport-http2-http3-consumer",
+                )
+            ],
+        }
+        self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
+        self.benchmark = self.write(self.root, "benchmark.jsonl", json.dumps({
+            "source_commit": self.candidate, "variant": "http3",
+        }))
+        self.consumer = self.root / "consumer"
+        subprocess.run(["git", "clone", "-q", "--no-local", self.source, self.consumer], check=True)
+
+    def run_manifest(self, *extra, repository=None, candidate=None):
+        return subprocess.run([
+            sys.executable, SCRIPT, "--repository", repository or self.consumer,
+            "--release", "test-2", "--candidate", candidate or self.candidate,
+            "--previous-release", "test-1", "--previous-commit", self.previous,
+            "--notes", self.notes, "--compatibility", self.compatibility,
+            "--benchmark", self.benchmark, *extra,
+        ], capture_output=True, text=True)
+
+    def test_clean_checkout_regenerates_the_same_manifest(self):
+        local = self.run_manifest(repository=self.source)
+        self.assertEqual(local.returncode, 0, local.stderr)
+        consumer = self.run_manifest()
+        self.assertEqual(consumer.returncode, 0, consumer.stderr)
+        self.assertEqual(local.stdout, consumer.stdout)
+        result = json.loads(local.stdout)
+        self.assertEqual(result["previous"]["source_commit"], self.previous)
+        self.assertNotEqual(
+            result["previous"]["protocol_patches"]["quinn-proto"]["tree"],
+            result["protocol_patches"]["quinn-proto"]["tree"],
+        )
+        manifest = self.write(self.root, "release.json", local.stdout)
+        checked = self.run_manifest("--check", manifest)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_missing_library_or_incompatible_patch_is_rejected(self):
+        original = self.run_manifest()
+        self.assertEqual(original.returncode, 0, original.stderr)
+        for key, entry in [("packages", "mesh-cache"), ("protocol_patches", "h3-quinn")]:
+            with self.subTest(entry=entry):
+                result = json.loads(original.stdout)
+                entry_data = result[key].pop(entry)
+                if key == "protocol_patches":
+                    result[key][entry] = {**entry_data, "tree": "0" * 40}
+                manifest = self.write(self.root, "tampered.json", json.dumps(result))
+                checked = self.run_manifest("--check", manifest)
+                self.assertIn("differs", checked.stderr)
+                self.assertNotEqual(checked.returncode, 0)
+
+    def test_reports_from_another_commit_cannot_qualify_candidate(self):
+        self.report["candidate"]["commit"] = self.previous
+        self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
+        self.assertIn("compatibility needs successful locked compilation", self.run_manifest().stderr)
+        self.report["candidate"]["commit"] = self.candidate
+        self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
+        self.benchmark.write_text(json.dumps({"source_commit": self.previous, "variant": "http3"}))
+        self.assertIn("benchmark evidence must contain successful samples", self.run_manifest().stderr)
+
+    def test_branch_and_unresolvable_previous_release_are_rejected(self):
+        self.assertIn("expected a full immutable Git commit", self.run_manifest(candidate="HEAD").stderr)
+        self.previous = "0" * 40
+        self.assertNotEqual(self.run_manifest().returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
