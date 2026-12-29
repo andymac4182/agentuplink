@@ -5,6 +5,7 @@ pub mod fault_schedule;
 pub mod flow;
 #[cfg(feature = "listener")]
 pub mod http1;
+pub mod measurement;
 pub mod peer_delay;
 pub mod qualification;
 pub mod resp;

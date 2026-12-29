@@ -94,6 +94,70 @@ and reports that as a scenario failure. Consumers can use this field for
 replayable schedules and minimized witnesses while the standard `failure`
 field continues to describe why a scenario failed.
 
+
 This check is functional and portable. It does not set performance limits or
 replace the host-specific relay comparisons in
 [`relay-mesh-http.md`](relay-mesh-http.md#how-it-was-measured).
+
+## Bounded workload measurements
+
+`mesh_test_support::measurement` adds a dependency-free collector for
+end-to-end measurements. Keep the concrete peer, cache and coordination
+workloads in their examples or test targets. Each workload supplies one
+`LogicalOperation` after its final response is fully validated. Its latency
+starts at logical submission and ends at verified completion; queue delay is a
+separate optional sample. Duplicate logical IDs are rejected, retries remain
+attempts, and useful bytes are credited once per verified operation. Attempted
+wire-byte totals are `null` unless the workload accounts for every operation.
+Start the collector before warmup. Its submission window begins after warmup,
+while `remaining()` and the run deadline include warmup and drain. The collector
+records whether the workload returned before the deadline; run adapters inside
+the existing `qualification::Scenario` supervisor when a blocked call needs
+hard process termination.
+
+The collector retains at most 100,000 operations and 128 attempts per
+operation. A plan's wall-clock timeout is capped at one hour. Plans record the
+load model, warmup, measurement window, wall-clock timeout, operation and
+payload caps, connection count and reuse, impairment, resource limits, fixture
+controls, sample floor, seed and revision. Matched
+comparisons require equal seeds, fixtures, environment and common load
+conditions. They allow the named `fixture_control` values to differ and report
+per-repeat ranges and paired deltas.
+
+Latency quantiles use nearest rank and nanoseconds. `p50_ns`, `p95_ns`,
+`p99_ns` and `worst_ns` are `null` unless at least the configured minimum
+number of verified samples exists. The `status` field is `empty`,
+`insufficient` or `sufficient`, so a sparse tail cannot look like a measured
+zero. Raw sorted latency and queue-delay samples are included in each JSONL
+measurement record.
+
+Run the bounded memory fixture with Rust 1.95.0. It alternates baseline and
+candidate order across three repeats, uses the same 64-byte payload and
+two-worker closed-loop load, and changes only the fixture's response delay.
+Operation ID 0 exercises a corrupt response and a stale warmup response before
+a verified retry. The fixture is in-memory; its wire-byte accounting is reported
+as unavailable rather than inferred from payload size. It records zero
+connections and no connection reuse.
+
+```sh
+revision=$(git rev-parse HEAD)
+cargo +1.95.0 test --locked --manifest-path crates/mesh-test-support/Cargo.toml \
+  --target-dir target/mesh-qualification --jobs 1
+cargo +1.95.0 clippy --locked --manifest-path crates/mesh-test-support/Cargo.toml \
+  --all-targets --target-dir target/mesh-qualification --jobs 1 -- -D warnings
+cargo +1.95.0 run --locked --manifest-path crates/mesh-test-support/Cargo.toml \
+  --target-dir target/mesh-qualification --jobs 1 --example mesh_measure -- \
+  --revision "$revision" --seed 741 --rounds 3 --operations 64 \
+  --payload-bytes 64 --concurrency 2 --warmup-ms 5 --duration-ms 1000 \
+  --timeout-ms 30000 --minimum-samples 16 --baseline-delay-ms 0 \
+  --candidate-delay-ms 2 --output /tmp/mesh-measurement.jsonl
+```
+
+The file contains six measurement records plus a `matched_comparison` JSONL
+record. Inspect the raw latency arrays, response/retry counters and paired
+throughput/latency ranges before drawing a performance conclusion. This
+synthetic case validates the measurement contract; it is not a host-specific
+peer, cache or coordination baseline. The existing peer workload in
+`crates/tunnel-transport/examples/mesh_bench/load.rs` remains the reference for
+real peer operations; adapters can record its completed, length-checked calls
+through this component from an example or test target.
