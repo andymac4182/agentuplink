@@ -238,6 +238,20 @@ cargo test --release --locked -p tunnel-transport --test peer_stalls -- --ignore
 cargo test --locked -p tunnel-transport --test e1_peer_liveness -- --include-ignored --test-threads=1
 ```
 
+The standalone consumer matrix builds identical locked dependencies outside
+the workspace on Rust 1.95.0. It includes default, minimal, disk, Redis and
+coordination cache profiles, and isolated HTTP/2, HTTP/3 and combined
+transport profiles. The HTTP/2-only consumer also runs its API smoke check
+with the QUIC crates absent from its normal dependency graph.
+
+```sh
+python3.11 -P scripts/check-crate-boundaries.py --mesh-msrv --compile \
+  --target-dir target/mesh-consumer-msrv \
+  --evidence-json /tmp/mesh-consumer-msrv.json \
+  --require-profile mesh-transport-http2-consumer \
+  --require-profile mesh-transport-http2-http3-consumer
+```
+
 The shared scenario contract, report fields, required-fixture behavior and
 repeatable local commands are in the
 [mesh qualification guide](mesh-qualification.md). Its smoke check is a
