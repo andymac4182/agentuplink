@@ -894,32 +894,45 @@ async fn await_freeze(
     streams: &[StreamProof],
     deadline: Instant,
 ) -> Result<RelaySessionSnapshot> {
+    let mut most_held = 0;
+    let mut saw_flushed_barriers = false;
     loop {
         let snapshot = owner(cluster, bracket).await?;
         if let Some(rotation) = &snapshot.rotation_diagnostics
             && rotation.attempt_active
-            && rotation.writer_barrier_flushed == [true; 2]
             && ["quiescing", "draining", "committing"].contains(&snapshot.phase.as_str())
-            && streams.iter().all(|held| {
-                let cursor = snapshot
-                    .streams
-                    .iter()
-                    .find(|s| s.stream_id == held.stream_id)
-                    .map(|s| s.recv_contiguous_connector_to_relay);
-                rotation
-                    .connector_fence_sequences
-                    .iter()
-                    .any(|(id, fence)| {
-                        *id == held.stream_id && cursor.is_some_and(|cursor| *fence > cursor)
-                    })
-            })
         {
-            return Ok(snapshot);
+            let held = streams
+                .iter()
+                .filter(|held| {
+                    let cursor = snapshot
+                        .streams
+                        .iter()
+                        .find(|s| s.stream_id == held.stream_id)
+                        .map(|s| s.recv_contiguous_connector_to_relay);
+                    rotation
+                        .connector_fence_sequences
+                        .iter()
+                        .any(|(id, fence)| {
+                            *id == held.stream_id && cursor.is_some_and(|cursor| *fence > cursor)
+                        })
+                })
+                .count();
+            most_held = most_held.max(held);
+            let barriers_flushed = rotation.writer_barrier_flushed == [true; 2];
+            saw_flushed_barriers |= barriers_flushed;
+            if barriers_flushed && held == streams.len() {
+                return Ok(snapshot);
+            }
         }
         if Instant::now() >= deadline {
-            return Err(fail(
-                "all eight selected exchanges did not enter the same freeze",
-            ));
+            return Err(fail(&format!(
+                "all eight selected exchanges did not enter the same freeze: last phase={}, completed rotations={}, most held={}/{}, both barriers flushed={saw_flushed_barriers}",
+                snapshot.phase,
+                snapshot.rotations_completed,
+                most_held,
+                streams.len(),
+            )));
         }
         sleep(POLL).await;
     }
