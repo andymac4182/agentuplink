@@ -368,6 +368,166 @@ impl Scenario for CacheStackScenario {
         result
     }
 
+    fn check(&mut self, _context: &ScenarioContext, _load: &Load) -> Result<Counts, String> {
+        let outcomes = self
+            .outcomes
+            .as_ref()
+            .ok_or_else(|| "stack workload did not produce outcome counters".to_owned())?;
+        let mut checks = BTreeMap::new();
+        checks.insert(
+            "all_100_cold_reads_verified".to_owned(),
+            outcomes.reader_successes == READERS,
+        );
+        checks.insert(
+            "each_cold_reader_reached_both_local_tiers".to_owned(),
+            self.cold_read_coverage.has_all_readers(READERS),
+        );
+        checks.insert(
+            "one_origin_attempt".to_owned(),
+            outcomes.origin_attempts == 1,
+        );
+        checks.insert(
+            "one_healthy_origin_fill".to_owned(),
+            outcomes.origin_fills == 1,
+        );
+        checks.insert(
+            "managed_redis_store_round_trip".to_owned(),
+            outcomes.managed_store_hit,
+        );
+        checks.insert(
+            "managed_redis_store_invalidation".to_owned(),
+            outcomes.managed_store_invalidated,
+        );
+        checks.insert("bad_peer_proof_rejected".to_owned(), outcomes.auth_rejected);
+        checks.insert(
+            "bad_peer_proof_rejection_counted_at_server".to_owned(),
+            outcomes.bad_proof_rejections > 0,
+        );
+        checks.insert(
+            "peer_replica_write_committed".to_owned(),
+            outcomes.replica_writes > 0,
+        );
+        checks.insert(
+            "peer_write_reached_both_production_tiers".to_owned(),
+            outcomes.replica_memory_puts > 0 && outcomes.replica_disk_puts > 0,
+        );
+        checks.insert(
+            "authenticated_peer_read_used_real_socket".to_owned(),
+            outcomes.peer_reads > 0
+                && outcomes.authenticated_peer_reads > 0
+                && outcomes.peer_server_reads > 0
+                && outcomes.peer_server_authentications > 0,
+        );
+        checks.insert("peer_hit_served_by_peer_tier".to_owned(), outcomes.peer_hit);
+        checks.insert(
+            "peer_hit_missed_both_local_tiers".to_owned(),
+            outcomes.peer_memory_misses > 0 && outcomes.peer_disk_misses > 0,
+        );
+        checks.insert(
+            "peer_hit_attributed_to_peer_memory_or_disk".to_owned(),
+            outcomes.peer_hits > 0 && outcomes.peer_serving_tier != "none",
+        );
+        checks.insert(
+            "peer_hit_did_not_read_origin".to_owned(),
+            outcomes.origin_unchanged_after_peer,
+        );
+        checks.insert(
+            "bounded_holder_discovery_found_replica".to_owned(),
+            outcomes.holder_hints > 0,
+        );
+        checks.insert(
+            "bounded_holder_discovery_was_invoked".to_owned(),
+            outcomes.holder_queries > 0,
+        );
+        checks.insert(
+            "replica_advertisement_path_was_invoked".to_owned(),
+            outcomes.advertisement_calls > 0,
+        );
+        checks.insert(
+            "corrupt_replica_rejected_and_publication_reused".to_owned(),
+            outcomes.corrupt_fallback,
+        );
+        checks.insert(
+            "corrupt_replica_did_not_trigger_origin".to_owned(),
+            outcomes.origin_unchanged_after_corrupt,
+        );
+        checks.insert(
+            "replica_restored_after_corruption_control".to_owned(),
+            outcomes.advertisement_restored,
+        );
+        checks.insert(
+            "corruption_control_invalidated_local_replica".to_owned(),
+            outcomes.replica_invalidations > 0,
+        );
+        checks.insert(
+            "replica_advertisement_withdrawn_on_worker_shutdown".to_owned(),
+            outcomes.advertisement_withdrawn_on_shutdown,
+        );
+        checks.insert(
+            "large_reference_path_verified".to_owned(),
+            outcomes.large_reference.verified,
+        );
+        checks.insert(
+            "large_reference_source_filled_once".to_owned(),
+            outcomes.large_reference.source_reads == 1,
+        );
+        checks.insert(
+            "large_reference_stage_budget_released".to_owned(),
+            outcomes.large_reference.stage_budget_available,
+        );
+        checks.insert(
+            "concurrent_disk_budget_rejects_and_recovers".to_owned(),
+            outcomes.disk_pressure.passed,
+        );
+        checks.insert(
+            "disk_hit_after_disk_store_reopen".to_owned(),
+            outcomes.disk_restart.disk_hit,
+        );
+        checks.insert(
+            "disk_hit_succeeded_with_redis_unavailable".to_owned(),
+            outcomes.disk_restart.redis_unavailable && outcomes.disk_restart.hit_returned,
+        );
+        checks.insert(
+            "disk_hit_missed_reopened_memory".to_owned(),
+            outcomes.disk_restart.memory_misses > 0,
+        );
+        checks.insert(
+            "disk_hit_skipped_peer_and_origin".to_owned(),
+            outcomes.disk_restart.peer_reads == 0 && outcomes.disk_restart.origin_unchanged,
+        );
+        checks.insert(
+            "composed_tier_budgets_remained_bounded".to_owned(),
+            outcomes.disk_restart.tier_budgets_bounded,
+        );
+        let failures = checks.values().filter(|passed| !**passed).count() as u64;
+        Ok(Counts {
+            successes: checks.len() as u64 - failures,
+            failures,
+        })
+    }
+
+    fn teardown(&mut self, _context: &ScenarioContext) -> Result<(), String> {
+        let Some(runtime) = self.runtime.take() else {
+            if let Some(redis) = self.redis.as_mut() {
+                redis.stop().map_err(|error| error.to_string())?;
+            }
+            return Ok(());
+        };
+        let cleanup = runtime.block_on(async { self.cleanup_runtime().await });
+        drop(runtime);
+        cleanup
+    }
+
+    fn cleanup_checks(&self) -> BTreeMap<String, bool> {
+        self.cleanup.clone()
+    }
+
+    fn evidence(&self) -> BTreeMap<String, String> {
+        self.evidence.clone()
+    }
+}
+
+impl CacheStackScenario {
     async fn run_stack(&mut self, context: &ScenarioContext) -> Result<Load, String> {
         let owners = [
             self.owners[0]
@@ -730,7 +890,7 @@ impl Scenario for CacheStackScenario {
             let large_reference = run_large_reference(&owners[0]).await?;
             let disk_pressure = run_disk_pressure(&scratch.join("pressure")).await?;
 
-            Ok(StackOutcomes {
+            Ok::<_, String>(StackOutcomes {
                 reader_successes,
                 managed_store_hit,
                 managed_store_invalidated,
@@ -766,7 +926,7 @@ impl Scenario for CacheStackScenario {
             })
         }
         .await;
-        let mut outcomes = outcomes.map_err(|error| error.to_string())?;
+        let mut outcomes = outcomes?;
         outcomes.advertisement_withdrawn_on_shutdown = self
             .stop_advertising_engine_and_check_withdrawal(
                 outcomes.origin_owner,
@@ -856,144 +1016,6 @@ impl Scenario for CacheStackScenario {
                 .min(READERS) as u64,
             concurrency: READERS as u64,
             duration_ms: elapsed,
-        })
-    }
-
-    fn check(&mut self, _context: &ScenarioContext, _load: &Load) -> Result<Counts, String> {
-        let outcomes = self
-            .outcomes
-            .as_ref()
-            .ok_or_else(|| "stack workload did not produce outcome counters".to_owned())?;
-        let mut checks = BTreeMap::new();
-        checks.insert(
-            "all_100_cold_reads_verified".to_owned(),
-            outcomes.reader_successes == READERS,
-        );
-        checks.insert(
-            "each_cold_reader_reached_both_local_tiers".to_owned(),
-            self.cold_read_coverage.has_all_readers(READERS),
-        );
-        checks.insert(
-            "one_origin_attempt".to_owned(),
-            outcomes.origin_attempts == 1,
-        );
-        checks.insert(
-            "one_healthy_origin_fill".to_owned(),
-            outcomes.origin_fills == 1,
-        );
-        checks.insert(
-            "managed_redis_store_round_trip".to_owned(),
-            outcomes.managed_store_hit,
-        );
-        checks.insert(
-            "managed_redis_store_invalidation".to_owned(),
-            outcomes.managed_store_invalidated,
-        );
-        checks.insert("bad_peer_proof_rejected".to_owned(), outcomes.auth_rejected);
-        checks.insert(
-            "bad_peer_proof_rejection_counted_at_server".to_owned(),
-            outcomes.bad_proof_rejections > 0,
-        );
-        checks.insert(
-            "peer_replica_write_committed".to_owned(),
-            outcomes.replica_writes > 0,
-        );
-        checks.insert(
-            "peer_write_reached_both_production_tiers".to_owned(),
-            outcomes.replica_memory_puts > 0 && outcomes.replica_disk_puts > 0,
-        );
-        checks.insert(
-            "authenticated_peer_read_used_real_socket".to_owned(),
-            outcomes.peer_reads > 0
-                && outcomes.authenticated_peer_reads > 0
-                && outcomes.peer_server_reads > 0
-                && outcomes.peer_server_authentications > 0,
-        );
-        checks.insert("peer_hit_served_by_peer_tier".to_owned(), outcomes.peer_hit);
-        checks.insert(
-            "peer_hit_missed_both_local_tiers".to_owned(),
-            outcomes.peer_memory_misses > 0 && outcomes.peer_disk_misses > 0,
-        );
-        checks.insert(
-            "peer_hit_attributed_to_peer_memory_or_disk".to_owned(),
-            outcomes.peer_hits > 0 && outcomes.peer_serving_tier != "none",
-        );
-        checks.insert(
-            "peer_hit_did_not_read_origin".to_owned(),
-            outcomes.origin_unchanged_after_peer,
-        );
-        checks.insert(
-            "bounded_holder_discovery_found_replica".to_owned(),
-            outcomes.holder_hints > 0,
-        );
-        checks.insert(
-            "bounded_holder_discovery_was_invoked".to_owned(),
-            outcomes.holder_queries > 0,
-        );
-        checks.insert(
-            "replica_advertisement_path_was_invoked".to_owned(),
-            outcomes.advertisement_calls > 0,
-        );
-        checks.insert(
-            "corrupt_replica_rejected_and_publication_reused".to_owned(),
-            outcomes.corrupt_fallback,
-        );
-        checks.insert(
-            "corrupt_replica_did_not_trigger_origin".to_owned(),
-            outcomes.origin_unchanged_after_corrupt,
-        );
-        checks.insert(
-            "replica_restored_after_corruption_control".to_owned(),
-            outcomes.advertisement_restored,
-        );
-        checks.insert(
-            "corruption_control_invalidated_local_replica".to_owned(),
-            outcomes.replica_invalidations > 0,
-        );
-        checks.insert(
-            "replica_advertisement_withdrawn_on_worker_shutdown".to_owned(),
-            outcomes.advertisement_withdrawn_on_shutdown,
-        );
-        checks.insert(
-            "large_reference_path_verified".to_owned(),
-            outcomes.large_reference.verified,
-        );
-        checks.insert(
-            "large_reference_source_filled_once".to_owned(),
-            outcomes.large_reference.source_reads == 1,
-        );
-        checks.insert(
-            "large_reference_stage_budget_released".to_owned(),
-            outcomes.large_reference.stage_budget_available,
-        );
-        checks.insert(
-            "concurrent_disk_budget_rejects_and_recovers".to_owned(),
-            outcomes.disk_pressure.passed,
-        );
-        checks.insert(
-            "disk_hit_after_disk_store_reopen".to_owned(),
-            outcomes.disk_restart.disk_hit,
-        );
-        checks.insert(
-            "disk_hit_succeeded_with_redis_unavailable".to_owned(),
-            outcomes.disk_restart.redis_unavailable && outcomes.disk_restart.hit_returned,
-        );
-        checks.insert(
-            "disk_hit_missed_reopened_memory".to_owned(),
-            outcomes.disk_restart.memory_misses > 0,
-        );
-        checks.insert(
-            "disk_hit_skipped_peer_and_origin".to_owned(),
-            outcomes.disk_restart.peer_reads == 0 && outcomes.disk_restart.origin_unchanged,
-        );
-        checks.insert(
-            "composed_tier_budgets_remained_bounded".to_owned(),
-            outcomes.disk_restart.tier_budgets_bounded,
-        );
-        let failures = checks.values().filter(|passed| !**passed).count() as u64;
-        Ok(Counts {
-            successes: checks.len() as u64 - failures,
-            failures,
         })
     }
 
@@ -1242,28 +1264,6 @@ impl Scenario for CacheStackScenario {
         ))
     }
 
-    fn teardown(&mut self, _context: &ScenarioContext) -> Result<(), String> {
-        let Some(runtime) = self.runtime.take() else {
-            if let Some(redis) = self.redis.as_mut() {
-                redis.stop().map_err(|error| error.to_string())?;
-            }
-            return Ok(());
-        };
-        let cleanup = runtime.block_on(async { self.cleanup_runtime().await });
-        drop(runtime);
-        cleanup
-    }
-
-    fn cleanup_checks(&self) -> BTreeMap<String, bool> {
-        self.cleanup.clone()
-    }
-
-    fn evidence(&self) -> BTreeMap<String, String> {
-        self.evidence.clone()
-    }
-}
-
-impl CacheStackScenario {
     async fn cleanup_runtime(&mut self) -> Result<(), String> {
         let mut errors = Vec::new();
         let mut workers_joined = true;
@@ -1345,7 +1345,7 @@ impl CacheStackScenario {
         if let Some(mut redis) = self.redis.take() {
             let address = redis.address();
             redis_stopped = redis.stop().is_ok() && redis.pid().is_none();
-            redis_port_reusable = TcpListener::bind(address).is_ok();
+            redis_port_reusable = TcpListener::bind(address).await.is_ok();
             if !redis_stopped {
                 errors.push("owned Redis process did not stop and reap".to_owned());
             }
@@ -1882,7 +1882,7 @@ impl LoopbackPeers {
     fn find(&self, peer: &Bytes) -> io::Result<&PeerTarget> {
         self.targets
             .iter()
-            .find(|target| &target.id == peer)
+            .find(|target| target.id == peer)
             .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer is not approved"))
     }
 
