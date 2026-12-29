@@ -89,6 +89,10 @@ reported zero losses and errors throughout the window.
 | relay-b | us-east-1b | 20,000 | 1,181 | 74,971 | 98.0 ms | 385.8 MiB | 386.6 MiB |
 | relay-c | us-east-1c | 20,000 | 1,158 | 74,958 | 88.4 ms | 388.7 MiB | 388.7 MiB |
 
+Across the same 240 samples per relay, the device socket count was
+40,000–40,014. Median relay RSS under load ranged from 780.9 to 782.3 MiB
+and the highest sample was 823.3 MiB.
+
 The shared window verified 224,879 calls. Its lowest combined second
 was 3,529 calls. All 243,750 scheduled calls across warmup,
 the measured window and drain succeeded. The workload sent each HTTP
@@ -122,8 +126,9 @@ Redis, worker settings and offered load. At idle, each relay held 20,000
 sessions with 20,000 sockets. Median RSS was 386.8, 387.3 and 389.0 MiB.
 The primer verified 20,000 calls on each relay. The next common 60 seconds
 started at 2026-12-29T11:38:00Z. Each relay held all 20,000 live exits
-without a worker loss in the window. Every relay sample recorded at least
-40,000 attached device sockets while requests were active.
+without a worker loss in the window. Across the 240 samples per relay,
+the device socket count was 40,000–40,025. Median RSS under load ranged
+from 809.9 to 811.3 MiB and the highest sample was 849.9 MiB.
 
 | Zone | Lowest verified calls/s | Verified calls in window | p99 including warmup |
 | --- | ---: | ---: | ---: |
@@ -152,6 +157,14 @@ backup checksum checks. A local rollout rehearsal covered success and
 verified restoration after an executable mismatch, a failed restart, and
 a service left running the old executable. The preflight did not restart
 the demo.
+
+The existing demo has wide HTTP windows and uses the default idle-socket
+policy. A separate preflight on that host validated the proposed
+120-second parking window, quiet TLS and a loopback-only metrics listener
+against the active configuration. The configuration digest and live relay
+process stayed the same. The updated rollout pairs these settings with an
+attested build that contains the idle-timer fix. Its local rehearsal
+also verified restoration when the private metrics check failed.
 
 ## Check a saved trial offline
 

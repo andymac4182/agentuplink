@@ -86,15 +86,20 @@ A retry after an uncertain write can repeat a side effect.
 | none | `pool`, `pins`, `requests`, listener policy, and stream admission in `flow` | none of `quinn`, `quinn-proto`, `h3` or `h3-quinn` |
 | `quic` | `flow::PeerWindows` and the window functions | `quinn` |
 | `http3` (default) | `h3_body`, and `quic` | `h3`, `quinn` |
+| `http2` | authenticated HTTP/2 peer streams and caller-owned rustls TLS settings | `h2`, `http`, `rustls`, `tokio-rustls` |
 | `pinned-origin` | The origin pin error, independent of the others | none |
 
 `http3` is on by default so that existing pins build as before. A consumer
-that only speaks HTTP/2 sets `default-features = false` and brings its own
-HTTP/2 library. This crate has no HTTP/2 adapter yet. `quic` and `http3`
+that only speaks HTTP/2 sets `default-features = false` and enables `http2`.
+That build has no QUIC dependencies. Callers supply their own rustls client
+and server configurations, including trust roots, certificate identities and
+crypto provider. The adapter fixes ALPN to `h2`, disables early data, bounds
+stream and connection flow control, and makes a request body available only
+after the caller admits its authenticated request head. `quic` and `http3`
 need the [patched `h3` and `quinn-proto`](reusable-crates.md#distribution)
 in the root manifest, as before. The
-[boundary check](../scripts/check-crate-boundaries.py) resolves and compiles
-the core and the HTTP/3 build from outside the workspace.
+[boundary check](../scripts/check-crate-boundaries.py) resolves independent
+consumers for the core, HTTP/2 and HTTP/3 builds.
 
 ## Peer connection pool
 
@@ -145,6 +150,17 @@ a local scheduling pause contributes one observation on resumption.
 The relay's carrier adapters apply the decision to admission, existing
 waiters and connection closure. See [cluster liveness](cluster.md) for
 the relay outcomes and retry contract.
+
+On macOS arm64 at `85df3cdd`, the HTTP/3 loopback blackhole notified the
+waiter at 1.49 s and closed the connection at 5.26 s. The accepting side
+released it by 5.54 s. Across the four TCP carriers, notification took
+1.65–1.68 s and closure took 5.43–5.56 s. The TCP fixture also held only
+replies for two seconds and completed the original request after progress
+resumed. Persistent loss preserved an unrelated peer and reconnection
+did not repeat the counted request. The HTTP/3 delayed and impaired
+burst fixtures passed with the expected payloads under delay, loss,
+packet size limits and reordering. Eight deterministic detector tests
+passed on the HTTP/2-only Rust 1.95 profile.
 
 ## Buffers and latency
 
@@ -232,6 +248,45 @@ cargo test --locked -p tunnel-transport --test peer_stalls
 cargo test --release --locked -p tunnel-transport --test peer_stalls -- --ignored --nocapture --test-threads=1
 cargo test --locked -p tunnel-transport --test e1_peer_liveness -- --include-ignored --test-threads=1
 ```
+
+The standalone consumer matrix builds identical locked dependencies outside
+the workspace on Rust 1.95.0. It includes default, minimal, disk, Redis and
+coordination cache profiles, and isolated HTTP/2, HTTP/3 and combined
+transport profiles. The HTTP/2-only consumer also runs its API smoke check
+with the QUIC crates absent from its normal dependency graph.
+
+```sh
+python3.11 -P scripts/check-crate-boundaries.py --mesh-msrv --compile \
+  --target-dir target/mesh-consumer-msrv \
+  --evidence-json /tmp/mesh-consumer-msrv.json \
+  --require-profile mesh-transport-http2-consumer \
+  --require-profile mesh-transport-http2-http3-consumer
+```
+
+### HTTP/2 adapter qualification
+
+At `85df3cdd5f1ed62a0c1d5e82d26b5435224618b2` on macOS arm64,
+Rust 1.95.0 passed the 80 library tests and five authenticated loopback
+tests with only the `http2` feature enabled. The same profile passed
+strict all-target Clippy. The loopback tests exercised independent
+caller TLS configurations, a missing client certificate, wrong trust
+root, wrong server name and incompatible ALPN. They also verified
+concurrent streams, a backpressured sibling, refusal and GOAWAY, and
+cancellation before and after request END_STREAM.
+
+The relay passed 43 carrier checks, 12 stream stall checks, 16 liveness
+checks and 16 GOAWAY checks with Rust 1.100.1. The two regressions from
+the initial integration now pass. A TLS ALPN alert stays a carrier
+negotiation failure, so the combined failure can list the attempted
+carriers. The standalone adapter exposes typed HTTP/2 cancellation.
+The relay still reports ambiguous stream interruption through its
+existing peer stream error.
+
+The Rust 1.95.0 external matrix passed all 14 locked profiles. Its HTTP/2
+fixture executed with 42 normal package IDs, h2 0.4.21, rustls 0.23.49 and
+Tokio 1.55.1. The normal graph excludes QUIC and HTTP/3. An injected Redis
+dependency violated the minimal-cache graph check, and a locked
+dependency requiring Rust 1.96 was rejected by the 1.95 compiler.
 
 The shared scenario contract, report fields, required-fixture behavior and
 repeatable local commands are in the
@@ -340,6 +395,72 @@ Cargo's locked resolver to check requirements. The
 [version controls](../scripts/test_mesh_versions.py) exercise a one-crate patch,
 an incompatible sibling revision and its coordinated upgrade, and invalid
 metadata.
+
+### Source compatibility
+
+Run `scripts/check-mesh-api-compatibility.py` before preparing a shared-mesh
+release. It first runs the independent-version and locked dependency check,
+then calls `cargo-semver-checks` 0.52.0 with Rust 1.95.0 and an explicit full
+baseline commit. Both revisions use the same host target and an isolated
+`target/mesh-api-compatibility-1.95` directory. It checks every independently
+versioned library and the `mesh-redis` compatibility crate. The matrix includes
+cache default and minimal profiles, transport's HTTP/2-only, explicit HTTP/3,
+and combined default consumer profiles, plus default, minimal, and all-feature
+coverage for the other crates
+that define features. The tool compiles each side's public API and runs its
+available downstream compile witnesses. This source gate does not replace the
+separate wire and on-disk compatibility checks.
+
+The baseline argument is required; the script has no default tag or `HEAD`
+fallback. It must be a full commit distinct from the clean candidate and an
+ancestor of it. `--baseline-review` must name committed JSON under `docs/` that
+approves that exact SHA, names its reviewer, gives a timestamp with an explicit
+offset, and records the review scope and rationale. The release manifest checks
+that review file and its digest against the candidate. An intentional break
+before 1.0 needs the prescribed minor increment; after 1.0 it needs a major
+increment. The checker requires committed migration notes for a breaking
+increment, a removed supported feature, or a raised minimum Rust version.
+
+The review file has this shape; replace every placeholder with the result of a
+real review before using it:
+
+```json
+{
+  "schema": 1,
+  "decision": "approved",
+  "baseline_commit": "<full 40-character commit ID>",
+  "reviewed_by": ["<reviewer>"],
+  "reviewed_at": "YYYY-MM-DDTHH:MM:SS+10:00",
+  "scope": "Public APIs and supported feature profiles for the shared mesh crates.",
+  "rationale": "<why this exact source revision is the supported baseline>"
+}
+```
+
+```sh
+cargo +1.95.0 install --locked --version 0.52.0 cargo-semver-checks
+python3 -I -B scripts/check-mesh-api-compatibility.py \
+  --candidate-commit "$CANDIDATE_COMMIT" \
+  --baseline-commit "$REVIEWED_BASELINE_COMMIT" \
+  --baseline-review docs/mesh-compatibility-baselines/review.json \
+  --migration-notes docs/mesh-release-notes.md \
+  --output /tmp/mesh-compatibility.json \
+  --target-dir target/mesh-api-compatibility-1.95
+```
+
+Omit `--migration-notes` when the candidate has no breaking version increment.
+The comparison JSON records the reviewed baseline, candidate source digests,
+tool version, every feature profile and its output. Supply that file to
+`mesh-release-manifest.py`; it verifies that the reviewed baseline is the
+release's previous commit and that all shared crates and required profiles
+passed.
+
+No shared-mesh release tag is visible on `origin` at this point. The first real
+baseline review and Rust 1.95 qualification remain pending; do not infer a
+baseline from a binary development tag or choose one automatically. The
+compatibility controls are exercised with synthetic additive and breaking
+fixtures using a synthetic Cargo/tool stand-in; they check gate orchestration,
+not the real tool's findings. The actual `cargo-semver-checks` run, first
+reviewed baseline and release qualification remain pending.
 
 ### Release manifest
 

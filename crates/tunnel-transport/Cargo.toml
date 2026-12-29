@@ -15,7 +15,7 @@ h2-release-router = []
 
 [dependencies]
 arc-swap = "1.9"
-mesh-transport = { path = "../mesh-transport", default-features = false, features = ["http3", "pinned-origin"] }
+mesh-transport = { path = "../mesh-transport", version = "0.1.0", default-features = false, features = ["http2", "http3", "pinned-origin"] }
 mesh-http = { path = "../mesh-http" }
 tunnel-identity = { path = "../tunnel-identity", features = ["peer-support"] }
 tunnel-rush = { path = "../tunnel-rush" }

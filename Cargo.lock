@@ -2133,12 +2133,17 @@ name = "mesh-transport"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "h2",
  "h3",
+ "http",
  "mesh-http",
  "quinn",
+ "rcgen",
  "rustix",
+ "rustls",
  "thiserror 2.0.27",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
 ]
 

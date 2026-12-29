@@ -614,10 +614,8 @@ impl PeerScheduler {
                 }
             }
             match existing {
-                existing if existing == key => {
-                    if slot.guard.load(Ordering::Acquire) == guard {
-                        return Some(slot);
-                    }
+                existing if existing == key && slot.guard.load(Ordering::Acquire) == guard => {
+                    return Some(slot);
                 }
                 0 if create
                     && slot

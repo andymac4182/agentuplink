@@ -64,6 +64,68 @@ child exits nonzero as expected, and the runner still verifies cleanup. This
 lets a consumer report an intentionally detected defect without turning the
 qualification command into a false green.
 
+## Redis outage qualification
+
+`crates/mesh-cache-distributed/tests/redis_outage_qualification.rs` adds the
+consumer-side #355 scenario to the same runner. Its loopback RESP fixture
+records a refused dial, holds one connected read silent, and commits an
+`INCR` before dropping its reply. Eight safe readers contend against the
+configured owner and shared queues; the report includes attempt and dial caps,
+outcomes against original deadlines, queue peaks and gauges after recovery,
+elapsed recovery and cleanup, and whether the fixture port can be rebound. A later GET
+must observe the single committed increment. A verified local cache hit is
+allowed without a lease lookup; after a cold miss, a committed-but-unknown
+lease acquire that returns no reply must fail before origin access or fenced
+publication.
+
+Run the scenario from the repository root with the pinned toolchain:
+
+```sh
+AGENT_UPLINK_REVISION="$(git rev-parse HEAD)" \
+AGENT_UPLINK_TOOLCHAIN="$(rustc +1.100.1 --version)" \
+cargo +1.100.1 test --locked -p mesh-cache-distributed \
+  --features coordination --test redis_outage_qualification -- \
+  --exact redis_owner_outage_qualification_reports_bounded_recovery --nocapture
+```
+
+The focused companion suites retain the existing refusal, silence, deadline,
+overload, dropped-INCR and fenced-cache controls:
+
+```sh
+cargo +1.100.1 test --locked -p redis-transport --test connect --test owner
+cargo +1.100.1 test --locked -p mesh-cache-distributed --features coordination --test engine
+```
+
+For the Redis coordination adapter's existing committed-acquire/lost-reply
+control, run its ignored loopback Redis test when `redis-server` is installed:
+
+```sh
+cargo +1.100.1 test --locked -p mesh-coordination --features redis --test redis -- \
+  --ignored dropped_redis_reply_reports_unknown_without_replaying_the_acquire
+```
+
+On macOS arm64 with Rust 1.95.0, `9668c5710d3f8a9fa92e38505a2343703a19d052` passed
+the 11-check outage scenario, strict Clippy and 77 all-feature crate
+checks. The preceding candidate with the same outage scenario passed
+12 additional repetitions. The refused dial left the caller's command
+unsent and used its original 150 ms deadline. Eight callers joined,
+six were refused before dispatch, and three safe read attempts stayed
+below the bound of four. The configured active and queued peaks were
+both 2 of 2 and queued bytes peaked at 50 of 1,024. The counter mutation
+committed once, the caller saw an unknown outcome, and a later GET
+returned one. After recovery all four gauges were zero and the
+fixture listener's port could be reused. The authority control permitted
+the verified local hit and performed no origin read or fenced publish
+after the unknown acquire.
+
+All 22 Redis owner and connection companion tests passed. Redis 8.10.3
+also passed the five opt-in cache checks and the committed-acquire
+control. Its observer recovered generation one after the acquire reply
+was dropped. These are the bounded-deadline, safe-retry and overload
+conditions from [#329](https://github.com/andymac4182/agentuplink/issues/329),
+[#331](https://github.com/andymac4182/agentuplink/issues/331) and
+[#333](https://github.com/andymac4182/agentuplink/issues/333).
+
 ## JSONL report contract
 
 Each output line is one scenario record with schema version `1`:

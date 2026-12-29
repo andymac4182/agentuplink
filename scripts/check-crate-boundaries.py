@@ -5,12 +5,17 @@ Each fixture copies the virtual workspace lock into a temporary root. Cargo
 normalizes that copy offline so the temporary package can be added, then the
 gate repeats metadata and tree resolution with ``--locked --offline``. Registry
 tuples must already occur in the repository lock. The default is graph-only;
-``--compile`` also checks every fixture. Nothing is written to the checkout.
+``--compile`` also checks every fixture. ``--mesh-msrv`` selects the standalone
+cache and transport matrix on Rust 1.95.0. ``--evidence-json`` emits the exact
+normal trees, requested features, candidate digests, toolchain, and deny rules.
+Nothing is written to the checkout unless a caller explicitly chooses a path
+inside it for evidence or ``--target-dir``.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -53,6 +58,10 @@ class Fixture:
     no_default_features: frozenset[str] = frozenset()
     # Direct dependencies from the registry, at the version of our lock.
     registry: tuple[str, ...] = ()
+    # Until the HTTP/2 adapter lands, its two matrix rows are recorded as
+    # pending. Once the feature exists, they are checked like every other row.
+    pending_features: tuple[tuple[str, str], ...] = ()
+    enabled_features: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
 def workspace_edition() -> str:
@@ -79,11 +88,11 @@ def root_toolchain() -> str:
     return channel
 
 
-def root_environment() -> dict[str, str]:
+def root_environment(channel: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
     # Independent roots do not inherit Cargo's workspace toolchain discovery.
-    # Always use the checked-in pin (currently Rust 1.100.1), including CI.
-    env["RUSTUP_TOOLCHAIN"] = root_toolchain()
+    # Use the checked-in pin by default; mesh qualification selects Rust 1.95.
+    env["RUSTUP_TOOLCHAIN"] = channel or root_toolchain()
     return env
 
 
@@ -347,6 +356,22 @@ fn main() {
 }
 """
 
+MESH_HTTP2_SOURCE = """\
+fn main() {
+    let _: Option<mesh_transport::http2::ClientTls> = None;
+    let _: Option<mesh_transport::http2::ServerTls> = None;
+    let _: Option<mesh_transport::http2::Error> = None;
+    let _ = mesh_transport::http2::Limits::default();
+    assert_eq!(mesh_transport::http2::H2_ALPN, b"h2");
+}
+"""
+
+MESH_CACHE_SOURCE = """\
+fn main() {
+    let _: Option<mesh_cache_distributed::MemoryStore> = None;
+}
+"""
+
 
 def names(*names: str) -> frozenset[str]:
     return frozenset(names)
@@ -355,6 +380,179 @@ def names(*names: str) -> frozenset[str]:
 RELAY_STACK = names("axum", "tunnel-relay", "tunnel-relay-engine", "tunnel-transport", *PATCHES, "quinn")
 # Products build on the mesh crates, never the other way round.
 MESH_FORBIDDEN = names("axum", "hyper", "redis", "rustls", "tunnel-identity", "tunnel-protocol", "tunnel-transport")
+MESH_H2_FORBIDDEN = MESH_FORBIDDEN - names("rustls")
+CACHE_TRANSPORT_FORBIDDEN = names(
+    "axum", "h2", "h3", "h3-quinn", "hyper", "mesh-transport", "quinn", "quinn-proto",
+    "tunnel-identity", "tunnel-protocol", "tunnel-transport",
+)
+CACHE_MINIMAL_FORBIDDEN = CACHE_TRANSPORT_FORBIDDEN | names(
+    "crossbeam-queue", "mesh-coordination", "redis", "redis-transport", "rustix", "sha2", "uuid",
+)
+CACHE_DISK_FORBIDDEN = CACHE_TRANSPORT_FORBIDDEN | names(
+    "crossbeam-queue", "mesh-coordination", "redis", "redis-transport", "uuid",
+)
+CACHE_REDIS_FORBIDDEN = CACHE_TRANSPORT_FORBIDDEN | names("mesh-coordination", "rustix", "sha2", "uuid")
+CACHE_COORDINATION_FORBIDDEN = CACHE_TRANSPORT_FORBIDDEN | names(
+    "crossbeam-queue", "redis", "redis-transport", "rustix",
+)
+
+
+def cache_fixture(
+    name: str,
+    *,
+    features: tuple[str, ...] = (),
+    no_default_features: bool = False,
+    present: frozenset[str] = frozenset(),
+    forbidden: frozenset[str] = CACHE_MINIMAL_FORBIDDEN,
+) -> Fixture:
+    enabled_features = {}
+    if features:
+        enabled_features["mesh-cache-distributed"] = names(*features)
+    if "disk" in features:
+        enabled_features["mesh-cache"] = names("disk")
+    if "coordination" in features and "redis" in features:
+        enabled_features["mesh-coordination"] = names("redis")
+    return Fixture(
+        name,
+        ("mesh-cache-distributed",),
+        MESH_CACHE_SOURCE,
+        {"mesh-cache-distributed": names("bytes", "mesh-cache", "tokio")},
+        {"mesh-cache-distributed": present},
+        {"mesh-cache-distributed": forbidden},
+        features={"mesh-cache-distributed": features},
+        no_default_features=(names("mesh-cache-distributed") if no_default_features else frozenset()),
+        enabled_features=enabled_features,
+    )
+
+
+def transport_fixture(
+    name: str,
+    *,
+    features: tuple[str, ...] = (),
+    no_default_features: bool = False,
+    present: frozenset[str] = frozenset(),
+    forbidden: frozenset[str] = MESH_FORBIDDEN | names(*PATCHES, "h2", "quinn"),
+    direct: frozenset[str] = names("mesh-http", "thiserror", "tokio", "tokio-util"),
+    patches: dict[str, str] | None = None,
+    pending_features: tuple[tuple[str, str], ...] = (),
+    enabled_features: dict[str, frozenset[str]] | None = None,
+    source: str = MESH_CORE_SOURCE,
+) -> Fixture:
+    return Fixture(
+        name,
+        ("mesh-transport",),
+        source,
+        {"mesh-transport": direct},
+        {"mesh-transport": present},
+        {"mesh-transport": forbidden},
+        patches=patches or {},
+        features={"mesh-transport": features},
+        no_default_features=(names("mesh-transport") if no_default_features else frozenset()),
+        registry=("tokio", "tokio-util"),
+        pending_features=pending_features,
+        enabled_features=enabled_features or {},
+    )
+
+
+MESH_FIXTURES = (
+    cache_fixture("mesh-cache-default-consumer"),
+    cache_fixture("mesh-cache-minimal-consumer", no_default_features=True),
+    cache_fixture(
+        "mesh-cache-disk-consumer",
+        features=("disk",),
+        present=names("sha2"),
+        forbidden=CACHE_DISK_FORBIDDEN,
+    ),
+    cache_fixture(
+        "mesh-cache-redis-consumer",
+        features=("redis",),
+        present=names("redis-transport"),
+        forbidden=CACHE_REDIS_FORBIDDEN,
+    ),
+    cache_fixture(
+        "mesh-cache-coordination-consumer",
+        features=("coordination",),
+        present=names("mesh-coordination", "sha2", "uuid"),
+        forbidden=CACHE_COORDINATION_FORBIDDEN,
+    ),
+    cache_fixture(
+        "mesh-cache-redis-coordination-consumer",
+        features=("coordination", "redis"),
+        present=names("mesh-coordination", "redis-transport", "sha2", "uuid"),
+        forbidden=CACHE_TRANSPORT_FORBIDDEN,
+    ),
+    cache_fixture(
+        "mesh-cache-all-backends-consumer",
+        features=("coordination", "disk", "redis"),
+        present=names("mesh-coordination", "redis-transport", "sha2", "uuid"),
+        forbidden=CACHE_TRANSPORT_FORBIDDEN,
+    ),
+    transport_fixture(
+        "mesh-transport-core-consumer",
+        no_default_features=True,
+    ),
+    transport_fixture(
+        "mesh-transport-default-consumer",
+        present=names("h3", "quinn"),
+        forbidden=MESH_FORBIDDEN,
+        patches={"h3": PATCHES["h3"], "quinn-proto": PATCHES["quinn-proto"]},
+        enabled_features={"mesh-transport": names("http3", "quic")},
+    ),
+    transport_fixture(
+        "mesh-transport-quic-consumer",
+        features=("quic",),
+        no_default_features=True,
+        present=names("quinn"),
+        forbidden=MESH_FORBIDDEN | names("h3", "h3-quinn"),
+        patches={"quinn-proto": PATCHES["quinn-proto"]},
+        enabled_features={"mesh-transport": names("quic")},
+    ),
+    transport_fixture(
+        "mesh-transport-http2-consumer",
+        features=("http2",),
+        no_default_features=True,
+        present=names("h2"),
+        forbidden=MESH_H2_FORBIDDEN | names(*PATCHES, "quinn"),
+        direct=names("bytes", "h2", "http", "mesh-http", "rustls", "thiserror", "tokio", "tokio-rustls", "tokio-util"),
+        pending_features=(("mesh-transport", "http2"),),
+        enabled_features={"mesh-transport": names("http2")},
+        source=MESH_HTTP2_SOURCE,
+    ),
+    transport_fixture(
+        "mesh-transport-http3-consumer",
+        features=("http3",),
+        no_default_features=True,
+        present=names("h3", "quinn"),
+        forbidden=MESH_FORBIDDEN,
+        direct=names("h3", "mesh-http", "quinn", "thiserror", "tokio", "tokio-util"),
+        patches={"h3": PATCHES["h3"], "quinn-proto": PATCHES["quinn-proto"]},
+        enabled_features={"mesh-transport": names("http3", "quic")},
+        source=MESH_HTTP3_SOURCE,
+    ),
+    transport_fixture(
+        "mesh-transport-http2-http3-consumer",
+        features=("http2", "http3"),
+        no_default_features=True,
+        present=names("h2", "h3", "quinn"),
+        forbidden=MESH_H2_FORBIDDEN,
+        direct=names("bytes", "h2", "h3", "http", "mesh-http", "quinn", "rustls", "thiserror", "tokio", "tokio-rustls", "tokio-util"),
+        patches={"h3": PATCHES["h3"], "quinn-proto": PATCHES["quinn-proto"]},
+        pending_features=(("mesh-transport", "http2"),),
+        enabled_features={"mesh-transport": names("http2", "http3", "quic")},
+        source=MESH_HTTP3_SOURCE,
+    ),
+    transport_fixture(
+        "mesh-transport-pinned-origin-consumer",
+        features=("pinned-origin",),
+        no_default_features=True,
+        enabled_features={"mesh-transport": names("pinned-origin")},
+    ),
+)
+MESH_TRANSPORT_BASELINE_FIXTURES = tuple(
+    fixture
+    for fixture in MESH_FIXTURES
+    if fixture.name in {"mesh-transport-core-consumer", "mesh-transport-http2-consumer", "mesh-transport-http3-consumer"}
+)
 
 FIXTURES = (
     Fixture(
@@ -540,25 +738,7 @@ FIXTURES = (
         },
         patches=PATCHES | WEBSOCKET_PATCH,
     ),
-    Fixture(
-        "mesh-transport-core-consumer",
-        ("mesh-transport",),
-        MESH_CORE_SOURCE,
-        {"mesh-transport": names("mesh-http", "tokio", "tokio-util")},
-        {},
-        {"mesh-transport": MESH_FORBIDDEN | names(*PATCHES, "quinn")},
-        no_default_features=names("mesh-transport"),
-        registry=("tokio", "tokio-util"),
-    ),
-    Fixture(
-        "mesh-transport-http3-consumer",
-        ("mesh-transport",),
-        MESH_HTTP3_SOURCE,
-        {"mesh-transport": names("h3", "quinn")},
-        {},
-        {"mesh-transport": MESH_FORBIDDEN},
-        patches={name: PATCHES[name] for name in ("h3", "quinn-proto")},
-    ),
+    *MESH_TRANSPORT_BASELINE_FIXTURES,
     Fixture(
         "m0-25-exit-core-consumer",
         ("tunnel-exit-core", "tunnel-protocol", "tunnel-identity", "tunnel-http-bridge"),
@@ -621,13 +801,26 @@ def metadata(cargo: str, root: Path, env: dict[str, str]) -> dict:
         raise GateError(f"Cargo metadata was not JSON: {error}") from error
 
 
-def tree(cargo: str, root: Path, package: str, target: str | None, env: dict[str, str]) -> tuple[set[str], set[str]]:
+def activated_features(document: dict) -> dict[str, set[str]]:
+    names_by_id = {package["id"]: package["name"] for package in document.get("packages", [])}
+    result: dict[str, set[str]] = {}
+    for node in document.get("resolve", {}).get("nodes", []):
+        package_name = names_by_id.get(node["id"])
+        if package_name is not None:
+            result.setdefault(package_name, set()).update(node.get("features", []))
+    return result
+
+
+def tree(
+    cargo: str, root: Path, package: str, target: str | None, env: dict[str, str]
+) -> tuple[set[str], set[str], list[str]]:
     args = ["tree", "--locked", "--offline"]
     if target:
         args += ["--target", target]
     args += ["--edges", "normal", "--prefix", "depth", "--no-dedupe", "--format", "{p}", "-p", package]
     names: set[str] = set()
     direct: set[str] = set()
+    rendered: list[str] = []
     for line in run(cargo, args, root, env).splitlines():
         match = TREE_LINE.match(line)
         if match:
@@ -635,9 +828,64 @@ def tree(cargo: str, root: Path, package: str, target: str | None, env: dict[str
             names.add(name)
             if depth == 1:
                 direct.add(name)
+            rendered.append(line.replace(str(ROOT), "$CHECKOUT").replace(str(root), "$CONSUMER"))
     if package not in names:
         raise GateError(f"cargo tree omitted {package}")
-    return names, direct
+    return names, direct, rendered
+
+
+def missing_profile_features(fixture: Fixture) -> list[str]:
+    missing = []
+    for package, feature in fixture.pending_features:
+        path = ROOT / "crates" / package / "Cargo.toml"
+        try:
+            document = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            raise GateError(f"cannot read feature manifest {path}: {error}") from error
+        if feature not in document.get("features", {}):
+            missing.append(f"{package}/{feature}")
+    return missing
+
+
+def source_tree_sha256(path: Path) -> str:
+    if not path.is_dir():
+        raise GateError(f"candidate source directory is missing: {path}")
+    digest = hashlib.sha256()
+    for file in sorted(candidate for candidate in path.rglob("*") if candidate.is_file()):
+        if any(part in {"target", "__pycache__"} for part in file.parts):
+            continue
+        digest.update(file.relative_to(ROOT).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(file.read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def candidate_identity() -> dict[str, object]:
+    try:
+        commit = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True, capture_output=True, check=True
+        ).stdout.strip()
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise GateError(f"cannot identify candidate commit: {error}") from error
+    candidate_roots = (
+        "crates/mesh-cache-distributed",
+        "crates/mesh-cache",
+        "crates/mesh-coordination",
+        "crates/mesh-http",
+        "crates/mesh-transport",
+        "crates/redis-transport",
+        "vendor/h3",
+        "vendor/h3-quinn",
+        "vendor/quinn-proto",
+    )
+    return {
+        "commit": commit,
+        "source_sha256": {
+            name: source_tree_sha256(ROOT / name)
+            for name in candidate_roots
+        },
+    }
 
 
 def manifest(fixture: Fixture) -> str:
@@ -652,15 +900,34 @@ def manifest(fixture: Fixture) -> str:
     ]
     for name in fixture.dependencies:
         path = json.dumps(str(ROOT / "crates" / name))
+        version = json.dumps(crate_version(name))
         features = json.dumps(fixture.features.get(name, ()))
         default = json.dumps(name not in fixture.no_default_features)
-        lines.append(f"{name} = {{ path = {path}, default-features = {default}, features = {features} }}")
+        lines.append(
+            f"{name} = {{ path = {path}, version = {version}, "
+            f"default-features = {default}, features = {features} }}"
+        )
     lines += [f'{name} = "*"' for name in fixture.registry]
     if fixture.patches:
         lines += ["", "[patch.crates-io]"] + [
             f'{name} = {{ path = {json.dumps(str(VENDOR / name))} }}' for name in fixture.patches
         ]
     return "\n".join(lines) + "\n"
+
+
+def crate_version(name: str) -> str:
+    path = ROOT / "crates" / name / "Cargo.toml"
+    try:
+        package = tomllib.loads(path.read_text(encoding="utf-8"))["package"]
+        version = package.get("version")
+        if isinstance(version, dict) and version.get("workspace") is True:
+            workspace = tomllib.loads(WORKSPACE_MANIFEST.read_text(encoding="utf-8"))
+            version = workspace["workspace"]["package"]["version"]
+    except (KeyError, OSError, tomllib.TOMLDecodeError) as error:
+        raise GateError(f"cannot read independent version for {name} from {path}: {error}") from error
+    if not isinstance(version, str) or not version:
+        raise GateError(f"{name} must have an explicit package version before it can be a consumer dependency")
+    return version
 
 
 def check_fixture(
@@ -670,7 +937,8 @@ def check_fixture(
     target: str | None,
     compile_fixture: bool,
     target_dir: Path,
-) -> None:
+    toolchain: str,
+) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix=fixture.name + "-") as directory:
         root = Path(directory)
         (root / "src").mkdir()
@@ -679,7 +947,7 @@ def check_fixture(
         shutil.copy2(LOCK, root / "Cargo.lock")
         # Cargo runs outside ROOT for the consumer. Rustup would otherwise
         # ignore the workspace pin and silently pick the host default.
-        env = root_environment()
+        env = root_environment(toolchain)
         env["CARGO_TARGET_DIR"] = str(target_dir)
 
         document = metadata(cargo, root, env)
@@ -692,11 +960,19 @@ def check_fixture(
         missing = set(fixture.dependencies) - packages
         if missing:
             raise GateError(f"{fixture.name}: metadata omitted {', '.join(sorted(missing))}")
+        active = activated_features(document)
+        for package, required in fixture.enabled_features.items():
+            missing = required - active.get(package, set())
+            if missing:
+                raise GateError(
+                    f"{fixture.name}: {package} did not resolve requested features {sorted(missing)}"
+                )
 
         graph = {
             package: tree(cargo, root, package, target, env)
             for package in (
-                set(fixture.dependencies)
+                {fixture.name}
+                | set(fixture.dependencies)
                 | set(fixture.direct)
                 | set(fixture.present)
                 | set(fixture.forbidden)
@@ -704,7 +980,7 @@ def check_fixture(
             )
         }
         for package, required in fixture.direct.items():
-            names, direct = graph[package]
+            names, direct, _ = graph[package]
             if required - names or required - direct:
                 raise GateError(f"{fixture.name}: {package} lost direct edges {sorted(required - direct)}")
         for package, required in fixture.present.items():
@@ -736,11 +1012,111 @@ def check_fixture(
         if vendored != expected:
             raise GateError(f"{fixture.name}: patched crates {sorted(vendored)}, expected {sorted(expected)}")
 
+        run_smoke = compile_fixture and fixture.name == "mesh-transport-http2-consumer" and target is None
         if compile_fixture:
             args = ["check", "--locked", "--offline", "--manifest-path", str(root / "Cargo.toml")]
             if target:
                 args += ["--target", target]
             run(cargo, args, root, env)
+            if run_smoke:
+                run(cargo, ["run", "--quiet", "--locked", "--offline"], root, env)
+
+        tree_lines = {
+            package: graph[package][2]
+            for package in sorted(graph)
+        }
+        normal_packages = sorted(
+            {
+                line[TREE_LINE.match(line).end(1) :]
+                for lines in tree_lines.values()
+                for line in lines
+                if TREE_LINE.match(line)
+            }
+        )
+        return {
+            "name": fixture.name,
+            "status": "passed",
+            "dependencies": list(fixture.dependencies),
+            "registry_dependencies": sorted(fixture.registry),
+            "default_features": {
+                package: package not in fixture.no_default_features
+                for package in fixture.dependencies
+            },
+            "features": {
+                package: sorted(features)
+                for package, features in sorted(fixture.features.items())
+            },
+            "activated_features": {
+                package: sorted(active.get(package, set()))
+                for package in sorted(fixture.enabled_features)
+            },
+            "target": target,
+            "compile": compile_fixture,
+            "smoke_executed": run_smoke,
+            "lock_policy": "seeded from workspace Cargo.lock; normalized offline; tree and check use --locked --offline",
+            "path_requirements": {
+                package: crate_version(package) for package in fixture.dependencies
+            },
+            "normal_packages": normal_packages,
+            "normal_trees": tree_lines,
+            "assertions": {
+                "direct": {package: sorted(required) for package, required in sorted(fixture.direct.items())},
+                "present": {package: sorted(required) for package, required in sorted(fixture.present.items())},
+                "features_present": {
+                    package: sorted(required)
+                    for package, required in sorted(fixture.enabled_features.items())
+                },
+                "forbidden_absent": {
+                    package: sorted(forbidden)
+                    for package, forbidden in sorted(fixture.forbidden.items())
+                },
+                "forbidden_direct_absent": {
+                    package: sorted(forbidden)
+                    for package, forbidden in sorted(fixture.forbidden_direct.items())
+                },
+                "vendored_patches": {
+                    package: version for package, version in sorted(fixture.patches.items())
+                },
+                "registry_versions_in_workspace_lock": True,
+            },
+        }
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def workspace_mesh_inventory() -> dict[str, list[str]]:
+    try:
+        workspace = tomllib.loads(WORKSPACE_MANIFEST.read_text(encoding="utf-8"))["workspace"]
+        inventory = workspace["metadata"]["mesh-libraries"]
+    except (KeyError, OSError, tomllib.TOMLDecodeError) as error:
+        raise GateError(f"cannot read workspace mesh-library inventory: {error}") from error
+    return {name: list(values) for name, values in sorted(inventory.items())}
+
+
+def print_profile(report: dict[str, object], toolchain: str) -> None:
+    if report["status"] == "pending":
+        missing = ", ".join(report["missing_features"])
+        print(f"PENDING {report['name']} (waiting for {missing})")
+        return
+    graph = {"normal_packages": report["normal_packages"], "normal_trees": report["normal_trees"]}
+    digest = hashlib.sha256(
+        json.dumps(graph, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    features = []
+    for package, default in sorted(report["default_features"].items()):
+        selected = report["features"].get(package, [])
+        features.append(f"{package}:default={'on' if default else 'off'},features={','.join(selected) or '-'}")
+    print(
+        f"PASS {report['name']} (Rust {toolchain}; {'; '.join(features)}; "
+        f"{len(report['normal_packages'])} normal package IDs; graph sha256 {digest}; "
+        f"{'compiled' if report['compile'] else 'graph-only'})"
+    )
 
 
 def main(argv: list[str]) -> int:
@@ -748,20 +1124,126 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--cargo", default="cargo")
     parser.add_argument("--target", help="target triple for cargo tree and cargo check")
     parser.add_argument("--compile", action="store_true", help="also run locked offline cargo check")
+    parser.add_argument(
+        "--mesh-msrv",
+        action="store_true",
+        help="check only isolated mesh consumer profiles, defaulting to Rust 1.95.0",
+    )
+    parser.add_argument("--toolchain", help="override the Rust toolchain selected for all Cargo commands")
+    parser.add_argument("--target-dir", type=Path, help="reuse this dedicated Cargo target directory")
+    parser.add_argument("--evidence-json", type=Path, help="write deterministic profile and graph evidence here")
+    parser.add_argument(
+        "--require-profile",
+        action="append",
+        default=[],
+        metavar="NAME",
+        help="fail unless this profile ran; use for features supplied by a parallel adapter change",
+    )
     args = parser.parse_args(argv)
     if not LOCK.is_file():
         raise GateError(f"missing repository lockfile: {LOCK}")
     seed = lock_records(LOCK)
-    with tempfile.TemporaryDirectory(prefix="m0-20-cargo-target-") as target_dir:
-        # The authority is a binary and cannot be an external dependency.
-        packages, direct = tree(args.cargo, ROOT, "tunnel-authority", args.target, root_environment())
-        if "tunnel-identity" not in direct or packages & RELAY_STACK:
-            raise GateError(f"authority must use identity without relay transport: {sorted(packages & RELAY_STACK)}")
-        for fixture in FIXTURES:
-            check_fixture(fixture, seed, args.cargo, args.target, args.compile, Path(target_dir))
-            mode = "metadata/tree/check" if args.compile else "metadata/tree"
-            print(f"PASS {fixture.name} ({mode}, locked offline)")
-    print(f"PASS M0-20 crate boundaries ({len(FIXTURES)} independent consumers)")
+    fixtures = MESH_FIXTURES if args.mesh_msrv else FIXTURES
+    toolchain = args.toolchain or ("1.95.0" if args.mesh_msrv else root_toolchain())
+    unknown_required = set(args.require_profile) - {fixture.name for fixture in fixtures}
+    if unknown_required:
+        raise GateError(f"required profiles are not selected: {', '.join(sorted(unknown_required))}")
+
+    profiles: list[dict[str, object]] = []
+    pending: list[str] = []
+
+    def run_selected(target_dir: Path) -> None:
+        if not args.mesh_msrv:
+            # The authority is a binary and cannot be an external dependency.
+            packages, direct, _ = tree(
+                args.cargo, ROOT, "tunnel-authority", args.target, root_environment(toolchain)
+            )
+            if "tunnel-identity" not in direct or packages & RELAY_STACK:
+                raise GateError(f"authority must use identity without relay transport: {sorted(packages & RELAY_STACK)}")
+        for fixture in fixtures:
+            missing_features = missing_profile_features(fixture)
+            if missing_features:
+                pending.append(fixture.name)
+                profile: dict[str, object] = {
+                    "name": fixture.name,
+                    "status": "pending",
+                    "missing_features": missing_features,
+                    "dependencies": list(fixture.dependencies),
+                    "default_features": {
+                        package: package not in fixture.no_default_features
+                        for package in fixture.dependencies
+                    },
+                    "features": {
+                        package: sorted(features)
+                        for package, features in sorted(fixture.features.items())
+                    },
+                }
+                profiles.append(profile)
+                print_profile(profile, toolchain)
+                continue
+            profile = check_fixture(
+                fixture,
+                seed,
+                args.cargo,
+                args.target,
+                args.compile,
+                target_dir,
+                toolchain,
+            )
+            profiles.append(profile)
+            print_profile(profile, toolchain)
+
+    # Preserve the original throwaway target for the general gate. The mesh
+    # MSRV lane accepts an owned target so it can reuse a warm local build.
+    if args.target_dir:
+        target_dir = args.target_dir.expanduser().resolve()
+        target_dir.mkdir(parents=True, exist_ok=True)
+        run_selected(target_dir)
+    else:
+        with tempfile.TemporaryDirectory(prefix="m0-20-cargo-target-") as temporary_target:
+            run_selected(Path(temporary_target))
+
+    required_missing = sorted(set(args.require_profile) & set(pending))
+    if args.evidence_json:
+        env = root_environment(toolchain)
+        report = {
+            "schema": 1,
+            "status": "incomplete" if required_missing else ("pending" if pending else "passed"),
+            "toolchain": toolchain,
+            "rustc": run("rustc", ["--version"], ROOT, env).strip(),
+            "cargo": run(args.cargo, ["--version"], ROOT, env).strip(),
+            "target": args.target,
+            "compile": args.compile,
+            "workspace_manifest_sha256": sha256_file(WORKSPACE_MANIFEST),
+            "workspace_lock_sha256": sha256_file(LOCK),
+            "workspace_mesh_libraries": workspace_mesh_inventory(),
+            "candidate": candidate_identity(),
+            "profiles": profiles,
+            "pending_profiles": sorted(pending),
+            "required_profiles_missing": required_missing,
+        }
+        evidence_path = args.evidence_json.expanduser().resolve()
+        evidence_path.parent.mkdir(parents=True, exist_ok=True)
+        evidence_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"EVIDENCE {evidence_path}")
+
+    if required_missing:
+        raise GateError(f"required mesh profiles did not run: {', '.join(required_missing)}")
+    if not args.mesh_msrv:
+        mode = "metadata/tree/check" if args.compile else "metadata/tree"
+        print(
+            f"PASS M0-20 crate boundaries ({len(profiles) - len(pending)} checked, "
+            f"{len(pending)} pending, {mode}, locked offline)"
+        )
+    elif pending:
+        mode = "locked checks" if args.compile else "graph-only"
+        print(
+            f"PASS standalone mesh profiles ({len(profiles) - len(pending)} checked, "
+            f"{len(pending)} pending, {mode})"
+        )
+    else:
+        mode = "locked checks" if args.compile else "graph-only"
+        print(f"PASS standalone mesh profiles ({len(profiles)} checked, Rust {toolchain}, {mode})")
     return 0
 
 

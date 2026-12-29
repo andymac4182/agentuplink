@@ -10,135 +10,46 @@
 //!   on its window until this side ends the stream;
 //! * refusing a request that was never dispatched resets it with
 //!   `REFUSED_STREAM`, which has the meaning of `H3_REQUEST_REJECTED`;
-//! * refusing one because every stream place is taken resets it with
-//!   [`BUSY`]. It was not dispatched either, and the connection stays good.
+//! * refusing one because every stream place is taken uses the shared
+//!   capacity refusal. It was not dispatched either, and the connection stays
+//!   good.
 
 use bytes::{Buf, Bytes};
 use http::Response;
+use mesh_transport::http2 as shared_h2;
+use tokio::time::Instant;
 
 use super::{
     ClientRecvStream, ClientSendStream, PeerTransportError, ServerRecvStream, ServerSendStream,
     classify_client_stream_error,
 };
 
-/// The reset for a request that found every stream place taken.
-///
-/// It is a code of the relays' own ("busy"), because the caller may send the
-/// request again when it sees this. HTTP/2 itself uses `ENHANCE_YOUR_CALM` for
-/// connection errors as well, which end requests that are already running.
-const BUSY: u32 = u32::from_be_bytes(*b"busy");
-
-pub(super) fn busy() -> h2::Reason {
-    h2::Reason::from(BUSY)
-}
-
-/// What a reason says of a request that the peer did not process. Neither code
-/// is ever HTTP/2's own for a whole connection.
-fn refusal(reason: h2::Reason) -> Option<PeerTransportError> {
-    if reason == h2::Reason::REFUSED_STREAM {
-        Some(PeerTransportError::GoAway)
-    } else if u32::from(reason) == BUSY {
-        Some(PeerTransportError::Capacity)
-    } else {
-        None
-    }
-}
-
-/// Whether a stream error says the peer did not process the request: it was
-/// closing and refused it, or the connection was already going away.
-pub(super) fn classify_h2_error(error: &h2::Error) -> PeerTransportError {
-    let refused = error
-        .reason()
-        .filter(|_| error.is_reset() && error.is_remote())
-        .and_then(refusal);
-    // HTTP/2 gives this error only to requests above the last one that the
-    // peer's GOAWAY says it has seen, and to those not yet sent.
-    let closing =
-        error.is_go_away() && error.is_remote() && error.reason() == Some(h2::Reason::NO_ERROR);
-    match refused {
-        Some(refused) => refused,
-        None if closing => PeerTransportError::GoAway,
-        None => PeerTransportError::H3(error.to_string()),
-    }
-}
-
 fn ended() -> PeerTransportError {
     PeerTransportError::H3("the HTTP/2 stream has ended".to_owned())
 }
 
-/// Hand `chunk` to HTTP/2 as the stream's and the connection's windows allow.
-async fn send_h2(
-    stream: &mut h2::SendStream<Bytes>,
-    mut chunk: Bytes,
-) -> Result<(), PeerTransportError> {
-    while !chunk.is_empty() {
-        stream.reserve_capacity(chunk.len());
-        match std::future::poll_fn(|context| stream.poll_capacity(context)).await {
-            Some(Ok(capacity)) => {
-                let part = chunk.split_to(capacity.min(chunk.len()));
-                if !part.is_empty() {
-                    stream
-                        .send_data(part, false)
-                        .map_err(|error| classify_h2_error(&error))?;
-                }
-            }
-            Some(Err(error)) => return Err(classify_h2_error(&error)),
-            None => {
-                // The stream left its sending states: a reset says why.
-                return Err(
-                    match std::future::poll_fn(|context| stream.poll_reset(context)).await {
-                        Ok(reason) => refusal(reason).unwrap_or_else(|| {
-                            PeerTransportError::H3(format!("stream reset: {reason}"))
-                        }),
-                        Err(error) => classify_h2_error(&error),
-                    },
-                );
-            }
+pub(super) fn map_shared_h2_error(error: shared_h2::Error) -> PeerTransportError {
+    match error {
+        shared_h2::Error::Timeout => PeerTransportError::Timeout,
+        shared_h2::Error::Authentication(reason) => PeerTransportError::Authentication(reason),
+        shared_h2::Error::Alpn => {
+            PeerTransportError::Quic("HTTP/2 TLS did not negotiate h2 ALPN".to_owned())
         }
-    }
-    Ok(())
-}
-
-/// The body of an HTTP/2 message, in pieces a caller accepts. A peer may send
-/// frames of 16 KiB whatever this side's largest chunk is.
-pub(super) struct H2Body {
-    stream: h2::RecvStream,
-    rest: Bytes,
-    largest: usize,
-}
-
-impl H2Body {
-    pub(super) const fn new(stream: h2::RecvStream, largest: usize) -> Self {
-        Self {
-            stream,
-            rest: Bytes::new(),
-            largest,
+        shared_h2::Error::Refused | shared_h2::Error::GoAway => PeerTransportError::GoAway,
+        shared_h2::Error::Capacity => PeerTransportError::Capacity,
+        // The relay treats a remote reset as an ambiguous stream outcome
+        // on either carrier. Its Cancelled variant is also used for local shutdown.
+        shared_h2::Error::Cancelled => PeerTransportError::H3(error.to_string()),
+        shared_h2::Error::Interrupted => {
+            PeerTransportError::H3("HTTP/2 body was interrupted".to_owned())
         }
-    }
-
-    async fn next(&mut self) -> Result<Option<Bytes>, PeerTransportError> {
-        if self.rest.is_empty() {
-            let Some(part) = receive_h2(&mut self.stream).await? else {
-                return Ok(None);
-            };
-            self.rest = part;
+        shared_h2::Error::StreamEnded => ended(),
+        shared_h2::Error::ChunkTooLarge { observed, maximum } => {
+            PeerTransportError::ChunkTooLarge { observed, maximum }
         }
-        Ok(Some(self.rest.split_to(self.rest.len().min(self.largest))))
+        shared_h2::Error::InvalidLimits => PeerTransportError::InvalidLimits,
+        shared_h2::Error::Transport(reason) => PeerTransportError::H3(reason),
     }
-}
-
-async fn receive_h2(body: &mut h2::RecvStream) -> Result<Option<Bytes>, PeerTransportError> {
-    while let Some(part) = body.data().await {
-        let part = part.map_err(|error| classify_h2_error(&error))?;
-        body.flow_control()
-            .release_capacity(part.len())
-            .map_err(|error| classify_h2_error(&error))?;
-        // The frame that ends a body is usually empty; a caller sees the end.
-        if !part.is_empty() {
-            return Ok(Some(part));
-        }
-    }
-    Ok(None)
 }
 
 /// The send half of an HTTP/3 request or answer.
@@ -195,18 +106,25 @@ impl<S: H3Send> Drop for H3Tx<S> {
 #[allow(clippy::large_enum_variant)]
 pub(super) enum ClientTx {
     H3(H3Tx<ClientSendStream>),
-    H2(h2::SendStream<Bytes>),
+    H2(shared_h2::ClientSend),
 }
 
 impl ClientTx {
-    pub(super) async fn send_data(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
+    pub(super) async fn send_data(
+        &mut self,
+        chunk: Bytes,
+        deadline: Instant,
+    ) -> Result<(), PeerTransportError> {
         match self {
             Self::H3(tx) => tx
                 .stream
                 .send_data(chunk)
                 .await
                 .map_err(classify_client_stream_error),
-            Self::H2(stream) => send_h2(stream, chunk).await,
+            Self::H2(stream) => stream
+                .send_chunk_until(chunk, deadline)
+                .await
+                .map_err(map_shared_h2_error),
         }
     }
 
@@ -217,31 +135,21 @@ impl ClientTx {
                 tx.ended |= finished.is_ok();
                 finished.map_err(classify_client_stream_error)
             }
-            Self::H2(stream) => stream
-                .send_data(Bytes::new(), true)
-                .map_err(|error| classify_h2_error(&error)),
+            Self::H2(stream) => stream.finish().await.map_err(map_shared_h2_error),
         }
     }
 
     pub(super) fn cancel(&mut self) {
         match self {
             Self::H3(tx) => tx.stop(h3::error::Code::H3_REQUEST_CANCELLED),
-            Self::H2(stream) => stream.send_reset(h2::Reason::CANCEL),
+            Self::H2(stream) => stream.cancel(),
         }
     }
 }
 
-/// The receive half of an HTTP/2 request: its head, then its body.
-pub(super) enum H2Response {
-    /// The answer to come, and the largest chunk of its body to hand on.
-    Head(h2::client::ResponseFuture, usize),
-    Body(H2Body),
-    Ended,
-}
-
 pub(super) enum ClientRx {
     H3(ClientRecvStream),
-    H2(H2Response),
+    H2(Option<shared_h2::ClientRecv>),
 }
 
 impl ClientRx {
@@ -251,51 +159,42 @@ impl ClientRx {
                 .recv_response()
                 .await
                 .map_err(classify_client_stream_error),
-            Self::H2(response) => {
-                let H2Response::Head(head, largest) = response else {
-                    return Err(ended());
-                };
-                let (head, body) = head
-                    .await
-                    .map_err(|error| classify_h2_error(&error))?
-                    .into_parts();
-                *response = H2Response::Body(H2Body::new(body, *largest));
-                Ok(Response::from_parts(head, ()))
-            }
+            Self::H2(Some(response)) => response.recv_response().await.map_err(map_shared_h2_error),
+            Self::H2(None) => Err(ended()),
         }
     }
 
-    pub(super) async fn recv_data(&mut self) -> Result<Option<Bytes>, PeerTransportError> {
+    pub(super) async fn recv_data(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<Bytes>, PeerTransportError> {
         match self {
             Self::H3(stream) => Ok(stream
                 .recv_data()
                 .await
                 .map_err(classify_client_stream_error)?
                 .map(|mut chunk| chunk.copy_to_bytes(chunk.remaining()))),
-            Self::H2(H2Response::Body(body)) => body.next().await,
-            Self::H2(_) => Err(ended()),
+            Self::H2(Some(response)) => response
+                .recv_chunk_until(deadline)
+                .await
+                .map_err(map_shared_h2_error),
+            Self::H2(None) => Err(ended()),
         }
     }
 
     pub(super) fn cancel(&mut self) {
         match self {
             Self::H3(stream) => stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED),
-            Self::H2(response) => *response = H2Response::Ended,
+            Self::H2(response) => *response = None,
         }
     }
-}
-
-/// The send half of an HTTP/2 response: before and after its head.
-pub(super) enum H2Reply {
-    Head(h2::server::SendResponse<Bytes>),
-    Body(h2::SendStream<Bytes>),
 }
 
 // As for `ClientTx`.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum ServerTx {
     H3(H3Tx<ServerSendStream>),
-    H2(H2Reply),
+    H2(shared_h2::ServerSend),
 }
 
 fn server_error(error: impl std::fmt::Display) -> PeerTransportError {
@@ -320,22 +219,26 @@ impl ServerTx {
                 let sent = tx.stream.send_response(response).await;
                 sent.map_err(server_error)
             }
-            Self::H2(reply) => {
-                let H2Reply::Head(head) = reply else {
-                    return Err(ended());
-                };
-                let body = head.send_response(response, false).map_err(server_error)?;
-                *reply = H2Reply::Body(body);
-                Ok(())
-            }
+            Self::H2(reply) => reply
+                .send_response(response)
+                .await
+                .map_err(map_shared_h2_error)
+                .map_err(server_h2_error),
         }
     }
 
-    pub(super) async fn send_data(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
+    pub(super) async fn send_data(
+        &mut self,
+        chunk: Bytes,
+        deadline: Instant,
+    ) -> Result<(), PeerTransportError> {
         match self {
             Self::H3(tx) => tx.stream.send_data(chunk).await.map_err(server_error),
-            Self::H2(H2Reply::Body(body)) => send_h2(body, chunk).await.map_err(server_h2_error),
-            Self::H2(H2Reply::Head(_)) => Err(ended()),
+            Self::H2(body) => body
+                .send_chunk_until(chunk, deadline)
+                .await
+                .map_err(map_shared_h2_error)
+                .map_err(server_h2_error),
         }
     }
 
@@ -346,35 +249,21 @@ impl ServerTx {
                 tx.ended |= finished.is_ok();
                 finished.map_err(server_error)
             }
-            Self::H2(H2Reply::Body(body)) => {
-                body.send_data(Bytes::new(), true).map_err(server_error)
-            }
-            // An answer without a head: the peer sees the request end
-            // unanswered, on this stream alone.
-            Self::H2(H2Reply::Head(head)) => {
-                head.send_reset(h2::Reason::CANCEL);
-                Ok(())
-            }
+            Self::H2(body) => match body.finish().await {
+                Ok(()) => Ok(()),
+                Err(shared_h2::Error::StreamEnded) => {
+                    body.cancel();
+                    Ok(())
+                }
+                Err(error) => Err(server_h2_error(map_shared_h2_error(error))),
+            },
         }
     }
 
     pub(super) fn cancel(&mut self) {
-        self.stop(h3::error::Code::H3_REQUEST_CANCELLED, h2::Reason::CANCEL);
-    }
-
-    /// Refuse a request that was never dispatched.
-    pub(super) fn refuse(&mut self) {
-        self.stop(
-            h3::error::Code::H3_REQUEST_REJECTED,
-            h2::Reason::REFUSED_STREAM,
-        );
-    }
-
-    fn stop(&mut self, h3: h3::error::Code, h2: h2::Reason) {
         match self {
-            Self::H3(tx) => tx.stop(h3),
-            Self::H2(H2Reply::Head(head)) => head.send_reset(h2),
-            Self::H2(H2Reply::Body(body)) => body.send_reset(h2),
+            Self::H3(tx) => tx.stop(h3::error::Code::H3_REQUEST_CANCELLED),
+            Self::H2(body) => body.cancel(),
         }
     }
 }
@@ -382,18 +271,25 @@ impl ServerTx {
 pub(super) enum ServerRx {
     H3(ServerRecvStream),
     /// `None` once this side stopped reading.
-    H2(Option<H2Body>),
+    H2(Option<shared_h2::ServerRecv>),
 }
 
 impl ServerRx {
-    pub(super) async fn recv_data(&mut self) -> Result<Option<Bytes>, PeerTransportError> {
+    pub(super) async fn recv_data(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<Bytes>, PeerTransportError> {
         match self {
             Self::H3(stream) => Ok(stream
                 .recv_data()
                 .await
                 .map_err(server_error)?
                 .map(|mut chunk| chunk.copy_to_bytes(chunk.remaining()))),
-            Self::H2(Some(body)) => body.next().await.map_err(server_h2_error),
+            Self::H2(Some(body)) => body
+                .recv_chunk_until(deadline)
+                .await
+                .map_err(map_shared_h2_error)
+                .map_err(server_h2_error),
             Self::H2(None) => Err(ended()),
         }
     }
@@ -404,102 +300,29 @@ impl ServerRx {
             Self::H2(body) => *body = None,
         }
     }
-
-    /// Refuse the body of a request that was never dispatched.
-    pub(super) fn refuse(&mut self) {
-        match self {
-            Self::H3(stream) => stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED),
-            Self::H2(body) => *body = None,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    /// One HTTP/2 frame, on the connection (0) or the first request (1).
-    fn frame(kind: u8, stream: u8, payload: &[u8]) -> Vec<u8> {
-        let length = u8::try_from(payload.len()).expect("short");
-        [&[0, 0, length, kind, 0, 0, 0, 0, stream], payload].concat()
-    }
-
-    fn reset(reason: u32) -> Vec<u8> {
-        frame(3, 1, &reason.to_be_bytes())
-    }
-
-    fn goaway(last: u32, reason: u32) -> Vec<u8> {
-        frame(7, 0, &[last.to_be_bytes(), reason.to_be_bytes()].concat())
-    }
-
-    /// What the two halves of a request report whose body is under way when
-    /// the peer sends `answer` and closes.
-    async fn cut_short(answer: Vec<u8>) -> [PeerTransportError; 2] {
-        let (near, far) = tokio::io::duplex(1 << 20);
-        let (sender, connection) = h2::client::handshake(near).await.expect("handshake");
-        tokio::spawn(connection);
-        let (mut read, mut write) = tokio::io::split(far);
-        write.write_all(&frame(4, 0, &[])).await.expect("settings");
-        let mut sender = sender.ready().await.expect("ready");
-        let request = http::Request::post("https://relay.test/").body(());
-        let (response, mut send) = sender
-            .send_request(request.expect("request"), false)
-            .expect("sent");
-        // More than the window lets through, so the body cannot end.
-        let sending =
-            tokio::spawn(async move { send_h2(&mut send, Bytes::from(vec![0; 1 << 18])).await });
-        let mut seen = vec![0; 1 << 16];
-        let mut length = 0;
-        while length < 60_000 {
-            length += read.read(&mut seen).await.expect("the body");
-        }
-        write.write_all(&answer).await.expect("answer");
-        let closing = tokio::spawn(async move {
-            // Its error goes out before the end is seen.
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            write.shutdown().await.expect("closed");
-            while matches!(read.read(&mut seen).await, Ok(1..)) {}
-        });
-        let sent = sending.await.expect("task").expect_err("cut short");
-        let received = classify_h2_error(&response.await.expect_err("cut short"));
-        closing.await.expect("task");
-        [sent, received]
-    }
-
-    #[tokio::test]
-    async fn only_a_refusal_of_the_request_itself_says_that_it_did_not_run() {
-        use PeerTransportError::{Capacity, GoAway, H3};
-        let calm = u32::from(h2::Reason::ENHANCE_YOUR_CALM);
-        let refused = u32::from(h2::Reason::REFUSED_STREAM);
-        for error in cut_short(reset(BUSY)).await {
-            assert!(matches!(error, Capacity), "{error}");
-        }
-        for error in cut_short(reset(refused)).await {
-            assert!(matches!(error, GoAway), "{error}");
-        }
-        // The peer's GOAWAY says that it never saw the request.
-        let unseen = cut_short(goaway(0, 0)).await;
-        assert!(matches!(unseen[1], GoAway), "{}", unseen[1]);
-
-        // Headers that never end: this side gives up the whole connection,
-        // with the same reason that a peer may give for one request.
-        let mut endless = frame(1, 1, &[0x88]);
-        for _ in 0..2_000 {
-            endless.extend(frame(9, 1, &[0x88]));
-        }
-        let unclear = [
-            ("a reset that is no refusal", reset(calm)),
-            ("seen, then an error", goaway(1, calm)),
-            ("seen, then busy", goaway(1, BUSY)),
-            ("seen, then refused", goaway(1, refused)),
-            ("seen, then closed", goaway(1, 0)),
-            ("this side's own error", endless),
-        ];
-        for (case, answer) in unclear {
-            for error in cut_short(answer).await {
-                assert!(matches!(error, H3(_)), "{case}: {error}");
-            }
-        }
+    #[test]
+    fn shared_http2_outcomes_keep_the_peer_transport_result_typed() {
+        assert!(matches!(
+            map_shared_h2_error(shared_h2::Error::Refused),
+            PeerTransportError::GoAway
+        ));
+        assert!(matches!(
+            map_shared_h2_error(shared_h2::Error::Capacity),
+            PeerTransportError::Capacity
+        ));
+        assert!(matches!(
+            map_shared_h2_error(shared_h2::Error::Cancelled),
+            PeerTransportError::H3(_)
+        ));
+        assert!(matches!(
+            map_shared_h2_error(shared_h2::Error::Interrupted),
+            PeerTransportError::H3(_)
+        ));
     }
 }

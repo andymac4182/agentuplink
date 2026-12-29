@@ -163,13 +163,6 @@ impl PeerServerStream {
         self.recv.cancel();
         self.send.cancel();
     }
-
-    /// Refuse a request that was never dispatched, so the caller may safely
-    /// send it elsewhere.
-    pub(super) fn refuse(&mut self) {
-        self.recv.inner.refuse();
-        self.send.inner.refuse();
-    }
 }
 
 /// Server-side response sender returned by [`PeerServerStream::split`].
@@ -378,7 +371,7 @@ async fn send_server_chunk_until(
     let charge = budget.reserve(chunk.len())?;
     let mut write = UnfinishedWrite(Some(stream));
     let sent = match write.0.as_mut() {
-        Some(stream) => timeout_at(deadline, stream.send_data(chunk)).await,
+        Some(stream) => timeout_at(deadline, stream.send_data(chunk, deadline)).await,
         None => unreachable!("the write was just armed"),
     };
     let Some(stream) = write.0.take() else {
@@ -416,7 +409,7 @@ async fn recv_server_chunk_until(
     budget: &Arc<BodyBudget>,
     deadline: Instant,
 ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
-    let chunk = match timeout_at(deadline, stream.recv_data()).await {
+    let chunk = match timeout_at(deadline, stream.recv_data(deadline)).await {
         Ok(result) => result?,
         Err(_) => {
             stream.cancel();
@@ -707,7 +700,7 @@ async fn send_client_chunk_until(
     let charge = budget.reserve(chunk.len())?;
     let mut write = UnfinishedWrite(Some(stream));
     let sent = match write.0.as_mut() {
-        Some(stream) => timeout_at(deadline, stream.send_data(chunk)).await,
+        Some(stream) => timeout_at(deadline, stream.send_data(chunk, deadline)).await,
         None => unreachable!("the write was just armed"),
     };
     let Some(stream) = write.0.take() else {
@@ -744,7 +737,7 @@ async fn recv_client_chunk_until(
     budget: &Arc<BodyBudget>,
     deadline: Instant,
 ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
-    let chunk = match timeout_at(deadline, stream.recv_data()).await {
+    let chunk = match timeout_at(deadline, stream.recv_data(deadline)).await {
         Ok(result) => result?,
         Err(_) => {
             stream.cancel();

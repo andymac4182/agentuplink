@@ -11,8 +11,8 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
-use bytes::Bytes;
 use http::Request;
+use mesh_transport::http2 as shared_h2;
 use mesh_transport::pool::{Handle, IdleEviction, LinkLease, LinkUsage};
 use tokio::{
     sync::OwnedSemaphorePermit,
@@ -26,7 +26,7 @@ use super::{
     PeerRequestPolicy, PeerTransportError, PeerTransportLimits, PeerTransportOpenStage,
     SharedPeerPins, VerifyPinSnapshot, classify_client_stream_error, map_probe_error,
     stream_budgets, tcp,
-    wire::{self, ClientRx, ClientTx, H2Response, H3Tx},
+    wire::{self, ClientRx, ClientTx, H3Tx},
     with_checkout_deadline,
 };
 use crate::{
@@ -219,9 +219,7 @@ pub(super) enum RequestSender {
         dispatched: OnceLock<ClientSender>,
     },
     Http2 {
-        sender: h2::client::SendRequest<Bytes>,
-        /// The largest body chunk to hand to a caller.
-        largest: usize,
+        sender: shared_h2::Client,
     },
 }
 
@@ -249,14 +247,13 @@ impl RequestSender {
                 let (send, recv) = stream.split();
                 Ok((ClientTx::H3(H3Tx::new(send)), ClientRx::H3(recv)))
             }
-            Self::Http2 { sender, largest } => {
-                let classify = |error| wire::classify_h2_error(&error);
-                let mut sender = sender.clone().ready().await.map_err(classify)?;
-                let (response, send) = sender.send_request(request, false).map_err(classify)?;
-                Ok((
-                    ClientTx::H2(send),
-                    ClientRx::H2(H2Response::Head(response, *largest)),
-                ))
+            Self::Http2 { sender } => {
+                let stream = sender
+                    .open(request)
+                    .await
+                    .map_err(wire::map_shared_h2_error)?;
+                let (send, recv) = stream.split();
+                Ok((ClientTx::H2(send), ClientRx::H2(Some(recv))))
             }
         }
     }
@@ -426,22 +423,12 @@ pub(super) fn after_stream_wait(
 /// Inspect a dedicated HTTP/2 sender that never dispatches requests. It
 /// has no pending stream, so poll_ready reports the connection state but
 /// does not register a waker for subsequent GOAWAY frames.
-pub(super) fn h2_open_error(sender: &mut h2::client::SendRequest<Bytes>) -> Option<h2::Error> {
-    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
-    match sender.poll_ready(&mut context) {
-        std::task::Poll::Ready(Err(error)) => Some(error),
-        _ => None,
-    }
+pub(super) fn h2_open_error(sender: &shared_h2::Client) -> bool {
+    sender.is_going_away()
 }
 
-pub(super) fn observe_h2_goaway(
-    sender: &mut h2::client::SendRequest<Bytes>,
-    phase: &ClientConnectionEvents,
-) {
-    if let Some(error) = h2_open_error(sender)
-        && error.is_go_away()
-        && matches!(wire::classify_h2_error(&error), PeerTransportError::GoAway)
-    {
+pub(super) fn observe_h2_goaway(sender: &shared_h2::Client, phase: &ClientConnectionEvents) {
+    if h2_open_error(sender) {
         publish_client_connection_event(phase, ClientConnectionEvent::RemoteGoAway);
     }
 }
@@ -641,8 +628,8 @@ impl ClientConnection {
     pub(super) fn peer_closes_over_tcp(&self) -> bool {
         match &self.sender {
             RequestSender::Http3 { .. } => false,
-            RequestSender::Http2 { sender, .. } => {
-                self.phase().remote_goaway() || h2_open_error(&mut sender.clone()).is_some()
+            RequestSender::Http2 { sender } => {
+                self.phase().remote_goaway() || h2_open_error(sender)
             }
         }
     }
@@ -674,12 +661,12 @@ impl ClientConnection {
                 queued = true;
                 async {
                     let _waiting = match &self.sender {
-                        RequestSender::Http2 { sender, .. } => {
+                        RequestSender::Http2 { sender } => {
                             // Register before checking h2. A GOAWAY is either
                             // already recorded or the driver sees this waiter
                             // after processing the frame under that same lock.
                             let waiting = self.phase.register_h2_wait();
-                            observe_h2_goaway(&mut sender.clone(), &self.phase);
+                            observe_h2_goaway(sender, &self.phase);
                             Some(waiting)
                         }
                         RequestSender::Http3 { .. } => None,
