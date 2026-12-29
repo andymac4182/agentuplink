@@ -1515,11 +1515,12 @@ mod tests {
         let san = format!("urn:agent-tunnel:device:{DEVICE}");
         let base = "type = \"fs\"\noperations = [\"fs:connect\", \"fs:write\", \"fs:delete\"]\n\
                      fs_case_sensitivity = \"sensitive\"";
+        let filesystem_operations = r#"["fs:connect", "fs:write", "fs:delete"]"#;
 
         let (legacy, _) = plan_with(
             &dir.0,
             Some(&san),
-            &records_for(base, "[\"fs:connect\", \"fs:write\", \"fs:delete\"]"),
+            &records_for(base, filesystem_operations),
         );
         let legacy = legacy.expect("old filesystem records remain valid");
         assert!(
@@ -1534,7 +1535,7 @@ mod tests {
         let (plan, _) = plan_with(
             &dir.0,
             Some(&san),
-            &records_for(&explicit, "[\"fs:connect\", \"fs:write\", \"fs:delete\"]"),
+            &records_for(&explicit, filesystem_operations),
         );
         let plan = plan.expect("explicit native rename feature");
         assert_eq!(
@@ -1543,27 +1544,27 @@ mod tests {
         );
         assert!(plan.summary().contains("fs_features=atomicRename"));
 
-        for (fields, expected) in [
+        for (fields, grant_operations, expected) in [
             (
                 format!("{base}\nfs_features = [\"atomic-rename\"]"),
+                filesystem_operations,
                 "is not supported",
             ),
             (
                 format!("{base}\nfs_features = [\"atomicRename\", \"atomicRename\"]"),
+                filesystem_operations,
                 "is duplicated",
             ),
             (
                 "type = \"echo\"\noperations = [\"echo:invoke\"]\n\
                  fs_features = [\"atomicRename\"]"
                     .to_owned(),
+                r#"["echo:invoke"]"#,
                 "does not apply",
             ),
         ] {
-            let (result, _) = plan_with(
-                &dir.0,
-                Some(&san),
-                &records_for(&fields, "[\"fs:connect\", \"fs:write\", \"fs:delete\"]"),
-            );
+            let (result, _) =
+                plan_with(&dir.0, Some(&san), &records_for(&fields, grant_operations));
             let error = result.expect_err("invalid feature declaration").to_string();
             assert!(error.contains(expected), "{error}");
         }
