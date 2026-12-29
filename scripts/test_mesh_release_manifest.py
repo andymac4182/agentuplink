@@ -85,6 +85,11 @@ rust-version = "1.95"
                     digest.update(b"\0")
             sources[relative] = digest.hexdigest()
         self.compatibility = self.root / "compatibility.json"
+        peer_features = {
+            "mesh-transport-http2-consumer": ["http2"],
+            "mesh-transport-http3-consumer": ["http3"],
+            "mesh-transport-http2-http3-consumer": ["http2", "http3"],
+        }
         self.report = {
             "schema": 2,
             "status": "passed",
@@ -126,22 +131,16 @@ rust-version = "1.95"
                         "--verbose",
                         *(
                             ["--default-features"]
-                            if name.endswith("-default") or name in {
-                                "mesh-cache-default-consumer",
-                                "mesh-transport-http2-http3-consumer",
-                            }
-                            else ["--only-explicit-features", "--features", "http3"]
-                            if name == "mesh-transport-http3-consumer"
+                            if name.endswith("-default") or name == "mesh-cache-default-consumer"
+                            else ["--only-explicit-features", "--features", ",".join(peer_features[name])]
+                            if name in peer_features
                             else ["--only-explicit-features"]
                         ),
                     ],
                     "compile": True,
                     "status": "passed",
-                    "features": ["http3"] if name == "mesh-transport-http3-consumer" else [],
-                    "default_features": name.endswith("-default") or name in {
-                        "mesh-cache-default-consumer",
-                        "mesh-transport-http2-http3-consumer",
-                    },
+                    "features": peer_features.get(name, []),
+                    "default_features": name.endswith("-default") or name == "mesh-cache-default-consumer",
                     "dependencies": [],
                     "target": "host",
                 }
@@ -215,6 +214,18 @@ rust-version = "1.95"
         self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
         self.benchmark.write_text(json.dumps({"source_commit": self.previous, "source_clean": True, "variant": "http3"}))
         self.assertIn("benchmark evidence must contain successful samples", self.run_manifest().stderr)
+
+    def test_http2_profile_must_enable_http2(self):
+        profile = next(
+            item for item in self.report["profiles"]
+            if item["name"] == "mesh-transport-http2-consumer"
+        )
+        profile["features"] = []
+        profile["command"] = profile["command"][:-2]
+        self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
+        result = self.run_manifest()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid or incomplete compatibility profile mesh-transport-http2-consumer", result.stderr)
 
     def test_dirty_compatibility_source_and_benchmark_are_rejected(self):
         self.benchmark.write_text(json.dumps({

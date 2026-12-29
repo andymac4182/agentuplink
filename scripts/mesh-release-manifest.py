@@ -27,9 +27,9 @@ REQUIRED_COMPATIBILITY_PROFILES = {
 REQUIRED_PROFILE_MODES = {
     "mesh-cache-default-consumer": ("mesh-cache", "default", ()),
     "mesh-cache-minimal-consumer": ("mesh-cache", "minimal", ()),
-    "mesh-transport-http2-consumer": ("mesh-transport", "minimal", ()),
+    "mesh-transport-http2-consumer": ("mesh-transport", "features", ("http2",)),
     "mesh-transport-http3-consumer": ("mesh-transport", "features", ("http3",)),
-    "mesh-transport-http2-http3-consumer": ("mesh-transport", "default", ()),
+    "mesh-transport-http2-http3-consumer": ("mesh-transport", "features", ("http2", "http3")),
 }
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\Z")
 

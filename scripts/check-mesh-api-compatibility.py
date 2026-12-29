@@ -132,9 +132,9 @@ def compatibility_profiles(packages, candidate_features):
     profiles = [
         profile("mesh-cache-default-consumer", "mesh-cache", "default"),
         profile("mesh-cache-minimal-consumer", "mesh-cache", "minimal"),
-        profile("mesh-transport-http2-consumer", "mesh-transport", "minimal"),
+        profile("mesh-transport-http2-consumer", "mesh-transport", "features", ("http2",)),
         profile("mesh-transport-http3-consumer", "mesh-transport", "features", ("http3",)),
-        profile("mesh-transport-http2-http3-consumer", "mesh-transport", "default"),
+        profile("mesh-transport-http2-http3-consumer", "mesh-transport", "features", ("http2", "http3")),
     ]
 
     for package in packages:
@@ -142,7 +142,11 @@ def compatibility_profiles(packages, candidate_features):
         if package == "mesh-cache":
             profiles.append(profile("mesh-cache-all-features", package, "all"))
         elif package == "mesh-transport":
-            profiles.append(profile("mesh-transport-all-features", package, "all"))
+            profiles.extend((
+                profile("mesh-transport-default", package, "default"),
+                profile("mesh-transport-minimal", package, "minimal"),
+                profile("mesh-transport-all-features", package, "all"),
+            ))
         else:
             profiles.append(profile(f"{package}-default", package, "default"))
             if names:

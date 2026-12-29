@@ -58,7 +58,7 @@ publish = false
             *[f'{name} = {{ path = "vendor/{name}" }}' for name in patches],
         ]) + "\n")
         cache_features = '\n[features]\ndefault = ["store"]\nstore = []\ndisk = []\n'
-        transport_features = '\n[features]\ndefault = ["http3"]\nhttp3 = []\nquic = []\n'
+        transport_features = '\n[features]\ndefault = ["http3"]\nhttp2 = []\nhttp3 = []\nquic = []\n'
         self.package("mesh-cache", source="pub fn stable() {}\n", features=cache_features)
         self.package("mesh-transport", source="pub fn transport() {}\n", features=transport_features)
         for name in names[2:]:
@@ -149,7 +149,8 @@ exit 0
         calls = self.calls.read_text()
         self.assertIn("--baseline-rev " + self.baseline, calls)
         self.assertIn("--only-explicit-features", calls)
-        self.assertIn("--features http3", calls)
+        flags = [line.rsplit(" ", 1)[-1] for line in calls.splitlines() if "--features" in line]
+        self.assertEqual(set(flags), {"http2", "http3", "http2,http3"})
         self.assertIn("--default-features", calls)
         self.assertNotIn("--target", calls)
         self.assertTrue(all(item["target"] == "host" for item in report["profiles"]))
