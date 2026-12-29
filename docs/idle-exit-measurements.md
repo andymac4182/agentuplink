@@ -211,3 +211,40 @@ raised empty RSS and the per-exit slope on this small macOS process.
 Keep the system allocator and `device_quiet_tls = false` as defaults.
 The 1,064 MiB projection remains above the 500–900 MiB band. This is a
 macOS small-sample projection, not a Linux 20,000-exit measurement.
+
+## WebSocket exits at 128 and 512
+
+At `79d507dc` the relay held 512 idle WebSocket exits on 1,024 device
+sockets at a median RSS of 45.92 MiB. The increase from 128 to 512 was
+38.29 KiB per additional exit. The 200 MB target permits 9.77 KiB per
+exit **including** the fixed cost. Adding the measured slope for 20,000
+exits to the empty relay would give roughly 807 MB. That estimate assumes
+linear scaling well beyond the measured range.
+
+Each row is a fresh release process on macOS 27.0 arm64 with 16 KiB pages,
+Rust 1.100.1, the system allocator and a disposable Redis 8.10.3. The three
+RSS columns are medians in KiB. The next two columns divide the RSS change
+by the number of added exits. Swap counters are host-wide page counts.
+
+| Relay | Empty | 128 exits | 512 exits | KiB/exit from empty to 512 | KiB/exit from 128 to 512 | Swap-ins / outs |
+|---|---:|---:|---:|---:|---:|---:|
+| `8211aca4` | 19,488 | 30,840 | 48,864 | 57.38 | 46.94 | 13,906 / 4,742 |
+| `79d507dc` | 22,112 | 32,320 | 47,024 | 48.66 | 38.29 | 956 / 0 |
+
+Use the [loopback wrapper](idle-relay-rss.md) from `8cbc709c` with
+`--transport ws --levels 128,512 --device-quiet-tls false`. Build each
+relay with `cargo build --release --locked -p tunnel-relay --bin tunnel-relay`.
+For both runs use the same generator from `8211aca4`, built with
+`cargo build --release --locked -p tunnel-test-harness --features fleet --example relay_fleet`.
+The generator SHA-256 starts with `f0d53a589bdd`. Only the device listener
+was exercised. At each population the wrapper settled for 30 seconds,
+sampled once a second for 30 readings and required a final heartbeat
+from each generator after the last reading.
+
+The low and high RSS at 512 exits were 48,816–48,880 KiB on `8211aca4`
+and 41,680–47,088 KiB on `79d507dc`. Both runs saw host memory compression.
+Multiple changes separate the builds, so these readings cannot isolate a
+single optimization. They predate the additional maintenance-error checks
+in `65d50dac`. Repeat with those checks and alternate the order before
+drawing conclusions. Full-size Linux RSS, first use, return to idle,
+rotation and simultaneous per-host request rates remain open.
