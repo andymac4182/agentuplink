@@ -658,6 +658,7 @@ EXPORT = REPO / "crates" / "tunnel-acp-export"
 FIXTURE = REPO / "crates" / "tunnel-acp-fixture"
 CHILD_PROCESS_CRATE = REPO / "crates" / "tunnel-child-process"
 LIFECYCLE = CRATE / "src" / "lifecycle.rs"
+CHILD_LIFECYCLE = CRATE / "src" / "lifecycle" / "child_lifecycle.rs"
 CHILD = EXPORT / "src" / "child.rs"
 CHILD_PROCESS = CHILD_PROCESS_CRATE / "src" / "process.rs"
 CHILD_STDIO = CHILD_PROCESS_CRATE / "src" / "stdio.rs"
@@ -862,7 +863,7 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
         "a child that vanished while admitting work failed, it did not stop",
         [
             (
-                LIFECYCLE,
+                CHILD_LIFECYCLE,
                 "            (Self::Starting | Self::Ready, LifecycleEvent::Reaped) => Ok(Self::Failed),",
                 "            (Self::Starting | Self::Ready, LifecycleEvent::Reaped) => Ok(Self::Stopped),",
             )
@@ -871,7 +872,7 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
     ),
     (
         "draining stops admission",
-        [(LIFECYCLE, "matches!(self, Self::Ready)", "matches!(self, Self::Ready | Self::Draining)")],
+        [(CHILD_LIFECYCLE, "matches!(self, Self::Ready)", "matches!(self, Self::Ready | Self::Draining)")],
         False,
     ),
     (
@@ -1127,6 +1128,7 @@ C2_CASES: list[tuple[str, list[Edit], bool]] = [
 #   about the export path, which is what a guard case has to defeat.
 
 BRIDGE = EXPORT / "src" / "bridge.rs"
+CAPACITY = EXPORT / "src" / "capacity.rs"
 SSE = EXPORT / "src" / "sse.rs"
 RELAY_CONFIG = REPO / "crates" / "tunnel-relay" / "src" / "config.rs"
 
@@ -1698,7 +1700,7 @@ C4_CASES: list[tuple[str, list[Edit], bool]] = [
         "the export refuses a connection beyond its global cap",
         [
             (
-                BRIDGE,
+                CAPACITY,
                 """    live < MAX_TRACKED_CONNECTIONS && held < MAX_CONNECTIONS_PER_BINDING""",
                 """    held < MAX_CONNECTIONS_PER_BINDING""",
             )
@@ -1711,7 +1713,7 @@ C4_CASES: list[tuple[str, list[Edit], bool]] = [
         "one principal cannot fill the table and deny the rest",
         [
             (
-                BRIDGE,
+                CAPACITY,
                 """    live < MAX_TRACKED_CONNECTIONS && held < MAX_CONNECTIONS_PER_BINDING""",
                 """    live < MAX_TRACKED_CONNECTIONS""",
             )
