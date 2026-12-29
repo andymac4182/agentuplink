@@ -95,10 +95,7 @@ def transport_offline_suites():
     # Unit tests and the three stream-only binaries run in full. Each
     # executable with a fixture must match its entire scripted roster.
     regular = fixture("disposable", audit.OFFLINE_FIXTURE)
-    options = ["-p", "redis-transport", "--lib"]
-    for target in sorted(audit.TRANSPORT - {"redis_transport"}):
-        options.extend(["--test", target])
-    audit.suite(options, audit.TRANSPORT, mode="offline", selected={
+    audit.suite(audit.transport_options(), audit.TRANSPORT, mode="offline", selected={
         "redis_transport": None, "connect": None, "lease": None, "shared": None,
         "real": regular | {audit.TLS_GUARD},
         "upstream_tls": fixture("tls_disposable", audit.OFFLINE_FIXTURE),
@@ -173,7 +170,7 @@ def repeat_live():
 def unseeded_live():
     # Standalone module checks when neither pinned archive is in use.
     contracts("full")
-    audit.suite(["-p", "redis-transport"], audit.TRANSPORT, mode="full")
+    audit.suite(audit.transport_options(), audit.TRANSPORT, mode="full")
 
 
 if __name__ == "__main__":

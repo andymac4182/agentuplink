@@ -421,6 +421,13 @@ def probes(output):
     return PROBE_NAMES.copy()
 
 
+def transport_options():
+    options = ["-p", "redis-transport", "--lib"]
+    for target in sorted(TRANSPORT - {"redis_transport"}):
+        options.extend(["--test", target])
+    return options
+
+
 def execute(transport):
     options = ["--manifest-path", str(MANIFEST)]
     if transport:
@@ -433,7 +440,7 @@ def execute(transport):
     require(not CONTRACT_GUARDS - tests, f"missing {client} guards: {sorted(CONTRACT_GUARDS-tests)}")
     tests -= CONTRACT_GUARDS
     if transport:
-        crate = suite(["-p", "redis-transport"], TRANSPORT, mode="full")
+        crate = suite(transport_options(), TRANSPORT, mode="full")
         require(TLS_GUARD in crate["real"], "missing Transport TLS cancellation check")
         for binary in ("real", "upstream_tls"):
             crate[binary] = separate_fixture(crate[binary], binary)
@@ -445,7 +452,7 @@ def execute(transport):
     return tests, baseline
 
 
-def audit(cases, rows, run, local_only=frozenset()):
+def audit(cases, rows, run, local_only=frozenset(), *, transport_only=False):
     missing = [c for c in cases if c not in rows]
     if missing:
         for c in missing:
@@ -458,7 +465,7 @@ def audit(cases, rows, run, local_only=frozenset()):
                 f"{name} fixture checks linked to upstream")
         require(not (PROBE_NAMES - linked), f"unmapped {name} probes: {sorted(PROBE_NAMES - linked)}")
         require(not (local_only & linked), f"{name} local-only checks linked to upstream")
-        if run:
+        if run and (i == 0 or not transport_only):
             tests, baseline = execute(i == 0)
             require(not (linked - tests - baseline), f"missing {name} checks: {sorted(linked - tests - baseline)}")
             require(not (local_only - tests), f"missing {name} local checks: {sorted(local_only - tests)}")
@@ -475,13 +482,18 @@ def audit(cases, rows, run, local_only=frozenset()):
         both = categories[True, True]
         only_a = categories[True, False]
         only_b = categories[False, True]
-        status = "local_checks_passed" if run else "adaptations_mapped"
+        if run and transport_only:
+            status, covered = "transport_checks_passed", both + only_a
+        elif run:
+            status, covered = "local_checks_passed", both + only_a + only_b
+        else:
+            status, covered = "adaptations_mapped", both + only_a + only_b
         print(f"{kind}: {len(subset)} rows, both={both} transport-only={only_a} twin-only={only_b} "
-              f"neither={categories[False, False]}, {status}={both+only_a+only_b} "
+              f"neither={categories[False, False]}, {status}={covered} "
               f"transport={both+only_a} twin={both+only_b}", file=sys.stderr)
 
 
-def write(cases, rows, run):
+def write(cases, rows, run, *, transport_only=False):
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
     writer.writerow([*SOURCE_COLUMNS, "upstream_execution",
                      "transport", "transport_checks", "transport_check_result",
@@ -490,7 +502,8 @@ def write(cases, rows, run):
         left, right, note, where = rows[c]
         writer.writerow([*c.source_fields(), "not_run",
                          left.status(run), " ".join(left.tests), left.check_result(run),
-                         right.status(run), " ".join(right.tests), right.check_result(run),
+                         right.status(run and not transport_only), " ".join(right.tests),
+                         right.check_result(run and not transport_only),
                          note, where, c.url])
 
 
@@ -498,8 +511,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--run", action="store_true", help="require fresh passing local results")
+    parser.add_argument("--transport-only", action="store_true",
+                        help="verify only the maintained Transport client and retain the Twin mapping")
     parser.add_argument("--revision", choices=TREES, default=PIN)
     args = parser.parse_args()
+    if args.transport_only and not args.run:
+        parser.error("--transport-only requires --run")
     files = sources(args.checkout, args.revision)
     items = collect_files(files, args.revision)
     report(items)
@@ -515,7 +532,7 @@ if __name__ == "__main__":
                 if case.kind == "seed":
                     (Path(tmp) / case.name).write_bytes(files[case.path])
             os.environ["REDIS_CONTRACT_SEEDS"] = tmp
-            audit(items, assignments, True, LOCAL_ONLY)
+            audit(items, assignments, True, LOCAL_ONLY, transport_only=args.transport_only)
     else:
         audit(items, assignments, False, LOCAL_ONLY)
-    write(items, assignments, args.run)
+    write(items, assignments, args.run, transport_only=args.transport_only)

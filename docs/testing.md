@@ -645,10 +645,13 @@ require their own clearance.
 For the full run, set `REDIS_RS_ARCHIVE` to the local Git archive already
 containing both pins and `REDIS_CONTRACT_MODULES` to the absolute trusted
 installation directory for RedisBloom, RedisJSON and Search. Each audit
-bounds each Cargo command to 180 seconds, runs the two seeded suites and
-the Transport crate serially with ignored tests included, and counts
+bounds each Cargo command to 180 seconds, runs the seeded Transport
+contract and the mapped Transport binaries serially with ignored tests
+included, and counts
 fixture checks separately. Inspect each TSV before cleanup. Each pin is
-an independent inventory.
+an independent inventory. Twin mappings stay visible with a result of
+`not_run`. The historical two-client audit uses the same command without
+`--transport-only` in a checkout with the Twin target.
 
 ```sh
 test -d "$REDIS_RS_ARCHIVE"
@@ -656,7 +659,7 @@ test -d "$REDIS_CONTRACT_MODULES"
 export REDIS_CONTRACT_MODULES
 for revision in beae89b8cf8880bb69520421cdba8a68344efda3 50ff1eb9bc9fa41ea6282022769bb3693f592d79; do
   fixture_trial timeout -k 10s 180s python3 -B "$U/audit.py" "$REDIS_RS_ARCHIVE" \
-    --revision "$revision" --run > "$CARGO_TARGET_DIR/$revision.tsv"
+    --revision "$revision" --run --transport-only > "$CARGO_TARGET_DIR/$revision.tsv"
   test -s "$CARGO_TARGET_DIR/$revision.tsv"
 done
 ```

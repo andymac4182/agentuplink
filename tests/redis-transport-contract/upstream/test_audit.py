@@ -103,6 +103,21 @@ class Decisions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unmapped transport checks"):
                 audit.audit([self.case], rows, True)
 
+    def test_transport_only_never_runs_or_credits_the_twin_mapping(self):
+        both = " ".join(sorted(audit.PROBE_NAMES))
+        rows = self.parse(f"12 | wire::check {both} | wire::legacy {both} | Client choices.")
+        with patch.object(audit, "execute", return_value=({"wire::check"}, audit.PROBE_NAMES)) as execute:
+            with redirect_stderr(StringIO()) as summary:
+                audit.audit([self.case], rows, True, transport_only=True)
+        execute.assert_called_once_with(True)
+        self.assertIn("transport_checks_passed=1", summary.getvalue())
+        with redirect_stdout(StringIO()) as result:
+            audit.write([self.case], rows, True, transport_only=True)
+        item, = csv.DictReader(result.getvalue().splitlines(), delimiter="\t")
+        self.assertEqual(item["transport_check_result"], "passed")
+        self.assertEqual(item["twin"], "adaptation_mapped")
+        self.assertEqual(item["twin_check_result"], "not_run")
+
     def test_supervisor_and_login_guards_never_earn_source_credit(self):
         both = " ".join(sorted(audit.PROBE_NAMES))
         for guard in (*audit.CONTRACT_GUARDS, "crate/" + audit.TLS_GUARD,
@@ -370,7 +385,7 @@ class CaseIsolation(unittest.TestCase):
                 trial.contracts("live")
             self.assertEqual(run.call_count, phase + 1)
 
-    def test_current_live_plan_selects_only_transport_and_its_pubsub_case(self):
+    def test_current_live_plan_selects_transport_pubsub_and_monitor(self):
         with patch.object(audit, "suite") as suite:
             trial.live_transport()
         contract, supervised = suite.call_args_list
@@ -379,7 +394,8 @@ class CaseIsolation(unittest.TestCase):
         self.assertEqual(set(supervised.args[1]), {"real", "upstream_tls"})
         cases = supervised.kwargs["selected"]
         self.assertIn("exclusive_resp2_subscriptions_deliver_binary_messages", cases["real"])
-        self.assertEqual(sum(map(len, cases.values())), 9)
+        self.assertIn("exclusive_resp2_monitor_observes_commands_on_a_separate_socket", cases["real"])
+        self.assertEqual(sum(map(len, cases.values())), 10)
 
     def test_offline_repeats_check_the_new_artifact_before_dispatch(self):
         # The repeat build is selected again after the contract probes.
