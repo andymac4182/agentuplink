@@ -39,3 +39,8 @@ Request and response reads skip zero-length DATA under the existing
 frame decoder work limit. These frames carry no bytes and leave the body
 open for later payload or trailers. Other frame readers still see DATA
 and apply their own ordering rules. Run the `empty_data` regressions.
+
+Keep only the buffered receive halves for the two QPACK streams. Release
+the temporary stream classification vector once all three critical streams
+are present and no partial headers remain. The setup regression sends a
+split type alongside the critical streams before completing it.

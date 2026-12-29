@@ -149,6 +149,41 @@ mod tests {
     }
 }
 
+fn poll_open_bidi<B: Buf>(
+    conn: &quinn::Connection,
+    opening: &mut Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
+    cx: &mut task::Context<'_>,
+) -> Poll<Result<BidiStream<B>, StreamErrorIncoming>> {
+    // Each request can use a fresh opener. Avoid allocating a waiter or
+    // cloning the connection when Quinn already has stream credit.
+    let immediate = if opening.is_none() {
+        std::pin::pin!(conn.open_bi()).poll(cx)
+    } else {
+        Poll::Pending
+    };
+    let result = match immediate {
+        Poll::Ready(result) => result,
+        Poll::Pending => {
+            // Dropping the borrowed future unregisters its waker. Poll
+            // the retained waiter now to recheck credit and register it
+            // before we can return Pending.
+            let waiter = opening.get_or_insert_with(|| {
+                Box::pin(stream::unfold(conn.clone(), |conn| async {
+                    Some((conn.open_bi().await, conn))
+                }))
+            });
+            ready!(waiter.poll_next_unpin(cx)).expect("BoxStream does not return None")
+        }
+    };
+    let (send, recv) = result.map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
+        connection_error: convert_connection_error(e),
+    })?;
+    Poll::Ready(Ok(BidiStream {
+        send: SendStream::new(send),
+        recv: RecvStream::new(recv),
+    }))
+}
+
 impl<B> quic::OpenStreams<B> for Connection
 where
     B: Buf,
@@ -161,20 +196,7 @@ where
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
-        let bi = self.opening_bi.get_or_insert_with(|| {
-            Box::pin(stream::unfold(self.conn.clone(), |conn| async {
-                Some((conn.open_bi().await, conn))
-            }))
-        });
-        let (send, recv) = ready!(bi.poll_next_unpin(cx))
-            .expect("BoxStream does not return None")
-            .map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
-                connection_error: convert_connection_error(e),
-            })?;
-        Poll::Ready(Ok(Self::BidiStream {
-            send: Self::SendStream::new(send),
-            recv: RecvStream::new(recv),
-        }))
+        poll_open_bidi(&self.conn, &mut self.opening_bi, cx)
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
@@ -215,6 +237,14 @@ pub struct OpenStreams {
     opening_uni: Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
 }
 
+#[cfg(test)]
+impl OpenStreams {
+    /// Inspect allocation in the h3 integration tests that include this adapter.
+    pub fn has_bidi_waiter(&self) -> bool {
+        self.opening_bi.is_some()
+    }
+}
+
 impl<B> quic::OpenStreams<B> for OpenStreams
 where
     B: Buf,
@@ -227,21 +257,7 @@ where
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
-        let bi = self.opening_bi.get_or_insert_with(|| {
-            Box::pin(stream::unfold(self.conn.clone(), |conn| async {
-                Some((conn.open_bi().await, conn))
-            }))
-        });
-
-        let (send, recv) = ready!(bi.poll_next_unpin(cx))
-            .expect("BoxStream does not return None")
-            .map_err(|e| StreamErrorIncoming::ConnectionErrorIncoming {
-                connection_error: convert_connection_error(e),
-            })?;
-        Poll::Ready(Ok(Self::BidiStream {
-            send: Self::SendStream::new(send),
-            recv: RecvStream::new(recv),
-        }))
+        poll_open_bidi(&self.conn, &mut self.opening_bi, cx)
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]

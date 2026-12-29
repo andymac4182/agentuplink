@@ -64,9 +64,9 @@ where
     B: Buf,
 {
     decoder_send: Option<C::SendStream>,
-    decoder_recv: Option<AcceptedRecvStream<C::RecvStream, B>>,
+    decoder_recv: Option<BufRecvStream<C::RecvStream, B>>,
     encoder_send: Option<C::SendStream>,
-    encoder_recv: Option<AcceptedRecvStream<C::RecvStream, B>>,
+    encoder_recv: Option<BufRecvStream<C::RecvStream, B>>,
 }
 
 #[allow(missing_docs)]
@@ -445,7 +445,7 @@ where
                     s.set_shared(self.shared.clone());
                     self.control_recv = Some(s);
                 }
-                enc @ AcceptedRecvStream::Encoder(_) => {
+                AcceptedRecvStream::Encoder(enc) => {
                     if let Some(_prev) = self.qpack_streams.encoder_recv.replace(enc) {
                         return Err(self.handle_connection_error(InternalConnectionError::new(
                             Code::H3_STREAM_CREATION_ERROR,
@@ -453,7 +453,7 @@ where
                         )));
                     }
                 }
-                dec @ AcceptedRecvStream::Decoder(_) => {
+                AcceptedRecvStream::Decoder(dec) => {
                     if let Some(_prev) = self.qpack_streams.decoder_recv.replace(dec) {
                         return Err(self.handle_connection_error(InternalConnectionError::new(
                             Code::H3_STREAM_CREATION_ERROR,
@@ -507,6 +507,19 @@ where
 
         // Remove all None values
         self.pending_recv_streams.retain(|s| s.is_some());
+        // The three critical streams usually arrive together. Once all
+        // are classified, release their scratch space. A partial type
+        // header must survive until more bytes arrive. WebTransport
+        // reuses this storage for subsequent unidirectional streams.
+        if self.pending_recv_streams.is_empty()
+            && self.pending_recv_streams.capacity() != 0
+            && !self.config.settings.enable_webtransport
+            && self.control_recv.is_some()
+            && self.qpack_streams.encoder_recv.is_some()
+            && self.qpack_streams.decoder_recv.is_some()
+        {
+            self.pending_recv_streams = Vec::new();
+        }
 
         Ok(())
     }
@@ -1152,5 +1165,57 @@ where
                 send_grease_frame: self.send_grease_frame,
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod setup_tests {
+    use crate::{server, tests::Pair};
+    use std::{future::poll_fn, task::Poll, time::Duration};
+
+    #[tokio::test]
+    async fn setup_releases_scratch_only_after_partial_stream_types_resolve() {
+        let mut pair = Pair::default();
+        let mut server = pair.server();
+        let (client, conn) = tokio::join!(pair.client_inner(), server.next());
+        let mut incoming = server::Connection::new(conn).await.unwrap();
+        let inner = &mut incoming.inner;
+        let mut partial = client.open_uni().await.unwrap();
+        partial.write_all(&[0x40]).await.unwrap();
+        let mut critical = Vec::new();
+        for header in [&[0x00, 0x04, 0x00][..], &[0x02], &[0x03]] {
+            let mut stream = client.open_uni().await.unwrap();
+            stream.write_all(header).await.unwrap();
+            critical.push(stream);
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            poll_fn(|cx| {
+                inner.poll_accept_recv(cx).unwrap();
+                if inner.control_recv.is_some()
+                    && inner.qpack_streams.encoder_recv.is_some()
+                    && inner.qpack_streams.decoder_recv.is_some()
+                {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert_eq!(inner.pending_recv_streams.len(), 1);
+            // Complete a two-byte, unknown stream type.
+            partial.write_all(&[0x41]).await.unwrap();
+            poll_fn(|cx| {
+                inner.poll_accept_recv(cx).unwrap();
+                if inner.pending_recv_streams.is_empty() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            assert_eq!(inner.pending_recv_streams.capacity(), 0);
+        })
+        .await
+        .unwrap();
     }
 }

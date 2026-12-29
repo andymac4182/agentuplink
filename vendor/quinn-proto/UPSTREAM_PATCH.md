@@ -185,3 +185,18 @@ stay as before. The public `DatagramEvent::NewConnection` stays inline.
 When updating Quinn, check the wrapper and channel block size again. Run
 the [layout, allocation and delivery tests](../../docs/testing.md#compact-quic-events)
 in both builds. Measure idle relay RSS independently.
+
+## Allocate remote stream entries on first use
+
+The advertised stream counts are credit. They no longer prepopulate the
+send and receive maps at connection setup or when a stream closes. A
+STREAM, RESET_STREAM, MAX_STREAM_DATA or STOP_SENDING that opens a remote
+stream prepares its entries and any lower IDs implicitly opened in the
+same direction. Validate the limit before filling the gap. Keep the
+allocation cursor after a stream closes so delayed frames cannot recreate it.
+Explicit access to a permitted ID can prepare slots before the first frame
+without reporting a stream opening, including after 0-RTT rejection.
+
+The first use of a high stream ID can still allocate the full negotiated
+window. Map capacity and recycled receive state can remain after a burst.
+Run the stream tests, idle layout reports and peer stall checks when updating.

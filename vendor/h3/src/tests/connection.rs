@@ -1134,3 +1134,27 @@ async fn check_buffered_extension_stream_limit(limit: usize) {
     .await
     .expect("extension stream limit test timed out");
 }
+
+#[tokio::test]
+async fn bidi_open_uses_available_credit_then_wakes_when_more_arrives() {
+    let mut pair = Pair::default();
+    std::sync::Arc::get_mut(&mut pair.config)
+        .unwrap()
+        .max_concurrent_bidi_streams(1u32.into());
+    let endpoint = pair.server_inner();
+    let (client, server) = tokio::join!(pair.client(), async {
+        endpoint.accept().await.unwrap().await.unwrap()
+    });
+    let mut opener = <h3_quinn::Connection as quic::Connection<Bytes>>::opener(&client);
+    let open = <h3_quinn::OpenStreams as quic::OpenStreams<Bytes>>::poll_open_bidi;
+    let _first = future::poll_fn(|cx| open(&mut opener, cx)).await.unwrap();
+    assert!(!opener.has_bidi_waiter());
+    let mut second = std::pin::pin!(future::poll_fn(|cx| open(&mut opener, cx)));
+    assert!(futures::poll!(&mut second).is_pending());
+    server.set_max_concurrent_bi_streams(2u32.into());
+    tokio::select! {
+        biased;
+        _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("missing stream credit wake"),
+        result = &mut second => { result.unwrap(); }
+    }
+}

@@ -5081,6 +5081,7 @@ dependencies = [
 name = "tunnel-transport"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "axum",
  "bytes",
  "futures-util",

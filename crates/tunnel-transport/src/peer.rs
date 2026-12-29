@@ -57,14 +57,13 @@ use config::{
 #[cfg(test)]
 use config::{DEFAULT_PEER_DRAIN_TIMEOUT, DEFAULT_PEER_IDLE_TIMEOUT};
 use connection::{
-    CONNECTION_JOIN_QUEUE, ClientConnection, ClientConnectionEvent, ClientConnectionEvents,
-    DrainOutcome, FORCED_JOIN_GRACE, PeerLink, RequestSender, drain_peer_tasks,
-    drain_peer_tasks_with_grace, drain_peer_tasks_without_recording_task_errors, join_handle_until,
-    join_handle_until_bounded, observe_h2_goaway, publish_client_connection_event,
-    remote_goaway_observed, spawn_pin_watcher, supervise_client_connection,
+    ClientConnection, ClientConnectionEvent, ClientConnectionEvents, ConnectionTasks, DrainOutcome,
+    FORCED_JOIN_GRACE, PeerLink, RequestSender, drain_peer_tasks, drain_peer_tasks_with_grace,
+    drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
+    observe_h2_goaway, publish_client_connection_event, remote_goaway_observed, spawn_pin_watcher,
 };
 #[cfg(test)]
-use connection::{ClientConnectionPhase, JoinRequest, LocalCloseCause, after_stream_wait};
+use connection::{ClientConnectionPhase, LocalCloseCause, after_stream_wait};
 use drain::{
     ConnectionDrain, DiagnosticsSlot, DrainEvent, PeerConnectionDrain,
     PeerServerConnectionDiagnostics, PeerShutdownMode, PlannedDrainSignal, PlannedDrainStep,

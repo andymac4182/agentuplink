@@ -10,11 +10,12 @@ use std::{
     time::Duration,
 };
 
+use arc_swap::ArcSwapOption;
 use bytes::Bytes;
 use http::Request;
 use mesh_transport::pool::{Handle, IdleEviction, LinkLease, LinkUsage};
 use tokio::{
-    sync::{OwnedSemaphorePermit, mpsc, oneshot},
+    sync::OwnedSemaphorePermit,
     task::{JoinHandle, JoinSet},
     time::{Instant, timeout_at},
 };
@@ -167,10 +168,7 @@ pub(super) struct ClientConnection {
     pub(super) pin_provider: SharedPeerPins,
     pub(super) connection: PeerLink,
     pub(super) sender: RequestSender,
-    /// Join requests to the one task that owns the handles of this
-    /// connection's driver and pin watcher
-    /// ([`supervise_client_connection`]).
-    pub(super) joins: mpsc::Sender<JoinRequest>,
+    pub(super) tasks: ConnectionTasks,
     /// The stream permits, and the checkouts, opens and handles counted on
     /// this connection. Its watcher's idle eviction shares them.
     pub(super) usage: LinkUsage,
@@ -276,10 +274,8 @@ pub(super) enum LocalCloseCause {
 
 /// The life of one pooled client connection.
 ///
-/// `Live -> RemoteGoAway -> Closed`, or `Live -> Closed` directly.  The
-/// tasks behind a closed connection are joined by its supervisor
-/// ([`supervise_client_connection`]), whose own `Serving -> Joining ->
-/// Joined` progress is that task's control flow.
+/// `Live -> RemoteGoAway -> Closed`, or `Live -> Closed` directly.
+/// [`ConnectionTasks`] joins the tasks behind a closed connection once.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ClientConnectionPhase {
     /// Usable for new request streams.
@@ -460,67 +456,61 @@ pub(super) async fn remote_goaway_observed(phase: &ClientConnectionEvents) {
     }
 }
 
-/// A request to join one client connection's driver and pin watcher.  The
-/// first one joins them under its deadline; every later one is answered `Ok`
-/// at once, whether or not that join has finished.
-pub(super) struct JoinRequest {
-    pub(super) deadline: Instant,
-    pub(super) reply: oneshot::Sender<Result<(), PeerTransportError>>,
-}
+/// One owner for both handles. The first shutdown takes them together.
+/// Until then a pooled connection needs no join task or request queue.
+#[cfg_attr(test, derive(Default))]
+pub(super) struct ConnectionTasks(ArcSwapOption<RunningTasks>);
 
-/// Join requests buffered for one client connection's supervisor.
-///
-/// One: a caller whose request does not fit waits in `send`.  The supervisor
-/// answers every request after the first without waiting, so the queue
-/// drains as fast as the task is scheduled.
-pub(super) const CONNECTION_JOIN_QUEUE: usize = 1;
-
-/// Own the handles of one client connection's driver and pin watcher.
-///
-/// Single ownership replaces a shared take-once slot: the two handles are
-/// joined here exactly once.  The task is `Serving` until the first join
-/// request, `Joining` while it joins the two tasks under that request's
-/// deadline, and `Joined` afterwards.  When the connection is dropped
-/// without a join, the request channel closes and both tasks are aborted.
-pub(super) async fn supervise_client_connection(
-    mut joins: mpsc::Receiver<JoinRequest>,
+struct RunningTasks {
+    runtime: tokio::runtime::Handle,
     driver: JoinHandle<Result<(), PeerTransportError>>,
     pin_watcher: JoinHandle<()>,
-) {
-    // Serving.
-    let Some(JoinRequest { deadline, reply }) = joins.recv().await else {
-        driver.abort();
-        pin_watcher.abort();
-        return;
-    };
+}
 
-    // Joining.  Later requests are answered while the join is in progress.
-    let join = join_client_connection_tasks(driver, pin_watcher, deadline);
-    tokio::pin!(join);
-    let mut connection_alive = true;
-    let result = loop {
-        tokio::select! {
-            biased;
-            result = &mut join => break result,
-            request = joins.recv(), if connection_alive => match request {
-                Some(request) => {
-                    let _ = request.reply.send(Ok(()));
-                }
-                None => connection_alive = false,
-            },
+impl ConnectionTasks {
+    pub(super) fn new(
+        driver: JoinHandle<Result<(), PeerTransportError>>,
+        pin_watcher: JoinHandle<()>,
+    ) -> Self {
+        Self(ArcSwapOption::from_pointee(RunningTasks {
+            runtime: tokio::runtime::Handle::current(),
+            driver,
+            pin_watcher,
+        }))
+    }
+
+    pub(super) async fn join(&self, deadline: Instant) -> Result<(), PeerTransportError> {
+        let Some(tasks) = self.0.swap(None) else {
+            // Later callers never wait on the first caller's join.
+            return Ok(());
+        };
+        // The private slot is only ever swapped out, never read or cloned.
+        let RunningTasks {
+            runtime,
+            driver,
+            pin_watcher,
+        } = Arc::into_inner(tasks).expect("the task slot owns the only reference");
+        // Spawn before yielding, on the connection's runtime. Dropping the
+        // caller now detaches the join, preserving its original deadline.
+        runtime
+            .spawn(join_client_connection_tasks(driver, pin_watcher, deadline))
+            .await
+            .unwrap_or(Ok(()))
+    }
+}
+
+impl Drop for ConnectionTasks {
+    fn drop(&mut self) {
+        if let Some(tasks) = self.0.swap(None) {
+            tasks.driver.abort();
+            tasks.pin_watcher.abort();
         }
-    };
-    let _ = reply.send(result);
-
-    // Joined.
-    while let Some(request) = joins.recv().await {
-        let _ = request.reply.send(Ok(()));
     }
 }
 
 /// Join a closed client connection's driver and pin watcher under one
 /// absolute deadline, aborting whichever does not stop in time.
-pub(super) async fn join_client_connection_tasks(
+async fn join_client_connection_tasks(
     driver: JoinHandle<Result<(), PeerTransportError>>,
     pin_watcher: JoinHandle<()>,
     deadline: Instant,
@@ -825,17 +815,7 @@ impl ClientConnection {
 
     pub(super) async fn shutdown_until(&self, deadline: Instant) -> Result<(), PeerTransportError> {
         self.close_for_shutdown();
-        let (reply, joined) = oneshot::channel();
-        if self
-            .joins
-            .send(JoinRequest { deadline, reply })
-            .await
-            .is_err()
-        {
-            // The supervisor is gone, and the tasks it owned with it.
-            return Ok(());
-        }
-        joined.await.unwrap_or(Ok(()))
+        self.tasks.join(deadline).await
     }
 
     pub(super) async fn shutdown(&self) -> Result<(), PeerTransportError> {
@@ -1024,8 +1004,6 @@ impl Drop for ClientConnection {
     fn drop(&mut self) {
         self.on_event(ClientConnectionEvent::Shutdown);
         self.connection.close(0, b"connection dropped");
-        // Dropping `joins` closes the supervisor's channel: if the driver
-        // and the pin watcher were never joined, it aborts them.
     }
 }
 

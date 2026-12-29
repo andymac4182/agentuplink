@@ -31,3 +31,8 @@ acknowledged it, and our stream budget counts it for as long as it lives, so a
 slow reader's stream ended instead of waiting.
 `tunnel-masque/src/h3_frames_tests.rs` checks the bytes and that the payload is
 let go.
+
+Poll a borrowed bidirectional open first when there is no retained waiter.
+If credit is exhausted, poll the owned waiter immediately and retain it
+across polls. The h3 test suite exercises both immediate and blocked opens
+against Quinn with a one-stream limit.

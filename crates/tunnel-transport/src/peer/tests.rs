@@ -287,44 +287,35 @@ async fn checkout_deadline_is_absolute_and_cancellation_wakes_waiters() {
 }
 
 #[tokio::test]
-async fn connection_supervisor_joins_once_and_answers_later_requests_at_once() {
-    let (joins, requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
+async fn connection_tasks_join_once_and_answer_later_requests_at_once() {
     let (finish_driver, driver_may_finish) = oneshot::channel::<()>();
     let driver = tokio::spawn(async move {
         let _ = driver_may_finish.await;
         Err(PeerTransportError::PolicyRejected)
     });
     let pin_watcher = tokio::spawn(async {});
-    tokio::spawn(supervise_client_connection(requests, driver, pin_watcher));
+    let tasks = ConnectionTasks::new(driver, pin_watcher);
     let deadline = Instant::now() + Duration::from_secs(5);
-    let (reply, mut first) = oneshot::channel();
-    assert!(joins.send(JoinRequest { deadline, reply }).await.is_ok());
-    // A second caller is answered while the first is still joining.
-    let (reply, second) = oneshot::channel();
-    assert!(joins.send(JoinRequest { deadline, reply }).await.is_ok());
+    let mut first = std::pin::pin!(tasks.join(deadline));
+    assert!(futures_util::poll!(&mut first).is_pending());
     assert!(matches!(
-        timeout(Duration::from_secs(5), second).await,
-        Ok(Ok(Ok(())))
+        futures_util::poll!(std::pin::pin!(tasks.join(deadline))),
+        std::task::Poll::Ready(Ok(()))
     ));
-    assert!(first.try_recv().is_err());
 
-    // The first caller, and only it, gets the driver's own result.
     finish_driver.send(()).unwrap();
     assert!(matches!(
-        timeout(Duration::from_secs(5), first).await,
-        Ok(Ok(Err(PeerTransportError::PolicyRejected)))
+        first.await,
+        Err(PeerTransportError::PolicyRejected)
     ));
-    let (reply, third) = oneshot::channel();
-    assert!(joins.send(JoinRequest { deadline, reply }).await.is_ok());
-    assert!(matches!(
-        timeout(Duration::from_secs(5), third).await,
-        Ok(Ok(Ok(())))
-    ));
+    tasks.join(deadline).await.unwrap();
 }
 
-#[tokio::test]
-async fn connection_supervisor_aborts_unjoined_tasks_when_the_connection_is_dropped() {
-    let (joins, requests) = mpsc::channel::<JoinRequest>(CONNECTION_JOIN_QUEUE);
+fn stalled_connection_tasks() -> (
+    ConnectionTasks,
+    oneshot::Receiver<()>,
+    oneshot::Receiver<()>,
+) {
     let (driver_alive, driver_gone) = oneshot::channel::<()>();
     let (watcher_alive, watcher_gone) = oneshot::channel::<()>();
     let driver = tokio::spawn(async move {
@@ -335,9 +326,41 @@ async fn connection_supervisor_aborts_unjoined_tasks_when_the_connection_is_drop
         let _alive = watcher_alive;
         std::future::pending::<()>().await
     });
-    tokio::spawn(supervise_client_connection(requests, driver, pin_watcher));
+    (
+        ConnectionTasks::new(driver, pin_watcher),
+        driver_gone,
+        watcher_gone,
+    )
+}
 
-    drop(joins);
+#[tokio::test(start_paused = true)]
+async fn cancelled_connection_join_still_aborts_both_tasks_at_the_original_deadline() {
+    let (tasks, mut driver_gone, mut watcher_gone) = stalled_connection_tasks();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    {
+        let mut first = std::pin::pin!(tasks.join(deadline));
+        assert!(futures_util::poll!(&mut first).is_pending());
+    }
+    tasks
+        .join(deadline + Duration::from_secs(10))
+        .await
+        .unwrap();
+    drop(tasks);
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(futures_util::poll!(&mut driver_gone).is_pending());
+    assert!(futures_util::poll!(&mut watcher_gone).is_pending());
+    timeout(Duration::from_secs(2), async {
+        driver_gone.await.unwrap_err();
+        watcher_gone.await.unwrap_err();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn connection_tasks_abort_unjoined_tasks_when_the_connection_is_dropped() {
+    let (tasks, driver_gone, watcher_gone) = stalled_connection_tasks();
+    drop(tasks);
     assert!(matches!(
         timeout(Duration::from_secs(5), driver_gone).await,
         Ok(Err(_))

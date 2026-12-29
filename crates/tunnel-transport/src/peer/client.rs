@@ -11,7 +11,7 @@ use std::{
 use bytes::Bytes;
 use http::Request;
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
     time::{Instant, timeout_at},
 };
@@ -20,13 +20,13 @@ use tokio_util::sync::CancellationToken;
 use mesh_transport::pool::{self, IdleEviction, LinkUsage, Pool};
 
 use super::{
-    CONNECTION_JOIN_QUEUE, ClientConnection, ClientConnectionEvent, ClientConnectionEvents,
+    ClientConnection, ClientConnectionEvent, ClientConnectionEvents, ConnectionTasks,
     PeerAdmission, PeerClientStream, PeerConnectionHandle, PeerDestination, PeerLink,
     PeerPinSnapshot, PeerPolicyId, PeerPool, PeerPoolConnectionStats, PeerPoolStats,
     PeerRequestPolicy, PeerTransportError, PeerTransportLimits, RequestSender, SharedPeerPins,
     VerifyPinSnapshot, choice, configure_quic_connection, map_probe_error, observe_h2_goaway,
     planned_drain_result, publish_client_connection_event, remote_goaway_observed,
-    spawn_pin_watcher, supervise_client_connection, tcp, with_checkout_deadline,
+    spawn_pin_watcher, tcp, with_checkout_deadline,
 };
 use crate::{
     peer_probe::{ApprovedPeerPins, PeerProbeError, verified_peer_identity},
@@ -321,13 +321,6 @@ impl PeerClient {
             last_look.clone(),
         );
 
-        let (joins, join_requests) = mpsc::channel(CONNECTION_JOIN_QUEUE);
-        tokio::spawn(supervise_client_connection(
-            join_requests,
-            driver_task,
-            pin_watcher,
-        ));
-
         static INCARNATIONS: AtomicU64 = AtomicU64::new(1);
         let pooled = Arc::new(ClientConnection {
             incarnation: INCARNATIONS.fetch_add(1, Ordering::Relaxed),
@@ -336,7 +329,7 @@ impl PeerClient {
             pin_provider: self.pin_provider.clone(),
             connection,
             sender,
-            joins,
+            tasks: ConnectionTasks::new(driver_task, pin_watcher),
             usage,
             connection_bytes: Arc::new(AtomicUsize::new(0)),
             limits: self.limits.clone(),

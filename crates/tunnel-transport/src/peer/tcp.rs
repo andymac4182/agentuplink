@@ -1623,7 +1623,7 @@ mod tests {
     async fn check_queued_h2_goaway() {
         use super::super::{ClientConnection, PeerLink, RequestSender, observe_h2_goaway};
         use std::task::{Wake, Waker};
-        use tokio::sync::{Semaphore, mpsc};
+        use tokio::sync::Semaphore;
 
         #[derive(Default)]
         struct Wakes(AtomicUsize);
@@ -1650,7 +1650,6 @@ mod tests {
             let (identity, pin_provider) = peer();
             let (near, mut far) = tokio::io::duplex(8192);
             let (mut sender, driver) = h2::client::handshake(near).await.unwrap();
-            let (joins, _requests) = mpsc::channel(1);
             let connection_permits = Arc::new(Semaphore::new(1));
             let c = ClientConnection {
                 incarnation: 1,
@@ -1662,7 +1661,7 @@ mod tests {
                     sender: sender.clone(),
                     largest: 16384,
                 },
-                joins,
+                tasks: Default::default(),
                 usage: mesh_transport::pool::LinkUsage::new(1),
                 connection_bytes: Arc::default(),
                 limits: PeerTransportLimits {
@@ -1752,7 +1751,7 @@ mod tests {
             ClientConnection, PeerAdmission, PeerLink, PeerPolicyId, RequestSender, choice,
         };
         use mesh_transport::pool::{LinkUsage, Pool, Request};
-        use tokio::sync::{Semaphore, mpsc};
+        use tokio::sync::Semaphore;
 
         let limits = PeerTransportLimits {
             max_connections: 2,
@@ -1773,7 +1772,6 @@ mod tests {
         let (identity, pins) = peer();
         let (stream, _other) = tokio::io::duplex(4096);
         let (sender, _driver) = h2::client::handshake(stream).await.unwrap();
-        let (joins, _requests) = mpsc::channel(1);
         let request = |link, any_link| Request {
             key: primary.clone().on_link(link).into_key(policy),
             any_link,
@@ -1796,7 +1794,7 @@ mod tests {
                         sender: sender.clone(),
                         largest: 16384,
                     },
-                    joins: joins.clone(),
+                    tasks: Default::default(),
                     usage: LinkUsage::new(limits.max_streams_per_connection),
                     connection_bytes: Arc::default(),
                     limits: limits.clone(),

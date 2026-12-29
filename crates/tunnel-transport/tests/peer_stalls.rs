@@ -54,7 +54,7 @@ fn endpoints(
     let ca = CertifiedIssuer::self_signed(params, KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?)?;
     let relay = |node: &str| -> TestResult<(String, String, ApprovedPeerPins)> {
         let key = KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65)?;
-        let mut params = CertificateParams::new(vec![NAME.to_owned()])?;
+        let mut params = CertificateParams::new(vec![NAME.to_owned(), "*.bench.test".to_owned()])?;
         params.subject_alt_names.push(SanType::URI(
             format!("urn:agent-tunnel:peer:{node}").try_into()?,
         ));
@@ -786,5 +786,80 @@ async fn distant_echo_timings() -> TestResult {
     for rtt in [70, 200] {
         run(Case::Timing(rtt)).await?;
     }
+    Ok(())
+}
+
+/// Run in a fresh process with --exact --ignored --nocapture. Both ends
+/// share a process and one endpoint per side. Distinct DNS names force
+/// distinct pool entries without creating a socket per connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "manual loopback connection cost measurement"]
+async fn connection_cost() -> TestResult {
+    let setting = |name: &str, default: usize| {
+        std::env::var(name).map_or(default, |v| v.parse().expect("unsigned integer"))
+    };
+    let count = setting("PEER_LINKS", 64);
+    let rounds = setting("PEER_ROUNDS", 500);
+    let idle = setting("PEER_IDLE_SECONDS", 12);
+    assert!((1..=512).contains(&count) && rounds > 0);
+    let limits = PeerTransportLimits {
+        max_connections: 512,
+        max_destinations: 512,
+        ..Default::default()
+    };
+    let (client, _, endpoint, pins) = endpoints(&limits, &limits)?;
+    let address = endpoint.local_addr()?;
+    let shutdown = CancellationToken::new();
+    let server = PeerServer::new(
+        endpoint,
+        pins,
+        limits,
+        |_: &TlsIdentity, _: &Request<()>| true,
+        |_: TlsIdentity, _: Request<()>, mut stream: PeerServerStream| async move {
+            stream.send_response(Response::new(())).await?;
+            while let Some(chunk) = stream.recv_chunk().await? {
+                stream.send_chunk(chunk.into_bytes()).await?;
+            }
+            stream.finish().await
+        },
+    )?;
+    let stats = server.diagnostics();
+    let serving = tokio::spawn(server.serve(shutdown.clone()));
+    let body = payload(1);
+    let mut links = Vec::with_capacity(count);
+    for index in 0..count {
+        let destination = PeerDestination::new(address, format!("p{index}.bench.test"));
+        let link = client.connect(destination).await?;
+        exchange(&link, &body).await?;
+        links.push(link);
+    }
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(stats.snapshot().connections.len(), count);
+    println!("cost idle links={count}");
+    sleep(Duration::from_secs(idle as u64)).await;
+    assert_eq!(stats.snapshot().connections.len(), count);
+    let mut workers = tokio::task::JoinSet::new();
+    println!("cost active");
+    let start = Instant::now();
+    for link in &links {
+        let link = link.clone();
+        let body = body.clone();
+        workers.spawn(async move {
+            for _ in 0..rounds {
+                exchange(&link, &body).await?;
+            }
+            Ok::<_, PeerTransportError>(())
+        });
+    }
+    while let Some(result) = workers.join_next().await {
+        result??;
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    println!("cost done echoes={} seconds={elapsed:.6}", count * rounds);
+    assert_eq!(stats.snapshot().connections.len(), count);
+    drop(links);
+    shutdown.cancel();
+    client.shutdown().await?;
+    serving.await??;
     Ok(())
 }
