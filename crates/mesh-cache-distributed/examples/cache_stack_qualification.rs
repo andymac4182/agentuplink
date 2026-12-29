@@ -388,6 +388,7 @@ impl Scenario for CacheStackScenario {
                 "each_cold_reader_reached_both_local_tiers",
                 self.cold_read_coverage.has_all_readers(READERS),
             ),
+            ("peer_disk_reads_admitted", outcomes.peer_read_refusals == 0),
             ("one_origin_attempt", outcomes.origin_attempts == 1),
             ("one_healthy_origin_fill", outcomes.origin_fills == 1),
             ("managed_redis_store_round_trip", outcomes.managed_store_hit),
@@ -1008,6 +1009,10 @@ impl CacheStackScenario {
                 peer_memory_misses,
                 peer_disk_misses,
                 peer_hits,
+                peer_read_refusals: server_stats
+                    .values()
+                    .map(|stats| stats.read_refusals.load(Ordering::Acquire))
+                    .sum(),
                 peer_reads,
                 authenticated_peer_reads,
                 peer_serving_tier: peer_serving_tier.to_owned(),
@@ -1093,8 +1098,14 @@ impl CacheStackScenario {
                     "redis_unavailable_during_disk_hit",
                     outage.unavailable.to_string(),
                 ),
-                ("managed_redis_outage_read_ms", outage.read_ms.to_string()),
-                ("owned_redis_outage_ms", outage.outage_ms.to_string()),
+                (
+                    "peer_read_refusals",
+                    outcomes.peer_read_refusals.to_string(),
+                ),
+                (
+                    "redis_outage_ms",
+                    format!("read={} total={}", outage.read_ms, outage.outage_ms),
+                ),
                 (
                     "managed_owners",
                     format!(
@@ -1476,6 +1487,7 @@ struct StackOutcomes {
     peer_memory_misses: usize,
     peer_disk_misses: usize,
     peer_hits: usize,
+    peer_read_refusals: usize,
     peer_reads: usize,
     authenticated_peer_reads: usize,
     peer_serving_tier: String,
@@ -1650,11 +1662,11 @@ impl<S: Store> Store for CountedStore<S> {
     const COMPACT_HITS: bool = S::COMPACT_HITS;
 
     async fn get(&self, key: &[u8]) -> Result<Option<Hit>, Self::Error> {
-        self.mark_cold_reader();
         let hit = self.inner.get(key).await?;
         if hit.is_some() {
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
         } else {
+            self.mark_cold_reader();
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
         }
         Ok(hit)
@@ -1671,11 +1683,11 @@ impl<S: Store> Store for CountedStore<S> {
     }
 
     async fn observe(&self, key: &[u8]) -> Result<Option<Observation>, Self::Error> {
-        self.mark_cold_reader();
         let observed = self.inner.observe(key).await?;
         if observed.is_some() {
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
         } else {
+            self.mark_cold_reader();
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
         }
         Ok(observed)
@@ -1789,7 +1801,10 @@ async fn open_node_stores(
         Arc::clone(&cold_read_coverage),
     ));
     let disk_budget = Arc::new(TierBudget::new(DISK_BYTES, DISK_ENTRIES));
-    let disk_read_budget = Arc::new(TierBudget::new(MEMORY_BYTES, MEMORY_ENTRIES));
+    // A disk read reserves the queued key and may also retain a returned
+    // value. Local and remote readers share this worker. Keep the cold burst
+    // out of peer backoff and exercise saturation in run_disk_pressure.
+    let disk_read_budget = Arc::new(TierBudget::new(MEMORY_BYTES, 2 * READERS));
     let disk = DiskStore::open(DiskStoreConfig::new(
         root.clone(),
         disk_budget.clone(),

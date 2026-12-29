@@ -276,6 +276,7 @@ impl PeerBackend for LoopbackPeers {
 
 #[derive(Default)]
 pub(super) struct PeerServerCounters {
+    pub(super) read_refusals: AtomicUsize,
     pub(super) authenticated: AtomicUsize,
     pub(super) rejected: AtomicUsize,
     pub(super) reads: AtomicUsize,
@@ -423,6 +424,7 @@ async fn serve_peer_connection(
                     stream.write_u8(0).await?;
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    counters.read_refusals.fetch_add(1, Ordering::Relaxed);
                     stream.write_u8(2).await?;
                 }
                 Err(error) => return Err(error),
