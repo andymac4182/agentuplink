@@ -13,6 +13,7 @@ use rustls::{
 };
 use std::{
     error::Error,
+    future::poll_fn,
     net::SocketAddr,
     sync::{
         Arc,
@@ -125,8 +126,8 @@ async fn serve(
     expected_client: PeerIdentity,
     limits: Limits,
     applied: Arc<AtomicUsize>,
-    write: (oneshot::Sender<()>, oneshot::Receiver<()>),
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+    write: oneshot::Sender<()>,
+) -> Result<impl Send, Box<dyn Error + Send + Sync>> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let (socket, _) = timeout_at(deadline, listener.accept()).await??;
     let (tls_identity, tls) = ServerTls::new(Arc::new(server_config))
@@ -143,7 +144,7 @@ async fn serve(
                 completed += 1;
             }
             pending = timeout_at(deadline, connection.accept()) => {
-                let pending = pending??.ok_or_else(|| std::io::Error::other("HTTP/2 closed before both requests finished"))?;
+                let pending = pending?.map_err(|error| std::io::Error::other(format!("accepting HTTP/2 request: {error}")))?.ok_or_else(|| std::io::Error::other("HTTP/2 closed before both requests finished"))?;
                 // The caller owns this identity policy. Refuse before exposing the body.
                 if pending.peer_identity().leaf() != expected_client.leaf()
                     || pending.request().method() != Method::POST
@@ -166,16 +167,14 @@ async fn serve(
         }
     }
 
-    connection.graceful_shutdown();
-    while let Some(pending) = timeout_at(deadline, connection.accept()).await?? {
-        pending.refuse();
-    }
-    Ok(())
+    // Return the connection so the caller can stop its driver before either
+    // endpoint closes. Both handlers and the cancelled stream are accounted for.
+    Ok(connection)
 }
 
 async fn serve_request(
     stream: http2::Http2ServerStream,
-    write: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    write: Option<oneshot::Sender<()>>,
     applied: Arc<AtomicUsize>,
     deadline: Instant,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
@@ -188,12 +187,15 @@ async fn serve_request(
         }
         body.extend_from_slice(&chunk);
     }
-    if let Some((seen, cancelled)) = write {
+    if let Some(seen) = write {
         assert_eq!(body, b"synthetic write");
         applied.fetch_add(1, Ordering::Relaxed);
         seen.send(())
             .map_err(|()| std::io::Error::other("write caller closed"))?;
-        timeout_at(deadline, cancelled).await??;
+        let reset = timeout_at(deadline, poll_fn(|cx| send.poll_reset(cx))).await?;
+        if !matches!(reset, http2::Error::Cancelled) {
+            return Err(reset.into());
+        }
         return Ok(());
     }
 
@@ -216,7 +218,6 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address: SocketAddr = listener.local_addr()?;
     let (write_seen, write_seen_rx) = oneshot::channel();
-    let (write_cancelled, write_cancelled_rx) = oneshot::channel();
     let applied = Arc::new(AtomicUsize::new(0));
     let server_task = tokio::spawn(serve(
         listener,
@@ -224,7 +225,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         expected_client,
         limits,
         Arc::clone(&applied),
-        (write_seen, write_cancelled_rx),
+        write_seen,
     ));
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -253,7 +254,8 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         assert_eq!(response_body, b"synthetic response");
         Ok::<(), Box<dyn Error + Send + Sync>>(())
     })
-    .await??;
+    .await?
+    .map_err(|error| std::io::Error::other(format!("exchanging HTTP/2 echo: {error}")))?;
 
     // The service records this write before the response is reset. A caller
     // cannot infer that the write was unapplied, so this example never retries it.
@@ -268,18 +270,20 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         timeout_at(deadline, write_seen_rx).await??;
         Ok::<_, Box<dyn Error + Send + Sync>>(uncertain)
     })
-    .await??;
+    .await?
+    .map_err(|error| std::io::Error::other(format!("sending HTTP/2 write: {error}")))?;
     uncertain.cancel();
-    write_cancelled
-        .send(())
-        .map_err(|()| std::io::Error::other("write server closed"))?;
     assert_eq!(applied.load(Ordering::Relaxed), 1);
 
     drop(uncertain);
+    let server_connection = timeout_at(deadline, server_task).await???;
+    driver.abort();
+    match timeout_at(deadline, driver).await? {
+        Err(error) if error.is_cancelled() => {}
+        result => result??,
+    }
     drop(client);
-    let server_result = timeout_at(deadline, server_task).await?;
-    server_result??;
-    timeout_at(deadline, driver).await???;
+    drop(server_connection);
 
     println!("HTTP/2 mTLS: caller_policy=accepted echo=synthetic response=bounded");
     println!("cancelled write: server_applied=1 client_outcome=unknown automatic_replay=0");
