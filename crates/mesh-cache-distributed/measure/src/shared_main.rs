@@ -7,7 +7,7 @@ mod meter;
 use bytes::Bytes;
 use mesh_cache_distributed::{MemoryStore, Store};
 use mesh_coordination::{
-    AcquireOutcome, InMemoryBackend, LeaseBackend, LeaseKey, LeaseToken, MutationOutcome,
+    AcquireOutcome, InMemoryBackend, LeaseBackend, LeaseKey, LeaseToken, MAX_TTL, MutationOutcome,
     PublishedOutcome,
 };
 use mesh_http::BodyBudget;
@@ -373,7 +373,7 @@ impl Scenario for AllocationScenario {
                     let key = LeaseKey::new("measure", "published-v1")
                         .map_err(|error| format!("coordination fixture setup failed: {error}"))?;
                     let lease = match backend
-                        .acquire(&key, LeaseToken::new(), RETAINED_AGE)
+                        .acquire(&key, LeaseToken::new(), MAX_TTL)
                         .await
                         .map_err(|error| format!("coordination fixture setup failed: {error}"))?
                     {
@@ -384,7 +384,7 @@ impl Scenario for AllocationScenario {
                     };
                     let payload = Bytes::from(vec![BYTE; size]);
                     if backend
-                        .complete(&lease, PublishedOutcome::Success(payload), RETAINED_AGE)
+                        .complete(&lease, PublishedOutcome::Success(payload), MAX_TTL)
                         .await
                         .map_err(|error| format!("coordination fixture setup failed: {error}"))?
                         != MutationOutcome::Applied

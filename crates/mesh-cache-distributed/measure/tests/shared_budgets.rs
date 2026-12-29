@@ -29,8 +29,10 @@ fn shared_mesh_operations_emit_complete_qualification_rows() {
     let result = run(&[]);
     assert!(
         result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+        "status {}\n{}\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr),
+        String::from_utf8_lossy(&result.stdout)
     );
     let output = std::str::from_utf8(&result.stdout).unwrap();
     let lines = output.lines().collect::<Vec<_>>();
@@ -84,8 +86,10 @@ fn one_allocation_control_fails_the_zero_allocation_cache_limit() {
     let result = run(&["--negative-control"]);
     assert!(
         result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+        "status {}\n{}\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr),
+        String::from_utf8_lossy(&result.stdout)
     );
     let output = std::str::from_utf8(&result.stdout).unwrap();
     let rows = output.lines().collect::<Vec<_>>();
