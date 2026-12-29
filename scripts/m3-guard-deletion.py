@@ -359,9 +359,14 @@ DEADMAN_CASES: list[Case] = [
         "a sentinel that could pin nothing never signals the id it was given",
         [
             (
-                DEADMAN_LIB,
-                "    if !watched {\n        return EXIT_NOTHING_WATCHED;\n    }\n",
-                "",
+                DEADMAN / "src" / "watch_decision.rs",
+                "    } else if watched {\n"
+                "        WatchDecision::Fire\n"
+                "    } else {\n"
+                "        WatchDecision::NothingWatched\n",
+                "    } else {\n"
+                "        let _ = watched;\n"
+                "        WatchDecision::Fire\n",
             )
         ],
         frozenset({"a_sentinel_given_a_group_that_no_longer_exists_never_signals_that_id"}),

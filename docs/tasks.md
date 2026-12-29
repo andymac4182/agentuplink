@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T23:49:41+10:00
+Last updated: 2026-12-29T23:55:49+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6425,3 +6425,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-29T23:49:41+10:00 | T3C-74 | deployed device approval and revocation (row stays open) | The released AWS demo held a synthetic mobile device pending approval and displayed the same verification code at the host. Host CLI approval let the same key connect. Revocation closed its active WebSocket and refused its next connection while the owner stayed connected. The temporary tenant was removed. |
 | 2026-12-29T23:51:19+10:00 | MESH-H2-01, MESH-MSRV-01 | issue acceptance | Published the scoped TLS, HTTP/2 and liveness qualification at `18f60e25` and closed GitHub #336, #337 and #341. The all-target workspace check caught a queued GOAWAY unit fixture that still named its old driver binding. The fixture now polls the shared handshake driver. Workspace and hosted consumer checks remain in progress. |
 | 2026-12-29T23:55:24+10:00 | REDIS-355 | first completion | The rebased source at `9668c571` passed the 11-check outage scenario, strict Rust 1.95 Clippy, all 77 default-selected cache checks, the five opt-in real Redis cache cases, 22 Redis transport checks and a real lost-lease-reply control. |
+| 2026-12-29T23:55:49+10:00 | CRATE-13 | hosted guard-anchor repair | [Linux CI](https://github.com/andymac4182/agentuplink/actions/runs/52529005911/job/162517849949) found three stale guard-deletion anchors after the deadman, fixture ledger and CUA verdict decisions moved into their own modules. Updated their references and kept the existing behavioral witnesses. All six harness sweeps resolved 972 anchors locally. Hosted CI remains pending. |

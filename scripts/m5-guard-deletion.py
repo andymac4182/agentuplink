@@ -1081,7 +1081,13 @@ CASES_C3: list[tuple[str, list[Edit], bool]] = [
         # ledger would be counting dispatches, and the control that reads 2 is
         # the thing that breaks -- which is the point of having it.
         "the click counter counts effects, so a double click contributes two",
-        [(FIXTURE_LIB, '        "double_click" => 2,', '        "double_click" => 1,')],
+        [
+            (
+                FIXTURE / "src" / "ledger_rules.rs",
+                '        "double_click" => 2,',
+                '        "double_click" => 1,',
+            )
+        ],
         False,
     ),
     # ------------------- the review round's four rules
@@ -1401,7 +1407,7 @@ CASES_C4: list[tuple[str, list[Edit], bool]] = [
         "nothing but probe evidence permits an operation to be dispatched",
         [
             (
-                EXPORT_HEALTH,
+                EXPORT / "src" / "health" / "verdict.rs",
                 "        matches!(self, Self::Working(_))",
                 "        matches!(self, Self::Working(_) | Self::Started)",
             )
