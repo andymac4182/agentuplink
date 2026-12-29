@@ -302,6 +302,16 @@ impl Caller {
     }
 }
 
+/// A pending or written count tracks the extra digits already in the buffer
+/// beyond the one reserved by `HEAD`. Adding arguments preserves that space.
+#[derive(Clone, Copy)]
+enum Header {
+    /// A lone GET can wait for its key and write the whole frame at once.
+    ShortGet,
+    Pending(u8),
+    Written(u8),
+}
+
 /// One Redis command, or several that go one after the other in one piece.
 ///
 /// `Debug` shows numbers and never an argument, which can hold a key, a
@@ -311,12 +321,11 @@ pub struct Request {
     /// Where the last command begins, and its arguments so far.
     head: usize,
     arguments: usize,
+    header: Header,
     /// Where its commands may run by their names, and whether that takes a
     /// look at their arguments too.
     place: Place,
     look: bool,
-    /// A lone short `GET` is written in one pass once its key arrives.
-    short_get: bool,
 }
 
 /// Where a command may run.
@@ -342,9 +351,9 @@ impl Request {
             caller: Some(Caller::take()),
             head: 0,
             arguments: 0,
+            header: Header::Pending(0),
             place: Place::Shared,
             look: false,
-            short_get: false,
         };
         request.begin(name);
         request
@@ -398,9 +407,9 @@ impl Request {
             caller: Some(Caller::take()),
             head: self.head,
             arguments: self.arguments,
+            header: self.header,
             place: self.place,
             look: self.look,
-            short_get: false,
         };
         let dest = copy.caller.as_mut()?.parcel_mut()?;
         dest.bytes.clone_from(&parcel.bytes);
@@ -430,18 +439,17 @@ impl Request {
         let Some(other_parcel) = other.caller.as_ref().and_then(|c| c.parcel.as_deref()) else {
             return false;
         };
-        let other_place = other.place;
-        let other_look = other.look;
-        let other_commands = other_parcel.commands;
-        let other_bytes = other_parcel.bytes.clone();
         let Some(dest) = self.caller.as_mut().and_then(Caller::parcel_mut) else {
             return false;
         };
-        dest.bytes.extend_from_slice(&other_bytes);
-        dest.commands = dest.commands.saturating_add(other_commands);
-        self.place = self.place.max(other_place);
-        self.look |= other_look;
-        self.short_get = false;
+        // Placement and any further arguments now refer to the appended tail.
+        self.head = dest.bytes.len() + other.head;
+        self.arguments = other.arguments;
+        self.header = other.header;
+        dest.bytes.extend_from_slice(&other_parcel.bytes);
+        dest.commands = dest.commands.saturating_add(other_parcel.commands);
+        self.place = self.place.max(other.place);
+        self.look |= other.look;
         true
     }
 
@@ -450,18 +458,13 @@ impl Request {
             Some(place) => self.place = self.place.max(place),
             None => self.look = true,
         }
-        self.arguments = 0;
-        self.short_get = name == "GET"
-            && self
-                .caller
-                .as_ref()
-                .and_then(|caller| caller.parcel.as_deref())
-                .is_some_and(|parcel| parcel.bytes.is_empty());
-        if self.short_get {
+        if name == "GET"
+            && let Some(parcel) = self.parcel()
+            && parcel.bytes.is_empty()
+        {
+            parcel.commands = 1;
+            self.header = Header::ShortGet;
             self.arguments = 1;
-            if let Some(parcel) = self.parcel() {
-                parcel.commands = 1;
-            }
             return;
         }
         let mut head = 0;
@@ -472,30 +475,28 @@ impl Request {
             parcel.commands = if head == 0 { 1 } else { parcel.commands + 1 };
         }
         self.head = head;
+        self.header = Header::Pending(0);
+        self.arguments = 0;
         self.push(name.as_bytes());
     }
 
     fn push(&mut self, argument: &[u8]) {
-        if self.short_get && self.arguments == 1 {
-            self.arguments = 2;
-            if argument.len() < 100 {
+        match self.header {
+            Header::ShortGet if argument.len() < 100 => {
+                self.arguments = 2;
                 if let Some(parcel) = self.parcel() {
                     write_short_get(&mut parcel.bytes, argument);
                 }
+                self.header = Header::Written(0);
                 return;
             }
-            self.rewrite_get(argument, None);
-            return;
-        }
-        if self.short_get && self.arguments >= 2 {
-            let key = self
-                .parcel()
-                .and_then(|parcel| short_get_key(&parcel.bytes))
-                .map(<[u8]>::to_vec);
-            if let Some(key) = key {
-                self.rewrite_get(&key, Some(argument));
-                return;
+            Header::ShortGet => {
+                // Write the command name, then add the long key as usual.
+                self.finish();
+                self.header = Header::Pending(0);
             }
+            Header::Written(extra) => self.header = Header::Pending(extra),
+            Header::Pending(_) => {}
         }
         self.arguments += 1;
         if let Some(parcel) = self.parcel() {
@@ -523,35 +524,19 @@ impl Request {
         }
     }
 
-    fn rewrite_get(&mut self, key: &[u8], extra: Option<&[u8]>) {
-        self.short_get = false;
-        if let Some(parcel) = self.parcel() {
-            parcel.bytes.clear();
-            widen(&mut parcel.bytes, HEAD);
-            parcel.bytes.extend_from_slice(b"*0\r\n");
-            parcel.commands = 1;
-        }
-        self.head = 0;
-        self.arguments = 0;
-        self.push(b"GET");
-        self.push(key);
-        if let Some(extra) = extra {
-            self.push(extra);
-        }
-    }
-
-    /// Write the count of the last command where it belongs.
+    /// Sizing, copying and closing can each finish the same command.
     fn finish(&mut self) {
-        if self.short_get {
-            if self.arguments < 2
-                && let Some(parcel) = self.parcel()
-            {
-                parcel.bytes.clear();
-                parcel.bytes.extend_from_slice(b"*1\r\n$3\r\nGET\r\n");
+        let previous = match self.header {
+            Header::Written(_) => return,
+            Header::ShortGet => {
+                if let Some(parcel) = self.parcel() {
+                    parcel.bytes.extend_from_slice(b"*1\r\n$3\r\nGET\r\n");
+                }
+                self.header = Header::Written(0);
+                return;
             }
-            self.short_get = false;
-            return;
-        }
+            Header::Pending(extra) => usize::from(extra),
+        };
         let (head, arguments) = (self.head, self.arguments);
         let Some(parcel) = self.parcel() else {
             return;
@@ -559,17 +544,24 @@ impl Request {
         if arguments < 10 {
             // One digit, always there.
             parcel.bytes[head + 1] = b'0' + arguments as u8;
+            self.header = Header::Written(0);
         } else {
-            // Make room for the other digits.
-            let more = digits(arguments) - 1;
-            let end = parcel.bytes.len();
-            parcel.bytes.resize(end + more, 0);
-            parcel.bytes.copy_within(head + 2..end, head + 2 + more);
+            // A caller may have added arguments after sizing. Move the
+            // trailer and bulk strings only if the count got wider.
+            let extra = digits(arguments) - 1;
+            let trailer = head + 2 + extra;
+            if extra > previous {
+                let old_trailer = head + 2 + previous;
+                let end = parcel.bytes.len();
+                parcel.bytes.resize(end + (extra - previous), 0);
+                parcel.bytes.copy_within(old_trailer..end, trailer);
+            }
             let mut rest = arguments;
-            for digit in parcel.bytes[head + 1..=head + 1 + more].iter_mut().rev() {
+            for digit in parcel.bytes[head + 1..trailer].iter_mut().rev() {
                 *digit = b'0' + (rest % 10) as u8;
                 rest /= 10;
             }
+            self.header = Header::Written(extra as u8);
         }
     }
 
@@ -585,12 +577,13 @@ impl Request {
     /// tests compare the names here with what a Redis says of itself.
     #[must_use]
     pub fn place(&self) -> Place {
-        if self.short_get {
-            return Place::Shared;
-        }
         if !self.look {
             return self.place;
         }
+        let extra = match self.header {
+            Header::ShortGet => return Place::Shared,
+            Header::Pending(extra) | Header::Written(extra) => usize::from(extra),
+        };
         let parcel = self
             .caller
             .as_ref()
@@ -598,13 +591,9 @@ impl Request {
         let Some(parcel) = parcel else {
             return Place::Refused;
         };
-        if parcel.commands == 1 {
-            // Its head is not written yet, and nothing after it needs it.
-            return place_of(Arguments(&parcel.bytes[HEAD..]));
-        }
-        // The last one's count is not written yet either.
+        // The last count may be pending, but its reserved width is known.
+        let mut place = place_of(Arguments(&parcel.bytes[self.head + HEAD + extra..]));
         let earlier = Values::new(&parcel.bytes[..self.head], parcel.commands - 1);
-        let mut place = place_of(Arguments(&parcel.bytes[self.head + HEAD..]));
         for command in earlier {
             if let Value::Array(words) = command {
                 let words = words.filter_map(|word| match word {
