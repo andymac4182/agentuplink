@@ -151,6 +151,7 @@ def live_transport():
         "exclusive_resp2_reply_modes_preserve_reply_alignment",
         "exclusive_resp2_replication_reads_fixed_and_diskless_snapshots",
         "exclusive_resp2_tracking_redirects_key_and_flush_invalidations",
+        "exclusive_resp2_client_eviction_and_touch_modes_toggle_on_owned_redis",
     })
     audit.suite(["-p", "redis-transport", "--test", "cluster_modes"],
                 {"cluster_modes"}, mode="live", selected={

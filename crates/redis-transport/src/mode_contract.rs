@@ -1,4 +1,32 @@
-//! Pure ASKING sequencing rules, shared with the bounded Kani harness.
+//! Pure connection-mode rules, shared with the bounded Kani harness.
+
+/// The typed ON/OFF value for a connection-scoped CLIENT setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientMode {
+    /// Enable the setting on this connection.
+    On,
+    /// Disable the setting on this connection.
+    Off,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClientSetting {
+    NoEvict,
+    NoTouch,
+}
+
+/// Returns the subcommand and ON/OFF arguments for a typed CLIENT setting.
+pub(crate) const fn client_command(setting: ClientSetting, mode: ClientMode) -> [&'static str; 2] {
+    let subcommand = match setting {
+        ClientSetting::NoEvict => "NO-EVICT",
+        ClientSetting::NoTouch => "NO-TOUCH",
+    };
+    let state = match mode {
+        ClientMode::On => "ON",
+        ClientMode::Off => "OFF",
+    };
+    [subcommand, state]
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AskingPhase {

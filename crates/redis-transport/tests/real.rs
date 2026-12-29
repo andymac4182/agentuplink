@@ -17,8 +17,8 @@ use std::{io::ErrorKind, net::TcpListener, sync::Arc, time::Duration};
 use disposable::{Owner, Redis, TlsFiles};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use redis_transport::{
-    self, ConnectConfig, Dial, Endpoint, Error, Factory, Fresh, Kind, LeaseConfig, Leases, Login,
-    Place, Request, Script, Sent, SharedConfig, Stage, TlsFailure, Value, Verify,
+    self, ClientMode, ConnectConfig, Dial, Endpoint, Error, Factory, Fresh, Kind, LeaseConfig,
+    Leases, Login, Place, Request, Script, Sent, SharedConfig, Stage, TlsFailure, Value, Verify,
 };
 use tokio::time::{Instant, sleep};
 use tokio_rustls::rustls::{
@@ -1201,6 +1201,84 @@ async fn exclusive_resp2_tracking_redirects_key_and_flush_invalidations() {
     assert_eq!(invalidations.next(soon()).await.unwrap(), Invalidation::All);
 
     drop((data, invalidations, producer, factory));
+    redis.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn exclusive_resp2_client_eviction_and_touch_modes_toggle_on_owned_redis() {
+    fn assert_mode_flags(reply: redis_transport::Reply, enabled: bool) {
+        let Value::Bulk(info) = reply.value() else {
+            panic!("CLIENT INFO must return a bulk string");
+        };
+        let flags = info
+            .split(|byte| byte.is_ascii_whitespace())
+            .find_map(|field| field.strip_prefix(b"flags="))
+            .expect("Redis must report client flags");
+        assert_eq!(flags.contains(&b'e'), enabled);
+        assert_eq!(flags.contains(&b'T'), enabled);
+    }
+
+    let redis = Redis::launch(&[], None).await;
+    let factory = redis.factory(Login::default());
+    let mut connection = factory.connect_exclusive(soon()).await.unwrap();
+
+    assert!(matches!(
+        connection
+            .client_no_evict(ClientMode::On, soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"OK")
+    ));
+    assert!(matches!(
+        connection
+            .client_no_touch(ClientMode::On, soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"OK")
+    ));
+    assert_mode_flags(
+        connection
+            .run(Request::new("CLIENT").arg("INFO"), soon())
+            .await
+            .unwrap(),
+        true,
+    );
+    assert!(matches!(
+        connection
+            .client_no_touch(ClientMode::Off, soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"OK")
+    ));
+    assert!(matches!(
+        connection
+            .client_no_evict(ClientMode::Off, soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"OK")
+    ));
+    assert_mode_flags(
+        connection
+            .run(Request::new("CLIENT").arg("INFO"), soon())
+            .await
+            .unwrap(),
+        false,
+    );
+    assert!(matches!(
+        connection
+            .run(Request::new("PING"), soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"PONG")
+    ));
+
+    drop((connection, factory));
     redis.close().unwrap();
 }
 

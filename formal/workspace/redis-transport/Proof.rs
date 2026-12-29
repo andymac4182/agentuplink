@@ -497,7 +497,10 @@ fn reply_mode_transitions_require_ack_or_retire_after_replyless_writes() {
 #[path = "../../../crates/redis-transport/src/mode_contract.rs"]
 mod asking_mode_contract;
 
-use asking_mode_contract::{AskingEvent, AskingPhase, advance_asking, asking_target_is_single};
+use asking_mode_contract::{
+    AskingEvent, AskingPhase, ClientMode, ClientSetting, advance_asking,
+    asking_target_is_single, client_command,
+};
 
 #[kani::proof]
 fn asking_requires_exactly_one_target_command() {
@@ -570,6 +573,40 @@ fn asking_target_requires_the_ack_and_cannot_be_started_twice() {
     kani::cover!(waiting == Some(AskingPhase::WaitingForReply));
     kani::cover!(following == Some(AskingPhase::ReadyForTarget));
     kani::cover!(in_flight == Some(AskingPhase::TargetInFlight));
+}
+
+fn arbitrary_client_setting() -> ClientSetting {
+    match kani::any::<u8>() % 2 {
+        0 => ClientSetting::NoEvict,
+        _ => ClientSetting::NoTouch,
+    }
+}
+
+fn arbitrary_client_mode() -> ClientMode {
+    match kani::any::<u8>() % 2 {
+        0 => ClientMode::On,
+        _ => ClientMode::Off,
+    }
+}
+
+#[kani::proof]
+fn client_setting_command_is_exactly_one_typed_no_evict_or_no_touch_pair() {
+    let setting = arbitrary_client_setting();
+    let mode = arbitrary_client_mode();
+    let [subcommand, state] = client_command(setting, mode);
+    assert!(match setting {
+        ClientSetting::NoEvict => matches!(subcommand.as_bytes(), b"NO-EVICT"),
+        ClientSetting::NoTouch => matches!(subcommand.as_bytes(), b"NO-TOUCH"),
+    });
+    assert!(match mode {
+        ClientMode::On => matches!(state.as_bytes(), b"ON"),
+        ClientMode::Off => matches!(state.as_bytes(), b"OFF"),
+    });
+
+    kani::cover!(setting == ClientSetting::NoEvict && mode == ClientMode::On);
+    kani::cover!(setting == ClientSetting::NoEvict && mode == ClientMode::Off);
+    kani::cover!(setting == ClientSetting::NoTouch && mode == ClientMode::On);
+    kani::cover!(setting == ClientSetting::NoTouch && mode == ClientMode::Off);
 }
 
 #[path = "../../../crates/redis-transport/src/replication/ack.rs"]

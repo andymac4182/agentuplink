@@ -399,9 +399,11 @@ class CaseIsolation(unittest.TestCase):
         self.assertIn("exclusive_resp2_reply_modes_preserve_reply_alignment", cases["real"])
         self.assertIn("exclusive_resp2_replication_reads_fixed_and_diskless_snapshots", cases["real"])
         self.assertIn("exclusive_resp2_tracking_redirects_key_and_flush_invalidations", cases["real"])
+        self.assertIn("exclusive_resp2_client_eviction_and_touch_modes_toggle_on_owned_redis",
+                      cases["real"])
         self.assertIn("exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all", cases["real"])
         self.assertIn("every_command_of_this_redis_has_a_place", cases["real"])
-        self.assertEqual(sum(map(len, cases.values())), 16)
+        self.assertEqual(sum(map(len, cases.values())), 17)
         self.assertEqual(cluster.kwargs["selected"], {
             "cluster_modes": {"asking_readonly_and_readwrite_work_on_an_owned_cluster_node"},
         })

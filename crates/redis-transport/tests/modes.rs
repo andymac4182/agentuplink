@@ -3,7 +3,8 @@
 use std::time::Duration;
 
 use redis_transport::{
-    ConnectConfig, Dial, Error, Factory, Fresh, Kind, Login, Place, Request, Sent, Value, Verify,
+    ClientMode, ConnectConfig, Dial, Error, Factory, Fresh, Kind, Login, Place, Request, Sent,
+    Value, Verify,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
@@ -107,6 +108,142 @@ async fn read_only_and_read_write_use_the_verified_exclusive_line() {
 }
 
 #[tokio::test]
+async fn client_no_evict_and_no_touch_toggle_in_order_on_the_verified_line() {
+    let (factory, mut peers) = factory();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        checked(&mut peer).await;
+        for (subcommand, state) in [
+            ("NO-EVICT", "ON"),
+            ("NO-TOUCH", "ON"),
+            ("NO-TOUCH", "OFF"),
+            ("NO-EVICT", "OFF"),
+        ] {
+            let command = format!(
+                "*3\r\n$6\r\nCLIENT\r\n${}\r\n{subcommand}\r\n${}\r\n{state}\r\n",
+                subcommand.len(),
+                state.len()
+            );
+            expect(&mut peer, command.as_bytes()).await;
+            peer.write_all(b"+OK\r\n").await.unwrap();
+        }
+        expect(&mut peer, b"*1\r\n$4\r\nPING\r\n").await;
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+    });
+
+    let mut connection = factory.connect_exclusive(deadline()).await.unwrap();
+    assert!(matches!(
+        connection
+            .client_no_evict(ClientMode::On, deadline())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"OK")
+    ));
+    assert!(matches!(
+        connection
+            .client_no_touch(ClientMode::On, deadline())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"OK")
+    ));
+    assert!(matches!(
+        connection
+            .client_no_touch(ClientMode::Off, deadline())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"OK")
+    ));
+    assert!(matches!(
+        connection
+            .client_no_evict(ClientMode::Off, deadline())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"OK")
+    ));
+    assert!(matches!(
+        connection
+            .run(Request::new("PING"), deadline())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"PONG")
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_complete_client_mode_error_keeps_the_reply_order_aligned() {
+    let (factory, mut peers) = factory();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        checked(&mut peer).await;
+        expect(
+            &mut peer,
+            b"*3\r\n$6\r\nCLIENT\r\n$8\r\nNO-EVICT\r\n$2\r\nON\r\n",
+        )
+        .await;
+        peer.write_all(b"-ERR unknown command\r\n").await.unwrap();
+        expect(&mut peer, b"*1\r\n$4\r\nPING\r\n").await;
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+    });
+
+    let mut connection = factory.connect_exclusive(deadline()).await.unwrap();
+    let error = connection
+        .client_no_evict(ClientMode::On, deadline())
+        .await
+        .unwrap_err();
+    assert_eq!(error.server().unwrap().code(), Some("ERR"));
+    assert_eq!(error.sent(), Sent::Answered);
+    assert!(matches!(
+        connection
+            .run(Request::new("PING"), deadline())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"PONG")
+    ));
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unexpected_client_mode_acknowledgement_retires_the_connection() {
+    let (factory, mut peers) = factory();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        checked(&mut peer).await;
+        expect(
+            &mut peer,
+            b"*3\r\n$6\r\nCLIENT\r\n$8\r\nNO-TOUCH\r\n$2\r\nON\r\n",
+        )
+        .await;
+        peer.write_all(b"+PONG\r\n").await.unwrap();
+        let mut byte = [0];
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+    });
+
+    let mut connection = factory.connect_exclusive(deadline()).await.unwrap();
+    assert!(matches!(
+        connection
+            .client_no_touch(ClientMode::On, deadline())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"PONG")
+    ));
+    let error = connection
+        .run(Request::new("PING"), deadline())
+        .await
+        .unwrap_err();
+    assert!(matches!(error.kind(), Kind::Closed));
+    assert_eq!(error.sent(), Sent::No);
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn asking_hides_its_ack_and_returns_the_single_target_reply() {
     let (factory, mut peers) = factory();
     let server = tokio::spawn(async move {
@@ -194,6 +331,17 @@ async fn asking_rejects_a_connection_mode_target_before_writing() {
 fn generic_shared_and_leased_requests_still_refuse_connection_modes() {
     for command in ["ASKING", "READONLY", "READWRITE"] {
         assert_eq!(Request::new(command).place(), Place::Refused);
+    }
+    for request in [
+        Request::new("CLIENT").arg("NO-EVICT").arg("ON"),
+        Request::new("CLIENT").arg("NO-EVICT").arg("OFF"),
+        Request::new("CLIENT").arg("NO-TOUCH").arg("ON"),
+        Request::new("CLIENT").arg("NO-TOUCH").arg("OFF"),
+        Request::new("CLIENT").arg("TRACKING").arg("ON"),
+        Request::new("CLIENT").arg("CACHING").arg("YES"),
+        Request::new("SCRIPT").arg("DEBUG").arg("YES"),
+    ] {
+        assert_eq!(request.place(), Place::Refused);
     }
 }
 
@@ -343,5 +491,66 @@ async fn a_cancelled_mode_change_does_not_leave_a_reusable_socket() {
     wait.await.unwrap();
     operation.abort();
     assert!(operation.await.unwrap_err().is_cancelled());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_client_mode_change_retires_the_owned_socket_without_replay() {
+    let (factory, mut peers) = factory();
+    let (sent, observed) = oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        checked(&mut peer).await;
+        expect(
+            &mut peer,
+            b"*3\r\n$6\r\nCLIENT\r\n$8\r\nNO-TOUCH\r\n$3\r\nOFF\r\n",
+        )
+        .await;
+        let _ = sent.send(());
+        let mut byte = [0; 1];
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+    });
+
+    let mut connection = factory.connect_exclusive(deadline()).await.unwrap();
+    {
+        let operation = connection.client_no_touch(ClientMode::Off, deadline());
+        tokio::pin!(operation);
+        tokio::select! {
+            _ = observed => {},
+            result = &mut operation => panic!("client mode unexpectedly completed: {result:?}"),
+        }
+    }
+    let error = connection
+        .client_no_evict(ClientMode::On, deadline())
+        .await
+        .unwrap_err();
+    assert_eq!((error.kind(), error.sent()), (&Kind::Closed, Sent::No));
+    server.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_mode_reply_wait_uses_the_original_deadline() {
+    let (factory, mut peers) = factory();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        checked(&mut peer).await;
+        expect(
+            &mut peer,
+            b"*3\r\n$6\r\nCLIENT\r\n$8\r\nNO-EVICT\r\n$2\r\nON\r\n",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let mut byte = [0; 1];
+        assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+    });
+
+    let mut connection = factory.connect_exclusive(deadline()).await.unwrap();
+    let limit = Instant::now() + Duration::from_secs(1);
+    let error = connection
+        .client_no_evict(ClientMode::On, limit)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), &Kind::TimedOut);
+    assert_eq!(error.sent(), Sent::Unknown);
     server.await.unwrap();
 }

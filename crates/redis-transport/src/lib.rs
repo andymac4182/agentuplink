@@ -46,6 +46,7 @@ pub use mget_snapshot::{
     Isolation, Member, Plan, Projected, SnapshotError, SnapshotLimits, SnapshotRead, encode_shared,
     execute_snapshot, plan, project, shared_cost, unshared_cost,
 };
+pub use mode_contract::ClientMode;
 pub use modes::Exclusive;
 pub use monitor::{Monitor, MonitorConfig, MonitorRecord};
 pub use owner::{Owner, OwnerConfig, OwnerStats, RetryPolicy};

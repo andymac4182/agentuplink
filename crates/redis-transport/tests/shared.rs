@@ -702,11 +702,25 @@ async fn what_needs_its_own_connection_is_refused_before_it_leaves() {
         "WAIT 1 0",
         "SELECT 1",
         "SUBSCRIBE c",
+        "CLIENT NO-EVICT ON",
+        "CLIENT NO-EVICT OFF",
+        "CLIENT NO-TOUCH ON",
+        "CLIENT NO-TOUCH OFF",
+        "CLIENT TRACKING ON",
+        "CLIENT CACHING YES",
+        "SCRIPT DEBUG YES",
     ] {
         let error = error_of(ask(&shared, command)).await;
         assert_eq!((error.sent(), error.stage()), (Sent::No, Stage::Check));
     }
     redis.quiet().await;
+    let ping = ask(&shared, "PING");
+    redis.expect(&["PING"]).await;
+    redis.say("+PONG\r\n").await;
+    assert!(matches!(
+        ping.await.unwrap().unwrap().value(),
+        Value::Status(b"PONG")
+    ));
     assert!(!shared.is_lost());
 }
 

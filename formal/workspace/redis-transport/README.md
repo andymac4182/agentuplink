@@ -72,6 +72,12 @@ cancellation or uncertainty. The supervised one-node Redis 8.10.3 Cluster case p
 commands. The combined suite checked 27 Lean theorems and verified 18 Kani
 harnesses with 66 reached covers.
 
+The typed `CLIENT NO-EVICT` and `CLIENT NO-TOUCH` slice also imports the
+production mode contract into Kani. Its exact harness inventory is one harness
+with four covers, one for each setting and ON/OFF pair; the matching Lean
+theorem states that same four-way mapping. This slice is source-only until the
+root-owned Rust, Lean, Kani and Redis checks run.
+
 ## RESP2 client tracking
 
 The tracking source imports its pure tracking/state.rs into Kani. The harnesses

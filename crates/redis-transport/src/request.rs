@@ -783,6 +783,7 @@ fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
             } else if is(&["SETINFO", "SETNAME"]) {
                 Place::Setup
             } else {
+                // Persistent and reply-shaping modes use caller-owned APIs.
                 Place::Refused
             }
         }

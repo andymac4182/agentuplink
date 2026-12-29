@@ -29,6 +29,8 @@ let mut cluster = factory.connect_exclusive(deadline).await?;
 let reply = cluster.asking(Request::new("GET").arg(key), deadline).await?;
 cluster.read_only(deadline).await?;
 cluster.read_write(deadline).await?;
+cluster.client_no_evict(ClientMode::On, deadline).await?;
+cluster.client_no_touch(ClientMode::Off, deadline).await?;
 ```
 
 - **Checked first.** `my_check` implements `Verify`: it asks the new connection what it is and says yes or no. Only a connection that passed gets shared, leased or exclusive use, and it is the same connection. The caller brings the TLS configuration with its provider. A URL with anything that is not known is refused, and no error or `Debug` shows a host, a login or an argument.
@@ -39,7 +41,7 @@ cluster.read_write(deadline).await?;
 - **Distance.** Two batches may be on their way at once. When batches only travel, and do not wait for each other at Redis, the connection finds that out and lets more go, 32 at most.
 - **Silence.** The connection ends when Redis has owed an answer and completed none for two seconds. A slow Redis keeps it, a part of an answer does not. A connection that closes while idle is not used once more. Nor is one on which something came that nobody asked for: before a request leaves a connection that owes nothing, it looks for that, or a stale answer would be taken for the new one's. If the runtime that has its task is stopped, every caller hears of it at once.
 - **Leased connections** go to the next caller only with every answer read and no transaction open. Any other one is closed and a new one takes its place. One that ended while idle is not handed out.
-- **Connection modes** are available only on `Factory::connect_exclusive`, which logs in and verifies a fresh socket before returning it. `READONLY` and `READWRITE` return their Redis replies. `ASKING` waits for `+OK`, then sends exactly one validated command on the same socket under the original deadline; the reply exposed to the caller is the target command's reply. A canceled or uncertain exchange retires the exclusive socket without replay. Generic shared and leased requests continue to refuse all three mode commands.
+- **Connection modes** are available only on `Factory::connect_exclusive`, which logs in and verifies a fresh socket before returning it. `READONLY` and `READWRITE` return their Redis replies. `ASKING` waits for `+OK`, then sends exactly one validated command on the same socket under the original deadline; the reply exposed to the caller is the target command's reply. Typed `client_no_evict(ClientMode::{On, Off}, ..)` and `client_no_touch(..)` send one setting command and return its complete reply. A fully received server error is `Sent::Answered` and keeps the connection aligned. An unexpected acknowledgement, cancellation or an uncertain exchange retires the exclusive socket without replay or redial. Generic shared and leased requests continue to refuse connection modes.
 - **No locks** in the crate, and none on the path of a shared command that finds room in the queue. Tokio has some inside: its timer, which each request on a leased connection sets and a shared connection sets about every two seconds, and its semaphore, for callers that find the queue full.
 
 ## RESP2 compatibility inventory
@@ -47,9 +49,10 @@ cluster.read_write(deadline).await?;
 The transport writes generic RESP arrays of bulk-string command words. It
 does not need a typed implementation for each Redis command. `Request`
 accepts binary arguments, and ordinary commands that produce one RESP2 reply
-can use the shared lane. The classifier moves connection-affine operations
-to a lease and refuses connection modes; the separately verified exclusive
-API explicitly exposes ASKING, READONLY and READWRITE.
+can use the shared lane. The classifier moves transaction and blocking
+operations to a lease and refuses connection modes; the separately verified
+exclusive API explicitly exposes ASKING, READONLY, READWRITE, CLIENT NO-EVICT
+and CLIENT NO-TOUCH.
 
 | Surface | Supported path | Boundary |
 |---|---|---|
@@ -57,7 +60,7 @@ API explicitly exposes ASKING, READONLY and READWRITE.
 | Shared command families | String and key/expiry operations; hashes, lists, sets, sorted sets, bit and geospatial operations; non-blocking stream reads; scripts and one-reply server, ACL, publish, and installed module commands (JSON, Bloom, Search and vector families). | The command is still the server's responsibility. Module availability, authorization and server version determine which verbs succeed. One top-level reply per command is required. |
 | Leased command families | `WATCH`/`MULTI`/`EXEC`, blocking list and sorted-set reads, `XREAD`/`XREADGROUP` with `BLOCK`, plus `WAIT` and `WAITAOF`. Several commands in a request stay ordered on that caller's connection. | A connection returns to the pool only after every reply is read and no transaction remains open. Cancellation or an unsolicited reply discards it. |
 | Connection setup | `AUTH`, `SELECT`, `CLIENT SETNAME`/`SETINFO`, and `HELLO 2` are available before sharing through `Fresh::setup`; `Login` performs its configured authentication and database selection first. | Setup commands are refused after sharing or leasing. `HELLO 3` remains refused. |
-| Extra-response or connection modes | `PUBLISH` stays on the shared lane because it returns one count. Separately verified `PubSub` connections support mixed channel, pattern and shard subscriptions. Separately verified `Monitor` and `ReplyControl` connections support Redis MONITOR and `CLIENT REPLY` respectively. `SYNC` and `PSYNC` use the dedicated verified replication reader. These APIs are bounded and pull-based or one-shot. | Pub/Sub channel and pattern acknowledgements report their combined subscription count; shard acknowledgements report only shard channels. An empty unsubscribe sends the actual no-argument family command and checks Redis's null-name acknowledgement when that family is empty. In Redis Cluster, every shard channel in one `SSUBSCRIBE` call must hash to the same slot. Server errors such as `CROSSSLOT` are returned without redirect or retry, and the exclusive stream is retired. Pub/Sub, MONITOR, replication and reply-control streams have no internal queue, reconnect or replay; Pub/Sub also has no resubscribe path. MONITOR, Pub/Sub modes, replication commands and `CLIENT REPLY` remain refused on generic shared and leased requests. `ReplyControl` accepts `CLIENT REPLY ON` only with exact `+OK`; `OFF` has no reply, and `SKIP` and its immediately following command both have no reply. Replyless outcomes are typed as unconfirmed. A suppressed or skipped command retires its exclusive socket after the write. `Verified::reset` and `Verified::quit` each consume an exclusive socket after one exact acknowledgement. `ASKING`, `READONLY` and `READWRITE` are available only through `Factory::connect_exclusive`: ASKING requires exact `+OK` then one validated command on the same socket and deadline, and the mode changes return their exact replies. Shared and leased requests continue to refuse them. Cancellation or uncertainty retires the exclusive socket without replay. |
+| Extra-response or connection modes | `PUBLISH` stays on the shared lane because it returns one count. Separately verified `PubSub` connections support mixed channel, pattern and shard subscriptions. Separately verified `Monitor` and `ReplyControl` connections support Redis MONITOR and `CLIENT REPLY` respectively. `SYNC` and `PSYNC` use the dedicated verified replication reader. `Exclusive` provides typed `CLIENT NO-EVICT` and `CLIENT NO-TOUCH` ON/OFF methods. These APIs are bounded and pull-based or one-shot. | Pub/Sub channel and pattern acknowledgements report their combined subscription count; shard acknowledgements report only shard channels. An empty unsubscribe sends the actual no-argument family command and checks Redis's null-name acknowledgement when that family is empty. In Redis Cluster, every shard channel in one `SSUBSCRIBE` call must hash to the same slot. Server errors such as `CROSSSLOT` are returned without redirect or retry, and the exclusive stream is retired. Pub/Sub, MONITOR, replication and reply-control streams have no internal queue, reconnect or replay; Pub/Sub also has no resubscribe path. MONITOR, Pub/Sub modes, replication commands, CLIENT TRACKING/CACHING, CLIENT NO-EVICT/NO-TOUCH and `CLIENT REPLY` remain refused on generic shared and leased requests. `ReplyControl` accepts `CLIENT REPLY ON` only with exact `+OK`; `OFF` has no reply, and `SKIP` and its immediately following command both have no reply. Replyless outcomes are typed as unconfirmed. A suppressed or skipped command retires its exclusive socket after the write. `Verified::reset` and `Verified::quit` each consume an exclusive socket after one exact acknowledgement. `ASKING`, `READONLY` and `READWRITE` are available only through `Factory::connect_exclusive`: ASKING requires exact `+OK` then one validated command on the same socket and deadline, and the mode changes return their exact replies. CLIENT NO-EVICT and CLIENT NO-TOUCH accept only the typed `ClientMode::On` or `ClientMode::Off`; Redis errors remain answered, and a cancelled or uncertain exchange retires the socket without replay. |
 | Topology and retries | A caller can use one selected Redis endpoint. Each error says whether dispatch was absent, unknown or answered; automatic retry is opt-in for safe reads, with a single same-connection `NOSCRIPT` fallback for prepared scripts. | No cluster/Sentinel discovery or redirect routing. An unknown write outcome is never replayed automatically. |
 
 Redis's [RESP2 Pub/Sub acknowledgement counts](https://redis.io/docs/latest/develop/pubsub/)
@@ -78,14 +81,27 @@ there is no local cache, reconnect, replay or resubscribe. Callers must
 discard their cache if the invalidation stream fails and handle Redis's
 documented race between a read reply and its invalidation.
 
-Official wire references: [CLIENT TRACKING](https://redis.io/docs/latest/commands/client-tracking/), [CLIENT CACHING](https://redis.io/docs/latest/commands/client-caching/), [CLIENT ID](https://redis.io/docs/latest/commands/client-id/), and [client-side caching](https://redis.io/docs/latest/develop/reference/client-side-caching/). `CLIENT NO-EVICT` and `CLIENT NO-TOUCH` remain refused because they are separate persistent connection settings. `SCRIPT DEBUG` remains refused because it starts Redis's Lua debugger protocol.
+`CLIENT NO-EVICT` protects the current connection from client eviction and is
+available in Redis 7.0 and later. `CLIENT NO-TOUCH` stops this connection's
+commands from updating key LRU/LFU statistics, except explicit `TOUCH`, and is
+available in Redis 7.2 and later. Both accept only `ON` or `OFF`, return RESP2
+`+OK` on success, and return a simple error reply for invalid arguments or
+unsupported server versions. Their typed methods keep a complete Redis error
+answered and leave the same socket available. They do not reconnect or retry
+an uncertain command. `SCRIPT DEBUG` remains refused because it starts Redis's
+Lua debugger protocol.
 
-The maintained supervised trial on Redis 8.10.3 passed 29 cases, including
-mixed-family Pub/Sub, MONITOR, terminal commands, reply modes, replication,
-tracking and Cluster connection modes. The tracking tests covered key and
-flush invalidations through the actual redirected socket. The combined
-production-linked suite checked 46 named Lean theorems and 29 Kani harnesses
-with 104 reached covers for the scoped invariants it lists.
+Official wire references: [CLIENT TRACKING](https://redis.io/docs/latest/commands/client-tracking/), [CLIENT CACHING](https://redis.io/docs/latest/commands/client-caching/), [CLIENT ID](https://redis.io/docs/latest/commands/client-id/), [CLIENT NO-EVICT](https://redis.io/docs/latest/commands/client-no-evict/), [CLIENT NO-TOUCH](https://redis.io/docs/latest/commands/client-no-touch/), and [client-side caching](https://redis.io/docs/latest/develop/reference/client-side-caching/).
+
+The prior maintained supervised trial on Redis 8.10.3 passed 29 cases,
+including mixed-family Pub/Sub, MONITOR, terminal commands, reply modes,
+replication, tracking and Cluster connection modes. The newly added owned
+Redis witness for CLIENT NO-EVICT and CLIENT NO-TOUCH is in the maintained
+trial roster and awaits root-owned execution. The tracking tests covered key
+and flush invalidations through the actual redirected socket. Before this
+slice, the combined production-linked suite checked 46 named Lean theorems and
+29 Kani harnesses with 104 reached covers. This slice adds one Lean theorem
+and a Kani harness with four expected covers; solver execution remains open.
 See the [formal inventory](../../formal/workspace/redis-transport/README.md).
 
 The [pinned redis-rs corpus](../../tests/redis-transport-contract/upstream/README.md)

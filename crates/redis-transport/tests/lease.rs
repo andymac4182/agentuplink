@@ -113,6 +113,7 @@ async fn serve(mut peer: DuplexStream, number: usize) -> Option<()> {
                 sleep(Duration::from_millis(words[1].parse().unwrap())).await;
                 "+OK\r\n".into()
             }
+            "PING" => "+PONG\r\n".into(),
             "BYE" => return None,
             "BYE-LATER" => {
                 peer.write_all(b"+OK\r\n").await.ok()?;
@@ -421,10 +422,24 @@ async fn a_request_given_up_takes_its_connection_with_it() {
         "CLIENT REPLY ON",
         "CLIENT REPLY OFF",
         "CLIENT REPLY SKIP",
+        "CLIENT NO-EVICT ON",
+        "CLIENT NO-EVICT OFF",
+        "CLIENT NO-TOUCH ON",
+        "CLIENT NO-TOUCH OFF",
+        "CLIENT TRACKING ON",
+        "CLIENT CACHING YES",
+        "SCRIPT DEBUG YES",
     ] {
         let error = run(&mut mine, &[refused]).await.unwrap_err();
         assert!(matches!(error.kind(), Kind::Refused(_)), "{refused}");
     }
+    assert!(matches!(
+        mine.run(Request::new("PING"), soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"PONG")
+    ));
     drop(mine);
     let mine = leases.lease(soon()).await.unwrap();
     assert_eq!(mine.identity(), Some(&4));

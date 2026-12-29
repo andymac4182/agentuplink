@@ -9,7 +9,10 @@ use crate::{
     connect::{Dial, Factory, Verified, Verify},
     error::{Error, Kind, Sent, Stage},
     line::Line,
-    mode_contract::{AskingEvent, AskingPhase, advance_asking, asking_target_is_single},
+    mode_contract::{
+        AskingEvent, AskingPhase, ClientMode, ClientSetting, advance_asking,
+        asking_target_is_single, client_command,
+    },
     reply::Value,
     request::{Place, Reply, Request},
 };
@@ -17,8 +20,8 @@ use crate::{
 /// A checked Redis connection that has one owner and is never shared or
 /// returned to the generic lease pool.
 ///
-/// Generic [`Request`] use still refuses `ASKING`, `READONLY` and `READWRITE`.
-/// This handle is the only public route to those connection-scoped commands.
+/// Generic [`Request`] use still refuses connection-scoped commands. This
+/// handle is the only public route to the typed modes implemented here.
 pub struct Exclusive<S, I> {
     line: Option<Line<S>>,
     identity: I,
@@ -192,16 +195,60 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Exclusive<S, I> {
 
     /// Enables replica reads on this connection and returns Redis's reply.
     pub async fn read_only(&mut self, deadline: Instant) -> Result<Reply, Error> {
-        self.set_mode("READONLY", deadline).await
+        self.set_mode(Request::new("READONLY"), deadline).await
     }
 
     /// Restores primary-only behavior on this connection and returns Redis's
     /// reply.
     pub async fn read_write(&mut self, deadline: Instant) -> Result<Reply, Error> {
-        self.set_mode("READWRITE", deadline).await
+        self.set_mode(Request::new("READWRITE"), deadline).await
     }
 
-    async fn set_mode(&mut self, command: &'static str, deadline: Instant) -> Result<Reply, Error> {
+    /// Sets client eviction protection for this connection and returns Redis's
+    /// complete reply. Redis 7.0 and later return `+OK` on success. A complete
+    /// Redis error remains answered and leaves this socket available; a lost
+    /// or cancelled exchange retires it without replay or redial.
+    ///
+    /// This protects the current client connection from Redis client eviction.
+    /// Data-key maxmemory eviction remains governed by the server policy.
+    /// An unexpected acknowledgement retires the connection.
+    pub async fn client_no_evict(
+        &mut self,
+        mode: ClientMode,
+        deadline: Instant,
+    ) -> Result<Reply, Error> {
+        self.set_client_setting(ClientSetting::NoEvict, mode, deadline)
+            .await
+    }
+
+    /// Controls whether commands on this connection update key LRU/LFU
+    /// statistics and returns Redis's complete reply. Redis 7.2 and later
+    /// return `+OK` on success. An explicit `TOUCH` still updates key access
+    /// statistics while this mode is on.
+    ///
+    /// A complete Redis error leaves the socket available. A lost or cancelled
+    /// exchange or unexpected acknowledgement retires it without replay.
+    pub async fn client_no_touch(
+        &mut self,
+        mode: ClientMode,
+        deadline: Instant,
+    ) -> Result<Reply, Error> {
+        self.set_client_setting(ClientSetting::NoTouch, mode, deadline)
+            .await
+    }
+
+    async fn set_client_setting(
+        &mut self,
+        setting: ClientSetting,
+        mode: ClientMode,
+        deadline: Instant,
+    ) -> Result<Reply, Error> {
+        let [subcommand, state] = client_command(setting, mode);
+        let request = Request::new("CLIENT").arg(subcommand).arg(state);
+        self.set_mode(request, deadline).await
+    }
+
+    async fn set_mode(&mut self, request: Request, deadline: Instant) -> Result<Reply, Error> {
         if deadline <= Instant::now() {
             return Err(Error::unsent(Kind::TimedOut, Stage::Reply));
         }
@@ -209,12 +256,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Exclusive<S, I> {
             return Err(Error::unsent(Kind::Closed, Stage::Check));
         };
         let result = line
-            .run(
-                Request::new(command),
-                Place::Refused,
-                deadline,
-                Stage::Reply,
-            )
+            .run(request, Place::Refused, deadline, Stage::Reply)
             .await;
         match result {
             Ok(reply) if matches!(reply.value(), Value::Status(b"OK")) => {

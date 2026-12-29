@@ -357,6 +357,34 @@ theorem asking_target_iff_one (commands : Nat) :
     oneCommand commands = true ↔ commands = 1 := by
   simp [oneCommand]
 
+inductive ClientSetting where
+  | noEvict
+  | noTouch
+  deriving DecidableEq
+
+inductive ClientMode where
+  | on
+  | off
+  deriving DecidableEq
+
+def clientCommand (setting : ClientSetting) (mode : ClientMode) : String × String :=
+  (match setting with
+    | .noEvict => "NO-EVICT"
+    | .noTouch => "NO-TOUCH",
+   match mode with
+    | .on => "ON"
+    | .off => "OFF")
+
+theorem client_settings_map_to_one_exact_command
+    (setting : ClientSetting) (mode : ClientMode) :
+    clientCommand setting mode =
+      match setting, mode with
+      | .noEvict, .on => ("NO-EVICT", "ON")
+      | .noEvict, .off => ("NO-EVICT", "OFF")
+      | .noTouch, .on => ("NO-TOUCH", "ON")
+      | .noTouch, .off => ("NO-TOUCH", "OFF") := by
+  cases setting <;> cases mode <;> rfl
+
 end RedisModes
 
 namespace RedisReplication
