@@ -100,6 +100,7 @@ pub async fn answer(
             // /done consumed the request FIN before it sent its status.
             if route != "/done" {
                 while let Some(part) = receive.receive().await? {
+                    verify_request_chunk(received, &part, 0x62)?;
                     received += part.len() as u64;
                 }
             }
@@ -121,9 +122,12 @@ pub async fn answer(
             let start = Instant::now();
             let mut total = 0;
             while let Some(part) = receive.receive().await? {
+                verify_request_chunk(total, &part, 0x62)?;
                 if rate > 0 {
                     total += part.len() as u64;
                     pace(start, total, rate).await;
+                } else {
+                    total += part.len() as u64;
                 }
             }
             send.finish().await
@@ -133,7 +137,10 @@ pub async fn answer(
             send.send(record.clone()).await?;
         },
         "/echo" => {
+            let mut received = 0;
             while let Some(part) = receive.receive().await? {
+                verify_request_chunk(received, &part, 0x42)?;
+                received += part.len() as u64;
                 send.send(part).await?;
             }
             send.finish().await
@@ -205,15 +212,23 @@ fn memory_kib(pid: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// Pages the kernel holds for TCP buffers on the whole machine.
-fn tcp_memory_kib() -> u64 {
+/// Pages the kernel holds for one socket protocol on the whole machine.
+fn socket_memory_kib(protocol: &str) -> u64 {
     std::fs::read_to_string("/proc/net/sockstat")
         .unwrap_or_default()
         .lines()
-        .find(|line| line.starts_with("TCP:"))
+        .find(|line| line.starts_with(protocol))
         .and_then(|line| line.rsplit(' ').next()?.parse::<u64>().ok())
         .unwrap_or(0)
         * 4
+}
+
+fn tcp_memory_kib() -> u64 {
+    socket_memory_kib("TCP:")
+}
+
+fn udp_memory_kib() -> u64 {
+    socket_memory_kib("UDP:")
 }
 
 /// The part of a phase that counts.
@@ -247,6 +262,10 @@ struct Outcome {
     bytes: u64,
     errors: u64,
     first_error: Option<String>,
+    verified_replies: u64,
+    verified_reply_bytes: u64,
+    verified_requests: u64,
+    verified_request_bytes: u64,
     measurement_operations: Vec<LogicalOperation>,
     peak_in_flight: u64,
 }
@@ -268,6 +287,10 @@ impl Outcome {
         self.delays.extend(other.delays);
         self.bytes += other.bytes;
         self.errors += other.errors;
+        self.verified_replies += other.verified_replies;
+        self.verified_reply_bytes += other.verified_reply_bytes;
+        self.verified_requests += other.verified_requests;
+        self.verified_request_bytes += other.verified_request_bytes;
         self.measurement_operations
             .extend(other.measurement_operations);
         self.peak_in_flight = self.peak_in_flight.max(other.peak_in_flight);
@@ -281,6 +304,13 @@ impl Outcome {
         if self.first_error.is_none() {
             self.first_error = Some(error.to_string().replace(['"', '\\'], "'"));
         }
+    }
+
+    fn verified_call(&mut self, input_bytes: usize, output_bytes: u64) {
+        self.verified_replies += 1;
+        self.verified_reply_bytes += output_bytes;
+        self.verified_requests += 1;
+        self.verified_request_bytes += input_bytes as u64;
     }
 
     fn record_call(
@@ -335,9 +365,14 @@ impl Outcome {
         );
         let _ = write!(
             text,
-            ",\"bytes\":{},\"elapsed_ns\":{}",
+            ",\"bytes\":{},\"elapsed_ns\":{},\"verified_replies\":{},\
+             \"verified_reply_bytes\":{},\"verified_requests\":{},\"verified_request_bytes\":{}",
             self.bytes,
-            (window.end - window.start).as_nanos()
+            (window.end - window.start).as_nanos(),
+            self.verified_replies,
+            self.verified_reply_bytes,
+            self.verified_requests,
+            self.verified_request_bytes,
         );
         if let Some(error) = &self.first_error {
             let _ = write!(text, ",\"error\":\"{error}\"");
@@ -493,6 +528,7 @@ fn call_measurement(
             ("os".to_owned(), std::env::consts::OS.to_owned()),
             ("arch".to_owned(), std::env::consts::ARCH.to_owned()),
             ("mode".to_owned(), mode),
+            ("adapter".to_owned(), options.text("adapter", "relay")),
             ("peer_client_count".to_owned(), peer_count.to_string()),
             (
                 "workers".to_owned(),
@@ -684,6 +720,33 @@ async fn call<const VERIFY_PAYLOAD: bool>(
 }
 
 #[derive(Debug, thiserror::Error)]
+#[error("synthetic request pattern differs at byte {offset}")]
+struct RequestMismatch {
+    offset: u64,
+}
+
+/// Verify the synthetic request envelope followed by its operation payload.
+/// This is fixture validation, not a digest of user data.
+pub(super) fn verify_request_chunk(
+    offset: u64,
+    chunk: &[u8],
+    payload_byte: u8,
+) -> Result<(), Error> {
+    for (index, byte) in chunk.iter().enumerate() {
+        let absolute = offset + index as u64;
+        let expected = if absolute < ENVELOPE as u64 {
+            0x61
+        } else {
+            payload_byte
+        };
+        if *byte != expected {
+            return Err(Box::new(RequestMismatch { offset: absolute }));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
 enum ReplyMismatch {
     #[error("expected {expected} reply bytes, received {received}")]
     Length { expected: u64, received: u64 },
@@ -736,9 +799,13 @@ async fn calls(
                 let mut outcome = Outcome::default();
                 while Instant::now() < window.end {
                     let began = Instant::now();
-                    match call::<false>(&client, &bodies, &path, input, output, wait).await {
+                    match call::<true>(&client, &bodies, &path, input, output, wait).await {
                         Ok(bytes) => {
-                            outcome.call_finished(window, began, Instant::now(), bytes);
+                            let completed = Instant::now();
+                            if window.holds(completed) {
+                                outcome.verified_call(input, output);
+                            }
+                            outcome.call_finished(window, began, completed, bytes);
                         }
                         Err(error) => {
                             outcome.failed(&error);
@@ -768,9 +835,13 @@ async fn calls(
                 let (client, bodies, path) = (client.clone(), bodies.clone(), path.clone());
                 tasks.spawn(async move {
                     let mut outcome = Outcome::default();
-                    match call::<false>(&client, &bodies, &path, input, output, wait).await {
+                    match call::<true>(&client, &bodies, &path, input, output, wait).await {
                         Ok(bytes) => {
-                            outcome.call_finished(window, due, Instant::now(), bytes);
+                            let completed = Instant::now();
+                            if window.holds(completed) {
+                                outcome.verified_call(input, output);
+                            }
+                            outcome.call_finished(window, due, completed, bytes);
                         }
                         Err(error) => outcome.failed(&error),
                     }
@@ -844,6 +915,9 @@ async fn calls_measured(
                 match response {
                     Ok(useful_bytes) => {
                         let completed_at = Instant::now();
+                        if window.holds(completed_at) {
+                            outcome.verified_call(input, output);
+                        }
                         outcome.call_finished(window, submitted_at, completed_at, useful_bytes);
                         if let Some(id) = id {
                             outcome.record_call(
@@ -1038,8 +1112,9 @@ async fn transfer(
     for index in 0..number(&options, "n", 3) {
         pause_between(index, pause).await;
         let began = Instant::now();
-        match call::<false>(&client, &bodies, &path, input as usize, output, wait).await {
+        match call::<true>(&client, &bodies, &path, input as usize, output, wait).await {
             Ok(moved) => {
+                outcome.verified_call(input as usize, output);
                 outcome.delays.push(began.elapsed().as_micros() as u32);
                 outcome.bytes += moved;
             }
@@ -1064,8 +1139,9 @@ async fn setup(
     for _ in 0..number(phase, "n", 20) {
         let client = Client::new(options, options.text("peer", "").parse()?)?;
         let began = Instant::now();
-        match call::<false>(&client, bodies, "/call?out=1024", 256, 1024, false).await {
+        match call::<true>(&client, bodies, "/call?out=1024", 256, 1024, false).await {
             Ok(moved) => {
+                outcome.verified_call(256, 1024);
                 outcome.delays.push(began.elapsed().as_micros() as u32);
                 outcome.bytes += moved;
             }
@@ -1091,6 +1167,17 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
         record: Bytes::from_static(&[0x62_u8; record_bytes()]),
     });
     let mode = options.text("mode", "h3");
+    let adapter = options.text("adapter", "relay");
+    if adapter == "standalone"
+        && phases
+            .iter()
+            .flat_map(|phase| phase.split('+'))
+            .any(|load| load.split(',').next() == Some("drop"))
+    {
+        return Err(
+            "the standalone adapter comparison does not include reconnection phases".into(),
+        );
+    }
     let server = options.text("server-pid", "0");
     // Several relays: this one spreads its load over every `--peer`.
     let peers = options.text("peer", "");
@@ -1100,7 +1187,7 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
     }
     for client in &clients {
         client.warm().await?;
-        call::<false>(client, &bodies, "/call?out=1024", 256, 1024, true).await?;
+        call::<true>(client, &bodies, "/call?out=1024", 256, 1024, true).await?;
     }
     let mut matched_records = Vec::new();
     for (phase_index, phase) in phases.iter().enumerate() {
@@ -1193,7 +1280,6 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
         } else {
             (whole, None)
         };
-        let memory = (memory_kib("self"), memory_kib(&server), tcp_memory_kib());
         let mut results: Vec<Option<(String, Outcome, Window)>> =
             (0..load_count).map(|_| None).collect();
         while let Some(done) = loads.join_next().await {
@@ -1213,6 +1299,12 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             None => (Processor::now(&server), whole_start.elapsed().as_secs_f64()),
         };
         let (client_seconds, server_seconds, machine_seconds) = used.seconds_since(before);
+        let memory = (
+            memory_kib("self"),
+            memory_kib(&server),
+            tcp_memory_kib(),
+            udp_memory_kib(),
+        );
         let mut load_json = Vec::new();
         for (index, result) in results.into_iter().enumerate() {
             let Some((name, mut outcome, measured_window)) = result else {
@@ -1238,15 +1330,44 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             load_json.push(outcome.json(&name, measured_window, measurement_json));
         }
         let loads = load_json.join(",");
+        let peer_defaults = tunnel_transport::PeerTransportLimits::default();
+        let connections_per_peer =
+            options.number("conns", if mode.starts_with("h1") { 128 } else { 1 });
+        let streams_per_connection =
+            options.number("streams", peer_defaults.max_streams_per_connection as u64);
+        let configured_connection_body_bytes = options.number("conn-window", 0);
+        let connection_body_bytes = if configured_connection_body_bytes == 0 {
+            peer_defaults.max_connection_body_bytes as u64
+        } else {
+            configured_connection_body_bytes
+        };
+        let resource_json = format!(
+            "{{\"client_cpu_s\":{client_seconds:.3},\"server_cpu_s\":{server_seconds:.3},\
+             \"machine_cpu_s\":{machine_seconds:.3},\"client_rss_kib\":{},\
+             \"server_rss_kib\":{},\"host_tcp_kib\":{},\"host_udp_kib\":{}}}",
+            memory.0, memory.1, memory.2, memory.3
+        );
         let mut row = format!(
-            "{{\"mode\":\"{}\",\"phase\":\"{phase}\",\"seconds\":{elapsed:.3},\
+            "{{\"mode\":\"{}\",\"adapter\":\"{}\",\"phase\":\"{phase}\",\"seconds\":{elapsed:.3},\
              \"client_cpu_s\":{client_seconds:.3},\"server_cpu_s\":{server_seconds:.3},\
              \"machine_cpu_s\":{machine_seconds:.3},\"client_rss_kib\":{},\"server_rss_kib\":{},\
-             \"tcp_kib\":{},\"dials\":{},\"loads\":[{}]}}",
+             \"tcp_kib\":{},\"udp_kib\":{},\"connections_per_peer\":{},\
+             \"streams_per_connection\":{},\"stream_body_bytes\":{},\
+             \"connection_body_bytes\":{},\"operation_deadline_ms\":{},\
+             \"setup_deadline_ms\":{},\"resources\":{},\"dials\":{},\"loads\":[{}]}}",
             options.text("mode", "h3"),
+            adapter,
             memory.0,
             memory.1,
             memory.2,
+            memory.3,
+            connections_per_peer,
+            streams_per_connection,
+            peer_defaults.max_stream_body_bytes,
+            connection_body_bytes,
+            OPERATION.as_millis(),
+            peer_defaults.handshake_timeout.as_millis(),
+            resource_json,
             clients
                 .iter()
                 .map(|client| client.dials.load(Ordering::Relaxed))

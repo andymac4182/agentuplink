@@ -16,11 +16,12 @@ use std::{
 use bytes::Bytes;
 use http::{Request, Response};
 use hyper::body::{Body, Frame, Incoming};
+use mesh_transport::http3 as standalone_h3;
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     net::{TcpListener, TcpStream},
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
-    time::timeout,
+    sync::{OnceCell, OwnedSemaphorePermit, Semaphore, mpsc},
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_transport::{
@@ -42,6 +43,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + std::marker::Send> Io for T {}
 #[derive(Clone)]
 pub struct Tuning {
     pub mode: String,
+    pub adapter: String,
     /// Connections per peer: a ceiling for HTTP/1.1, a fixed set otherwise.
     pub connections: usize,
     pub streams: usize,
@@ -62,6 +64,7 @@ pub struct Tuning {
 impl Tuning {
     pub fn new(options: &Options) -> Result<Self, Error> {
         let mode = options.text("mode", "h3");
+        let adapter = options.text("adapter", "relay");
         let connections = if mode.starts_with("h1") { 128 } else { 1 };
         let mtu = options.number("mtu", 1452);
         let initial_mtu = options.number("initial-mtu", 1200);
@@ -69,6 +72,25 @@ impl Tuning {
         // or letting Quinn clamp the requested ceiling to a higher start.
         if !(1200..=65_527).contains(&mtu) || !(1200..=mtu).contains(&initial_mtu) {
             return Err("expected 1200 <= --initial-mtu <= --mtu <= 65527".into());
+        }
+        if !matches!(adapter.as_str(), "relay" | "standalone") {
+            return Err("--adapter must be relay or standalone".into());
+        }
+        if adapter == "standalone" && mode != "h3" {
+            return Err("--adapter standalone supports only --mode h3".into());
+        }
+        if mode == "h3" && options.number("conns", 1) != 1 {
+            return Err("HTTP/3 adapter comparisons use one connection per peer".into());
+        }
+        if adapter == "standalone" && options.text("cc", "cubic") != "cubic" {
+            return Err(
+                "the standalone HTTP/3 adapter comparison supports cubic congestion only".into(),
+            );
+        }
+        if adapter == "standalone" && options.number("stream-window", 0) != 0 {
+            return Err(
+                "the standalone HTTP/3 adapter comparison uses shared stream credit".into(),
+            );
         }
         Ok(Self {
             connections: options.number("conns", connections) as usize,
@@ -84,6 +106,7 @@ impl Tuning {
             h2_frame: options.number("h2-frame", 0) as u32,
             io_thread: options.number("io-thread", 0) == 1,
             nodelay: options.number("nodelay", 1) == 1,
+            adapter,
             mode,
         })
     }
@@ -91,6 +114,7 @@ impl Tuning {
     fn limits(&self) -> PeerTransportLimits {
         let mut limits = PeerTransportLimits {
             max_streams_per_connection: self.streams,
+            max_connections: self.connections,
             ..PeerTransportLimits::default()
         };
         if self.connection_window > 0 {
@@ -105,6 +129,17 @@ impl Tuning {
             limits.congestion = PeerCongestion::Bbr;
         }
         limits
+    }
+
+    fn standalone_limits(&self) -> standalone_h3::Limits {
+        let limits = self.limits();
+        standalone_h3::Limits {
+            stream_body_bytes: limits.max_stream_body_bytes,
+            connection_body_bytes: limits.max_connection_body_bytes,
+            streams: limits.max_streams_per_connection,
+            chunk_bytes: limits.max_chunk_bytes,
+            header_bytes: limits.max_header_bytes,
+        }
     }
 
     fn quic_overrides(&self) -> bool {
@@ -241,6 +276,18 @@ impl Pem {
     }
 }
 
+fn require_approved_peer(
+    identity: &standalone_h3::PeerIdentity,
+    approved_pins: &[tunnel_transport::SpkiSha256],
+) -> Result<(), Error> {
+    let pin = spki_sha256_from_der(identity.leaf().as_ref())?;
+    if approved_pins.contains(&pin) {
+        Ok(())
+    } else {
+        Err("authenticated certificate is not in the synthetic peer set".into())
+    }
+}
+
 fn udp_socket(bind: SocketAddr, buffer: usize) -> Result<std::net::UdpSocket, Error> {
     let socket = socket2::Socket::new(
         socket2::Domain::for_address(bind),
@@ -343,6 +390,8 @@ fn channel_body() -> (mpsc::Sender<Bytes>, ChannelBody) {
 pub enum Send {
     H3Client(PeerClientSend),
     H3Server(PeerServerSend),
+    StandaloneClient(standalone_h3::PeerSend),
+    StandaloneServer(standalone_h3::ServerSend),
     H2(h2::SendStream<Bytes>),
     H1(Option<mpsc::Sender<Bytes>>),
 }
@@ -350,8 +399,18 @@ pub enum Send {
 impl Send {
     pub async fn send(&mut self, chunk: Bytes) -> Result<(), Error> {
         match self {
-            Self::H3Client(stream) => stream.send_chunk(chunk).await?,
-            Self::H3Server(stream) => stream.send_chunk(chunk).await?,
+            Self::H3Client(stream) => timeout(OPERATION, stream.send_chunk(chunk)).await??,
+            Self::H3Server(stream) => timeout(OPERATION, stream.send_chunk(chunk)).await??,
+            Self::StandaloneClient(stream) => {
+                stream
+                    .send_chunk_until(chunk, Instant::now() + OPERATION)
+                    .await?
+            }
+            Self::StandaloneServer(stream) => {
+                stream
+                    .send_chunk_until(chunk, Instant::now() + OPERATION)
+                    .await?
+            }
             Self::H2(stream) => timeout(OPERATION, send_h2(stream, chunk)).await??,
             Self::H1(sender) => timeout(OPERATION, sender.as_ref().ok_or("finished")?.send(chunk))
                 .await?
@@ -362,10 +421,29 @@ impl Send {
 
     pub async fn finish(&mut self) -> Result<(), Error> {
         match self {
-            Self::H3Client(stream) => stream.finish().await?,
-            Self::H3Server(stream) => stream.finish().await?,
+            Self::H3Client(stream) => timeout(OPERATION, stream.finish()).await??,
+            Self::H3Server(stream) => timeout(OPERATION, stream.finish()).await??,
+            Self::StandaloneClient(stream) => {
+                stream.finish_until(Instant::now() + OPERATION).await?
+            }
+            Self::StandaloneServer(stream) => {
+                stream.finish_until(Instant::now() + OPERATION).await?
+            }
             Self::H2(stream) => stream.send_data(Bytes::new(), true)?,
             Self::H1(sender) => drop(sender.take()),
+        }
+        Ok(())
+    }
+
+    pub async fn response(&mut self, response: Response<()>) -> Result<(), Error> {
+        match self {
+            Self::H3Server(stream) => timeout(OPERATION, stream.send_response(response)).await??,
+            Self::StandaloneServer(stream) => {
+                stream
+                    .send_response_until(response, Instant::now() + OPERATION)
+                    .await?
+            }
+            _ => return Err("only a server HTTP/3 stream can send a response head".into()),
         }
         Ok(())
     }
@@ -388,6 +466,8 @@ async fn send_h2(stream: &mut h2::SendStream<Bytes>, mut chunk: Bytes) -> Result
 pub enum Receive {
     H3Client(PeerClientRecv),
     H3Server(PeerServerRecv),
+    StandaloneClient(standalone_h3::PeerRecv),
+    StandaloneServer(standalone_h3::ServerRecv),
     H2Client(Option<h2::client::ResponseFuture>, Option<h2::RecvStream>),
     H2(h2::RecvStream),
     H1Client {
@@ -408,7 +488,11 @@ fn take_received(chunk: Option<mesh_http::ReceivedChunk>) -> Option<Bytes> {
 impl Receive {
     pub async fn head(&mut self) -> Result<(), Error> {
         let status = match self {
-            Self::H3Client(stream) => stream.recv_response().await?.status(),
+            Self::H3Client(stream) => timeout(OPERATION, stream.recv_response()).await??.status(),
+            Self::StandaloneClient(stream) => stream
+                .recv_response_until(Instant::now() + OPERATION)
+                .await?
+                .status(),
             Self::H2Client(response, body) => {
                 let response =
                     timeout(OPERATION, response.take().ok_or("head was read")?).await??;
@@ -433,8 +517,22 @@ impl Receive {
 
     pub async fn receive(&mut self) -> Result<Option<Bytes>, Error> {
         match self {
-            Self::H3Client(stream) => Ok(take_received(stream.recv_owned_chunk().await?)),
-            Self::H3Server(stream) => Ok(take_received(stream.recv_owned_chunk().await?)),
+            Self::H3Client(stream) => Ok(take_received(
+                timeout(OPERATION, stream.recv_owned_chunk()).await??,
+            )),
+            Self::H3Server(stream) => Ok(take_received(
+                timeout(OPERATION, stream.recv_owned_chunk()).await??,
+            )),
+            Self::StandaloneClient(stream) => Ok(take_received(
+                stream
+                    .recv_owned_chunk_until(Instant::now() + OPERATION)
+                    .await?,
+            )),
+            Self::StandaloneServer(stream) => Ok(take_received(
+                stream
+                    .recv_owned_chunk_until(Instant::now() + OPERATION)
+                    .await?,
+            )),
             Self::H2(body) => receive_h2(body).await,
             Self::H2Client(_, body) => receive_h2(body.as_mut().ok_or("no head")?).await,
             Self::H1(body) => receive_h1(body).await,
@@ -515,10 +613,50 @@ struct H2Connection {
     closed: CancellationToken,
 }
 
+struct StandaloneClient {
+    endpoint: quinn::Endpoint,
+    address: SocketAddr,
+    tls: standalone_h3::ClientTls,
+    transport: quinn::TransportConfig,
+    limits: standalone_h3::Limits,
+    approved_pins: Vec<tunnel_transport::SpkiSha256>,
+    connection: OnceCell<Arc<standalone_h3::PeerClient>>,
+}
+
+impl StandaloneClient {
+    async fn ready(&self) -> Result<Arc<standalone_h3::PeerClient>, Error> {
+        let peer = self
+            .connection
+            .get_or_try_init(|| async {
+                let deadline = Instant::now()
+                    + tunnel_transport::PeerTransportLimits::default().handshake_timeout;
+                let peer = standalone_h3::PeerClient::connect(
+                    &self.endpoint,
+                    self.address,
+                    self.tls.clone(),
+                    self.transport.clone(),
+                    self.limits,
+                    deadline,
+                )
+                .await?;
+                require_approved_peer(peer.peer_identity(), &self.approved_pins)?;
+                Ok::<_, Error>(Arc::new(peer))
+            })
+            .await?;
+        Ok(Arc::clone(peer))
+    }
+
+    fn close(&self) {
+        self.endpoint
+            .close(quinn::VarInt::from_u32(0), b"benchmark reset");
+    }
+}
+
 /// One for each run, so its size does not matter.
 #[allow(clippy::large_enum_variant)]
 enum Pool {
     H3(PeerClient, PeerDestination),
+    Standalone(Arc<StandaloneClient>),
     H2 {
         slots: Vec<tokio::sync::watch::Sender<Option<Arc<H2Connection>>>>,
         dialing: Arc<Semaphore>,
@@ -566,66 +704,90 @@ impl Client {
             .then(|| pem.tls(alpn))
             .transpose()?
             .map(|(_, client)| tokio_rustls::TlsConnector::from(Arc::new(client)));
-        let pool = match tuning.mode.as_str() {
-            "h3" => {
-                let limits = tuning.limits();
-                let config = tuning.client_config(&pem, &limits)?;
-                let mut endpoint = endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?;
-                endpoint.set_default_client_config(config);
-                Pool::H3(
-                    PeerClient::new_with_pin_provider(endpoint, pem.pins()?, limits)?,
-                    PeerDestination::new(peer, "localhost"),
-                )
+        let pool = if tuning.adapter == "standalone" {
+            let (_, client_config) = pem.tls(b"h3")?;
+            let tls = standalone_h3::ClientTls::new(
+                Arc::new(client_config),
+                rustls::pki_types::ServerName::try_from("localhost".to_owned())?,
+            );
+            let mut transport = quinn::TransportConfig::default();
+            if tuning.quic_overrides() {
+                tuning.tune_quic(&mut transport)?;
             }
-            "h2" | "h2c" => Pool::H2 {
-                slots: (0..tuning.connections)
-                    .map(|_| tokio::sync::watch::Sender::new(None))
-                    .collect(),
-                dialing: Arc::new(Semaphore::new(1)),
-                permits: Arc::new(Semaphore::new(tuning.streams * tuning.connections)),
-            },
-            "h1" | "h1c" => {
-                let (idle, mut returned) = mpsc::unbounded_channel::<H1Sender>();
-                let (ready, mut wanted) =
-                    mpsc::channel::<tokio::sync::oneshot::Sender<Option<H1Sender>>>(256);
-                tokio::spawn(async move {
-                    let mut connections = Vec::<H1Sender>::new();
-                    loop {
-                        tokio::select! {
-                            biased;
-                            Some(sender) = returned.recv() => connections.push(sender),
-                            wanted = wanted.recv() => {
-                                let Some(reply) = wanted else { break };
-                                while let Ok(sender) = returned.try_recv() {
-                                    connections.push(sender);
+            Pool::Standalone(Arc::new(StandaloneClient {
+                endpoint: endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?,
+                address: peer,
+                tls,
+                transport,
+                limits: tuning.standalone_limits(),
+                approved_pins: pem.pins.clone(),
+                connection: OnceCell::new(),
+            }))
+        } else {
+            match tuning.mode.as_str() {
+                "h3" => {
+                    let limits = tuning.limits();
+                    let config = tuning.client_config(&pem, &limits)?;
+                    let mut endpoint = endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?;
+                    endpoint.set_default_client_config(config);
+                    Pool::H3(
+                        PeerClient::new_with_pin_provider(endpoint, pem.pins()?, limits)?,
+                        PeerDestination::new(peer, "localhost"),
+                    )
+                }
+                "h2" | "h2c" => Pool::H2 {
+                    slots: (0..tuning.connections)
+                        .map(|_| tokio::sync::watch::Sender::new(None))
+                        .collect(),
+                    dialing: Arc::new(Semaphore::new(1)),
+                    permits: Arc::new(Semaphore::new(tuning.streams * tuning.connections)),
+                },
+                "h1" | "h1c" => {
+                    let (idle, mut returned) = mpsc::unbounded_channel::<H1Sender>();
+                    let (ready, mut wanted) =
+                        mpsc::channel::<tokio::sync::oneshot::Sender<Option<H1Sender>>>(256);
+                    tokio::spawn(async move {
+                        let mut connections = Vec::<H1Sender>::new();
+                        loop {
+                            tokio::select! {
+                                biased;
+                                Some(sender) = returned.recv() => connections.push(sender),
+                                wanted = wanted.recv() => {
+                                    let Some(reply) = wanted else { break };
+                                    while let Ok(sender) = returned.try_recv() {
+                                        connections.push(sender);
+                                    }
+                                    let mut usable = connections.pop();
+                                    while usable.as_ref().is_some_and(|sender| sender.is_closed()) {
+                                        usable = connections.pop();
+                                    }
+                                    let _ = reply.send(usable);
                                 }
-                                let mut usable = connections.pop();
-                                while usable.as_ref().is_some_and(|sender| sender.is_closed()) {
-                                    usable = connections.pop();
-                                }
-                                let _ = reply.send(usable);
                             }
                         }
+                    });
+                    Pool::H1 {
+                        idle,
+                        ready,
+                        permits: Arc::new(Semaphore::new(tuning.connections)),
+                        closed: tokio::sync::watch::Sender::new(CancellationToken::new()),
                     }
-                });
-                Pool::H1 {
-                    idle,
-                    ready,
-                    permits: Arc::new(Semaphore::new(tuning.connections)),
-                    closed: tokio::sync::watch::Sender::new(CancellationToken::new()),
                 }
-            }
-            mode => {
-                let carrier: PeerCarrier = mode.parse()?;
-                let limits = tuning.limits();
-                let config = tuning.client_config(&pem, &limits)?;
-                let mut endpoint = endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?;
-                endpoint.set_default_client_config(config);
-                Pool::H3(
-                    PeerClient::new_with_pin_provider(endpoint, pem.pins()?, limits)?
-                        .with_carriers(&[carrier], pem.identity()?.tcp_client_config(&pem.ca)?)?,
-                    PeerDestination::new(peer, "localhost"),
-                )
+                mode => {
+                    let carrier: PeerCarrier = mode.parse()?;
+                    let limits = tuning.limits();
+                    let config = tuning.client_config(&pem, &limits)?;
+                    let mut endpoint = endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?;
+                    endpoint.set_default_client_config(config);
+                    Pool::H3(
+                        PeerClient::new_with_pin_provider(endpoint, pem.pins()?, limits)?
+                            .with_carriers(
+                                &[carrier],
+                                pem.identity()?.tcp_client_config(&pem.ca)?,
+                            )?,
+                        PeerDestination::new(peer, "localhost"),
+                    )
+                }
             }
         };
         Ok(Self {
@@ -707,6 +869,9 @@ impl Client {
                 }
             }
         }
+        if let Pool::Standalone(client) = &self.pool {
+            client.ready().await?;
+        }
         Ok(())
     }
 
@@ -716,14 +881,35 @@ impl Client {
             .header("content-type", "application/octet-stream");
         match &self.pool {
             Pool::H3(client, destination) => {
-                let connection = client.connect(destination.clone()).await?;
-                let stream = connection
-                    .open(request.uri(format!("https://localhost{path}")).body(())?)
-                    .await?;
+                let stream = timeout(OPERATION, async {
+                    let connection = client.connect(destination.clone()).await?;
+                    connection
+                        .open(request.uri(format!("https://localhost{path}")).body(())?)
+                        .await
+                })
+                .await??;
                 let (send, receive) = stream.split();
                 Ok(Exchange {
                     send: Send::H3Client(send),
                     receive: Receive::H3Client(receive),
+                    _held: (None, None),
+                })
+            }
+            Pool::Standalone(client) => {
+                let peer = client.ready().await?;
+                let deadline = Instant::now() + OPERATION;
+                let stream = timeout_at(
+                    deadline,
+                    peer.open_request(
+                        request.uri(format!("https://localhost{path}")).body(())?,
+                        deadline,
+                    ),
+                )
+                .await??;
+                let (send, receive) = stream.split();
+                Ok(Exchange {
+                    send: Send::StandaloneClient(send),
+                    receive: Receive::StandaloneClient(receive),
                     _held: (None, None),
                 })
             }
@@ -813,6 +999,7 @@ impl Client {
             Pool::H3(client, destination) => {
                 let _ = client.close_peer(destination).await;
             }
+            Pool::Standalone(client) => client.close(),
             Pool::H2 { slots, .. } => {
                 for slot in slots.iter().take(if all { usize::MAX } else { 1 }) {
                     if let Some(connection) = slot.borrow().as_ref() {
@@ -831,6 +1018,9 @@ impl Client {
 pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
     let tuning = Tuning::new(options)?;
     let pem = Pem::read(options)?;
+    if tuning.adapter == "standalone" {
+        return serve_standalone(&tuning, &pem, listen).await;
+    }
     let carrier = tuning.carrier();
     if tuning.mode == "h3" || carrier.is_some() {
         let limits = tuning.limits();
@@ -841,40 +1031,9 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
             limits,
             |_: &TlsIdentity, _: &Request<()>| true,
             |_: TlsIdentity, request: Request<()>, stream: PeerServerStream| async move {
-                let (mut send, mut receive) = stream.split();
                 let uri = request.into_parts().0.uri;
-                let mut received = 0;
-                // Three head barriers with identical URI lengths. /call keeps the
-                // original immediate response. /seen waits for a whole envelope
-                // (a read can include coalesced body bytes). /done waits for FIN.
-                match uri.path() {
-                    "/seen" => {
-                        while received < load::ENVELOPE as u64 {
-                            let Some(chunk) = receive.recv_owned_chunk().await? else {
-                                receive.cancel();
-                                send.cancel();
-                                return Ok(());
-                            };
-                            received += chunk.as_ref().len() as u64;
-                        }
-                    }
-                    "/done" => {
-                        while let Some(part) = receive.recv_owned_chunk().await? {
-                            received += part.as_ref().len() as u64;
-                        }
-                    }
-                    _ => {}
-                }
-                let head = Response::new(());
-                send.send_response(head).await?;
-                let _ = load::answer(
-                    uri,
-                    received,
-                    Send::H3Server(send),
-                    Receive::H3Server(receive),
-                )
-                .await;
-                Ok(())
+                let (send, receive) = stream.split();
+                serve_h3_request(uri, Send::H3Server(send), Receive::H3Server(receive)).await
             },
         )?;
         let server = match carrier {
@@ -920,6 +1079,100 @@ pub async fn serve(options: &Options, listen: SocketAddr) -> Result<(), Error> {
             };
         });
     }
+}
+
+async fn serve_h3_request(
+    uri: http::Uri,
+    mut send: Send,
+    mut receive: Receive,
+) -> Result<(), Error> {
+    let route = uri.path();
+    let payload_byte = if route == "/echo" { 0x42 } else { 0x62 };
+    let mut received = 0;
+    // /call keeps the original immediate response. /seen waits for a full
+    // envelope and /done waits for FIN. Verify any bytes consumed here too.
+    match route {
+        "/seen" => {
+            while received < load::ENVELOPE as u64 {
+                let Some(chunk) = receive.receive().await? else {
+                    return Err("request ended before its envelope".into());
+                };
+                load::verify_request_chunk(received, &chunk, payload_byte)?;
+                received += chunk.len() as u64;
+            }
+        }
+        "/done" => {
+            while let Some(part) = receive.receive().await? {
+                load::verify_request_chunk(received, &part, payload_byte)?;
+                received += part.len() as u64;
+            }
+        }
+        _ => {}
+    }
+    send.response(Response::new(())).await?;
+    load::answer(uri, received, send, receive).await
+}
+
+async fn serve_standalone(tuning: &Tuning, pem: &Pem, listen: SocketAddr) -> Result<(), Error> {
+    let limits = tuning.standalone_limits();
+    let (server_config, _) = pem.tls(b"h3")?;
+    let mut transport = quinn::TransportConfig::default();
+    if tuning.quic_overrides() {
+        tuning.tune_quic(&mut transport)?;
+    }
+    let mut config =
+        standalone_h3::ServerTls::new(Arc::new(server_config)).server_config(transport, limits)?;
+    if tuning.quic_overrides() {
+        tuning.tune_quic(Arc::get_mut(&mut config.transport).ok_or("shared benchmark config")?)?;
+    }
+    let endpoint = endpoint(Some(config), listen, tuning)?;
+    let connection_slots = Arc::new(Semaphore::new(tuning.connections));
+    let approved_pins = pem.pins.clone();
+    println!("ready");
+    while let Some(incoming) = endpoint.accept().await {
+        let permit = Arc::clone(&connection_slots).acquire_owned().await?;
+        let setup_deadline =
+            Instant::now() + tunnel_transport::PeerTransportLimits::default().handshake_timeout;
+        let connection = match timeout_at(setup_deadline, incoming).await {
+            Ok(Ok(connection)) => connection,
+            Ok(Err(_)) | Err(_) => continue,
+        };
+        let mut server =
+            match standalone_h3::ServerConnection::new(connection, limits, setup_deadline).await {
+                Ok(server) => server,
+                Err(_) => continue,
+            };
+        if require_approved_peer(server.peer_identity(), &approved_pins).is_err() {
+            server.close();
+            continue;
+        }
+        let approved_pins = approved_pins.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            loop {
+                let pending = match server.accept_until(Instant::now() + OPERATION).await {
+                    Ok(Some(pending)) => pending,
+                    Ok(None) | Err(_) => break,
+                };
+                if require_approved_peer(pending.peer_identity(), &approved_pins).is_err() {
+                    pending.refuse();
+                    continue;
+                }
+                let (request, stream) = pending.admit();
+                let uri = request.uri().clone();
+                tokio::spawn(async move {
+                    let (send, receive) = stream.split();
+                    let _ = serve_h3_request(
+                        uri,
+                        Send::StandaloneServer(send),
+                        Receive::StandaloneServer(receive),
+                    )
+                    .await;
+                });
+            }
+        });
+    }
+    Ok(())
 }
 
 async fn serve_h2(stream: Box<dyn Io>, tuning: &Tuning) -> Result<(), Error> {

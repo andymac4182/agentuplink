@@ -166,7 +166,9 @@ respectively. With host normal, build and dev edges included, the HTTP/3-only
 test owner resolves 68 distinct packages on Rust 1.100.1. Running the
 same fixture from `tunnel-transport` would select its 163-package test
 graph. The matched resource and transfer comparison against the relay's
-HTTP/3 adapter remains open.
+HTTP/3 adapter now has a `mesh_bench` mode for both adapters and common
+request/reply verification. It has not been built or measured yet, so the
+resource and transfer comparison remains open.
 
 ## Peer connection pool
 

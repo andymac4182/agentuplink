@@ -8,8 +8,9 @@ the machine. See docs/relay-mesh-http.md.
 
 Each `--variant` is `name:mode key=value ...`; keys starting with `net.` are
 kernel settings inside the namespaces, `tcp-buffer=` sets the TCP ceilings and
-the rest go to the benchmark. Variants take turns in every round, in a new
-order each time.
+the rest go to the benchmark. For a matched HTTP/3 adapter comparison, use
+`mode=h3` with `adapter=relay` and `adapter=standalone`. Variants take turns in
+every round, in a new order each time.
 """
 
 import argparse
@@ -123,17 +124,37 @@ def parse_variant(text):
             buffers = value
         else:
             options[key] = value
+    options.setdefault("adapter", "relay")
     # Linux's own defaults, or one ceiling for both directions.
     kernel["net.ipv4.tcp_rmem"] = f"4096 131072 {buffers or 6_291_456}"
     kernel["net.ipv4.tcp_wmem"] = f"4096 16384 {buffers or 4_194_304}"
     return {"name": name, "mode": mode, "kernel": kernel, "options": options, "text": rest}
 
 
-def trial_error(row, mode, phase, peers):
+def validate_variants(parser, variants):
+    if not any(variant["options"].get("adapter") == "standalone" for variant in variants):
+        return
+    if (len(variants) != 2
+            or sorted(variant["options"].get("adapter", "relay") for variant in variants)
+            != ["relay", "standalone"]
+            or any(variant["mode"] != "h3" for variant in variants)):
+        parser.error("standalone comparison needs exactly one relay:h3 and one standalone:h3")
+    baseline, candidate = variants
+    baseline_options = dict(baseline["options"])
+    candidate_options = dict(candidate["options"])
+    baseline_options.pop("adapter", None)
+    candidate_options.pop("adapter", None)
+    if (baseline["kernel"] != candidate["kernel"]
+            or baseline_options != candidate_options):
+        parser.error("HTTP/3 adapter variants must use identical options and link settings")
+
+
+def trial_error(row, mode, adapter, phase, peers):
     """Return a diagnostic while keeping the measurements on an invalid row."""
     parts = phase.split("+")
-    if row["mode"] != mode or row["phase"] != phase or len(row["loads"]) != len(parts):
-        return "unexpected mode, phase or load count"
+    if (row["mode"] != mode or row.get("adapter", "relay") != adapter
+            or row["phase"] != phase or len(row["loads"]) != len(parts)):
+        return "unexpected mode, adapter, phase or load count"
     options = [dict(field.split("=", 1) for field in part.split(",")[1:] if "=" in field)
                for part in parts]
     duration = max(int(params.get("dur", 5)) for params in options)
@@ -159,9 +180,16 @@ def trial_error(row, mode, phase, peers):
         if name == "transfer":
             if done != peers * int(params.get("n", 3)):
                 return "transfer: missing or extra completions"
-            size = int(params.get("bytes", 10_000_000))
+            transfer_bytes = int(params.get("bytes", 10_000_000))
+            if params.get("dir", "down") == "down":
+                input_bytes, output_bytes = 0, transfer_bytes
+            else:
+                input_bytes, output_bytes = transfer_bytes, 0
+            size = input_bytes + output_bytes
         elif name == "call":
-            size = int(params.get("in", 256)) + int(params.get("out", 1024))
+            input_bytes = int(params.get("in", 256))
+            output_bytes = int(params.get("out", 1024))
+            size = input_bytes + output_bytes
         elif name == "echo":
             size = 2 * int(params.get("size", 512))
         elif name == "setup":
@@ -172,16 +200,26 @@ def trial_error(row, mode, phase, peers):
             return f"unknown load {name}"
         if load["bytes"] != done * size:
             return f"{name}: inconsistent payload count"
+        if name in ("call", "transfer"):
+            if load.get("verified_replies") != done:
+                return f"{name}: missing independently verified replies"
+            if load.get("verified_reply_bytes") != done * output_bytes:
+                return f"{name}: inconsistent verified reply bytes"
+            if load.get("verified_requests") != done:
+                return f"{name}: missing independently verified requests"
+            if load.get("verified_request_bytes") != done * input_bytes:
+                return f"{name}: inconsistent verified request bytes"
     return None
 
 
-def client_rows(output, mode, phases, peers):
+def client_rows(output, mode, adapter, phases, peers):
     for phase, line in zip_longest(phases, output.splitlines()):
         try:
             row = json.loads(line) if line is not None else {}
             if not isinstance(row, dict):
                 raise ValueError("expected an object")
-            error = trial_error(row, mode, phase, peers) if phase and line else "extra or missing row"
+            error = (trial_error(row, mode, adapter, phase, peers)
+                     if phase and line else "extra or missing row")
             if error:
                 row["failed"] = error
         except (KeyError, TypeError, ValueError) as exc:
@@ -194,6 +232,7 @@ def client_rows(output, mode, phases, peers):
 def measure(network, variant, phases, certs, pin, blackout):
     network.settings(variant["kernel"])
     options = [part for key, value in variant["options"].items() for part in (f"--{key}", value)]
+    adapter = variant["options"].get("adapter", "relay")
     common = ["--mode", variant["mode"], "--certs", str(certs), *options]
     servers = []
     try:
@@ -234,7 +273,8 @@ def measure(network, variant, phases, certs, pin, blackout):
                 client.kill()
                 output, errors = client.communicate()
                 errors = f"timeout after 300 seconds. {errors}"
-            for row in client_rows(output, variant["mode"], phases, network.nodes - 1):
+            for row in client_rows(output, variant["mode"], adapter, phases,
+                                   network.nodes - 1):
                 if timed_out or client.returncode:
                     row["failed"] = f"client exited {client.returncode}: {errors.strip()}"
                 row["client_node"] = node
@@ -268,6 +308,8 @@ def main():
         parser.error("--nodes must be between 2 and 16")
     if "veth" in options.link and (options.nodes != 2 or options.blackout):
         parser.error("veth connects two nodes and cannot simulate a blackout")
+    variants = [parse_variant(text) for text in options.variant]
+    validate_variants(parser, variants)
     if os.geteuid() != 0:
         sys.exit("needs root for network namespaces")
     work = pathlib.Path(options.work)
@@ -282,7 +324,6 @@ def main():
     source_commit = run("git", "-C", str(ROOT), "rev-parse", "HEAD").strip()
     commit = run("git", "-C", str(ROOT), "rev-parse", "--short=8", source_commit).strip()
     source_clean = not run("git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no").strip()
-    variants = [parse_variant(text) for text in options.variant]
     failures = 0
     order = random.Random(1)
     blackout = tuple(float(part) for part in options.blackout.split(":")) if options.blackout else None

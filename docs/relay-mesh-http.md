@@ -342,6 +342,62 @@ failed operations or corrupt responses. An ABBA sequence with two labels
 on the same executable checked the paired-report path at concurrency 8.
 These runs exercise the workload and report. Comparative measurements
 use a matched baseline and candidate under the same limits.
+To exercise the direct adapter on the same 127.0.0.1 path, pass
+`--adapter standalone` to both the `server` and `client` commands.
+
+## Compare the two HTTP/3 peer adapters
+
+The existing `mesh_bench` example can select either the relay's
+`tunnel-transport::PeerClient`/`PeerServer` (`adapter=relay`, the default) or
+the direct `mesh-transport::http3` client/server (`adapter=standalone`). Both
+use the same generated mTLS identities and allowed SPKI set, one connection
+per peer, 128 streams, the relay's default shared 8 MiB connection and 256 KiB
+stream budgets, two Tokio workers, a 10-second setup deadline and a 60-second
+per-I/O-operation deadline. The standalone mode rejects BBR and unshared stream
+window overrides so the fixture cannot silently compare different flow
+control policies.
+
+The client verifies every reply byte against its synthetic pattern. The
+server verifies the uploaded envelope and request pattern before completing
+the response. `scripts/mesh-bench.py` rejects a `call` or `transfer` row unless
+verified request and reply counts and byte totals match the requested payload.
+Run one phase per invocation; the randomized variant order gives repeated
+matched rounds on the same direct virtual link:
+
+```sh
+cargo build --release --locked -p tunnel-transport --example mesh_bench
+export MESH_BENCH="${CARGO_TARGET_DIR:-$PWD/target}/release/examples/mesh_bench"
+results=$(mktemp -d)
+mkdir -p "$results/work"
+for phase in \
+  'call,c=8,dur=6,warm=1500,in=1048576,out=4194304,wait=1' \
+  'transfer,dir=down,n=6,bytes=4194304' \
+  'transfer,dir=up,n=6,bytes=1048576'
+do
+  name=${phase%%,*}
+  case "$phase" in
+    transfer,dir=down,*) name=transfer-down ;;
+    transfer,dir=up,*) name=transfer-up ;;
+  esac
+  sudo env MESH_BENCH="$MESH_BENCH" python3 scripts/mesh-bench.py \
+    --work "$results/work" --link veth --rate 400 --rounds 6 --tag h3cmp \
+    --variant 'relay:h3' \
+    --variant 'standalone:h3 adapter=standalone' \
+    --phase "$phase" --out "$results/$name.jsonl" || exit 1
+done
+```
+
+Compare only rows with the same phase, link and round, and require both
+adapter rows to have no `failed` field. The `resources` object reports client
+and server CPU seconds and machine CPU seconds for the timed window, plus
+process RSS and host TCP/UDP socket memory snapshots after load tasks finish.
+Each `loads` item reports elapsed time,
+useful bytes, throughput, completions, verified request bytes and verified
+reply bytes. These fields describe resource use and verified transfer evidence
+separately; they do not claim the adapters are equivalent or that one is faster.
+The `veth` command uses isolated network namespaces on one Linux host. The
+127.0.0.1 commands above remain the loopback smoke path; keep those results
+separate from the veth comparison.
 
 ## Comparing the relay carriers
 
