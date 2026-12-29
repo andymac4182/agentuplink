@@ -4,27 +4,52 @@ use std::time::Instant;
 #[cfg(not(feature = "cpu"))]
 mod heap {
     use std::alloc::{GlobalAlloc, Layout, System};
-    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     static ALLOC: AtomicU64 = AtomicU64::new(0);
     static REALLOC: AtomicU64 = AtomicU64::new(0);
     static REQUESTED: AtomicU64 = AtomicU64::new(0);
     static LIVE: AtomicU64 = AtomicU64::new(0);
+    #[cfg(feature = "peak-allocation")]
+    static PEAK: AtomicU64 = AtomicU64::new(0);
 
-    pub fn snapshot() -> [u64; 4] {
+    pub fn snapshot() -> [u64; 5] {
+        #[cfg(feature = "peak-allocation")]
+        let peak = PEAK.load(Ordering::Relaxed);
+        #[cfg(not(feature = "peak-allocation"))]
+        let peak = 0;
         [
-            ALLOC.load(Relaxed),
-            REALLOC.load(Relaxed),
-            REQUESTED.load(Relaxed),
-            LIVE.load(Relaxed),
+            ALLOC.load(Ordering::Relaxed),
+            REALLOC.load(Ordering::Relaxed),
+            REQUESTED.load(Ordering::Relaxed),
+            LIVE.load(Ordering::Relaxed),
+            peak,
         ]
+    }
+
+    #[cfg(feature = "peak-allocation")]
+    pub fn start_peak(live: u64) {
+        PEAK.store(live, Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "peak-allocation")]
+    fn observe_peak(live: u64) {
+        let mut peak = PEAK.load(Ordering::Relaxed);
+        while live > peak {
+            match PEAK.compare_exchange_weak(peak, live, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(observed) => peak = observed,
+            }
+        }
     }
 
     fn record(ptr: *mut u8, size: usize) -> *mut u8 {
         if !ptr.is_null() {
-            ALLOC.fetch_add(1, Relaxed);
-            REQUESTED.fetch_add(size as u64, Relaxed);
-            LIVE.fetch_add(size as u64, Relaxed);
+            ALLOC.fetch_add(1, Ordering::Relaxed);
+            REQUESTED.fetch_add(size as u64, Ordering::Relaxed);
+            let live = LIVE.fetch_add(size as u64, Ordering::Relaxed) + size as u64;
+            #[cfg(feature = "peak-allocation")]
+            observe_peak(live);
         }
         ptr
     }
@@ -43,15 +68,23 @@ mod heap {
             record(unsafe { System.alloc_zeroed(layout) }, layout.size())
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            LIVE.fetch_sub(layout.size() as u64, Relaxed);
+            LIVE.fetch_sub(layout.size() as u64, Ordering::Relaxed);
             unsafe { System.dealloc(ptr, layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, old: Layout, size: usize) -> *mut u8 {
             let p = unsafe { System.realloc(ptr, old, size) };
             if !p.is_null() {
-                REALLOC.fetch_add(1, Relaxed);
-                REQUESTED.fetch_add(size as u64, Relaxed);
-                LIVE.fetch_add((size as u64).wrapping_sub(old.size() as u64), Relaxed);
+                REALLOC.fetch_add(1, Ordering::Relaxed);
+                REQUESTED.fetch_add(size as u64, Ordering::Relaxed);
+                let new_live = if size >= old.size() {
+                    LIVE.fetch_add((size - old.size()) as u64, Ordering::Relaxed)
+                        + (size - old.size()) as u64
+                } else {
+                    LIVE.fetch_sub((old.size() - size) as u64, Ordering::Relaxed)
+                        - (old.size() - size) as u64
+                };
+                #[cfg(feature = "peak-allocation")]
+                observe_peak(new_live);
             }
             p
         }
@@ -80,7 +113,7 @@ pub struct Start {
     #[cfg(feature = "cpu")]
     ins: u64,
     #[cfg(not(feature = "cpu"))]
-    counters: [u64; 4],
+    counters: [u64; 5],
 }
 
 impl Start {
@@ -90,32 +123,43 @@ impl Start {
             #[cfg(feature = "cpu")]
             ins: instructions(),
             #[cfg(not(feature = "cpu"))]
-            counters: heap::snapshot(),
+            counters: {
+                let counters = heap::snapshot();
+                #[cfg(feature = "peak-allocation")]
+                heap::start_peak(counters[3]);
+                counters
+            },
         }
     }
     pub fn finish(self) -> Sample {
         #[cfg(feature = "cpu")]
-        let values = {
+        let (values, net_live, peak_extra_live) = {
             let ins = instructions()
                 .checked_sub(self.ins)
                 .expect("counter decreased");
             assert!(ins > 0, "instruction counter did not advance");
-            [0, 0, 0, 0, ins]
+            ([0, 0, 0, 0, ins], 0_i128, 0)
         };
         #[cfg(not(feature = "cpu"))]
-        let values = {
+        let (values, net_live, peak_extra_live) = {
             let current = heap::snapshot();
             let c = self.counters;
-            [
-                current[0] - c[0],
-                current[1] - c[1],
-                current[2] - c[2],
-                current[3].saturating_sub(c[3]),
-                0,
-            ]
+            (
+                [
+                    current[0] - c[0],
+                    current[1] - c[1],
+                    current[2] - c[2],
+                    current[3].saturating_sub(c[3]),
+                    0,
+                ],
+                i128::from(current[3]) - i128::from(c[3]),
+                current[4].saturating_sub(c[3]),
+            )
         };
         Sample {
             values,
+            net_live,
+            peak_extra_live,
             ns: self.when.elapsed().as_nanos() as u64,
         }
     }
@@ -123,7 +167,37 @@ impl Start {
 
 pub struct Sample {
     values: [u64; 5],
+    net_live: i128,
+    peak_extra_live: u64,
     ns: u64,
+}
+
+impl Sample {
+    pub fn allocations(&self) -> u64 {
+        self.values[0]
+    }
+
+    pub fn reallocations(&self) -> u64 {
+        self.values[1]
+    }
+
+    pub fn requested_bytes(&self) -> u64 {
+        self.values[2]
+    }
+
+    pub fn net_live_bytes(&self) -> i128 {
+        self.net_live
+    }
+
+    /// Largest additional outstanding requested heap space above the window's
+    /// starting live baseline. This is independent of the ending net delta.
+    pub fn peak_extra_live_bytes(&self) -> u64 {
+        self.peak_extra_live
+    }
+
+    pub fn elapsed_ns(&self) -> u64 {
+        self.ns
+    }
 }
 
 impl Sample {
@@ -131,6 +205,8 @@ impl Sample {
     pub fn group(n: usize, mut measure: impl FnMut() -> Self) -> Self {
         let mut total = Self {
             values: [0; 5],
+            net_live: 0,
+            peak_extra_live: 0,
             ns: 0,
         };
         for _ in 0..n {
@@ -138,6 +214,8 @@ impl Sample {
             for (v, delta) in total.values.iter_mut().zip(sample.values) {
                 *v += delta;
             }
+            total.net_live += sample.net_live;
+            total.peak_extra_live = total.peak_extra_live.max(sample.peak_extra_live);
             total.ns += sample.ns;
         }
         total
@@ -172,6 +250,7 @@ pub struct Report {
 }
 
 pub const CPU: bool = cfg!(feature = "cpu");
+pub const PEAK: bool = cfg!(feature = "peak-allocation");
 pub const REPEATS: usize = if CPU { 5 } else { 3 };
 
 impl Report {

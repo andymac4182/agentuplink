@@ -13,11 +13,21 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "mesh-shared-budgets"
+path = "src/shared_main.rs"
+test = false
+bench = false
+
 [features]
 cpu = []
+peak-allocation = []
 
 [dependencies]
 bytes = "1"
 mesh-cache = { path = "../../mesh-cache", features = ["store"] }
 mesh-cache-distributed = { path = ".." }
+mesh-coordination = { path = "../../mesh-coordination" }
+mesh-http = { path = "../../mesh-http" }
+mesh-test-support = { path = "../../mesh-test-support" }
 tokio = { version = "1.55", default-features = false, features = ["rt", "sync", "time"] }

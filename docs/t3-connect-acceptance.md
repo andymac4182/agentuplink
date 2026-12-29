@@ -116,6 +116,23 @@ access still worked. The temporary tenant was removed.
 Managed policy overrides and the remaining settings and clients in the
 parity matrix still need their own checks.
 
+### Managed and activity-only link discovery
+
+On 30 December the AWS demo advertised a managed host as `t3_relay`, and
+the pinned T3 Code fork at `9c005d9c4c` reached that host through the
+connector. A separate host using `--publish-only` advertised a `manual`
+loopback endpoint for its own account. It started no managed connector,
+and the other account's machine list stayed separate. The temporary tenant
+was removed.
+
+The pinned stock T3 Code v0.1.18 contract accepts `t3_relay` on the wire,
+but its [managed-tunnel setting logic](https://github.com/pingdotgg/t3code/blob/54edf6af83e72fefa86c2977afdd762b9075101c/packages/client-runtime/src/t3ConnectState.ts)
+recognizes only `cloudflare_tunnel` as a managed provider when discovery
+supplies a provider. Evaluating both pinned helpers with the demo's
+`t3_relay` value returned false in stock and true in the fork. This
+leaves stock-client managed-tunnel settings parity open. Activity delivery
+itself remains a separate acceptance check.
+
 ## Self-service passkey signup
 
 T3C-75 is open. On the public trial, a first-time tester can create an account

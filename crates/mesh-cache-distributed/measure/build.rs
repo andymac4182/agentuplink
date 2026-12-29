@@ -23,4 +23,8 @@ fn main() {
         "cargo:rustc-link-arg-bin=mesh-cache-budgets={}",
         object.display()
     );
+    println!(
+        "cargo:rustc-link-arg-bin=mesh-shared-budgets={}",
+        object.display()
+    );
 }
