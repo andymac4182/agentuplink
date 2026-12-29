@@ -292,44 +292,32 @@ fn pubsub_transition_serializes_acknowledgements_and_rejects_wrong_order() {
         },
         4,
     );
-    let started = started.unwrap();
-    let wrong_order = transition(
-        started.clone(),
+    // Check both acknowledgement orders from the same production Begin.
+    // A real connection consumes that state once. Branch on the reply bytes
+    // instead of deep-cloning its nested vectors for a second transition.
+    let out_of_order: bool = kani::any();
+    let target = if out_of_order { b"two" } else { b"one" };
+    let next = transition(
+        started.unwrap(),
         Event::Acknowledged {
             family: PubSubMode::Patterns,
             action: Action::Subscribe,
-            target: Some(b"two".to_vec()),
+            target: Some(target.to_vec()),
             count: 1,
         },
         4,
     );
-    assert!(wrong_order.is_none());
-    let first = transition(
-        started,
-        Event::Acknowledged {
-            family: PubSubMode::Patterns,
-            action: Action::Subscribe,
-            target: Some(b"one".to_vec()),
-            count: 1,
-        },
-        4,
-    )
-    .unwrap();
-    assert!(matches!(
-        &first,
-        State::Selected {
-            pending: Some(_),
-            ..
-        }
-    ));
-    kani::cover!(wrong_order.is_none());
-    kani::cover!(matches!(
-        &first,
-        State::Selected {
-            pending: Some(_),
-            ..
-        }
-    ));
+    let pending = matches!(
+        &next,
+        Some(State::Selected { active, pending: Some(_) }) if active.counts().patterns == 1
+    );
+    if out_of_order {
+        assert!(next.is_none());
+    } else {
+        assert!(pending);
+    }
+    kani::cover!(out_of_order && next.is_none());
+    kani::cover!(!out_of_order && pending);
 }
 
 #[kani::proof]
