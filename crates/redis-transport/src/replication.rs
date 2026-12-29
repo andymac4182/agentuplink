@@ -536,21 +536,13 @@ where
                 .await?;
                 expect_ok(&line, stage)?;
 
-                let id;
-                let offset;
-                match cursor {
-                    PsyncCursor::Fresh => {
-                        id = b"?".to_vec();
-                        offset = String::from("-1");
-                    }
+                let (id, offset) = match cursor {
+                    PsyncCursor::Fresh => (b"?".to_vec(), String::from("-1")),
                     PsyncCursor::Resume {
                         replication_id,
-                        offset: value,
-                    } => {
-                        id = replication_id.as_bytes().to_vec();
-                        offset = value.to_string();
-                    }
-                }
+                        offset,
+                    } => (replication_id.as_bytes().to_vec(), offset.to_string()),
+                };
                 let line = send_command_line(
                     &mut stream,
                     &[b"PSYNC".as_slice(), id.as_slice(), offset.as_bytes()],

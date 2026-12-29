@@ -463,6 +463,7 @@ fn fixture_options(options: &[&str]) -> bool {
                         | "--cluster-enabled"
                         | "--cluster-announce-ip"
                         | "--loadmodule"
+                        | "--repl-diskless-sync"
                         | "--repl-diskless-sync-delay"
                         | "--repl-diskless-load"
                 ))

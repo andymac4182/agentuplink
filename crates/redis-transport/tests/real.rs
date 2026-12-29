@@ -968,6 +968,91 @@ async fn exclusive_resp2_monitor_observes_commands_on_a_separate_socket() {
 
 #[tokio::test]
 #[ignore = "requires redis-server"]
+async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
+    use redis_transport::{
+        PsyncCursor, ReplicationChunkKind, ReplicationLimits, ReplicationRequest,
+        ReplicationResponse, SnapshotFraming,
+    };
+
+    for (command, diskless) in [
+        (ReplicationRequest::Sync, false),
+        (ReplicationRequest::Psync(PsyncCursor::Fresh), false),
+        (ReplicationRequest::Psync(PsyncCursor::Fresh), true),
+    ] {
+        let diskless_config = if diskless { "yes" } else { "no" };
+        let redis = Redis::launch(
+            &[
+                "--repl-diskless-sync",
+                diskless_config,
+                "--repl-diskless-sync-delay",
+                "0",
+            ],
+            None,
+        )
+        .await;
+        let factory = redis.factory(Login::default());
+        let (writer, _) = factory
+            .connect(soon())
+            .await
+            .unwrap()
+            .share(SharedConfig::default());
+        let key = b"rdbfixturekey";
+        let seeded = writer
+            .run(Request::new("SET").arg(key).arg("rdb-fixture"), soon())
+            .await
+            .unwrap();
+        assert!(matches!(seeded.value(), Value::Status(b"OK")));
+
+        let limits = ReplicationLimits {
+            chunk_bytes: 37,
+            max_snapshot_bytes: 1024 * 1024,
+            ..ReplicationLimits::default()
+        };
+        let deadline = soon();
+        let mut session = factory
+            .connect(deadline)
+            .await
+            .unwrap()
+            .replicate(command, limits, deadline)
+            .await
+            .unwrap();
+        let ReplicationResponse::Full {
+            replication_id,
+            offset,
+            snapshot,
+        } = *session.response()
+        else {
+            panic!("fresh replication should receive a full snapshot");
+        };
+        assert_eq!(
+            replication_id.is_some(),
+            command != ReplicationRequest::Sync
+        );
+        assert_eq!(offset.is_some(), command != ReplicationRequest::Sync);
+        assert_eq!(matches!(snapshot, SnapshotFraming::DisklessEof), diskless);
+        let mut rdb = Vec::new();
+        loop {
+            let chunk = session.pull(deadline).await.unwrap();
+            assert_eq!(chunk.kind, ReplicationChunkKind::Snapshot);
+            assert!(chunk.bytes.len() <= limits.chunk_bytes);
+            rdb.extend(chunk.bytes);
+            assert!(rdb.len() <= 1024 * 1024);
+            if chunk.snapshot_complete {
+                break;
+            }
+        }
+        assert!(rdb.starts_with(b"REDIS"));
+        assert!(rdb.windows(key.len()).any(|field| field == key));
+        if let SnapshotFraming::FixedLength { bytes } = snapshot {
+            assert_eq!(rdb.len() as u64, bytes);
+        }
+        drop((session, writer, factory));
+        redis.close().unwrap();
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
 async fn terminal_resp2_commands_acknowledge_and_retire_verified_sockets() {
     let redis = Redis::launch(&[], None).await;
     let factory = redis.factory(Login::default());

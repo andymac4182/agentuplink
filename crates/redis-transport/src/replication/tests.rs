@@ -1,4 +1,4 @@
-use std::{future::Future, time::Duration};
+use std::time::Duration;
 
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
@@ -21,12 +21,10 @@ struct MemoryDial(mpsc::UnboundedSender<DuplexStream>);
 impl Dial for MemoryDial {
     type Stream = DuplexStream;
 
-    fn dial(&self, _deadline: Instant) -> impl Future<Output = Result<Self::Stream, Error>> + Send {
-        async move {
-            let (client, peer) = duplex(16 * 1024);
-            self.0.send(peer).expect("test peer receiver stays open");
-            Ok(client)
-        }
+    async fn dial(&self, _deadline: Instant) -> Result<Self::Stream, Error> {
+        let (client, peer) = duplex(16 * 1024);
+        self.0.send(peer).expect("test peer receiver stays open");
+        Ok(client)
     }
 }
 
@@ -35,11 +33,8 @@ struct Accept;
 impl Verify for Accept {
     type Identity = u8;
 
-    fn verify(
-        &self,
-        _connection: &mut Fresh<'_>,
-    ) -> impl Future<Output = Result<Self::Identity, Error>> + Send {
-        async { Ok(7) }
+    async fn verify(&self, _connection: &mut Fresh<'_>) -> Result<Self::Identity, Error> {
+        Ok(7)
     }
 }
 
@@ -321,11 +316,15 @@ async fn sync_uses_fixed_snapshot_without_replconf_and_skips_bounded_keepalives(
         .unwrap();
     assert_eq!(snapshot.bytes, b"xyz");
     assert!(snapshot.snapshot_complete);
-    let stream = session
-        .pull(Instant::now() + Duration::from_secs(2))
-        .await
-        .unwrap();
-    assert_eq!(stream.bytes, command_stream);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut received = Vec::new();
+    while received.len() < command_stream.len() {
+        let chunk = session.pull(deadline).await.unwrap();
+        assert_eq!(chunk.kind, ReplicationChunkKind::Stream);
+        assert!(chunk.bytes.len() <= 8);
+        received.extend(chunk.bytes);
+    }
+    assert_eq!(received, command_stream);
 }
 
 #[tokio::test]
@@ -371,7 +370,7 @@ async fn diskless_delimiter_split_at_read_boundary_preserves_stream_suffix() {
         .unwrap();
     let mut peer = peers.recv().await.unwrap();
     let marker = [b'a'; EOF_MARKER_BYTES];
-    let payload = vec![b'x'; READ_BUFFER_BYTES - 13];
+    let payload = [b'x'; READ_BUFFER_BYTES - 13];
     let command_stream = b"*1\r\n$4\r\nPING\r\n";
     let response = format!(
         "+FULLRESYNC {} 0\r\n$EOF:{}\r\n",
