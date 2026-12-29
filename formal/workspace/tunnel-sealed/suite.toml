@@ -1,0 +1,8 @@
+theorems = [
+    "BodyCompressionWindow.encoder_window_is_bounded",
+    "BodyCompressionWindow.encoder_window_fits_decoder_limit",
+    "BodyCompressionWindow.unknown_length_uses_default",
+]
+
+[harnesses]
+compression_window_covers_small_bodies_within_its_memory_limit = 4

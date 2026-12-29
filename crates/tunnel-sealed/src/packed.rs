@@ -16,10 +16,15 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+mod window;
+
 use crate::private::{private_head, private_path};
 use bytes::{Buf, Bytes};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use hyper::body::{Body, Frame, SizeHint};
+#[cfg(test)]
+use window::WINDOW_LOG;
+use window::{MAX_WINDOW_LOG, window_log};
 use zstd::zstd_safe::{
     CCtx, CParameter, DCtx, DParameter, ErrorCode, InBuffer, OutBuffer, ResetDirective,
     get_error_name, zstd_sys::ZSTD_EndDirective,
@@ -35,23 +40,10 @@ const ZSTD: HeaderValue = HeaderValue::from_static("zstd");
 /// text.  Each body takes 1 MiB of memory for that, and 700 KiB at the other
 /// end, so a shorter one says less ([`window_log`]).
 const LEVEL: i32 = 1;
-const WINDOW_LOG: u32 = 18;
-const SMALLEST_WINDOW_LOG: u32 = 10;
-/// The most a body may make the other end remember.
-const MAX_WINDOW_LOG: u32 = 20;
 /// Shorter ones gain nothing.
 const SHORTEST: u64 = 512;
 /// The most that comes out at once, however much a body grows.
 const PIECE: usize = 64 * 1024;
-
-/// To look back on all of a body, whose length may be known.  One that turns
-/// out longer than it said is packed a little worse, and no less right.
-fn window_log(length: Option<u64>) -> u32 {
-    let whole = length.and_then(u64::checked_next_power_of_two);
-    whole.map_or(WINDOW_LOG, |whole| {
-        whole.ilog2().clamp(SMALLEST_WINDOW_LOG, WINDOW_LOG)
-    })
-}
 
 /// More memory than this is not kept for a next body.
 const MOST_KEPT: usize = 256 * 1024;
