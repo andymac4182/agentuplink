@@ -188,3 +188,29 @@ cargo run --locked -p mesh-cache-distributed --features redis --example redis
 ```
 
 The [standalone meter](measure/README.md) checks allocation limits and includes calibration instructions for CPU counts. Keep runtime, compiler and machine fixed when comparing instruction ceilings.
+
+### Managed Redis qualification
+
+The managed cache path passed on macOS arm64 with Rust 1.95 and
+Redis 8.10.3. The same Store contract ran through Shared and Owner,
+using direct and prepared reads and a layered store on each connection
+mode. Six scripted fault cases covered one replacement for four pending
+reads, caller cancellation before replacement, read retries and original
+deadlines, conservative TTL, and exactly one modeled write when the SET
+or DEL reply is lost. The underlying Redis outage and restart witnesses
+are recorded in [#355](https://github.com/andymac4182/agentuplink/issues/355)
+and [#356](https://github.com/andymac4182/agentuplink/issues/356).
+
+```sh
+cargo +1.95.0 test --locked -p mesh-cache-distributed --all-features
+cargo +1.95.0 test --locked -p mesh-cache-distributed --no-default-features
+cargo +1.95.0 test --locked -p redis-transport
+```
+
+With `REDIS_TWIN_TEST_ADDRESS` set to a dedicated loopback Redis instance,
+run the shared contract:
+
+```sh
+cargo +1.95.0 test --locked -p mesh-cache-distributed --features redis --test store_contract \
+  shared_managed_and_layered_redis_follow_the_same_contract -- --exact --ignored
+```

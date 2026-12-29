@@ -89,6 +89,7 @@ async fn shared_managed_and_layered_redis_follow_the_same_contract() {
     let shared = redis_transport::share_verified(stream, redis_transport::SharedConfig::default());
     let redis = RedisStore::new(shared, b"shared-contract", 256, 1024).unwrap();
     contract(redis.clone()).await;
+    contract(redis.clone().with_prepared_scripts()).await;
     contract(Layered::new(memory(), redis, Limits::default()).unwrap()).await;
 
     let host = addr.ip().to_string();
@@ -102,6 +103,7 @@ async fn shared_managed_and_layered_redis_follow_the_same_contract() {
     let owner = Owner::new(factory, OwnerConfig::default());
     let managed = RedisStore::with_owner(owner, b"managed-contract", 256, 1024).unwrap();
     contract(managed.clone()).await;
+    contract(managed.clone().with_prepared_scripts()).await;
     contract(Layered::new(memory(), managed, Limits::default()).unwrap()).await;
 }
 
