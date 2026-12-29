@@ -104,6 +104,28 @@ cargo +1.100.1 test --locked -p mesh-coordination --features redis --test redis 
   --ignored dropped_redis_reply_reports_unknown_without_replaying_the_acquire
 ```
 
+On macOS arm64 with Rust 1.95.0, `9668c5710d3f8a9fa92e38505a2343703a19d052` passed
+the 11-check outage scenario, strict Clippy and 77 all-feature crate
+checks. The preceding candidate with the same outage scenario passed
+12 additional repetitions. The refused dial left the caller's command
+unsent and used its original 150 ms deadline. Eight callers joined,
+six were refused before dispatch, and three safe read attempts stayed
+below the bound of four. The configured active and queued peaks were
+both 2 of 2 and queued bytes peaked at 50 of 1,024. The counter mutation
+committed once, the caller saw an unknown outcome, and a later GET
+returned one. After recovery all four gauges were zero and the
+fixture listener's port could be reused. The authority control permitted
+the verified local hit and performed no origin read or fenced publish
+after the unknown acquire.
+
+All 22 Redis owner and connection companion tests passed. Redis 8.10.3
+also passed the five opt-in cache checks and the committed-acquire
+control. Its observer recovered generation one after the acquire reply
+was dropped. These are the bounded-deadline, safe-retry and overload
+conditions from [#329](https://github.com/andymac4182/agentuplink/issues/329),
+[#331](https://github.com/andymac4182/agentuplink/issues/331) and
+[#333](https://github.com/andymac4182/agentuplink/issues/333).
+
 ## JSONL report contract
 
 Each output line is one scenario record with schema version `1`:
