@@ -4,14 +4,14 @@ use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::Response;
-use mesh_http::{Body, BodyBudget, LimitExceeded, ReceivedChunk};
+use mesh_http::{Body, BodyBudget, ReceivedChunk};
 use mesh_transport::flow::StreamLease;
 use tokio::time::{Instant, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     ClientConnection, PeerBodyChunk, PeerTransportError,
-    wire::{self, ClientRx, ClientTx, ServerRx, ServerTx},
+    wire::{ClientRx, ClientTx, ServerRx, ServerTx},
 };
 
 pub(super) type ClientSender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
@@ -300,7 +300,7 @@ impl PeerServerRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
-        recv_server_chunk_until(&mut self.inner, &self.budget, deadline).await
+        self.inner.recv_chunk_until(&self.budget, deadline).await
     }
 
     /// Ask the peer to stop sending the request body.
@@ -401,47 +401,6 @@ async fn send_server_chunks_until(
         send_server_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())
-}
-
-fn map_server_h3_body_error(error: mesh_transport::h3_body::Error) -> PeerTransportError {
-    match error {
-        mesh_transport::h3_body::Error::Timeout => PeerTransportError::Timeout,
-        mesh_transport::h3_body::Error::Limit(error) => error.into(),
-        mesh_transport::h3_body::Error::Server(error)
-        | mesh_transport::h3_body::Error::Client(error) => {
-            PeerTransportError::H3(error.to_string())
-        }
-    }
-}
-
-/// Read one bounded request body chunk against an absolute deadline.
-async fn recv_server_chunk_until(
-    stream: &mut ServerRx,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-) -> Result<Option<ReceivedChunk>, PeerTransportError> {
-    if let ServerRx::H3(stream) = stream {
-        return mesh_transport::h3_body::server::recv_owned_chunk_until(stream, budget, deadline)
-            .await
-            .map_err(map_server_h3_body_error);
-    }
-
-    let chunk = match timeout_at(deadline, stream.recv_data(deadline)).await {
-        Ok(result) => result?,
-        Err(_) => {
-            stream.cancel();
-            return Err(PeerTransportError::Timeout);
-        }
-    };
-    let Some(chunk) = chunk else {
-        return Ok(None);
-    };
-    let received = budget.receive_owned(chunk).inspect_err(|error| {
-        if matches!(error, LimitExceeded::Chunk { .. }) {
-            stream.cancel();
-        }
-    })?;
-    Ok(Some(received))
 }
 
 /// Client-side request/response stream before splitting its directions.
@@ -680,7 +639,7 @@ impl PeerClientRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
-        let result = recv_client_chunk_until(&mut self.inner, &self.budget, deadline).await;
+        let result = self.inner.recv_chunk_until(&self.budget, deadline).await;
         self._connection.observe_stream_result(result)
     }
 
@@ -746,43 +705,4 @@ async fn send_client_chunks_until(
         send_client_chunk_until(stream, budget, deadline, chunk).await?;
     }
     Ok(())
-}
-
-fn map_client_h3_body_error(error: mesh_transport::h3_body::Error) -> PeerTransportError {
-    match error {
-        mesh_transport::h3_body::Error::Timeout => PeerTransportError::Timeout,
-        mesh_transport::h3_body::Error::Limit(error) => error.into(),
-        mesh_transport::h3_body::Error::Client(error) => wire::classify_client_stream_error(error),
-        mesh_transport::h3_body::Error::Server(error) => PeerTransportError::H3(error.to_string()),
-    }
-}
-
-/// Read one bounded response body chunk against an absolute deadline.
-async fn recv_client_chunk_until(
-    stream: &mut ClientRx,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-) -> Result<Option<ReceivedChunk>, PeerTransportError> {
-    if let ClientRx::H3(stream) = stream {
-        return mesh_transport::h3_body::client::recv_owned_chunk_until(stream, budget, deadline)
-            .await
-            .map_err(map_client_h3_body_error);
-    }
-
-    let chunk = match timeout_at(deadline, stream.recv_data(deadline)).await {
-        Ok(result) => result?,
-        Err(_) => {
-            stream.cancel();
-            return Err(PeerTransportError::Timeout);
-        }
-    };
-    let Some(chunk) = chunk else {
-        return Ok(None);
-    };
-    let received = budget.receive_owned(chunk).inspect_err(|error| {
-        if matches!(error, LimitExceeded::Chunk { .. }) {
-            stream.cancel();
-        }
-    })?;
-    Ok(Some(received))
 }
