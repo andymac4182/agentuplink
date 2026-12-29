@@ -182,6 +182,23 @@ In the inline layout Cargo rebuilt the transport library and its GOAWAY
 integration binary. The separate file allowed it to reuse both. All 118
 transport unit tests passed after the extraction.
 
+## Reusing standalone consumer build artifacts
+
+The boundary checker accepts a persistent `--target-dir` and permits one
+gate writer at a time. It records the latest toolchain and build context.
+Cargo can retain compatible artifacts when the context changes. The
+`--report-build-states` option reports which units were fresh or rebuilt.
+
+On macOS arm64 at `124910b0`, two Rust 1.95.0 builds checked all 14
+standalone profiles and ran the HTTP/2 smoke executable. The 15
+measured Cargo commands took a combined 11.62 s on the first invocation
+with the existing target and 2.88 s on the immediate repeat. The locked
+profile evidence matched byte for byte. On the repeat, Cargo reused
+497 reported units and compiled only the temporary smoke executable.
+The timing covers the Cargo commands in the report. The two target
+writer and context controls passed, and Rust 1.100.1 passed the 14
+graph-only boundary profiles.
+
 ## Buffers and latency
 
 On receive, detach slices from larger buffers and release empty frames
