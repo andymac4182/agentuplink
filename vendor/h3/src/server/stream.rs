@@ -147,15 +147,21 @@ where
         let response::Parts {
             status, headers, ..
         } = parts;
-        let headers = Header::response(status, headers);
+        let (block, mem_size) = if status == http::StatusCode::OK && headers.is_empty() {
+            (bytes::Bytes::from_static(qpack::OK_BLOCK), qpack::OK_SIZE)
+        } else {
+            let headers = Header::response(status, headers);
 
-        let mut block = BytesMut::with_capacity(Header::USUAL_BLOCK);
-        let mem_size = qpack::encode_fields(&mut block, headers.iter()).map_err(|_e| {
-            self.handle_connection_error_on_stream(InternalConnectionError {
-                code: Code::H3_INTERNAL_ERROR,
-                message: "Failed to encode headers".to_string(),
-            })
-        })?;
+            let mut block = BytesMut::with_capacity(Header::USUAL_BLOCK);
+            let mem_size = qpack::encode_fields(&mut block, headers.iter()).map_err(|_e| {
+                self.handle_connection_error_on_stream(InternalConnectionError {
+                    code: Code::H3_INTERNAL_ERROR,
+                    message: "Failed to encode headers".to_string(),
+                })
+            })?;
+
+            (block.freeze(), mem_size)
+        };
 
         let max_mem_size = self.inner.settings().max_field_section_size;
 
@@ -175,7 +181,7 @@ where
             });
         }
 
-        stream::write(&mut self.inner.stream, Frame::Headers(block.freeze()))
+        stream::write(&mut self.inner.stream, Frame::Headers(block))
             .await
             .map_err(|e| self.handle_quic_stream_error(e))?;
 

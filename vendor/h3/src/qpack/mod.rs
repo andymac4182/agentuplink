@@ -40,3 +40,23 @@ impl std::fmt::Display for Error {
         }
     }
 }
+
+// Zero dynamic references, zero delta base and static table index 25
+// (RFC 9204, Appendix A). The field section limit counts decoded bytes.
+pub(crate) const OK_BLOCK: &[u8] = &[0, 0, 0xc0 | 25];
+pub(crate) const OK_SIZE: u64 =
+    (field::ESTIMATED_OVERHEAD_BYTES + b":status".len() + b"200".len()) as u64;
+
+#[test]
+fn status_only_ok_matches_the_general_codec_and_limit() {
+    let mut block = Vec::new();
+    let size = encode_fields(&mut block, [(b":status".as_slice(), b"200".as_slice())]).unwrap();
+    assert_eq!(block, OK_BLOCK);
+    assert_eq!(size, OK_SIZE);
+    let decoded = decode_stateless(&mut &OK_BLOCK[..], OK_SIZE).unwrap();
+    assert_eq!(decoded.fields, vec![HeaderField::new(b":status", b"200")]);
+    assert!(matches!(
+        decode_stateless(&mut &OK_BLOCK[..], OK_SIZE - 1),
+        Err(DecoderError::HeaderTooLong(OK_SIZE))
+    ));
+}

@@ -124,6 +124,15 @@ where
         //# H3_GENERAL_PROTOCOL_ERROR.
 
         let decoded = if let Frame::Headers(ref mut encoded) = frame {
+            // Only bypass decoding for this complete, static field section.
+            // Smaller limits still take the usual stop-sending error path.
+            if encoded.as_ref() == qpack::OK_BLOCK
+                && self.inner.max_field_section_size >= qpack::OK_SIZE
+            {
+                let mut response = Response::new(());
+                *response.version_mut() = http::Version::HTTP_3;
+                return Ok(response);
+            }
             match qpack::decode_stateless(encoded, self.inner.max_field_section_size) {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
                 //# An HTTP/3 implementation MAY impose a limit on the maximum size of

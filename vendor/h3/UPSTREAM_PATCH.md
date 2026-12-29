@@ -53,3 +53,8 @@ Run the buffer and frame tests and `client_close_only_on_last_sender_drop`.
 
 Reuse parsed URI components when reconstructing requests. A status-only
 response skips the allocation for regular headers. Run the header tests.
+
+A 200 response with no other fields uses a static three-byte QPACK block.
+Only the exact block takes the client shortcut, and both ends still apply
+the decoded field section limit. Run
+`status_only_ok_matches_the_general_codec_and_limit` after codec changes.
