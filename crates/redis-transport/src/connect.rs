@@ -30,6 +30,7 @@ use tokio_rustls::{
 use crate::{
     error::{Error, Kind, Sent, Stage, Violation, broken},
     line::Line,
+    replication::{ReplicationLimits, ReplicationRequest, ReplicationSession, start},
     reply::{ReplyLimits, Value},
     request::{Place, Reply, Request},
     shared::{Shared, SharedConfig},
@@ -308,6 +309,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Verified<S, I> {
 enum End {
     Quit,
     Reset,
+}
+
+impl<S, I> Verified<S, I>
+where
+    S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    I: Send + Sync + 'static,
+{
+    /// Start Redis replication on this verified connection, consuming it.
+    ///
+    /// The complete REPLCONF/PSYNC-or-SYNC exchange and any required snapshot
+    /// preamble use `deadline` as one absolute deadline. The returned session
+    /// is exclusive: it cannot be converted into a shared or leased lane.
+    /// Dropping this future or a cancelled `ReplicationSession::pull` closes
+    /// the socket. No reconnect, command decoding, ACK, or replay is done.
+    pub async fn replicate(
+        self,
+        request: ReplicationRequest,
+        limits: ReplicationLimits,
+        deadline: Instant,
+    ) -> Result<ReplicationSession<S, I>, Error> {
+        start(self, request, limits, deadline).await
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, I> Verified<S, I> {

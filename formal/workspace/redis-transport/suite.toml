@@ -26,6 +26,8 @@ theorems = [
     "RedisReplyControl.skip_requires_on_mode",
     "RedisReplyControl.cancellation_or_failure_closes_the_socket",
     "RedisModes.asking_target_iff_one",
+    "RedisReplication.accepted_snapshot_progress_is_within_limit",
+    "RedisReplication.fixed_pull_respects_remaining_and_request",
 ]
 
 [harnesses]
@@ -47,3 +49,5 @@ monitor_state_requires_one_owned_operation_at_a_time = 6
 reply_mode_transitions_require_ack_or_retire_after_replyless_writes = 12
 asking_requires_exactly_one_target_command = 3
 asking_target_requires_the_ack_and_cannot_be_started_twice = 3
+snapshot_progress_is_bounded_and_overflow_safe = 3
+fixed_snapshot_pull_never_exceeds_either_bound = 2

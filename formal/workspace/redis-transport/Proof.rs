@@ -524,3 +524,43 @@ fn asking_target_requires_the_ack_and_cannot_be_started_twice() {
     kani::cover!(following == Some(AskingPhase::ReadyForTarget));
     kani::cover!(in_flight == Some(AskingPhase::TargetInFlight));
 }
+
+#[path = "../../../crates/redis-transport/src/replication/limits.rs"]
+mod replication_limits;
+
+#[kani::proof]
+fn snapshot_progress_is_bounded_and_overflow_safe() {
+    let seen: u64 = kani::any();
+    let additional: u64 = kani::any();
+    let maximum: u64 = kani::any();
+    let result = replication_limits::snapshot_progress(seen, additional, maximum);
+
+    match result {
+        Some(total) => {
+            assert!(total <= maximum);
+            assert!(total >= seen);
+            assert_eq!(total - seen, additional);
+            kani::cover!(total == maximum);
+            kani::cover!(total < maximum);
+        }
+        None => {
+            match seen.checked_add(additional) {
+                Some(total) => assert!(total > maximum),
+                None => (),
+            }
+            kani::cover!(true);
+        }
+    }
+}
+
+#[kani::proof]
+fn fixed_snapshot_pull_never_exceeds_either_bound() {
+    let remaining: u64 = kani::any();
+    let requested: usize = kani::any();
+    let amount = replication_limits::fixed_chunk_len(remaining, requested);
+
+    assert!(amount <= requested);
+    assert!((amount as u64) <= remaining);
+    kani::cover!(amount == 0);
+    kani::cover!(amount > 0);
+}

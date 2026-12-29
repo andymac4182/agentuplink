@@ -62,3 +62,21 @@ the original deadline, refusal before wire writes, and retirement on
 cancellation or uncertainty. The supervised one-node Redis 8.10.3 Cluster case passed with all three
 commands. The combined suite checked 27 Lean theorems and verified 18 Kani
 harnesses with 66 reached covers.
+
+## Replication bounds
+
+`Proof.rs` imports the production `replication/limits.rs` directly. Kani
+checks that accepted snapshot progress never crosses its configured `u64`
+limit, that checked addition overflow is rejected, and that a fixed-length
+pull never exceeds either the remaining RDB bytes or the caller's pull cap.
+The three progress covers distinguish exact-limit, below-limit, and rejected
+cases; two more covers exercise empty and nonempty fixed pulls.
+
+`Proof.lean` states the unbounded arithmetic model for those same two bounds.
+The Lean model does not model `u64` overflow; the production-linked Kani
+harness checks that separately.
+
+These proofs cover only budget arithmetic. They do not prove async cancellation,
+TCP/TLS behavior, marker search, Redis compatibility, or replication command
+semantics. Synthetic duplex tests cover wire framing, and a live Redis run is a
+separate verification gate.

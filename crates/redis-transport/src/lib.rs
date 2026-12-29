@@ -24,6 +24,7 @@ mod owner;
 mod pipeline;
 mod pubsub;
 mod recycle;
+mod replication;
 mod reply;
 mod reply_control;
 mod request;
@@ -52,6 +53,10 @@ pub use pipeline::{
     encode_command, encode_prefixed, prefixed_command_len,
 };
 pub use pubsub::{PubSub, PubSubConfig, PubSubFrame, PubSubFrameKind, PubSubMode};
+pub use replication::{
+    PsyncCursor, ReplicationChunk, ReplicationChunkKind, ReplicationId, ReplicationLimits,
+    ReplicationRequest, ReplicationResponse, ReplicationSession, SnapshotFraming,
+};
 pub use reply::{ReplyLimits, Value, Values};
 pub use reply_control::{
     ReplyControl, ReplyControlConfig, ReplyControlOutcome, ReplyMode, ReplyUnconfirmed,

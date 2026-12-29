@@ -305,3 +305,28 @@ theorem asking_target_iff_one (commands : Nat) :
   simp [oneCommand]
 
 end RedisModes
+
+namespace RedisReplication
+
+def snapshotProgress (seen additional maximum : Nat) : Option Nat :=
+  if seen + additional ≤ maximum then some (seen + additional) else none
+
+def fixedPull (remaining requested : Nat) : Nat := min remaining requested
+
+theorem accepted_snapshot_progress_is_within_limit
+    (seen additional maximum total : Nat)
+    (h : snapshotProgress seen additional maximum = some total) :
+    total ≤ maximum := by
+  unfold snapshotProgress at h
+  split at h
+  · simp_all
+  · simp_all
+
+theorem fixed_pull_respects_remaining_and_request
+    (remaining requested : Nat) :
+    fixedPull remaining requested ≤ remaining ∧
+      fixedPull remaining requested ≤ requested := by
+  unfold fixedPull
+  exact ⟨Nat.min_le_left _ _, Nat.min_le_right _ _⟩
+
+end RedisReplication

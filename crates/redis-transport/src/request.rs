@@ -1207,6 +1207,8 @@ mod tests {
             (&["Quit"], Place::Refused),
             (&["reset"], Place::Refused),
             (&["ssubscribe", "x"], Place::Refused),
+            (&["PSYNC", "?", "-1"], Place::Refused),
+            (&["REPLCONF", "capa", "eof"], Place::Refused),
             (&["sync"], Place::Refused),
             (&["set", "k", "v"], Place::Shared),
             (&["EVALSHA", "h", "0"], Place::Shared),

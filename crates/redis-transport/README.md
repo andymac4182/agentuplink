@@ -57,7 +57,7 @@ API explicitly exposes ASKING, READONLY and READWRITE.
 | Shared command families | String and key/expiry operations; hashes, lists, sets, sorted sets, bit and geospatial operations; non-blocking stream reads; scripts and one-reply server, ACL, publish, and installed module commands (JSON, Bloom, Search and vector families). | The command is still the server's responsibility. Module availability, authorization and server version determine which verbs succeed. One top-level reply per command is required. |
 | Leased command families | `WATCH`/`MULTI`/`EXEC`, blocking list and sorted-set reads, `XREAD`/`XREADGROUP` with `BLOCK`, plus `WAIT` and `WAITAOF`. Several commands in a request stay ordered on that caller's connection. | A connection returns to the pool only after every reply is read and no transaction remains open. Cancellation or an unsolicited reply discards it. |
 | Connection setup | `AUTH`, `SELECT`, `CLIENT SETNAME`/`SETINFO`, and `HELLO 2` are available before sharing through `Fresh::setup`; `Login` performs its configured authentication and database selection first. | Setup commands are refused after sharing or leasing. `HELLO 3` remains refused. |
-| Extra-response or connection modes | `PUBLISH` stays on the shared lane because it returns one count. Separately verified `PubSub` connections support channel, pattern and shard subscriptions. Separately verified `Monitor` and `ReplyControl` connections support Redis MONITOR and `CLIENT REPLY` respectively. These APIs are bounded and pull-based or one-shot. | One subscription family per Pub/Sub socket; an explicit non-empty subject list is required for unsubscribe. MONITOR requires exact `+OK` startup and yields one bounded status record per `next(deadline)`. `ReplyControl` accepts `CLIENT REPLY ON` only with exact `+OK`; `OFF` has no reply, and `SKIP` and its immediately following command both have no reply. Replyless outcomes are typed as unconfirmed. A suppressed or skipped command retires its exclusive socket after the write. These APIs have no internal queue, reconnect or replay; Pub/Sub also has no resubscribe path. MONITOR, Pub/Sub modes and `CLIENT REPLY` remain refused on generic shared and leased requests. `Verified::reset` and `Verified::quit` each consume an exclusive socket after one exact acknowledgement. `ASKING`, `READONLY` and `READWRITE` are available only through `Factory::connect_exclusive`: ASKING requires exact `+OK` then one validated command on the same socket and deadline, and the mode changes return their exact replies. Shared and leased requests continue to refuse them. Cancellation or uncertainty retires the exclusive socket without replay. `SYNC`/`PSYNC` remain refused. |
+| Extra-response or connection modes | `PUBLISH` stays on the shared lane because it returns one count. Separately verified `PubSub` connections support channel, pattern and shard subscriptions. Separately verified `Monitor` and `ReplyControl` connections support Redis MONITOR and `CLIENT REPLY` respectively. These APIs are bounded and pull-based or one-shot. | One subscription family per Pub/Sub socket; an explicit non-empty subject list is required for unsubscribe. MONITOR requires exact `+OK` startup and yields one bounded status record per `next(deadline)`. `ReplyControl` accepts `CLIENT REPLY ON` only with exact `+OK`; `OFF` has no reply, and `SKIP` and its immediately following command both have no reply. Replyless outcomes are typed as unconfirmed. A suppressed or skipped command retires its exclusive socket after the write. These APIs have no internal queue, reconnect or replay; Pub/Sub also has no resubscribe path. MONITOR, Pub/Sub modes and `CLIENT REPLY` remain refused on generic shared and leased requests. `Verified::reset` and `Verified::quit` each consume an exclusive socket after one exact acknowledgement. `ASKING`, `READONLY` and `READWRITE` are available only through `Factory::connect_exclusive`: ASKING requires exact `+OK` then one validated command on the same socket and deadline, and the mode changes return their exact replies. Shared and leased requests continue to refuse them. Cancellation or uncertainty retires the exclusive socket without replay. `SYNC` and `PSYNC` use the dedicated verified replication reader. Generic shared and leased requests refuse replication commands. |
 | Topology and retries | A caller can use one selected Redis endpoint. Each error says whether dispatch was absent, unknown or answered; automatic retry is opt-in for safe reads, with a single same-connection `NOSCRIPT` fallback for prepared scripts. | No cluster/Sentinel discovery or redirect routing. An unknown write outcome is never replayed automatically. |
 
 The Pub/Sub qualification passed 238 enabled Redis Transport tests and
@@ -80,6 +80,41 @@ live full-audit commands remain subject to the fixture review documented
 there.
 
 It keeps a Rust 1.95 minimum and uses the workspace-pinned Rust 1.100.1 and Tokio 1.55.1. The real Redis cases are opt-in and use the disposable supervisor in `tests/support/disposable.rs`; follow the current fixture-review hold in `docs/testing.md` before running them.
+
+## Exclusive replication
+
+`Verified::replicate` consumes the connection returned by `Factory::connect`.
+It cannot be shared or leased afterward. PSYNC sends one `REPLCONF capa eof
+capa psync2` request, then one PSYNC request; SYNC sends no REPLCONF and
+does not retry as PSYNC. The initial result is explicitly `Full` or `Partial`.
+Full responses accept a fixed `$<length>` RDB frame or the diskless
+`$EOF:<40-byte marker>` frame. Snapshot and later replication bytes stay
+opaque; `ReplicationSession::pull` returns bounded chunks and never decodes
+Redis commands or sends ACKs. Cancelling or failing a pull closes the socket.
+
+The default snapshot cap is 512 MiB, the hard configurable cap is 64 GiB, one
+pull is at most 64 KiB, and a control/header line is at most 1 KiB (256 bytes
+by default). Diskless marker look-behind and bytes read beyond the marker stay
+in a small bounded internal buffer so the next stream pull starts exactly
+after the RDB. There is no reconnect or replay.
+
+This first slice does not implement RDB-channel response variants (including
+`+RDBCHANNELSYNC`), slot snapshots, compression negotiation, replica
+ACK/heartbeat writes, or decoding/application of the replication command
+stream. SYNC is the legacy fixed-length request path;
+diskless capability negotiation is sent for PSYNC. The PSYNC path needs a
+server that accepts REPLCONF capabilities; Redis 2.8-only PSYNC without
+REPLCONF is unsupported. No version fallback is attempted if REPLCONF or
+PSYNC is refused. No `REPLCONF listening-port` is sent because this outbound
+stream reader has no replica listener to announce. Only synthetic duplex wires
+are used by the new tests.
+
+Protocol references: [Redis replication](https://redis.io/docs/latest/operate/oss_and_stack/management/replication/),
+[`PSYNC`](https://redis.io/docs/latest/commands/psync/),
+[`SYNC`](https://redis.io/docs/latest/commands/sync/), and
+[`REPLCONF`](https://redis.io/docs/latest/commands/replconf/), plus the
+[Redis replication implementation](https://github.com/redis/redis/blob/unstable/src/replication.c)
+for the capability handshake.
 
 ## Beside today's client
 

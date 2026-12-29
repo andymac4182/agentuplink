@@ -103,6 +103,12 @@ pub enum Stage {
     /// The caller's own check of a new connection, after so many of its
     /// commands had their answers.
     Verify(u8),
+    /// A one-shot SYNC or PSYNC handshake on an exclusive connection.
+    ReplicationHandshake,
+    /// Reading the opaque RDB snapshot bytes of a full synchronization.
+    ReplicationSnapshot,
+    /// Pulling opaque RESP2 replication-stream bytes after the snapshot.
+    ReplicationStream,
     /// On its way, or waiting for its answer.
     Reply,
 }
