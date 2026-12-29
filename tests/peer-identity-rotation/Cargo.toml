@@ -17,3 +17,9 @@ tokio = { version = "=1.55.1", default-features = false, features = ["macros", "
 
 [workspace]
 resolver = "3"
+
+# An independent Cargo workspace must select the same peer protocol patches.
+[patch.crates-io]
+h3 = { path = "../../vendor/h3" }
+h3-quinn = { path = "../../vendor/h3-quinn" }
+quinn-proto = { path = "../../vendor/quinn-proto" }
