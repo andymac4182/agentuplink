@@ -152,6 +152,7 @@ impl SessionPark {
         Ok(())
     }
 
+    // Call at admission too: the work may be reclaimed before the next sample.
     pub(super) fn note_busy(&mut self) {
         self.idle_since = None;
     }
