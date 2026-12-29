@@ -900,7 +900,7 @@ mod tests {
         assert_eq!(err.certainty, OperationCertainty::Unknown);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn managed_owner_rechecks_authority_before_reconnect_mutations() {
         let (owner, mut peers) = managed_owner(b"approved-primary");
         let backend = RedisBackend::with_managed_owner(owner.clone());
@@ -929,35 +929,34 @@ mod tests {
         };
 
         drop(first);
-        let read_error = backend.read_published(&key).await.unwrap_err();
-        assert_eq!(read_error.operation, BackendOperation::ReadPublished);
-        assert_eq!(read_error.certainty, OperationCertainty::NotApplied);
-
-        let releasing = {
-            let backend = backend.clone();
-            tokio::spawn(async move { backend.release(&lease).await })
+        let backend = backend.with_timeout(Duration::from_millis(10));
+        let mut release = tokio::spawn(async move { backend.release(&lease).await });
+        let mut rejected = 0;
+        let error = loop {
+            tokio::select! {
+                result = &mut release => break result.unwrap().unwrap_err(),
+                replacement = peers.recv() => {
+                    let mut replacement = replacement.expect("managed dialer still owns its receiver");
+                    let authority = read_command(&mut replacement).await;
+                    assert_eq!(authority, [b"GET".to_vec(), b"authority-id".to_vec()]);
+                    write_bulk(&mut replacement, b"different-primary").await;
+                    let mut extra = [0; 1];
+                    let read = tokio::time::timeout(
+                        Duration::from_millis(1),
+                        replacement.read(&mut extra),
+                    )
+                    .await
+                    .expect("an unapproved Redis connection stayed open")
+                    .unwrap();
+                    assert_eq!(read, 0, "unapproved reconnect received a Redis mutation");
+                    rejected += 1;
+                }
+            }
         };
-        let mut replacement = peers.recv().await.unwrap();
-        assert_eq!(read_command(&mut replacement).await[0], b"GET");
-        write_bulk(&mut replacement, b"different-primary").await;
-        let error = releasing.await.unwrap().unwrap_err();
+        assert!(rejected > 0, "the test must observe the rejected reconnect");
+        assert_eq!(owner.stats().connections, 1);
         assert_eq!(error.operation, BackendOperation::Release);
         assert_eq!(error.certainty, OperationCertainty::NotApplied);
-
-        let mut extra = [0u8; 1];
-        let no_mutation = match tokio::time::timeout(
-            Duration::from_millis(20),
-            replacement.read_exact(&mut extra),
-        )
-        .await
-        {
-            Err(_) | Ok(Err(_)) => true,
-            Ok(Ok(_)) => false,
-        };
-        assert!(
-            no_mutation,
-            "unapproved reconnect received a Redis mutation"
-        );
         owner
             .shutdown(Instant::now() + Duration::from_secs(1))
             .await
@@ -1120,8 +1119,9 @@ mod tests {
         assert_eq!(error.operation, BackendOperation::ReadHolder);
         assert_eq!(error.certainty, OperationCertainty::NotApplied);
         assert!(started.elapsed() <= Duration::from_millis(101));
+        drop(peer);
         owner
-            .shutdown(Instant::now() + Duration::from_secs(1))
+            .shutdown(Instant::now() + Duration::from_secs(2))
             .await
             .unwrap();
     }

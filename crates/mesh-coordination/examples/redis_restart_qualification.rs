@@ -28,6 +28,7 @@ use redis_transport::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream},
+    sync::watch,
     task::JoinHandle,
     time::{Instant as TokioInstant, sleep, timeout, timeout_at},
 };
@@ -297,8 +298,9 @@ impl RedisRestartScenario {
         let (ready_sender, ready_receiver) = tokio::sync::oneshot::channel();
         let (release_sender, release_receiver) = tokio::sync::oneshot::channel();
         let redis_address = address_before;
+        let (phase, last_phase) = watch::channel(("listening", 0));
         let task = tokio::spawn(async move {
-            let captured = capture_one_reply(proxy_listener, redis_address).await;
+            let captured = capture_one_reply(proxy_listener, redis_address, &phase).await;
             match captured {
                 Ok((mut client, reply)) => {
                     let _ = ready_sender.send(Ok(()));
@@ -321,13 +323,14 @@ impl RedisRestartScenario {
             task: Some(task),
         });
 
-        let late_backend = backend(
+        let late_owner = managed_owner(
             proxy_address,
             LATE_BACKEND_TIMEOUT,
             &authority_key,
             &authority_value,
-        )
-        .await?;
+        );
+        let late_backend =
+            RedisBackend::with_managed_owner(late_owner.clone()).with_timeout(LATE_BACKEND_TIMEOUT);
         let late_lease = old_lease.clone();
         self.late_publish = Some(tokio::spawn(async move {
             late_backend
@@ -344,7 +347,14 @@ impl RedisRestartScenario {
             Ok(Ok(Err(error))) => return Err(error),
             Ok(Err(_)) => return Err("reply proxy ended before it held the Redis response".into()),
             Err(_) => {
-                return Err("pre-restart publish did not reach Redis before its deadline".into());
+                let (stage, bytes) = *last_phase.borrow();
+                let diagnostics = late_owner.diagnostics().snapshot();
+                return Err(format!(
+                    "pre-restart publish did not reach Redis before its deadline (proxy: {stage}, {bytes} bytes, managed connections: {}, active: {}, in flight: {})",
+                    late_owner.stats().connections,
+                    diagnostics.active_requests.current,
+                    diagnostics.in_flight_batches.current,
+                ));
             }
         }
 
@@ -845,6 +855,16 @@ async fn backend(
     authority_key: &[u8],
     authority_value: &[u8],
 ) -> Result<RedisBackend, String> {
+    let owner = managed_owner(address, operation_timeout, authority_key, authority_value);
+    Ok(RedisBackend::with_managed_owner(owner).with_timeout(operation_timeout))
+}
+
+fn managed_owner(
+    address: SocketAddr,
+    operation_timeout: Duration,
+    authority_key: &[u8],
+    authority_value: &[u8],
+) -> Owner {
     let factory = Arc::new(Factory::new(
         LocalRedisDialer { address },
         Login::default(),
@@ -856,7 +876,7 @@ async fn backend(
     ));
     // The delayed-reply fixture must keep its lane open for the same
     // deadline as the operation whose response the proxy is holding.
-    let owner = Owner::new(
+    Owner::new(
         factory,
         OwnerConfig {
             shared: SharedConfig {
@@ -865,8 +885,7 @@ async fn backend(
             },
             ..OwnerConfig::default()
         },
-    );
-    Ok(RedisBackend::with_managed_owner(owner).with_timeout(operation_timeout))
+    )
 }
 
 struct LocalRedisDialer {
@@ -1017,11 +1036,13 @@ async fn wait_for_lease_expiry(
 async fn capture_one_reply(
     listener: TokioTcpListener,
     redis_address: SocketAddr,
+    phase: &watch::Sender<(&'static str, usize)>,
 ) -> Result<(TokioTcpStream, Vec<u8>), String> {
     let (mut client, _) = timeout(Duration::from_secs(2), listener.accept())
         .await
         .map_err(|_| "late reply proxy did not receive the client".to_owned())?
         .map_err(|error| format!("accept late reply client: {error}"))?;
+    phase.send_replace(("client accepted", 0));
     let mut upstream = timeout(
         Duration::from_secs(2),
         TokioTcpStream::connect(redis_address),
@@ -1030,7 +1051,7 @@ async fn capture_one_reply(
     .map_err(|_| "late reply proxy upstream deadline elapsed".to_owned())?
     .map_err(|error| format!("connect late reply proxy upstream: {error}"))?;
 
-    let verification = read_client_command(&mut client).await?;
+    let verification = read_client_command(&mut client, phase, "reading authority check").await?;
     upstream
         .write_all(&verification)
         .await
@@ -1040,18 +1061,24 @@ async fn capture_one_reply(
         .write_all(&verification_reply)
         .await
         .map_err(|error| format!("return authority verification: {error}"))?;
+    phase.send_replace(("authority reply returned", 0));
 
-    let command = read_client_command(&mut client).await?;
+    let command = read_client_command(&mut client, phase, "reading publish").await?;
     upstream
         .write_all(&command)
         .await
         .map_err(|error| format!("forward pre-restart publish: {error}"))?;
+    phase.send_replace(("publish forwarded", 0));
     let reply = read_bulk_reply(&mut upstream).await?;
     drop(upstream);
     Ok((client, reply))
 }
 
-async fn read_client_command(client: &mut TokioTcpStream) -> Result<Vec<u8>, String> {
+async fn read_client_command(
+    client: &mut TokioTcpStream,
+    phase: &watch::Sender<(&'static str, usize)>,
+    phase_name: &'static str,
+) -> Result<Vec<u8>, String> {
     let mut command = Vec::new();
     loop {
         let mut chunk = [0; 8 * 1024];
@@ -1063,6 +1090,7 @@ async fn read_client_command(client: &mut TokioTcpStream) -> Result<Vec<u8>, Str
             return Err("late reply client closed before sending a command".into());
         }
         command.extend_from_slice(&chunk[..read]);
+        phase.send_replace((phase_name, command.len()));
         if command.len() > MAX_PROXY_COMMAND_BYTES {
             return Err("late reply proxy request exceeded its test bound".into());
         }
