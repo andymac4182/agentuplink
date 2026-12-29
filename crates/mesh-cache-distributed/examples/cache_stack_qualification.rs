@@ -1050,6 +1050,9 @@ impl CacheStackScenario {
             .await?;
         outcomes.disk_restart = disk_restart;
         let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        // Keep one of the supervisor's 16 evidence fields for failed_checks.
+        let outage = disk_restart.outage;
+        let pressure = &outcomes.disk_pressure;
         self.evidence.extend(
             [
                 (
@@ -1060,73 +1063,27 @@ impl CacheStackScenario {
                         READERS
                     ),
                 ),
-                ("cold_readers", outcomes.reader_successes.to_string()),
                 ("origin_attempts", outcomes.origin_attempts.to_string()),
                 ("origin_successful_fills", outcomes.origin_fills.to_string()),
                 ("origin_owner", outcomes.origin_owner.to_string()),
-                (
-                    "managed_owner_a_connections",
-                    outcomes.managed_owner_connections[0].to_string(),
-                ),
-                (
-                    "managed_owner_b_connections",
-                    outcomes.managed_owner_connections[1].to_string(),
-                ),
                 ("replica_write_commits", outcomes.replica_writes.to_string()),
                 ("peer_read_tier", outcomes.peer_serving_tier.clone()),
                 ("holder_hints", outcomes.holder_hints.to_string()),
-                (
-                    "corrupt_replica_seen_before_peer_read",
-                    outcomes.corrupt_replica_seen.to_string(),
-                ),
-                (
-                    "corrupt_peer_reads",
-                    outcomes.corrupt_peer_reads.to_string(),
-                ),
                 ("corrupt_peer_hits", outcomes.corrupt_peer_hits.to_string()),
-                (
-                    "corrupt_fallback_local_memory_misses",
-                    outcomes.corrupt_local_memory_misses.to_string(),
-                ),
-                (
-                    "corrupt_fallback_local_disk_misses",
-                    outcomes.corrupt_local_disk_misses.to_string(),
-                ),
                 (
                     "large_reference_source_reads",
                     outcomes.large_reference.source_reads.to_string(),
                 ),
                 (
-                    "large_reference_stage_budget_available",
-                    outcomes.large_reference.stage_budget_available.to_string(),
-                ),
-                (
-                    "pressure_first_admissions",
-                    outcomes.disk_pressure.first_admissions.to_string(),
-                ),
-                (
-                    "pressure_rejections",
-                    outcomes.disk_pressure.rejections.to_string(),
-                ),
-                (
-                    "pressure_winning_store",
-                    outcomes.disk_pressure.winning_store.clone(),
-                ),
-                (
-                    "pressure_admitted_value_hit",
-                    outcomes.disk_pressure.admitted_value_hit.to_string(),
-                ),
-                (
-                    "pressure_recovered_admission",
-                    outcomes.disk_pressure.recovered_admission.to_string(),
-                ),
-                (
-                    "pressure_recovered_value_hit",
-                    outcomes.disk_pressure.recovered_value_hit.to_string(),
-                ),
-                (
-                    "pressure_budget_released",
-                    outcomes.disk_pressure.budget_released.to_string(),
+                    "disk_pressure",
+                    format!(
+                        "admitted={} rejected={} winner={} retry_hit={} released={}",
+                        pressure.first_admissions,
+                        pressure.rejections,
+                        pressure.winning_store,
+                        pressure.recovered_value_hit,
+                        pressure.budget_released
+                    ),
                 ),
                 (
                     "disk_hit_after_store_restart",
@@ -1134,57 +1091,20 @@ impl CacheStackScenario {
                 ),
                 (
                     "redis_unavailable_during_disk_hit",
-                    disk_restart.outage.unavailable.to_string(),
+                    outage.unavailable.to_string(),
                 ),
+                ("managed_redis_outage_read_ms", outage.read_ms.to_string()),
+                ("owned_redis_outage_ms", outage.outage_ms.to_string()),
                 (
-                    "managed_redis_outage_read_failed",
-                    disk_restart.outage.reads_failed.to_string(),
-                ),
-                (
-                    "managed_redis_outage_read_bounded",
-                    disk_restart.outage.bounded.to_string(),
-                ),
-                (
-                    "managed_redis_outage_read_ms",
-                    disk_restart.outage.read_ms.to_string(),
-                ),
-                (
-                    "owned_redis_restarted",
-                    disk_restart.outage.restarted.to_string(),
-                ),
-                (
-                    "managed_owner_recovered",
-                    disk_restart.outage.both_recovered().to_string(),
-                ),
-                (
-                    "owned_redis_outage_ms",
-                    disk_restart.outage.outage_ms.to_string(),
-                ),
-                (
-                    "managed_store_round_trip_after_restart",
-                    disk_restart.outage.round_trips.to_string(),
-                ),
-                (
-                    "tier_budgets_within_limits",
-                    disk_restart.tier_budgets_bounded.to_string(),
-                ),
-                (
-                    "reopened_memory_misses",
-                    disk_restart.memory_misses.to_string(),
+                    "managed_owners",
+                    format!(
+                        "recoveries={:?} new_connections={:?} round_trips={}",
+                        outage.recoveries, outage.new_connections, outage.round_trips
+                    ),
                 ),
             ]
             .map(|(k, v)| (k.to_owned(), v)),
         );
-        for (i, name) in ["a", "b"].into_iter().enumerate() {
-            self.evidence.insert(
-                format!("managed_owner_{name}_recoveries"),
-                disk_restart.outage.recoveries[i].to_string(),
-            );
-            self.evidence.insert(
-                format!("managed_owner_{name}_new_connections"),
-                disk_restart.outage.new_connections[i].to_string(),
-            );
-        }
         let completed = outcomes.reader_successes as u64;
         self.outcomes = Some(outcomes);
         Ok(Load {
