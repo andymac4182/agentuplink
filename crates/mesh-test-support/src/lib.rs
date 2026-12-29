@@ -1,5 +1,6 @@
 //! Development-only helpers for deterministic peer and registry tests.
 
+pub mod cancellation;
 pub mod fault_schedule;
 #[cfg(feature = "quic")]
 pub mod flow;

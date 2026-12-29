@@ -491,3 +491,45 @@ The Python supervisor is reusable independently of the relay. This pair
 exercises application `tunnel-transport` pinned to Rust 1.100.1. A Rust 1.95
 standalone peer fixture and the deployed ownership scenarios remain separate
 qualification targets.
+
+## Cache cancellation qualification (#360)
+
+`crates/mesh-transport/tests/cancellation_qualification.rs` composes the
+authenticated H2 and H3 loopback adapters with
+`mesh_cache_distributed::stream::verify_to_stage`,
+`mesh_cache_distributed::read::get_from_peers`, and `mesh_http::BodyBudget`.
+Each carrier runs three fixed repetitions. The case observes a second open
+pending against a one-stream connection, transfers half of a declared upload
+and download into private on-disk stages, resets both streams after an actual
+4 KiB stage write, and checks the typed remote reset. A same-connection
+sibling request queues while the download is active and must finish after its
+reset. The retained final response buffer keeps its byte charge until the last
+clone is dropped. A two-peer cache race leaves the slow peer's private stage
+unpublished, verifies the complete fast response, and promotes only that
+winner's stage. The #343 H2 and H3 integration targets keep their connection
+fixtures private; this test provides one generic carrier wrapper over the same
+public adapters because no importable shared connection fixture is exposed.
+
+`mesh_test_support::cancellation::{ResourceLedger, CancellationEvidence}`
+keeps the event trace and bounded named snapshots together. The record reports
+stream, queued-send, task, private-file, body-byte and reservation counts at
+the observed queue, stage, cancellation, sibling and winner boundaries. Fault
+barriers reuse #347's replayable ordered schedule. Socket, transport and hedge
+deadlines remain real bounded Tokio deadlines because these adapter APIs do
+not accept the support crate's simulated clock.
+
+Run both carriers with the locked Rust 1.95 toolchain:
+
+```sh
+cargo +1.95.0 test --locked -p mesh-transport --all-features \
+  --test cancellation_qualification -- --nocapture
+```
+
+The test prints one compact `cancellation-evidence` map per carrier repetition.
+This source is based on `0bfff278b66d32baa58415478e16095841a6365f`, which
+contains `d4e28ea88b040402d369c397ff32225f3ab7de77` and
+`d319229e58c85ae7c268b3f79257b36e1c5c6ff6`. It observes clean GET request EOF
+before sending responses, matching the later #343 H3 buffer-reclamation
+fixture correction. Only source formatting and whitespace checks have run so
+far. Cargo tests, Clippy, flow-control saturation qualification and broader
+workspace gates remain pending with the root owner.

@@ -54,10 +54,13 @@ rustix = { version = "1.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 bytes = "1.12.2"
+mesh-cache-distributed = { path = "../mesh-cache-distributed", version = "0.1.0" }
+mesh-test-support = { path = "../mesh-test-support", version = "0.1.0" }
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+tempfile = "3"
 # The pool's lifecycle tests run on a paused clock.
-tokio = { version = "1.55.1", default-features = false, features = ["test-util"] }
+tokio = { version = "1.55.1", default-features = false, features = ["fs", "test-util"] }
 
 [[example]]
 name = "authenticated_http2"
