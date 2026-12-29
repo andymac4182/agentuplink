@@ -34,7 +34,7 @@ run_gate() {
   required=$2
   gate_output=$(mktemp "${TMPDIR:-/tmp}/m2-harness-verify.XXXXXX")
   status=0
-  cargo run --locked -p tunnel-test-harness -- "$gate" >"$gate_output" || status=$?
+  "$harness_bin" "$gate" >"$gate_output" || status=$?
   cat "$gate_output"
   if [ "$status" -ne 0 ]; then
     exit "$status"
@@ -49,7 +49,7 @@ run_gate() {
 }
 
 echo "m2-harness-verify: building locked workspace binaries" >&2
-cargo build --locked --workspace --bins
+harness_bin=$(python3 -I -B "$(dirname -- "$0")/build-test-harness.py" --workspace)
 case "$command" in
   verify-m2)
     run_gate verify-m2 "M2 continuous traffic passed: "

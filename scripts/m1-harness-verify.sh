@@ -7,5 +7,5 @@ if [ -z "${TEST_REDIS_URL:-}" ]; then
 fi
 
 echo "m1-harness-verify: building workspace binaries with Cargo.lock" >&2
-cargo build --locked --workspace --bins
-exec cargo run --locked -p tunnel-test-harness -- verify "$@"
+harness_bin=$(python3 -I -B "$(dirname -- "$0")/build-test-harness.py" --workspace)
+exec "$harness_bin" verify "$@"

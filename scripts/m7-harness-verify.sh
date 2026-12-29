@@ -25,43 +25,10 @@ m7_harness_bin=
 
 m7_run_harness() {
   if [ -z "$m7_harness_bin" ]; then
-    # Capture only the path; Cargo stderr remains in the CI log.
-    m7_harness_bin=$(python3 - <<'PY'
-import json
-import subprocess
-
-result = subprocess.run(
-    ["cargo", "build", "--locked", "-p", "tunnel-test-harness",
-     "--message-format=json-render-diagnostics"],
-    check=True, stdout=subprocess.PIPE, text=True,
-)
-paths = []
-for line in result.stdout.splitlines():
-    try:
-        message = json.loads(line)
-    except json.JSONDecodeError:
-        continue
-    target = message.get("target", {})
-    if (
-        message.get("reason") == "compiler-artifact"
-        and target.get("name") == "tunnel-test-harness"
-        and "bin" in target.get("kind", [])
-        and message.get("profile", {}).get("test") is False
-        and isinstance(message.get("executable"), str)
-    ):
-        paths.append(message["executable"])
-if len(paths) != 1:
-    raise SystemExit(f"expected one tunnel-test-harness executable, found {len(paths)}")
-print(paths[0])
-PY
-    ) || {
+    m7_harness_bin=$(python3 -I -B "$(dirname -- "$0")/build-test-harness.py") || {
       echo "m7-harness-verify: failed to build or identify tunnel-test-harness" >&2
       return 1
     }
-    if [ ! -x "$m7_harness_bin" ]; then
-      echo "m7-harness-verify: harness is not executable: $m7_harness_bin" >&2
-      return 1
-    fi
   fi
   "$m7_harness_bin" "$@"
 }

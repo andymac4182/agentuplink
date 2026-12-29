@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-# Regression coverage for the M7 harness's Cargo-to-direct-binary dispatch.
+# Regression coverage for Cargo-to-direct-binary acceptance dispatch.
 # The real suite is intentionally not started here: these cases replace Cargo,
 # the three helper scripts, and the built harness with bounded synthetic shell
 # stubs. They prove source-gate preservation, one targeted build, inherited
@@ -39,8 +39,7 @@ case "${1:-}" in
     artifact="$CARGO_TARGET_DIR/debug/tunnel-test-harness"
     emit_artifact=0
     case " $* " in
-      *" --workspace --bins "*) ;;
-      *)
+      *" --message-format=json-render-diagnostics "*)
         artifact="$CARGO_TARGET_DIR/${M7_TARGET_SUBDIR:-debug}/debug/tunnel-test-harness"
         emit_artifact=1
         ;;
@@ -53,9 +52,15 @@ printf 'harness\t%s\tmarker=%s\tcwd=%s\tbin=%s\n' "$*" "${M7_DISPATCH_MARKER:-un
 if [ "${M7_FAIL_GATE:-}" = "${1:-}" ]; then
   exit 37
 fi
+if [ "${M7_MISSING_PASS_LINE:-}" != "${1:-}" ]; then
+  case "${1:-}" in
+    verify-m2|verify-m2-default) printf '%s\n' 'M2 continuous traffic passed: synthetic' ;;
+    verify-m2-faults) printf '%s\n' 'M2 fault sequence passed: synthetic' ;;
+  esac
+fi
 HARNESS
     chmod +x "$artifact"
-    if [ "$emit_artifact" -eq 1 ]; then
+    if [ "$emit_artifact" -eq 1 ] && [ "${M7_NO_ARTIFACT:-0}" -eq 0 ]; then
       printf '{"reason":"compiler-artifact","target":{"name":"tunnel-test-harness","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$artifact"
     fi
     ;;
@@ -147,4 +152,48 @@ PY
 
 run_case success
 run_case failure verify-m7-production
-echo "test_m7_harness_dispatch: PASS (${expected_count} direct gates; failure propagation verified)"
+
+run_workspace_case() {
+  name=$1
+  milestone=$2
+  argument=$3
+  expected_gates=$4
+  expected_status=$5
+  fail_gate=${6:-}
+  missing_pass_line=${7:-}
+  no_artifact=${8:-0}
+  root="$tmp/$name"
+  log="$root/commands.log"
+  mkdir -p "$root/custom-target"
+  : > "$log"
+  status=0
+  (
+    cd "$repo"
+    TEST_REDIS_URL=redis://synthetic.invalid/0 \
+      CARGO_TARGET_DIR="$root/custom-target" \
+      M7_STUB_LOG="$log" \
+      M7_TARGET_SUBDIR=target-triple \
+      M7_FAIL_GATE="$fail_gate" \
+      M7_MISSING_PASS_LINE="$missing_pass_line" \
+      M7_NO_ARTIFACT="$no_artifact" \
+      PATH="$tmp/success/bin:$PATH" \
+      sh "$repo/scripts/$milestone-harness-verify.sh" "$argument" \
+      >"$root/stdout.log" 2>"$root/stderr.log"
+  ) || status=$?
+  test "$status" -eq "$expected_status"
+  test "$(awk -F '\t' '$1 == "cargo" && $2 == "build --locked --workspace --bins --message-format=json-render-diagnostics" {count++} END {print count + 0}' "$log")" -eq 1
+  test "$(awk -F '\t' '$1 == "cargo" {count++} END {print count + 0}' "$log")" -eq 1
+  actual_gates=$(awk -F '\t' '$1 == "harness" {print $2}' "$log" | paste -sd '|' -)
+  test "$actual_gates" = "$expected_gates"
+  if [ -n "$expected_gates" ]; then
+    awk -F '\t' '$1 == "harness" && $5 !~ /custom-target\/target-triple\/debug\/tunnel-test-harness$/ {exit 1}' "$log"
+  fi
+}
+
+run_workspace_case m1 m1 '--synthetic-argument' 'verify --synthetic-argument' 0
+run_workspace_case m2 m2 accelerated 'verify-m2|verify-m2-faults' 0
+run_workspace_case m2-default m2 default 'verify-m2-default' 0
+run_workspace_case m2-failure m2 accelerated verify-m2 37 verify-m2
+run_workspace_case m2-no-pass m2 accelerated verify-m2 1 '' verify-m2
+run_workspace_case m1-no-artifact m1 '--synthetic-argument' '' 1 '' '' 1
+echo "test_m7_harness_dispatch: PASS (M1 and M2 single builds; ${expected_count} direct M7 gates)"
