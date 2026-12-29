@@ -345,6 +345,7 @@ async fn the_stranded_release_ends_at_its_deadline_and_counts_what_it_left() {
         super::release_parked_until(
             &mut handoffs,
             started + Duration::from_millis(100),
+            None,
             |_item| std::future::pending::<bool>(),
         ),
     )

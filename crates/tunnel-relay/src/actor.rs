@@ -1929,19 +1929,31 @@ impl ClaimHandoffs {
         }
     }
 
-    /// Close the registry and take the next armed guard's cleanup item; the
-    /// guard itself is never rebuilt, so it queues nothing.  Unarmed guards
-    /// are discarded on the way.
-    fn take_next_after_end(&mut self) -> Option<OwnerCleanupItem> {
+    /// Keep an armed guard in the registry across an async catalog call.
+    /// If the actor is aborted the supervisor inherits the exact claim.
+    /// No registration task is started once this drain begins.
+    fn next_after_end(&mut self) -> Option<(u64, OwnerCleanupItem)> {
         self.closed = true;
         loop {
-            let id = self.guards.keys().next().copied()?;
-            let parked = self.guards.remove(&id)?;
-            self.publish_parked();
+            let (&id, parked) = self.guards.iter().next()?;
             if let Some(item) = parked.armed_item() {
-                return Some(item);
+                return Some((id, item));
             }
+            self.retire_after_end(id);
         }
+    }
+
+    fn retire_after_end(&mut self, id: u64) {
+        self.guards.remove(&id);
+        self.publish_parked();
+    }
+
+    /// Immediate transfer to a reserved worker slot or the supervisor.
+    /// The guard itself is never rebuilt, so it queues nothing.
+    fn take_next_after_end(&mut self) -> Option<OwnerCleanupItem> {
+        let (id, item) = self.next_after_end()?;
+        self.retire_after_end(id);
+        Some(item)
     }
 
     #[cfg(test)]
@@ -2049,6 +2061,7 @@ impl ReleaseCounts {
 async fn release_parked_until<F, Fut>(
     handoffs: &mut ClaimHandoffs,
     deadline: tokio::time::Instant,
+    supervisor: Option<&OwnerCleanupCounters>,
     mut release: F,
 ) -> ReleaseCounts
 where
@@ -2056,26 +2069,46 @@ where
     Fut: Future<Output = bool>,
 {
     let mut counts = ReleaseCounts::default();
-    let mut in_flight = false;
-    let finished = tokio::time::timeout_at(deadline, async {
-        while let Some(item) = handoffs.take_next_after_end() {
-            in_flight = true;
-            if release(item).await {
+    let _ = tokio::time::timeout_at(deadline, async {
+        while let Some((id, item)) = handoffs.next_after_end() {
+            // Finding an armed item can scan past many unarmed guards.
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let settled = release(item).await;
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            // A later cancellation can only recover guards still in
+            // the registry. Preserve each supervisor result at retirement.
+            if let Some(counters) = supervisor {
+                let counter = if settled {
+                    &counters.stranded_released
+                } else {
+                    &counters.stranded_abandoned
+                };
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+            handoffs.retire_after_end(id);
+            if settled {
                 counts.settled = counts.settled.saturating_add(1);
             } else {
                 counts.failed = counts.failed.saturating_add(1);
             }
-            in_flight = false;
         }
     })
-    .await
-    .is_ok();
-    if finished {
-        return counts;
-    }
-    counts.abandoned = usize::from(in_flight);
+    .await;
+    // A deadline ends this cleanup attempt. It does not grant the
+    // supervisor another five seconds. The in-flight item is still parked.
     while handoffs.take_next_after_end().is_some() {
         counts.abandoned = counts.abandoned.saturating_add(1);
+    }
+    if counts.abandoned > 0
+        && let Some(counters) = supervisor
+    {
+        counters
+            .stranded_abandoned
+            .fetch_add(counts.abandoned, Ordering::AcqRel);
     }
     counts
 }
@@ -2603,18 +2636,18 @@ impl StrandedClaimRelease {
         let deadline = state.backlog.release_deadline();
         let owners = release_backlog_until(catalog, &mut state.backlog, deadline, true).await;
         log_stranded_owner_release(owners.settled, owners.unsettled_count());
-        let claims = release_parked_until(&mut state.claims, deadline, |item| async move {
-            release_cleanup_item(catalog, &item).await
-        })
+        let claims = release_parked_until(
+            &mut state.claims,
+            deadline,
+            Some(&self.counters),
+            |item| async move { release_cleanup_item(catalog, &item).await },
+        )
         .await;
         log_stranded_release(claims.settled, claims.unsettled_count());
         let released = claims.settled.saturating_add(owners.settled);
         let abandoned = claims
             .unsettled_count()
             .saturating_add(owners.unsettled_count());
-        // The backlog already recorded each owner as its slot retired.
-        self.counters
-            .record_stranded(claims.settled, claims.unsettled_count());
         (released, abandoned)
     }
 }
@@ -24812,9 +24845,12 @@ impl RelayActor {
                 "owner cleanup was refused past the cleanup queue and its backlog while the relay ran; those owners were left to lease expiry"
             );
         }
-        let claims = release_parked_until(&mut cleanup_state.claims, deadline, |item| async move {
-            release_cleanup_item(catalog, &item).await
-        })
+        let claims = release_parked_until(
+            &mut cleanup_state.claims,
+            deadline,
+            None,
+            |item| async move { release_cleanup_item(catalog, &item).await },
+        )
         .await;
         let claims_unsettled = claims.unsettled_count();
         if claims_unsettled > 0 {
