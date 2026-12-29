@@ -43,3 +43,35 @@ theorem followup_must_outlast_both_answer_bounds
       simp [classify, due, noticeDue] at gone
 
 end PeerSilence
+
+namespace CarrierBackoff
+
+def cap (initial : Nat) : Nat := initial * 20
+
+def nextWait (current initial : Nat) : Nat := min (current * 2) (cap initial)
+
+def afterRecoveredFailure (current initial activeFor : Nat) : Nat :=
+  if cap initial < activeFor then initial else nextWait current initial
+
+theorem next_wait_is_capped (current initial : Nat) :
+    nextWait current initial ≤ cap initial := by
+  exact Nat.min_le_right _ _
+
+theorem next_wait_does_not_shrink (current initial : Nat) (current_large : initial ≤ current) :
+    initial ≤ nextWait current initial := by
+  unfold nextWait cap
+  have current_bound : initial ≤ current * 2 := by omega
+  have cap_bound : initial ≤ initial * 20 := by omega
+  exact le_min current_bound cap_bound
+
+theorem long_recovery_resets (current initial activeFor : Nat)
+    (long_enough : cap initial < activeFor) :
+    afterRecoveredFailure current initial activeFor = initial := by
+  simp [afterRecoveredFailure, long_enough]
+
+theorem short_recovery_keeps_backoff (current initial activeFor : Nat)
+    (short_enough : activeFor ≤ cap initial) :
+    afterRecoveredFailure current initial activeFor = nextWait current initial := by
+  simp [afterRecoveredFailure, Nat.not_lt.mpr short_enough]
+
+end CarrierBackoff

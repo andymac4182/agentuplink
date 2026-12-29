@@ -137,9 +137,9 @@ struct Server {
     pins: SharedPeerPins,
     emergency: CancellationToken,
     planned: CancellationToken,
-    /// How many `/hold` requests were admitted.
+    /// How many `/hold` and `/count-held` requests were admitted.
     held: Arc<Notify>,
-    /// How many `/count` requests reached the handler.
+    /// How many `/count`, `/count-held`, and `/fail` requests reached the handler.
     counted: Arc<AtomicUsize>,
     release: watch::Sender<bool>,
     /// Whether the last of them was read to its end.
@@ -247,6 +247,12 @@ impl Server {
                         }
                         "/count" => {
                             count.fetch_add(1, Ordering::SeqCst);
+                            echo(stream).await
+                        }
+                        "/count-held" => {
+                            count.fetch_add(1, Ordering::SeqCst);
+                            held.notify_one();
+                            let _ = released.wait_for(|released| *released).await;
                             echo(stream).await
                         }
                         "/fail" => {
@@ -2256,6 +2262,40 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     assert_eq!(timeout(Duration::from_secs(2), call).await??, b"next");
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
     echoes(&mut first, b"still over HTTP/2").await?;
+    server.stop().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_after_dispatch_is_not_replayed_on_another_carrier() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        liveness_timeout: Duration::from_millis(1_500),
+        keep_alive_interval: Duration::from_millis(500),
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let wire = Wire::before(server.tcp).await?;
+    let carriers = [PeerCarrier::Http3, PeerCarrier::Http2];
+    let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits, &carriers)?;
+    let destination = PeerDestination::new(wire.address, SERVER_NAME);
+
+    // UDP gives no answer, so setup reaches HTTP/2. The handler records the
+    // side effect before holding its response across the cut.
+    let mut dispatched = client.open(destination, post("/count-held")).await?;
+    timeout(PATIENCE, server.held.notified()).await?;
+    assert_eq!(in_use(&client).await, PeerCarrier::Http2);
+    assert_eq!(server.counted.load(Ordering::SeqCst), 1);
+
+    wire.cut.store(true, Ordering::Release);
+    let outcome = timeout(PATIENCE, dispatched.recv_response()).await?;
+    assert!(
+        outcome.is_err(),
+        "a cut response looked complete: {outcome:?}"
+    );
+    assert_eq!(server.counted.load(Ordering::SeqCst), 1);
+
+    server.release.send_replace(true);
     server.stop().await
 }
 

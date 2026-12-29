@@ -12,18 +12,16 @@
 //! carrier proves both relays' keys the same way ([`super::tcp`]), so what
 //! someone in between can bring about is a slower one of the list, or none.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    future::Future,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::VecDeque, future::Future, sync::Arc, time::Duration};
 
-use futures_util::{StreamExt as _, stream::FuturesUnordered};
+use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
 use tokio::time::{Instant, sleep};
 use tokio_util::sync::CancellationToken;
 
-use mesh_transport::pool::{LinkUsage, PoolAdapter};
+use mesh_transport::{
+    carrier::{CarrierChoices, CarrierUpdate, attempt_order},
+    pool::{LinkUsage, PoolAdapter},
+};
 
 use super::{
     ClientConnection, ClientConnectionEvents, Dialed, PeerAdmission, PeerCarrier, PeerClient,
@@ -35,10 +33,6 @@ use crate::peer_silence::LastLook;
 /// How long a carrier may take before the next one is tried beside it. A
 /// handshake between continents takes less.
 const HEAD_START: Duration = Duration::from_secs(1);
-
-/// The longest wait before the earlier carriers of a list are tried again, in
-/// first waits.
-const LONGEST_WAIT: u32 = 20;
 
 /// How a client reaches a peer over one carrier.
 pub(super) enum Dialer {
@@ -66,23 +60,48 @@ pub(super) struct Reached {
     pub(super) last_look: LastLook,
 }
 
+pub(super) trait CancelLosingDial {
+    fn cancel_losing_dial(self);
+}
+
+impl CancelLosingDial for Reached {
+    fn cancel_losing_dial(self) {
+        self.cancel.cancel();
+        self.dialed.driver_task.abort();
+        self.dialed.link.close(0, b"lost peer carrier race");
+    }
+}
+
+fn cancel_ready_dials<T, F>(trying: &mut FuturesUnordered<F>)
+where
+    T: CancelLosingDial,
+    F: Future<Output = (usize, Result<T, PeerTransportError>)>,
+{
+    while let Some(Some((_, result))) = trying.next().now_or_never() {
+        if let Ok(loser) = result {
+            loser.cancel_losing_dial();
+        }
+    }
+}
+
 /// The list's order, but for the carrier to begin with.
 pub(super) fn order(carriers: usize, begin_with: usize) -> Vec<usize> {
-    std::iter::once(begin_with)
-        .chain((0..carriers).filter(|carrier| *carrier != begin_with))
-        .collect()
+    attempt_order(carriers, begin_with)
 }
 
 /// Try the carriers in `order` until one connects: each gets a head start on
 /// the next, and a failure starts the next one at once. While one of them is
 /// still waiting for an answer, those that failed are tried again: a relay
-/// that is starting refuses TCP at first, and says nothing over UDP.
+/// that is starting refuses TCP at first, and says nothing over UDP. The
+/// caller gives each dial the same absolute setup deadline. Losing in-flight
+/// dials are dropped, and any losing connected candidates are closed.
 pub(super) async fn first_to_connect<T, F>(
     dialers: &[Dialer],
     order: &[usize],
     reach: impl Fn(usize) -> F,
 ) -> Result<T, PeerTransportError>
 where
+    T: CancelLosingDial,
     F: Future<Output = Result<T, PeerTransportError>>,
 {
     let mut waiting = order.iter().copied();
@@ -102,10 +121,19 @@ where
         tokio::select! {
             biased;
             reached = trying.next() => match reached {
-                Some((_, Ok(reached))) => return Ok(reached),
+                Some((_, Ok(reached))) => {
+                    // A race can finish more than one handshake in the same
+                    // poll. Close successful losers before dropping the
+                    // remaining in-flight dial futures below.
+                    cancel_ready_dials(&mut trying);
+                    return Ok(reached);
+                }
                 // The client is closing, or trusts nobody at the moment.
                 Some((_, Err(error @ (PeerTransportError::Cancelled
-                    | PeerTransportError::PinsUnavailable)))) => return Err(error),
+                    | PeerTransportError::PinsUnavailable)))) => {
+                    cancel_ready_dials(&mut trying);
+                    return Err(error);
+                }
                 Some((carrier, Err(error))) => {
                     failed.push_back((carrier, error));
                     if trying.is_empty() && waiting.len() == 0 {
@@ -113,7 +141,10 @@ where
                         return Err(all_failed(failed.into_iter().map(named).collect()));
                     }
                 }
-                None => return Err(PeerTransportError::InvalidLimits),
+                None => {
+                    cancel_ready_dials(&mut trying);
+                    return Err(PeerTransportError::InvalidLimits);
+                }
             },
             () = sleep(HEAD_START), if waiting.len() > 0 || !failed.is_empty() => again = true,
         }
@@ -149,83 +180,25 @@ fn all_failed(mut failed: Vec<(PeerCarrier, PeerTransportError)>) -> PeerTranspo
 /// What a client's pool knows of the carriers to each destination.
 pub(super) struct Choices {
     carriers: Vec<PeerCarrier>,
-    /// How many destinations are remembered.
-    most: usize,
-    first_wait: Duration,
-    known: HashMap<PeerKey, Choice>,
-}
-
-struct Choice {
-    /// What connected last.
-    carrier: usize,
-    since: Instant,
-    /// When to try the earlier ones again, and how long to wait after that.
-    again: Instant,
-    wait: Duration,
+    started_at: Instant,
+    selection: CarrierChoices<PeerKey>,
 }
 
 impl Choices {
     pub(super) fn new(dialers: &[Dialer], limits: &PeerTransportLimits) -> Self {
         Self {
             carriers: dialers.iter().map(Dialer::carrier).collect(),
-            most: limits.max_destinations,
-            first_wait: limits.preferred_carrier_retry,
-            known: HashMap::new(),
+            started_at: Instant::now(),
+            selection: CarrierChoices::new(
+                dialers.len(),
+                limits.max_destinations,
+                limits.preferred_carrier_retry,
+            ),
         }
     }
 
-    /// Remember that `carrier` works for `destination`. Answers what was used
-    /// before when that changed.
-    fn note(&mut self, key: &PeerKey, carrier: usize, now: Instant) -> Option<Option<usize>> {
-        if self.carriers.len() < 2 {
-            return None;
-        }
-        let longest = self.first_wait * LONGEST_WAIT;
-        if let Some(choice) = self.known.get_mut(key) {
-            let previous = choice.carrier;
-            if previous == carrier {
-                return None;
-            }
-            // Back on a better one, the wait is kept: should that one fail
-            // soon, the next return to it takes longer.
-            if carrier > previous {
-                choice.wait = if now.duration_since(choice.since) > longest {
-                    self.first_wait
-                } else {
-                    (choice.wait * 2).min(longest)
-                };
-            }
-            choice.carrier = carrier;
-            choice.since = now;
-            choice.again = now + choice.wait;
-            return Some(Some(previous));
-        }
-        if self.known.len() >= self.most {
-            let oldest = self.known.iter().min_by_key(|(_, choice)| choice.since);
-            if let Some(oldest) = oldest.map(|(key, _)| key.clone()) {
-                self.known.remove(&oldest);
-            }
-        }
-        let choice = Choice {
-            carrier,
-            since: now,
-            again: now + self.first_wait,
-            wait: self.first_wait,
-        };
-        self.known.insert(key.clone(), choice);
-        Some(None)
-    }
-
-    fn is_time(&mut self, key: &PeerKey, now: Instant) -> bool {
-        let longest = self.first_wait * LONGEST_WAIT;
-        match self.known.get_mut(key) {
-            Some(choice) if choice.again <= now => {
-                choice.wait = (choice.wait * 2).min(longest);
-                choice.again = now + choice.wait;
-                true
-            }
-            _ => false,
-        }
+    fn elapsed(&self) -> Duration {
+        Instant::now().duration_since(self.started_at)
     }
 }
 
@@ -236,13 +209,15 @@ impl PoolAdapter for Choices {
     type Admission = PeerAdmission;
 
     fn begin_with(&mut self, key: &PeerKey) -> usize {
-        self.known.get(key).map_or(0, |choice| choice.carrier)
+        self.selection.begin_with(key)
     }
 
     fn connected(&mut self, key: &PeerKey, connection: &ClientConnection) {
         let carrier = connection.carrier;
-        let Some(previous) = self.note(key, carrier, Instant::now()) else {
-            return;
+        let previous = match self.selection.connected(key, carrier, self.elapsed()) {
+            CarrierUpdate::Ignored => return,
+            CarrierUpdate::Learned { .. } => None,
+            CarrierUpdate::Changed { previous, .. } => Some(previous),
         };
         tracing::info!(
             peer_node_id = connection.identity.role_id(),
@@ -256,7 +231,7 @@ impl PoolAdapter for Choices {
     /// Without `room` for another connection the time is not used up: the next
     /// one to ask with room tries.
     fn try_better(&mut self, key: &PeerKey, connection: &ClientConnection, room: bool) -> bool {
-        connection.carrier > 0 && room && self.is_time(key, Instant::now())
+        connection.carrier > 0 && self.selection.try_better(key, self.elapsed(), room)
     }
 }
 
@@ -380,83 +355,77 @@ impl PeerConnectionHandle {
 mod tests {
     use super::*;
 
-    const WAIT: Duration = Duration::from_secs(30);
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::Notify;
 
-    fn key(address: std::net::SocketAddr) -> PeerKey {
-        PeerDestination::new(address, "relay.test").into_key(PeerPolicyId::unique())
+    impl CancelLosingDial for usize {
+        fn cancel_losing_dial(self) {}
     }
 
-    fn choices() -> (Choices, PeerKey) {
-        let mut choices = Choices::new(&[], &PeerTransportLimits::default());
-        choices.carriers = vec![PeerCarrier::Http3, PeerCarrier::Http2];
-        choices.first_wait = WAIT;
-        let address = "192.0.2.1:443".parse().expect("address");
-        (choices, key(address))
-    }
+    struct CancelOnDrop(Arc<AtomicBool>);
 
-    /// When the preferred carrier is tried again after `from`, looking each
-    /// second as a busy relay would.
-    fn next_try(choices: &mut Choices, destination: &PeerKey, from: Instant) -> Duration {
-        (0..100_000)
-            .map(Duration::from_secs)
-            .find(|passed| choices.is_time(destination, from + *passed))
-            .expect("tried again")
-    }
-
-    #[test]
-    fn a_preferred_carrier_that_stays_away_is_tried_less_and_less_often() {
-        let (mut choices, destination) = choices();
-        let mut now = Instant::now();
-        assert_eq!(choices.note(&destination, 1, now), Some(None));
-        assert_eq!(choices.begin_with(&destination), 1);
-        for expected in [30, 60, 120, 240, 480, 600, 600] {
-            let waited = next_try(&mut choices, &destination, now);
-            assert_eq!(waited, Duration::from_secs(expected));
-            now += waited;
+    impl Drop for CancelOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
         }
     }
 
-    #[test]
-    fn a_carrier_that_comes_and_goes_does_not_drag_the_calls_with_it() {
-        let (mut choices, destination) = choices();
-        let start = Instant::now();
-        let mut now = start;
-        choices.note(&destination, 0, now);
-        let mut changes = 0;
-        // It fails a second after each return.
-        while now < start + Duration::from_secs(3_600) {
-            now += Duration::from_secs(1);
-            assert_eq!(choices.note(&destination, 1, now), Some(Some(0)));
-            now += next_try(&mut choices, &destination, now);
-            assert_eq!(choices.note(&destination, 0, now), Some(Some(1)));
-            changes += 1;
-        }
-        assert!(changes <= 10, "{changes} returns in an hour");
-
-        // Once it has held for long, a failure counts as the first again.
-        now += WAIT * (LONGEST_WAIT + 1);
-        choices.note(&destination, 1, now);
-        assert_eq!(next_try(&mut choices, &destination, now), WAIT);
+    #[tokio::test(start_paused = true)]
+    async fn the_winning_carrier_cancels_still_running_dials() {
+        let dialers = [Dialer::Quic, Dialer::Quic];
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = cancelled.clone();
+        let reached = first_to_connect(&dialers, &[0, 1], move |carrier| {
+            let flag = flag.clone();
+            async move {
+                if carrier == 0 {
+                    let _guard = CancelOnDrop(flag);
+                    std::future::pending::<Result<usize, PeerTransportError>>().await
+                } else {
+                    Ok(carrier)
+                }
+            }
+        })
+        .await
+        .expect("the second carrier connects");
+        assert_eq!(reached, 1);
+        assert!(cancelled.load(Ordering::SeqCst));
     }
 
-    #[test]
-    fn only_so_many_destinations_are_remembered() {
-        let (mut choices, _) = choices();
-        choices.most = 4;
-        let now = Instant::now();
-        for port in 1..=9_u16 {
-            let address = std::net::SocketAddr::from(([192, 0, 2, 1], port));
-            let destination = key(address);
-            choices.note(&destination, 1, now + Duration::from_secs(u64::from(port)));
-            assert_eq!(choices.begin_with(&destination), 1);
-        }
-        assert_eq!(choices.known.len(), 4);
+    struct Candidate {
+        carrier: usize,
+        cancelled: Arc<[AtomicBool; 2]>,
     }
 
-    #[test]
-    fn the_carrier_that_worked_last_is_tried_first() {
-        assert_eq!(order(3, 0), [0, 1, 2]);
-        assert_eq!(order(3, 2), [2, 0, 1]);
-        assert_eq!(order(1, 0), [0]);
+    impl CancelLosingDial for Candidate {
+        fn cancel_losing_dial(self) {
+            self.cancelled[self.carrier].store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_completed_losing_connection_is_closed_too() {
+        let dialers = [Dialer::Quic, Dialer::Quic];
+        let started = Arc::new(Notify::new());
+        let cancelled = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
+        let gate = started.clone();
+        let flags = cancelled.clone();
+        let reached = first_to_connect(&dialers, &[0, 1], move |carrier| {
+            let gate = gate.clone();
+            let cancelled = flags.clone();
+            async move {
+                if carrier == 0 {
+                    gate.notified().await;
+                } else {
+                    gate.notify_one();
+                }
+                Ok(Candidate { carrier, cancelled })
+            }
+        })
+        .await
+        .expect("the second carrier wins the race");
+        assert_eq!(reached.carrier, 1);
+        assert!(!cancelled[1].load(Ordering::SeqCst));
+        assert!(cancelled[0].load(Ordering::SeqCst));
     }
 }

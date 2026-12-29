@@ -1,9 +1,54 @@
 use std::time::Duration;
 
+#[path = "../../../crates/mesh-transport/src/carrier.rs"]
+mod carrier;
 #[path = "../../../crates/mesh-transport/src/silence.rs"]
 mod silence;
 
+use carrier::{next_carrier_backoff, recovered_carrier_backoff};
 use silence::{Heard, PeerSilence, Unanswered};
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn carrier_retry_backoff_is_capped_and_does_not_shrink() {
+    let current_secs: u64 = kani::any();
+    let initial_secs: u64 = kani::any();
+    let current = Duration::from_secs(current_secs);
+    let initial = Duration::from_secs(initial_secs);
+    let next = next_carrier_backoff(current, initial);
+    let cap = initial.saturating_mul(20);
+
+    assert!(next <= cap);
+    if current >= initial {
+        assert!(next >= initial);
+    }
+    kani::cover!(initial_secs > 0 && next == cap);
+    kani::cover!(initial_secs == 0 && next == Duration::ZERO);
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
+fn recovered_carrier_failure_resets_only_after_the_cap() {
+    let current_secs: u64 = kani::any();
+    let initial_secs: u64 = kani::any();
+    let active_secs: u64 = kani::any();
+    let current = Duration::from_secs(current_secs);
+    let initial = Duration::from_secs(initial_secs);
+    let active_for = Duration::from_secs(active_secs);
+    let cap = initial.saturating_mul(20);
+    let next = recovered_carrier_backoff(current, initial, active_for);
+
+    if active_for > cap {
+        assert_eq!(next, initial);
+    } else {
+        assert!(next <= cap);
+        if current >= initial {
+            assert!(next >= initial);
+        }
+    }
+    kani::cover!(initial_secs > 0 && active_for > cap && next == initial);
+    kani::cover!(initial_secs > 0 && active_for <= cap && current >= initial && next >= initial);
+}
 
 #[kani::proof]
 #[kani::unwind(8)]

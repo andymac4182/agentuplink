@@ -20,7 +20,7 @@ behind it, through the last pending write (MPATH-03). The two 9P adapters use `n
 | [`mesh-cache-distributed`](../crates/mesh-cache-distributed/README.md) | Pluggable cache tiers, optional Redis and fill coordination, adaptive peer reads, verified streaming and bounded background work. |
 | [`mesh-coordination`](../crates/mesh-coordination/README.md) | Renewable fenced leases, shared fill results and expiring holder advertisements. Memory for one process and optional Redis for independent processes. |
 | `mesh-http` | Remove connection-specific headers, collect a bounded body, slice large owned records and reserve stream and connection bytes together. |
-| `mesh-transport` | [Peer connection pool](#peer-connection-pool), listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots, and bounded HTTP/2 and HTTP/3 peer adapters. QUIC credit and HTTP/3 DATA transfers are [optional](#transport-features). |
+| `mesh-transport` | [Peer connection pool](#peer-connection-pool), ordered carrier preference and failback backoff, listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots, and bounded HTTP/2 and HTTP/3 peer adapters. QUIC credit and HTTP/3 DATA transfers are [optional](#transport-features). |
 | `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. Its qualification contract runs named scenarios or suites and emits JSONL evidence. The `quic` feature checks initial receive credit. The `listener` feature reads one non-pipelined loopback HTTP/1.1 response at a time. |
 | `ninep-wire` | Borrowed reads, little-endian fields, qid and counted string encoding. Each product keeps its own error, name and session policy. |
 | `mesh-redis` | RESP2 command size and encoding, decimal fields, short bulk headers and an optional Tokio partial write and flush step. Both callers supply storage. |
@@ -31,6 +31,12 @@ no queue or connection policy. Each consumer owns admission, deadlines,
 server error handling and the decision about whether an operation may
 be repeated. The [client comparison](../tests/redis-transport-contract/race/README.md)
 keeps the two experimental clients and the catalog batcher separate.
+
+[`mesh_transport::carrier`](../crates/mesh-transport/src/carrier.rs) stores
+the last working index from a caller-approved carrier list and bounds
+failback retries. The caller keeps one setup deadline, cancels losing dials,
+and decides whether application work may be retried. Carrier selection never
+replays a request or turns a lost response into proof of non-execution.
 
 ## Cache composition
 
