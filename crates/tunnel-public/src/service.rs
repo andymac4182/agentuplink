@@ -1165,6 +1165,63 @@ mod tests {
         assert!(answer.starts_with(b"HTTP/1.1 200"));
     }
 
+    async fn check_partial_http1_reply(resume: bool) {
+        const ROOM: usize = 8;
+        const REPLY: &[u8] = b"0123456789abcdefghijklmnopqrstuv";
+        let (mut client, server) = tokio::io::duplex(ROOM);
+        let handler = |_: Request<Incoming>| async { Response::new(Body::from(REPLY)) };
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(serve_http(server, handler, stop.clone()));
+
+        let exchange = async {
+            client
+                .write_all(b"GET / HTTP/1.1\r\nhost: x\r\n\r\n")
+                .await
+                .unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(client.read_u8().await.unwrap());
+                assert!(head.len() < 1024);
+            }
+            assert!(head.starts_with(b"HTTP/1.1 200"));
+            let mut seen = vec![client.read_u8().await.unwrap()];
+            let began = tokio::time::Instant::now();
+            stop.cancel();
+
+            // Make room for one more write just before the deadline.
+            tokio::time::sleep(DRAIN - Duration::from_millis(100)).await;
+            assert!(!serving.is_finished());
+            let mut next = [0; ROOM];
+            client.read_exact(&mut next).await.unwrap();
+            seen.extend(next);
+            if resume {
+                client.read_to_end(&mut seen).await.unwrap();
+            }
+            serving.await.unwrap();
+            client.read_to_end(&mut seen).await.unwrap();
+            if resume {
+                assert!(began.elapsed() < DRAIN);
+                assert_eq!(seen, REPLY);
+            } else {
+                assert!(began.elapsed() >= DRAIN);
+                assert_eq!(seen, &REPLY[..1 + 2 * ROOM]);
+            }
+        };
+        tokio::time::timeout(DRAIN + Duration::from_millis(10), exchange)
+            .await
+            .expect("a partial write must not restart the drain period");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http1_partial_reply_resumes_without_replaying_the_prefix() {
+        check_partial_http1_reply(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http1_partial_reply_still_ends_at_the_original_deadline() {
+        check_partial_http1_reply(false).await;
+    }
+
     async fn check_failed_device_upgrade(cancel: bool) {
         use futures_util::FutureExt as _;
 
