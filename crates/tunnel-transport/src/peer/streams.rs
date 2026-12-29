@@ -323,13 +323,13 @@ trait ResetSend {
     fn reset_send(&mut self);
 }
 
-impl ResetSend for wire::ClientTx {
+impl ResetSend for ClientTx {
     fn reset_send(&mut self) {
         self.cancel();
     }
 }
 
-impl ResetSend for wire::ServerTx {
+impl ResetSend for ServerTx {
     fn reset_send(&mut self) {
         self.cancel();
     }

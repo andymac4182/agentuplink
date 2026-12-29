@@ -33,7 +33,7 @@ fn ended() -> PeerTransportError {
 
 fn finish_h2_receive<R>(
     body: &mut Option<R>,
-    budget: &BodyBudget,
+    budget: &Arc<BodyBudget>,
     result: Result<Result<Option<Bytes>, PeerTransportError>, Elapsed>,
 ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
     let bytes = match result {
