@@ -494,7 +494,7 @@ qualification targets.
 
 ## Cache cancellation qualification (#360)
 
-`crates/mesh-transport/tests/cancellation_qualification.rs` composes the
+`crates/mesh-transport/tests/cache_cancellation_qualification.rs` composes the
 authenticated H2 and H3 loopback adapters with
 `mesh_cache_distributed::stream::verify_to_stage`,
 `mesh_cache_distributed::read::get_from_peers`, and `mesh_http::BodyBudget`.
@@ -509,6 +509,21 @@ unpublished, verifies the complete fast response, and promotes only that
 winner's stage. The #343 H2 and H3 integration targets keep their connection
 fixtures private; this test provides one generic carrier wrapper over the same
 public adapters because no importable shared connection fixture is exposed.
+The named `cache_cancellation_qualification` test target is enabled only by
+the `cache-cancellation-qualification` feature. That feature enables both
+carrier adapters and the cache, fixture-support, and temporary-file
+dependencies; the ordinary `mesh-transport` test graph does not include them.
+
+The same loopback connections also run a barrier-controlled flow-control
+witness. The server sends bounded 4 KiB response chunks without the client
+reading the body until the next send is observed pending. The configured
+HTTP/2 stream window is 16 KiB and the HTTP/3 stream window is 32 KiB; the
+completed bytes must reach within one chunk of that window before the send
+blocks. The H2 sender buffer and both carriers' transport connection windows
+stay above their per-stream limits; the H3 connection body budget is 64 KiB.
+The client then drains and drops received chunks, the pending write must
+resume, and the complete response must match. The schedule records the
+blocked send, the start of draining, and the resumed send.
 
 `mesh_test_support::cancellation::{ResourceLedger, CancellationEvidence}`
 keeps the event trace and bounded named snapshots together. The record reports
@@ -518,18 +533,24 @@ barriers reuse #347's replayable ordered schedule. Socket, transport and hedge
 deadlines remain real bounded Tokio deadlines because these adapter APIs do
 not accept the support crate's simulated clock.
 
-Run both carriers with the locked Rust 1.95 toolchain:
+Run both carriers with the pinned Rust toolchain:
 
 ```sh
-cargo +1.95.0 test --locked -p mesh-transport --all-features \
-  --test cancellation_qualification -- --nocapture
+cargo test --locked -p mesh-transport \
+  --features cache-cancellation-qualification \
+  --test cache_cancellation_qualification -- --nocapture
 ```
 
-The test prints one compact `cancellation-evidence` map per carrier repetition.
+The test prints one compact `cancellation-evidence` map and one flow-control
+byte count per carrier repetition.
 This source is based on `0bfff278b66d32baa58415478e16095841a6365f`, which
 contains `d4e28ea88b040402d369c397ff32225f3ab7de77` and
 `d319229e58c85ae7c268b3f79257b36e1c5c6ff6`. It observes clean GET request EOF
 before sending responses, matching the later #343 H3 buffer-reclamation
-fixture correction. Only source formatting and whitespace checks have run so
-far. Cargo tests, Clippy, flow-control saturation qualification and broader
-workspace gates remain pending with the root owner.
+fixture correction. Source formatting, whitespace, locked manifest metadata,
+and default versus opt-in dependency graph checks passed. No Cargo build,
+test, or Clippy command ran. The opt-in test command and required workspace
+checks `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets --locked -- -D warnings`, and
+`cargo test --workspace --locked` remain pending with the root owner. No
+production transport API was widened for the saturation witness.

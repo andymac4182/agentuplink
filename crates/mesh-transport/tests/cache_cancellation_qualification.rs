@@ -50,6 +50,8 @@ const REPETITIONS: usize = 3;
 const OBJECT_BYTES: usize = 16 * 1024;
 const STAGE_PREFIX_BYTES: usize = 4096;
 const TRANSFERRED_BYTES: usize = OBJECT_BYTES / 2;
+const FLOW_CONTROL_CHUNK_BYTES: usize = 4 * 1024;
+const MAX_FLOW_CONTROL_CHUNKS: usize = 64;
 
 type TestResult<T = ()> = Result<T, Box<dyn StdError + Send + Sync>>;
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -140,6 +142,7 @@ trait Carrier: Send + Sync + 'static {
     type Fixture: Send + 'static;
 
     const NAME: &'static str;
+    const FLOW_CONTROL_WINDOW_BYTES: usize;
     fn is_cancelled(error: &str) -> bool;
 
     fn connect<'a>(pki: &'a Pki) -> BoxFuture<'a, Result<Self::Fixture, String>>;
@@ -208,7 +211,7 @@ fn h2_limits() -> mesh_transport::http2::Limits {
         max_header_list_bytes: 16 * 1024,
         stream_window_bytes: 16 * 1024,
         connection_window_bytes: 32 * 1024,
-        max_send_buffer_bytes: 16 * 1024,
+        max_send_buffer_bytes: 32 * 1024,
         max_chunk_bytes: 4 * 1024,
         stream_idle_timeout: CASE_TIMEOUT,
     }
@@ -237,6 +240,7 @@ impl Carrier for Http2 {
     type Fixture = H2Fixture;
 
     const NAME: &'static str = "h2";
+    const FLOW_CONTROL_WINDOW_BYTES: usize = 16 * 1024;
 
     fn is_cancelled(error: &str) -> bool {
         error == "HTTP/2 peer cancelled the stream"
@@ -459,6 +463,7 @@ impl Carrier for Http3 {
     type Fixture = H3Fixture;
 
     const NAME: &'static str = "h3";
+    const FLOW_CONTROL_WINDOW_BYTES: usize = 32 * 1024;
 
     fn is_cancelled(error: &str) -> bool {
         error == "HTTP/3 peer cancelled the stream"
@@ -469,7 +474,7 @@ impl Carrier for Http3 {
             use mesh_transport::http3::{ClientTls, Limits, PeerClient, ServerTls};
             let limits = Limits {
                 stream_body_bytes: 32 * 1024,
-                connection_body_bytes: 32 * 1024,
+                connection_body_bytes: 64 * 1024,
                 streams: 1,
                 chunk_bytes: 4 * 1024,
                 header_bytes: 16 * 1024,
@@ -732,6 +737,159 @@ async fn release_step(participant: FaultParticipant, event: &'static str) -> Res
     tokio::task::spawn_blocking(move || participant.step(event).map_err(display_error))
         .await
         .map_err(display_error)?
+}
+
+async fn qualify_flow_control_saturation<C: Carrier>(
+    client: &C::Client,
+    server: &mut C::Server,
+    ledger: &ResourceLedger,
+    flow_blocked: FaultParticipant,
+    flow_credit: FaultParticipant,
+    flow_resumed: FaultParticipant,
+) -> TestResult<(usize, ResourceSnapshot, ResourceSnapshot)> {
+    let deadline = Instant::now() + CASE_TIMEOUT;
+    let (mut request_send, mut response_recv) =
+        C::open(client, "/flow-control-saturation", deadline)
+            .await
+            .map_err(io::Error::other)?;
+    C::finish_request(&mut request_send, deadline)
+        .await
+        .map_err(io::Error::other)?;
+    drop(request_send);
+
+    let stream_lease = ledger
+        .hold(ResourceKind::Streams, 1)
+        .map_err(io::Error::other)?;
+    let stream = C::accept(server, deadline)
+        .await
+        .map_err(io::Error::other)?;
+    let (mut response_send, mut request_recv) = C::split_server(stream);
+    require_empty_request::<C>(&mut request_recv, deadline)
+        .await
+        .map_err(io::Error::other)?;
+    drop(request_recv);
+    C::send_response(&mut response_send, deadline)
+        .await
+        .map_err(io::Error::other)?;
+
+    let (blocked_tx, blocked_rx) = oneshot::channel();
+    let task_ledger = ledger.clone();
+    let send_task = tokio::spawn(async move {
+        let _task = task_ledger
+            .hold(ResourceKind::Tasks, 1)
+            .expect("flow-control task counter has room");
+        let mut written = 0;
+        for _ in 0..MAX_FLOW_CONTROL_CHUNKS {
+            let chunk = Bytes::from(vec![b'f'; FLOW_CONTROL_CHUNK_BYTES]);
+            let mut write = C::send_chunk(&mut response_send, chunk, deadline);
+            match poll_fn(|context| Poll::Ready(write.as_mut().poll(context))).await {
+                Poll::Ready(Ok(())) => written += FLOW_CONTROL_CHUNK_BYTES,
+                Poll::Ready(Err(error)) => {
+                    return Err(format!(
+                        "{} send failed before flow-control saturation: {error}",
+                        C::NAME
+                    ));
+                }
+                Poll::Pending => {
+                    release_step(flow_blocked, "send_pending").await?;
+                    let _ = blocked_tx.send(written);
+                    timeout_at(deadline, write)
+                        .await
+                        .map_err(display_error)?
+                        .map_err(display_error)?;
+                    written += FLOW_CONTROL_CHUNK_BYTES;
+                    release_step(flow_resumed, "send_resumed").await?;
+                    C::finish_response(&mut response_send, deadline).await?;
+                    return Ok(written);
+                }
+            }
+        }
+        Err(format!(
+            "{} send did not reach flow control within {MAX_FLOW_CONTROL_CHUNKS} chunks",
+            C::NAME
+        ))
+    });
+
+    let status = timeout_at(deadline, C::receive_response(&mut response_recv, deadline))
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+    assert_eq!(status, StatusCode::OK);
+    let bytes_before_block = timeout(CASE_TIMEOUT, blocked_rx)
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+    assert!(
+        bytes_before_block > 0,
+        "{} send blocked before accepting any response bytes",
+        C::NAME
+    );
+    assert!(
+        bytes_before_block <= C::FLOW_CONTROL_WINDOW_BYTES,
+        "{} send crossed its advertised stream window: sent {bytes_before_block}, window {}",
+        C::NAME,
+        C::FLOW_CONTROL_WINDOW_BYTES
+    );
+    assert!(
+        bytes_before_block + FLOW_CONTROL_CHUNK_BYTES >= C::FLOW_CONTROL_WINDOW_BYTES,
+        "{} send stopped more than one chunk below its advertised stream window: sent {bytes_before_block}, window {}",
+        C::NAME,
+        C::FLOW_CONTROL_WINDOW_BYTES
+    );
+    assert!(
+        !send_task.is_finished(),
+        "{} blocked send completed before receive credit was released",
+        C::NAME
+    );
+    let saturated_snapshot = ledger.snapshot();
+    assert_eq!(saturated_snapshot.streams, 1);
+    assert_eq!(saturated_snapshot.tasks, 1);
+
+    let mut bytes_received = 0;
+    let mut credit_participant = Some(flow_credit);
+    loop {
+        let chunk = timeout_at(deadline, C::receive_chunk(&mut response_recv, deadline))
+            .await
+            .map_err(io::Error::other)?
+            .map_err(io::Error::other)?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        assert!(
+            chunk.iter().all(|byte| *byte == b'f'),
+            "{} flow-control response bytes changed",
+            C::NAME
+        );
+        bytes_received += chunk.len();
+        drop(chunk);
+        if let Some(participant) = credit_participant.take() {
+            release_step(participant, "drain_started")
+                .await
+                .map_err(io::Error::other)?;
+        }
+    }
+
+    let bytes_sent = timeout(CASE_TIMEOUT, send_task)
+        .await
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?
+        .map_err(io::Error::other)?;
+    assert_eq!(
+        bytes_sent,
+        bytes_before_block + FLOW_CONTROL_CHUNK_BYTES,
+        "{} did not complete exactly the blocked chunk after receive credit",
+        C::NAME
+    );
+    assert_eq!(bytes_received, bytes_sent);
+    drop(response_recv);
+    drop(stream_lease);
+    let recovered_snapshot = ledger.snapshot();
+    assert!(
+        recovered_snapshot.is_baseline(),
+        "{} retained resources after flow-control recovery: {recovered_snapshot}",
+        C::NAME
+    );
+    Ok((bytes_before_block, saturated_snapshot, recovered_snapshot))
 }
 
 struct Exact(Vec<u8>, Vec<u8>);
@@ -1060,6 +1218,9 @@ async fn run_case<C: Carrier>() -> TestResult {
                 ("spec_slow_stage", "write_blocked"),
                 ("spec_fast_complete", "response_finished"),
                 ("spec_slow_reset", "reset_observed"),
+                ("flow_blocked", "send_pending"),
+                ("flow_credit", "drain_started"),
+                ("flow_resumed", "send_resumed"),
             ],
         )
         .map_err(io::Error::other)?;
@@ -1078,6 +1239,9 @@ async fn run_case<C: Carrier>() -> TestResult {
         let spec_slow_stage = participants.next().expect("speculative stage event");
         let spec_fast_complete = participants.next().expect("speculative winner event");
         let spec_slow_reset = participants.next().expect("speculative loser reset event");
+        let flow_blocked = participants.next().expect("flow-control blocked event");
+        let flow_credit = participants.next().expect("flow-control credit event");
+        let flow_resumed = participants.next().expect("flow-control resumed event");
         let controller = schedule.controller;
 
         let deadline = Instant::now() + CASE_TIMEOUT;
@@ -1718,8 +1882,22 @@ async fn run_case<C: Carrier>() -> TestResult {
         let speculative_final_snapshot = ledger.snapshot();
         assert!(speculative_final_snapshot.is_baseline());
         std::fs::remove_file(speculative_published_path)?;
-        let final_snapshot = ledger.snapshot();
 
+        let (flow_bytes_before_block, flow_saturated_snapshot, flow_recovered_snapshot) =
+            qualify_flow_control_saturation::<C>(
+                &client,
+                C::server(&mut fixture),
+                &ledger,
+                flow_blocked,
+                flow_credit,
+                flow_resumed,
+            )
+            .await?;
+        println!(
+            "flow-control-saturation carrier={} window_bytes={} bytes_before_block={flow_bytes_before_block}",
+            C::NAME,
+            C::FLOW_CONTROL_WINDOW_BYTES
+        );
         let final_snapshot = ledger.snapshot();
         assert!(final_snapshot.is_baseline());
         assert_eq!(
@@ -1770,9 +1948,15 @@ async fn run_case<C: Carrier>() -> TestResult {
             .checkpoint("retained_final", retained_snapshot)
             .map_err(io::Error::other)?;
         evidence
+            .checkpoint("flow_control_saturated", flow_saturated_snapshot)
+            .map_err(io::Error::other)?;
+        evidence
+            .checkpoint("flow_control_recovered", flow_recovered_snapshot)
+            .map_err(io::Error::other)?;
+        evidence
             .checkpoint("final", final_snapshot)
             .map_err(io::Error::other)?;
-        assert_eq!(observed.steps().len(), 14);
+        assert_eq!(observed.steps().len(), 17);
         println!("cancellation-evidence={:?}", evidence.fields().unwrap());
     }
 
