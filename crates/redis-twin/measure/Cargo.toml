@@ -17,6 +17,7 @@ bench = false
 default = ["views"]
 views = []
 cpu = []
+peak-allocation = []
 uplink = ["dep:redis"]
 
 [dependencies]

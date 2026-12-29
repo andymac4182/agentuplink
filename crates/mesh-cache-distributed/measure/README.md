@@ -54,3 +54,101 @@ cargo run --release --locked -- --limits byte-limits.csv
 ```
 
 Limits files must cover exactly the emitted cases and sizes. Missing, extra, malformed and duplicate limits fail the run. Wrong arguments or invalid limits exit with code 1. A measured overrun exits with code 2 and prints the failed metric. `--negative-control` deliberately breaks a real hit ceiling. In allocation mode it introduces one allocation in the first repeat only. In CPU mode it requires zero instructions for the same operation. An unavailable counter, build error or failed workload assertion must also be treated as a failed run.
+
+## Shared mesh allocation scenarios
+
+`mesh-shared-budgets` reuses the allocator window in this standalone
+workspace and the schema-version-1 JSONL `ScenarioRecord` from
+[`mesh-test-support`](../../mesh-test-support/src/qualification.rs). The
+allocator remains in this measurement binary; no product library declares or
+installs a counting allocator. The synthetic scenarios use public APIs and do
+not start a relay or contact Redis:
+
+| Scenario | Complete measured operation | Retained fixture buffer |
+| --- | --- | ---: |
+| `warm_cache_hit_64`, `warm_cache_hit_16384` | Read and verify one value from a prefilled `MemoryStore`, then drop the hit | Payload size |
+| `peer_body_handoff_64`, `peer_body_handoff_16384` | Receive a body frame, hand off its shared charge, validate it, drop the returned bytes and verify both budgets are clear | Input frame size |
+| `coordination_read_published_64` | Read and verify one prepublished value through `InMemoryBackend` | Published payload size |
+
+Cache, budget, backend, and publication setup runs before warmup. The runner
+then warms each case for 256 operations and measures three repeats of 16,384
+complete operations. Verification and per-operation cleanup stay inside each
+measured operation. Report formatting and scenario teardown happen after each
+measurement window. Every JSONL record reports the full offered and completed
+operation counts, revision, toolchain, target environment, fixtures, phase
+times, cleanup, and allocation evidence.
+
+The `evidence` object reports allocations, reallocations, requested bytes,
+signed net live-byte change, peak additional live bytes, retained payload
+bytes, and per-repeat allocation totals. `peak_extra_live_bytes` is the median
+per-repeat high-water increase in outstanding requested heap space above that
+repeat's starting live baseline. `peak_extra_live_bytes_by_repeat` preserves
+each raw peak, so a short-lived allocation in one repeat remains visible even
+when the median is zero. `net_live_delta_bytes_per_operation` is the
+ending-minus-starting live requested bytes divided by operation count.
+`retained_buffer_bytes` names the known payload buffer the fixture keeps
+between windows; it is not the process's total live heap. A temporary
+allocation can therefore increase peak usage while net growth remains zero.
+Peak tracking is enabled only by the opt-in `peak-allocation` feature. The
+existing cache budget command without that feature keeps its prior allocator
+accounting path and CSV behavior.
+
+Run from the repository root with the pinned toolchain. Set the source revision
+and toolchain explicitly so the JSONL records can be matched later:
+
+```sh
+AGENT_UPLINK_REVISION="$(git rev-parse HEAD)" \
+AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)" \
+AGENT_UPLINK_VARIANT=candidate \
+AGENT_UPLINK_MATCH_ID=mesh-allocation-351 \
+cargo +1.95.0 run --release --locked --features peak-allocation \
+  --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml \
+  --target-dir target/mesh-allocation --bin mesh-shared-budgets \
+  > /tmp/mesh-allocation-candidate.jsonl
+```
+
+Use the same command, host, Rust version, release flags, target settings and
+fixture inputs for the baseline. Apply the candidate's measurement-only diff
+to a detached checkout of the unchanged baseline first, so both revisions run
+the same new probe source against their product libraries. Set
+`AGENT_UPLINK_VARIANT=baseline` on that run; keep the same
+`AGENT_UPLINK_MATCH_ID`. The standalone cache and shared API source changes
+must be the only patch applied to the baseline. Compare all five scenario
+names and each allocation evidence field. `AGENT_UPLINK_REVISION` names the
+product revision under measurement, not the commit carrying the probe patch.
+
+The deliberate control is:
+
+```sh
+AGENT_UPLINK_REVISION="$(git rev-parse HEAD)" \
+AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)" \
+AGENT_UPLINK_VARIANT=candidate \
+AGENT_UPLINK_MATCH_ID=mesh-allocation-351-control \
+cargo +1.95.0 run --release --locked --features peak-allocation \
+  --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml \
+  --target-dir target/mesh-allocation --bin mesh-shared-budgets -- \
+  --negative-control > /tmp/mesh-allocation-control.jsonl
+```
+
+It adds one 64-byte allocation after the first repeat's warm-cache operations.
+The command exits successfully only when that row reports the zero-allocation
+limit failure; its net live change remains zero and its peak extra live usage
+is nonzero. The configured allocation ceilings are zero for warm hits, two
+allocations for a peer body handoff, and eight for an in-memory coordination
+read. All cases require zero reallocations and zero net live growth.
+
+Run the focused harness tests with the same feature:
+
+```sh
+cargo +1.95.0 test --locked --features peak-allocation \
+  --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml \
+  --test shared_budgets
+```
+
+The shared probe requires `--features peak-allocation` and reports an explicit
+error for `--features cpu`, because that mode omits heap counters; the existing
+CPU instruction probe still requires macOS and a working `proc_pid_rusage`
+counter. Requested-byte values are reported on all allocation targets.
+Host-specific requested-byte ceilings for the new shared rows still need
+calibration from matched release runs before they can be checked in a target
+limits file.
