@@ -201,6 +201,17 @@ connector for macOS and T3 Code `459857a9`; the relay is in us-east-1. 14 of its
 
 Lines 3, 4, 6, 8, 15, 22 and 25 are open there, as is line 14.
 
+### December 29 deployed smoke
+
+Against `v0.1.0-main.52474551617.8a1dcbc88d0a`, the invitation and passkey
+sign-in, link and connect, two-user machine isolation, and one-time pairing-code
+checks passed using the released macOS connector and T3 Code fork
+`9c005d9c4c`. The 50 MiB upload again exceeded the 120-second step deadline.
+The six-minute harness deadline expired before it reported a conversation
+history result. The run used its own temporary tenant and caused no relay or
+Redis restarts. After removal, the temporary tenant returned 421 and the
+demo relay still reported ready.
+
 ## The released files on a Mac
 
 On 26 December 2026 the connector of `v0.1.0-main.51887027534.fd4de2bdaca8` for
