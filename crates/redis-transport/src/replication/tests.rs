@@ -16,13 +16,13 @@ const REPLCONF: &[u8] =
 const FRESH_PSYNC: &[u8] = b"*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n";
 const SYNC: &[u8] = b"*1\r\n$4\r\nSYNC\r\n";
 
-struct MemoryDial(mpsc::UnboundedSender<DuplexStream>);
+struct MemoryDial(mpsc::UnboundedSender<DuplexStream>, usize);
 
 impl Dial for MemoryDial {
     type Stream = DuplexStream;
 
     async fn dial(&self, _deadline: Instant) -> Result<Self::Stream, Error> {
-        let (client, peer) = duplex(16 * 1024);
+        let (client, peer) = duplex(self.1);
         self.0.send(peer).expect("test peer receiver stays open");
         Ok(client)
     }
@@ -42,10 +42,19 @@ fn factory() -> (
     Factory<Accept, MemoryDial>,
     mpsc::UnboundedReceiver<DuplexStream>,
 ) {
+    factory_with_capacity(16 * 1024)
+}
+
+fn factory_with_capacity(
+    capacity: usize,
+) -> (
+    Factory<Accept, MemoryDial>,
+    mpsc::UnboundedReceiver<DuplexStream>,
+) {
     let (send, receive) = mpsc::unbounded_channel();
     (
         Factory::new(
-            MemoryDial(send),
+            MemoryDial(send, capacity),
             Default::default(),
             Accept,
             ConnectConfig::default(),
@@ -58,6 +67,16 @@ async fn expect_wire(peer: &mut DuplexStream, expected: &[u8]) {
     let mut actual = vec![0; expected.len()];
     peer.read_exact(&mut actual).await.unwrap();
     assert_eq!(actual, expected);
+}
+
+fn ack_wire(offset: u64) -> Vec<u8> {
+    let offset = offset.to_string();
+    format!(
+        "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{}\r\n",
+        offset.len(),
+        offset
+    )
+    .into_bytes()
 }
 
 async fn fresh_psync(peer: &mut DuplexStream, response: &[u8]) {
@@ -120,6 +139,26 @@ fn transfer_transition_table_keeps_bounds_and_only_finishes_snapshots() {
     for (state, event, expected) in cases {
         assert_eq!(transition(state, event), expected);
     }
+}
+
+#[test]
+fn psync_server_offsets_must_fit_redis_signed_long_long() {
+    let maximum = ack::MAX_REPLICATION_OFFSET;
+    let accepted = format!("+FULLRESYNC {} {maximum}", std::str::from_utf8(ID).unwrap());
+    assert!(matches!(
+        parse_psync_response(accepted.as_bytes(), Stage::ReplicationHandshake),
+        Ok(ParsedPsync::Full { offset, .. }) if offset == maximum
+    ));
+
+    let outside = format!(
+        "+FULLRESYNC {} {}",
+        std::str::from_utf8(ID).unwrap(),
+        maximum + 1
+    );
+    assert!(matches!(
+        parse_psync_response(outside.as_bytes(), Stage::ReplicationHandshake),
+        Err(error) if error.kind() == &Kind::Protocol(Violation::Syntax)
+    ));
 }
 
 #[tokio::test]
@@ -225,6 +264,14 @@ async fn psync_continue_is_partial_and_has_no_snapshot_pull() {
         .unwrap();
     assert_eq!(chunk.kind, ReplicationChunkKind::Stream);
     assert_eq!(chunk.bytes, command_stream);
+    let error = session
+        .acknowledge_applied(0, Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        &Kind::Refused("ACK requires a PSYNC response with a known offset base")
+    );
 }
 
 #[tokio::test]
@@ -279,6 +326,31 @@ async fn psync_resume_sends_cursor_and_accepts_psync2_continue_id() {
 }
 
 #[tokio::test]
+async fn resume_cursor_above_signed_offset_range_is_rejected_before_wire_write() {
+    let (factory, mut peers) = factory();
+    let verified = factory
+        .connect(Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    let mut peer = peers.recv().await.unwrap();
+    let error = verified
+        .replicate(
+            ReplicationRequest::Psync(PsyncCursor::Resume {
+                replication_id: ReplicationId::parse(ID).unwrap(),
+                offset: ack::MAX_REPLICATION_OFFSET + 1,
+            }),
+            ReplicationLimits::default(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.sent(), Sent::No);
+    assert_eq!(error.stage(), Stage::Check);
+    let mut byte = [0];
+    assert_eq!(peer.read(&mut byte).await.unwrap(), 0);
+}
+
+#[tokio::test]
 async fn sync_uses_fixed_snapshot_without_replconf_and_skips_bounded_keepalives() {
     let (factory, mut peers) = factory();
     let verified = factory
@@ -325,6 +397,14 @@ async fn sync_uses_fixed_snapshot_without_replconf_and_skips_bounded_keepalives(
         received.extend(chunk.bytes);
     }
     assert_eq!(received, command_stream);
+    let error = session
+        .acknowledge_applied(3, Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        &Kind::Refused("ACK requires a PSYNC response with a known offset base")
+    );
 }
 
 #[tokio::test]
@@ -421,6 +501,196 @@ async fn diskless_delimiter_split_at_read_boundary_preserves_stream_suffix() {
         .unwrap();
     assert_eq!(stream.kind, ReplicationChunkKind::Stream);
     assert_eq!(stream.bytes, command_stream);
+}
+
+#[tokio::test]
+async fn diskless_snapshot_requires_caller_ack_before_stream_and_ack_is_unconfirmed() {
+    let (factory, mut peers) = factory();
+    let verified = factory
+        .connect(Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    let mut peer = peers.recv().await.unwrap();
+    let marker = [b'e'; EOF_MARKER_BYTES];
+    let snapshot = b"opaque-rdb";
+    let command_stream = b"replication bytes";
+    let response = format!(
+        "+FULLRESYNC {} 42\r\n$EOF:{}\r\n",
+        std::str::from_utf8(ID).unwrap(),
+        std::str::from_utf8(&marker).unwrap()
+    );
+    let first_ack = ack_wire(42);
+    let transfer = tokio::spawn(async move {
+        fresh_psync(&mut peer, response.as_bytes()).await;
+        peer.write_all(snapshot).await.unwrap();
+        peer.write_all(&marker).await.unwrap();
+        expect_wire(&mut peer, &first_ack).await;
+        peer.write_all(command_stream).await.unwrap();
+    });
+
+    let mut session = verified
+        .replicate(
+            ReplicationRequest::Psync(PsyncCursor::Fresh),
+            limits(64, 128),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let early = session
+        .acknowledge_applied(42, Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        early.kind(),
+        &Kind::Refused("snapshot must be complete before ACK")
+    );
+
+    let snapshot_chunk = session
+        .pull(Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(snapshot_chunk.kind, ReplicationChunkKind::Snapshot);
+    assert_eq!(snapshot_chunk.bytes, snapshot);
+    assert!(snapshot_chunk.snapshot_complete);
+    assert_eq!(
+        session
+            .acknowledge_applied(42, Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap(),
+        ReplicationAck::SentUnconfirmed { offset: 42 }
+    );
+    transfer.await.unwrap();
+    let stream = session
+        .pull(Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(stream.kind, ReplicationChunkKind::Stream);
+    assert_eq!(stream.bytes, command_stream);
+}
+
+#[tokio::test]
+async fn acknowledgements_cannot_advance_past_delivered_bytes_or_regress() {
+    let (factory, mut peers) = factory();
+    let verified = factory
+        .connect(Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    let mut peer = peers.recv().await.unwrap();
+    let id = ReplicationId::parse(ID).unwrap();
+    let resume = format!(
+        "*3\r\n$5\r\nPSYNC\r\n$40\r\n{}\r\n$2\r\n10\r\n",
+        std::str::from_utf8(ID).unwrap()
+    );
+    let ack_12 = ack_wire(12);
+    let ack_14 = ack_wire(14);
+    let transfer = tokio::spawn(async move {
+        expect_wire(&mut peer, REPLCONF).await;
+        peer.write_all(b"+OK\r\n").await.unwrap();
+        expect_wire(&mut peer, resume.as_bytes()).await;
+        peer.write_all(b"+CONTINUE\r\n").await.unwrap();
+        peer.write_all(b"abcd").await.unwrap();
+        expect_wire(&mut peer, &ack_12).await;
+        expect_wire(&mut peer, &ack_14).await;
+    });
+
+    let mut session = verified
+        .replicate(
+            ReplicationRequest::Psync(PsyncCursor::Resume {
+                replication_id: id,
+                offset: 10,
+            }),
+            limits(2, 32),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        session
+            .pull(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap()
+            .bytes,
+        b"ab"
+    );
+    let ahead = session
+        .acknowledge_applied(13, Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(ahead.sent(), Sent::No);
+    assert_eq!(
+        session
+            .acknowledge_applied(12, Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap(),
+        ReplicationAck::SentUnconfirmed { offset: 12 }
+    );
+    assert_eq!(
+        session
+            .pull(Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap()
+            .bytes,
+        b"cd"
+    );
+    let regression = session
+        .acknowledge_applied(11, Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert_eq!(regression.sent(), Sent::No);
+    assert_eq!(
+        session
+            .acknowledge_applied(14, Instant::now() + Duration::from_secs(2))
+            .await
+            .unwrap(),
+        ReplicationAck::SentUnconfirmed { offset: 14 }
+    );
+    transfer.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelling_partial_ack_write_closes_connection() {
+    let (factory, mut peers) = factory_with_capacity(1);
+    let verified = factory
+        .connect(Instant::now() + Duration::from_secs(2))
+        .await
+        .unwrap();
+    let mut peer = peers.recv().await.unwrap();
+    let id = ReplicationId::parse(ID).unwrap();
+    let resume = format!(
+        "*3\r\n$5\r\nPSYNC\r\n$40\r\n{}\r\n$2\r\n10\r\n",
+        std::str::from_utf8(ID).unwrap()
+    );
+    let transfer = tokio::spawn(async move {
+        expect_wire(&mut peer, REPLCONF).await;
+        peer.write_all(b"+OK\r\n").await.unwrap();
+        expect_wire(&mut peer, resume.as_bytes()).await;
+        peer.write_all(b"+CONTINUE\r\n").await.unwrap();
+        peer
+    });
+    let mut session = verified
+        .replicate(
+            ReplicationRequest::Psync(PsyncCursor::Resume {
+                replication_id: id,
+                offset: 10,
+            }),
+            ReplicationLimits::default(),
+            Instant::now() + Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    let mut peer = transfer.await.unwrap();
+    let mut ack = tokio::spawn(async move {
+        session
+            .acknowledge_applied(10, Instant::now() + Duration::from_secs(30))
+            .await
+    });
+    assert!(timeout(Duration::from_millis(10), &mut ack).await.is_err());
+    ack.abort();
+    let _ = ack.await;
+
+    let mut written = Vec::new();
+    peer.read_to_end(&mut written).await.unwrap();
+    assert_eq!(written, b"*");
 }
 
 #[tokio::test]

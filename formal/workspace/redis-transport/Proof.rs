@@ -608,3 +608,54 @@ fn fixed_snapshot_pull_never_exceeds_either_bound() {
     kani::cover!(amount == 0);
     kani::cover!(amount > 0);
 }
+
+#[kani::proof]
+fn replication_ack_offset_is_history_bounded_and_monotone() {
+    let base: u64 = kani::any();
+    let delivered: u64 = kani::any();
+    let has_last: bool = kani::any();
+    let last_value: u64 = kani::any();
+    let last_sent = has_last.then_some(last_value);
+    let candidate: u64 = kani::any();
+    let allowed = ack::offset_allowed(base, delivered, last_sent, candidate);
+
+    if allowed {
+        assert!(candidate >= base);
+        assert!(candidate <= ack::MAX_REPLICATION_OFFSET);
+        let upper = base.checked_add(delivered).unwrap();
+        assert!(upper <= ack::MAX_REPLICATION_OFFSET);
+        assert!(candidate <= upper);
+        if let Some(previous) = last_sent {
+            assert!(candidate >= previous);
+        }
+    }
+
+    kani::cover!(allowed && candidate == base);
+    kani::cover!(allowed && base.checked_add(delivered) == Some(candidate));
+    kani::cover!(allowed && candidate == ack::MAX_REPLICATION_OFFSET);
+    kani::cover!(!allowed && candidate < base);
+    kani::cover!(!allowed && candidate > ack::MAX_REPLICATION_OFFSET);
+    kani::cover!(!allowed && last_sent.is_some_and(|previous| candidate < previous));
+}
+
+#[kani::proof]
+fn replication_ack_delivery_never_crosses_signed_offset_limit() {
+    let base: u64 = kani::any();
+    let delivered: u64 = kani::any();
+    let additional: u64 = kani::any();
+    let result = ack::delivered_after(base, delivered, additional);
+
+    match result {
+        Some(next) => {
+            assert_eq!(next, delivered.checked_add(additional).unwrap());
+            let upper = base.checked_add(next).unwrap();
+            assert!(upper <= ack::MAX_REPLICATION_OFFSET);
+            kani::cover!(additional == 0);
+            kani::cover!(additional > 0 && upper < ack::MAX_REPLICATION_OFFSET);
+            kani::cover!(upper == ack::MAX_REPLICATION_OFFSET);
+        }
+        None => {
+            kani::cover!(true);
+        }
+    }
+}

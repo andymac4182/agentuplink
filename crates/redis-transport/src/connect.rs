@@ -321,8 +321,10 @@ where
     /// The complete REPLCONF/PSYNC-or-SYNC exchange and any required snapshot
     /// preamble use `deadline` as one absolute deadline. The returned session
     /// is exclusive: it cannot be converted into a shared or leased lane.
-    /// Dropping this future or a cancelled `ReplicationSession::pull` closes
-    /// the socket. No reconnect, command decoding, ACK, or replay is done.
+    /// Dropping this future or cancelling a pull/ACK write closes the socket.
+    /// No reconnect, command decoding, automatic ACK, or replay is done; the
+    /// caller may explicitly ACK applied bytes on a PSYNC session with a known
+    /// offset base.
     pub async fn replicate(
         self,
         request: ReplicationRequest,

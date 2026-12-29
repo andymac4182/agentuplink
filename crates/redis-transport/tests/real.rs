@@ -1128,7 +1128,7 @@ async fn exclusive_resp2_monitor_observes_commands_on_a_separate_socket() {
 #[ignore = "requires redis-server"]
 async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
     use redis_transport::{
-        PsyncCursor, ReplicationChunkKind, ReplicationLimits, ReplicationRequest,
+        PsyncCursor, ReplicationAck, ReplicationChunkKind, ReplicationLimits, ReplicationRequest,
         ReplicationResponse, SnapshotFraming,
     };
 
@@ -1203,6 +1203,62 @@ async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
         assert!(rdb.windows(key.len()).any(|field| field == key));
         if let SnapshotFraming::FixedLength { bytes } = snapshot {
             assert_eq!(rdb.len() as u64, bytes);
+        }
+        if diskless {
+            let boundary = offset.expect("PSYNC full sync offset");
+            let deadline = soon();
+            assert_eq!(
+                session
+                    .acknowledge_applied(boundary, deadline)
+                    .await
+                    .unwrap(),
+                ReplicationAck::SentUnconfirmed
+            );
+            let replicated_key = b"rdb:post-sync";
+            writer
+                .run(
+                    Request::new("SET").arg(replicated_key).arg("incremental"),
+                    deadline,
+                )
+                .await
+                .unwrap();
+
+            let mut resumed = factory
+                .connect(deadline)
+                .await
+                .unwrap()
+                .replicate(
+                    ReplicationRequest::Psync(PsyncCursor::Resume {
+                        replication_id: replication_id.expect("PSYNC history"),
+                        offset: boundary + 1,
+                    }),
+                    limits,
+                    deadline,
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                resumed.response(),
+                ReplicationResponse::Partial { .. }
+            ));
+            let too_early = resumed
+                .acknowledge_applied(boundary + 1, deadline)
+                .await
+                .unwrap_err();
+            assert_eq!(too_early.sent(), Sent::No);
+            for source in [&mut session, &mut resumed] {
+                let mut stream = Vec::new();
+                while !stream
+                    .windows(replicated_key.len())
+                    .any(|field| field == replicated_key)
+                {
+                    let chunk = source.pull(deadline).await.unwrap();
+                    assert_eq!(chunk.kind, ReplicationChunkKind::Stream);
+                    assert!(chunk.bytes.len() <= limits.chunk_bytes);
+                    stream.extend(chunk.bytes);
+                    assert!(stream.len() <= 8192);
+                }
+            }
         }
         drop((session, writer, factory));
         redis.close().unwrap();

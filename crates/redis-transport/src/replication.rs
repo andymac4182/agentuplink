@@ -4,6 +4,7 @@
 //! framing. It leaves RDB and subsequent replication bytes opaque. Shared and
 //! leased lanes continue to refuse these commands.
 
+mod ack;
 mod limits;
 
 #[cfg(test)]
@@ -63,9 +64,11 @@ impl fmt::Debug for ReplicationId {
 pub enum PsyncCursor {
     /// Request a full synchronization with `PSYNC ? -1`.
     Fresh,
-    /// Ask Redis to continue this replication history after `offset`.
+    /// Ask Redis to continue this replication history at the first requested byte, `offset`.
     Resume {
+        /// History identifier accepted by the caller.
         replication_id: ReplicationId,
+        /// Last applied offset; values above `i64::MAX` are refused.
         offset: u64,
     },
 }
@@ -86,6 +89,14 @@ pub enum SnapshotFraming {
     FixedLength { bytes: u64 },
     /// `$EOF:<40-byte marker>\r\n` followed by opaque bytes and that marker.
     DisklessEof,
+}
+
+/// Result of an explicit `REPLCONF ACK` write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplicationAck {
+    /// The command was written and flushed locally. Redis sends no reply, so
+    /// this does not confirm that it processed the offset.
+    SentUnconfirmed { offset: u64 },
 }
 
 /// The fully parsed control response to SYNC or PSYNC.
@@ -152,6 +163,23 @@ enum TransferEvent {
     StreamBytes,
 }
 
+#[derive(Clone, Copy)]
+struct AckProgress {
+    base_offset: u64,
+    delivered_bytes: u64,
+    last_sent_offset: Option<u64>,
+}
+
+impl AckProgress {
+    const fn new(base_offset: u64) -> Self {
+        Self {
+            base_offset,
+            delivered_bytes: 0,
+            last_sent_offset: None,
+        }
+    }
+}
+
 fn transition(state: TransferState, event: TransferEvent) -> Option<TransferState> {
     match (state, event) {
         (TransferState::Fixed { remaining }, TransferEvent::FixedBytes(bytes))
@@ -184,6 +212,7 @@ pub struct ReplicationSession<S, I> {
     identity: I,
     response: ReplicationResponse,
     state: TransferState,
+    ack: Option<AckProgress>,
     snapshot_seen: u64,
     input: Vec<u8>,
     input_at: usize,
@@ -249,6 +278,75 @@ where
             }
             Ok(Err(error)) => Err(error),
             Err(_) => Err(Error::new(Kind::TimedOut, stage, Sent::Answered)),
+        }
+    }
+
+    /// Tell Redis that the caller has applied through `offset` on this PSYNC
+    /// history. ACK has no response, so success means only that the command
+    /// was written and flushed locally. No ACK is sent automatically, and an
+    /// ambiguous or cancelled write retires the connection.
+    ///
+    /// The session must be in its stream phase. `offset` must be at least the
+    /// full-sync or resume base, no greater than that base plus stream bytes
+    /// already returned by [`Self::pull`], and no lower than the last ACK this
+    /// session sent. The range is limited to signed 64-bit Redis offsets.
+    pub async fn acknowledge_applied(
+        &mut self,
+        offset: u64,
+        deadline: Instant,
+    ) -> Result<ReplicationAck, Error> {
+        let stage = Stage::ReplicationStream;
+        if self.state != TransferState::Stream {
+            return Err(Error::unsent(
+                Kind::Refused("snapshot must be complete before ACK"),
+                Stage::ReplicationSnapshot,
+            ));
+        }
+        let Some(progress) = self.ack else {
+            return Err(Error::unsent(
+                Kind::Refused("ACK requires a PSYNC response with a known offset base"),
+                stage,
+            ));
+        };
+        if !ack::offset_allowed(
+            progress.base_offset,
+            progress.delivered_bytes,
+            progress.last_sent_offset,
+            offset,
+        ) {
+            return Err(Error::unsent(
+                Kind::Refused("ACK offset is outside the applied stream range"),
+                stage,
+            ));
+        }
+        if deadline <= Instant::now() {
+            return Err(Error::unsent(Kind::TimedOut, stage));
+        }
+        let Some(mut stream) = self.stream.take() else {
+            return Err(Error::unanswered(Kind::Closed).at(stage));
+        };
+        let offset_text = offset.to_string();
+        let mut sent = Sent::No;
+        let result = timeout_at(
+            deadline,
+            write_command(
+                &mut stream,
+                &[b"REPLCONF", b"ACK", offset_text.as_bytes()],
+                stage,
+                &mut sent,
+            ),
+        )
+        .await;
+        match result {
+            Ok(Ok(())) => {
+                if let Some(progress) = &mut self.ack {
+                    progress.last_sent_offset = Some(offset);
+                }
+                self.stream = Some(stream);
+                Ok(ReplicationAck::SentUnconfirmed { offset })
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(Error::new(Kind::TimedOut, stage, sent)),
         }
     }
 
@@ -387,6 +485,7 @@ where
             let amount = available.min(self.limits.chunk_bytes);
             self.state = transition(self.state, TransferEvent::StreamBytes)
                 .ok_or_else(|| replication_error(Kind::Protocol(Violation::Syntax), stage))?;
+            self.record_stream_bytes(amount, stage)?;
             return Ok(ReplicationChunk {
                 kind: ReplicationChunkKind::Stream,
                 bytes: self.take_input(amount),
@@ -405,11 +504,24 @@ where
         bytes.truncate(read);
         self.state = transition(self.state, TransferEvent::StreamBytes)
             .ok_or_else(|| replication_error(Kind::Protocol(Violation::Syntax), stage))?;
+        self.record_stream_bytes(read, stage)?;
         Ok(ReplicationChunk {
             kind: ReplicationChunkKind::Stream,
             bytes,
             snapshot_complete: false,
         })
+    }
+
+    fn record_stream_bytes(&mut self, amount: usize, stage: Stage) -> Result<(), Error> {
+        if let Some(progress) = &mut self.ack {
+            progress.delivered_bytes = ack::delivered_after(
+                progress.base_offset,
+                progress.delivered_bytes,
+                amount as u64,
+            )
+            .ok_or_else(|| replication_error(Kind::Protocol(Violation::Limit), stage))?;
+        }
+        Ok(())
     }
 
     async fn fill_input(&mut self, stream: &mut S, stage: Stage) -> Result<(), Error> {
@@ -480,6 +592,14 @@ where
             Stage::Check,
         ));
     }
+    if let ReplicationRequest::Psync(PsyncCursor::Resume { offset, .. }) = request
+        && offset > ack::MAX_REPLICATION_OFFSET
+    {
+        return Err(Error::unsent(
+            Kind::Refused("PSYNC offset exceeds Redis's signed offset range"),
+            Stage::Check,
+        ));
+    }
     if deadline <= Instant::now() {
         return Err(Error::unsent(Kind::TimedOut, Stage::Check));
     }
@@ -489,7 +609,7 @@ where
     let mut stage = Stage::ReplicationHandshake;
     let mut sent = Sent::No;
     let result = timeout_at(deadline, async {
-        let (response, state) = match request {
+        let (response, state, ack) = match request {
             ReplicationRequest::Sync => {
                 let line = send_command_line(
                     &mut stream,
@@ -521,9 +641,16 @@ where
                         snapshot: framing,
                     },
                     snapshot,
+                    None,
                 )
             }
             ReplicationRequest::Psync(cursor) => {
+                let ack_base = match cursor {
+                    PsyncCursor::Fresh => None,
+                    // Redis starts the partial transfer at the requested byte.
+                    // The caller can only have applied through its predecessor.
+                    PsyncCursor::Resume { offset, .. } => offset.checked_sub(1),
+                };
                 let line = send_command_line(
                     &mut stream,
                     &[b"REPLCONF", b"capa", b"eof", b"capa", b"psync2"],
@@ -558,6 +685,7 @@ where
                     ParsedPsync::Partial { replication_id } => (
                         ReplicationResponse::Partial { replication_id },
                         TransferState::Stream,
+                        ack_base.map(AckProgress::new),
                     ),
                     ParsedPsync::Full {
                         replication_id,
@@ -577,16 +705,17 @@ where
                                 snapshot: framing,
                             },
                             snapshot,
+                            Some(AckProgress::new(offset)),
                         )
                     }
                 }
             }
         };
-        Ok((response, state))
+        Ok((response, state, ack))
     })
     .await;
 
-    let (response, state) = match result {
+    let (response, state, ack) = match result {
         Ok(Ok(started)) => started,
         Ok(Err(error)) => return Err(error),
         Err(_) => return Err(Error::new(Kind::TimedOut, stage, sent)),
@@ -596,6 +725,7 @@ where
         identity,
         response,
         state,
+        ack,
         snapshot_seen: 0,
         input: Vec::new(),
         input_at: 0,
@@ -616,18 +746,33 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     *stage = command_stage;
+    write_command(stream, fields, *stage, sent).await?;
+    let line = read_line(stream, limits.line_bytes, skip_keepalives, *stage, *sent).await?;
+    *sent = Sent::Answered;
+    Ok(line)
+}
+
+async fn write_command<S>(
+    stream: &mut S,
+    fields: &[&[u8]],
+    stage: Stage,
+    sent: &mut Sent,
+) -> Result<(), Error>
+where
+    S: AsyncWrite + Unpin,
+{
     *sent = Sent::No;
-    let command = encode_command(fields, COMMAND_BYTES).map_err(|error| error.at(*stage))?;
+    let command = encode_command(fields, COMMAND_BYTES).map_err(|error| error.at(stage))?;
     let mut at = 0;
     while at < command.len() {
         let written = stream
             .write(&command[at..])
             .await
-            .map_err(|error| Error::new(broken(&error), *stage, *sent))?;
+            .map_err(|error| Error::new(broken(&error), stage, *sent))?;
         if written == 0 {
             return Err(Error::new(
                 Kind::Io(std::io::ErrorKind::WriteZero),
-                *stage,
+                stage,
                 *sent,
             ));
         }
@@ -637,10 +782,8 @@ where
     stream
         .flush()
         .await
-        .map_err(|error| Error::new(broken(&error), *stage, *sent))?;
-    let line = read_line(stream, limits.line_bytes, skip_keepalives, *stage, *sent).await?;
-    *sent = Sent::Answered;
-    Ok(line)
+        .map_err(|error| Error::new(broken(&error), stage, *sent))?;
+    Ok(())
 }
 
 async fn read_line<S>(
@@ -735,7 +878,11 @@ fn parse_psync_response(line: &[u8], stage: Stage) -> Result<ParsedPsync, Error>
             let Some(id) = words.next().and_then(ReplicationId::parse) else {
                 return Err(replication_error(Kind::Protocol(Violation::Syntax), stage));
             };
-            let Some(offset) = words.next().and_then(parse_decimal) else {
+            let Some(offset) = words
+                .next()
+                .and_then(parse_decimal)
+                .filter(|offset| *offset <= ack::MAX_REPLICATION_OFFSET)
+            else {
                 return Err(replication_error(Kind::Protocol(Violation::Syntax), stage));
             };
             if words.next().is_some() {

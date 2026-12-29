@@ -34,6 +34,9 @@ theorems = [
     "RedisModes.asking_target_iff_one",
     "RedisReplication.accepted_snapshot_progress_is_within_limit",
     "RedisReplication.fixed_pull_respects_remaining_and_request",
+  "RedisReplication.ack_offset_stays_within_the_delivered_history",
+  "RedisReplication.ack_offset_does_not_regress",
+  "RedisReplication.accepted_delivery_stays_within_signed_limit",
 ]
 
 [harnesses]
@@ -60,3 +63,5 @@ asking_requires_exactly_one_target_command = 3
 asking_target_requires_the_ack_and_cannot_be_started_twice = 3
 snapshot_progress_is_bounded_and_overflow_safe = 3
 fixed_snapshot_pull_never_exceeds_either_bound = 2
+replication_ack_offset_is_history_bounded_and_monotone = 6
+replication_ack_delivery_never_crosses_signed_offset_limit = 4

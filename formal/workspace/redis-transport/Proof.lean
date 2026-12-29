@@ -382,4 +382,35 @@ theorem fixed_pull_respects_remaining_and_request
   unfold fixedPull
   exact ⟨Nat.min_le_left _ _, Nat.min_le_right _ _⟩
 
+def ackAllowed (limit base delivered : Nat) (lastSent : Option Nat) (candidate : Nat) : Prop :=
+  base ≤ candidate ∧ candidate ≤ base + delivered ∧ candidate ≤ limit ∧
+    match lastSent with
+    | none => True
+    | some previous => previous ≤ candidate
+
+theorem ack_offset_stays_within_the_delivered_history
+    (limit base delivered : Nat) (lastSent : Option Nat) (candidate : Nat)
+    (h : ackAllowed limit base delivered lastSent candidate) :
+    base ≤ candidate ∧ candidate ≤ base + delivered ∧ candidate ≤ limit := by
+  exact ⟨h.1, h.2.1, h.2.2.1⟩
+
+theorem ack_offset_does_not_regress
+    (limit base delivered previous candidate : Nat)
+    (h : ackAllowed limit base delivered (some previous) candidate) :
+    previous ≤ candidate := by
+  exact h.2.2.2
+
+def deliveredAfter (limit base delivered additional : Nat) : Option Nat :=
+  let next := delivered + additional
+  if base + next ≤ limit then some next else none
+
+theorem accepted_delivery_stays_within_signed_limit
+    (limit base delivered additional next : Nat)
+    (h : deliveredAfter limit base delivered additional = some next) :
+    next = delivered + additional ∧ base + next ≤ limit := by
+  unfold deliveredAfter at h
+  split at h
+  · simp_all
+  · simp_all
+
 end RedisReplication

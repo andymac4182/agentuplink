@@ -54,8 +54,9 @@ pub use pipeline::{
 };
 pub use pubsub::{PubSub, PubSubConfig, PubSubFamily, PubSubFrame, PubSubFrameKind, PubSubMode};
 pub use replication::{
-    PsyncCursor, ReplicationChunk, ReplicationChunkKind, ReplicationId, ReplicationLimits,
-    ReplicationRequest, ReplicationResponse, ReplicationSession, SnapshotFraming,
+    PsyncCursor, ReplicationAck, ReplicationChunk, ReplicationChunkKind, ReplicationId,
+    ReplicationLimits, ReplicationRequest, ReplicationResponse, ReplicationSession,
+    SnapshotFraming,
 };
 pub use reply::{ReplyLimits, Value, Values};
 pub use reply_control::{
