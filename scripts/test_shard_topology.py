@@ -88,6 +88,36 @@ class Topology(unittest.TestCase):
         for status, code in (("incomplete", 3), ("invalid", 2)):
             self.compare(dict(production_pass=False, status=status, reason="MARKER"), code)
 
+    def test_explicit_failures_and_drain_must_agree_with_status(self):
+        for status in ("loopback_control", "incomplete"):
+            for fields in (dict(failures=["MARKER"]), dict(drain={"controls_ok": False}),
+                           dict(failures=["MARKER"], drain={"controls_ok": False})):
+                with self.subTest(status=status, fields=fields):
+                    result = self.compare(dict(capacity(), status=status, **fields), 1)
+                    self.assertEqual(result["capacity_comparison"]["status"], "different")
+            receipt = dict(capacity(), status=status, failures=[], drain={"controls_ok": True})
+            result = self.compare(receipt, 0 if status == "loopback_control" else 3)
+            self.assertEqual(result["capacity_comparison"]["status"], "aligned")
+
+        # The checker can fail an optional audit even when drain controls pass.
+        receipt = dict(capacity(), status="failed", failures=["MARKER"])
+        for ok in (False, True):
+            receipt["drain"] = {"controls_ok": ok}
+            result = self.compare(receipt, 1)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["capacity_comparison"]["status"], "aligned")
+        result = self.compare(dict(receipt, failures=[]), 1)
+        self.assertEqual(result["capacity_comparison"]["status"], "different")
+
+    def test_malformed_verdict_fields_take_precedence_over_missing_evidence(self):
+        for fields in (dict(failures="MARKER"), dict(failures=[False]), dict(failures=None),
+                       dict(drain=[]), dict(drain={"controls_ok": 1}),
+                       dict(drain={"controls_ok": None})):
+            with self.subTest(fields=fields):
+                receipt = dict(capacity(), **fields)
+                del receipt["window"]["exits"]
+                self.compare(receipt, 2)
+
     def test_comparison_detects_individually_consistent_shift_and_changed_boundaries(self):
         self.compare(capacity(start=124500), 1)
         self.compare(capacity(seconds=3), 1)
@@ -290,6 +320,27 @@ class Topology(unittest.TestCase):
         self.compare(receipt, 1, data)
         bucket["aggregate"].update(sessions_min=10, sessions_min_sum=7)
         self.compare(receipt, 1, data)
+
+    def test_recomputed_minimum_requires_the_full_exit_count(self):
+        receipt = capacity()
+        aggregate = receipt["seconds"][1]["aggregate"]
+        for value, code in ((9, 0), (8, 1), (100, 1), (None, 1), (False, 2),
+                            (-1, 2), (2**64, 2), ("MARKER", 2)):
+            with self.subTest(value=value):
+                aggregate["recomputed_sessions_min"] = value
+                self.compare(receipt, code)
+
+    def test_recomputed_minimum_is_null_when_relay_lows_leave_a_gap(self):
+        # A staggered dip can leave the pooled minimum above the sum of lows.
+        data, receipt = example(), capacity()
+        data["live_min"][1] = [2, 3, 2]
+        bucket = receipt["seconds"][1]
+        bucket["relays"][0]["sessions_min"] = bucket["relays"][2]["sessions_min"] = 2
+        bucket["aggregate"].update(sessions_min=8, sessions_min_sum=7)
+        for value in (None, 7, 8, 9):
+            with self.subTest(value=value):
+                bucket["aggregate"]["recomputed_sessions_min"] = value
+                self.compare(receipt, 0 if value is None else 1, data)
 
     def test_one_positive_miss_hidden_by_a_green_shard_preserves_unsuccessful_status(self):
         data, receipt = example(), capacity()
