@@ -86,8 +86,9 @@ pub enum Sent {
     Answered,
 }
 
-/// How far the work had come.
+/// How far the work had come. More stages may be added for new RESP2 modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Stage {
     /// Before anything was tried.
     Check,
