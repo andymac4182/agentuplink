@@ -161,7 +161,7 @@ impl PeerBackend for LoopbackPeers {
                     .read_metadata(request.key, request.metadata, token),
             )
             .await;
-            if !matches!(found, Ok(Ok(Some(_)))) {
+            if Instant::now() >= request.deadline || !matches!(found, Ok(Ok(Some(_)))) {
                 continue;
             }
             let next = reply_bytes.saturating_add(peer.len());

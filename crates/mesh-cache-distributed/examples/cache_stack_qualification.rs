@@ -72,6 +72,7 @@ tokio::task_local! {
 
 const CASE_NAME: &str = "complete-cache-stack";
 const READERS: usize = 100;
+const PEER_TIMEOUT: Duration = Duration::from_secs(2);
 const KEY: &[u8] = b"tenant/example/catalogue/v7";
 const VALUE: &[u8] = b"synthetic immutable catalogue bytes for the full cache stack";
 const VALUE_TTL: Duration = Duration::from_secs(120);
@@ -421,7 +422,7 @@ impl Scenario for CacheStackScenario {
                 "authenticated_peer_read_used_real_socket",
                 outcomes.peer_reads > 0
                     && outcomes.authenticated_peer_reads > 0
-                    && outcomes.peer_server_reads > 0
+                    && outcomes.peer_server_reads == 1
                     && outcomes.peer_server_authentications > 0,
             ),
             ("peer_hit_served_by_peer_tier", outcomes.peer_hit),
@@ -439,11 +440,11 @@ impl Scenario for CacheStackScenario {
             ),
             (
                 "bounded_holder_discovery_found_replica",
-                outcomes.holder_hints > 0,
+                outcomes.holder_hints == 1,
             ),
             (
                 "bounded_holder_discovery_was_invoked",
-                outcomes.holder_queries > 0,
+                outcomes.holder_queries == 1,
             ),
             (
                 "replica_advertisement_path_was_invoked",
@@ -760,7 +761,6 @@ impl CacheStackScenario {
                 .writes
                 .load(Ordering::Acquire);
             let source_peer_stats = Arc::clone(&peer_clients[origin_owner].counters);
-            let holder_matches_before = source_peer_stats.holder_matches.load(Ordering::Acquire);
 
             let replica_token = *tokens
                 .get(&replica_id)
@@ -787,6 +787,15 @@ impl CacheStackScenario {
                 .map_err(|error| error.to_string())?;
             let memory_misses_before = leader_stores.memory.counters.misses.load(Ordering::Acquire);
             let disk_misses_before = leader_stores.disk.counters.misses.load(Ordering::Acquire);
+            // Count only the healthy read. Previous cold misses and later
+            // corrupt-peer traffic cannot stand in for a discovery or hit.
+            let replica_stats = server_stats
+                .get(&replica_id)
+                .ok_or("missing replica counters")?;
+            let auth_before = replica_stats.authenticated.load(Ordering::Acquire);
+            let server_reads_before = replica_stats.reads.load(Ordering::Acquire);
+            let holder_queries_before = source_peer_stats.holder_lookups.load(Ordering::Acquire);
+            let holder_matches_before = source_peer_stats.holder_matches.load(Ordering::Acquire);
             let peer_hits_before = source_peer_stats.hits.load(Ordering::Acquire);
             let peer_reads_before = source_peer_stats.reads.load(Ordering::Acquire);
             let authenticated_before = source_peer_stats
@@ -845,6 +854,18 @@ impl CacheStackScenario {
             };
             let origin_unchanged_after_peer =
                 origin.attempts.load(Ordering::Acquire) == origin_before_peer;
+            let peer_server_authentications = replica_stats
+                .authenticated
+                .load(Ordering::Acquire)
+                .saturating_sub(auth_before);
+            let peer_server_reads = replica_stats
+                .reads
+                .load(Ordering::Acquire)
+                .saturating_sub(server_reads_before);
+            let holder_queries = source_peer_stats
+                .holder_lookups
+                .load(Ordering::Acquire)
+                .saturating_sub(holder_queries_before);
             let holder_hints = source_peer_stats
                 .holder_matches
                 .load(Ordering::Acquire)
@@ -966,14 +987,6 @@ impl CacheStackScenario {
                 && restored_disk
                 && advertisement_present;
 
-            let peer_server_authentications: usize = server_stats
-                .values()
-                .map(|counters| counters.authenticated.load(Ordering::Acquire))
-                .sum();
-            let peer_server_reads: usize = server_stats
-                .values()
-                .map(|counters| counters.reads.load(Ordering::Acquire))
-                .sum();
             let replica_memory_puts = replica_stores.memory.counters.puts.load(Ordering::Acquire);
             let replica_disk_puts = replica_stores.disk.counters.puts.load(Ordering::Acquire);
             let replica_invalidations = replica_stores
@@ -986,7 +999,6 @@ impl CacheStackScenario {
                     .counters
                     .invalidations
                     .load(Ordering::Acquire);
-            let holder_queries = source_peer_stats.holder_lookups.load(Ordering::Acquire);
             let advertisement_calls = source_peer_stats.advertisements.load(Ordering::Acquire);
 
             let large_reference = run_large_reference(&owners).await?;
@@ -1844,7 +1856,7 @@ async fn build_node(
 ) -> Result<NodeRuntime, String> {
     let config = EngineConfig {
         read_timeout: Duration::from_secs(20),
-        peer_timeout: Duration::from_secs(2),
+        peer_timeout: PEER_TIMEOUT,
         replication_factor: 1,
         placement_seed: 0x6373_7461_636b_7631,
         lease_ttl: Duration::from_secs(8),
@@ -1868,7 +1880,9 @@ async fn build_node(
     let engine = engine
         .with_coordinator(CacheCoordinator::new(redis, FILL_NAMESPACE))
         .with_holder_discovery(HolderDiscoveryConfig {
-            timeout: Duration::from_millis(100),
+            // Allow one bounded Redis round trip under load while retaining
+            // half the peer deadline for the authenticated socket read.
+            timeout: PEER_TIMEOUT / 2,
             max_lookups: 4,
             max_candidates: 4,
             max_reply_bytes: 1024,
