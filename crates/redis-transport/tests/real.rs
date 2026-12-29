@@ -968,6 +968,22 @@ async fn exclusive_resp2_monitor_observes_commands_on_a_separate_socket() {
 
 #[tokio::test]
 #[ignore = "requires redis-server"]
+async fn terminal_resp2_commands_acknowledge_and_retire_verified_sockets() {
+    let redis = Redis::launch(&[], None).await;
+    let factory = redis.factory(Login::default());
+    let initial = factory.connect(soon()).await.unwrap();
+    assert_eq!(initial.generation(), 1);
+    initial.reset(soon()).await.unwrap();
+
+    let successor = factory.connect(soon()).await.unwrap();
+    assert_eq!(successor.generation(), 2);
+    successor.quit(soon()).await.unwrap();
+    drop(factory);
+    redis.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
 async fn a_script_is_known_after_the_first_time_and_its_errors_are_redis_s() {
     let server = Redis::launch(&[], None).await;
     let factory = server.factory(Login::default());

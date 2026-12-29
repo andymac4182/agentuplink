@@ -28,7 +28,7 @@ use tokio_rustls::{
 };
 
 use crate::{
-    error::{Error, Kind, Stage, broken},
+    error::{Error, Kind, Sent, Stage, Violation, broken},
     line::Line,
     reply::{ReplyLimits, Value},
     request::{Place, Reply, Request},
@@ -261,6 +261,53 @@ impl<S, I> Verified<S, I> {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin, I> Verified<S, I> {
+    /// Send RESP2 `QUIT` on this exclusive connection and close it.
+    ///
+    /// Success requires Redis to acknowledge with `+OK`. Failure, timeout
+    /// and cancellation also retire the socket. The command is sent once.
+    pub async fn quit(self, deadline: Instant) -> Result<(), Error> {
+        self.end(End::Quit, deadline).await
+    }
+
+    /// Send RESP2 `RESET` on this exclusive connection and close it.
+    ///
+    /// Success requires Redis to acknowledge with `+RESET`. RESET can clear
+    /// authentication and the selected database, so the old verification
+    /// cannot authorize any subsequent use. A new connection must pass its
+    /// factory's login and verification again.
+    pub async fn reset(self, deadline: Instant) -> Result<(), Error> {
+        self.end(End::Reset, deadline).await
+    }
+
+    async fn end(mut self, command: End, deadline: Instant) -> Result<(), Error> {
+        let (verb, status) = match command {
+            End::Quit => ("QUIT", b"OK".as_slice()),
+            End::Reset => ("RESET", b"RESET".as_slice()),
+        };
+        // Only the two fixed terminal commands bypass the usual place check.
+        // This method owns the line until it drops, even if canceled.
+        let reply = self
+            .line
+            .run(Request::new(verb), Place::Refused, deadline, Stage::Reply)
+            .await?;
+        if matches!(reply.value(), Value::Status(actual) if actual == status) {
+            Ok(())
+        } else {
+            Err(Error::new(
+                Kind::Protocol(Violation::Framing),
+                Stage::Reply,
+                Sent::Unknown,
+            ))
+        }
+    }
+}
+
+enum End {
+    Quit,
+    Reset,
 }
 
 impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static, I> Verified<S, I> {

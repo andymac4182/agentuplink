@@ -319,3 +319,66 @@ fn a_url_is_read_whole_or_refused() {
         assert!(!format!("{error:?}").contains("hunter2"), "{url}");
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn terminal_verified_commands_require_their_exact_acknowledgements() {
+    for (reset, response, accepted) in [
+        (false, b"+OK\r\n".as_slice(), true),
+        (true, b"+RESET\r\n".as_slice(), true),
+        (false, b"+RESET\r\n".as_slice(), false),
+        (true, b"+OK\r\n".as_slice(), false),
+    ] {
+        let (factory, mut peers) = factory(Login::default());
+        let server = tokio::spawn(async move {
+            let mut peer = peers.recv().await.unwrap();
+            expect(&mut peer, ID).await;
+            peer.write_all(b"$3\r\none\r\n").await.unwrap();
+            let command = if reset {
+                "*1\r\n$5\r\nRESET\r\n"
+            } else {
+                "*1\r\n$4\r\nQUIT\r\n"
+            };
+            expect(&mut peer, command).await;
+            peer.write_all(response).await.unwrap();
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            peers
+        });
+        let verified = factory.connect(far()).await.unwrap();
+        let result = if reset {
+            verified.reset(far()).await
+        } else {
+            verified.quit(far()).await
+        };
+        if accepted {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(
+                error.kind(),
+                &Kind::Protocol(redis_transport::Violation::Framing)
+            );
+            assert_eq!(error.sent(), Sent::Unknown);
+        }
+        assert!(server.await.unwrap().try_recv().is_err());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn canceling_a_terminal_request_closes_the_original_socket() {
+    let (factory, mut peers) = factory(Login::default());
+    let (arrived, wire_seen) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        expect(&mut peer, ID).await;
+        peer.write_all(b"$3\r\none\r\n").await.unwrap();
+        expect(&mut peer, "*1\r\n$5\r\nRESET\r\n").await;
+        arrived.send(()).unwrap();
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    });
+    let verified = factory.connect(far()).await.unwrap();
+    let terminal = tokio::spawn(verified.reset(far()));
+    wire_seen.await.unwrap();
+    terminal.abort();
+    assert!(terminal.await.unwrap_err().is_cancelled());
+    server.await.unwrap();
+}
