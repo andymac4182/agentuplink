@@ -162,7 +162,20 @@ impl RedisProcess {
             .ok_or_else(|| io::Error::other("Redis fixture is already stopped"))?;
         let started = Instant::now();
         self.stop()?;
+        Ok(RestartObservation {
+            pid_before,
+            pid_after: self.resume()?,
+            outage: started.elapsed(),
+        })
+    }
 
+    /// Start the stopped fixture on its original port and data directory.
+    /// Use this after [`Self::stop`] to exercise requests during an outage.
+    /// Refuse to replace a running child, even if its port is unreachable.
+    pub fn resume(&mut self) -> io::Result<u32> {
+        if self.child.is_some() {
+            return Err(io::Error::other("Redis fixture is already running"));
+        }
         let mut child = spawn(self.address, &self.data_dir, self.append_only)?;
         if let Err(error) = wait_until_ready(&mut child, self.address) {
             let _ = terminate_and_reap(&mut child);
@@ -170,11 +183,7 @@ impl RedisProcess {
         }
         let pid_after = child.id();
         self.child = Some(child);
-        Ok(RestartObservation {
-            pid_before,
-            pid_after,
-            outage: started.elapsed(),
-        })
+        Ok(pid_after)
     }
 
     /// Stop and reap the fixture child. Repeated calls are safe.
@@ -281,4 +290,33 @@ fn terminate_and_reap(child: &mut Child) -> io::Result<()> {
         child.wait()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore = "requires a disposable loopback redis-server on PATH"]
+    fn stop_and_resume_preserve_the_endpoint_and_one_live_child() -> io::Result<()> {
+        let mut redis = RedisProcess::start_ephemeral()?;
+        let address = redis.address();
+        let first = redis.pid().unwrap();
+        assert!(redis.resume().is_err());
+        assert_eq!(redis.pid(), Some(first));
+        redis.stop()?;
+        assert!(redis.pid().is_none());
+        assert!(redis.restart().is_err());
+        assert!(TcpStream::connect_timeout(&address, CONNECT_TIMEOUT).is_err());
+        let second = redis.resume()?;
+        assert_ne!(first, second);
+        assert_eq!(redis.pid(), Some(second));
+        assert_eq!(address, redis.address());
+        let restart = redis.restart()?;
+        assert_eq!(restart.pid_before, second);
+        assert_eq!(redis.pid(), Some(restart.pid_after));
+        assert_ne!(restart.pid_before, restart.pid_after);
+        redis.stop()?;
+        redis.stop()
+    }
 }
