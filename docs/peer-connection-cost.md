@@ -76,3 +76,21 @@ won three throughput comparisons. Median paired throughput change was
 −6.7% and paired CPU time per echo changed by +0.8%. The control ranged
 from 2,636 to 24,470 echoes/s. Repeat on a dedicated host before using
 these figures for a capacity decision.
+
+## Local verification
+
+On macOS arm64 with Rust 1.100.1 and a private Cargo target, the peer
+changes at `a2f68f41` passed `cargo fmt --all -- --check`,
+`cargo clippy --workspace --all-targets --locked -- -D warnings` and
+`cargo test --workspace --locked` (6,510 passed and 416 ignored).
+Clippy started with the proof changes through `0b7920a0`. The test run
+included the later mesh manifest and documentation updates through
+`6220cb94`. Test and development builds used `CARGO_PROFILE_DEV_DEBUG=0`
+and the workspace run disabled incremental compilation.
+
+The standalone Quinn tests passed 349 cases with four ignored. The H3
+library suite passed 271, including the Quinn adapter credit test. Mount-rs
+tested the same pinned Agent Uplink sources with its 0.11.18 Quinn port.
+Its focused HTTP/3, 9P, cluster, remote, service and cache run passed 612
+cases with 49 ignored. These counts exclude hosted checks and later changes
+to main. Linux fleet, cross-host and dedicated throughput runs remain open.

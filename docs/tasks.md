@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T20:59:56+10:00
+Last updated: 2026-12-29T21:19:44+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1837,7 +1837,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 
 | ID | Task | Status | Owner | Acceptance scope and evidence | Completed at |
 | --- | --- | --- | --- | --- | --- |
-| PERF-PEER-COST-01 | Measure idle and active HTTP/3 peer connections and allocate stream and shutdown state on demand. | implemented awaiting verification | Codex | [Matched macOS results](peer-connection-cost.md) at `a2f68f41`. Lower physical footprint across three comparisons. Repeat throughput on a dedicated host, complete workspace checks and verify Linux and cross-host behavior separately. | — |
+| PERF-PEER-COST-01 | Measure idle and active HTTP/3 peer connections and allocate stream and shutdown state on demand. | implemented awaiting verification | Codex | [Matched macOS results](peer-connection-cost.md) at `a2f68f41`. Lower physical footprint across three comparisons. Repeat throughput on a dedicated host and verify Linux and cross-host behavior separately. | — |
 | MESH-COORD-01 | Share fenced leases and expiring holder advertisements. | verified local | Codex | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94`. Memory and Redis each served 100 callers with one fill. Stale owners, conditional removal, expiry, cancellation and lost replies passed. | 2026-12-28T17:05:23+10:00 |
 | MESH-CACHE-01 | Combine cache tiers, adaptive peer reads, verified streaming and optional fill coordination. | verified local | Codex | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94`. Slow and corrupt replicas, loser cancellation, bounded warming, renewal, concurrent reads during maintenance and verified staging passed. The Rust 1.95 consumer and standalone meter passed. | 2026-12-28T17:05:23+10:00 |
 | MESH-LOCAL-01 | Bound local admission and add an optional immutable disk tier. | verified local | Codex | [Local checks](shared-mesh.md#cache-verification) at `b0ec9dfafb94`. Temporary directory tests covered atomic promotion, pins, cancellation, corruption and restart recovery. Concurrent reservations and simulated headroom limits passed. | 2026-12-28T17:05:23+10:00 |
@@ -6359,3 +6359,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-29T21:04:28+10:00 | CRATE-13 | focused proof and guard checks | Five additional child-process, ACP and MCP suites checked 20 theorems, 5 harnesses and 31 covers. Updated four ACP guard locations after moving the proved production rules. All guard anchors resolve. The joined Rust suite still needs a rerun. |
 | 2026-12-29T21:08:46+10:00 | CRATE-13, CRATE-14 | shared mesh checks | Extracted the shared peer silence detector for #341. Eight standalone tests, four Lean theorems and two Kani harnesses with five covers passed. Both carrier loopback matrices still need a joined rerun. Integrated the #347 schedule helper, which passed six scoped Rust tests and strict Clippy on Rust 1.100.1. The runner integration remains pending. |
 | 2026-12-29T21:18:58+10:00 | CRATE-11, CRATE-13, MPATH-07 | focused proofs and workspace observation | Checked both solvers for six mesh crates, dynamic MASQUE offers and handshake slot reservation. Recorded the earlier workspace test timeout and separate proxy deadline. |
+| 2026-12-29T21:19:44+10:00 | PERF-PEER-COST-01 | workspace checks | The implementation at `a2f68f41` passed strict workspace Clippy and the locked workspace test run (6,510 passed, 416 ignored). See [local verification](peer-connection-cost.md#local-verification) for the integration revisions and remaining measurements. |
