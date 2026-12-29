@@ -1104,7 +1104,12 @@ impl AsyncWrite for GatedStage {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         if this.written >= this.block_after {
-            this.enter_barrier();
+            if !this.blocked {
+                // A Tokio file can accept a write before its background I/O
+                // completes. Observe the private prefix only after it is flushed.
+                std::task::ready!(Pin::new(&mut this.stage).poll_flush(context))?;
+                this.enter_barrier();
+            }
             return Poll::Pending;
         }
         let allowed = (this.block_after - this.written).min(bytes.len());

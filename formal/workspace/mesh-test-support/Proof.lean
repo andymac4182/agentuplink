@@ -24,3 +24,26 @@ theorem an_incomplete_first_command_is_not_parsed (inputBytes : Nat)
   simp [parsePrefixModel, h]
 
 end MeshTestSupport
+
+namespace CancellationResourceLedger
+
+def reserve (maximum current added : Nat) : Option Nat :=
+  if current + added ≤ maximum then some (current + added) else none
+
+theorem releasing_two_admitted_leases_preserves_the_other_count
+    (maximum first second total : Nat)
+    (admitted : reserve maximum first second = some total) :
+    total - first = second ∧ total - first - second = 0 := by
+  unfold reserve at admitted
+  split at admitted
+  · simp at admitted
+    subst total
+    simp
+  · simp at admitted
+
+theorem overflow_refuses_the_second_reservation
+    (maximum first second : Nat) (overflow : maximum < first + second) :
+    reserve maximum first second = none := by
+  simp [reserve, Nat.not_le_of_lt overflow]
+
+end CancellationResourceLedger

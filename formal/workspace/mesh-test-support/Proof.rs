@@ -30,3 +30,41 @@ fn resp_parser_consumes_only_the_first_pipeline_command() {
     kani::cover!(consumed == FIRST.len());
     kani::cover!(!pipeline[consumed..total].is_empty());
 }
+
+#[path = "../../../crates/mesh-test-support/src/cancellation.rs"]
+mod cancellation;
+#[path = "../../../crates/mesh-test-support/src/fault_schedule.rs"]
+mod fault_schedule;
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn resource_leases_conserve_independent_counts_and_refuse_overflow() {
+    use cancellation::{ResourceKind, ResourceLedger};
+
+    let first: usize = kani::any();
+    let second: usize = kani::any();
+    let task_count: usize = kani::any();
+    let ledger = ResourceLedger::default();
+    let first_lease = ledger.hold(ResourceKind::BodyBytes, first).unwrap();
+    let tasks = ledger.hold(ResourceKind::Tasks, task_count).unwrap();
+    match first.checked_add(second) {
+        Some(total) => {
+            let second_lease = ledger.hold(ResourceKind::BodyBytes, second).unwrap();
+            assert_eq!(ledger.snapshot().body_bytes, total);
+            drop(first_lease);
+            assert_eq!(ledger.snapshot().body_bytes, second);
+            drop(second_lease);
+            kani::cover!(first != 0 && second != 0 && task_count != 0);
+        }
+        None => {
+            assert!(ledger.hold(ResourceKind::BodyBytes, second).is_err());
+            assert_eq!(ledger.snapshot().body_bytes, first);
+            drop(first_lease);
+            kani::cover!(true);
+        }
+    }
+    assert_eq!(ledger.snapshot().body_bytes, 0);
+    assert_eq!(ledger.snapshot().tasks, task_count);
+    drop(tasks);
+    assert!(ledger.snapshot().is_baseline());
+}

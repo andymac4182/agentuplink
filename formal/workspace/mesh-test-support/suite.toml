@@ -1,9 +1,12 @@
 theorems = [
   "MeshTestSupport.a_complete_first_command_does_not_consume_the_suffix",
   "MeshTestSupport.an_incomplete_first_command_is_not_parsed",
+  "CancellationResourceLedger.releasing_two_admitted_leases_preserves_the_other_count",
+  "CancellationResourceLedger.overflow_refuses_the_second_reservation",
 ]
 source_check = false
 
 [harnesses]
 resp_parser_rejects_one_byte_short_prefix = 1
 resp_parser_consumes_only_the_first_pipeline_command = 2
+resource_leases_conserve_independent_counts_and_refuse_overflow = 2

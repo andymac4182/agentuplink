@@ -1,7 +1,7 @@
 # `mesh-test-support` initial formal coverage
 
-This suite checks that the production RESP command parser consumes one
-complete command prefix while leaving a following pipelined command unread.
+This suite checks one-command consumption by the RESP parser and
+resource-lease accounting in the cancellation fixture.
 
 ## Properties and correspondence
 
@@ -21,11 +21,19 @@ fixed wire fixture.
 
 The complete pipeline fixture is 34 bytes; the parser runs with unwind 40.
 Only the 19-byte incomplete prefix and complete 34-byte pipeline are covered.
-Other incomplete prefix lengths, payload bytes, command count, RESP grammar
-variations, malformed input, and arbitrary pipelines are not covered. No
-other test-support helpers are included.
+The RESP proof is limited to the fixed input above.
+
+The cancellation harness imports `cancellation.rs` and exercises the actual
+ledger with three symbolic machine-width charges. Two body-byte leases add to
+one counter, and dropping the first leaves the second charged. Overflow
+leaves the first charge intact. An independent task charge survives both
+paths and the final drop restores the whole ledger. The harness reaches both
+the admitted and rejected paths. The Lean model proves admission against an
+explicit maximum and conservation on release for one counter. The
+executable proof uses sequential operations with an unwind bound of eight.
+The concurrent loopback fixture exercises real task and stream lifecycles.
 
 ## Local evidence
 
-Lean 4.22.0 compiled both listed theorems. Kani 0.69.0 / CBMC 6.11.0
-completed both listed harnesses and reached all three cover sites.
+Lean 4.22.0 checked four named theorems. Kani 0.69.0 / CBMC 6.11.0
+verified three harnesses and reached all five cover sites.
