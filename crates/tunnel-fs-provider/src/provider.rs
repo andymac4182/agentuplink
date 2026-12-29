@@ -303,24 +303,33 @@ impl<A: Authority> Provider<A> {
         // grant.
         let live = self.authority.current();
         self.stats.grant_rechecks += 1;
-        if live.revision != self.admitted_revision {
-            self.stats.revision_closures += 1;
-            self.close();
-            return vec![Outbound::Close(SessionErrorCode::CapabilitiesChanged)];
-        }
-        if !live.fresh {
-            self.stats.freshness_closures += 1;
-            self.close();
-            return vec![Outbound::Close(SessionErrorCode::AuthExpired)];
-        }
-        for primitive in queued.accepted.primitives.iter() {
-            if !primitive.is_permitted(live.grant, self.features) {
+        let decision =
+            crate::authority::recheck_authorization(self.admitted_revision, live, |grant| {
+                queued
+                    .accepted
+                    .primitives
+                    .iter()
+                    .all(|primitive| primitive.is_permitted(grant, self.features))
+            });
+        match decision {
+            crate::authority::RecheckDecision::RevisionChanged => {
+                self.stats.revision_closures += 1;
+                self.close();
+                return vec![Outbound::Close(SessionErrorCode::CapabilitiesChanged)];
+            }
+            crate::authority::RecheckDecision::Expired => {
+                self.stats.freshness_closures += 1;
+                self.close();
+                return vec![Outbound::Close(SessionErrorCode::AuthExpired)];
+            }
+            crate::authority::RecheckDecision::GrantDenied => {
                 // Narrowed inside one revision.  Belt and braces beside the
                 // revision check above, and the cheaper of the two to be wrong
                 // about: it refuses one request rather than the session.
                 self.stats.grant_refusals += 1;
                 return self.fail_queued(&queued, FsError::NotPermitted);
             }
+            crate::authority::RecheckDecision::Dispatch => {}
         }
 
         match self.perform(&queued, live.grant) {

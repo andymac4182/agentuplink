@@ -1,0 +1,14 @@
+theorems = [
+    "FsCore.permit_has_nonempty_grant",
+    "FsCore.permit_requires_each_named_capability",
+    "FsCore.grant_strengthening_preserves_permission",
+    "FsCore.operation_advertisement_requires_each_primitive",
+    "FsCore.successful_reduction_never_raises",
+    "FsCore.raised_limit_is_rejected",
+]
+
+[harnesses]
+primitive_authorization_matches_its_requirements = 3
+read_only_tracks_mutating_capabilities = 3
+operation_advertisement_requires_all_primitives = 3
+limit_reduction_never_raises = 3

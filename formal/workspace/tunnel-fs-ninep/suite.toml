@@ -1,0 +1,10 @@
+theorems = [
+    "FsNineP.read_only_truncation_is_refused",
+    "FsNineP.directory_mutation_is_refused",
+    "FsNineP.invalid_access_mode_is_refused",
+    "FsNineP.valid_setattr_mask_has_exact_primitive_classes",
+]
+
+[harnesses]
+open_flags_refuse_unsupported_combinations = 4
+setattr_mask_is_decomposed_without_unsupported_fields = 5

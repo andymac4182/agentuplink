@@ -47,6 +47,46 @@ pub trait Authority {
     fn current(&self) -> Authorization;
 }
 
+/// The result of rechecking a queued request against the current authority.
+///
+/// Revision changes close the session before freshness or primitive checks;
+/// stale snapshots close it before a grant refusal. Keeping that order in one
+/// pure decision makes the post-queue authorization boundary independently
+/// checkable without moving catalog or clock policy into this crate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RecheckDecision {
+    /// The request may reach the host under the live grant.
+    Dispatch,
+    /// The live grant no longer permits one of the admitted primitives.
+    GrantDenied,
+    /// The admitted grant revision changed; close the session.
+    RevisionChanged,
+    /// The authorization snapshot expired; close the session.
+    Expired,
+}
+
+/// Recheck revision, freshness and the admitted primitives in contract order.
+///
+/// The closure stays unevaluated until both session-closing checks pass. It is
+/// given the live grant so the dispatcher cannot accidentally authorize from
+/// the grant captured when the request entered the queue.
+pub(crate) fn recheck_authorization(
+    admitted_revision: u64,
+    live: Authorization,
+    primitives_permitted: impl FnOnce(CapabilitySet) -> bool,
+) -> RecheckDecision {
+    if live.revision != admitted_revision {
+        return RecheckDecision::RevisionChanged;
+    }
+    if !live.fresh {
+        return RecheckDecision::Expired;
+    }
+    if !primitives_permitted(live.grant) {
+        return RecheckDecision::GrantDenied;
+    }
+    RecheckDecision::Dispatch
+}
+
 /// Payload-free counters, for a harness gate to assert against.
 ///
 /// Every field counts events, so nothing here can carry a path, a name or a

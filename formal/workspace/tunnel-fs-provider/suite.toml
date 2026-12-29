@@ -1,0 +1,8 @@
+theorems = [
+    "FsProvider.revision_change_has_highest_precedence",
+    "FsProvider.expiry_precedes_primitive_refusal",
+    "FsProvider.dispatch_requires_all_rechecks",
+]
+
+[harnesses]
+authorization_recheck_preserves_precedence_and_laziness = 4

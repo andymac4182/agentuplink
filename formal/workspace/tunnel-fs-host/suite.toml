@@ -1,0 +1,8 @@
+theorems = [
+    "FsHost.hard_link_refusal_has_all_four_conditions",
+    "FsHost.advertised_hard_links_bypass_refusal",
+    "FsHost.non_size_change_is_unaffected",
+]
+
+[harnesses]
+hard_link_rule_matches_identity_and_primitive = 4
