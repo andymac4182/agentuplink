@@ -115,15 +115,24 @@ agree with the report.
 * `aggregate.sessions_min_sum` must equal the sum of the three relay
   minima for that second. For example, lows of 2, 3 and 2 require a sum
   of 7 even if the pooled minimum was 8.
-* `aggregate.recomputed_sessions_min` must equal that sum when the sum
-  reaches `window.exits`. Otherwise it must be `null`. With nine exits,
-  lows of 3, 3 and 3 require 9. Lows of 2, 3 and 2 require `null` even
-  when the pooled minimum was 8.
+* `aggregate.recomputed_sessions_min` can be numeric only when the sum of
+  the relay lows equals the highest possible aggregate minimum. The number
+  must equal that unique value. With nine fixed exits, lows of 0, 3 and 3
+  determine 6 because both other relays stayed at their limits. This
+  matches the failed report and preserves its failure. Lows of 2, 3 and 2
+  allow either 7 or 8, so the derived field must be `null` in both cases.
 * `failures` must be an array of strings. A nonempty array requires
   `failed`, and an empty array contradicts `failed`. The preflight
   never prints the failure messages.
 * `drain.controls_ok` must be a boolean. A false value requires `failed`.
   A true value can accompany `failed` if a separate audit failed.
+
+The checker at `bf2be319` reports the unique minimum even when one relay
+dips. Earlier schema 1 reports used `null` whenever the relay lows summed
+to less than `window.exits`. Schema 1 has no checker revision field, so
+the comparison accepts that older representation below full occupancy.
+At full occupancy both versions require the exit count if the field is
+present.
 
 Counts are unsigned 64-bit integers. Except for `recomputed_sessions_min`,
 an explicit `null` count is incomplete. Booleans and fractional values are
@@ -136,7 +145,9 @@ exits, run
 ```sh
 python3 -I -B scripts/test_shard_topology.py \
   Topology.test_explicit_failures_and_drain_must_agree_with_status \
-  Topology.test_recomputed_minimum_requires_the_full_exit_count \
+  Topology.test_recomputed_minimum_at_full_occupancy \
+  Topology.test_single_dip_preserves_failed_reports_from_both_checkers \
+  Topology.test_ten_exits_with_one_spare_have_a_unique_pooled_minimum \
   Topology.test_recomputed_minimum_is_null_when_relay_lows_leave_a_gap \
   Topology.test_seven_impossible_report_edits \
   Topology.test_fixed_two_sample_bounds_against_all_small_observations

@@ -228,14 +228,18 @@ def compare(data, receipt):
         floor = sum(lows)
         if "sessions_min_sum" in aggregate and aggregate["sessions_min_sum"] != floor:
             raise Inconsistent(f"second {i}: sessions_min_sum differs from host minima")
-        if "recomputed_sessions_min" in aggregate:
-            expected = floor if floor == window["exits"] else None
-            if aggregate["recomputed_sessions_min"] != expected:
-                raise Inconsistent(f"second {i}: recomputed_sessions_min contradicts exit count")
         if aggregate["sessions_min"] < floor:
             raise Inconsistent(f"second {i}: aggregate below declared history minima")
-        if aggregate["sessions_min"] > pooled_ceiling(lows, limits):
+        ceiling = pooled_ceiling(lows, limits)
+        if aggregate["sessions_min"] > ceiling:
             raise Inconsistent(f"second {i}: aggregate impossible for two fixed samples")
+        if "recomputed_sessions_min" in aggregate:
+            derived = aggregate["recomputed_sessions_min"]
+            expected = floor if floor == ceiling else None
+            # Earlier schema 1 checkers left this null below full occupancy.
+            legacy_null = derived is None and floor < window["exits"]
+            if derived != expected and not legacy_null:
+                raise Inconsistent(f"second {i}: recomputed_sessions_min conflicts with samples")
 
 
 def check(data, seconds, max_skew_ms, *, shape=None):

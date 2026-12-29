@@ -321,7 +321,7 @@ class Topology(unittest.TestCase):
         bucket["aggregate"].update(sessions_min=10, sessions_min_sum=7)
         self.compare(receipt, 1, data)
 
-    def test_recomputed_minimum_requires_the_full_exit_count(self):
+    def test_recomputed_minimum_at_full_occupancy(self):
         receipt = capacity()
         aggregate = receipt["seconds"][1]["aggregate"]
         for value, code in ((9, 0), (8, 1), (100, 1), (None, 1), (False, 2),
@@ -330,16 +330,46 @@ class Topology(unittest.TestCase):
                 aggregate["recomputed_sessions_min"] = value
                 self.compare(receipt, code)
 
+    def test_single_dip_preserves_failed_reports_from_both_checkers(self):
+        for lows in ([0, 3, 3], [3, 2, 3], [3, 3, 1]):
+            data, receipt = example(), capacity()
+            receipt.update(status="failed", failures=["MARKER"], drain={"controls_ok": False})
+            receipt["window"]["target_exits_per_host"] = 3
+            data["live_min"][1] = lows
+            bucket = receipt["seconds"][1]
+            for row, low in zip(bucket["relays"], lows):
+                row["sessions_min"] = low
+            floor = sum(lows)
+            bucket["aggregate"].update(sessions_min=floor, sessions_min_sum=floor)
+            # Both a genuine failure and a disagreement exit 1. Check the verdict too.
+            for value in (floor, None, floor - 1, floor + 1):
+                with self.subTest(lows=lows, value=value):
+                    bucket["aggregate"]["recomputed_sessions_min"] = value
+                    result = self.compare(receipt, 1, data)
+                    matches = value in (floor, None)
+                    self.assertEqual(result["status"], "failed" if matches else "inconsistent")
+                    self.assertEqual(result["capacity_comparison"]["status"],
+                                     "aligned" if matches else "different")
+
+    def test_ten_exits_with_one_spare_have_a_unique_pooled_minimum(self):
+        # Only relay zero has room above its low. The other two stay at three.
+        receipt = capacity()
+        receipt["window"].update(exits=10, target_exits_per_host=3)
+        for value, code in ((9, 0), (None, 0), (8, 1), (10, 1), (True, 2)):
+            with self.subTest(value=value):
+                receipt["seconds"][1]["aggregate"]["recomputed_sessions_min"] = value
+                self.compare(receipt, code)
+
     def test_recomputed_minimum_is_null_when_relay_lows_leave_a_gap(self):
         # A staggered dip can leave the pooled minimum above the sum of lows.
         data, receipt = example(), capacity()
         data["live_min"][1] = [2, 3, 2]
         bucket = receipt["seconds"][1]
         bucket["relays"][0]["sessions_min"] = bucket["relays"][2]["sessions_min"] = 2
-        bucket["aggregate"].update(sessions_min=8, sessions_min_sum=7)
-        for value in (None, 7, 8, 9):
-            with self.subTest(value=value):
-                bucket["aggregate"]["recomputed_sessions_min"] = value
+        for pooled, value in product((7, 8), (None, 7, 8, 9)):
+            with self.subTest(pooled=pooled, value=value):
+                bucket["aggregate"].update(sessions_min=pooled, sessions_min_sum=7,
+                                           recomputed_sessions_min=value)
                 self.compare(receipt, 0 if value is None else 1, data)
 
     def test_one_positive_miss_hidden_by_a_green_shard_preserves_unsuccessful_status(self):
