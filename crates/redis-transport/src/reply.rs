@@ -6,14 +6,14 @@
 
 use crate::error::{ErrorLine, Violation};
 
+mod allowance;
+pub(crate) use allowance::LEAST;
+
 #[cfg(test)]
 mod budget;
 
 /// Deepest nesting the scanner can follow.
 const DEPTH: usize = 32;
-
-/// The least a value takes: a marker and a line end.
-pub(crate) const LEAST: usize = 3;
 
 /// What one answer may have, a pipeline's answers taken together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -358,11 +358,7 @@ impl Scanner {
     /// Check the declared items against the bytes left after this piece's
     /// prefix and any mandatory trailer. Charge bytes only as they arrive.
     fn fits(&self, count: u64, size: usize, overhead: usize) -> Result<usize, Violation> {
-        let left = self.bytes.checked_sub(overhead).ok_or(Violation::Limit)?;
-        usize::try_from(count)
-            .ok()
-            .filter(|count| count.checked_mul(size).is_some_and(|size| size <= left))
-            .ok_or(Violation::Limit)
+        allowance::declared_items(self.bytes, count, size, overhead).ok_or(Violation::Limit)
     }
 
     /// One value more is whole.  Says whether that ends the answer.
@@ -380,13 +376,8 @@ impl Scanner {
     fn whole(&mut self, at: usize, owed: usize) -> Result<Scan, Violation> {
         self.state = State::Marker;
         self.bytes = self.bytes.checked_sub(at).ok_or(Violation::Limit)?;
-        // Each later top-level reply needs one slot and at least "+\r\n".
-        // Compare by division so even a large reply count cannot wrap.
-        if owed > 1 {
-            let later = owed - 1;
-            if later > self.bytes / LEAST || later > self.values {
-                return Err(Violation::Limit);
-            }
+        if !allowance::fits_later_replies(owed, self.bytes, self.values) {
+            return Err(Violation::Limit);
         }
         Ok(Scan::Whole(at))
     }

@@ -1,0 +1,8 @@
+theorems = [
+    "HostRequestRetention.next_request_determines_the_eviction_group",
+    "HostRequestRetention.one_behind_eviction_stays_with_sender",
+    "HostRequestRetention.a_smaller_network_keeps_its_own_requests",
+]
+
+[harnesses]
+pending_eviction_counts_the_incoming_request = 4

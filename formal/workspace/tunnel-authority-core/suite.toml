@@ -1,0 +1,8 @@
+theorems = [
+    "RecoveryVersion.an_existing_anchor_advances_strictly",
+    "RecoveryVersion.the_same_version_conflicts",
+    "RecoveryVersion.an_advancing_chain_cannot_accept_its_oldest_version",
+]
+
+[harnesses]
+anchored_recovery_accepts_only_a_strictly_newer_version = 4

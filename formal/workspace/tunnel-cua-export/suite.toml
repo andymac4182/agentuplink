@@ -1,0 +1,8 @@
+theorems = [
+    "CuaVerdict.dispatch_requires_working",
+    "CuaVerdict.dispatch_requires_running",
+    "CuaVerdict.lifecycle_alone_cannot_permit_dispatch",
+]
+
+[harnesses]
+only_a_working_verdict_permits_dispatch_and_carries_evidence = 4
