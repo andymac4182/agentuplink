@@ -264,7 +264,7 @@ class CaseIsolation(unittest.TestCase):
         # Both binaries can answer every name in the short Twin live trial.
         live = trial.CONTRACT_LIVE | trial.fixture("server::disposable", audit.LIVE_FIXTURE)
         if transport:
-            live |= {"acl::info", "setup::roles"}
+            live |= trial.TRANSPORT_LIVE
         other = trial.SCRIPTED_TRANSPORT if transport else {"runtime::excluded_verbs"}
         return ["".join(f"{name}: test\n" for name in sorted(items))
                 for items in (live | trial.SCRIPTED | other, live)]
@@ -274,14 +274,16 @@ class CaseIsolation(unittest.TestCase):
         transport = self.artifact(features=("transport", "upstream"))
         answers = []
         for entry, client in ((twin, False), (transport, True)):
-            names = trial.CONTRACT_LIVE | ({"acl::info", "setup::roles"} if client else set())
+            names = trial.CONTRACT_LIVE | (trial.TRANSPORT_LIVE if client else set())
             answers.extend([json.dumps(entry), *self.contract_listing(client), *map(self.ok, sorted(names))])
         with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=answers) as run:
             trial.contracts("live")
         cases = [call.args[0][-1] for call in run.call_args_list if "--exact" in call.args[0]]
-        self.assertEqual(len(cases), 22)
-        self.assertEqual(set(cases[:10]), trial.CONTRACT_LIVE)
-        self.assertEqual(set(cases[10:]), trial.CONTRACT_LIVE | {"acl::info", "setup::roles"})
+        shared_count = len(trial.CONTRACT_LIVE)
+        self.assertEqual(len(cases), 2 * shared_count + len(trial.TRANSPORT_LIVE))
+        self.assertEqual(set(cases[:shared_count]), trial.CONTRACT_LIVE)
+        self.assertEqual(set(cases[shared_count:]), trial.CONTRACT_LIVE | trial.TRANSPORT_LIVE)
+        self.assertFalse(set(cases[:shared_count]) & trial.TRANSPORT_LIVE)
 
         # Even a complete set of matching live names cannot establish identity.
         for entry, listing, reason in [
