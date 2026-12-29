@@ -761,6 +761,11 @@ impl ClientConnection {
             progress.set_stage(PeerTransportOpenStage::StreamPermitCheckout);
         }
         let permit = self.acquire_stream_permit_until(permit_deadline).await?;
+        // Waiting for a stream place must not carry the old pin into dispatch.
+        self.pin_provider
+            .snapshot()
+            .verify(&self.identity)
+            .map_err(map_probe_error)?;
         // `SenderLock` is never recorded: dispatch is no longer serialised
         // per connection, so no open waits for a sender.
         if let Some(progress) = progress {

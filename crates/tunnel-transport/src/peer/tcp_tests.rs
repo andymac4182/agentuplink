@@ -353,6 +353,59 @@ async fn pin_replacement_before_pool_admission_refuses_the_completed_dial() {
 }
 
 #[tokio::test]
+async fn a_stream_waiting_for_a_permit_rechecks_pins_before_sending_headers() {
+    use super::super::PeerPolicyId;
+    use mesh_transport::pool::Dial;
+
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 1,
+        ..PeerTransportLimits::default()
+    };
+    let (identity, pins) = peer();
+    let (replacement, _) = peer();
+    let destination = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
+    let (stream, _other) = tokio::io::duplex(4096);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let handshake = shared_h2::client_handshake(
+        stream,
+        test_peer_identity(),
+        shared_http2_limits(&limits),
+        deadline,
+    )
+    .await
+    .unwrap();
+    let dial = Dial {
+        key: destination.into_key(PeerPolicyId::unique()),
+        epoch: 0,
+        begin_with: 0,
+        peer_closes: false,
+        deadline,
+        permit: Arc::new(tokio::sync::Semaphore::new(1))
+            .try_acquire_owned()
+            .unwrap(),
+    };
+    let link = test_pool_link(dial, 1, identity, pins.clone(), handshake.client, &limits);
+    let held = link.usage.streams().clone().try_acquire_owned().unwrap();
+    let request = http::Request::builder()
+        .uri("https://peer.test/echo")
+        .body(())
+        .unwrap();
+    let mut open = std::pin::pin!(link.open_until(request, deadline));
+    let mut context = Context::from_waker(std::task::Waker::noop());
+    assert!(open.as_mut().poll(&mut context).is_pending());
+
+    // The fixture has no pin watcher. The open must observe the latest
+    // snapshot itself rather than relying on a separate task being polled.
+    pins.replace([replacement.spki_sha256()]).unwrap();
+    drop(held);
+    assert!(matches!(
+        open.as_mut().poll(&mut context),
+        Poll::Ready(Err(PeerTransportError::Authentication(_)))
+    ));
+    assert_eq!(link.usage.streams().available_permits(), 1);
+}
+
+#[tokio::test]
 async fn dial_pool_checks_silence_on_the_requested_link_after_primary_lookup() {
     use super::super::{PeerAdmission, PeerPolicyId, choice};
     use mesh_transport::pool::{Pool, Request};
