@@ -131,6 +131,24 @@ supervisor and scenario scratch directories were removed.
 Strict all-target Clippy, six real Redis coordination companion tests
 and the four portable qualification and supervision smoke cases passed.
 
+### Managed Redis Owner restart
+
+At `28b001eafbaf3f9b110d008f0ef9f3b1fc26a849`, the same scenario passed all
+23 checks through `RedisBackend::with_managed_owner` with Redis 8.10.3 and Rust
+1.95.0 on macOS arm64. AOF recovery took 15 ms and three independent
+clients reconnected. The lease advanced from generation one to two after
+expiry. The old owner was fenced and its held reply arrived after the
+successor published. The observer still read the successor's result. The
+empty-history control stopped with zero writes. All eight teardown checks
+passed, including both process reaps, both port rebinds and the proxy join.
+
+The six companion tests passed against disposable Redis. The Rust suite
+also exercised a refused authority change before mutation, an uncertain
+acquire without replay, the original deadline across `NOSCRIPT` fallback,
+100 simultaneous managed acquire callers and isolated namespace counters.
+Strict all-target Clippy, four coordination Lean theorems, two Kani
+harnesses and ten reached covers passed.
+
 ## Redis outage qualification
 
 `crates/mesh-cache-distributed/tests/redis_outage_qualification.rs` adds the
