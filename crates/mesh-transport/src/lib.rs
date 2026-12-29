@@ -1,6 +1,8 @@
 //! Shared listener and peer limits, key snapshots and transport diagnostics.
 //!
-//! Each transport owns its socket options, TLS handling and concurrency model.
+//! A caller supplies TLS configuration and identity policy. Optional protocol
+//! adapters enforce their framing and flow-control limits without owning the
+//! application's trust roots, credentials or crypto provider.
 
 #![deny(missing_docs)]
 
@@ -12,6 +14,8 @@ mod diagnostics;
 pub mod flow;
 #[cfg(feature = "http3")]
 pub mod h3_body;
+#[cfg(feature = "http2")]
+pub mod http2;
 pub mod pins;
 pub mod pool;
 pub mod requests;

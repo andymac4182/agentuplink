@@ -86,15 +86,20 @@ A retry after an uncertain write can repeat a side effect.
 | none | `pool`, `pins`, `requests`, listener policy, and stream admission in `flow` | none of `quinn`, `quinn-proto`, `h3` or `h3-quinn` |
 | `quic` | `flow::PeerWindows` and the window functions | `quinn` |
 | `http3` (default) | `h3_body`, and `quic` | `h3`, `quinn` |
+| `http2` | authenticated HTTP/2 peer streams and caller-owned rustls TLS settings | `h2`, `http`, `rustls`, `tokio-rustls` |
 | `pinned-origin` | The origin pin error, independent of the others | none |
 
 `http3` is on by default so that existing pins build as before. A consumer
-that only speaks HTTP/2 sets `default-features = false` and brings its own
-HTTP/2 library. This crate has no HTTP/2 adapter yet. `quic` and `http3`
+that only speaks HTTP/2 sets `default-features = false` and enables `http2`.
+That build has no QUIC dependencies. Callers supply their own rustls client
+and server configurations, including trust roots, certificate identities and
+crypto provider. The adapter fixes ALPN to `h2`, disables early data, bounds
+stream and connection flow control, and makes a request body available only
+after the caller admits its authenticated request head. `quic` and `http3`
 need the [patched `h3` and `quinn-proto`](reusable-crates.md#distribution)
 in the root manifest, as before. The
-[boundary check](../scripts/check-crate-boundaries.py) resolves and compiles
-the core and the HTTP/3 build from outside the workspace.
+[boundary check](../scripts/check-crate-boundaries.py) resolves independent
+consumers for the core, HTTP/2 and HTTP/3 builds.
 
 ## Peer connection pool
 

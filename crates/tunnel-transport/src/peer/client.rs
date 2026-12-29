@@ -386,10 +386,10 @@ impl PeerClient {
         last_look: &LastLook,
         phase: &Arc<ClientConnectionEvents>,
     ) -> Result<Dialed, PeerTransportError> {
-        let (io, identity) = with_checkout_deadline(
+        let (io, identity, peer_identity) = with_checkout_deadline(
             &self.cancel,
             deadline,
-            dialer.dial(destination, &self.limits),
+            dialer.dial(destination, &self.limits, deadline),
         )
         .await??;
         self.pin_provider
@@ -399,7 +399,14 @@ impl PeerClient {
         let (sender, link, driver) = with_checkout_deadline(
             &self.cancel,
             deadline,
-            tcp::start_client(io, &self.limits, self.dialers.len() > 1, last_look.clone()),
+            tcp::start_client(
+                io,
+                peer_identity,
+                &self.limits,
+                self.dialers.len() > 1,
+                last_look.clone(),
+                deadline,
+            ),
         )
         .await??;
         let cancel = connection_cancel.clone();
@@ -414,7 +421,7 @@ impl PeerClient {
             let driver = std::future::poll_fn(move |cx| {
                 let result = driver.as_mut().poll(cx);
                 if result.is_pending() && phase.waiting_h2.load(Ordering::Relaxed) != 0 {
-                    observe_h2_goaway(&mut probe, &phase);
+                    observe_h2_goaway(&probe, &phase);
                 }
                 result
             });
@@ -432,10 +439,7 @@ impl PeerClient {
         Ok(Dialed {
             link: PeerLink::Tcp(link),
             identity,
-            sender: RequestSender::Http2 {
-                sender,
-                largest: self.limits.max_chunk_bytes,
-            },
+            sender: RequestSender::Http2 { sender },
             driver_task,
         })
     }

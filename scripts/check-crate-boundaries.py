@@ -347,6 +347,15 @@ fn main() {
 }
 """
 
+MESH_HTTP2_SOURCE = """\
+fn main() {
+    let _: Option<mesh_transport::http2::ClientTls> = None;
+    let _: Option<mesh_transport::http2::ServerTls> = None;
+    let _: Option<mesh_transport::http2::Error> = None;
+    let _ = mesh_transport::http2::Limits::default();
+}
+"""
+
 
 def names(*names: str) -> frozenset[str]:
     return frozenset(names)
@@ -355,6 +364,9 @@ def names(*names: str) -> frozenset[str]:
 RELAY_STACK = names("axum", "tunnel-relay", "tunnel-relay-engine", "tunnel-transport", *PATCHES, "quinn")
 # Products build on the mesh crates, never the other way round.
 MESH_FORBIDDEN = names("axum", "hyper", "redis", "rustls", "tunnel-identity", "tunnel-protocol", "tunnel-transport")
+MESH_HTTP2_FORBIDDEN = (MESH_FORBIDDEN - names("rustls")) | names(
+    "h3", "h3-quinn", "quinn", "quinn-proto"
+)
 
 FIXTURES = (
     Fixture(
@@ -558,6 +570,20 @@ FIXTURES = (
         {},
         {"mesh-transport": MESH_FORBIDDEN},
         patches={name: PATCHES[name] for name in ("h3", "quinn-proto")},
+    ),
+    Fixture(
+        "mesh-transport-http2-consumer",
+        ("mesh-transport",),
+        MESH_HTTP2_SOURCE,
+        {
+            "mesh-transport": names(
+                "bytes", "h2", "http", "rustls", "tokio", "tokio-rustls", "tokio-util"
+            ),
+        },
+        {},
+        {"mesh-transport": MESH_HTTP2_FORBIDDEN},
+        no_default_features=names("mesh-transport"),
+        features={"mesh-transport": ("http2",)},
     ),
     Fixture(
         "m0-25-exit-core-consumer",

@@ -35,6 +35,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use futures_util::{Sink, Stream};
 use http::{Request, Response, StatusCode};
+use mesh_transport::http2::{self as shared_h2, ClientTls as SharedClientTls, PeerIdentity};
 use mesh_transport::requests::RequestGuard;
 use rustls::pki_types::ServerName;
 use tokio::{
@@ -57,7 +58,7 @@ use super::{
     PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, VerifyPinSnapshot,
     drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
     map_probe_error, request_outcome, spawn_pin_watcher, stream_budgets,
-    wire::{H2Body, H2Reply, ServerRx, ServerTx},
+    wire::{ServerRx, ServerTx},
 };
 use crate::{
     peer_silence::{self, LastLook, PeerSilence, Unanswered},
@@ -157,7 +158,7 @@ pub(super) struct TcpDialer {
     source: Option<IpAddr>,
     /// Offers HTTP/2 when it is the outermost or innermost HTTP, HTTP/1.1
     /// when a WebSocket runs inside it.
-    tls: TlsConnector,
+    tls: Arc<rustls::ClientConfig>,
 }
 
 impl TcpDialer {
@@ -172,10 +173,11 @@ impl TcpDialer {
             PeerCarrier::Http2 | PeerCarrier::Http2Plain | PeerCarrier::Http1Plain => H2_ALPN,
         };
         tls.alpn_protocols = vec![alpn.to_vec()];
+        tls.enable_early_data = false;
         Ok(Self {
             carrier,
             source: source.filter(|source| !source.is_unspecified()),
-            tls: TlsConnector::from(Arc::new(tls)),
+            tls: Arc::new(tls),
         })
     }
 
@@ -185,14 +187,15 @@ impl TcpDialer {
         &self,
         destination: &PeerDestination,
         limits: &PeerTransportLimits,
-    ) -> Result<(Watched, TlsIdentity), PeerTransportError> {
+        deadline: Instant,
+    ) -> Result<(Watched, TlsIdentity, PeerIdentity), PeerTransportError> {
         let reached = async {
             let stream = self
                 .connect(destination.address)
                 .await
                 .map_err(connection_error)?;
             tune(&stream, limits);
-            self.secure(stream, destination).await
+            self.secure(stream, destination, deadline).await
         };
         // The likeliest cause is a peer that does not accept the carrier, so
         // the error names it.
@@ -229,7 +232,8 @@ impl TcpDialer {
         &self,
         stream: TcpStream,
         destination: &PeerDestination,
-    ) -> Result<(Watched, TlsIdentity), PeerTransportError> {
+        deadline: Instant,
+    ) -> Result<(Watched, TlsIdentity, PeerIdentity), PeerTransportError> {
         let outside: BoxIo = match self.carrier {
             PeerCarrier::Http2Plain => open_plain_h2(stream, destination).await?,
             PeerCarrier::Http1Plain => open_websocket(stream, destination).await?,
@@ -237,12 +241,27 @@ impl TcpDialer {
         };
         let name = ServerName::try_from(destination.server_name.clone())
             .map_err(|_| PeerTransportError::Quic("invalid peer server name".to_owned()))?;
-        let secured = self
-            .tls
-            .connect(name, outside)
-            .await
-            .map_err(connection_error)?;
-        let identity = identity(secured.get_ref().1.peer_certificates())?;
+        let (peer_identity, secured) = if self.carrier == PeerCarrier::Http1 {
+            let tls = TlsConnector::from(self.tls.clone());
+            let secured = timeout_at(deadline, tls.connect(name, outside))
+                .await
+                .map_err(|_| PeerTransportError::Timeout)?
+                .map_err(connection_error)?;
+            let (_, session) = secured.get_ref();
+            let peer_identity = PeerIdentity::from_verified_certificates(
+                session.peer_certificates().ok_or_else(|| {
+                    PeerTransportError::Authentication("the peer sent no certificate".to_owned())
+                })?,
+            )
+            .map_err(|error| PeerTransportError::Authentication(error.to_string()))?;
+            (peer_identity, secured)
+        } else {
+            let tls = SharedClientTls::new(self.tls.clone(), name);
+            tls.connect(outside, deadline)
+                .await
+                .map_err(super::wire::map_shared_h2_error)?
+        };
+        let identity = identity(Some(peer_identity.certificates()))?;
         let inside: BoxIo = if self.carrier == PeerCarrier::Http1 {
             // Never speak on behalf of an unapproved peer: the caller checks
             // the pin before it sends a request, and this handshake carries
@@ -251,7 +270,7 @@ impl TcpDialer {
         } else {
             Box::new(secured)
         };
-        Ok((Watched::new(inside), identity))
+        Ok((Watched::new(inside), identity, peer_identity))
     }
 }
 
@@ -279,12 +298,14 @@ impl PeerTcpListener {
             .filter(|carrier| *carrier != PeerCarrier::Http3)
             .collect();
         let mut outer = tls.clone();
+        outer.max_early_data_size = 0;
         outer.alpn_protocols = [(PeerCarrier::Http2, H2_ALPN), (PeerCarrier::Http1, H1_ALPN)]
             .into_iter()
             .filter(|(carrier, _)| accepts.contains(carrier))
             .map(|(_, alpn)| alpn.to_vec())
             .collect();
         let mut inner = tls;
+        inner.max_early_data_size = 0;
         inner.alpn_protocols = vec![H2_ALPN.to_vec()];
         Self {
             listener,
@@ -327,6 +348,7 @@ pub(super) struct Incoming {
 pub(super) struct Established {
     io: Watched,
     identity: TlsIdentity,
+    peer_identity: PeerIdentity,
     server_name: Option<String>,
     carrier: PeerCarrier,
 }
@@ -364,7 +386,15 @@ impl Incoming {
             0x16 => {
                 let secured = outer.accept(stream).await.map_err(connection_error)?;
                 let session = secured.get_ref().1;
-                let identity = identity(session.peer_certificates())?;
+                let peer_identity = PeerIdentity::from_verified_certificates(
+                    session.peer_certificates().ok_or_else(|| {
+                        PeerTransportError::Authentication(
+                            "the peer sent no certificate".to_owned(),
+                        )
+                    })?,
+                )
+                .map_err(|error| PeerTransportError::Authentication(error.to_string()))?;
+                let identity = identity(Some(peer_identity.certificates()))?;
                 let server_name = session.server_name().map(str::to_owned);
                 let (io, carrier): (BoxIo, _) = if session.alpn_protocol() == Some(H1_ALPN) {
                     let carrier = allowed(PeerCarrier::Http1)?;
@@ -376,6 +406,7 @@ impl Incoming {
                 return Ok(Established {
                     io: Watched::new(io),
                     identity,
+                    peer_identity,
                     server_name,
                     carrier,
                 });
@@ -396,8 +427,14 @@ impl Incoming {
         };
         let secured = inner.accept(outside).await.map_err(connection_error)?;
         let session = secured.get_ref().1;
+        let peer_identity =
+            PeerIdentity::from_verified_certificates(session.peer_certificates().ok_or_else(
+                || PeerTransportError::Authentication("the peer sent no certificate".to_owned()),
+            )?)
+            .map_err(|error| PeerTransportError::Authentication(error.to_string()))?;
         Ok(Established {
-            identity: identity(session.peer_certificates())?,
+            identity: identity(Some(peer_identity.certificates()))?,
+            peer_identity,
             server_name: session.server_name().map(str::to_owned),
             io: Watched::new(Box::new(secured)),
             carrier,
@@ -1066,25 +1103,20 @@ type ClientDriver = Pin<Box<dyn Future<Output = Result<(), PeerTransportError>> 
 /// not win over another carrier that works. The caller sets the deadline.
 pub(super) async fn start_client(
     mut io: Watched,
+    peer_identity: PeerIdentity,
     limits: &PeerTransportLimits,
     answered: bool,
     last_look: LastLook,
-) -> Result<(h2::client::SendRequest<Bytes>, TcpLink, ClientDriver), PeerTransportError> {
+    deadline: Instant,
+) -> Result<(shared_h2::Client, TcpLink, ClientDriver), PeerTransportError> {
     io.patience = limits.effective_liveness_timeout();
     let heard = io.heard.clone();
-    let mut builder = h2::client::Builder::new();
-    builder
-        .enable_push(false)
-        .initial_window_size(window(limits.stream_window_bytes))
-        .initial_connection_window_size(connection_window(limits))
-        .max_send_buffer_size(limits.max_stream_body_bytes)
-        .max_header_list_size(u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX))
-        .max_frame_size(frame_bytes(limits))
-        .initial_max_send_streams(limits.max_streams_per_connection);
-    let (sender, mut connection) = builder
-        .handshake::<_, Bytes>(io)
-        .await
-        .map_err(connection_error)?;
+    let handshake =
+        shared_h2::client_handshake(io, peer_identity, shared_http2_limits(limits), deadline)
+            .await
+            .map_err(super::wire::map_shared_h2_error)?;
+    let sender = handshake.client;
+    let mut connection = handshake.driver;
     let mut pings = connection.ping_pong();
     if let (true, Some(pings)) = (answered, &mut pings) {
         pings
@@ -1143,10 +1175,17 @@ fn connection_window(limits: &PeerTransportLimits) -> u32 {
 
 /// The largest DATA frame to receive: never more than one body chunk, which
 /// is what a caller can be handed at once.
-fn frame_bytes(limits: &PeerTransportLimits) -> u32 {
-    const SMALLEST: usize = 1 << 14;
-    const LARGEST: usize = (1 << 24) - 1;
-    u32::try_from(limits.max_chunk_bytes.clamp(SMALLEST, LARGEST)).unwrap_or(1 << 14)
+fn shared_http2_limits(limits: &PeerTransportLimits) -> shared_h2::Limits {
+    shared_h2::Limits {
+        max_concurrent_streams: u32::try_from(limits.max_streams_per_connection)
+            .unwrap_or(u32::MAX),
+        max_header_list_bytes: u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX),
+        stream_window_bytes: window(limits.stream_window_bytes),
+        connection_window_bytes: connection_window(limits),
+        max_send_buffer_bytes: limits.max_stream_body_bytes,
+        max_chunk_bytes: limits.max_chunk_bytes,
+        stream_idle_timeout: limits.idle_timeout,
+    }
 }
 
 /// Serve one authenticated TCP peer connection, with the lifecycle an HTTP/3
@@ -1172,6 +1211,7 @@ where
     let Established {
         mut io,
         identity,
+        peer_identity,
         server_name,
         carrier,
     } = established;
@@ -1181,30 +1221,18 @@ where
         .verify(&identity)
         .map_err(map_probe_error)?;
     let heard = io.heard.clone();
-    let mut builder = h2::server::Builder::new();
-    builder
-        .initial_window_size(window(limits.stream_window_bytes))
-        .initial_connection_window_size(connection_window(limits))
-        .max_send_buffer_size(limits.max_stream_body_bytes)
-        .max_header_list_size(u32::try_from(limits.max_header_bytes).unwrap_or(u32::MAX))
-        .max_frame_size(frame_bytes(limits))
-        .max_concurrent_streams(
-            u32::try_from(limits.max_streams_per_connection).unwrap_or(u32::MAX),
-        )
-        // The peer is a relay we approved, and many of its callers can leave at
-        // once.  h2's own bound of 20 ended the whole connection for that.
-        // Each may hold its header, so this grows with the streams: see
-        // docs/cluster.md.
-        .max_pending_accept_reset_streams(8 * limits.max_streams_per_connection);
     // The same deadline as for everything before it, and a relay that stops
     // does not wait for a peer that says nothing.
     let mut connection = tokio::select! {
         biased;
         () = cancel.cancelled() => return Ok(()),
         () = planned.draining(), if mode == PeerShutdownMode::PlannedDrain => return Ok(()),
-        result = timeout_at(deadline, builder.handshake::<_, Bytes>(io)) => result
-            .map_err(|_| PeerTransportError::Timeout)?
-            .map_err(connection_error)?,
+        result = shared_h2::server_handshake(
+            io,
+            peer_identity,
+            shared_http2_limits(limits),
+            deadline,
+        ) => result.map_err(super::wire::map_shared_h2_error)?,
     };
     let link = TcpLink::new(heard.clone());
     let _ended = link.ended.clone().drop_guard();
@@ -1267,13 +1295,13 @@ where
                 }
             },
             request = connection.accept() => {
-                let (request, mut reply) = match request {
-                    Some(Ok(request)) => request,
-                    Some(Err(error)) => {
+                let pending = match request {
+                    Ok(Some(pending)) => pending,
+                    Ok(None) => break,
+                    Err(error) => {
                         failure = Some(connection_error(error));
                         break;
                     }
-                    None => break,
                 };
                 if let Some(diagnostics) = &diagnostics {
                     diagnostics.requests.record_accepted();
@@ -1282,7 +1310,7 @@ where
                     if let Some(diagnostics) = &diagnostics {
                         diagnostics.requests.record_refused();
                     }
-                    reply.send_reset(super::wire::busy());
+                    pending.refuse_capacity();
                     continue;
                 };
                 let serve = {
@@ -1292,26 +1320,17 @@ where
                     let (cancel, limits) = (stream_cancel.child_token(), limits.clone());
                     let connection_bytes = connection_bytes.clone();
                     async move {
-                        let gone = std::future::poll_fn(|context| {
-                            reply.poll_reset(context).map(|_| ())
-                        });
+                        let mut pending = pending;
+                        let gone = std::future::poll_fn(|context| pending.poll_reset(context));
                         let Some(permit) = place.take(&cancel, gone).await else {
                             if let Some(diagnostics) = &diagnostics {
                                 diagnostics.requests.record_refused();
                             }
-                            reply.send_reset(super::wire::busy());
+                            pending.refuse_capacity();
                             return Ok(());
                         };
-                        let (head, body) = request.into_parts();
-                        let stream = PeerServerStream::new(
-                            ServerTx::H2(H2Reply::Head(reply)),
-                            ServerRx::H2(Some(H2Body::new(body, limits.max_chunk_bytes))),
-                            stream_budgets(&limits, connection_bytes, permit),
-                            limits.idle_timeout,
-                        );
-                        serve_stream(
-                            Request::from_parts(head, ()),
-                            stream,
+                        serve_pending_stream(
+                            pending,
                             identity,
                             pin_provider,
                             policy,
@@ -1319,6 +1338,9 @@ where
                             diagnostics,
                             cancel,
                             planned,
+                            limits,
+                            connection_bytes,
+                            permit,
                         )
                         .await
                     }
@@ -1362,20 +1384,20 @@ where
                     });
                 }
                 request = connection.accept() => match request {
-                    Some(Ok((_, mut reply))) => reply.send_reset(h2::Reason::REFUSED_STREAM),
+                    Ok(Some(pending)) => pending.refuse(),
                     // The peer leaves, as it was asked to, maybe before this
                     // side has written its last frame or let go of the
                     // requests. How that reads depends on the carrier. Its
                     // callers know what became of a request it had open.
-                    Some(Err(error)) if error.get_io().is_some_and(is_a_close) => {
+                    Err(error @ (shared_h2::Error::Interrupted | shared_h2::Error::GoAway)) => {
                         tracing::debug!(%error, "a relay peer left during a planned drain");
                         drain.on_event(DrainEvent::H3Complete);
                     }
-                    Some(Err(error)) => {
+                    Err(error) => {
                         failure.get_or_insert(connection_error(error));
                         drain.on_event(DrainEvent::H3Failed);
                     }
-                    None => drain.on_event(DrainEvent::H3Complete),
+                    Ok(None) => drain.on_event(DrainEvent::H3Complete),
                 },
                 Some(result) = streams.join_next() => {
                     if let Err(error) = result {
@@ -1406,10 +1428,12 @@ where
     if failure.is_none() && planned_deadline.is_none() {
         // Say that this end is deliberate, as a QUIC close does, so the
         // dialling relay does not count it as a failure of the network.
-        connection.abrupt_shutdown(h2::Reason::NO_ERROR);
+        connection.abrupt_shutdown();
         let _ = timeout_at(Instant::now() + FORCED_JOIN_GRACE, async {
             // A failed connection answers every call with its error.
-            while let Some(Ok(_)) = connection.accept().await {}
+            while let Ok(Some(pending)) = connection.accept().await {
+                pending.cancel();
+            }
         })
         .await;
     }
@@ -1493,6 +1517,71 @@ where
     }
     .await;
     diagnostics.finish(request_outcome(
+        cancel.is_cancelled() || planned.is_draining(),
+        &result,
+    ));
+    result
+}
+
+/// Check caller identity policy before exposing an HTTP/2 request body, then
+/// hand the admitted stream to the product handler.
+#[allow(clippy::too_many_arguments)]
+async fn serve_pending_stream<P, H>(
+    pending: shared_h2::PendingRequest,
+    identity: TlsIdentity,
+    pin_provider: SharedPeerPins,
+    policy: Arc<P>,
+    handler: Arc<H>,
+    diagnostics: Option<Arc<PeerServerConnectionDiagnostics>>,
+    cancel: CancellationToken,
+    planned: PlannedDrainSignal,
+    limits: PeerTransportLimits,
+    connection_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(), PeerTransportError>
+where
+    P: PeerRequestPolicy,
+    H: PeerRequestHandler,
+{
+    let mut diagnostics_guard =
+        RequestGuard::new(diagnostics.as_ref().map(|connection| &connection.requests));
+    let result = async {
+        if !pin_provider.snapshot().contains(identity.spki_sha256()) {
+            pending.cancel();
+            cancel.cancel();
+            return Err(PeerTransportError::Authentication(
+                "peer SPKI pin was revoked".to_owned(),
+            ));
+        }
+        if planned.admission_closed() {
+            pending.refuse();
+            return Ok(());
+        }
+        diagnostics_guard.mark_active();
+        if !policy.authorize(&identity, pending.request()) {
+            pending.cancel();
+            return Err(PeerTransportError::PolicyRejected);
+        }
+        if !planned.begin_admission() {
+            pending.refuse();
+            return Ok(());
+        }
+        let (request, stream) = pending.admit();
+        let (send, recv) = stream.split();
+        let stream = PeerServerStream::new(
+            ServerTx::H2(send),
+            ServerRx::H2(Some(recv)),
+            stream_budgets(&limits, connection_bytes, permit),
+            limits.idle_timeout,
+        );
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(()),
+            result = handler.handle(identity, request, stream) => result,
+        }
+    }
+    .await;
+    diagnostics_guard.finish(request_outcome(
         cancel.is_cancelled() || planned.is_draining(),
         &result,
     ));
@@ -1611,6 +1700,11 @@ mod tests {
         (identity, pins)
     }
 
+    fn test_peer_identity() -> PeerIdentity {
+        let certificate = rustls::pki_types::CertificateDer::from(vec![1]);
+        PeerIdentity::from_verified_certificates(&[certificate]).expect("peer certificate")
+    }
+
     /// A remote GOAWAY is observable without EOF while stream 1 remains open.
     /// Exercise the first-probe path and the driver's pending-poll path.
     #[tokio::test]
@@ -1649,7 +1743,19 @@ mod tests {
         for before in [true, false] {
             let (identity, pin_provider) = peer();
             let (near, mut far) = tokio::io::duplex(8192);
-            let (mut sender, driver) = h2::client::handshake(near).await.unwrap();
+            let limits = PeerTransportLimits {
+                max_streams_per_connection: 1,
+                ..PeerTransportLimits::default()
+            };
+            let handshake = shared_h2::client_handshake(
+                near,
+                test_peer_identity(),
+                shared_http2_limits(&limits),
+                Instant::now() + Duration::from_secs(60),
+            )
+            .await
+            .unwrap();
+            let sender = handshake.client;
             let connection_permits = Arc::new(Semaphore::new(1));
             let c = ClientConnection {
                 incarnation: 1,
@@ -1659,15 +1765,11 @@ mod tests {
                 connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
                 sender: RequestSender::Http2 {
                     sender: sender.clone(),
-                    largest: 16384,
                 },
                 tasks: Default::default(),
                 usage: mesh_transport::pool::LinkUsage::new(1),
                 connection_bytes: Arc::default(),
-                limits: PeerTransportLimits {
-                    max_streams_per_connection: 1,
-                    ..PeerTransportLimits::default()
-                },
+                limits,
                 cancel: CancellationToken::new(),
                 phase: Arc::default(),
                 last_look: LastLook::default(),
@@ -1676,13 +1778,13 @@ mod tests {
                 runs_over: PeerCarrier::Http2,
                 _connection_permit: connection_permits.clone().try_acquire_owned().unwrap(),
             };
-            let mut probe = sender.clone();
+            let probe = sender.clone();
             let phase = c.phase.clone();
             let mut driver = Box::pin(driver);
             let mut driver = Box::pin(std::future::poll_fn(move |cx| {
                 let result = driver.as_mut().poll(cx);
                 if result.is_pending() && phase.waiting_h2.load(Ordering::Relaxed) != 0 {
-                    observe_h2_goaway(&mut probe, &phase);
+                    observe_h2_goaway(&probe, &phase);
                 }
                 result
             }));
@@ -1693,9 +1795,9 @@ mod tests {
             let mut follower_cx = Context::from_waker(&follower_waker);
             far.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
             assert!(driver.as_mut().poll(&mut cx).is_pending());
-            assert!(matches!(sender.poll_ready(&mut cx), Poll::Ready(Ok(()))));
             let _open = sender
-                .send_request(Request::get("https://peer/").body(()).unwrap(), false)
+                .open(Request::get("https://peer/").body(()).unwrap())
+                .await
                 .unwrap();
             assert!(driver.as_mut().poll(&mut cx).is_pending());
             let deadline = Instant::now() + Duration::from_secs(60);
@@ -1771,7 +1873,15 @@ mod tests {
         let primary = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
         let (identity, pins) = peer();
         let (stream, _other) = tokio::io::duplex(4096);
-        let (sender, _driver) = h2::client::handshake(stream).await.unwrap();
+        let handshake = shared_h2::client_handshake(
+            stream,
+            test_peer_identity(),
+            shared_http2_limits(&limits),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        let sender = handshake.client;
         let request = |link, any_link| Request {
             key: primary.clone().on_link(link).into_key(policy),
             any_link,
@@ -1792,7 +1902,6 @@ mod tests {
                     connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
                     sender: RequestSender::Http2 {
                         sender: sender.clone(),
-                        largest: 16384,
                     },
                     tasks: Default::default(),
                     usage: LinkUsage::new(limits.max_streams_per_connection),
@@ -1891,6 +2000,7 @@ mod tests {
             let established = Established {
                 io: Watched::new(Box::new(peer)),
                 identity,
+                peer_identity: test_peer_identity(),
                 server_name: None,
                 carrier: PeerCarrier::Http2,
             };
@@ -1967,6 +2077,7 @@ mod tests {
         let established = Established {
             io: Watched::new(Box::new(near)),
             identity,
+            peer_identity: test_peer_identity(),
             server_name: None,
             carrier: PeerCarrier::Http2,
         };
@@ -2001,10 +2112,16 @@ mod tests {
         let limits = PeerTransportLimits::default().noticing_silence(silence);
         let (near, mut far) = tokio::io::duplex(64 * 1024);
         let last = LastLook::default();
-        let (_sender, link, driver) =
-            start_client(Watched::new(Box::new(near)), &limits, false, last.clone())
-                .await
-                .expect("client");
+        let (_sender, link, driver) = start_client(
+            Watched::new(Box::new(near)),
+            test_peer_identity(),
+            &limits,
+            false,
+            last.clone(),
+            Instant::now() + limits.handshake_timeout,
+        )
+        .await
+        .expect("client");
         far.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0])
             .await
             .expect("SETTINGS");
@@ -2089,20 +2206,21 @@ mod tests {
         let last_look = LastLook::default();
         let (sender, link, driver) = start_client(
             Watched::new(Box::new(near)),
+            test_peer_identity(),
             &limits,
             true,
             last_look.clone(),
+            Instant::now() + limits.handshake_timeout,
         )
         .await
         .expect("the peer answers");
         let driver = tokio::spawn(driver);
-        let mut sender = sender.ready().await.expect("room");
         tokio::time::sleep(Duration::from_secs(1)).await;
         assert!(!last_look.is_silent(link.received()));
 
         hangs.send_replace(true);
         let request = Request::post("https://peer/").body(()).expect("request");
-        let _waits = sender.send_request(request, false).expect("sent");
+        let _waits = sender.open(request).await.expect("sent");
         last_look.silence(|| link.received()).await;
         assert!(last_look.is_silent(link.received()));
 
