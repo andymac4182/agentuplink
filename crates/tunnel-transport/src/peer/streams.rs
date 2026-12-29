@@ -403,12 +403,29 @@ async fn send_server_chunks_until(
     Ok(())
 }
 
+fn map_server_h3_body_error(error: mesh_transport::h3_body::Error) -> PeerTransportError {
+    match error {
+        mesh_transport::h3_body::Error::Timeout => PeerTransportError::Timeout,
+        mesh_transport::h3_body::Error::Limit(error) => error.into(),
+        mesh_transport::h3_body::Error::Server(error)
+        | mesh_transport::h3_body::Error::Client(error) => {
+            PeerTransportError::H3(error.to_string())
+        }
+    }
+}
+
 /// Read one bounded request body chunk against an absolute deadline.
 async fn recv_server_chunk_until(
     stream: &mut ServerRx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
 ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
+    if let ServerRx::H3(stream) = stream {
+        return mesh_transport::h3_body::server::recv_owned_chunk_until(stream, budget, deadline)
+            .await
+            .map_err(map_server_h3_body_error);
+    }
+
     let chunk = match timeout_at(deadline, stream.recv_data(deadline)).await {
         Ok(result) => result?,
         Err(_) => {
@@ -731,12 +748,27 @@ async fn send_client_chunks_until(
     Ok(())
 }
 
+fn map_client_h3_body_error(error: mesh_transport::h3_body::Error) -> PeerTransportError {
+    match error {
+        mesh_transport::h3_body::Error::Timeout => PeerTransportError::Timeout,
+        mesh_transport::h3_body::Error::Limit(error) => error.into(),
+        mesh_transport::h3_body::Error::Client(error) => wire::classify_client_stream_error(error),
+        mesh_transport::h3_body::Error::Server(error) => PeerTransportError::H3(error.to_string()),
+    }
+}
+
 /// Read one bounded response body chunk against an absolute deadline.
 async fn recv_client_chunk_until(
     stream: &mut ClientRx,
     budget: &Arc<BodyBudget>,
     deadline: Instant,
 ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
+    if let ClientRx::H3(stream) = stream {
+        return mesh_transport::h3_body::client::recv_owned_chunk_until(stream, budget, deadline)
+            .await
+            .map_err(map_client_h3_body_error);
+    }
+
     let chunk = match timeout_at(deadline, stream.recv_data(deadline)).await {
         Ok(result) => result?,
         Err(_) => {

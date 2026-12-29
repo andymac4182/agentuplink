@@ -2,10 +2,12 @@
 //!
 //! This follows one forwarded request through `PeerRuntime::open_forwarded_http`,
 //! the `tunnel-transport` client/server facade, `PeerRuntimeHandler` and
-//! `PeerRuntime::accept_inbound`, then a synthetic owner callback. It checks
-//! the exact envelope and payload at the far end and the returned payload at
-//! the caller. It does not claim the multi-relay rotation, cancellation,
-//! blackhole, fallback, or performance gates.
+//! `PeerRuntime::accept_inbound`, then a synthetic owner callback. Both the
+//! incoming request body and returned response body pass through the shared
+//! `mesh_transport::h3_body` receive step. It checks the exact envelope and
+//! payload at the far end and the returned payload at the caller. It does not
+//! claim the multi-relay rotation, cancellation, blackhole, fallback, or
+//! performance gates.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -412,6 +414,8 @@ async fn forwarded_http_round_trip_crosses_peer_runtime_and_transport_facades() 
     let server_task: JoinHandle<Result<(), PeerTransportError>> =
         tokio::spawn(server.serve(server_cancel.clone()));
 
+    // The owner request receive and caller response receive below both enter
+    // mesh_transport::h3_body through the production peer stream facade.
     let exchange = source_runtime
         .open_forwarded_http(
             &route,
