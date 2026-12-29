@@ -14,7 +14,10 @@ Redis feature. `custom_store` composes two local fronts over one application
 store and shows that each front observes invalidation separately. `disk_tier`
 shares admission between an in-memory front and the optional disk store, uses a
 fresh temporary directory, applies one deadline to the reads and write, closes
-the store, and removes its scratch directory on exit.
+the store, and removes its scratch directory on exit. A successful minimal
+run reports a hit and invalidation. The disk run reports two disk reads, shared
+memory admission and successful close. The custom store asserts its expected
+values and exits successfully.
 
 ## Existing Redis example
 
@@ -32,8 +35,8 @@ REDIS_TWIN_TEST_ADDRESS=127.0.0.1:16379 \
   cargo +1.95.0 run --locked -p mesh-cache-distributed --features redis --example redis
 ```
 
-The example writes, reads and invalidates one process-specific synthetic key.
-Do not point it at a shared or persistent Redis service.
+The example writes, reads and invalidates one process-specific synthetic key
+and exits successfully when its assertions pass. Use a disposable primary.
 
 For a coordinated fill across two independently connected instances, run:
 
@@ -44,11 +47,10 @@ REDIS_TWIN_TEST_ADDRESS=127.0.0.1:16379 \
 ```
 
 Each instance has its own in-memory front and Redis connection. One synthetic
-origin fill is published to both; the example also cancels a follower and
-reconciles one committed completion whose reply was lost. It creates unique
-tenant keys. Both instances run in this executable, so this is not a process
-restart qualification. Stop the disposable Redis process after the example
-exits.
+origin fill is published to both. The example reports 100 completed callers,
+a cancelled follower with a completed owner, and reconciliation of an unknown
+completion with zero origin replays. It uses unique tenant keys. Stop the
+disposable Redis process after the example exits.
 
 ## Complete cache stack qualification
 

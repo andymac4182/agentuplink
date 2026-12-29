@@ -21,6 +21,8 @@ completes one synthetic echo, then records a synthetic
 write before the client cancels its stream. That second result is uncertain:
 the example checks the server-side effect and deliberately does not retry it.
 Connection and stream operations use one short deadline and graceful shutdown.
+The output includes `caller_policy=accepted`, `server_applied=1`,
+`client_outcome=unknown`, and `automatic_replay=0`.
 
 This is a fixture policy to make the identity boundary visible. Applications
 must supply their own trust roots, client credentials and authorized peer

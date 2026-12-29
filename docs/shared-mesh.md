@@ -81,12 +81,21 @@ admission, connection setup and prepared-script fallback. Returned TTLs are
 anchored before those waits. `put` and `invalidate` keep single-dispatch
 semantics, so a lost acknowledgement remains an unknown outcome.
 
-The existing [`custom_store` example](../crates/mesh-cache-distributed/examples/custom_store.rs)
-shares an in-memory backing store across two local fronts. The
-[`redis` example](../crates/mesh-cache-distributed/examples/redis.rs) uses one
-disposable loopback Redis and removes its test key after the read. See the
-[versioned API staging guide](mesh-api-docs.md) for their commands and the
-remaining #378 example coverage.
+The [cache examples](../crates/mesh-cache-distributed/examples/README.md)
+show a minimal local cache, a shared custom store, bounded disk admission, and
+two independent cache fronts sharing a disposable Redis publication. The
+[joined cache scenario](../crates/mesh-cache-distributed/examples/README.md#complete-cache-stack-qualification)
+exercises those same production tiers across a loopback peer. The
+[HTTP/2-only example](../crates/mesh-transport/examples/README.md) uses the
+shared adapter with explicit caller-owned identity policy. It also shows how
+a cancellation can leave a completed operation with an unknown reply and
+how to avoid an automatic replay.
+
+At published source `4948d62adc572e81d1814f2e4bd569d3b9519c5a`, all
+six examples compiled and ran on Rust 1.95.0, including an owned Redis 8.10.3
+primary for the Redis cases. The same source passed all 14 locked standalone
+consumer profiles and the independent HTTP/2 smoke executable. The HTTP/2-only
+normal dependency graph contained no QUIC or HTTP/3 stack.
 
 These APIs are opt-in. Existing relay ownership, catalog data, consumer
 dependency pins and network formats are unchanged.

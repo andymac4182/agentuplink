@@ -5,7 +5,7 @@ owns its acceptance criteria. Record the verified revision, command or
 hosted run, and any remaining criteria on the issue before closing it.
 The repository task tracker records local follow-ups and proof coverage.
 
-The 2026-12-30 GitHub inventory has 36 open issues after the source compatibility gate closed. The links
+The 2026-12-30 GitHub inventory has 35 open issues after the standalone peer identity rotation gate closed. The links
 below preserve the original baseline and its completed issues. Follow the
 recorded closure receipts and [the current GitHub issue list](https://github.com/andymac4182/agentuplink/issues?q=is%3Aissue%20is%3Aopen)
 for the live backlog.
@@ -106,6 +106,12 @@ for the live backlog.
 - [#389 Qualify shared peer transport in an HTTP/2-only gateway](https://github.com/andymac4182/agentuplink/issues/389)
 
 ## Verified closures
+
+- [#358](https://github.com/andymac4182/agentuplink/issues/358#issuecomment-8197972112)
+  passed ten standalone Rust 1.95 trials on each of H2 and H3. Withdrawn
+  identities dispatched no requests over warm, resumed, fresh or in-flight
+  connections. The unaffected peer completed.
+  [Reproduction and evidence](../tests/peer-identity-rotation/README.md).
 
 - [#377](https://github.com/andymac4182/agentuplink/issues/377#issuecomment-8197736648)
   passed 21 real SemVer profiles against the reviewed immutable baseline,
