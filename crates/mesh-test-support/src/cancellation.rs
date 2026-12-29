@@ -64,7 +64,7 @@ impl ResourceLedger {
     ) -> Result<ResourceLease, ResourceCountError> {
         let counter = &self.0.0[kind as usize];
         counter
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 current.checked_add(amount)
             })
             .map_err(|_| ResourceCountError::Overflow)?;
