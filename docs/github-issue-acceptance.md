@@ -5,7 +5,7 @@ owns its acceptance criteria. Record the verified revision, command or
 hosted run, and any remaining criteria on the issue before closing it.
 The repository task tracker records local follow-ups and proof coverage.
 
-A fresh GitHub query on 2026-12-30 found 50 open issues. The links
+A GitHub query on 2026-12-30 found 50 open issues before #376 closed. The links
 below preserve the original baseline and its completed issues. Follow the
 recorded closure receipts and [the current GitHub issue list](https://github.com/andymac4182/agentuplink/issues?q=is%3Aissue%20is%3Aopen)
 for the live backlog.
@@ -106,6 +106,12 @@ for the live backlog.
 - [#389 Qualify shared peer transport in an HTTP/2-only gateway](https://github.com/andymac4182/agentuplink/issues/389)
 
 ## Verified closures
+
+- [#376](https://github.com/andymac4182/agentuplink/issues/376#issuecomment-8189440767)
+  Hosted Rust 1.95 Linux qualification passed all 14 isolated profiles and
+  uploaded the [compiler and dependency graph evidence](https://github.com/andymac4182/agentuplink/actions/runs/52535635731/artifacts/18150449811).
+  Local controls rejected a newer compiler requirement and optional
+  dependency leakage.
 
 - [#351](https://github.com/andymac4182/agentuplink/issues/351#issuecomment-8188316746)
   Matched release measurements covered cache hits, peer body handoff and
