@@ -15,5 +15,5 @@ scanner_accepts_integer = 1
 scanner_accepts_bulk = 1
 scanner_accepts_null_bulk = 1
 scanner_accepts_null_array = 1
-scanner_accepts_nested_array = 1
+reply_reader_keeps_nested_arrays_separate = 1
 bounded_scanner_refuses_resp3_top_level_markers = 10
