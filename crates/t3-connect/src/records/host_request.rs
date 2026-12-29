@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 
+mod retention;
+
 use crate::contract::{
     host_request::{LIFETIME_DAYS, MAX_PENDING_PER_ADDRESS, MAX_PER_NETWORK_DAY, RETENTION_DAYS},
     wire::{HostRequestStatus, ReportedHost},
@@ -324,7 +326,7 @@ fn make_room(mailbox: &mut Mailbox, sender_network: &str, now: DateTime<Utc>) {
     };
     let victim = pending
         .get(sender_network)
-        .filter(|own| own.len() + 1 >= largest.len())
+        .filter(|own| retention::displace_from_sender(own.len(), largest.len()))
         .unwrap_or(largest)[0];
     let victim = &mut mailbox.requests[victim];
     decide(victim, HostRequestStatus::Expired, now);
