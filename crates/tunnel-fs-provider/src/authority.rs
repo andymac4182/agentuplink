@@ -53,6 +53,7 @@ pub trait Authority {
 /// stale snapshots close it before a grant refusal. Keeping that order in one
 /// pure decision makes the post-queue authorization boundary independently
 /// checkable without moving catalog or clock policy into this crate.
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RecheckDecision {
     /// The request may reach the host under the live grant.
@@ -70,6 +71,7 @@ pub(crate) enum RecheckDecision {
 /// The closure stays unevaluated until both session-closing checks pass. It is
 /// given the live grant so the dispatcher cannot accidentally authorize from
 /// the grant captured when the request entered the queue.
+#[cfg(unix)]
 pub(crate) fn recheck_authorization(
     admitted_revision: u64,
     live: Authorization,

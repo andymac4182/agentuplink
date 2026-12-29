@@ -68,6 +68,16 @@ and [access settings](https://github.com/pingdotgg/t3code/blob/54edf6af83e72fefa
 Agent Uplink advertises the link-preferences route. Verify behavior through the
 host and clients in addition to the relay route.
 
+The December 29 AWS discovery check at
+[the demo tenant](https://andymac4182.t3.agentuplink.dev/.well-known/openid-configuration)
+confirmed T3 Connect v1, OAuth discovery, authorization code and device
+grants, refresh tokens, and S256 PKCE. The tenant advertises
+`push_notifications: false` and `managed_devices: false`. Unauthenticated
+device listing in v1 and v2, environment listing, T3 Chat link status, and
+host-request listing all returned 401. This records current availability
+and authorization behavior. Authenticated settings and workflow parity
+still need separate verification.
+
 ## Signing in
 
 | | Line | What proves it | AWS | Copy | Check |
