@@ -143,6 +143,8 @@ def live_transport():
     transport_live_suites({
         "exclusive_resp2_subscriptions_deliver_binary_messages",
         "exclusive_resp2_monitor_observes_commands_on_a_separate_socket",
+        "terminal_resp2_commands_acknowledge_and_retire_verified_sockets",
+        "exclusive_resp2_reply_modes_preserve_reply_alignment",
     })
 
 

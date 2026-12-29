@@ -385,7 +385,7 @@ class CaseIsolation(unittest.TestCase):
                 trial.contracts("live")
             self.assertEqual(run.call_count, phase + 1)
 
-    def test_current_live_plan_selects_transport_pubsub_and_monitor(self):
+    def test_current_live_plan_selects_transport_connection_modes(self):
         with patch.object(audit, "suite") as suite:
             trial.live_transport()
         contract, supervised = suite.call_args_list
@@ -395,7 +395,9 @@ class CaseIsolation(unittest.TestCase):
         cases = supervised.kwargs["selected"]
         self.assertIn("exclusive_resp2_subscriptions_deliver_binary_messages", cases["real"])
         self.assertIn("exclusive_resp2_monitor_observes_commands_on_a_separate_socket", cases["real"])
-        self.assertEqual(sum(map(len, cases.values())), 10)
+        self.assertIn("terminal_resp2_commands_acknowledge_and_retire_verified_sockets", cases["real"])
+        self.assertIn("exclusive_resp2_reply_modes_preserve_reply_alignment", cases["real"])
+        self.assertEqual(sum(map(len, cases.values())), 12)
 
     def test_offline_repeats_check_the_new_artifact_before_dispatch(self):
         # The repeat build is selected again after the contract probes.

@@ -984,6 +984,74 @@ async fn terminal_resp2_commands_acknowledge_and_retire_verified_sockets() {
 
 #[tokio::test]
 #[ignore = "requires redis-server"]
+async fn exclusive_resp2_reply_modes_preserve_reply_alignment() {
+    use redis_transport::{ReplyControlConfig, ReplyControlOutcome, ReplyMode, ReplyUnconfirmed};
+
+    let redis = Redis::launch(&[], None).await;
+    let factory = redis.factory(Login::default());
+    let mut on = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .reply_control(ReplyControlConfig::default());
+    assert_eq!(
+        on.set_mode(ReplyMode::Off, soon()).await.unwrap(),
+        ReplyControlOutcome::Unconfirmed(ReplyUnconfirmed::ModeOff)
+    );
+    assert_eq!(
+        on.set_mode(ReplyMode::On, soon()).await.unwrap(),
+        ReplyControlOutcome::ConfirmedOn
+    );
+    assert!(matches!(
+        on.run(Request::new("PING"), soon()).await.unwrap().value(),
+        Value::Status(b"PONG")
+    ));
+
+    let mut off = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .reply_control(ReplyControlConfig::default());
+    off.set_mode(ReplyMode::Off, soon()).await.unwrap();
+    assert_eq!(
+        off.suppress(Request::new("INCR").arg("reply:off"), soon())
+            .await
+            .unwrap(),
+        ReplyControlOutcome::Unconfirmed(ReplyUnconfirmed::SuppressedCommand)
+    );
+
+    let mut skip = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .reply_control(ReplyControlConfig::default());
+    assert_eq!(
+        skip.skip(Request::new("INCR").arg("reply:skip"), soon())
+            .await
+            .unwrap(),
+        ReplyControlOutcome::Unconfirmed(ReplyUnconfirmed::SkippedCommand)
+    );
+
+    for key in ["reply:off", "reply:skip"] {
+        let deadline = soon();
+        loop {
+            let response = on
+                .run(Request::new("GET").arg(key), deadline)
+                .await
+                .unwrap();
+            if matches!(response.value(), Value::Bulk(b"1")) {
+                break;
+            }
+            assert!(matches!(response.value(), Value::Null));
+            sleep(Duration::from_millis(5)).await;
+        }
+    }
+    drop((on, off, skip, factory));
+    redis.close().unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires redis-server"]
 async fn a_script_is_known_after_the_first_time_and_its_errors_are_redis_s() {
     let server = Redis::launch(&[], None).await;
     let factory = server.factory(Login::default());
