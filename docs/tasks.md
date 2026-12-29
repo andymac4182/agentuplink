@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T03:30:44+10:00
+Last updated: 2026-12-29T10:12:10+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2026,6 +2026,8 @@ cargo test --workspace --locked
 | AU-SHARD-CHECK-02 | [ ] Reconcile measured seconds with pooled traffic, warmup and drain. | implemented awaiting verification | codex-pelican | Reproduced `16b2557c` accepting an unfinished control. The [updated checker](shard-capacity.md#what-the-checker-reconciles) requires two fresh slots per second, reconciles offers through drain and rejects outstanding work. Pending comparison with a live producer capture. At `ec563616` the caller declares zero retries. Independent retry and write audits remain unknown. | — |
 | AU-SHARD-CHECK-03 | [x] Match the opt-in producer's caller lifetime guard in the offline checker. | verified local | codex-pelican | At `fb7a56b1`, `python3 -I -B scripts/test_shard_capacity.py -v` passed the [five-second echo fixture](shard-capacity.md#what-the-checker-reconciles) on both sides of the `ec563616` lifetime boundary for 1, 15 and 60 seconds of patience. A one-hour shift fails. Consistent in-range replay stays unknown and production acceptance stays false. | 2026-12-28T14:21:00+10:00 |
 | AU-SHARD-CHECK-04 | [ ] Reconcile the revised loopback handoff and drain receipts. | implemented awaiting verification | codex-pelican | At `fb7a56b1` the checker requires admission, submission, pending, uncertain, device identity, session change and join evidence. It checks the offer deadline and independently reconciles the producer's control flags. Pending comparison with captured five-second echo stdout. | — |
+| AU-SHARD-CHECK-05 | [ ] Validate fixed relay allocations and two-sample session minima in raw shard JSONL offline. | in progress | codex-pelican | Reproduce the ten-exit false passes, check holder chunk offsets, preserve valid staggered dips and keep non-fixed placements separate. Verify with isolated Python fixtures against the producer at `79d507dc`. | — |
+
 ### Idle connections on the relay
 
 | ID | Task | Status | Owner | Acceptance or evidence | Completed at |
@@ -6306,3 +6308,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T22:44:00+10:00 | T3C-73 | new scope | Live T3 Connect testing found `POST /v1/client/t3chat-link-requests` answering 500 instead of 501 `not_supported`. |
 | 2026-12-28T23:18:16+10:00 | T3C-73 | first completion | `links::t3_chat_linking_is_not_supported` passed against Redis, and the live two-server rerun got 501 `not_supported`. Formatting, Clippy and `cargo test --workspace --locked` passed. Hosted CI was not run. |
 | 2026-12-29T03:30:44+10:00 | REDIS-326 | matched live Redis race | Refreshed standalone `tests/redis-transport-contract/race/Cargo.lock` and built `--locked`. Matched GET race against disposable loopback `redis-server` 8.10.3 exited 0 with 30 rows and zero errors, timeouts and worker failures. Recorded per-backend median `ops_s` and `p99_ns` for owned and view at concurrency 64 and 256. Status remains implemented awaiting verification; workspace acceptance and hosted CI remain open. |
+| 2026-12-29T10:12:10+10:00 | AU-SHARD-CHECK-05 | new scope | At `79d507dc` the raw checker accepted five-second fixed controls with ten exits, a pooled minimum of ten and relay minima of either `[3,4,3]` or `[3,3,3]`. The checker blob matches `a15e29be`. Check individual ceilings and the two aligned sums for this opt-in placement. |

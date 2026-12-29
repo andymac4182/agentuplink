@@ -10,7 +10,7 @@ No faster host, later second or [single-relay trial](relay-capacity.md) can cove
 
 Use one opt-in `relay_groups` stdout JSONL file or `-` for stdin. Pin the duration,
 profile and targets before inspecting results. The five-second control follows
-the producer at `ec563616` with nine exits, three exit-holder processes, fixed
+the producer at `79d507dc` with nine exits, three exit-holder processes, fixed
 WebSocket placement and **60 requested calls/s across the shard**. Each relay
 must hold three exits and verify at least ten calls in each of those seconds.
 
@@ -73,6 +73,32 @@ end time is 3,579,999 ms. At 3,580,000 ms the producer refuses the window.
   `including_warmup_and_drain` reconciles the whole trial. Only the measured
   `seconds` determine throughput.
 
+### Fixed placement and two samples
+
+For the opt-in shard recorder with `placement: fixed`, exit number `n` connects
+to relay `n % 3` and reuses that endpoint on reconnect. Indices start at zero.
+The [parent](../crates/tunnel-test-harness/examples/relay_groups/run.rs) rotates
+each holder's relay list by the first exit index in its chunk. The
+[holder](../crates/tunnel-test-harness/examples/relay_groups/hold.rs) uses the
+local index, preserving the global order even for a short final chunk.
+In-process exits use that order directly. Shares do not weight fixed placement.
+The [other modes](../crates/tunnel-test-harness/examples/relay_groups/exits.rs)
+choose by connection (`any`), sticky slot (`same`) or session (`direct`).
+The checker applies no round-robin ceiling to those modes.
+
+Ten fixed exits give relay ceilings of `[4,3,3]`. With minima `[3,3,3]` the
+pooled minimum must be nine. With minima `[3,2,3]` it can be eight or nine,
+depending on whether the dips coincide. Target checks still apply separately.
+
+For each [pair of samples](../crates/tunnel-test-harness/examples/relay_groups/shard/observations.rs),
+subtract each relay minimum from its ceiling and reject negative differences.
+Sort the differences as `a ≥ b ≥ c`. Each dip occurs in at least one slot.
+The highest possible pooled minimum puts the largest dip in one slot and
+the other two together in the other slot. The inclusive range is
+`sum(relay minima)` through `window.exits - max(a, b + c)`.
+These checks establish consistency with the declared placement. The session
+counts alone cannot identify the individual devices observed in each slot.
+
 ## Evidence limits
 
 **Schema 1 always reports `production_pass: false`.** Changing a scope or adding
@@ -84,11 +110,11 @@ matching trial ID cannot establish freshness, so `replay_excluded` stays
 
 The report preserves the producer's pooled nearest-rank p50/p95/p99 in µs and
 checks them against the relay ranks. Exact recomputation requires the distributions
-(optional `latency_histogram_us` pairs of duration and count). Without per-slot
-session counts, independent recomputation of the pooled minimum is possible only
-when the sum of host minima reaches the exit count. Unavailable values stay `null`.
+(optional `latency_histogram_us` pairs of duration and count). The checker sets
+`recomputed_sessions_min` only when the lower and upper bounds agree. Otherwise
+the exact slot counts are unavailable and the field stays `null`.
 
-At `ec563616`, `caller_retries: 0` declares caller behavior. Independent
+At `79d507dc`, `caller_retries: 0` declares caller behavior. Independent
 `retries` and `unaccounted_writes` counts remain unknown unless supplied.
 When present they must reconcile and be zero. Two nonrotating samples per
 second and no observed session changes still leave continuous occupancy

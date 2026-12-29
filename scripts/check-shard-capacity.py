@@ -271,6 +271,23 @@ def check_health(row, at, exits):
         raise Invalid("more sessions than registered exits")
 
 
+def fixed_session_ceiling(exits, minima, label):
+    """Largest possible minimum of two aligned sums on three fixed relays."""
+    # fixed_ports rotates each holder's list by its first global exit index.
+    # The resulting round robin is independent of chunk size and shares.
+    base, extra = divmod(exits, RELAYS)
+    deficits = []
+    for relay, minimum in enumerate(minima):
+        assigned = base + int(relay < extra)
+        if minimum > assigned:
+            raise Invalid(f"{label} relay {relay}: sessions_min exceeds fixed allocation {assigned}")
+        deficits.append(assigned - minimum)
+    # Each deficit occurs in at least one slot. To minimize the larger
+    # combined deficit, put the largest alone and the other two together.
+    largest, middle, smallest = sorted(deficits, reverse=True)
+    return exits - max(largest, middle + smallest)
+
+
 def rank(n, p):
     return (n * p + 99) // 100
 
@@ -555,16 +572,23 @@ def measurement(rows, second, window, misses, failures):
         raise Invalid(f"{label}: aggregate observations disagree")
     # The Rust minimum of two simultaneous sums may exceed the sum of
     # individual minima when different relays dip in different slots.
-    floor = sum(row["sessions_min"] for row in hosts)
+    minima = [row["sessions_min"] for row in hosts]
+    floor = sum(minima)
     if total["sessions_min"] < floor:
         raise Invalid(f"{label}: aggregate sessions below sum of minima")
+    ceiling = window["exits"]
+    if window["placement"] == "fixed":
+        # check_window and check_health require three relays and both slots.
+        ceiling = fixed_session_ceiling(window["exits"], minima, label)
+        if total["sessions_min"] > ceiling:
+            raise Invalid(f"{label}: aggregate sessions exceed fixed two-sample maximum {ceiling}")
     limit = min(window["patience_seconds"], WARMUP + second + 1) * 1_000_000
     result = report_bucket(rows, label, limit, failures)
     result.update(second=second, start_ms=start, end_ms=start + 1000)
     for source, target in zip(rows, [*result["relays"], result["aggregate"]]):
         target.update({k: source[k] for k in HEALTH})
     result["aggregate"]["sessions_min_sum"] = floor
-    result["aggregate"]["recomputed_sessions_min"] = floor if floor == window["exits"] else None
+    result["aggregate"]["recomputed_sessions_min"] = floor if floor == ceiling else None
     return result
 
 
