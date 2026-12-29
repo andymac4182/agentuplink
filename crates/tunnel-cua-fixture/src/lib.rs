@@ -95,7 +95,11 @@ use tokio::net::{TcpListener, TcpStream};
 pub mod client {
     pub use tunnel_cua_device::client::*;
 }
+mod fault;
+mod ledger_rules;
 pub mod process;
+pub use fault::Fault;
+pub use ledger_rules::pointer_clicks_for;
 
 /// Re-export the pinned backend paths from the reusable device crate so the
 /// fixture and production dispatcher cannot drift.
@@ -167,20 +171,6 @@ impl LedgerEntry {
     pub const fn with_typed_characters(mut self, characters: usize) -> Self {
         self.typed_characters = characters;
         self
-    }
-}
-
-/// How many clicks one backend command performs.
-///
-/// **Read from the command name, at the fixture, at the moment the command is
-/// accepted.** A `double_click` is two clicks delivered by one command, which
-/// is precisely the case a counter of dispatches gets wrong.
-#[must_use]
-pub fn pointer_clicks_for(command: &str) -> u32 {
-    match command {
-        "left_click" | "right_click" => 1,
-        "double_click" => 2,
-        _ => 0,
     }
 }
 
@@ -425,100 +415,6 @@ impl Ledger {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-}
-
-/// A pathological behaviour the fixture can be told to perform for one
-/// command name.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Fault {
-    /// Behave correctly.
-    None,
-    /// Record the ledger entry, then answer 200 with framed `success: false`.
-    /// The trap: a classifier reading the status calls this a success.
-    SuccessFalse,
-    /// Record the ledger entry, then answer 200 with a `data: ` prefix and no
-    /// terminator. The command **was** dispatched; the answer is lost.
-    TruncateAfterLedger,
-    /// Record the ledger entry, then close the connection with no response at
-    /// all. Dispatched, and the outcome is unknown.
-    DropAfterLedger,
-    /// Answer a pre-dispatch `HTTPException` — a real 400 or 401 with **no**
-    /// `data:` framing — and record **nothing**. Never dispatched.
-    PreDispatchRejection { status: u16 },
-    /// Answer 503, as `UNAVAILABLE_WITHOUT_CONTAINER_NAME` does, and record
-    /// nothing. Deliberately unavailable, never dispatched.
-    Unavailable,
-    /// Record the ledger entry, then answer 200 with a framed payload that has
-    /// **no `success` member at all**. Absent is not true.
-    SuccessAbsent,
-    /// Record the ledger entry, then **answer nothing and hold the connection
-    /// open** until [`HANG_LIFETIME`] expires.
-    ///
-    /// The hung backend a supervisor exists to restart. It is deliberately
-    /// different from [`Fault::DropAfterLedger`]: that one ends the exchange
-    /// itself, so the outcome is decided before any supervisor could act. This
-    /// one leaves the exchange outstanding, so a restart is what ends it, and
-    /// the effect the backend already performed is recorded in the journal
-    /// before the restart happens. That ordering is the whole point -- a fault
-    /// injected before the ledger entry would make "the effect happened once"
-    /// unmeasurable.
-    ///
-    /// The lifetime is bounded so a fixture process that nobody restarts still
-    /// exits: an unbounded hang would leave a process behind on every failed
-    /// test run.
-    HangAfterLedger,
-    /// Record the ledger entry, then answer 200 with a framed payload that
-    /// **looks like a successful capture** but whose `success` is `false` —
-    /// the `{"success": True, **result}` shape the pin records, after the
-    /// merge.
-    ///
-    /// **This cannot be byte-distinct from [`Fault::SuccessFalse`] in the way
-    /// that matters, and the first review was right to say so.** The envelope
-    /// merge happens inside the *server*: by the time anything reaches a
-    /// socket there is exactly one `success` member, and a client cannot tell
-    /// an overriding handler result from a plain failure. That is the whole
-    /// hazard — there is no wire signal to key on — so the fault differs in
-    /// the only way it can, by carrying a success-shaped payload (`image`,
-    /// dimensions, no `error`) instead of an error string. What the test
-    /// built on it shows is narrower than "the override is detected": it is
-    /// that a payload which reads as a success in every other respect is still
-    /// classified as a failure on the strength of `success` alone.
-    ResultOverridesEnvelope,
-}
-
-impl Fault {
-    /// One word per fault: the variant in the low byte, and the status of a
-    /// [`Fault::PreDispatchRejection`] above it. Zero is [`Fault::None`], so a
-    /// freshly zeroed table behaves correctly.
-    fn encode(self) -> u32 {
-        match self {
-            Self::None => 0,
-            Self::SuccessFalse => 1,
-            Self::TruncateAfterLedger => 2,
-            Self::DropAfterLedger => 3,
-            Self::PreDispatchRejection { status } => 4 | (u32::from(status) << 8),
-            Self::Unavailable => 5,
-            Self::SuccessAbsent => 6,
-            Self::HangAfterLedger => 7,
-            Self::ResultOverridesEnvelope => 8,
-        }
-    }
-
-    fn decode(word: u32) -> Self {
-        match word & 0xFF {
-            1 => Self::SuccessFalse,
-            2 => Self::TruncateAfterLedger,
-            3 => Self::DropAfterLedger,
-            4 => Self::PreDispatchRejection {
-                status: u16::try_from(word >> 8).unwrap_or(u16::MAX),
-            },
-            5 => Self::Unavailable,
-            6 => Self::SuccessAbsent,
-            7 => Self::HangAfterLedger,
-            8 => Self::ResultOverridesEnvelope,
-            _ => Self::None,
-        }
     }
 }
 
@@ -910,17 +806,15 @@ async fn handle_cmd(
 
     let fault = faults.get(command);
 
-    // The two faults that mean "never dispatched" return **before** the ledger
-    // entry. Everything below this line has an entry, which is the whole
-    // mechanism by which a test can tell the two apart.
-    match fault {
-        Fault::PreDispatchRejection { status } => {
-            return unframed_error(stream, status, "Rejected before dispatch").await;
-        }
-        Fault::Unavailable => {
-            return unframed_error(stream, 503, "Service Unavailable").await;
-        }
-        _ => {}
+    // The pure boundary rule is also Kani checked: only these two faults
+    // return before the authoritative effect ledger is written.
+    if let Some(status) = fault.rejection_status() {
+        let message = if fault == Fault::Unavailable {
+            "Service Unavailable"
+        } else {
+            "Rejected before dispatch"
+        };
+        return unframed_error(stream, status, message).await;
     }
 
     ledger.record(

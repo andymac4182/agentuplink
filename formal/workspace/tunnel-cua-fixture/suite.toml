@@ -1,0 +1,21 @@
+theorems = [
+    "CuaFixtureRules.none_round_trips",
+    "CuaFixtureRules.success_false_round_trips",
+    "CuaFixtureRules.truncate_round_trips",
+    "CuaFixtureRules.drop_round_trips",
+    "CuaFixtureRules.rejection_status_round_trips",
+    "CuaFixtureRules.unavailable_round_trips",
+    "CuaFixtureRules.success_absent_round_trips",
+    "CuaFixtureRules.hang_round_trips",
+    "CuaFixtureRules.override_round_trips",
+    "CuaFixtureRules.pre_dispatch_exactly_matches_rejection_faults",
+    "CuaFixtureRules.unavailable_status_is_fixed",
+    "CuaFixtureRules.double_click_counts_two_effects",
+    "CuaFixtureRules.single_click_counts_one_effect",
+    "CuaFixtureRules.non_click_commands_count_no_pointer_effect",
+]
+
+[harnesses]
+fault_words_round_trip_without_changing_dispatch_boundary = 11
+arbitrary_fault_words_classify_ledger_boundary = 5
+single_commands_count_effects_not_dispatches = 5

@@ -106,10 +106,9 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-/// The byte string the supervisor writes before closing the pipe when it is
-/// ending the child in an orderly way and has already killed the group
-/// itself.  Any other content, or none at all, is a parent death.
-pub const STAND_DOWN: &[u8] = b"stand-down\n";
+mod watch_decision;
+pub use watch_decision::{EXIT_FIRED, EXIT_NOTHING_WATCHED, EXIT_STOOD_DOWN, STAND_DOWN};
+use watch_decision::{decision_status, watch_decision};
 
 /// The sentinel executable's file name.
 pub const SENTINEL_BIN: &str = "tunnel-deadman";
@@ -118,15 +117,6 @@ pub const SENTINEL_BIN: &str = "tunnel-deadman";
 /// overrides the search next to the running executable, which is what a test
 /// binary in Cargo’s build tree needs.
 pub const SENTINEL_PATH_ENV: &str = "TUNNEL_DEADMAN_BIN";
-
-/// The sentinel's exit status when it signalled the group.
-pub const EXIT_FIRED: i32 = 10;
-/// The sentinel's exit status when it was stood down.
-pub const EXIT_STOOD_DOWN: i32 = 0;
-/// The sentinel's exit status on a bare end of file when the group it was
-/// given had no member left when it started: that id belongs to nobody it
-/// watches, so it is never signalled (M3-18).
-pub const EXIT_NOTHING_WATCHED: i32 = 11;
 
 /// The argument that runs the executable as a group **pin** rather than as a
 /// sentinel; see [`watch`].
@@ -628,11 +618,9 @@ pub fn watch(leader: u32) -> i32 {
     // treated as a death: failing closed kills the group, failing open leaks
     // it.
     let _ = std::io::stdin().read_to_end(&mut received);
-    if received == STAND_DOWN {
-        return EXIT_STOOD_DOWN;
-    }
-    if !watched {
-        return EXIT_NOTHING_WATCHED;
+    let decision = watch_decision(watched, &received);
+    if let Some(status) = decision_status(decision) {
+        return status;
     }
     kill_group(leader);
     EXIT_FIRED

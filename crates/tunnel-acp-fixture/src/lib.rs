@@ -45,6 +45,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+mod correctness;
+use correctness::{IdentifierKind, append_marker, identifier_prefix, permission_stop_reason};
+
 /// The argv verb that runs the agent on stdio.
 pub const AGENT_MODE: &str = "agent";
 /// The argv verb that runs a descendant which deliberately leaves its process
@@ -237,8 +240,8 @@ fn id_key(id: &Value) -> String {
     // Keeps the JSON type, so a string "1" and a number 1 are different keys --
     // the same rule the supervisor applies.
     match id {
-        Value::String(text) => format!("s:{text}"),
-        other => format!("n:{other}"),
+        Value::String(text) => format!("{}{text}", identifier_prefix(IdentifierKind::String)),
+        other => format!("{}{}", identifier_prefix(IdentifierKind::Other), other),
     }
 }
 
@@ -332,12 +335,11 @@ async fn run_directive(
                 &format!("permission-outcome:{outcome}:{selected}"),
             )
             .await;
-            let stop = match (outcome.as_str(), selected.as_str()) {
-                ("cancelled", _) => "cancelled",
-                ("selected", REJECT_OPTION) => "refusal",
-                _ => "end_turn",
-            };
-            finish(&out, &id, stop).await;
+            let stop = permission_stop_reason(
+                outcome == "cancelled",
+                outcome == "selected" && selected == REJECT_OPTION,
+            );
+            finish(&out, &id, stop.as_str()).await;
         }
         "oversized" => {
             let bytes = argument
@@ -469,21 +471,6 @@ async fn run_directive(
             finish(&out, &id, "end_turn").await;
         }
     }
-}
-
-/// Concurrent prompts share this append-only ledger. A formatted write can
-/// split the name and newline into separate appends and merge two records.
-fn append_marker(writer: &mut impl std::io::Write, name: &str) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
-    if name.is_empty() || name.contains(['\r', '\n']) {
-        return Err(Error::from(ErrorKind::InvalidInput));
-    }
-    let record = format!("{name}\n");
-    // A second write after a short append might interleave with another turn.
-    if writer.write(record.as_bytes())? != record.len() {
-        return Err(Error::from(ErrorKind::WriteZero));
-    }
-    Ok(())
 }
 
 /// Never acknowledge a turn if its effect could not be recorded durably.

@@ -1,0 +1,22 @@
+theorems = [
+    "McpFixtureRules.setsid_route_round_trips",
+    "McpFixtureRules.daemon_route_round_trips",
+    "McpFixtureRules.unknown_route_is_refused",
+    "McpFixtureRules.route_spellings_are_distinct",
+    "McpFixtureRules.warm_worker_prefix_maps_to_zero",
+    "McpFixtureRules.probe_m0_prefix_maps_to_one",
+    "McpFixtureRules.probe_m1_prefix_maps_to_two",
+    "McpFixtureRules.receipt_range_iff_worker_and_sequence_are_valid",
+    "McpFixtureRules.first_sequence_is_valid",
+    "McpFixtureRules.last_sequence_is_valid",
+    "McpFixtureRules.zero_sequence_is_invalid",
+    "McpFixtureRules.sequence_above_limit_is_invalid",
+    "McpFixtureRules.unknown_worker_is_invalid",
+]
+
+[harnesses]
+detach_route_wire_spellings_round_trip_without_defaulting = 2
+receipt_fields_enforce_worker_and_sequence_bounds = 9
+receipt_parser_accepts_each_supported_worker_prefix = 3
+receipt_parser_refuses_noncanonical_markers = 6
+receipt_parser_refuses_over_limit_and_overflow_values = 3

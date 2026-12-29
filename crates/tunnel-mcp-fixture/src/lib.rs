@@ -63,6 +63,11 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
+mod detach_route;
+mod receipt;
+pub use detach_route::DetachRoute;
+use receipt::{SoakReceipt, parse_soak_receipt_marker};
+
 /// The synthetic stderr marker `crash` writes.  Tests assert it never
 /// reaches a consumer.
 pub const STDERR_MARKER: &str = "SYNTHETIC-FIXTURE-STDERR-MARKER";
@@ -113,49 +118,6 @@ pub const SUPERVISE_RETURN_TRIGGER: &str = "supervise.return";
 pub const DETACH_HOST_MODE: &str = "detach-host";
 /// The longest a synthetic descendant lives on its own.
 pub const DESCENDANT_LIFETIME: Duration = Duration::from_secs(180);
-
-/// How a descendant gets out of the supervised child's process group.
-///
-/// **Both routes must be measured, not one.**  They leave by different
-/// syscalls and a containment mechanism can close one and not the other: a
-/// mechanism that only tracked sessions would stop `setsid` and miss
-/// `setpgid`, and one that only tracked parentage would stop neither.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DetachRoute {
-    /// `setsid`: a brand new session *and* process group, and no controlling
-    /// terminal.  The classic server-goes-into-the-background move.
-    Setsid,
-    /// A double fork: the descendant is started by a middle process which
-    /// exits immediately, so the descendant is reparented to `init` and its
-    /// ancestry back to the supervisor is destroyed, and it is placed in a
-    /// process group of its own.  This is what a daemonizing server does, and
-    /// it defeats containment by parent-chain walking as well as containment
-    /// by process group.
-    Daemon,
-}
-
-impl DetachRoute {
-    /// The wire spelling used in tool arguments and argv.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Setsid => "setsid",
-            Self::Daemon => "daemon",
-        }
-    }
-
-    /// Parse the wire spelling.  An unknown route is [`None`] rather than a
-    /// silent default: a typo in a test must not quietly measure the other
-    /// route and report it under the wrong name.
-    #[must_use]
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "setsid" => Some(Self::Setsid),
-            "daemon" => Some(Self::Daemon),
-            _ => None,
-        }
-    }
-}
 
 /// Written next to a detached descendant's pid file: `ok` when the escape
 /// syscall succeeded, `err` when it did not.
@@ -257,42 +219,12 @@ pub fn prompt_text(name: &str) -> String {
 
 const SOAK_RECEIPTS_ENABLED: &str = "soak-receipts.enabled";
 const SOAK_RECEIPTS_LOG: &str = "soak-receipts.log";
-const MAX_SOAK_RECEIPT_SEQUENCE: u32 = 1_000_000;
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SoakReceipt {
-    worker_index: u8,
-    sequence: u32,
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SoakReceiptsMode {
     Disabled,
     Enabled,
     CheckFailed,
-}
-
-fn parse_soak_receipt_marker(marker: &str) -> Option<SoakReceipt> {
-    let (worker_index, sequence) = if let Some(sequence) = marker.strip_prefix("warm-a-mcp-") {
-        (0, sequence)
-    } else if let Some(sequence) = marker.strip_prefix("probe-m0-") {
-        (1, sequence)
-    } else {
-        (2, marker.strip_prefix("probe-m1-")?)
-    };
-    if sequence.is_empty()
-        || (sequence.len() > 1 && sequence.starts_with('0'))
-        || !sequence.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return None;
-    }
-    let sequence = sequence.parse::<u32>().ok()?;
-    (1..=MAX_SOAK_RECEIPT_SEQUENCE)
-        .contains(&sequence)
-        .then_some(SoakReceipt {
-            worker_index,
-            sequence,
-        })
 }
 
 /// The fixture server.

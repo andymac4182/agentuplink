@@ -1,0 +1,16 @@
+theorems = [
+    "AcpFixtureRules.string_and_nonstring_ids_are_disjoint",
+    "AcpFixtureRules.same_namespace_retains_payload_identity",
+    "AcpFixtureRules.cancellation_precedes_rejection",
+    "AcpFixtureRules.rejection_finishes_as_refusal",
+    "AcpFixtureRules.other_permission_outcomes_finish_turn",
+    "AcpFixtureRules.valid_marker_name_is_nonempty_without_linebreaks",
+    "AcpFixtureRules.accepted_marker_is_one_payload_and_one_newline",
+    "AcpFixtureRules.empty_and_embedded_linebreak_markers_are_refused",
+]
+
+[harnesses]
+bounded_marker_byte_names_reject_empty_and_linebreaks = 4
+marker_append_uses_one_write_or_refuses_before_writing = 4
+typed_waiter_id_prefixes_do_not_alias = 2
+permission_outcome_maps_to_one_v1_stop_reason = 4

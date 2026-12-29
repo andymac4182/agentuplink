@@ -1,0 +1,14 @@
+theorems = [
+    "DeadmanWatch.exact_token_stands_down",
+    "DeadmanWatch.exact_token_precedes_missing_group",
+    "DeadmanWatch.watched_non_token_fires",
+    "DeadmanWatch.unwatched_non_token_reports_no_target",
+    "DeadmanWatch.fire_requires_watched_non_token",
+    "DeadmanWatch.stand_down_requires_exact_token",
+    "DeadmanWatch.exit_statuses_are_distinct",
+    "DeadmanWatch.fire_has_no_stand_down_status",
+]
+
+[harnesses]
+bounded_pipe_payload_selects_fail_closed_watch_decision = 7
+watch_decision_status_mapping_is_distinct = 3
