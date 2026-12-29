@@ -63,6 +63,13 @@ admission, connection setup and prepared-script fallback. Returned TTLs are
 anchored before those waits. `put` and `invalidate` keep single-dispatch
 semantics, so a lost acknowledgement remains an unknown outcome.
 
+The existing [`custom_store` example](../crates/mesh-cache-distributed/examples/custom_store.rs)
+shares an in-memory backing store across two local fronts. The
+[`redis` example](../crates/mesh-cache-distributed/examples/redis.rs) uses one
+disposable loopback Redis and removes its test key after the read. See the
+[versioned API staging guide](mesh-api-docs.md) for their commands and the
+remaining #378 example coverage.
+
 These APIs are opt-in. Existing relay ownership, catalog data, consumer
 dependency pins and network formats are unchanged.
 
@@ -553,6 +560,11 @@ compatibility controls are exercised with synthetic additive and breaking
 fixtures using a synthetic Cargo/tool stand-in; they check gate orchestration,
 not the real tool's findings. The actual `cargo-semver-checks` run, first
 reviewed baseline and release qualification remain pending.
+
+### Versioned API documentation
+
+See the [local staging guide](mesh-api-docs.md) for the Rustdoc build,
+manifest checks and version selector.
 
 ### Release manifest
 

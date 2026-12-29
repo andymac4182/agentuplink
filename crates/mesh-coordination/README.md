@@ -61,7 +61,7 @@ same advertisement. A stale withdrawal leaves a replacement untouched.
 ## Redis backend
 
 With the `redis` feature enabled, `RedisBackend::new(shared)` keeps the existing
-single-connection path. Applications that want managed reconnects can pass an
+single-connection path with a caller-supplied `redis_transport::Shared`. Applications that want managed reconnects can pass an
 existing `redis_transport::Owner` to `RedisBackend::with_managed_owner(owner)`.
 The owner reruns the caller's `Verify` check on every new connection; that check
 must pin the expected Redis authority if reconnects must preserve authority
