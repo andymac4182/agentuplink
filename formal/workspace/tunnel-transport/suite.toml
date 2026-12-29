@@ -1,0 +1,8 @@
+theorems = [
+    "RefusalWindow.fresh_window",
+    "RefusalWindow.existing_window",
+    "RefusalWindow.admitted_count_stays_bounded",
+]
+
+[harnesses]
+refusal_log_window_preserves_time_and_burst = 4

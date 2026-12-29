@@ -21,7 +21,7 @@ behind it, through the last pending write (MPATH-03). The two 9P adapters use `n
 | [`mesh-coordination`](../crates/mesh-coordination/README.md) | Renewable fenced leases, shared fill results and expiring holder advertisements. Memory for one process and optional Redis for independent processes. |
 | `mesh-http` | Remove connection-specific headers, collect a bounded body, slice large owned records and reserve stream and connection bytes together. |
 | `mesh-transport` | [Peer connection pool](#peer-connection-pool), listener capacity, timeouts, overload decisions, request and socket counters and atomic pin snapshots. QUIC credit and HTTP/3 DATA transfers are [optional](#transport-features). |
-| `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. The `quic` feature checks initial receive credit. The `listener` feature reads one non-pipelined loopback HTTP/1.1 response at a time. |
+| `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. Its qualification contract runs named scenarios or suites and emits JSONL evidence. The `quic` feature checks initial receive credit. The `listener` feature reads one non-pipelined loopback HTTP/1.1 response at a time. |
 | `ninep-wire` | Borrowed reads, little-endian fields, qid and counted string encoding. Each product keeps its own error, name and session policy. |
 | `mesh-redis` | RESP2 command size and encoding, decimal fields, short bulk headers and an optional Tokio partial write and flush step. Both callers supply storage. |
 
@@ -217,6 +217,8 @@ sides. The loopback fixture limits delayed traffic to 8,192 packets and
 Run the shared tests from this checkout.
 
 ```sh
+cargo +1.95.0 test --locked --manifest-path crates/mesh-test-support/Cargo.toml --target-dir target/mesh-qualification
+python3 -I -B scripts/mesh-qualify.py --smoke --target-dir target/mesh-qualification --output /tmp/mesh-qualification.jsonl
 cargo test --locked -p mesh-http -p mesh-transport -p mesh-test-support --all-features
 cargo test --locked -p mesh-transport --no-default-features
 cargo test --locked -p tunnel-transport --test peer_pool_checkout
@@ -230,6 +232,12 @@ cargo test --locked -p tunnel-transport --test peer_stalls
 cargo test --release --locked -p tunnel-transport --test peer_stalls -- --ignored --nocapture --test-threads=1
 cargo test --locked -p tunnel-transport --test e1_peer_liveness -- --include-ignored --test-threads=1
 ```
+
+The shared scenario contract, report fields, required-fixture behavior and
+repeatable local commands are in the
+[mesh qualification guide](mesh-qualification.md). Its smoke check is a
+functional gate. Keep host-specific throughput baselines in the separate
+[`mesh-bench.py` guide](relay-mesh-http.md#how-it-was-measured).
 
 Each impairment profile runs four waves of eight streams. Check the
 connection identifier and cumulative accepted streams after each wave.
@@ -332,3 +340,27 @@ Cargo's locked resolver to check requirements. The
 [version controls](../scripts/test_mesh_versions.py) exercise a one-crate patch,
 an incompatible sibling revision and its coordinated upgrade, and invalid
 metadata.
+
+### Release manifest
+
+Generate the manifest from a local Git checkout that contains both immutable
+commits. Use the compiled Rust 1.95 report from the standalone consumer
+matrix and the benchmark JSONL from the same candidate. The benchmark driver
+records the full source ID alongside its abbreviated display label. Keep the
+reports with the manifest under their original filenames.
+
+```sh
+python3.11 scripts/mesh-release-manifest.py \
+  --release "$RELEASE" --candidate "$CANDIDATE_COMMIT" \
+  --previous-release "$PREVIOUS_RELEASE" --previous-commit "$PREVIOUS_COMMIT" \
+  --notes docs/mesh-release-notes.md \
+  --compatibility compatibility.json --benchmark benchmark.jsonl > mesh-release.json
+```
+
+In a clean consumer checkout, repeat the command with
+`--repository /path/to/agentuplink` and `--check mesh-release.json` instead of
+shell redirection. Verification resolves both full commit IDs, reconstructs
+the crate versions and coupled protocol patch trees, and checks the locked
+consumer profiles and benchmark report against the candidate. The notes path
+names a Markdown file committed in that candidate. The manifest stores
+artifact digests and source identities for the separate release gates.

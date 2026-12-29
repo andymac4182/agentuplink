@@ -105,9 +105,24 @@ The repository task tracker records local follow-ups and proof coverage.
   pending.
 - [#341](https://github.com/andymac4182/agentuplink/issues/341) shares the
   silence transitions across carriers at `f0429f5b`. The production
-  transition tests and both solvers passed. The joined carrier loopback
-  suite and measured failure bounds remain pending.
+  transition tests and both solvers passed. The two carrier loopback
+  suites passed 59 cases with three opt-in cases ignored. The persistent
+  outage was noticed after 1.49 s on HTTP/3 and 1.64–1.66 s across the four
+  TCP modes. Connections closed after 5.25 s and 5.44–5.46 s respectively.
+  A second peer kept serving before, during and after the outage. The
+  one-way interruption matrix is in progress.
 - [#347](https://github.com/andymac4182/agentuplink/issues/347) has a bounded
   scheduler and replay records at `8f9209e0`. Six focused Rust tests and
-  strict Clippy passed on Rust 1.100.1. The runner integration from #346
-  and the minimum Rust version check remain pending.
+  strict Clippy passed on Rust 1.100.1. The suite passed on Rust 1.95.0
+  and also ran successfully with the #346 runner tests.
+- [#346](https://github.com/andymac4182/agentuplink/issues/346) passed 12
+  locked tests on Rust 1.95.0. The portable smoke produced four records,
+  including a confirmed injected failure and timeout with process, port,
+  and directory cleanup. The fast and real-socket suite passed. Disabling
+  its required loopback fixture produced a failed verdict and exit 1.
+  The hosted smoke result is pending.
+- [#380](https://github.com/andymac4182/agentuplink/issues/380) has a
+  deterministic generator and verifier. Five synthetic clean-checkout
+  controls passed, including changed patch trees, missing crates, dirty
+  source and reports for other revisions. A qualified library candidate
+  with its published predecessor and the required reports remains pending.

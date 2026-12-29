@@ -869,7 +869,14 @@ async fn a_planned_stop_finishes_what_was_admitted() -> TestResult {
         // So is one that already finds nobody at the address.
         let late = timeout(PATIENCE, async {
             loop {
-                match exchange(&client, address, "/echo", b"late").await {
+                // Read the response outcome directly. A concurrent body write
+                // can report an inactive stream before the read exposes the
+                // protocol's typed refusal.
+                let outcome = match client.open(destination.clone(), post("/echo")).await {
+                    Ok(mut late) => late.recv_response().await.map(drop),
+                    Err(error) => Err(error),
+                };
+                match outcome {
                     // Over HTTP/3 the refusal can come before the GOAWAY. It
                     // then says only that nothing ran.
                     Ok(_) | Err(PeerTransportError::Capacity) => {
@@ -2239,10 +2246,16 @@ async fn a_silent_peer_costs_a_call_a_second_over_tcp_too() -> TestResult {
     async fn over(carrier: PeerCarrier) -> TestResult {
         let pki = Pki::new();
         let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+        let c = pki.relay("relay-c");
         let limits = PeerTransportLimits::default().noticing_silence(PeerSilence::default());
         let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
         let wire = Wire::before(server.tcp).await?;
-        let (client, _) = client(&pki, &a, pins(&[&b]), limits, carrier)?;
+        let healthy = Server::start(&pki, &c, pins(&[&a]), limits.clone(), &TCP).await?;
+        let (client, _) = client(&pki, &a, pins(&[&b, &c]), limits, carrier)?;
+        let healthy_to = PeerDestination::new(healthy.tcp, SERVER_NAME);
+        let mut healthy_stream = client.open(healthy_to, post("/echo")).await?;
+        timeout(PATIENCE, healthy_stream.recv_response()).await??;
+        echoes(&mut healthy_stream, b"before loss").await?;
         let to = PeerDestination::new(wire.address, SERVER_NAME);
 
         // The answer takes longer than silence may last.
@@ -2271,10 +2284,24 @@ async fn a_silent_peer_costs_a_call_a_second_over_tcp_too() -> TestResult {
         );
         assert!(took >= Duration::from_secs(1), "{carrier}: {took:?}");
         assert!(took < Duration::from_millis(2_500), "{carrier}: {took:?}");
-        while !client.pool_stats().await.pooled_connections[0].closed {
+        echoes(&mut healthy_stream, b"during loss").await?;
+        while !client
+            .pool_stats()
+            .await
+            .pooled_connections
+            .iter()
+            .any(|connection| connection.closed)
+        {
             assert!(began.elapsed() < Duration::from_secs(7), "{carrier}");
             sleep(Duration::from_millis(50)).await;
         }
+        eprintln!(
+            "{carrier}: silence noticed after {took:?}, closed by {:?}",
+            began.elapsed()
+        );
+        echoes(&mut healthy_stream, b"after closure").await?;
+        healthy_stream.finish().await?;
+        healthy.stop().await?;
         server.stop().await
     }
     let (a, b, c, d) = tokio::join!(over(TCP[0]), over(TCP[1]), over(TCP[2]), over(TCP[3]));
