@@ -194,11 +194,10 @@ def base_record(args, started):
             "cases": [],
             "resource_evidence": {},
             "uncovered_combinations": [
-                {"combination": "http3", "reason": "not selected by this TCP-carrier matrix"},
                 {"combination": "http1-plain", "reason": "not selected by this matrix"},
                 {
                     "combination": "all other carrier pairs and feature combinations",
-                    "reason": "the scenario runs one explicit common carrier and one carrier unique to each endpoint configuration",
+                    "reason": "the scenario runs two common carriers and one TCP carrier unique to each endpoint configuration",
                 },
             ],
             "application_scope": "authenticated peer transport only",
@@ -512,8 +511,7 @@ def append_call(cases, name, client_identity, server_identity, carrier, limits, 
 
 def run_matrix(args, baseline, candidate, record):
     cases = record["compatibility"]["cases"]
-    # Every fixture server also has the QUIC/HTTP3 endpoint. We report it as
-    # enabled while selecting only the listed TCP carriers in this matrix.
+    # Every fixture server binds HTTP/3 alongside its selected TCP carriers.
     baseline["enabled_carriers"] = ["http3", COMMON_CARRIER, BASELINE_ONLY_CARRIER]
     candidate["enabled_carriers"] = ["http3", COMMON_CARRIER, CANDIDATE_ONLY_CARRIER]
     fixture_temp = tempfile.TemporaryDirectory(prefix="mesh-compat-")
@@ -562,6 +560,22 @@ def run_matrix(args, baseline, candidate, record):
             stops_completed = stops_completed and evidence["process_exited"] and not evidence["timed_out"]
             return evidence
 
+        def echo_case(name, client, endpoint, server_identity, carrier, limits):
+            result = call(
+                client,
+                pki,
+                endpoint,
+                carrier,
+                "/echo",
+                limits["client_config"],
+                body_file=body_file,
+                expect_file=body_file,
+            )
+            append_call(
+                cases, name, client, server_identity, carrier, limits, result,
+                expected_ok=True, expected_exact=True,
+            )
+
         baseline_limits = make_limits(1024, 4096, 5000, 7000)
         baseline_server = add_server(
             baseline,
@@ -569,26 +583,13 @@ def run_matrix(args, baseline, candidate, record):
             baseline_limits["server_config"],
         )
         common_limits = make_limits(2048, 4096, 5000, 7000)
-        reverse = call(
-            candidate,
-            pki,
-            baseline_server,
-            COMMON_CARRIER,
-            "/echo",
-            common_limits["client_config"],
-            body_file=body_file,
-            expect_file=body_file,
+        echo_case(
+            "candidate-client-to-baseline-server", candidate, baseline_server, baseline,
+            COMMON_CARRIER, common_limits,
         )
-        append_call(
-            cases,
-            "candidate-client-to-baseline-server",
-            candidate,
-            baseline,
-            COMMON_CARRIER,
-            common_limits,
-            reverse,
-            expected_ok=True,
-            expected_exact=True,
+        echo_case(
+            "candidate-client-to-baseline-server-http3", candidate, baseline_server, baseline,
+            "http3", common_limits,
         )
 
         refusal_limits = make_limits(1024, 4096, 5000, 7000)
@@ -663,26 +664,13 @@ def run_matrix(args, baseline, candidate, record):
             refusal_case["verdict"] = "failed"
             refusal_case["failure"] = "no-common-carrier refusal did not preserve the mutation count"
 
-        baseline_control = call(
-            baseline,
-            pki,
-            baseline_server,
-            BASELINE_ONLY_CARRIER,
-            "/echo",
-            baseline_limits["client_config"],
-            body_file=body_file,
-            expect_file=body_file,
+        echo_case(
+            "baseline-same-version-control", baseline, baseline_server, baseline,
+            BASELINE_ONLY_CARRIER, baseline_limits,
         )
-        append_call(
-            cases,
-            "baseline-same-version-control",
-            baseline,
-            baseline,
-            BASELINE_ONLY_CARRIER,
-            baseline_limits,
-            baseline_control,
-            expected_ok=True,
-            expected_exact=True,
+        echo_case(
+            "baseline-same-version-control-http3", baseline, baseline_server, baseline,
+            "http3", baseline_limits,
         )
         baseline_mutation = call(
             baseline,
@@ -735,47 +723,21 @@ def run_matrix(args, baseline, candidate, record):
             candidate_limits["server_config"],
         )
         forward_limits = make_limits(1024, 8192, 5000, 4000)
-        forward = call(
-            baseline,
-            pki,
-            candidate_server,
-            COMMON_CARRIER,
-            "/echo",
-            forward_limits["client_config"],
-            body_file=body_file,
-            expect_file=body_file,
+        echo_case(
+            "baseline-client-to-candidate-server", baseline, candidate_server, candidate,
+            COMMON_CARRIER, forward_limits,
         )
-        append_call(
-            cases,
-            "baseline-client-to-candidate-server",
-            baseline,
-            candidate,
-            COMMON_CARRIER,
-            forward_limits,
-            forward,
-            expected_ok=True,
-            expected_exact=True,
+        echo_case(
+            "baseline-client-to-candidate-server-http3", baseline, candidate_server, candidate,
+            "http3", forward_limits,
         )
-        candidate_control = call(
-            candidate,
-            pki,
-            candidate_server,
-            CANDIDATE_ONLY_CARRIER,
-            "/echo",
-            candidate_limits["client_config"],
-            body_file=body_file,
-            expect_file=body_file,
+        echo_case(
+            "candidate-same-version-control", candidate, candidate_server, candidate,
+            CANDIDATE_ONLY_CARRIER, candidate_limits,
         )
-        append_call(
-            cases,
-            "candidate-same-version-control",
-            candidate,
-            candidate,
-            CANDIDATE_ONLY_CARRIER,
-            candidate_limits,
-            candidate_control,
-            expected_ok=True,
-            expected_exact=True,
+        echo_case(
+            "candidate-same-version-control-http3", candidate, candidate_server, candidate,
+            "http3", candidate_limits,
         )
         candidate_mutation = call(
             candidate,

@@ -393,8 +393,8 @@ directions, baseline-to-baseline and candidate-to-candidate controls, and
 separate chunk and stream-timeout limits, with each sender chunk bound at or
 below its peer's receive bound. The baseline enables HTTP/3, `http2-plain` and
 `http1`; the candidate enables HTTP/3, `http2-plain` and `http2`. The matrix
-selects `http2-plain` as the common carrier, `http1` for the baseline control,
-and `http2` for the candidate control. A candidate-only carrier request to the
+exercises `http2-plain` and `http3` in both mixed-build directions, and verifies
+same-build controls over `http3`, baseline `http1`, and candidate `http2`. A candidate-only carrier request to the
 baseline server is made with one selected carrier and no fallback. That request
 targets a counted mutation; the before/after handler count must stay unchanged.
 Positive same-version mutation controls must each return and retain a count of
@@ -411,8 +411,8 @@ This is wire-fixture evidence. It does not enable mixed-version relay
 deployments or certify owner routing. The following combinations remain
 uncovered and must be reported as such:
 
-- HTTP/3 exercise, HTTP/1.1 plain, and carrier pairs beyond the explicit common
-  and one-sided cases above.
+- HTTP/1.1 plain and carrier pairs beyond the explicit common and one-sided
+  cases above.
 - Redis membership, owner fencing, authorization refresh, protocol-feature
   negotiation, rotation markers, public HTTP/9P streams, or recovery of
   application-side effects across relay replacement.
