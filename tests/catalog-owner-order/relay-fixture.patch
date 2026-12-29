@@ -1,0 +1,69 @@
+--- a/crates/tunnel-relay/src/actor_owner_write_tests.rs
++++ b/crates/tunnel-relay/src/actor_owner_write_tests.rs
+@@ -35,6 +35,9 @@
+     MaintenanceAuthorityFailure, MaintenanceAuthorityOperation, RelayActor, SessionKey,
+     maintenance_authority_category,
+ };
++
++#[path = "../../../tests/catalog-owner-order/delayed_claim.rs"]
++mod delayed_claim;
+
+ /// The owner lease the fixture claims and the actor is configured with.
+ const OWNER_LEASE: Duration = Duration::from_secs(30);
+@@ -78,6 +81,8 @@
+     lose_renew_reply: AtomicBool,
+     /// The next claims commit and report an unknown outcome.
+     lose_claim_replies: AtomicUsize,
++    /// Hold one dispatched claim until its test delivers it to the authority.
++    delayed_claim: Option<delayed_claim::Gate>,
+     claim_calls: AtomicUsize,
+     renew_calls: AtomicUsize,
+     pub(super) current_owner_calls: AtomicUsize,
+@@ -112,6 +117,7 @@
+             inner,
+             lose_renew_reply: AtomicBool::new(false),
+             lose_claim_replies: AtomicUsize::new(0),
++            delayed_claim: None,
+             claim_calls: AtomicUsize::new(0),
+             renew_calls: AtomicUsize::new(0),
+             current_owner_calls: AtomicUsize::new(0),
+@@ -291,7 +297,10 @@
+     }
+
+     async fn claim_owner(&self, request: &OwnerClaimRequest) -> Result<OwnerClaim, CatalogError> {
+-        self.claim_calls.fetch_add(1, Ordering::AcqRel);
++        let first = self.claim_calls.fetch_add(1, Ordering::AcqRel) == 0;
++        if first && let Some(gate) = &self.delayed_claim {
++            return Err(gate.hold(request).await);
++        }
+         let claim = self.inner.claim_owner(request).await?;
+         let lost =
+             self.lose_claim_replies
+@@ -334,7 +343,11 @@
+                 std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
+             ));
+         }
+-        self.inner.release_owner(token).await
++        let released = self.inner.release_owner(token).await?;
++        if released && let Some(gate) = &self.delayed_claim {
++            gate.released.notify_one();
++        }
++        Ok(released)
+     }
+
+     async fn current_owner(
+@@ -347,7 +360,13 @@
+         let mode = OwnerReadMode::from_discriminant(self.owner_read.load(Ordering::Acquire));
+         match mode {
+             OwnerReadMode::Authoritative => {
+-                self.inner.current_owner(tenant_id, device_id, at).await
++                let owner = self.inner.current_owner(tenant_id, device_id, at).await?;
++                if owner.is_none()
++                    && let Some(gate) = &self.delayed_claim
++                {
++                    gate.absent.notify_one();
++                }
++                Ok(owner)
+             }
+             OwnerReadMode::Fail => Err(CatalogError::Database(
+                 std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),

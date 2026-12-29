@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-29T03:30:44+10:00
+Last updated: 2026-12-29T10:13:00+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1921,7 +1921,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 | AU-REDIS-DRIVER-13 | [x] Preserve FIFO when the first blocked acquisition exhausts its cooperative budget. | verified local | codex-kookaburra | [Lifecycle checks](testing.md#redis-lease-lifecycle-correspondence). Use a single FIFO turn through publication. A constrained first poll kept its place on Tokio 1.54.2. Overlapping polls could bypass the turn after observing stale availability. Verified cancellation, expiry and shutdown while the head is paused. | 2026-12-28T12:27:26+10:00 |
 | AU-CATALOG-BATCH-01 | [ ] Check reply counts and first-poll ordering in the [default Redis batcher](../crates/tunnel-catalog/src/redis/batch.rs). | implemented awaiting verification | codex-oriole | [Static review and pending checks](#default-redis-batch-replies). Reject the entire malformed batch, preserve exact groups and the [EC-014](m7-edge-cases.md#numbered-edge-case-inventory) unknown outcome for dispatched writes. | — |
 | AU-CATALOG-BATCH-02 | [ ] Bound each gather when new callers replace expired or abandoned commands. | implemented awaiting verification | codex-oriole | [Static review and pending reruns](#default-redis-batch-replies). Bound examined candidates independently of accepted commands. Check handoff, yield, FIFO and [EC-014](m7-edge-cases.md#numbered-edge-case-inventory) dispatch uncertainty under refill. | — |
-| AU-CATALOG-ORDER-01 | [ ] Check a delayed owner claim while the relay stays up. | planned | Unassigned | Hold a dispatched claim past its reply deadline, let cleanup read no owner on the catalog connection, then deliver the claim before lease expiry. Check for a busy lease, continued refusal of admission, no replay and no release of a successor. See [EC-020](m7-edge-cases.md#numbered-edge-case-inventory). | — |
+| AU-CATALOG-ORDER-01 | [ ] Check a delayed owner claim while the relay stays up. | blocked | codex-oriole | [Delayed claim fixture, call trace and reruns](../tests/catalog-owner-order/README.md) against `79d507dc`. Await relay test hook coordination and a build slot. Check no dispatch or replay, a busy lease until release or expiry, clean joins, independent releases, successor fencing and shutdown evidence. See [EC-014, EC-020 and EC-026](m7-edge-cases.md#numbered-edge-case-inventory). | — |
 | AU-CATALOG-PROOF-01 | [ ] Check the default catalog batcher for one dispatch per ticket, sampled deadline refusal, bounded selection, cancellation, uncertain handoff, FIFO and exact ordinary and atomic pipeline replies. | implemented awaiting verification | codex-godwit / codex-plover | [Bounded scan integration](../formal/redis/catalog/README.md#bounded-scan-integration). Compare the 256th and 257th candidates, including an empty round. Run the production regressions, isolated Rust, Lean and Kani controls on the integrated input. [Historical checks](../formal/redis/catalog/README.md#review-follow-up) cover earlier sources. | — |
 | AU-HTTP-PIN-01 | [x] Distinguish the historical HTTP pin from current recovery controls. | verified local | codex-teal | Checked the [HTTP pin qualification](production-readiness.md#verified-http-build) against the pinned and current source and operator docs. Documentation scope only. Artifact and target acceptance remain open. | 2026-12-28T13:28:16+10:00 |
 | AU-PUBLIC-01 | [x] Keep a retry from duplicating a TCP capsule after a short write. | verified local | codex-ibis | Interrupted writes after each proper prefix produced exactly one TCP capsule. A failed first write produced no bytes on the following write. Cancelling behind a blocked capsule preserved only the two accepted payloads. See `736a23c7` in Completion history. | 2026-12-28T14:35:12+10:00 |
@@ -1993,7 +1993,8 @@ sink is ready. A full channel or a limiter would invalidate this argument.
 This orders surviving requests on one connection only. Completions can
 race. [Owner writes](../crates/tunnel-catalog/src/redis.rs) share a device
 lane while [claim cleanup](../crates/tunnel-relay/src/actor.rs) reads
-`current_owner` on the catalog lane. AU-CATALOG-ORDER-01 remains untested.
+`current_owner` on the catalog lane. [AU-CATALOG-ORDER-01](../tests/catalog-owner-order/README.md)
+stages that ordering separately. Execution remains pending.
 
 For AU-CATALOG-BATCH-02, each gather examines up to 256 entries including
 its first, even when every refusal immediately frees a slot for another.
@@ -6306,3 +6307,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-28T22:44:00+10:00 | T3C-73 | new scope | Live T3 Connect testing found `POST /v1/client/t3chat-link-requests` answering 500 instead of 501 `not_supported`. |
 | 2026-12-28T23:18:16+10:00 | T3C-73 | first completion | `links::t3_chat_linking_is_not_supported` passed against Redis, and the live two-server rerun got 501 `not_supported`. Formatting, Clippy and `cargo test --workspace --locked` passed. Hosted CI was not run. |
 | 2026-12-29T03:30:44+10:00 | REDIS-326 | matched live Redis race | Refreshed standalone `tests/redis-transport-contract/race/Cargo.lock` and built `--locked`. Matched GET race against disposable loopback `redis-server` 8.10.3 exited 0 with 30 rows and zero errors, timeouts and worker failures. Recorded per-backend median `ops_s` and `p99_ns` for owned and view at concurrency 64 and 256. Status remains implemented awaiting verification; workspace acceptance and hosted CI remain open. |
+| 2026-12-29T10:04:55+10:00 | AU-CATALOG-ORDER-01 | review | Checked the routing after #325–333 at `79d507dc`. The catalog still uses separate redis-rs connections for owner writes and cleanup reads. The existing lost-reply test applies the write before reporting a timeout. Stage a controlled reversal of that order. No live observation. |
+| 2026-12-29T10:13:00+10:00 | AU-CATALOG-ORDER-01 | test candidate | Staged four controls and two opt-in assertions for live cleanup and shutdown. The isolated hook passes `git apply --check` against `79d507dc`. Focused Rust 1.100.1 rustfmt passed on the fixture and the proposed parent in memory. The hook is unapplied. No production edits, builds, test execution or Redis observation. |
