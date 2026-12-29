@@ -76,6 +76,22 @@ publish = false
         self.review_path = "docs/mesh-compatibility-baselines/synthetic.json"
         self.notes_path = "docs/mesh-release-notes.md"
         self.calls = self.root / "calls.log"
+        if os.name == "nt":
+            self.cargo = self.root / "fake-cargo.cmd"
+            self.cargo.write_text('''@echo off
+if "%~1"=="metadata" exit /b 0
+if "%~3"=="--version" (
+  echo cargo-semver-checks 0.52.0
+  exit /b 0
+)
+>>"%MESH_API_COMPAT_TEST_LOG%" echo %*
+if "%MESH_API_COMPAT_FAKE_BREAK%"=="1" if not "%MESH_API_COMPAT_FAKE_BREAK_ALLOWED%"=="1" (
+  echo synthetic breaking API example 1>&2
+  exit /b 1
+)
+exit /b 0
+''', encoding="utf-8")
+            return
         self.cargo = self.root / "fake-cargo"
         self.cargo.write_text('''#!/bin/sh
 if [ "$1" = metadata ]; then exit 0; fi
