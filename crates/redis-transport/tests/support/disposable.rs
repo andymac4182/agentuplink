@@ -169,6 +169,20 @@ async fn request_info(
 }
 
 impl Redis {
+    // Model a lost supervisor without starting a process. No connection to
+    // the listener at addr can pass the first live-child check.
+    pub(super) fn disconnected(addr: SocketAddr, pid: u32) -> Self {
+        assert_eq!(addr.ip(), Ipv4Addr::LOCALHOST);
+        Self {
+            supervisor: None,
+            stop_budget: STOP,
+            relay: tokio::task::JoinSet::new(),
+            replication_port: None,
+            addr,
+            owner: Owner::disconnected(pid),
+        }
+    }
+
     /// For synthetic ACL tests that must log in before INFO. After AUTH,
     /// verify the same session with owner.verify before permitting use.
     pub async fn login_stream(&self, deadline: Instant) -> io::Result<TcpStream> {
@@ -708,6 +722,21 @@ fn start_child(
         .spawn()
 }
 
+// Only an exited child with a logged bind conflict permits another
+// reservation (zero on the private pipe). Never echo the private log.
+pub(super) fn startup_pid(pid: u32, exited: bool, log: &str) -> io::Result<Option<u32>> {
+    if exited {
+        if log
+            .lines()
+            .any(|s| s.contains("Address already in use") && s.contains("bind"))
+        {
+            return Ok(Some(0));
+        }
+        return Err(io::Error::other("Redis exited during startup"));
+    }
+    Ok(log.contains("Ready to accept connections").then_some(pid))
+}
+
 fn serve(child: &mut Child, home: &Path, mut input: io::Stdin) -> io::Result<()> {
     let mut output = io::stderr();
     let end = Clock::now() + Duration::from_secs(3);
@@ -725,18 +754,11 @@ fn serve(child: &mut Child, home: &Path, mut input: io::Stdin) -> io::Result<()>
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        if exited {
-            // Never echo a startup log. It can contain synthetic ACL options.
-            if log
-                .lines()
-                .any(|s| s.contains("Address already in use") && s.contains("bind"))
-            {
-                return output.write_all(&0_u32.to_be_bytes());
+        if let Some(pid) = startup_pid(child.id(), exited, &log)? {
+            output.write_all(&pid.to_be_bytes())?;
+            if pid == 0 {
+                return Ok(());
             }
-            return Err(io::Error::other("Redis exited during startup"));
-        }
-        if log.contains("Ready to accept connections") {
-            output.write_all(&child.id().to_be_bytes())?;
             break;
         }
         if Clock::now() >= end {
@@ -1016,15 +1038,10 @@ fn stalled_close_defers_reaping() {
     }
     let (mut child, report) = scripted_fixture().unwrap();
     let gate = child.stdin.take().unwrap();
-    let owner = Owner::disconnected(child.id());
-    let redis = Redis {
-        supervisor: Some(child),
-        stop_budget: TICK * 2,
-        relay: tokio::task::JoinSet::new(),
-        replication_port: None,
-        addr: report.addr,
-        owner: owner.clone(),
-    };
+    let mut redis = Redis::disconnected(report.addr, child.id());
+    let owner = redis.owner.clone();
+    redis.supervisor = Some(child);
+    redis.stop_budget = TICK * 2;
     let start = Clock::now();
     let error = redis.close().unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::TimedOut);

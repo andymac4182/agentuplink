@@ -1,88 +1,43 @@
-//! Live disposable `redis-server` acceptance tests for GitHub issues #325–#333.
+//! Disposable loopback Redis acceptance for GitHub issues #325–#333.
+//! Every live case opts in with --ignored and owns its Redis supervisor.
+
+// Keep the shared helper's tests distinct from real.rs and upstream_tls.rs.
+#[path = "support/disposable.rs"]
+mod mesh_disposable;
 
 use std::{
-    net::SocketAddr,
-    process::{Child, Command, Stdio},
+    net::TcpListener,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
+use mesh_disposable::Redis;
 use redis_transport::{
     ConnectConfig, Dial, Error, Factory, Fresh, Isolation, Kind, Login, OpKind, Owner, OwnerConfig,
     PreparedScript, Request, RetryPolicy, Script, Sent, SharedConfig, SnapshotLimits, SnapshotRead,
     Stage, Value, Verify, execute_snapshot, shared_cost, unshared_cost,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    time::{Instant, sleep},
+    io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex},
+    net::TcpStream,
+    sync::{mpsc, watch},
+    time::{Instant, sleep, timeout_at},
 };
 
-struct RedisServer {
-    child: Child,
-    addr: SocketAddr,
+fn close(redis: Arc<Redis>) {
+    Arc::into_inner(redis)
+        .expect("a Redis dial is still in progress")
+        .close()
+        .unwrap();
 }
 
-impl RedisServer {
-    async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        Self::start_on(addr).await
-    }
-
-    async fn start_on(addr: SocketAddr) -> Self {
-        let mut child = Command::new("redis-server")
-            .args([
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &addr.port().to_string(),
-                "--save",
-                "",
-                "--appendonly",
-                "no",
-                "--protected-mode",
-                "yes",
-                "--daemonize",
-                "no",
-                "--loglevel",
-                "warning",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("redis-server must be installed");
-
-        for _ in 0..200 {
-            if TcpStream::connect(addr).await.is_ok() {
-                return Self { child, addr };
-            }
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("disposable redis-server exited early: {status}");
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("disposable redis-server did not start on {addr}");
-    }
-}
-
-impl Drop for RedisServer {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-#[derive(Clone)]
+// A factory can outlive a child. Only #325 publishes a new child after
+// explicit shutdown and a supervised restart on the exact same port.
 struct TcpDialer {
-    addr: SocketAddr,
+    child: watch::Receiver<Weak<Redis>>,
     dials: Arc<AtomicUsize>,
     delay: Duration,
 }
@@ -93,19 +48,21 @@ impl Dial for TcpDialer {
     async fn dial(&self, deadline: Instant) -> Result<TcpStream, Error> {
         self.dials.fetch_add(1, Ordering::SeqCst);
         if !self.delay.is_zero() {
-            tokio::select! {
-                () = sleep(self.delay) => {}
-                () = tokio::time::sleep_until(deadline) => {
-                    return Err(Error::refused("dial timed out"));
-                }
-            }
+            timeout_at(deadline, sleep(self.delay))
+                .await
+                .map_err(|_| Error::refused("dial timed out"))?;
         }
-        let stream = tokio::time::timeout_at(deadline, TcpStream::connect(self.addr))
+        let redis = self
+            .child
+            .borrow()
+            .upgrade()
+            .ok_or(Error::refused("Redis fixture closed"))?;
+        // Includes both liveness checks and INFO on this exact connection,
+        // under the caller's deadline, before even the factory PING.
+        redis
+            .checked_stream(deadline)
             .await
-            .map_err(|_| Error::refused("connect timed out"))?
-            .map_err(|_| Error::refused("connect refused"))?;
-        let _ = stream.set_nodelay(true);
-        Ok(stream)
+            .map_err(|_| Error::refused("unverified Redis child"))
     }
 }
 
@@ -123,27 +80,32 @@ impl Verify for PingVerify {
     }
 }
 
-fn make_owner(addr: SocketAddr, config: OwnerConfig) -> (Owner, Arc<AtomicUsize>) {
-    make_owner_delayed(addr, config, Duration::ZERO)
+fn make_owner_delayed(
+    redis: &Arc<Redis>,
+    config: OwnerConfig,
+    delay: Duration,
+) -> (Owner, Arc<AtomicUsize>) {
+    let (_, child) = watch::channel(Arc::downgrade(redis));
+    make_owner(child, config, delay)
 }
 
-fn make_owner_delayed(
-    addr: SocketAddr,
+fn make_owner(
+    child: watch::Receiver<Weak<Redis>>,
     config: OwnerConfig,
     delay: Duration,
 ) -> (Owner, Arc<AtomicUsize>) {
     let dials = Arc::new(AtomicUsize::new(0));
-    let factory = Arc::new(Factory::new(
-        TcpDialer {
-            addr,
-            dials: Arc::clone(&dials),
-            delay,
-        },
-        Login::default(),
-        PingVerify,
-        ConnectConfig::default(),
-    ));
-    (Owner::new(factory, config), dials)
+    let dial = TcpDialer {
+        child,
+        dials: Arc::clone(&dials),
+        delay,
+    };
+    (owner_for(dial, config), dials)
+}
+
+fn owner_for(dial: impl Dial, config: OwnerConfig) -> Owner {
+    let factory = Factory::new(dial, Login::default(), PingVerify, ConnectConfig::default());
+    Owner::new(Arc::new(factory), config)
 }
 
 fn deadline() -> Instant {
@@ -158,19 +120,106 @@ fn bulk_string(reply: &redis_transport::Reply) -> Option<String> {
     }
 }
 
+// Neither log classification nor the dial path below starts any process.
+#[tokio::test]
+async fn mesh_port_collision_never_probes_the_held_listener() {
+    let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    held.set_nonblocking(true).unwrap();
+    let addr = held.local_addr().unwrap();
+    let conflict = "Could not create server TCP listening socket: bind: Address already in use";
+    assert_eq!(
+        mesh_disposable::startup_pid(41, false, conflict).unwrap(),
+        None
+    );
+    assert_eq!(
+        mesh_disposable::startup_pid(41, true, conflict).unwrap(),
+        Some(0)
+    );
+
+    // A stale factory cannot treat a listener on the old port as a restart.
+    let lost = Arc::new(Redis::disconnected(addr, 41));
+    let (replace, child) = watch::channel(Arc::downgrade(&lost));
+    let dial = TcpDialer {
+        child,
+        delay: Duration::ZERO,
+        dials: Arc::new(AtomicUsize::new(0)),
+    };
+    assert_eq!(
+        dial.dial(deadline()).await.unwrap_err().kind(),
+        &Kind::Refused("unverified Redis child")
+    );
+    close(lost);
+    assert_eq!(
+        dial.dial(deadline()).await.unwrap_err().kind(),
+        &Kind::Refused("Redis fixture closed")
+    );
+    let next = Arc::new(Redis::disconnected(addr, 42));
+    replace.send(Arc::downgrade(&next)).unwrap();
+    assert_eq!(
+        dial.dial(deadline()).await.unwrap_err().kind(),
+        &Kind::Refused("unverified Redis child")
+    );
+    close(next);
+    assert_eq!(
+        held.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mesh_early_exit_overrides_a_ready_log() {
+    use mesh_disposable::startup_pid;
+    use std::io::ErrorKind;
+    let ready = "Ready to accept connections tcp";
+    assert_eq!(startup_pid(41, false, "").unwrap(), None);
+    assert_eq!(startup_pid(41, false, ready).unwrap(), Some(41));
+    for log in [
+        "",
+        ready,
+        "bind failed",
+        "Address already in use",
+        "bind\nAddress already in use",
+    ] {
+        assert!(startup_pid(41, true, log).is_err());
+    }
+
+    // The child can also vanish after readiness. Exercise the raw check on
+    // a scripted stream with EOF and with a different server answering.
+    let owner = mesh_disposable::Owner::disconnected(41);
+    let other = format!("process_id:42\r\nrun_id:{}\r\n", "b".repeat(40));
+    let wrong = format!("${}\r\n{other}\r\n", other.len());
+    for (reply, kind) in [
+        ("", ErrorKind::UnexpectedEof),
+        (wrong.as_str(), ErrorKind::InvalidData),
+    ] {
+        let (mut socket, mut peer) = duplex(256);
+        peer.write_all(reply.as_bytes()).await.unwrap();
+        peer.shutdown().await.unwrap();
+        let result = owner.verify_stream(&mut socket, deadline()).await;
+        assert_eq!(result.unwrap_err().kind(), kind);
+        drop(socket);
+        let mut sent = Vec::new();
+        peer.read_to_end(&mut sent).await.unwrap();
+        assert_eq!(sent, b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n");
+    }
+}
+
 /// Issue #325: single-flight first connect, real redis-server restart recovery,
 /// stats, and clean shutdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires redis-server"]
 async fn issue_325_owner_reuses_and_recovers_after_real_redis_restart() {
-    let redis = RedisServer::start().await;
+    let redis = Arc::new(Redis::launch(&[], None).await);
     let addr = redis.addr;
+    let (replace, child) = watch::channel(Arc::downgrade(&redis));
     let (owner, dials) = make_owner(
-        addr,
+        child,
         OwnerConfig {
             backoff: Duration::from_millis(10),
             max_backoff: Duration::from_millis(50),
             ..OwnerConfig::default()
         },
+        Duration::ZERO,
     );
 
     let mut tasks = Vec::new();
@@ -187,15 +236,21 @@ async fn issue_325_owner_reuses_and_recovers_after_real_redis_restart() {
     assert_eq!(owner.stats().connections, 1);
 
     // Restart Redis on the same loopback port.
-    drop(redis);
-    sleep(Duration::from_millis(50)).await;
-    let _redis = RedisServer::start_on(addr).await;
+    close(redis);
+    let held = TcpListener::bind(addr).expect("lost the restart port");
+    let replacement = Arc::new(
+        Redis::launch_on(&[], None, held)
+            .await
+            .expect("Redis could not bind its restart port"),
+    );
+    assert_eq!(replacement.addr, addr);
+    replace.send(Arc::downgrade(&replacement)).unwrap();
 
     let mut recovered = false;
     let stop = Instant::now() + Duration::from_secs(5);
     while Instant::now() < stop {
         if owner
-            .run_with(Request::new("PING"), deadline(), RetryPolicy::SafeRead)
+            .run_with(Request::new("PING"), stop, RetryPolicy::SafeRead)
             .await
             .is_ok()
         {
@@ -205,6 +260,7 @@ async fn issue_325_owner_reuses_and_recovers_after_real_redis_restart() {
         sleep(Duration::from_millis(20)).await;
     }
     assert!(recovered, "owner must recover after real redis restart");
+    assert!(dials.load(Ordering::SeqCst) >= 2);
     assert!(owner.stats().connections >= 2);
     assert!(owner.stats().recoveries >= 1);
     assert!(owner.stats().last_recovery.is_some());
@@ -216,15 +272,16 @@ async fn issue_325_owner_reuses_and_recovers_after_real_redis_restart() {
         .await
         .unwrap_err();
     assert_eq!(after.sent(), Sent::No);
+    close(replacement);
 }
 
 /// Issue #326 + #333: pre-allocation oversized rejection, held reply slots,
 /// capacity return to 0, and zero secret/payload leakage in diagnostics Debug.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires redis-server"]
 async fn issue_326_and_333_bounds_and_diagnostics_on_real_redis() {
-    let redis = RedisServer::start().await;
-    let stream = TcpStream::connect(redis.addr).await.unwrap();
-    let _ = stream.set_nodelay(true);
+    let redis = Redis::launch(&[], None).await;
+    let stream = redis.checked_stream(deadline()).await.unwrap();
     let shared = redis_transport::share_verified(
         stream,
         SharedConfig {
@@ -281,15 +338,18 @@ async fn issue_326_and_333_bounds_and_diagnostics_on_real_redis() {
     let shown = format!("{snap:?}");
     assert!(!shown.contains("secret-key-name"));
     assert!(!shown.contains("127.0.0.1"));
+    shared.drain(deadline()).await.unwrap();
+    redis.close().unwrap();
 }
 
 /// Issue #327: `read A, read B, write, read C` groups A+B ahead of the write,
 /// and C observes the write value on real `redis-server`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires redis-server"]
 async fn issue_327_owner_batches_adjacent_reads_without_crossing_write() {
-    let redis = RedisServer::start().await;
+    let redis = Arc::new(Redis::launch(&[], None).await);
     let (owner, _) = make_owner_delayed(
-        redis.addr,
+        &redis,
         OwnerConfig {
             lanes: 1,
             shared: SharedConfig {
@@ -314,11 +374,7 @@ async fn issue_327_owner_batches_adjacent_reads_without_crossing_write() {
 
     // Verify barrier ordering on a second cold owner so A, B, write, C all
     // queue before the connection finishes dialing.
-    let (owner2, _) = make_owner_delayed(
-        redis.addr,
-        OwnerConfig::default(),
-        Duration::from_millis(60),
-    );
+    let (owner2, _) = make_owner_delayed(&redis, OwnerConfig::default(), Duration::from_millis(60));
     let o_a = owner2.clone();
     let o_b = owner2.clone();
     let o_w = owner2.clone();
@@ -375,17 +431,18 @@ async fn issue_327_owner_batches_adjacent_reads_without_crossing_write() {
         bulk_string(&c.await.unwrap().unwrap()).as_deref(),
         Some("new")
     );
-    let _ = owner.shutdown(deadline()).await;
-    let _ = owner2.shutdown(deadline()).await;
+    owner.shutdown(deadline()).await.unwrap();
+    owner2.shutdown(deadline()).await.unwrap();
+    close(redis);
 }
 
 /// Issue #328: `execute_snapshot` shares one atomic MGET on real Redis and
 /// observes a removed lease on the next batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires redis-server"]
 async fn issue_328_shared_mget_snapshot_and_fresh_next_batch() {
-    let redis = RedisServer::start().await;
-    let stream = TcpStream::connect(redis.addr).await.unwrap();
-    let _ = stream.set_nodelay(true);
+    let redis = Redis::launch(&[], None).await;
+    let stream = redis.checked_stream(deadline()).await.unwrap();
     let shared = redis_transport::share_verified(stream, SharedConfig::default());
 
     shared
@@ -447,18 +504,18 @@ async fn issue_328_shared_mget_snapshot_and_fresh_next_batch() {
     let second = execute_snapshot(&shared, &reads, SnapshotLimits::default(), deadline()).await;
     assert_eq!(second[0].as_ref().unwrap().values[0], None);
     assert_eq!(second[1].as_ref().unwrap().values[0], None);
+    shared.drain(deadline()).await.unwrap();
+    redis.close().unwrap();
 }
 
 /// Issue #329: Owner::script rejects mismatched source/hash before sending and
 /// preserves one absolute deadline across slow connect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires redis-server"]
 async fn issue_329_script_pair_check_and_single_deadline() {
-    let redis = RedisServer::start().await;
-    let (owner, dials) = make_owner_delayed(
-        redis.addr,
-        OwnerConfig::default(),
-        Duration::from_millis(200),
-    );
+    let redis = Arc::new(Redis::launch(&[], None).await);
+    let (owner, dials) =
+        make_owner_delayed(&redis, OwnerConfig::default(), Duration::from_millis(200));
     let bad = Script {
         source: "return 1",
         hash: "0000000000000000000000000000000000000000",
@@ -479,16 +536,18 @@ async fn issue_329_script_pair_check_and_single_deadline() {
         .unwrap_err();
     assert!(err.timed_out());
     assert_eq!(err.sent(), Sent::No);
-    let _ = owner.shutdown(deadline()).await;
+    owner.shutdown(deadline()).await.unwrap();
+    close(redis);
 }
 
 /// Issue #330: cancelling Owner::run_with mid-wait MUST release waiting slots
 /// (WaitingGuard regression test).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires redis-server"]
 async fn issue_330_cancelled_owner_caller_releases_waiting_slot() {
-    let redis = RedisServer::start().await;
-    let (owner, _) = make_owner_delayed(
-        redis.addr,
+    let redis = Arc::new(Redis::launch(&[], None).await);
+    let (owner, dials) = make_owner_delayed(
+        &redis,
         OwnerConfig {
             waiting: 1,
             ..OwnerConfig::default()
@@ -497,11 +556,19 @@ async fn issue_330_cancelled_owner_caller_releases_waiting_slot() {
     );
     let cancelled = {
         let owner = owner.clone();
-        tokio::spawn(async move { owner.run(Request::new("PING"), deadline()).await })
+        // Shutdown joins the delayed dial even after this caller leaves.
+        let end = Instant::now() + Duration::from_secs(1);
+        tokio::spawn(async move { owner.run(Request::new("PING"), end).await })
     };
-    sleep(Duration::from_millis(20)).await;
+    timeout_at(deadline(), async {
+        while dials.load(Ordering::SeqCst) == 0 {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("first caller never reached the delayed dial");
     cancelled.abort();
-    let _ = cancelled.await;
+    assert!(cancelled.await.unwrap_err().is_cancelled());
 
     // If WaitingGuard leaked, this would immediately fail with "too many callers".
     let err = owner
@@ -513,76 +580,167 @@ async fn issue_330_cancelled_owner_caller_releases_waiting_slot() {
         .unwrap_err();
     assert!(err.timed_out(), "expected timeout, got {err:?}");
     assert!(owner.diagnostics().snapshot().reasons.cancellation >= 1);
-    let _ = owner.shutdown(deadline()).await;
+    owner.shutdown(deadline()).await.unwrap();
+    close(redis);
+}
+
+// A single in-memory hop to an already verified TCP socket. No address to
+// race, no redial on behalf of a cancelled caller and no detached task.
+struct LossDial {
+    relay: mpsc::Sender<DuplexStream>,
+    dials: Arc<AtomicUsize>,
+}
+
+impl Dial for LossDial {
+    type Stream = DuplexStream;
+
+    async fn dial(&self, deadline: Instant) -> Result<DuplexStream, Error> {
+        if Instant::now() >= deadline {
+            return Err(Error::refused("dial timed out"));
+        }
+        if self.dials.fetch_add(1, Ordering::SeqCst) != 0 {
+            return Err(Error::refused("unexpected retry"));
+        }
+        let (client, relay) = duplex(4096);
+        self.relay
+            .try_send(relay)
+            .map_err(|_| Error::refused("reply-loss relay gone"))?;
+        Ok(client)
+    }
+}
+
+struct ReplyLoss {
+    server: TcpStream,
+    relay: mpsc::Receiver<DuplexStream>,
+    dials: Arc<AtomicUsize>,
+    evalsha_seen: usize,
+    eval_seen: usize,
+}
+
+impl ReplyLoss {
+    async fn attach(redis: &Redis) -> (Owner, Self) {
+        let server = redis.checked_stream(deadline()).await.unwrap();
+        let (tx, relay) = mpsc::channel(1);
+        let dials = Arc::new(AtomicUsize::new(0));
+        let dial = LossDial {
+            relay: tx,
+            dials: dials.clone(),
+        };
+        let proxy = Self {
+            server,
+            relay,
+            dials,
+            evalsha_seen: 0,
+            eval_seen: 0,
+        };
+        (owner_for(dial, OwnerConfig::default()), proxy)
+    }
+
+    // Only these two tests' sequential requests and single-line replies.
+    // Check whole frames even if a request or reply was split across reads.
+    async fn exchange(&mut self, client: &mut DuplexStream, fields: &[&[u8]]) -> Vec<u8> {
+        let expected = redis_transport::encode_command(fields, 4096).unwrap();
+        let mut command = vec![0; expected.len()];
+        client.read_exact(&mut command).await.unwrap();
+        assert_eq!(command, expected);
+        if command.starts_with(b"*4\r\n$7\r\nEVALSHA\r\n") {
+            self.evalsha_seen += 1;
+        }
+        if command.starts_with(b"*4\r\n$4\r\nEVAL\r\n") {
+            self.eval_seen += 1;
+        }
+        self.server.write_all(&command).await.unwrap();
+        let mut reply = Vec::new();
+        for _ in 0..4096 {
+            reply.push(self.server.read_u8().await.unwrap());
+            if reply.ends_with(b"\r\n") {
+                return reply;
+            }
+        }
+        panic!("reply-loss fixture exceeded the line limit");
+    }
+
+    async fn drop_after(&mut self, script: Option<&PreparedScript>) {
+        let mut client = self.relay.recv().await.unwrap();
+        let pong = self.exchange(&mut client, &[b"PING"]).await;
+        assert_eq!(pong, b"+PONG\r\n");
+        client.write_all(&pong).await.unwrap();
+
+        let reply = if let Some(script) = script {
+            let key = b"script:lost:counter";
+            let miss = self
+                .exchange(
+                    &mut client,
+                    &[b"EVALSHA", script.hash().as_bytes(), b"1", key],
+                )
+                .await;
+            assert!(miss.starts_with(b"-NOSCRIPT "));
+            client.write_all(&miss).await.unwrap();
+            self.exchange(
+                &mut client,
+                &[b"EVAL", script.source().as_bytes(), b"1", key],
+            )
+            .await
+        } else {
+            self.exchange(&mut client, &[b"INCR", b"once:counter"])
+                .await
+        };
+        assert_eq!(reply, b":1\r\n");
+        // Deliver EOF only after Redis confirmed the mutation. Fail on even
+        // one byte of a second write queued behind the expected command.
+        client.shutdown().await.unwrap();
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
 }
 
 /// Issue #331: drop the reply after a real INCR hits `redis-server`; assert
 /// mutation ran exactly once, caller sees `Sent::Unknown`, and a subsequent
 /// `GET` reconciles the exact value `"1"`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires redis-server"]
 async fn issue_331_dropped_reply_after_real_incr_runs_once() {
-    let redis = RedisServer::start().await;
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let drop_next_reply = Arc::new(AtomicBool::new(true));
-    let drop_flag = Arc::clone(&drop_next_reply);
-    let redis_addr = redis.addr;
-
-    let forwarder = tokio::spawn(async move {
-        let (mut client, _) = proxy.accept().await.unwrap();
-        let mut server = TcpStream::connect(redis_addr).await.unwrap();
-        let mut cbuf = [0u8; 4096];
-        let mut sbuf = [0u8; 4096];
-        loop {
-            let n = client.read(&mut cbuf).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            server.write_all(&cbuf[..n]).await.unwrap();
-            let m = server.read(&mut sbuf).await.unwrap();
-            if m == 0 {
-                break;
-            }
-            if drop_flag.load(Ordering::SeqCst) && cbuf[..n].windows(4).any(|w| w == b"INCR") {
-                drop_flag.store(false, Ordering::SeqCst);
-                drop(client);
-                return;
-            }
-            client.write_all(&sbuf[..m]).await.unwrap();
-        }
-    });
-
-    let (owner, _) = make_owner(proxy_addr, OwnerConfig::default());
-    let err = owner
-        .run_op(
-            Request::new("INCR").arg("once:counter"),
-            OpKind::Write,
-            deadline(),
-            RetryPolicy::Never,
+    let redis = Redis::launch(&[], None).await;
+    let (owner, mut proxy) = ReplyLoss::attach(&redis).await;
+    let end = deadline();
+    let (result, ()) = timeout_at(end, async {
+        tokio::join!(
+            owner.run_op(
+                Request::new("INCR").arg("once:counter"),
+                OpKind::Write,
+                end,
+                RetryPolicy::Never,
+            ),
+            proxy.drop_after(None),
         )
-        .await
-        .unwrap_err();
+    })
+    .await
+    .expect("reply loss did not complete before the deadline");
+    let err = result.unwrap_err();
     assert_eq!(err.sent(), Sent::Unknown);
-    let _ = forwarder.await;
+    assert!(!err.timed_out());
+    owner.shutdown(deadline()).await.unwrap();
+    assert_eq!(proxy.dials.load(Ordering::SeqCst), 1);
+    drop(proxy);
 
-    let direct = TcpStream::connect(redis.addr).await.unwrap();
+    let direct = redis.checked_stream(deadline()).await.unwrap();
     let shared = redis_transport::share_verified(direct, SharedConfig::default());
     let val = shared
         .run(Request::new("GET").arg("once:counter"), deadline())
         .await
         .unwrap();
     assert_eq!(bulk_string(&val).as_deref(), Some("1"));
-    let _ = owner.shutdown(deadline()).await;
+    shared.drain(deadline()).await.unwrap();
+    redis.close().unwrap();
 }
 
 /// Issue #332: cold (`EVALSHA` -> `NOSCRIPT` -> `EVAL`), warm (`EVALSHA`),
 /// and post-`SCRIPT FLUSH` recovery on real `redis-server`, proving the
 /// mutating effect runs once per call and warm wire bytes are smaller.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires redis-server"]
 async fn issue_332_prepared_script_cold_warm_and_flush_on_real_redis() {
-    let redis = RedisServer::start().await;
-    let stream = TcpStream::connect(redis.addr).await.unwrap();
-    let _ = stream.set_nodelay(true);
+    let redis = Redis::launch(&[], None).await;
+    let stream = redis.checked_stream(deadline()).await.unwrap();
     let shared = redis_transport::share_verified(stream, SharedConfig::default());
     let prepared = PreparedScript::new(
         "-- padding so warm EVALSHA is measurably smaller than full EVAL source\n\
@@ -647,76 +805,49 @@ async fn issue_332_prepared_script_cold_warm_and_flush_on_real_redis() {
     assert!(warm_bytes < eval_bytes, "{warm_bytes} < {eval_bytes}");
     drop(warm_len);
     drop(eval_len);
+    shared.drain(deadline()).await.unwrap();
+    redis.close().unwrap();
 }
 
 /// Issue #332: drop the reply after a cold mutating `PreparedScript` (`EVALSHA`
 /// -> `-NOSCRIPT` -> `EVAL`) hits real `redis-server`; assert the script ran
 /// once, no fallback/retry ran, and the caller sees `Sent::Unknown`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires redis-server"]
 async fn issue_332_lost_reply_mutating_script_runs_once() {
-    let redis = RedisServer::start().await;
-    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let proxy_addr = proxy.local_addr().unwrap();
-    let evalsha_seen = Arc::new(AtomicUsize::new(0));
-    let eval_seen = Arc::new(AtomicUsize::new(0));
-    let evalsha_flag = Arc::clone(&evalsha_seen);
-    let eval_flag = Arc::clone(&eval_seen);
-    let redis_addr = redis.addr;
-
-    let forwarder = tokio::spawn(async move {
-        let (mut client, _) = proxy.accept().await.unwrap();
-        let mut server = TcpStream::connect(redis_addr).await.unwrap();
-        let mut cbuf = [0u8; 4096];
-        let mut sbuf = [0u8; 4096];
-        loop {
-            let n = client.read(&mut cbuf).await.unwrap();
-            if n == 0 {
-                break;
-            }
-            let chunk = &cbuf[..n];
-            let is_evalsha = chunk.windows(13).any(|w| w == b"$7\r\nEVALSHA\r\n");
-            let is_eval = chunk.windows(10).any(|w| w == b"$4\r\nEVAL\r\n");
-            if is_evalsha {
-                evalsha_flag.fetch_add(1, Ordering::SeqCst);
-            }
-            if is_eval {
-                eval_flag.fetch_add(1, Ordering::SeqCst);
-            }
-            server.write_all(chunk).await.unwrap();
-            let m = server.read(&mut sbuf).await.unwrap();
-            if m == 0 {
-                break;
-            }
-            if is_eval {
-                drop(client);
-                return;
-            }
-            client.write_all(&sbuf[..m]).await.unwrap();
-        }
-    });
-
-    let (owner, _) = make_owner(proxy_addr, OwnerConfig::default());
+    let redis = Redis::launch(&[], None).await;
+    let (owner, mut proxy) = ReplyLoss::attach(&redis).await;
     let prepared = PreparedScript::new("return redis.call('INCR', KEYS[1])");
-    let err = owner
-        .script(
-            prepared.as_script(),
-            &["script:lost:counter"],
-            &[] as &[&str],
-            deadline(),
+    let end = deadline();
+    let (result, ()) = timeout_at(end, async {
+        tokio::join!(
+            owner.script(
+                prepared.as_script(),
+                &["script:lost:counter"],
+                &[] as &[&str],
+                end,
+            ),
+            proxy.drop_after(Some(&prepared)),
         )
-        .await
-        .unwrap_err();
+    })
+    .await
+    .expect("reply loss did not complete before the deadline");
+    let err = result.unwrap_err();
     assert_eq!(err.sent(), Sent::Unknown);
-    let _ = forwarder.await;
-    assert_eq!(evalsha_seen.load(Ordering::SeqCst), 1);
-    assert_eq!(eval_seen.load(Ordering::SeqCst), 1);
+    assert!(!err.timed_out());
+    owner.shutdown(deadline()).await.unwrap();
+    assert_eq!(proxy.dials.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy.evalsha_seen, 1);
+    assert_eq!(proxy.eval_seen, 1);
+    drop(proxy);
 
-    let direct = TcpStream::connect(redis.addr).await.unwrap();
+    let direct = redis.checked_stream(deadline()).await.unwrap();
     let shared = redis_transport::share_verified(direct, SharedConfig::default());
     let val = shared
         .run(Request::new("GET").arg("script:lost:counter"), deadline())
         .await
         .unwrap();
     assert_eq!(bulk_string(&val).as_deref(), Some("1"));
-    let _ = owner.shutdown(deadline()).await;
+    shared.drain(deadline()).await.unwrap();
+    redis.close().unwrap();
 }
