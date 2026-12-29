@@ -171,7 +171,7 @@ survivor readiness. Use the graceful-departure gate below.
 
 ### Rebalancing idle exits
 
-Run the [membership regressions](../crates/tunnel-relay/src/membership_runtime.rs)
+Run the [membership regressions](../crates/tunnel-cluster-runtime/src/membership_runtime.rs)
 with `cargo test --locked -p tunnel-relay --lib even_out_observes`. They cover
 a recovered catalog outage and trust expiry during a directory renewal,
 with and without an intervening admission read. The [clock and fence

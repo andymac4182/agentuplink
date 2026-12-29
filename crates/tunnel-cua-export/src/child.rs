@@ -112,7 +112,8 @@ impl BackendChild {
         self.inner.phase().into()
     }
 
-    #[cfg(test)]
+    // Only the Unix-only tests in `child/tests.rs` call this.
+    #[cfg(all(test, unix))]
     pub(crate) fn subscribe_phase(
         &self,
     ) -> tokio::sync::watch::Receiver<tunnel_child_process::ChildPhase> {

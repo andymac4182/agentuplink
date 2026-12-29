@@ -1956,7 +1956,7 @@ exit schedules queued writes before tuning connection timeouts.
 ##### When the exit data writer is full
 
 On a busy exit, a response could have credit and still wait almost
-100 ms for the next maintenance check. The [exit actor](../crates/tunnel-exit-node/src/m2_runtime.rs)
+100 ms for the next maintenance check. The [exit actor](../crates/tunnel-exit-core/src/m2_runtime/mod.rs)
 now retries up to eight queued frames in order after each event. If
 the writer is still full, the actor can wake when space opens. Control,
 deadlines and carrier events have priority. DATA still leaves four

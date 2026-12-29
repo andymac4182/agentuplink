@@ -29,7 +29,7 @@ use chrono::{DateTime, Utc};
 use http::StatusCode;
 use http::{Request, Response};
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::Instant as TokioInstant,
 };
 use tokio_util::sync::CancellationToken;
@@ -658,7 +658,7 @@ impl PeerRuntime {
 
     /// See [`OwnerRouter::stall`].
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn stall_routes(&self, full: bool) -> oneshot::Sender<()> {
+    pub async fn stall_routes(&self, full: bool) -> tokio::sync::oneshot::Sender<()> {
         self.router.stall(full).await
     }
 

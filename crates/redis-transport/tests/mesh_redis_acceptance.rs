@@ -161,6 +161,7 @@ fn bulk_string(reply: &redis_transport::Reply) -> Option<String> {
 /// Issue #325: single-flight first connect, real redis-server restart recovery,
 /// stats, and clean shutdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts its own redis-server, which must be on PATH"]
 async fn issue_325_owner_reuses_and_recovers_after_real_redis_restart() {
     let redis = RedisServer::start().await;
     let addr = redis.addr;
@@ -221,6 +222,7 @@ async fn issue_325_owner_reuses_and_recovers_after_real_redis_restart() {
 /// Issue #326 + #333: pre-allocation oversized rejection, held reply slots,
 /// capacity return to 0, and zero secret/payload leakage in diagnostics Debug.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts its own redis-server, which must be on PATH"]
 async fn issue_326_and_333_bounds_and_diagnostics_on_real_redis() {
     let redis = RedisServer::start().await;
     let stream = TcpStream::connect(redis.addr).await.unwrap();
@@ -286,6 +288,7 @@ async fn issue_326_and_333_bounds_and_diagnostics_on_real_redis() {
 /// Issue #327: `read A, read B, write, read C` groups A+B ahead of the write,
 /// and C observes the write value on real `redis-server`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts its own redis-server, which must be on PATH"]
 async fn issue_327_owner_batches_adjacent_reads_without_crossing_write() {
     let redis = RedisServer::start().await;
     let (owner, _) = make_owner_delayed(
@@ -382,6 +385,7 @@ async fn issue_327_owner_batches_adjacent_reads_without_crossing_write() {
 /// Issue #328: `execute_snapshot` shares one atomic MGET on real Redis and
 /// observes a removed lease on the next batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts its own redis-server, which must be on PATH"]
 async fn issue_328_shared_mget_snapshot_and_fresh_next_batch() {
     let redis = RedisServer::start().await;
     let stream = TcpStream::connect(redis.addr).await.unwrap();
@@ -452,6 +456,7 @@ async fn issue_328_shared_mget_snapshot_and_fresh_next_batch() {
 /// Issue #329: Owner::script rejects mismatched source/hash before sending and
 /// preserves one absolute deadline across slow connect.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts its own redis-server, which must be on PATH"]
 async fn issue_329_script_pair_check_and_single_deadline() {
     let redis = RedisServer::start().await;
     let (owner, dials) = make_owner_delayed(
@@ -485,6 +490,7 @@ async fn issue_329_script_pair_check_and_single_deadline() {
 /// Issue #330: cancelling Owner::run_with mid-wait MUST release waiting slots
 /// (WaitingGuard regression test).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts its own redis-server, which must be on PATH"]
 async fn issue_330_cancelled_owner_caller_releases_waiting_slot() {
     let redis = RedisServer::start().await;
     let (owner, _) = make_owner_delayed(
@@ -520,6 +526,7 @@ async fn issue_330_cancelled_owner_caller_releases_waiting_slot() {
 /// mutation ran exactly once, caller sees `Sent::Unknown`, and a subsequent
 /// `GET` reconciles the exact value `"1"`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts its own redis-server, which must be on PATH"]
 async fn issue_331_dropped_reply_after_real_incr_runs_once() {
     let redis = RedisServer::start().await;
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -579,6 +586,7 @@ async fn issue_331_dropped_reply_after_real_incr_runs_once() {
 /// and post-`SCRIPT FLUSH` recovery on real `redis-server`, proving the
 /// mutating effect runs once per call and warm wire bytes are smaller.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts its own redis-server, which must be on PATH"]
 async fn issue_332_prepared_script_cold_warm_and_flush_on_real_redis() {
     let redis = RedisServer::start().await;
     let stream = TcpStream::connect(redis.addr).await.unwrap();
@@ -653,6 +661,7 @@ async fn issue_332_prepared_script_cold_warm_and_flush_on_real_redis() {
 /// -> `-NOSCRIPT` -> `EVAL`) hits real `redis-server`; assert the script ran
 /// once, no fallback/retry ran, and the caller sees `Sent::Unknown`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "starts its own redis-server, which must be on PATH"]
 async fn issue_332_lost_reply_mutating_script_runs_once() {
     let redis = RedisServer::start().await;
     let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();

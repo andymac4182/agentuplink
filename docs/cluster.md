@@ -407,7 +407,7 @@ HTTP/3 requests use reliable QUIC streams. Request and response bodies carry bou
 
 | Private route | Purpose |
 | --- | --- |
-| `GET /internal/v1/health` | [Authenticated reachability probe](../crates/tunnel-relay/src/peer_runtime.rs#L1746). Success currently has an empty body. |
+| `GET /internal/v1/health` | [Authenticated reachability probe](../crates/tunnel-cluster-runtime/src/peer_runtime.rs#L562). Success currently has an empty body. |
 | `POST /internal/v1/device/control` | Forward an authenticated control socket to its selected owner. |
 | `POST /internal/v1/device/data` | Forward one ticket-bound active or candidate data WebSocket. |
 | `POST /internal/v1/streams` | Forward echo, HTTP services and [9P sessions](crate-data-flow.md#9p-forwarding) to the owner. |
