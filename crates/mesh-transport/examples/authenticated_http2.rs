@@ -23,7 +23,8 @@ use std::{
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::oneshot,
-    time::{Instant, sleep, timeout_at},
+    task::JoinSet,
+    time::{Instant, timeout_at},
 };
 
 const SERVER_NAME: &str = "peer.example.test";
@@ -124,7 +125,7 @@ async fn serve(
     expected_client: PeerIdentity,
     limits: Limits,
     applied: Arc<AtomicUsize>,
-    write_seen: oneshot::Sender<()>,
+    write: (oneshot::Sender<()>, oneshot::Receiver<()>),
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let (socket, _) = timeout_at(deadline, listener.accept()).await??;
@@ -132,55 +133,36 @@ async fn serve(
         .accept(socket, deadline)
         .await?;
     let mut connection = http2::server_handshake(tls, tls_identity, limits, deadline).await?;
-    let mut write_seen = Some(write_seen);
-
-    while let Some(pending) = timeout_at(deadline, connection.accept()).await?? {
-        // The caller owns this identity policy. Refuse before exposing the body.
-        if pending.peer_identity().leaf() != expected_client.leaf() {
-            pending.refuse();
-            continue;
-        }
-        let path = pending.request().uri().path().to_owned();
-        if pending.request().method() != Method::POST
-            || !matches!(path.as_str(), "/echo" | "/write")
-        {
-            pending.refuse();
-            continue;
-        }
-        let (_, stream) = pending.admit();
-        let (mut send, mut recv) = stream.split();
-        let mut body = Vec::with_capacity(MAX_BODY_BYTES);
-        while let Some(chunk) = recv.recv_chunk_until(deadline).await? {
-            if body.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
-                send.cancel();
-                return Err(std::io::Error::other("synthetic request exceeds body limit").into());
+    let mut write = Some(write);
+    let mut tasks = JoinSet::new();
+    let mut completed = 0;
+    while completed < 2 {
+        tokio::select! {
+            result = tasks.join_next(), if !tasks.is_empty() => {
+                result.expect("a serving task")??;
+                completed += 1;
             }
-            body.extend_from_slice(&chunk);
-        }
-
-        match path.as_str() {
-            "/echo" => {
-                assert_eq!(body, b"synthetic request");
-                send.send_response(Response::builder().status(StatusCode::OK).body(())?)
-                    .await?;
-                send.send_chunk(Bytes::from_static(b"synthetic response"))
-                    .await?;
-                send.finish().await?;
-            }
-            "/write" => {
-                assert_eq!(body, b"synthetic write");
-                applied.fetch_add(1, Ordering::Relaxed);
-                if let Some(write_seen) = write_seen.take() {
-                    let _ = write_seen.send(());
+            pending = timeout_at(deadline, connection.accept()) => {
+                let pending = pending??.ok_or_else(|| std::io::Error::other("HTTP/2 closed before both requests finished"))?;
+                // The caller owns this identity policy. Refuse before exposing the body.
+                if pending.peer_identity().leaf() != expected_client.leaf()
+                    || pending.request().method() != Method::POST
+                {
+                    pending.refuse();
+                    continue;
                 }
-                // The fixture loses this response after the synthetic side effect.
-                sleep(Duration::from_millis(50)).await;
-                let _ = send
-                    .send_response(Response::builder().status(StatusCode::OK).body(())?)
-                    .await;
-                break;
+                let write = match pending.request().uri().path() {
+                    "/echo" => None,
+                    "/write" if write.is_some() => write.take(),
+                    _ => {
+                        pending.refuse();
+                        continue;
+                    }
+                };
+                let (_, stream) = pending.admit();
+                let applied = Arc::clone(&applied);
+                tasks.spawn(serve_request(stream, write, applied, deadline));
             }
-            _ => send.refuse(),
         }
     }
 
@@ -188,6 +170,39 @@ async fn serve(
     while let Some(pending) = timeout_at(deadline, connection.accept()).await?? {
         pending.refuse();
     }
+    Ok(())
+}
+
+async fn serve_request(
+    stream: http2::Http2ServerStream,
+    write: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    applied: Arc<AtomicUsize>,
+    deadline: Instant,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let (mut send, mut recv) = stream.split();
+    let mut body = Vec::with_capacity(MAX_BODY_BYTES);
+    while let Some(chunk) = recv.recv_chunk_until(deadline).await? {
+        if body.len().saturating_add(chunk.len()) > MAX_BODY_BYTES {
+            send.cancel();
+            return Err(std::io::Error::other("synthetic request exceeds body limit").into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if let Some((seen, cancelled)) = write {
+        assert_eq!(body, b"synthetic write");
+        applied.fetch_add(1, Ordering::Relaxed);
+        seen.send(())
+            .map_err(|()| std::io::Error::other("write caller closed"))?;
+        timeout_at(deadline, cancelled).await??;
+        return Ok(());
+    }
+
+    assert_eq!(body, b"synthetic request");
+    send.send_response(Response::builder().status(StatusCode::OK).body(())?)
+        .await?;
+    send.send_chunk(Bytes::from_static(b"synthetic response"))
+        .await?;
+    send.finish().await?;
     Ok(())
 }
 
@@ -201,6 +216,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address: SocketAddr = listener.local_addr()?;
     let (write_seen, write_seen_rx) = oneshot::channel();
+    let (write_cancelled, write_cancelled_rx) = oneshot::channel();
     let applied = Arc::new(AtomicUsize::new(0));
     let server_task = tokio::spawn(serve(
         listener,
@@ -208,7 +224,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         expected_client,
         limits,
         Arc::clone(&applied),
-        write_seen,
+        (write_seen, write_cancelled_rx),
     ));
 
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -254,13 +270,16 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     })
     .await??;
     uncertain.cancel();
+    write_cancelled
+        .send(())
+        .map_err(|()| std::io::Error::other("write server closed"))?;
     assert_eq!(applied.load(Ordering::Relaxed), 1);
 
     drop(uncertain);
     drop(client);
     let server_result = timeout_at(deadline, server_task).await?;
     server_result??;
-    timeout_at(deadline, driver).await??;
+    timeout_at(deadline, driver).await???;
 
     println!("HTTP/2 mTLS: caller_policy=accepted echo=synthetic response=bounded");
     println!("cancelled write: server_applied=1 client_outcome=unknown automatic_replay=0");

@@ -247,7 +247,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             PublishedOutcome::Success(Bytes::from_static(b"committed before reply loss"))
         }),
     )
-    .await??;
+    .await?;
     let error = uncertain_result.expect_err("the synthetic post-commit reply loss is unknown");
     let SingleflightError::Backend(error) = error else {
         return Err(std::io::Error::other("expected a typed backend uncertainty").into());
