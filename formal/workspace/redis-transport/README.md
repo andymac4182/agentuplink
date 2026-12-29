@@ -90,4 +90,11 @@ TCP/TLS behavior, marker search, Redis compatibility, or replication command
 semantics. Synthetic duplex tests cover wire framing, and a live Redis run is a
 separate verification gate.
 
-The mixed-family Pub/Sub implementation and expanded Lean/Kani inventory were added after these recorded proof results. They have not been run; the updated proof suite remains awaiting verification.
+## Replication acknowledgements
+
+The ACK harnesses import the production rules in `replication/ack.rs`.
+They check signed offsets, checked progress, rejection of unknown or
+undelivered offsets, and monotone acknowledgement history. Lean checks the
+corresponding arithmetic bounds. At `ca7d4f42`, the combined replication,
+Pub/Sub, and transport suite checked 38 named Lean theorems and 25 Kani
+harnesses with 89 reached covers.
