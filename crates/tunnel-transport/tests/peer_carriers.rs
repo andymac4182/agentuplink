@@ -869,7 +869,14 @@ async fn a_planned_stop_finishes_what_was_admitted() -> TestResult {
         // So is one that already finds nobody at the address.
         let late = timeout(PATIENCE, async {
             loop {
-                match exchange(&client, address, "/echo", b"late").await {
+                // Read the response outcome directly. A concurrent body write
+                // can report an inactive stream before the read exposes the
+                // protocol's typed refusal.
+                let outcome = match client.open(destination.clone(), post("/echo")).await {
+                    Ok(mut late) => late.recv_response().await.map(drop),
+                    Err(error) => Err(error),
+                };
+                match outcome {
                     // Over HTTP/3 the refusal can come before the GOAWAY. It
                     // then says only that nothing ran.
                     Ok(_) | Err(PeerTransportError::Capacity) => {
