@@ -1,7 +1,9 @@
 use bytes::Bytes;
 use mesh_cache::memory::MemoryError;
 #[cfg(feature = "coordination")]
-use mesh_cache_distributed::engine::{HolderDiscoveryRequest, ReplicaObjectMetadata};
+use mesh_cache_distributed::engine::{
+    HolderDiscoveryConfig, HolderDiscoveryRequest, ReplicaObjectMetadata,
+};
 use mesh_cache_distributed::{
     Hit, MemoryStore, Observation, Store,
     engine::{
@@ -1041,11 +1043,16 @@ async fn holder_work_candidates_and_reply_bytes_are_independently_bounded() {
     let peers = TestPeers(Arc::new(state));
     let mut engine_config = config();
     engine_config.scheduler.max_candidates = 2;
-    engine_config.max_holder_lookups = 2;
-    engine_config.max_holder_candidates = 1;
-    engine_config.max_holder_reply_bytes = 8;
     let (engine, _maintenance) =
         Engine::new(engine_config, memory(), memory(), memory(), peers.clone()).unwrap();
+    let engine = engine
+        .with_holder_discovery(HolderDiscoveryConfig {
+            max_lookups: 2,
+            max_candidates: 1,
+            max_reply_bytes: 8,
+            ..HolderDiscoveryConfig::default()
+        })
+        .unwrap();
 
     let found = engine
         .get_verified_with_metadata(key, ReplicaObjectMetadata::from_value(good), |value| {
@@ -1107,10 +1114,15 @@ async fn unavailable_holder_discovery_falls_through_with_its_own_budget() {
     state.stall_discovery = true;
     let peers = TestPeers(Arc::new(state));
     let mut engine_config = config();
-    engine_config.holder_discovery_timeout = Duration::from_millis(5);
     engine_config.peer_timeout = Duration::from_millis(100);
     let (engine, _maintenance) =
         Engine::new(engine_config, memory(), memory(), memory(), peers.clone()).unwrap();
+    let engine = engine
+        .with_holder_discovery(HolderDiscoveryConfig {
+            timeout: Duration::from_millis(5),
+            ..HolderDiscoveryConfig::default()
+        })
+        .unwrap();
 
     let found = tokio::time::timeout(
         Duration::from_millis(50),

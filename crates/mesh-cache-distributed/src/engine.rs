@@ -29,8 +29,11 @@ const MAX_ADVERTISEMENT_CONCURRENCY: usize = 4096;
 const MAX_REPLICATION_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PREFETCH_KEYS: usize = 4096;
 const MAX_FOLLOWER_ROUNDS: usize = 65_536;
+#[cfg(feature = "coordination")]
 const MAX_HOLDER_LOOKUPS: usize = 256;
+#[cfg(feature = "coordination")]
 const MAX_HOLDER_CANDIDATES: usize = 256;
+#[cfg(feature = "coordination")]
 const MAX_HOLDER_REPLY_BYTES: usize = 1024 * 1024;
 
 /// Whether an operation is known to have had no effect or may have committed.
@@ -328,6 +331,32 @@ pub trait PeerBackend: Send + Sync + 'static {
     }
 }
 
+/// Time and work limits for the optional exact-object holder lookup.
+#[cfg(feature = "coordination")]
+#[derive(Clone, Copy, Debug)]
+pub struct HolderDiscoveryConfig {
+    /// Discovery budget, capped by the peer read deadline.
+    pub timeout: Duration,
+    /// Maximum number of peer-specific holder checks for one read.
+    pub max_lookups: usize,
+    /// Maximum number of holder identities returned for one read.
+    pub max_candidates: usize,
+    /// Maximum encoded holder reply size.
+    pub max_reply_bytes: usize,
+}
+
+#[cfg(feature = "coordination")]
+impl Default for HolderDiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            timeout: Duration::from_millis(20),
+            max_lookups: 32,
+            max_candidates: 16,
+            max_reply_bytes: 16 * 1024,
+        }
+    }
+}
+
 /// Bounded exact-object holder discovery inputs.
 #[cfg(feature = "coordination")]
 pub struct HolderDiscoveryRequest<'a, P> {
@@ -438,14 +467,6 @@ pub struct EngineConfig {
     pub read_timeout: Duration,
     /// Maximum time spent discovering and reading peers before using origin.
     pub peer_timeout: Duration,
-    /// Independent time budget for optional holder hint discovery.
-    pub holder_discovery_timeout: Duration,
-    /// Maximum peer-specific holder checks for one read.
-    pub max_holder_lookups: usize,
-    /// Maximum holder identities returned for one read.
-    pub max_holder_candidates: usize,
-    /// Maximum encoded holder reply size.
-    pub max_holder_reply_bytes: usize,
     /// Maximum key length admitted by the engine.
     pub max_key_bytes: usize,
     /// Maximum byte length of one peer identity.
@@ -483,10 +504,6 @@ impl Default for EngineConfig {
         Self {
             read_timeout: Duration::from_secs(2),
             peer_timeout: Duration::from_millis(250),
-            holder_discovery_timeout: Duration::from_millis(20),
-            max_holder_lookups: 32,
-            max_holder_candidates: 16,
-            max_holder_reply_bytes: 16 * 1024,
             max_key_bytes: 4096,
             max_peer_id_bytes: 512,
             replication_factor: 2,
@@ -814,6 +831,8 @@ pub struct Engine<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinat
     peers: Arc<P>,
     coordinator: Option<C>,
     config: EngineConfig,
+    #[cfg(feature = "coordination")]
+    holder_discovery: HolderDiscoveryConfig,
     placement: Placement,
     scheduler: PeerScheduler,
     replications: mpsc::Sender<ReplicaWork<P::Peer>>,
@@ -834,13 +853,6 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend> Engine<M, D, O, P, NoCoordina
             || config.max_peer_id_bytes > MAX_PEER_ID_BYTES
             || config.read_timeout.is_zero()
             || config.peer_timeout.is_zero()
-            || config.holder_discovery_timeout.is_zero()
-            || config.max_holder_lookups == 0
-            || config.max_holder_lookups > MAX_HOLDER_LOOKUPS
-            || config.max_holder_candidates == 0
-            || config.max_holder_candidates > MAX_HOLDER_CANDIDATES
-            || config.max_holder_reply_bytes == 0
-            || config.max_holder_reply_bytes > MAX_HOLDER_REPLY_BYTES
             || config.lease_ttl.is_zero()
             || config.renew_every.is_zero()
             || config.renew_every >= config.lease_ttl
@@ -893,6 +905,8 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend> Engine<M, D, O, P, NoCoordina
             peers,
             coordinator: None,
             config,
+            #[cfg(feature = "coordination")]
+            holder_discovery: HolderDiscoveryConfig::default(),
             placement,
             scheduler,
             replications,
@@ -909,6 +923,8 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend> Engine<M, D, O, P, NoCoordina
             peers: self.peers,
             coordinator: Some(coordinator),
             config: self.config,
+            #[cfg(feature = "coordination")]
+            holder_discovery: self.holder_discovery,
             placement: self.placement,
             scheduler: self.scheduler,
             replications: self.replications,
@@ -917,6 +933,28 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend> Engine<M, D, O, P, NoCoordina
 }
 
 impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M, D, O, P, C> {
+    /// Set the independent work limits for metadata-aware holder lookups.
+    #[cfg(feature = "coordination")]
+    pub fn with_holder_discovery(
+        mut self,
+        config: HolderDiscoveryConfig,
+    ) -> Result<Self, EngineError> {
+        if config.timeout.is_zero()
+            || config.max_lookups == 0
+            || config.max_lookups > MAX_HOLDER_LOOKUPS
+            || config.max_candidates == 0
+            || config.max_candidates > MAX_HOLDER_CANDIDATES
+            || config.max_reply_bytes == 0
+            || config.max_reply_bytes > MAX_HOLDER_REPLY_BYTES
+        {
+            return Err(EngineError::InvalidConfig(
+                "holder discovery bounds are invalid",
+            ));
+        }
+        self.holder_discovery = config;
+        Ok(self)
+    }
+
     fn key_check(&self, key: &[u8]) -> Result<(), EngineError> {
         if key.len() > self.config.max_key_bytes {
             Err(EngineError::KeyTooLarge)
@@ -1047,7 +1085,7 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
         peer_deadline: Instant,
     ) -> Vec<P::Peer> {
         let discovery_deadline = Instant::now()
-            .checked_add(self.config.holder_discovery_timeout)
+            .checked_add(self.holder_discovery.timeout)
             .unwrap_or(peer_deadline)
             .min(peer_deadline);
         if discovery_deadline <= Instant::now() {
@@ -1058,9 +1096,9 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
             key,
             metadata,
             approved_peers: approved,
-            max_lookups: self.config.max_holder_lookups.min(approved.len()),
-            max_candidates: self.config.max_holder_candidates.min(approved.len()),
-            max_reply_bytes: self.config.max_holder_reply_bytes,
+            max_lookups: self.holder_discovery.max_lookups.min(approved.len()),
+            max_candidates: self.holder_discovery.max_candidates.min(approved.len()),
+            max_reply_bytes: self.holder_discovery.max_reply_bytes,
             deadline: discovery_deadline,
         };
         let Ok(Ok(observations)) =
@@ -1069,11 +1107,12 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
             return Vec::new();
         };
 
-        let mut holders = Vec::with_capacity(self.config.max_holder_candidates.min(approved.len()));
+        let mut holders =
+            Vec::with_capacity(self.holder_discovery.max_candidates.min(approved.len()));
         let mut reply_bytes = 0usize;
         for peer in observations
             .into_iter()
-            .take(self.config.max_holder_lookups)
+            .take(self.holder_discovery.max_lookups)
         {
             let peer_id = peer.as_ref();
             let Some(approved_peer) =
@@ -1087,11 +1126,13 @@ impl<M: Store, D: Store, O: Store, P: PeerBackend, C: FillCoordinator> Engine<M,
             {
                 continue;
             }
-            if holders.len() >= self.config.max_holder_candidates {
+            if holders.len() >= self.holder_discovery.max_candidates {
                 break;
             }
             let encoded_peer_bytes = peer_id.len().saturating_add(4);
-            if reply_bytes.saturating_add(encoded_peer_bytes) > self.config.max_holder_reply_bytes {
+            if reply_bytes.saturating_add(encoded_peer_bytes)
+                > self.holder_discovery.max_reply_bytes
+            {
                 break;
             }
             reply_bytes += encoded_peer_bytes;

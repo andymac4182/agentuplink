@@ -77,10 +77,9 @@ The peer scheduler rotates eligible readers, backs off failed peers and
 uses observed latencies to decide when to hedge. It may read beyond the
 preferred replicas. Writes target at most the configured replication factor
 in stable rendezvous order. Discovery must return a bounded list of
-authorized peers with stable IDs. `holder_discovery_timeout`,
-`max_holder_lookups`, `max_holder_candidates`, and
-`max_holder_reply_bytes` bound the optional hint path with its own configured
-limits; the discovery timeout is clipped by the active peer deadline. A
+authorized peers with stable IDs. Set `HolderDiscoveryConfig` on the engine
+with `with_holder_discovery` to limit the optional lookup's time, holder
+checks, candidates and reply bytes. The lookup cannot outlive the peer deadline. A
 separate peer deadline leaves time for the origin.
 
 Start the returned maintenance worker on the Tokio runtime. It writes a
