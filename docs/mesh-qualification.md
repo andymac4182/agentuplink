@@ -58,6 +58,12 @@ Both probes have failed scenario verdicts by design; the command succeeds only
 when it observes those failures and all cleanup checks pass. No command starts
 a descendant process.
 
+For an explicitly failing one-off case, pass `--expect-failure` with
+`--case`. The command succeeds only when the scenario record is failed, the
+child exits nonzero as expected, and the runner still verifies cleanup. This
+lets a consumer report an intentionally detected defect without turning the
+qualification command into a false green.
+
 ## JSONL report contract
 
 Each output line is one scenario record with schema version `1`:
@@ -66,6 +72,7 @@ Each output line is one scenario record with schema version `1`:
 | --- | --- |
 | `scenario`, `seed`, `revision`, `toolchain`, `features` | Identity and reproducibility inputs |
 | `environment` | Operating system, architecture and CI marker |
+| `evidence` | Scenario-defined replay evidence, bounded to 16 fields, 8 KiB per value and 16 KiB total |
 | `fixtures` | Each requirement, whether it is required, its availability and any reason |
 | `load` | Offered and completed work, concurrency and elapsed milliseconds |
 | `units`, `timeout_ms` | Meaning of one load and count, plus the scenario's declared time limit |
@@ -79,6 +86,13 @@ The Rust library emits one compact JSON object per scenario. The Python
 supervisor appends its process and timeout evidence using the same fields for
 its own timeout record. `--output` writes the records to a JSONL file, and the
 same lines are printed to standard output.
+
+The `Scenario::evidence` hook is read after teardown, including when a
+scenario failed during setup, run or check. Evidence keys are short ASCII
+identifiers; the runner rejects evidence that exceeds its field or byte bounds
+and reports that as a scenario failure. Consumers can use this field for
+replayable schedules and minimized witnesses while the standard `failure`
+field continues to describe why a scenario failed.
 
 This check is functional and portable. It does not set performance limits or
 replace the host-specific relay comparisons in

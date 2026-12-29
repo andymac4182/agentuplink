@@ -1,0 +1,24 @@
+[package]
+name = "mesh-coordination-model-tests"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[features]
+default = []
+redis = ["mesh-coordination/redis", "dep:redis-transport"]
+
+[dependencies]
+bytes = "1"
+mesh-coordination = { path = "../../crates/mesh-coordination" }
+mesh-test-support = { path = "../../crates/mesh-test-support" }
+redis-transport = { path = "../../crates/redis-transport", optional = true }
+tokio = { version = "1.47", features = ["macros", "net", "rt-multi-thread", "time", "test-util"] }
+uuid = { version = "1", features = ["v4"] }
+
+[lints.rust]
+unsafe_code = "forbid"

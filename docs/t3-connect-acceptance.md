@@ -212,6 +212,22 @@ history result. The run used its own temporary tenant and caused no relay or
 Redis restarts. After removal, the temporary tenant returned 421 and the
 demo relay still reported ready.
 
+The single-machine diagnostic on the same release returned HTTP 204 for
+1 MiB in 3.9 seconds and for 50 MiB in 116.4 seconds. The earlier 120-second
+deadline miss and this result left little margin. A separate 60 MiB retry
+reported an HTTP/2 stream reset after 2.2 seconds before receiving an HTTP
+status.
+
+The demo serves both T3 Connect and the relay's own listeners. Its relay
+configuration omitted the [wide-window settings](public-services.md) for
+that mode. After checking the candidate configuration, backing up the
+original and restarting the relay, the same diagnostic returned HTTP 204
+for 1 MiB in 2.5 seconds and for 50 MiB in 18.7 seconds. The 60 MiB request
+still closed its HTTP/2 stream before the client observed the required 413
+and reason. Line 14 remains open for that rejection. The guest smoke passed
+after the restart, the temporary tenant was removed, and the relay reported
+ready.
+
 ## The released files on a Mac
 
 On 26 December 2026 the connector of `v0.1.0-main.51887027534.fd4de2bdaca8` for

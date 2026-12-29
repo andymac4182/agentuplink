@@ -75,6 +75,13 @@ Enable and check the adapter with:
 cargo test --locked -p mesh-coordination --features redis
 ```
 
+The independent public-interface reference model lives in
+[`tests/mesh-coordination-model`](../../tests/mesh-coordination-model/README.md).
+Run its bounded in-memory seed set with
+`cargo test --locked --manifest-path tests/mesh-coordination-model/Cargo.toml`;
+add `--features redis` to start a disposable loopback Redis and replay
+representative expiry and fencing traces.
+
 ## In-memory backend
 
 `InMemoryBackend::new(max_keys)` requires a running Tokio runtime and accepts a
