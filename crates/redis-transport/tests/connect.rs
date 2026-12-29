@@ -58,6 +58,8 @@ impl Verify for Resp2Named {
         assert!(matches!(shared_path.kind(), Kind::Refused(_)));
         assert_eq!(shared_path.sent(), Sent::No);
 
+        let hello = connection.setup(Request::new("HELLO")).await?;
+        assert!(matches!(hello.value(), Value::Array(_)));
         let hello = connection.setup(Request::new("HELLO").arg("2")).await?;
         let Value::Array(mut fields) = hello.value() else {
             return Err(Error::refused("HELLO 2 did not return a RESP2 array"));
@@ -146,6 +148,10 @@ async fn a_connection_logs_in_and_is_checked_before_its_first_use() {
             tokio::spawn(async move {
                 expect(&mut peer, LOGIN).await;
                 peer.write_all(b"+OK\r\n+OK\r\n").await.unwrap();
+                expect(&mut peer, "*1\r\n$5\r\nHELLO\r\n").await;
+                peer.write_all(b"*2\r\n$5\r\nproto\r\n:2\r\n")
+                    .await
+                    .unwrap();
                 expect(&mut peer, HELLO2).await;
                 peer.write_all(b"*2\r\n$5\r\nproto\r\n:2\r\n")
                     .await

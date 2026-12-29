@@ -488,6 +488,21 @@ fn reply_mode_transitions_require_ack_or_retire_after_replyless_writes() {
 #[path = "../../../crates/redis-transport/src/mode_contract.rs"]
 mod asking_mode_contract;
 
+#[kani::proof]
+fn hello_accepts_only_current_or_explicit_resp2() {
+    let bytes: [u8; 2] = kani::any();
+    let length: usize = kani::any();
+    kani::assume(length <= 3);
+    let protocol = bytes.get(..length);
+    let accepted = asking_mode_contract::hello_keeps_resp2(protocol);
+    assert_eq!(accepted, length == 3 || (length == 1 && bytes[0] == 50));
+    kani::cover!(protocol.is_none() && accepted);
+    kani::cover!(length == 1 && accepted);
+    kani::cover!(length == 1 && bytes[0] == b'3' && !accepted);
+    kani::cover!(length == 0 && !accepted);
+    kani::cover!(length == 2 && !accepted);
+}
+
 use asking_mode_contract::{
     AskingEvent, AskingPhase, ClientMode, ClientSetting, advance_asking, asking_target_is_single,
     client_command,

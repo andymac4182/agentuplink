@@ -1,5 +1,11 @@
 //! Pure connection-mode rules, shared with the bounded Kani harness.
 
+/// A fresh socket already speaks RESP2. With no protocol argument HELLO
+/// only inspects that connection. An empty bulk string is still an argument.
+pub(crate) fn hello_keeps_resp2(protocol: Option<&[u8]>) -> bool {
+    matches!(protocol, None | Some([b'2']))
+}
+
 /// The typed ON/OFF value for a connection-scoped CLIENT setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientMode {

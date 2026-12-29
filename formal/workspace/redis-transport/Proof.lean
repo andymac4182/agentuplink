@@ -351,6 +351,15 @@ end RedisReplyControl
 
 namespace RedisModes
 
+-- The one-byte string "2" has ASCII value 50.
+def helloAccepted : Option (List Nat) → Bool
+  | none => true
+  | some bytes => bytes == [50]
+
+theorem hello_preserves_resp2 (protocol : Option (List Nat)) :
+    helloAccepted protocol = true ↔ protocol = none ∨ protocol = some [50] := by
+  cases protocol <;> simp [helloAccepted]
+
 def oneCommand (commands : Nat) : Bool := commands == 1
 
 theorem asking_target_iff_one (commands : Nat) :

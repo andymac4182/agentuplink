@@ -463,6 +463,10 @@ impl Verify for RunId {
         if !hello_selects_resp2(hello.value()) {
             return Err(Error::refused("HELLO 2 did not select RESP2"));
         }
+        let current = connection.setup(Request::new("HELLO")).await?;
+        if !hello_selects_resp2(current.value()) {
+            return Err(Error::refused("HELLO did not report RESP2"));
+        }
         let hello_three = connection.setup(Request::new("HELLO").arg("3")).await;
         let refused = match hello_three {
             Err(error) => error,
@@ -655,12 +659,11 @@ async fn every_command_of_this_redis_has_a_place() {
     // RESP2's five wire types and binary bulk payloads survive the shared
     // path. A lone error is returned directly; errors inside a multi-reply
     // request stay in command order.
-    let hello_after_share = shared
-        .run(Request::new("HELLO").arg("2"), soon())
-        .await
-        .unwrap_err();
-    assert!(matches!(hello_after_share.kind(), Kind::Refused(_)));
-    assert_eq!(hello_after_share.sent(), Sent::No);
+    for hello in [Request::new("HELLO"), Request::new("HELLO").arg("2")] {
+        let error = shared.run(hello, soon()).await.unwrap_err();
+        assert!(matches!(error.kind(), Kind::Refused(_)));
+        assert_eq!(error.sent(), Sent::No);
+    }
     assert!(matches!(
         shared
             .run(Request::new("PING"), soon())
@@ -765,11 +768,11 @@ async fn every_command_of_this_redis_has_a_place() {
         let expected = match name.as_str() {
             "xread" | "xreadgroup" => Place::Shared, // BLOCK is checked separately.
             "wait" | "waitaof" => Place::Leased,
-            "auth" | "select" | "client|setname" | "client|setinfo" => Place::Setup,
+            "auth" | "select" | "hello" | "client|setname" | "client|setinfo" => Place::Setup,
             "client" | "client|reply" | "client|caching" | "client|tracking"
             | "client|no-evict" | "client|no-touch" | "script|debug" | "monitor" | "psync"
-            | "sync" | "replconf" | "shutdown" | "hello" | "quit" | "reset" | "asking"
-            | "readonly" | "readwrite" => Place::Refused,
+            | "sync" | "replconf" | "shutdown" | "quit" | "reset" | "asking" | "readonly"
+            | "readwrite" => Place::Refused,
             _ if is("@pubsub") && name.contains("subscribe") => Place::Refused,
             _ if is("@blocking") || is("@transaction") => Place::Leased,
             _ => Place::Shared,
