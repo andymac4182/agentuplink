@@ -50,6 +50,24 @@ webhooks. Track each as a behavior gap and verify the settings and workflows on
 the deployed relay with supported web, desktop, CLI and mobile clients.
 [Agent Uplink API](t3-connect-api.md#not-supported)
 
+### Initial settings inventory
+
+| Reference setting | Default at the pinned revision | Parity check on upgraded and fresh installations |
+| --- | --- | --- |
+| `requireConnectDeviceApproval` | Off | Persist the host choice. Check managed policy, older hosts and approval and revocation from desktop and phone. |
+| `enablePreviewTunnel` | On | Persist the host choice. Check managed overrides, capability detection and forwarded previews after reconnect. |
+| `environmentName` | Empty, which uses the machine name | Match validation and propagate the name to linked clients, including after relinking. |
+| `hostRequestNotificationsEnabled` | On | Persist the per-client toggle and verify notification muting and pending requests independently. |
+| `loadBalancingEnabled` and `loadBalancingWeights` | Off and an empty map | Preserve the client settings, supported weights and manual-only hosts across reconnect and upgrade. |
+| `publishAgentActivity` | Off on an unconfigured host | Test enabling, disabling, persistence, authorization and behavior when the managed tunnel changes. |
+| `holdWebhooksWhileOffline` | Off on an unconfigured host | Check support detection and persistence. Verify bounded delivery after reconnect and cancellation after unlink. |
+
+The baseline comes from the [reference settings schema](https://github.com/pingdotgg/t3code/blob/54edf6af83e72fefa86c2977afdd762b9075101c/packages/contracts/src/settings.ts),
+[host link state](https://github.com/pingdotgg/t3code/blob/54edf6af83e72fefa86c2977afdd762b9075101c/apps/server/src/cloud/CloudLink.ts)
+and [access settings](https://github.com/pingdotgg/t3code/blob/54edf6af83e72fefa86c2977afdd762b9075101c/packages/client-runtime/src/accessSettings.ts).
+Agent Uplink advertises the link-preferences route. Verify behavior through the
+host and clients in addition to the relay route.
+
 ## Signing in
 
 | | Line | What proves it | AWS | Copy | Check |
