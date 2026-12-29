@@ -284,10 +284,7 @@ async fn tls_uses_independent_caller_configs_and_rejects_invalid_authentication(
         .connect(socket, Instant::now() + Duration::from_secs(3))
         .await;
     let _ = server.await;
-    assert!(matches!(
-        incompatible_result,
-        Err(Error::Authentication(_)) | Err(Error::Alpn)
-    ));
+    assert!(matches!(incompatible_result, Err(Error::Alpn)));
 
     let client_debug = format!(
         "{:?}",

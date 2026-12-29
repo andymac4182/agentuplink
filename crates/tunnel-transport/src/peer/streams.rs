@@ -163,13 +163,6 @@ impl PeerServerStream {
         self.recv.cancel();
         self.send.cancel();
     }
-
-    /// Refuse a request that was never dispatched, so the caller may safely
-    /// send it elsewhere.
-    pub(super) fn refuse(&mut self) {
-        self.recv.inner.refuse();
-        self.send.inner.refuse();
-    }
 }
 
 /// Server-side response sender returned by [`PeerServerStream::split`].

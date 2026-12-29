@@ -411,7 +411,7 @@ impl PeerClient {
         .await??;
         let cancel = connection_cancel.clone();
         let phase = phase.clone();
-        let mut probe = sender.clone();
+        let probe = sender.clone();
         let mut driver = driver;
         let driver_task = tokio::spawn(async move {
             // The H2 connection can accept GOAWAY and remain pending until

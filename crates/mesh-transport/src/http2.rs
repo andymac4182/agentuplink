@@ -266,7 +266,7 @@ impl ClientTls {
         let stream = timeout_at(deadline, tls.connect(self.expected_server_name.clone(), io))
             .await
             .map_err(|_| Error::Timeout)?
-            .map_err(|error| Error::Authentication(error.to_string()))?;
+            .map_err(classify_tls_error)?;
         let (_, session) = stream.get_ref();
         require_h2_alpn(session.alpn_protocol())?;
         let identity = PeerIdentity::from_certificates(session.peer_certificates())?;
@@ -322,11 +322,25 @@ impl ServerTls {
         let stream = timeout_at(deadline, tls.accept(io))
             .await
             .map_err(|_| Error::Timeout)?
-            .map_err(|error| Error::Authentication(error.to_string()))?;
+            .map_err(classify_tls_error)?;
         let (_, session) = stream.get_ref();
         require_h2_alpn(session.alpn_protocol())?;
         let identity = PeerIdentity::from_certificates(session.peer_certificates())?;
         Ok((identity, stream))
+    }
+}
+
+fn classify_tls_error(error: std::io::Error) -> Error {
+    match error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<rustls::Error>())
+    {
+        Some(rustls::Error::NoApplicationProtocol)
+        | Some(rustls::Error::AlertReceived(rustls::AlertDescription::NoApplicationProtocol)) => {
+            Error::Alpn
+        }
+        Some(_) => Error::Authentication(error.to_string()),
+        None => Error::Transport(error.to_string()),
     }
 }
 

@@ -11,7 +11,6 @@ use std::{
 };
 
 use arc_swap::ArcSwapOption;
-use bytes::Bytes;
 use http::Request;
 use mesh_transport::http2 as shared_h2;
 use mesh_transport::pool::{Handle, IdleEviction, LinkLease, LinkUsage};

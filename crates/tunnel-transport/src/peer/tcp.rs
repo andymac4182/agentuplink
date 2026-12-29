@@ -259,7 +259,10 @@ impl TcpDialer {
             let tls = SharedClientTls::new(self.tls.clone(), name);
             tls.connect(outside, deadline)
                 .await
-                .map_err(super::wire::map_shared_h2_error)?
+                .map_err(|error| match error {
+                    shared_h2::Error::Transport(reason) => connection_error(reason),
+                    error => super::wire::map_shared_h2_error(error),
+                })?
         };
         let identity = identity(Some(peer_identity.certificates()))?;
         let inside: BoxIo = if self.carrier == PeerCarrier::Http1 {
@@ -637,16 +640,6 @@ impl Unread {
         self.0.advance(length);
         length > 0
     }
-}
-
-/// Whether the peer ended the connection, however abruptly. A network that no
-/// longer reaches it shows as something else.
-fn is_a_close(error: &std::io::Error) -> bool {
-    use std::io::ErrorKind::{HostUnreachable, NetworkUnreachable, TimedOut};
-    !matches!(
-        error.kind(),
-        TimedOut | HostUnreachable | NetworkUnreachable
-    )
 }
 
 /// Keeps what the socket below said.
@@ -1470,59 +1463,6 @@ where
 
 /// Admit and run one request, with the checks and the order an HTTP/3 one
 /// gets.
-#[allow(clippy::too_many_arguments)]
-async fn serve_stream<P, H>(
-    request: Request<()>,
-    mut stream: PeerServerStream,
-    identity: TlsIdentity,
-    pin_provider: SharedPeerPins,
-    policy: Arc<P>,
-    handler: Arc<H>,
-    diagnostics: Option<Arc<PeerServerConnectionDiagnostics>>,
-    cancel: CancellationToken,
-    planned: PlannedDrainSignal,
-) -> Result<(), PeerTransportError>
-where
-    P: PeerRequestPolicy,
-    H: PeerRequestHandler,
-{
-    let mut diagnostics =
-        RequestGuard::new(diagnostics.as_ref().map(|connection| &connection.requests));
-    let result = async {
-        if !pin_provider.snapshot().contains(identity.spki_sha256()) {
-            stream.cancel();
-            cancel.cancel();
-            return Err(PeerTransportError::Authentication(
-                "peer SPKI pin was revoked".to_owned(),
-            ));
-        }
-        if planned.admission_closed() {
-            stream.refuse();
-            return Ok(());
-        }
-        diagnostics.mark_active();
-        if !policy.authorize(&identity, &request) {
-            stream.cancel();
-            return Err(PeerTransportError::PolicyRejected);
-        }
-        if !planned.begin_admission() {
-            stream.refuse();
-            return Ok(());
-        }
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Ok(()),
-            result = handler.handle(identity, request, stream) => result,
-        }
-    }
-    .await;
-    diagnostics.finish(request_outcome(
-        cancel.is_cancelled() || planned.is_draining(),
-        &result,
-    ));
-    result
-}
-
 /// Check caller identity policy before exposing an HTTP/2 request body, then
 /// hand the admitted stream to the product handler.
 #[allow(clippy::too_many_arguments)]

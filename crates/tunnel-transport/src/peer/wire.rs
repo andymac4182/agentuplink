@@ -37,7 +37,9 @@ pub(super) fn map_shared_h2_error(error: shared_h2::Error) -> PeerTransportError
         }
         shared_h2::Error::Refused | shared_h2::Error::GoAway => PeerTransportError::GoAway,
         shared_h2::Error::Capacity => PeerTransportError::Capacity,
-        shared_h2::Error::Cancelled => PeerTransportError::Cancelled,
+        // The relay treats a remote reset as an ambiguous stream outcome
+        // on either carrier. Its Cancelled variant is also used for local shutdown.
+        shared_h2::Error::Cancelled => PeerTransportError::H3(error.to_string()),
         shared_h2::Error::Interrupted => {
             PeerTransportError::H3("HTTP/2 body was interrupted".to_owned())
         }
@@ -259,21 +261,8 @@ impl ServerTx {
     }
 
     pub(super) fn cancel(&mut self) {
-        self.stop(h3::error::Code::H3_REQUEST_CANCELLED, h2::Reason::CANCEL);
-    }
-
-    /// Refuse a request that was never dispatched.
-    pub(super) fn refuse(&mut self) {
-        self.stop(
-            h3::error::Code::H3_REQUEST_REJECTED,
-            h2::Reason::REFUSED_STREAM,
-        );
-    }
-
-    fn stop(&mut self, h3: h3::error::Code, _h2: h2::Reason) {
         match self {
-            Self::H3(tx) => tx.stop(h3),
-            Self::H2(body) if h3 == h3::error::Code::H3_REQUEST_REJECTED => body.refuse(),
+            Self::H3(tx) => tx.stop(h3::error::Code::H3_REQUEST_CANCELLED),
             Self::H2(body) => body.cancel(),
         }
     }
@@ -311,14 +300,6 @@ impl ServerRx {
             Self::H2(body) => *body = None,
         }
     }
-
-    /// Refuse the body of a request that was never dispatched.
-    pub(super) fn refuse(&mut self) {
-        match self {
-            Self::H3(stream) => stream.stop_sending(h3::error::Code::H3_REQUEST_REJECTED),
-            Self::H2(body) => *body = None,
-        }
-    }
 }
 
 #[cfg(test)]
@@ -337,7 +318,7 @@ mod tests {
         ));
         assert!(matches!(
             map_shared_h2_error(shared_h2::Error::Cancelled),
-            PeerTransportError::Cancelled
+            PeerTransportError::H3(_)
         ));
         assert!(matches!(
             map_shared_h2_error(shared_h2::Error::Interrupted),
