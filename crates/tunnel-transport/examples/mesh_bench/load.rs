@@ -2,7 +2,7 @@
 //! measurements.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt::Write as _,
     sync::{
         Arc,
@@ -12,9 +12,16 @@ use std::{
 };
 
 use bytes::Bytes;
+use mesh_test_support::{
+    measurement::{
+        LoadModel, LogicalOperation, MAX_MEASUREMENT_OPERATIONS, MeasurementCollector,
+        MeasurementPlan, MeasurementRecord, OperationOutcome, compare_matched,
+    },
+    qualification::{FixtureAvailability, FixtureRecord, RunMetadata},
+};
 use tokio::{
     task::JoinSet,
-    time::{Instant, sleep, sleep_until},
+    time::{Instant, sleep, sleep_until, timeout},
 };
 
 use crate::{
@@ -25,6 +32,9 @@ use crate::{
 /// A forwarded request starts with one record naming who asks and for what:
 /// about this many bytes of JSON for a consumer stream.
 pub(super) const ENVELOPE: usize = 1_200;
+const MAX_MEASURED_CALLERS: u64 = 4_096;
+const MAX_MEASURED_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+const MEASURED_CALL_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
 fn parse(text: &str) -> HashMap<String, String> {
     text.split([',', '&'])
@@ -236,6 +246,8 @@ struct Outcome {
     bytes: u64,
     errors: u64,
     first_error: Option<String>,
+    measurement_operations: Vec<LogicalOperation>,
+    peak_in_flight: u64,
 }
 
 impl Outcome {
@@ -255,6 +267,9 @@ impl Outcome {
         self.delays.extend(other.delays);
         self.bytes += other.bytes;
         self.errors += other.errors;
+        self.measurement_operations
+            .extend(other.measurement_operations);
+        self.peak_in_flight = self.peak_in_flight.max(other.peak_in_flight);
         if self.first_error.is_none() {
             self.first_error = other.first_error;
         }
@@ -267,7 +282,31 @@ impl Outcome {
         }
     }
 
-    fn json(mut self, name: &str, window: Window) -> String {
+    fn record_call(
+        &mut self,
+        id: u64,
+        submitted_at: Instant,
+        completed_at: Instant,
+        outcome: OperationOutcome,
+        useful_bytes: u64,
+        corrupt_responses: u32,
+    ) {
+        self.measurement_operations.push(LogicalOperation {
+            id,
+            submitted_at,
+            completed_at,
+            queue_delay: None,
+            outcome,
+            attempts: 1,
+            retries: 0,
+            duplicate_attempts: 0,
+            corrupt_responses,
+            attempted_wire_bytes: None,
+            useful_bytes,
+        });
+    }
+
+    fn json(mut self, name: &str, window: Window, measurement: Option<String>) -> String {
         let done = if name == "call" {
             self.call_completions
         } else {
@@ -302,9 +341,278 @@ impl Outcome {
         if let Some(error) = &self.first_error {
             let _ = write!(text, ",\"error\":\"{error}\"");
         }
+        if let Some(measurement) = measurement {
+            let _ = write!(text, ",\"measurement\":{measurement}");
+        }
         text.push('}');
         text
     }
+}
+
+struct CallRecorder {
+    next_id: AtomicU64,
+    in_flight: AtomicU64,
+    peak_in_flight: AtomicU64,
+}
+
+impl CallRecorder {
+    fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
+            peak_in_flight: AtomicU64::new(0),
+        }
+    }
+
+    fn start(&self) -> Option<u64> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if id >= MAX_MEASUREMENT_OPERATIONS {
+            return None;
+        }
+        let in_flight = self.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak_in_flight.fetch_max(in_flight, Ordering::Relaxed);
+        Some(id)
+    }
+
+    fn finish(&self) {
+        self.in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct CallMeasurement {
+    plan: MeasurementPlan,
+    collector: MeasurementCollector,
+    recorder: Arc<CallRecorder>,
+    metadata: RunMetadata,
+    fixture: FixtureRecord,
+}
+
+fn call_measurement(
+    options: &Options,
+    phase: &HashMap<String, String>,
+    mode: &str,
+    peer_count: usize,
+    started_at: Instant,
+    warmup: Duration,
+    duration: Duration,
+) -> Result<CallMeasurement, Error> {
+    if number(phase, "rate", 0) != 0 {
+        return Err("measurement reporting currently requires closed-loop call load".into());
+    }
+    let concurrency_per_peer = number(phase, "c", 32);
+    let concurrency = concurrency_per_peer
+        .checked_mul(u64::try_from(peer_count)?)
+        .ok_or("measured call concurrency overflow")?;
+    if concurrency > MAX_MEASURED_CALLERS {
+        return Err(format!(
+            "measured call concurrency exceeds the {MAX_MEASURED_CALLERS}-caller limit"
+        )
+        .into());
+    }
+    let input_bytes = number(phase, "in", 256);
+    usize::try_from(input_bytes).map_err(|_| "measured call input does not fit this platform")?;
+    let payload_bytes = input_bytes
+        .checked_add(number(phase, "out", 1_024))
+        .ok_or("measured call payload overflow")?;
+    let timeout = warmup
+        .checked_add(duration)
+        .and_then(|duration| {
+            duration
+                .checked_add(MAX_MEASURED_CALL_TIMEOUT)?
+                .checked_add(MEASURED_CALL_DRAIN_GRACE)
+        })
+        .ok_or("measured call timeout overflow")?;
+    let mode = mode.to_owned();
+    let repeat =
+        u32::try_from(number(phase, "repeat", 0)).map_err(|_| "measurement repeat exceeds u32")?;
+    let variant = phase
+        .get("variant")
+        .cloned()
+        .unwrap_or_else(|| "unpaired".to_owned());
+    let plan = MeasurementPlan {
+        scenario: "mesh-bench-call".to_owned(),
+        operation_class: "forwarded_peer_call".to_owned(),
+        load: LoadModel::ClosedLoop { concurrency },
+        warmup,
+        duration,
+        timeout,
+        max_operations: MAX_MEASUREMENT_OPERATIONS,
+        max_attempts_per_operation: 1,
+        payload_bytes,
+        connection_count: measured_connection_count(options, &mode, peer_count)?,
+        connection_reuse: true,
+        minimum_latency_samples: number(phase, "min-samples", 100),
+        impairment: BTreeMap::new(),
+        resource_limits: BTreeMap::from([
+            (
+                "max_operations".to_owned(),
+                MAX_MEASUREMENT_OPERATIONS.to_string(),
+            ),
+            (
+                "max_concurrent_callers".to_owned(),
+                MAX_MEASURED_CALLERS.to_string(),
+            ),
+            (
+                "max_call_timeout_ms".to_owned(),
+                MAX_MEASURED_CALL_TIMEOUT.as_millis().to_string(),
+            ),
+            (
+                "call_drain_grace_ms".to_owned(),
+                MEASURED_CALL_DRAIN_GRACE.as_millis().to_string(),
+            ),
+            ("peer_client_count".to_owned(), peer_count.to_string()),
+        ]),
+        fixture_control: BTreeMap::from([
+            (
+                "head".to_owned(),
+                phase
+                    .get("head")
+                    .cloned()
+                    .unwrap_or_else(|| "early".to_owned()),
+            ),
+            (
+                "wait".to_owned(),
+                phase.get("wait").cloned().unwrap_or_else(|| "1".to_owned()),
+            ),
+        ]),
+        match_id: phase.get("match").cloned(),
+        variant,
+        repeat,
+    };
+    let collector =
+        MeasurementCollector::start_at(plan.clone(), started_at).map_err(std::io::Error::other)?;
+    let toolchain_default =
+        std::env::var("RUSTUP_TOOLCHAIN").unwrap_or_else(|_| "unknown".to_owned());
+    let metadata = RunMetadata {
+        seed: options.number("seed", 0),
+        revision: options.text("revision", "working-tree"),
+        toolchain: options.text("toolchain", &toolchain_default),
+        features: Vec::new(),
+        environment: BTreeMap::from([
+            ("os".to_owned(), std::env::consts::OS.to_owned()),
+            ("arch".to_owned(), std::env::consts::ARCH.to_owned()),
+            ("mode".to_owned(), mode),
+            ("peer_client_count".to_owned(), peer_count.to_string()),
+            (
+                "workers".to_owned(),
+                options.number("workers", 2).to_string(),
+            ),
+        ]),
+    };
+    Ok(CallMeasurement {
+        plan,
+        collector,
+        recorder: Arc::new(CallRecorder::new()),
+        metadata,
+        fixture: FixtureRecord {
+            name: "configured_mesh_peer".to_owned(),
+            required: true,
+            status: FixtureAvailability::Available,
+            reason: None,
+        },
+    })
+}
+
+fn measured_connection_count(
+    options: &Options,
+    mode: &str,
+    peer_count: usize,
+) -> Result<u64, Error> {
+    let connections_per_peer = match mode {
+        "h1" | "h1c" => options.number("conns", 128),
+        "h2" | "h2c" => options.number("conns", 1),
+        _ => 1,
+    };
+    connections_per_peer
+        .checked_mul(u64::try_from(peer_count)?)
+        .ok_or_else(|| "measured connection count overflow".into())
+}
+
+fn finish_call_measurement(
+    mut measurement: CallMeasurement,
+    operations: Vec<LogicalOperation>,
+    peak_in_flight: u64,
+) -> Result<MeasurementRecord, Error> {
+    measurement.collector.observe_in_flight(peak_in_flight);
+    for operation in operations {
+        measurement
+            .collector
+            .record(operation)
+            .map_err(std::io::Error::other)?;
+    }
+    let summary = measurement
+        .collector
+        .finish()
+        .map_err(std::io::Error::other)?;
+    MeasurementRecord::new(
+        measurement.metadata,
+        vec![measurement.fixture],
+        measurement.plan,
+        summary,
+    )
+    .map_err(std::io::Error::other)
+}
+
+fn matched_comparisons(records: Vec<MeasurementRecord>) -> (Vec<String>, Vec<String>) {
+    let mut groups: BTreeMap<String, BTreeMap<String, Vec<MeasurementRecord>>> = BTreeMap::new();
+    for record in records {
+        let Some(match_id) = record.plan.match_id.clone() else {
+            continue;
+        };
+        groups
+            .entry(match_id)
+            .or_default()
+            .entry(record.plan.variant.clone())
+            .or_default()
+            .push(record);
+    }
+    let mut comparisons = Vec::new();
+    let mut errors = Vec::new();
+    for (match_id, variants) in groups {
+        if variants.len() != 2 {
+            errors.push(json_quote(&format!(
+                "match {match_id} needs exactly two variants; found {}",
+                variants.len()
+            )));
+            continue;
+        }
+        let mut variants = variants.into_values();
+        let baseline = variants.next().expect("two variants were checked");
+        let candidate = variants.next().expect("two variants were checked");
+        match compare_matched(&baseline, &candidate) {
+            Ok(comparison) => comparisons.push(comparison.to_json_line()),
+            Err(error) => errors.push(json_quote(&format!("match {match_id}: {error}"))),
+        }
+    }
+    (comparisons, errors)
+}
+
+fn json_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for character in value.chars() {
+        match character {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            '\t' => quoted.push_str("\\t"),
+            character if character.is_control() => {
+                let _ = write!(quoted, "\\u{:04x}", character as u32);
+            }
+            character => quoted.push(character),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn append_json_array_field(row: &mut String, key: &str, values: &[String]) {
+    if !row.ends_with('}') {
+        return;
+    }
+    row.pop();
+    let _ = write!(row, ",\"{key}\":[{}]}}", values.join(","));
 }
 
 struct Bodies {
@@ -371,11 +679,32 @@ async fn call(
     payload_bytes(input, output, received)
 }
 
+#[derive(Debug)]
+struct ReplyLengthMismatch {
+    expected: u64,
+    received: u64,
+}
+
+impl std::fmt::Display for ReplyLengthMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "expected {} reply bytes, received {}",
+            self.expected, self.received
+        )
+    }
+}
+
+impl std::error::Error for ReplyLengthMismatch {}
+
 // Count application payload only. The envelope and protocol headers are
 // separate from the explicit input/output sizes in the requested workload.
 fn payload_bytes(input: usize, output: u64, received: u64) -> Result<u64, Error> {
     if received != output {
-        return Err(format!("expected {output} reply bytes, received {received}").into());
+        return Err(Box::new(ReplyLengthMismatch {
+            expected: output,
+            received,
+        }));
     }
     (input as u64)
         .checked_add(received)
@@ -455,6 +784,108 @@ async fn calls(
     while let Some(done) = tasks.join_next().await {
         outcome.merge(done.expect("a call task"));
     }
+    outcome
+}
+
+async fn calls_measured(
+    client: Arc<Client>,
+    bodies: Arc<Bodies>,
+    options: HashMap<String, String>,
+    window: Window,
+    route: &str,
+    recording: Arc<CallRecorder>,
+) -> Outcome {
+    let input = number(&options, "in", 256) as usize;
+    let output = number(&options, "out", 1_024);
+    let wait = number(&options, "wait", 1) == 1;
+    let path = Arc::new(format!("{route}?in={input}&out={output}"));
+    let mut tasks = JoinSet::new();
+    for _ in 0..number(&options, "c", 32) {
+        let (client, bodies, path, recording) = (
+            client.clone(),
+            bodies.clone(),
+            path.clone(),
+            recording.clone(),
+        );
+        tasks.spawn(async move {
+            let mut outcome = Outcome::default();
+            while Instant::now() < window.end {
+                let submitted_at = Instant::now();
+                if submitted_at >= window.end {
+                    break;
+                }
+                let id = if window.holds(submitted_at) {
+                    let Some(id) = recording.start() else {
+                        break;
+                    };
+                    Some(id)
+                } else {
+                    None
+                };
+                let (response, failed_outcome, corrupt_responses) = match timeout(
+                    MAX_MEASURED_CALL_TIMEOUT,
+                    call(&client, &bodies, &path, input, output, wait),
+                )
+                .await
+                {
+                    Ok(Ok(useful_bytes)) => (Ok(useful_bytes), OperationOutcome::Error, 0),
+                    Ok(Err(error))
+                        if error
+                            .as_ref()
+                            .downcast_ref::<ReplyLengthMismatch>()
+                            .is_some() =>
+                    {
+                        (Err(error), OperationOutcome::CorruptResponse, 1)
+                    }
+                    Ok(Err(error)) => (Err(error), OperationOutcome::Error, 0),
+                    Err(_) => (
+                        Err("measured call exceeded the 60-second operation bound".into()),
+                        OperationOutcome::TimedOut,
+                        0,
+                    ),
+                };
+                match response {
+                    Ok(useful_bytes) => {
+                        let completed_at = Instant::now();
+                        outcome.call_finished(window, submitted_at, completed_at, useful_bytes);
+                        if let Some(id) = id {
+                            outcome.record_call(
+                                id,
+                                submitted_at,
+                                completed_at,
+                                OperationOutcome::Verified,
+                                useful_bytes,
+                                0,
+                            );
+                            recording.finish();
+                        }
+                    }
+                    Err(error) => {
+                        let completed_at = Instant::now();
+                        outcome.failed(&error);
+                        if let Some(id) = id {
+                            outcome.record_call(
+                                id,
+                                submitted_at,
+                                completed_at,
+                                failed_outcome,
+                                0,
+                                corrupt_responses,
+                            );
+                            recording.finish();
+                        }
+                        sleep(Duration::from_millis(5)).await;
+                    }
+                }
+            }
+            outcome
+        });
+    }
+    let mut outcome = Outcome::default();
+    while let Some(done) = tasks.join_next().await {
+        outcome.merge(done.expect("a measured call task"));
+    }
+    outcome.peak_in_flight = recording.peak_in_flight.load(Ordering::Relaxed);
     outcome
 }
 
@@ -653,6 +1084,11 @@ async fn setup(
 }
 
 pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
+    let measure = match options.number("measure", 0) {
+        0 => false,
+        1 => true,
+        _ => return Err("--measure must be 0 or 1".into()),
+    };
     let bodies = Arc::new(Bodies {
         envelope: Bytes::from(vec![0x61_u8; ENVELOPE]),
         record: Bytes::from_static(&[0x62_u8; record_bytes()]),
@@ -669,7 +1105,8 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
         client.warm().await?;
         call(client, &bodies, "/call?out=1024", 256, 1024, true).await?;
     }
-    for phase in phases {
+    let mut matched_records = Vec::new();
+    for (phase_index, phase) in phases.iter().enumerate() {
         let seconds = phase
             .split('+')
             .map(|load| number(&parse(load), "dur", 5))
@@ -680,26 +1117,57 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             .map(|load| number(&parse(load), "warm", 1_000))
             .max()
             .unwrap_or(1_000);
-        let start = Instant::now() + Duration::from_millis(warm);
+        let warmup = Duration::from_millis(warm);
+        let duration = Duration::from_secs(seconds);
+        let start = Instant::now() + warmup;
+        let phase_started = start - warmup;
         let window = Window {
             start,
-            end: start + Duration::from_secs(seconds),
+            end: start + duration,
         };
         let mut loads = JoinSet::new();
         let whole = Processor::now(&server);
         let whole_start = Instant::now();
+        let load_count = phase.split('+').count();
+        let mut measurements: Vec<Option<CallMeasurement>> =
+            (0..load_count).map(|_| None).collect();
         for (index, load) in phase.split('+').enumerate() {
             let name = load.split(',').next().unwrap_or("").trim().to_owned();
             let values = parse(load);
             let route = call_path(&mode, &name, &values)?;
+            let recording = if measure && name == "call" {
+                let measurement = call_measurement(
+                    options,
+                    &values,
+                    &mode,
+                    clients.len(),
+                    phase_started,
+                    warmup,
+                    duration,
+                )?;
+                let recording = measurement.recorder.clone();
+                measurements[index] = Some(measurement);
+                Some(recording)
+            } else {
+                None
+            };
             let bodies = bodies.clone();
             for client in &clients {
                 let (client, name, values, bodies) =
                     (client.clone(), name.clone(), values.clone(), bodies.clone());
                 let options = options.clone();
+                let recording = recording.clone();
                 loads.spawn(async move {
                     let (outcome, window) = match name.as_str() {
-                        "call" => (calls(client, bodies, values, window, route).await, window),
+                        "call" => {
+                            let outcome = if let Some(recording) = recording {
+                                calls_measured(client, bodies, values, window, route, recording)
+                                    .await
+                            } else {
+                                calls(client, bodies, values, window, route).await
+                            };
+                            (outcome, window)
+                        }
                         "bulk" => (bulk(client, bodies, values, window).await, window),
                         "echo" => (echo(client, values, window).await, window),
                         "transfer" => transfer(client, bodies, values, route).await,
@@ -730,7 +1198,7 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
         };
         let memory = (memory_kib("self"), memory_kib(&server), tcp_memory_kib());
         let mut results: Vec<Option<(String, Outcome, Window)>> =
-            (0..phase.split('+').count()).map(|_| None).collect();
+            (0..load_count).map(|_| None).collect();
         while let Some(done) = loads.join_next().await {
             let (index, name, outcome, window) = done?;
             match &mut results[index] {
@@ -748,12 +1216,32 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             None => (Processor::now(&server), whole_start.elapsed().as_secs_f64()),
         };
         let (client_seconds, server_seconds, machine_seconds) = used.seconds_since(before);
-        let loads: Vec<String> = results
-            .into_iter()
-            .flatten()
-            .map(|(name, outcome, window)| outcome.json(&name, window))
-            .collect();
-        println!(
+        let mut load_json = Vec::new();
+        for (index, result) in results.into_iter().enumerate() {
+            let Some((name, mut outcome, measured_window)) = result else {
+                continue;
+            };
+            let measurement = if let Some(measurement) = measurements[index].take() {
+                let operations = std::mem::take(&mut outcome.measurement_operations);
+                Some(finish_call_measurement(
+                    measurement,
+                    operations,
+                    outcome.peak_in_flight,
+                )?)
+            } else {
+                None
+            };
+            let measurement_json = measurement.map(|record| {
+                let json = record.to_json_line();
+                if record.plan.match_id.is_some() {
+                    matched_records.push(record);
+                }
+                json
+            });
+            load_json.push(outcome.json(&name, measured_window, measurement_json));
+        }
+        let loads = load_json.join(",");
+        let mut row = format!(
             "{{\"mode\":\"{}\",\"phase\":\"{phase}\",\"seconds\":{elapsed:.3},\
              \"client_cpu_s\":{client_seconds:.3},\"server_cpu_s\":{server_seconds:.3},\
              \"machine_cpu_s\":{machine_seconds:.3},\"client_rss_kib\":{},\"server_rss_kib\":{},\
@@ -766,8 +1254,14 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
                 .iter()
                 .map(|client| client.dials.load(Ordering::Relaxed))
                 .sum::<usize>(),
-            loads.join(",")
+            loads
         );
+        if measure && phase_index + 1 == phases.len() {
+            let (comparisons, errors) = matched_comparisons(std::mem::take(&mut matched_records));
+            append_json_array_field(&mut row, "matched_comparisons", &comparisons);
+            append_json_array_field(&mut row, "matched_comparison_errors", &errors);
+        }
+        println!("{row}");
     }
     Ok(())
 }
@@ -775,6 +1269,46 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmeasured_call_json_keeps_legacy_fields_without_the_hook() {
+        let start = Instant::now();
+        let row = Outcome::default().json(
+            "call",
+            Window {
+                start,
+                end: start + Duration::from_secs(1),
+            },
+            None,
+        );
+        assert!(row.contains("\"latency_samples\":0"));
+        assert!(row.contains("\"mb_per_second\":0.000"));
+        assert!(!row.contains("\"measurement\":"));
+    }
+
+    #[test]
+    fn measured_call_ids_are_unique_and_peak_tracks_active_calls() {
+        let recorder = CallRecorder::new();
+        let first = recorder.start().unwrap();
+        let second = recorder.start().unwrap();
+        assert_ne!(first, second);
+        assert_eq!(recorder.peak_in_flight.load(Ordering::Relaxed), 2);
+        recorder.finish();
+        recorder.finish();
+        assert_eq!(recorder.in_flight.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn reply_length_mismatch_is_a_corrupt_response() {
+        let error = payload_bytes(64, 128, 127).unwrap_err();
+        assert!(
+            error
+                .as_ref()
+                .downcast_ref::<ReplyLengthMismatch>()
+                .is_some()
+        );
+        assert_eq!(error.to_string(), "expected 128 reply bytes, received 127");
+    }
 
     #[tokio::test(start_paused = true)]
     async fn upload_pacing_is_independent_of_chunk_boundaries() {

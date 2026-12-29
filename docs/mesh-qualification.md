@@ -286,7 +286,49 @@ The file contains six measurement records plus a `matched_comparison` JSONL
 record. Inspect the raw latency arrays, response/retry counters and paired
 throughput/latency ranges before drawing a performance conclusion. This
 synthetic case validates the measurement contract; it is not a host-specific
-peer, cache or coordination baseline. The existing peer workload in
-`crates/tunnel-transport/examples/mesh_bench/load.rs` remains the reference for
-real peer operations; adapters can record its completed, length-checked calls
-through this component from an example or test target.
+peer, cache or coordination baseline. The real peer call reporting hook below
+records the existing `mesh_bench` call path.
+
+## Real peer call reporting
+
+The `mesh_bench` client has an opt-in reporting hook for the existing closed-loop
+`call` workload. Add `--measure 1` to the client options. It records calls
+submitted in the measurement window from the same `Instant` values used by the
+benchmark's current latency path. A call counts as useful work only after the
+existing response readback verifies the requested output length. The record
+counts configured input plus verified response payload bytes; the benchmark's
+envelope and protocol bytes aren't included. Attempted wire bytes stay `null`
+because the workload does not account for protocol bytes. A reply whose
+readback length differs from the requested output is recorded as a corrupt
+response and receives no useful-byte credit.
+
+Each measured `call` load retains its existing JSON fields and adds a nested
+`measurement` record. Supply `match`, `variant`, `repeat` and optionally
+`min-samples` as comma-separated phase options. Two variants with the same
+`match` ID are compared when both appear in one client run. Use `baseline` and
+`candidate` as the variant names. Their common conditions must match, while the
+recorded `head` and `wait` fixture controls
+may differ. The last phase row includes `matched_comparisons` and any
+`matched_comparison_errors` without adding output lines to the benchmark
+harness. Measurement reporting is capped at 100,000 logical calls and 4,096
+configured callers. Each measured call is bounded to 60 seconds, with five
+additional seconds in the collector's total drain budget. Open-loop
+`rate` phases, bulk, echo, transfer, cache and coordination workloads do not
+use this hook yet.
+
+With `mesh_bench` built and an existing disposable peer and certificate
+directory configured, run the counterbalanced pair in one client process:
+
+```sh
+revision=$(git rev-parse HEAD)
+"$MESH_BENCH" client --mode h3 --certs "$CERTS" --node 0 --peer "$PEER" \
+  --revision "$revision" --toolchain "$(rustc --version)" --seed 0 --measure 1 \
+  --phase "call,c=64,dur=6,warm=1500,min-samples=100,match=peer-call-c64,variant=baseline,repeat=0" \
+  --phase "call,c=64,dur=6,warm=1500,head=envelope,wait=0,min-samples=100,match=peer-call-c64,variant=candidate,repeat=0" \
+  --phase "call,c=64,dur=6,warm=1500,head=envelope,wait=0,min-samples=100,match=peer-call-c64,variant=candidate,repeat=1" \
+  --phase "call,c=64,dur=6,warm=1500,min-samples=100,match=peer-call-c64,variant=baseline,repeat=1"
+```
+
+The stdout rows remain one JSON object per phase, so the existing harness can
+continue validating them. The nested records describe the calls submitted in
+each measurement window; `matched_comparisons` appears on the final phase row.
