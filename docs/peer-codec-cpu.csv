@@ -1,0 +1,17 @@
+pair,variant,cpu_ns_per_response,wall_ns_per_response
+1,control,164.724,215.462
+1,static,11.972,12.323
+2,static,12.149,12.442
+2,control,171.161,174.405
+3,control,164.135,164.621
+3,static,12.236,12.897
+4,static,12.11,12.369
+4,control,166.46,167.123
+5,control,168.459,169.936
+5,static,12.926,13.344
+6,static,12.265,12.678
+6,control,167.364,179.001
+7,control,165.247,167.312
+7,static,12.17,12.539
+8,static,11.979,12.36
+8,control,167.19,167.811

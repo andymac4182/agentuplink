@@ -205,3 +205,78 @@ The locked workspace suite at `1d56d113` passed 6,553 tests with 417
 ignored. This included the HTTP/2 integration, the progress-based stall
 watchdog, and the real-time measurement test. The later merge retained
 the equivalent upstream provisioning fixture from `e387a08d`.
+
+## Isolating the static response on 30 December 2026
+
+The [codec probe](peer-codec-probe.rs) models only the server and client
+header work at `248b7024`. It uses the vendored H3 header and QPACK APIs
+for the control and mirrors the three-byte shortcut for the candidate.
+It consumes the encoded bytes across an optimization barrier. This does
+not exercise QUIC, a socket, or the stream state machines.
+
+To reproduce, copy the probe to `src/bin/peer_codec.rs` in a standalone
+copy of `vendor/h3`. Add the following target to its Cargo.toml.
+
+```toml
+[[bin]]
+name = "peer_codec"
+path = "src/bin/peer_codec.rs"
+```
+
+Build with `cargo build --locked --release --bin peer_codec --features
+i-implement-a-third-party-backend-and-opt-into-breaking-changes`. Run the
+binary directly with argument `control` or `static`. Alternate
+the order across eight pairs. Divide each child process's user plus system
+CPU time by five million responses. The [measurements](peer-codec-cpu.csv)
+used rustc 1.100.1 with `-O` linked against the locked release library.
+Median CPU cost was 166.83 ns for the control and 12.16 ns with static
+headers. A difference of 0.155 µs is small relative to the cost of a
+full echo. This test alone cannot predict throughput.
+
+### Authenticated connection comparison
+
+Build the two release test binaries as above at `248b7024`. For the
+control only, revert the changes from `7812c36e` under `vendor/h3/src`.
+Leave the rest of the source, the fixture and the lockfile identical.
+Use the two-binary mode of the macOS sampler.
+
+```sh
+python3 scripts/peer-connection-cost.py --idle 12 --links 128 --rounds 500 \
+  --repeats 6 /path/to/control /path/to/static > paired.jsonl
+python3 scripts/peer_cost_summary.py < paired.jsonl
+```
+
+The summary treats the first binary as the control and checks the order,
+link counts and operation counts in each four-process pair. It subtracts
+the matching one-link process for footprint and idle CPU before dividing
+by 127. Negative idle differences can arise from noise and are retained.
+Relative changes are omitted for metrics with nonpositive observations.
+The last three counts compare the candidate value with the control in
+each pair. Lower is better for cost, higher for throughput.
+
+[Six alternating pairs](peer-static-paired.jsonl) on the shared Apple
+Silicon Mac used 10,000 echoes at one link and 64,000 at 128. Twelve
+idle seconds span two default five-second keepalive intervals. Both
+binaries used the same Rust 1.100.1 toolchain. To reproduce the table,
+feed the linked JSON lines directly into the summary script.
+
+| Metric | Control median | Static median | Median paired change |
+| --- | ---: | ---: | ---: |
+| Idle KiB/link | 171.91 | 172.98 | −0.25% |
+| Active KiB/link | 191.69 | 192.19 | +0.13% |
+| Idle CPU µs/s/link | 36.32 | 36.84 | +10.11% |
+| Active CPU µs/echo | 55.19 | 54.12 | −0.89% |
+| Echoes/s | 32,256 | 32,700 | −3.24% |
+
+The shortcut won three of six throughput pairs. The median of paired
+ratios and the ratio of medians point in different directions. The idle
+CPU samples also varied, even though no responses were sent during idle.
+
+[Eight more alternating pairs](peer-static-active.csv) used only 128 links,
+one second idle and 1,000 echoes per link. Call the sampler's `measure`
+function with `(binary, 128, 1000, 1)` for each process. Median throughput
+was 37,021 and 39,085 echoes/s respectively. The median paired change was
+−2.46%, with four wins each. CPU per echo was 50.43 and 50.65 µs, with a
+paired change of +2.60%. Neither run resolves an end-to-end throughput
+difference on this host. The isolated codec savings do not justify a
+fleet capacity change.
