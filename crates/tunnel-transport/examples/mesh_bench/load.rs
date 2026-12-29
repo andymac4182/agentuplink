@@ -294,8 +294,8 @@ impl Outcome {
     ) {
         self.measurement_operations.push(LogicalOperation {
             id,
-            submitted_at,
-            completed_at,
+            submitted_at: submitted_at.into_std(),
+            completed_at: completed_at.into_std(),
             queue_delay: None,
             outcome,
             attempts: 1,
@@ -480,8 +480,8 @@ fn call_measurement(
         variant,
         repeat,
     };
-    let collector =
-        MeasurementCollector::start_at(plan.clone(), started_at).map_err(std::io::Error::other)?;
+    let collector = MeasurementCollector::start_at(plan.clone(), started_at.into_std())
+        .map_err(std::io::Error::other)?;
     let toolchain_default =
         std::env::var("RUSTUP_TOOLCHAIN").unwrap_or_else(|_| "unknown".to_owned());
     let metadata = RunMetadata {
@@ -545,13 +545,13 @@ fn finish_call_measurement(
         .collector
         .finish()
         .map_err(std::io::Error::other)?;
-    MeasurementRecord::new(
+    Ok(MeasurementRecord::new(
         measurement.metadata,
         vec![measurement.fixture],
         measurement.plan,
         summary,
     )
-    .map_err(std::io::Error::other)
+    .map_err(std::io::Error::other)?)
 }
 
 fn matched_comparisons(records: Vec<MeasurementRecord>) -> (Vec<String>, Vec<String>) {
