@@ -1,3 +1,4 @@
+harness_timeout_seconds = 180
 source_check = true
 theorems = [
     "PublicTenantLabel.accepted_lengths_fit_one_dns_label",
