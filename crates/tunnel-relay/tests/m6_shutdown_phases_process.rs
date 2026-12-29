@@ -2,11 +2,11 @@
 //! binaries against a real Redis.
 //!
 //! For each data-socket rotation phase -- `active`, `preparing`,
-//! `quiescing`, `draining`, `committing`, `aborting`, `retiring` (the last
-//! added by the M6-06 review; `recovering` is not reachable by a hold and is
-//! task row M6-C136) -- the client and, in a
-//! second test, the relay is sent SIGTERM while it **reports** that phase,
-//! and must stop in order:
+//! `quiescing`, `draining`, `committing`, `aborting`, `retiring` -- the client
+//! and, in a second test, the relay is sent SIGTERM while it **reports** that
+//! phase. A separate retained-recovery case cuts only the active data route,
+//! holds its replacement at a local TCP proxy, witnesses `recovering`, and
+//! then sends SIGTERM to each side. Both paths must stop in order:
 //!
 //! * **The phase is pinned, not raced.** A `tunnel-exit-node` built with
 //!   `--features test-hooks` reads `TUNNEL_EXIT_NODE_TEST_HOLD`, a list of
@@ -34,13 +34,15 @@
 //!   refusal whose `execution` is `not_dispatched` or `unknown` -- never a
 //!   dropped connection and never a hang.
 //!
-//! Each case prints `m606-shutdown ok case=...` only after all of it held,
-//! and each test `m606-shutdown matrix ok`, so a filtered or skipped run
-//! cannot be read as a pass. Ignored in the ordinary workspace run (Redis,
-//! and a client built with the hook); `scripts/m6-shutdown-phases-verify.sh`
-//! builds both and runs it. The ML-DSA fixture issuer is shared with the
-//! reconnect and provisioning gates; the remaining deployment helpers stay
-//! local to each gate so neither gate's evidence moves with the other.
+//! Each rotation case prints `m606-shutdown ok case=...` only after all of it
+//! held, and each matrix prints its summary. The recovery gate prints an
+//! explicit phase witness before either signal and its own two-case summary,
+//! so a filtered or skipped run cannot be read as a pass. Ignored in the
+//! ordinary workspace run (Redis, and a client built with the hook);
+//! `scripts/m6-shutdown-phases-verify.sh` builds both and runs it. The ML-DSA
+//! fixture issuer is shared with the reconnect and provisioning gates; the
+//! remaining deployment helpers stay local to each gate so neither gate's
+//! evidence moves with the other.
 
 #![cfg(unix)]
 
@@ -216,6 +218,142 @@ async fn redis_tls_forwarder(upstream: SocketAddr, pki: &ServerPki) -> SocketAdd
         }
     });
     address
+}
+
+/// Transparent local TCP proxy used only to hold a retained-recovery
+/// replacement. The first connection is the control route, the second is the
+/// active data route, and later connections are candidate data routes. The
+/// test can close route two while leaving control route one open, then hold a
+/// replacement before it reaches the relay.
+struct DevicePathProxy {
+    address: SocketAddr,
+    events: std::sync::mpsc::Receiver<DeviceProxyEvent>,
+    release_replacements: tokio::sync::watch::Sender<bool>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+struct DeviceProxyEvent {
+    ordinal: usize,
+    forwarding: tokio::task::AbortHandle,
+}
+
+impl DevicePathProxy {
+    async fn bind(upstream: SocketAddr) -> Self {
+        let listener = TokioTcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind device path proxy");
+        let address = listener.local_addr().expect("device path proxy address");
+        let (stop, stop_rx) = tokio::sync::oneshot::channel();
+        let (release_replacements, release_rx) = tokio::sync::watch::channel(false);
+        let (event_tx, events) = std::sync::mpsc::channel();
+        let task = tokio::spawn(run_device_path_proxy(
+            listener, upstream, event_tx, release_rx, stop_rx,
+        ));
+        Self {
+            address,
+            events,
+            release_replacements,
+            stop: Some(stop),
+            task: Some(task),
+        }
+    }
+
+    fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// Wait for one accept ordinal. The first two are control and active data;
+    /// later accepts are replacement data attempts held before the relay.
+    fn wait_connection(&self, ordinal: usize) -> tokio::task::AbortHandle {
+        let deadline = Instant::now() + STEP_DEADLINE;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let event = self.events.recv_timeout(remaining).unwrap_or_else(|error| {
+                panic!("device path proxy did not accept connection {ordinal}: {error}")
+            });
+            if event.ordinal == ordinal {
+                return event.forwarding;
+            }
+            assert!(
+                event.ordinal < ordinal,
+                "device path proxy accepted connection {} before requested {ordinal}",
+                event.ordinal
+            );
+        }
+    }
+
+    fn release_replacements(&self) {
+        self.release_replacements.send_replace(true);
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(mut task) = self.task.take() {
+            match tokio::time::timeout(Duration::from_secs(5), &mut task).await {
+                Ok(result) => result.expect("device path proxy task"),
+                Err(_) => {
+                    task.abort();
+                    let _ = task.await;
+                    panic!("device path proxy shutdown deadline");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for DevicePathProxy {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+}
+
+async fn run_device_path_proxy(
+    listener: TokioTcpListener,
+    upstream: SocketAddr,
+    events: std::sync::mpsc::Sender<DeviceProxyEvent>,
+    release_replacements: tokio::sync::watch::Receiver<bool>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut connections = tokio::task::JoinSet::new();
+    let mut ordinal = 0;
+    loop {
+        tokio::select! {
+            _ = &mut stop => break,
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            accepted = listener.accept() => {
+                let Ok((client, _peer)) = accepted else { break };
+                ordinal += 1;
+                let replacement = ordinal >= 3;
+                let release = release_replacements.clone();
+                let forwarding = connections.spawn(async move {
+                    let mut release = release;
+                    if replacement {
+                        while !*release.borrow() {
+                            if release.changed().await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    let Ok(mut server) = TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    let mut client = client;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                });
+                let _ = events.send(DeviceProxyEvent {
+                    ordinal,
+                    forwarding,
+                });
+            }
+        }
+    }
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
 }
 
 fn parse_plaintext_redis(url: &str) -> (SocketAddr, u32) {
@@ -469,6 +607,7 @@ struct Deployment {
     issuer_key: jsonwebtoken::EncodingKey,
     subject: String,
     echo_path: String,
+    data_path_proxy: Option<DevicePathProxy>,
     _namespace: NamespaceGuard,
     _workdir: Workdir,
     _socket_dir: Workdir,
@@ -479,6 +618,14 @@ impl Deployment {
     /// `m6_reconnect_process.rs` does it, plus the rotation policy and the
     /// private metrics listener this gate reads the relay's phase from.
     async fn provision(label: &str) -> Self {
+        Self::provision_inner(label, false).await
+    }
+
+    async fn provision_with_data_path_proxy(label: &str) -> Self {
+        Self::provision_inner(label, true).await
+    }
+
+    async fn provision_inner(label: &str, proxy_data_path: bool) -> Self {
         let redis_url = env::var("TEST_REDIS_URL").expect("TEST_REDIS_URL (plaintext) is required");
         let client_bin = PathBuf::from(env::var_os("TUNNEL_EXIT_NODE_BIN").expect(
             "TUNNEL_EXIT_NODE_BIN must name a tunnel-exit-node built with --features test-hooks",
@@ -533,6 +680,15 @@ impl Deployment {
         let (issuer_key, jwks) = oidc_issuer(&work);
         let consumer = free_port();
         let device_listener = free_port();
+        let data_path_proxy = if proxy_data_path {
+            Some(DevicePathProxy::bind(device_listener).await)
+        } else {
+            None
+        };
+        let client_device_listener = data_path_proxy
+            .as_ref()
+            .map(DevicePathProxy::address)
+            .unwrap_or(device_listener);
         let metrics = free_port();
 
         let mut client_toml =
@@ -542,7 +698,7 @@ impl Deployment {
             "relay_url",
             &format!(
                 "\"wss://127.0.0.1:{}/v1/tunnel/control\"",
-                device_listener.port()
+                client_device_listener.port()
             ),
         );
         client_toml = set_rotation(&client_toml);
@@ -645,6 +801,7 @@ impl Deployment {
             issuer_key,
             subject,
             echo_path: format!("/v1/devices/{device}/services/{service}/echo"),
+            data_path_proxy,
             _namespace: namespace_guard,
             _workdir: dir,
             _socket_dir: socket_dir,
@@ -1020,6 +1177,229 @@ fn witness(
     }
 }
 
+/// The active data cut must leave both session owners in retained recovery
+/// before either process is signalled. The proxy has already accepted the
+/// replacement and is holding it before the relay's TLS listener.
+fn witness_recovering(
+    deployment: &Deployment,
+    side: Side,
+    client: &mut Client,
+) -> (String, String) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let client_phase = deployment.client_phase();
+        let relay_phase = deployment.relay_phase();
+        if client_phase.as_deref() == Some("recovering")
+            && relay_phase.as_deref() == Some("recovering")
+        {
+            let witnessed_side = match side {
+                Side::Client => client_phase.as_deref(),
+                Side::Relay => relay_phase.as_deref(),
+            };
+            assert_eq!(witnessed_side, Some("recovering"));
+            return (
+                client_phase.expect("recovering client phase"),
+                relay_phase.expect("recovering relay phase"),
+            );
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{side:?} never witnessed retained recovery: client {client_phase:?} relay {relay_phase:?}; {}",
+            client.context()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+async fn run_recovery_case(side: Side) {
+    let label = match side {
+        Side::Client => "client",
+        Side::Relay => "relay",
+    };
+    let case = format!("{label}-recovering");
+    let deployment = Deployment::provision_with_data_path_proxy(&case).await;
+    let mut relay = deployment.serve("serve");
+    let mut client = deployment.connect("");
+    client.wait_for(&case, "ready", 1, STEP_DEADLINE);
+    let proxy = deployment
+        .data_path_proxy
+        .as_ref()
+        .expect("recovery fixture has a device path proxy");
+    let control = proxy.wait_connection(1);
+    let active_data = proxy.wait_connection(2);
+    deployment.echo(&format!("{case}-before")).await;
+
+    // The known second initial route carries M2 data; closing it drops both
+    // proxy-side sockets while leaving the first (control) route untouched.
+    active_data.abort();
+    let close_deadline = Instant::now() + Duration::from_secs(5);
+    while !active_data.is_finished() {
+        assert!(
+            Instant::now() < close_deadline,
+            "active data route did not close"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !control.is_finished(),
+        "cutting active data also closed the control route"
+    );
+
+    // Connection three is accepted from the client and parked before any
+    // bytes can reach the relay. Later retries are held by the same switch.
+    let replacement = proxy.wait_connection(3);
+    assert!(
+        !replacement.is_finished(),
+        "replacement data route was not held at the proxy"
+    );
+    let (client_phase, relay_phase) = witness_recovering(&deployment, side, &mut client);
+    println!(
+        "m606-shutdown witness case={case} side={label} client_phase={client_phase} \
+         relay_phase={relay_phase} control_connection=1 active_data_connection=2 \
+         replacement_connection=3 replacement=held"
+    );
+
+    let payload = format!("m606-{case}-inflight-{}", deployment.nonce);
+    let expected = format!("{CANARY}{payload}");
+    let inflight = {
+        let token = access_token(&deployment.issuer_key, &deployment.subject);
+        let (consumer, ca, path) = (
+            deployment.consumer,
+            deployment.server_ca_pem.clone(),
+            deployment.echo_path.clone(),
+        );
+        tokio::spawn(async move {
+            tokio::time::timeout(
+                INFLIGHT_BOUND,
+                consumer_post(consumer, &ca, &path, &token, payload.as_bytes()),
+            )
+            .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let outcome;
+    let readmitted;
+    let stop_latency;
+    let client_lost;
+    match side {
+        Side::Client => {
+            assert_eq!(deployment.client_phase().as_deref(), Some("recovering"));
+            let pid = client.pid();
+            let signalled = Instant::now();
+            sigterm(pid);
+            let (status, latency) = wait_exit(&mut client.process, signalled, "recovering connect");
+            stop_latency = latency;
+            client_lost = None;
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(status.code(), Some(0), "case {case}: {}", client.context());
+            let stopped = client.states("stopped");
+            assert!(
+                stopped
+                    .last()
+                    .is_some_and(|(_, event)| event["result"]["signal"] == "SIGTERM"),
+                "case {case}: a `stopped` event naming SIGTERM: {}",
+                client.context()
+            );
+            assert_group_empty(pid, &case);
+            assert!(
+                !deployment.supervisor_socket.exists(),
+                "case {case}: the supervisor socket outlived the orderly stop"
+            );
+            outcome = explicit_outcome(inflight.await.expect("join"), &expected, &case);
+
+            proxy.release_replacements();
+            let released = Instant::now();
+            let mut fresh = deployment.connect("");
+            fresh.wait_for(&case, "ready", 1, Duration::from_secs(10));
+            let _ = proxy.wait_connection(4);
+            let _ = proxy.wait_connection(5);
+            readmitted = released.elapsed();
+            deployment.echo(&format!("{case}-after")).await;
+            let fresh_pid = fresh.pid();
+            let signalled = Instant::now();
+            sigterm(fresh_pid);
+            let (fresh_status, _) = wait_exit(&mut fresh.process, signalled, "fresh connect");
+            assert_eq!(
+                fresh_status.code(),
+                Some(0),
+                "case {case}: {}",
+                fresh.context()
+            );
+            assert_group_empty(fresh_pid, &case);
+        }
+        Side::Relay => {
+            assert_eq!(deployment.relay_phase().as_deref(), Some("recovering"));
+            let pid = relay.process.0.id();
+            let signalled = Instant::now();
+            sigterm(pid);
+            let (status, latency) = wait_exit(&mut relay.process, signalled, "recovering serve");
+            stop_latency = latency;
+            std::thread::sleep(Duration::from_millis(100));
+            let lines = relay.lines.all().to_vec();
+            assert_eq!(status.code(), Some(0), "case {case}: {lines:?}");
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("tunnel-relay stopped: signal=SIGTERM")),
+                "case {case}: {lines:?}"
+            );
+            assert_group_empty(pid, &case);
+            proxy.release_replacements();
+            outcome = explicit_outcome(inflight.await.expect("join"), &expected, &case);
+            client.wait_for(&case, "disconnected", 1, STEP_DEADLINE);
+            let lost = client.states("disconnected");
+            let code = lost[0].1["result"]["code"]
+                .as_str()
+                .unwrap_or("?")
+                .to_owned();
+            client_lost = Some(code);
+
+            relay = deployment.serve("restart");
+            let restarted = Instant::now();
+            client.wait_for(&case, "ready", 2, Duration::from_secs(15));
+            readmitted = restarted.elapsed();
+            deployment.echo(&format!("{case}-after")).await;
+            let client_pid = client.pid();
+            let signalled = Instant::now();
+            sigterm(client_pid);
+            let (client_status, _) =
+                wait_exit(&mut client.process, signalled, "connect after restart");
+            assert_eq!(
+                client_status.code(),
+                Some(0),
+                "case {case}: {}",
+                client.context()
+            );
+            assert_group_empty(client_pid, &case);
+            assert!(
+                !deployment.supervisor_socket.exists(),
+                "case {case}: the supervisor socket outlived the orderly stop"
+            );
+        }
+    }
+    println!(
+        "m606-shutdown ok case={case} client_phase={client_phase} \
+         relay_phase={relay_phase} exit=0 stop_ms={} inflight={outcome} \
+         client_lost={client_lost:?} readmitted_ms={}",
+        stop_latency.as_millis(),
+        readmitted.as_millis()
+    );
+    let relay_pid = relay.process.0.id();
+    let signalled = Instant::now();
+    sigterm(relay_pid);
+    let (status, _) = wait_exit(&mut relay.process, signalled, "serve after recovery case");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "case {case}: relay did not stop cleanly"
+    );
+    let proxy = deployment
+        .data_path_proxy
+        .expect("recovery fixture has a device path proxy");
+    proxy.shutdown().await;
+}
+
 async fn run_matrix(side: Side) {
     let label = match side {
         Side::Client => "client",
@@ -1180,4 +1560,12 @@ async fn m606_sigterm_the_client_in_every_rotation_phase() {
 #[ignore = "requires TEST_REDIS_URL and a test-hooks TUNNEL_EXIT_NODE_BIN; run by scripts/m6-shutdown-phases-verify.sh"]
 async fn m606_sigterm_the_relay_in_every_rotation_phase() {
     run_matrix(Side::Relay).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires TEST_REDIS_URL and a test-hooks TUNNEL_EXIT_NODE_BIN; run by scripts/m6-shutdown-phases-verify.sh"]
+async fn m606_sigterm_during_retained_recovery() {
+    run_recovery_case(Side::Client).await;
+    run_recovery_case(Side::Relay).await;
+    println!("m606-shutdown recovery matrix ok cases=2");
 }
