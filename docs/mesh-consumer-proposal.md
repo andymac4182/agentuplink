@@ -25,9 +25,9 @@ python3.14 -I -B scripts/mesh-consumer-proposal.py \
 ```
 
 The write mode is separately opt-in. It requires the GitHub CLI and an explicit
-GitHub repository, configured consumer remote, and proposal base branch. GitHub
-authentication stays with the user's `gh` configuration; the command does not
-accept or store a token.
+GitHub repository, configured consumer remote, and proposal base branch.
+The GitHub CLI handles authentication. Keep credentials in the consumer
+environment.
 
 ```sh
 python3.14 -I -B scripts/mesh-consumer-proposal.py \
@@ -42,20 +42,21 @@ python3.14 -I -B scripts/mesh-consumer-proposal.py \
 
 With that flag the command first stages or reuses the existing validated local
 branch. It checks that the selected Git remote identifies the explicit GitHub
-repository, verifies the target base branch, and compares the remote proposal
-branch to the exact local commit. A missing branch is pushed with a normal
-non-force push. An existing branch is reused only when its commit matches
-exactly; any other remote commit is refused.
+repository, checks that the tested consumer revision matches the remote base,
+and compares the remote proposal branch to the exact local commit.
+A missing branch is pushed with a normal non-force push. An existing branch is reused only when its commit matches
+exactly. The command refuses a conflicting branch or an unpushed local base.
 
 The push names one branch ref, disables tag following and mirror mode, and
 does not run the consumer checkout's local pre-push hook. The consumer's
 declared verification command has already run during local staging.
 
 The proposal lookup is scoped to the deterministic head branch in the selected
-consumer repository. One existing open proposal is reused only if its head,
-base, title, and release identity match. A closed proposal, a manually changed
-proposal, or multiple proposals for the branch is a conflict and is left
-untouched. If proposal creation succeeds at the host but its response is lost,
+consumer repository. One existing open proposal is reused only if its head belongs
+to that same repository, its exact commit matches the validated update, and
+its base, title and release identity match. The same checks apply after creation.
+The tool leaves closed, modified or duplicate proposals untouched. If the
+host creates a proposal but its response is lost,
 the next run finds and validates that proposal instead of creating another.
 The tool never merges or deploys.
 
@@ -63,8 +64,8 @@ Withdrawal markers are checked by the staging helper and again before pushing
 the remote branch. If a marker appears after that push, the adapter checks
 again immediately before creating the proposal and refuses the host write. The
 remote branch may remain for manual review in that case. It checks the remote
-branch again before and after proposal creation to detect concurrent changes;
-it never force-pushes or rewrites a remote branch.
+branch again before and after proposal creation to detect concurrent changes.
+It never force-pushes or rewrites a remote branch.
 
 The proposal title and body contain release metadata but do not publish the
 consumer identifier from `.agentuplink-mesh.toml`. Consumer-specific migration
@@ -72,7 +73,7 @@ and rollback details stay in the consumer's staged files.
 
 ## Synthetic tests
 
-Run the tests with Python 3.14:
+Run the tests with Python 3.14.
 
 ```sh
 python3.14 -I -B scripts/test_mesh_consumer_proposal.py -v
@@ -83,6 +84,7 @@ temporary directory. Git's local `insteadOf` rewrite maps the synthetic
 GitHub-shaped remote URL to that temporary bare repository. A fake `gh`
 executable stores proposal records in a temporary JSON file. The cases cover
 default dry-run behavior, branch and proposal retry after an interrupted host
-response, conflicting remote branches and proposals, and a withdrawal marker
-that appears between push and proposal creation. No hosted service or real
+response, conflicting branches and proposals, stale commits, foreign forks,
+unpublished local work, and a withdrawal marker that appears between push and
+proposal creation. No hosted service or real
 consumer is contacted.

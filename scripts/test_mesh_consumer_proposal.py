@@ -5,7 +5,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import unittest
 
 
@@ -19,6 +18,7 @@ FAKE_GH = r'''#!PYTHON
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 
 arguments = sys.argv[1:]
@@ -40,7 +40,8 @@ if arguments[:2] == ["pr", "list"]:
         Path(marker_path).write_text(os.environ["FAKE_GH_WITHDRAWAL_CONTENT"], encoding="utf-8")
     branch = option("--head")
     matches = [record for record in records if record["headRefName"] == branch]
-    print(json.dumps(matches))
+    fields = option("--json").split(",")
+    print(json.dumps([{key: row[key] for key in fields if key in row} for row in matches]))
     raise SystemExit(0)
 
 if arguments[:2] == ["pr", "create"]:
@@ -51,6 +52,10 @@ if arguments[:2] == ["pr", "create"]:
         "title": option("--title"),
         "body": option("--body"),
         "headRefName": option("--head"),
+        "headRefOid": subprocess.check_output(
+            ["git", "rev-parse", "refs/heads/" + option("--head")], text=True
+        ).strip(),
+        "isCrossRepository": os.environ.get("FAKE_GH_WRONG_FORK") == "yes",
         "baseRefName": option("--base"),
         "state": "OPEN",
     }
@@ -70,53 +75,11 @@ raise SystemExit("unsupported fake GitHub command")
 
 class MeshConsumerProposalTests(unittest.TestCase):
     def setUp(self):
-        candidate_class = update_fixture.candidate_fixture.MeshCandidateReleaseTests
-        original_setup = candidate_class.setup_committed_source
-
-        def setup_source_with_http2(instance):
-            source = instance.fixture.source
-            manifests = {
-                "crates/mesh-cache/Cargo.toml": (
-                    '[package]\nname = "mesh-cache"\nversion = "0.1.0"\n'
-                    'edition = "2024"\nrust-version = "1.95"\npublish = false\n'
-                    '[features]\ndefault = []\ndisk = []\n'
-                ),
-                "crates/mesh-transport/Cargo.toml": (
-                    '[package]\nname = "mesh-transport"\nversion = "0.1.0"\n'
-                    'edition = "2024"\nrust-version = "1.95"\npublish = false\n'
-                    '[features]\ndefault = []\nhttp2 = []\nhttp3 = []\n'
-                ),
-            }
-            for relative, content in manifests.items():
-                path = source / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(content, encoding="utf-8")
-            synthetic_examples = (
-                "crates/mesh-cache-distributed/examples/README.md",
-                "crates/mesh-cache-distributed/examples/minimal.rs",
-                "crates/mesh-cache-distributed/examples/disk_tier.rs",
-                "crates/mesh-cache-distributed/examples/redis_singleflight.rs",
-                "crates/mesh-cache-distributed/examples/cache_stack_qualification.rs",
-                "crates/mesh-transport/examples/README.md",
-                "crates/mesh-transport/examples/authenticated_http2.rs",
-            )
-            for relative in synthetic_examples:
-                path = source / relative
-                if not path.exists():
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    prefix = "#" if path.suffix == ".md" else "//"
-                    path.write_text(f"{prefix} Synthetic {relative}\n", encoding="utf-8")
-            original_setup(instance)
-
-        candidate_class.setup_committed_source = setup_source_with_http2
         self.fixture = update_fixture.MeshConsumerUpdateTests(
             "test_interrupted_retry_reuses_one_branch_and_fake_host_key"
         )
         self.addCleanup(self.fixture.doCleanups)
-        try:
-            self.fixture.setUp()
-        finally:
-            candidate_class.setup_committed_source = original_setup
+        self.fixture.setUp()
         self.root = self.fixture.root
         self.consumer = self.fixture.setup_consumer()
         self.git(self.consumer, "branch", "-M", "main")
@@ -228,6 +191,35 @@ class MeshConsumerProposalTests(unittest.TestCase):
         body = json.loads(self.host_database.read_text(encoding="utf-8"))[0]["body"]
         self.assertNotIn("synthetic-consumer", body)
         self.assertIn(self.fixture.manifest["release"], body)
+
+    def test_proposal_reuse_requires_the_verified_head_in_the_same_repository(self):
+        self.decode(self.run_proposal(open_proposal=True, environment=self.environment()))
+        original = json.loads(self.host_database.read_text(encoding="utf-8"))[0]
+        for field, value, reason in (
+            ("headRefOid", "a" * 40, "verified consumer commit"),
+            ("isCrossRepository", True, "selected consumer repository"),
+            ("isCrossRepository", None, "selected consumer repository"),
+        ):
+            with self.subTest(field=field, value=value):
+                self.host_database.write_text(json.dumps([{**original, field: value}]), encoding="utf-8")
+                result = self.run_proposal(open_proposal=True, environment=self.environment())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(reason, result.stderr)
+        self.assertEqual(sum(cmd[:2] == ["pr", "create"] for cmd in self.host_commands()), 1)
+
+    def test_wrong_fork_in_create_response_is_not_accepted(self):
+        result = self.run_proposal(open_proposal=True, environment=self.environment(FAKE_GH_WRONG_FORK="yes"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("selected consumer repository", result.stderr)
+        self.assertEqual(sum(cmd[:2] == ["pr", "create"] for cmd in self.host_commands()), 1)
+
+    def test_unpublished_consumer_commit_is_not_sent_to_the_remote(self):
+        self.git(self.consumer, "commit", "--allow-empty", "-q", "-m", "Unrelated local work")
+        result = self.run_proposal(open_proposal=True, environment=self.environment())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("remote base differs from the tested consumer revision", result.stderr)
+        self.assertEqual(self.host_commands(), [])
+        self.assertEqual(self.git(self.remote, "for-each-ref", "--format=%(refname)", "refs/heads/mesh-update"), "")
 
     def test_conflicting_remote_branch_is_refused_before_host_action(self):
         staged = self.fixture.decode(self.fixture.run_update(self.consumer, stage=True))

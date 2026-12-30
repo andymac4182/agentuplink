@@ -753,15 +753,15 @@ guidance. Rollback notes record the consumer's exact prior source revision and
 the manifest predecessor, then tell the consumer to revert and rerun its own
 lockfile verification.
 
-The branch and proposal key are deterministic per consumer and release. A
-retry reuses a matching existing local branch; a conflicting branch is refused.
-The workflow does not push or call a hosting service, so no pull request is
-created here. A consumer-side host adapter should look up the existing open
-proposal by that head branch before creating one. There is no auto-merge,
-deployment, or consumer adoption. The synthetic tests use temporary local Git
-repositories and a fake local host record only; they do not establish a first
-actual shared release, real consumer adoption, hosted permission, or downstream
-build results.
+The branch and proposal key are deterministic per consumer and release.
+A retry reuses a matching local branch. The staging command refuses
+conflicting branches and keeps all work local. To reconcile one hosted
+pull request, use the separately enabled [consumer proposal
+adapter](mesh-consumer-proposal.md) inside the enrolled consumer. It checks
+the remote base, exact commit, originating repository and release identity.
+The synthetic tests use disposable Git repositories and a simulated host.
+Release publication, hosted permissions, downstream builds and deployment
+remain separate checks.
 
 ```sh
 python3 -I -B scripts/mesh-consumer-update.py \

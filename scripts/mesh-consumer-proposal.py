@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 HOST_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 FULL_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
-PR_FIELDS = "number,url,title,body,headRefName,baseRefName,state"
+PR_FIELDS = "number,url,title,body,headRefName,headRefOid,isCrossRepository,baseRefName,state"
 
 
 class ConsumerProposalError(ValueError):
@@ -173,6 +173,10 @@ def list_proposals(host_repository, branch, repository):
 def validate_proposal(proposal, update, branch, base):
     if proposal.get("headRefName") != branch:
         raise ConsumerProposalError("existing proposal has a different head branch")
+    if proposal.get("isCrossRepository") is not False:
+        raise ConsumerProposalError("proposal head must be in the selected consumer repository")
+    if proposal.get("headRefOid") != update["commit"]:
+        raise ConsumerProposalError("proposal head does not match the verified consumer commit")
     if proposal.get("baseRefName") != base:
         raise ConsumerProposalError("existing proposal targets a different base branch")
     if proposal.get("title") != proposal_title(update) or proposal.get("body") != proposal_body(update):
@@ -270,8 +274,12 @@ def open_proposal(args, update):
     validate_remote_target(repository, args.remote, args.host_repository)
 
     base_ref = f"refs/heads/{args.base}"
-    if remote_oid(repository, args.remote, base_ref) is None:
+    remote_base = remote_oid(repository, args.remote, base_ref)
+    if remote_base is None:
         raise ConsumerProposalError(f"remote base branch {args.base} does not exist")
+
+    if git_text(repository, "rev-parse", f"{commit}^") != remote_base:
+        raise ConsumerProposalError("remote base differs from the tested consumer revision")
 
     recheck_withdrawal(args, update)
     pushed = push_exact_branch(
@@ -304,6 +312,8 @@ def open_proposal(args, update):
         raise ConsumerProposalError(
             f"remote proposal branch {branch} changed at the proposal write boundary; expected {commit}"
         )
+    if remote_oid(repository, args.remote, base_ref) != remote_base:
+        raise ConsumerProposalError("remote base changed before proposal creation")
     recheck_withdrawal(args, update)
     body = proposal_body(update)
     create = subprocess.run(
