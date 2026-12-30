@@ -458,11 +458,13 @@ workspace test or doctest target. After the private-target setup, run
 fixture_trial timeout -k 10s 300s python3 -B "$U/trial.py" offline-transport
 ```
 
-This stage selects the six Transport fixture and stream binaries by name,
-runs the Transport side of the standalone contract, checks the 78 probe
-rows and repeats the four offline supervisor and TLS cases. Run the other
-Transport integration targets through the workspace test gate. The live
-review requirement still applies.
+The offline trial selects the library and all 13 integration binaries with
+scripted cases, including monitor, connection owner and the #390–402
+regressions. It checks that the live INCR regression is still ignored
+before dispatch. The all-live `mesh_redis_acceptance` binary has its own
+Redis gate. This broader local selection does not change the upstream
+source mapping. The trial also runs the Transport side of the standalone
+contract and checks the 78 probe rows.
 
 The runner repeats the four Transport checks for close, parent loss,
 exit attribution and TLS cancellation three times each. The Python
@@ -624,8 +626,9 @@ fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live
 ```
 
 Use the maintained Transport-only selection for a current root workspace
-trial after clearance. It runs 13 Transport contracts, 20 Transport
-`real` tests, two TLS tests and one Cluster connection-mode test.
+trial after clearance. It runs 13 Transport contracts, 21 Transport
+`real` tests, two TLS tests and one Cluster connection-mode test. These
+37 selections span two crates and differ from the per-server matrix below.
 
 ```sh
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live-transport

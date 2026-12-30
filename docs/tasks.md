@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T18:32:34+10:00
+Last updated: 2026-12-30T18:42:56+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6833,3 +6833,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T18:10:34+10:00 | DIST-06, DIST-07 | local verification | Both local Rust 1.95 profiles passed strict Clippy and their 21 cases. A cold, upgraded and restored shallow Git source produced the same HTTP/2 lock digest on rollback. All 81 release, consumer and boundary tests passed. The Linux workflow step ran on macOS against `967e3668a` with the same 26 and 60 package graphs. Hosted CI and qualified release runs remain separate. |
 | 2026-12-30T18:32:34+10:00 | MESH-PERF-01 | new scope | The gate confused Redis script names with revision labels, counted shared artifacts twice, treated bulk bytes as unverified continuous streams and stopped the regression control after p99. Covered the native formats, overlap, window/drain counts, and all nine budget fields. The local checks passed 32 Redis measurements, 10 allocation scenarios, 50 CPU observations and 48 separate mixed calibration rows. No performance approval is inferred. |
 | 2026-12-30T18:28:15+10:00 | M7-C276 | new scope | One of 51 carrier cases failed at `52b2f9ed6`. Three isolated retries passed, then the real TCP probe forced the exact failure before the fix. A pending handshake result must have the same outcome during serving and planned shutdown. The two focused tests passed after the change. Integrated confirmation remains open. |
+| 2026-12-30T18:42:56+10:00 | REDIS-RESP2-01 | new scope | The supervised offline selection missed monitor, connection owner and the #390–402 regressions. Require the live INCR case to remain ignored and check the scripted binary list against the crate. The historical two-client planner also read an undefined variable. The three new tests reproduced both omissions and the dispatch risk with synthetic listings. Rerun both current Transport trials and check fixture cleanup. |
