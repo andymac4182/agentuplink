@@ -20,10 +20,15 @@ BINARIES = ("tunnel-exit-node", "tunnel-relay", "tunnel-deadman", "tunnel-author
 DEVICE_BINARIES = ("tunnel-exit-node", "tunnel-deadman")
 
 
-def release_features(target):
+def release_features(target, root=ROOT):
     """Keep the release build and its dependency notices on the same features."""
+    qualified = _optional_targets(root, "jemalloc-targets")
+    published = published_targets(root)
+    for name in qualified:
+        if name not in published or device_only(name, root):
+            raise ValueError(f"jemalloc-targets requires a published relay target: {name}")
     features = ["tunnel-exit-node/masque"]
-    if target == "aarch64-unknown-linux-gnu":
+    if target in qualified:
         features.append("tunnel-relay/alloc-jemalloc")
     return ",".join(features)
 

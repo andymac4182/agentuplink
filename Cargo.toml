@@ -139,6 +139,9 @@ additional-targets = ["aarch64-unknown-linux-gnu"]
 # requires the workflow matrix to equal the union of the three lists, and the
 # three lists to be pairwise disjoint.
 ci-only-targets = []
+# Only these published relay targets have qualified jemalloc. The build
+# and the dependency notices both read this selection through release_features.
+jemalloc-targets = ["aarch64-unknown-linux-gnu"]
 # The owner explicitly requested publication and the repository is public.
 # `scripts/m6-release-checks.py --check visibility` compares GitHub's live
 # answer against this declared expectation and fails on disagreement **in
