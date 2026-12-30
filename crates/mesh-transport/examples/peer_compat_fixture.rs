@@ -289,7 +289,7 @@ async fn serve_connection(
         .map_err(|_| "peer TLS handshake timed out".to_owned())?
         .map_err(|error| format!("peer TLS handshake failed: {error}"))?;
     let mut server = ServerConnection::new(
-        connection,
+        connection.clone(),
         context.limits,
         Instant::now() + context.handshake_timeout,
     )
@@ -327,7 +327,9 @@ async fn serve_connection(
         let count = Arc::clone(&context.accepted_mutations);
         let held = Arc::clone(&context.held);
         let hold_ms = context.hold_ms;
-        let chunk_limit = context.limits.chunk_bytes;
+        // This is a fixture contract. A stream's inbound frame limit is
+        // independent from the limit selected by the opposite endpoint.
+        let chunk_limit = response_chunk_limit(&request, context.limits.chunk_bytes)?;
         let stream_timeout = context.stream_timeout;
         requests.spawn(async move {
             serve_request(
@@ -354,7 +356,27 @@ async fn serve_connection(
             None => break,
         }
     }
+    if *drain.borrow() {
+        // A local FIN alone does not imply the peer has read the reply.
+        // Keep ServerConnection alive until this one-shot client closes.
+        timeout_at(drain_deadline, connection.closed())
+            .await
+            .map_err(|_| "peer did not close before the drain deadline".to_owned())?;
+    }
     Ok(())
+}
+
+const RESPONSE_LIMIT: &str = "x-fixture-response-chunk-bytes";
+
+fn response_chunk_limit<T>(request: &Request<T>, local: usize) -> Result<usize, String> {
+    let peer = request
+        .headers()
+        .get(RESPONSE_LIMIT)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|bytes| (1..=BODY_LIMIT).contains(bytes))
+        .ok_or_else(|| "invalid fixture response chunk limit".to_owned())?;
+    Ok(peer.min(local))
 }
 
 async fn serve_request(
@@ -593,6 +615,7 @@ async fn call(args: Args) -> Result<(), String> {
         return Err("server certificate did not match the pinned fixture leaf".to_owned());
     }
     let request = Request::post(format!("https://{SERVER_NAME}{path}"))
+        .header(RESPONSE_LIMIT, limits.chunk_bytes)
         .body(())
         .map_err(|error| format!("build request: {error}"))?;
     let deadline = Instant::now() + handshake_timeout + stream_timeout;
@@ -633,6 +656,10 @@ async fn call(args: Args) -> Result<(), String> {
     };
     let outcome = tokio::try_join!(sending, receiving).map(|((), reply)| reply);
     client.close();
+    // Flush the peer close before the short-lived process exits.
+    timeout_at(deadline, endpoint.wait_idle())
+        .await
+        .map_err(|_| "client endpoint did not become idle after closing".to_owned())?;
     let elapsed_ms = started.elapsed().as_millis();
     match outcome {
         Ok((status, reply)) => {
@@ -705,6 +732,34 @@ async fn main() -> std::process::ExitCode {
             error_record("peer_compat_fixture", &error);
             eprintln!("shared HTTP/3 compatibility fixture: {error}");
             std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_obey_the_lower_limit_in_either_direction() {
+        for (advertised, local, expected) in [(1024, 4096, 1024), (4096, 1024, 1024)] {
+            let request = Request::post("/echo")
+                .header(RESPONSE_LIMIT, advertised)
+                .body(())
+                .unwrap();
+            assert_eq!(response_chunk_limit(&request, local).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_or_missing_fixture_bounds_are_refused() {
+        assert!(response_chunk_limit(&Request::new(()), 4096).is_err());
+        for value in ["0", "invalid", &(BODY_LIMIT + 1).to_string()] {
+            let request = Request::post("/echo")
+                .header(RESPONSE_LIMIT, value)
+                .body(())
+                .unwrap();
+            assert!(response_chunk_limit(&request, 4096).is_err());
         }
     }
 }
