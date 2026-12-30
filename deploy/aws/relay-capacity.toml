@@ -1,0 +1,4 @@
+# Merge into the root of the relay configuration, before any tables.
+# Replace existing keys. This fragment is for the tested lazy WebSocket fleet.
+idle_data_park_seconds = 90
+device_quiet_tls = true
