@@ -30,14 +30,15 @@ use tokio::{
 
 use crate::{
     Error, Options,
-    carrier::{Client, OPERATION, Receive, Send, record_bytes},
+    carrier::{Client, Exchange, OPERATION, Receive, Send, record_bytes},
+    peer_measure::{self, Settings as PeerMeasureSettings},
 };
 
 /// A forwarded request starts with one record naming who asks and for what:
 /// about this many bytes of JSON for a consumer stream.
 pub(super) const ENVELOPE: usize = 1_200;
 const REPLY_BYTE: u8 = 0x5a;
-const MAX_MEASURED_CALLERS: u64 = 4_096;
+pub(super) const MAX_MEASURED_CALLERS: u64 = 4_096;
 const MAX_MEASURED_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MEASURED_CALL_DRAIN_GRACE: Duration = Duration::from_secs(5);
 
@@ -489,14 +490,56 @@ fn call_measurement(
         .cloned()
         .unwrap_or_else(|| "unpaired".to_owned());
     let bulk = phase.contains_key("bytes") && phase.contains_key("dir");
+    let peer_measurement = options.number("peer-measure", 0) == 1;
+    let mut resource_limits = BTreeMap::from([
+        (
+            "max_operations".to_owned(),
+            MAX_MEASUREMENT_OPERATIONS.to_string(),
+        ),
+        (
+            "max_concurrent_callers".to_owned(),
+            MAX_MEASURED_CALLERS.to_string(),
+        ),
+        (
+            "max_call_timeout_ms".to_owned(),
+            MAX_MEASURED_CALL_TIMEOUT.as_millis().to_string(),
+        ),
+        (
+            "call_drain_grace_ms".to_owned(),
+            MEASURED_CALL_DRAIN_GRACE.as_millis().to_string(),
+        ),
+        ("peer_client_count".to_owned(), peer_count.to_string()),
+    ]);
+    if peer_measurement {
+        for (name, key) in [
+            ("peer_active_stream_limit", "streams"),
+            ("peer_queue_limit", "queue-slots"),
+            ("peer_charged_byte_limit", "conn-window"),
+            ("peer_rpc_slots", "rpc-slots"),
+            ("peer_bulk_slots", "bulk-slots"),
+        ] {
+            resource_limits.insert(name.to_owned(), options.number(key, 0).to_string());
+        }
+        resource_limits.insert(
+            "peer_isolation_enabled".to_owned(),
+            options.number("isolation", 0).to_string(),
+        );
+        resource_limits.insert("peer_admission_source".to_owned(), "PeerClient".to_owned());
+    }
     let plan = MeasurementPlan {
-        scenario: if bulk {
+        scenario: if peer_measurement {
+            "mesh-bench-actual-peer"
+        } else if bulk {
             "mesh-bench-bulk"
         } else {
             "mesh-bench-call"
         }
         .to_owned(),
-        operation_class: if bulk {
+        operation_class: if peer_measurement && bulk {
+            "actual_peer_bulk"
+        } else if peer_measurement {
+            "actual_peer_rpc"
+        } else if bulk {
             "forwarded_peer_bulk"
         } else {
             "forwarded_peer_call"
@@ -513,25 +556,7 @@ fn call_measurement(
         connection_reuse: true,
         minimum_latency_samples: number(phase, "min-samples", 100),
         impairment: BTreeMap::new(),
-        resource_limits: BTreeMap::from([
-            (
-                "max_operations".to_owned(),
-                MAX_MEASUREMENT_OPERATIONS.to_string(),
-            ),
-            (
-                "max_concurrent_callers".to_owned(),
-                MAX_MEASURED_CALLERS.to_string(),
-            ),
-            (
-                "max_call_timeout_ms".to_owned(),
-                MAX_MEASURED_CALL_TIMEOUT.as_millis().to_string(),
-            ),
-            (
-                "call_drain_grace_ms".to_owned(),
-                MEASURED_CALL_DRAIN_GRACE.as_millis().to_string(),
-            ),
-            ("peer_client_count".to_owned(), peer_count.to_string()),
-        ]),
+        resource_limits,
         fixture_control: BTreeMap::from([
             (
                 "head".to_owned(),
@@ -728,10 +753,10 @@ async fn call<const VERIFY_PAYLOAD: bool>(
     output: u64,
     wait_for_head: bool,
 ) -> Result<u64, Error> {
-    call_with_pause::<VERIFY_PAYLOAD>(
-        client,
+    let exchange = client.open(path).await?;
+    exchange_body::<VERIFY_PAYLOAD>(
+        exchange,
         bodies,
-        path,
         input,
         output,
         wait_for_head,
@@ -740,16 +765,14 @@ async fn call<const VERIFY_PAYLOAD: bool>(
     .await
 }
 
-async fn call_with_pause<const VERIFY_PAYLOAD: bool>(
-    client: &Client,
+async fn exchange_body<const VERIFY_PAYLOAD: bool>(
+    mut exchange: Exchange,
     bodies: &Bodies,
-    path: &str,
     input: usize,
     output: u64,
     wait_for_head: bool,
     pause: Duration,
 ) -> Result<u64, Error> {
-    let mut exchange = client.open(path).await?;
     exchange.send.send(bodies.envelope.clone()).await?;
     if wait_for_head {
         exchange.receive.head().await?;
@@ -1095,7 +1118,7 @@ async fn setup(
     let mut outcome = Outcome::default();
     let start = Instant::now();
     for _ in 0..number(phase, "n", 20) {
-        let client = Client::new(options, options.text("peer", "").parse()?)?;
+        let client = Client::new(options, options.text("peer", "").parse()?, None)?;
         let began = Instant::now();
         match call::<true>(&client, bodies, "/call?out=1024", 256, 1024, false).await {
             Ok(moved) => {
@@ -1114,7 +1137,11 @@ async fn setup(
     Ok((outcome, window))
 }
 
-pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
+pub(super) async fn run(
+    options: &Options,
+    phases: &[String],
+    peer_measure: Option<PeerMeasureSettings>,
+) -> Result<(), Error> {
     let measure = match options.number("measure", 0) {
         0 => false,
         1 => true,
@@ -1141,15 +1168,21 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
     let peers = options.text("peer", "");
     let mut clients = Vec::new();
     for peer in peers.split(',') {
-        clients.push(Arc::new(Client::new(options, peer.parse()?)?));
+        clients.push(Arc::new(Client::new(options, peer.parse()?, peer_measure)?));
     }
     for client in &clients {
         client.warm().await?;
-        call::<true>(client, &bodies, "/call?out=1024", 256, 1024, true).await?;
+        if peer_measure.is_none() {
+            call::<true>(client, &bodies, "/call?out=1024", 256, 1024, true).await?;
+        }
     }
     let mut matched_records = Vec::new();
     for (phase_index, phase) in phases.iter().enumerate() {
-        let admission = admitted::Phase::from_options(options, &mode, clients.len(), phase)?;
+        let admission = if peer_measure.is_some() {
+            None
+        } else {
+            admitted::Phase::from_options(options, &mode, clients.len(), phase)?
+        };
         let seconds = phase
             .split('+')
             .map(|load| number(&parse(load), "dur", 5))
@@ -1168,6 +1201,16 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             start,
             end: start + duration,
         };
+        let measurement_started_at = if peer_measure.is_some() {
+            start
+        } else {
+            phase_started
+        };
+        let measurement_warmup = if peer_measure.is_some() {
+            Duration::ZERO
+        } else {
+            warmup
+        };
         let mut loads = JoinSet::new();
         let whole = Processor::now(&server);
         let whole_start = Instant::now();
@@ -1178,34 +1221,46 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             let name = load.split(',').next().unwrap_or("").trim().to_owned();
             let mut values = parse(load);
             let route = call_path(&mode, &name, &values)?;
-            let recording = if measure && (name == "call" || admission.is_some()) {
-                let (class, pause) = if name == "bulk" {
-                    (WorkClass::Bulk, admitted::bulk_config(&mut values)?)
+            let recording =
+                if measure && (name == "call" || admission.is_some() || peer_measure.is_some()) {
+                    let (class, pause) = if name == "bulk" {
+                        (WorkClass::Bulk, admitted::bulk_config(&mut values)?)
+                    } else {
+                        (WorkClass::Rpc, Duration::ZERO)
+                    };
+                    let measurement = call_measurement(
+                        options,
+                        &values,
+                        &mode,
+                        clients.len(),
+                        measurement_started_at,
+                        measurement_warmup,
+                        duration,
+                    )?;
+                    let recording = if peer_measure.is_some() {
+                        measured::Measured::peer(
+                            class,
+                            route,
+                            &values,
+                            pause,
+                            measurement.recorder.clone(),
+                        )?
+                    } else {
+                        measured::Measured::new(
+                            class,
+                            route,
+                            &values,
+                            pause,
+                            admission.clone(),
+                            measurement.recorder.clone(),
+                        )?
+                    };
+                    let recording = Arc::new(recording);
+                    measurements[index] = Some(measurement);
+                    Some(recording)
                 } else {
-                    (WorkClass::Rpc, Duration::ZERO)
+                    None
                 };
-                let measurement = call_measurement(
-                    options,
-                    &values,
-                    &mode,
-                    clients.len(),
-                    phase_started,
-                    warmup,
-                    duration,
-                )?;
-                let recording = Arc::new(measured::Measured::new(
-                    class,
-                    route,
-                    &values,
-                    pause,
-                    admission.clone(),
-                    measurement.recorder.clone(),
-                )?);
-                measurements[index] = Some(measurement);
-                Some(recording)
-            } else {
-                None
-            };
             let bodies = bodies.clone();
             for client in &clients {
                 let (client, name, values, bodies) =
@@ -1272,7 +1327,24 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             tcp_memory_kib(),
             udp_memory_kib(),
         );
-        let dials = clients.iter().map(|client| client.dials()).sum::<u64>();
+        let peer_snapshot = if peer_measure.is_some() {
+            let operations = |class: &str| {
+                results
+                    .iter()
+                    .flatten()
+                    .find(|(name, _, _)| name == class)
+                    .map(|(_, result, _)| result.measurement_operations.as_slice())
+                    .unwrap_or_default()
+            };
+            let overlap = admitted::overlap_count(operations("call"), operations("bulk"), window);
+            Some(clients[0].peer_measurement_snapshot(overlap).await?)
+        } else {
+            None
+        };
+        let dials = peer_snapshot.as_ref().map_or_else(
+            || clients.iter().map(|client| client.dials()).sum::<u64>(),
+            |(links, _)| *links,
+        );
         let phase_metrics = if let Some(phase) = &admission {
             let operations = |class: &str| {
                 results
@@ -1305,6 +1377,12 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
                         outcome.refusals,
                         outcome.timeouts,
                     ));
+                } else if peer_measure.is_some() {
+                    outcome.admission_json = Some(peer_measure::load_queue_json(
+                        &operations,
+                        outcome.refusals,
+                        outcome.timeouts,
+                    ));
                 }
                 Some(finish_call_measurement(
                     measurement,
@@ -1318,6 +1396,7 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             // An isolation trial runs a single variant in a fresh process.
             // The paired runner joins both native records after teardown.
             if admission.is_none()
+                && peer_measure.is_none()
                 && let Some(record) = measurement
                 && record.plan.match_id.is_some()
             {
@@ -1371,7 +1450,12 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             row.push_str(&fields);
             row.push('}');
         }
-        if measure && phase_index + 1 == phases.len() {
+        if let Some((_, fields)) = peer_snapshot {
+            row.pop();
+            row.push_str(&fields);
+            row.push('}');
+        }
+        if measure && peer_measure.is_none() && phase_index + 1 == phases.len() {
             let (comparisons, errors) = matched_comparisons(std::mem::take(&mut matched_records));
             append_json_array_field(&mut row, "matched_comparisons", &comparisons);
             append_json_array_field(&mut row, "matched_comparison_errors", &errors);

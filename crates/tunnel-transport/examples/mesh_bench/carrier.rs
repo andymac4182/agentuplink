@@ -26,12 +26,16 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use tunnel_transport::{
     ApprovedPeerPins, PeerCarrier, PeerClient, PeerClientRecv, PeerClientSend, PeerCongestion,
-    PeerDestination, PeerServer, PeerServerRecv, PeerServerSend, PeerServerStream, PeerTcpListener,
-    PeerTransportError, PeerTransportLimits, RotatingPeerIdentity, SharedPeerPins, TlsIdentity,
-    load_peer_client_config_from_pem, load_peer_server_config_from_pem, spki_sha256_from_der,
+    PeerConnectionHandle, PeerDestination, PeerServer, PeerServerRecv, PeerServerSend,
+    PeerServerStream, PeerTcpListener, PeerTransportError, PeerTransportLimits,
+    RotatingPeerIdentity, SharedPeerPins, TlsIdentity, load_peer_client_config_from_pem,
+    load_peer_server_config_from_pem, spki_sha256_from_der,
 };
 
-use crate::{Error, Options, load};
+use crate::{
+    Error, Options, load,
+    peer_measure::{PEER_ID, Settings as PeerMeasureSettings, Snapshot as PeerMeasureSnapshot},
+};
 
 pub(super) const OPERATION: Duration = Duration::from_secs(60);
 const RECORD: usize = 64 * 1024;
@@ -684,6 +688,8 @@ pub struct Client {
     pool: Pool,
     tcp_dials: AtomicUsize,
     quic_endpoint: Option<quinn::Endpoint>,
+    peer_measure: Option<PeerMeasureSettings>,
+    peer_connection: OnceCell<PeerConnectionHandle>,
 }
 
 pub struct ActiveStream(Arc<AtomicUsize>);
@@ -702,7 +708,11 @@ pub struct Exchange {
 }
 
 impl Client {
-    pub fn new(options: &Options, peer: SocketAddr) -> Result<Self, Error> {
+    pub fn new(
+        options: &Options,
+        peer: SocketAddr,
+        peer_measure: Option<PeerMeasureSettings>,
+    ) -> Result<Self, Error> {
         let tuning = Tuning::new(options)?;
         let pem = Pem::read(options)?;
         let alpn: &[u8] = if tuning.h2() { b"h2" } else { b"http/1.1" };
@@ -711,6 +721,13 @@ impl Client {
             .transpose()?
             .map(|(_, client)| tokio_rustls::TlsConnector::from(Arc::new(client)));
         let mut quic_endpoint = None;
+        let peer_admission = peer_measure
+            .map(PeerMeasureSettings::directory)
+            .transpose()?;
+        let mut destination = PeerDestination::new(peer, "localhost");
+        if peer_measure.is_some() {
+            destination = destination.with_peer_id(PEER_ID);
+        }
         let pool = if tuning.adapter == "standalone" {
             let (_, client_config) = pem.tls(b"h3")?;
             let tls = standalone_h3::ClientTls::new(
@@ -735,10 +752,13 @@ impl Client {
                     let mut endpoint = endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?;
                     endpoint.set_default_client_config(config);
                     quic_endpoint = Some(endpoint.clone());
-                    Pool::H3(
-                        PeerClient::new_with_pin_provider(endpoint, pem.pins()?, limits)?,
-                        PeerDestination::new(peer, "localhost"),
-                    )
+                    let client = PeerClient::new_with_pin_provider(endpoint, pem.pins()?, limits)?;
+                    let client = if let Some(admission) = &peer_admission {
+                        client.with_admission_directory(Arc::clone(admission))
+                    } else {
+                        client
+                    };
+                    Pool::H3(client, destination.clone())
                 }
                 "h2" | "h2c" => Pool::H2 {
                     slots: (0..tuning.connections)
@@ -785,14 +805,14 @@ impl Client {
                     let mut endpoint = endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?;
                     endpoint.set_default_client_config(config);
                     quic_endpoint = Some(endpoint.clone());
-                    Pool::H3(
-                        PeerClient::new_with_pin_provider(endpoint, pem.pins()?, limits)?
-                            .with_carriers(
-                                &[carrier],
-                                pem.identity()?.tcp_client_config(&pem.ca)?,
-                            )?,
-                        PeerDestination::new(peer, "localhost"),
-                    )
+                    let client = PeerClient::new_with_pin_provider(endpoint, pem.pins()?, limits)?
+                        .with_carriers(&[carrier], pem.identity()?.tcp_client_config(&pem.ca)?)?;
+                    let client = if let Some(admission) = &peer_admission {
+                        client.with_admission_directory(Arc::clone(admission))
+                    } else {
+                        client
+                    };
+                    Pool::H3(client, destination.clone())
                 }
             }
         };
@@ -803,6 +823,8 @@ impl Client {
             pool,
             tcp_dials: AtomicUsize::new(0),
             quic_endpoint,
+            peer_measure,
+            peer_connection: OnceCell::new(),
         })
     }
 
@@ -890,12 +912,130 @@ impl Client {
             Pool::Standalone(client) => {
                 client.ready().await?;
             }
+            Pool::H3(client, destination) if self.peer_measure.is_some() => {
+                let connection = client.connect(destination.clone()).await?;
+                let settings = self.peer_measure.expect("peer-measure settings");
+                if settings.isolation {
+                    connection.configure_isolation(settings.classes)?;
+                }
+                self.peer_connection
+                    .set(connection)
+                    .map_err(|_| "peer-measure connection was warmed more than once")?;
+            }
             Pool::H3(client, destination) => {
                 client.connect(destination.clone()).await?;
             }
             _ => {}
         }
         Ok(())
+    }
+
+    /// Open the measured request on the one retained production peer handle.
+    /// The baseline uses its ordinary stream admission; the candidate adds
+    /// the handle's RPC/bulk class reservation to that same admission path.
+    pub async fn open_classified(
+        &self,
+        path: &str,
+        class: mesh_transport::isolation::WorkClass,
+    ) -> Result<Exchange, Error> {
+        let Some(settings) = self.peer_measure else {
+            return Err("classified peer open requires --peer-measure 1".into());
+        };
+        let connection = self
+            .peer_connection
+            .get()
+            .ok_or("peer-measure connection was not warmed")?;
+        let request = Request::builder()
+            .method("POST")
+            .header("content-type", "application/octet-stream")
+            .uri(format!("https://localhost{path}"))
+            .body(())?;
+        let stream = if settings.isolation {
+            connection.open_with_class(request, class).await?
+        } else {
+            connection.open(request).await?
+        };
+        let (send, receive) = stream.split();
+        Ok(Exchange {
+            send: Send::H3Client(send),
+            receive: Receive::H3Client(receive),
+            _held: (None, None),
+        })
+    }
+
+    /// Verify one retained production link and return counters from the same
+    /// peer budget that admitted its measured streams.
+    pub async fn peer_measurement_snapshot(
+        &self,
+        overlapped_operations: usize,
+    ) -> Result<(u64, String), Error> {
+        let settings = self
+            .peer_measure
+            .ok_or("peer admission snapshot requires --peer-measure 1")?;
+        let Pool::H3(client, destination) = &self.pool else {
+            return Err("peer-measure did not construct the production adapter".into());
+        };
+        let connection = self
+            .peer_connection
+            .get()
+            .ok_or("peer-measure connection was not warmed")?;
+        let expected_carrier = match self.tuning.mode.as_str() {
+            "http2" => PeerCarrier::Http2,
+            "h3" => PeerCarrier::Http3,
+            _ => return Err("peer-measure selected an unsupported carrier".into()),
+        };
+        let pool = client.pool_stats().await;
+        if pool.max_connection_permits != 1
+            || pool.pooled_connections.len() != 1
+            || pool.pooled_connections[0].carrier != expected_carrier
+            || pool.pooled_connections[0].closed
+            || pool.pooled_connections[0].max_stream_permits != settings.limits.active_streams
+        {
+            return Err(
+                "peer-measure did not retain exactly one live connection on the requested carrier"
+                    .into(),
+            );
+        }
+        if connection.carrier() != expected_carrier || connection.destination() != destination {
+            return Err("peer-measure connection identity changed during the phase".into());
+        }
+        if connection.body_bytes_charged() != 0 {
+            return Err("peer-measure retained body bytes after the measured phase".into());
+        }
+        let usage = client
+            .admission_directory()
+            .budget_for(PEER_ID.to_owned())?
+            .usage();
+        if usage.peer != usage.global
+            || usage.peer.connections.used != 1
+            || usage.peer.active_streams.used != 0
+            || usage.peer.queued_work.used != 0
+            || usage.peer.charged_bytes.used != 0
+        {
+            return Err("peer-measure retained or mis-scoped actual admission charges".into());
+        }
+        let isolation = connection.isolation_usage();
+        if isolation.is_some() != settings.isolation
+            || isolation.is_some_and(|usage| {
+                usage.rpc.active != 0
+                    || usage.rpc.queued != 0
+                    || usage.bulk.active != 0
+                    || usage.bulk.queued != 0
+            })
+        {
+            return Err("peer-measure retained class reservations or used the wrong policy".into());
+        }
+        Ok((
+            pool.pooled_connections.len() as u64,
+            PeerMeasureSnapshot {
+                carrier: expected_carrier,
+                pool_links: pool.pooled_connections.len(),
+                isolation,
+                scope: usage.peer,
+                overlapped_operations,
+            }
+            .json(),
+        ))
     }
 
     pub async fn open(&self, path: &str) -> Result<Exchange, Error> {
