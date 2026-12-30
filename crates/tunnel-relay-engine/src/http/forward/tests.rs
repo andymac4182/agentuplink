@@ -2735,6 +2735,10 @@ mod waiting_size_tests {
         size_of::<R>()
     }
 
+    fn size7<A, B, C, D, E, F, G, R>(_: impl Fn(A, B, C, D, E, F, G) -> R) -> usize {
+        size_of::<R>()
+    }
+
     /// A handler is allocated whole when its request comes in, and a thousand
     /// may wait for a place. What only a running call needs comes later.
     #[test]
@@ -2742,12 +2746,12 @@ mod waiting_size_tests {
         let sizes = [
             ("proxy", size2(http_proxy_route)),
             ("service", size3(http_forward_route)),
-            ("devices", size3(super::super::list_devices)),
-            ("services", size4(super::super::list_services)),
-            ("echo", size5(super::super::echo)),
-            ("stream", size5(super::super::echo_stream)),
-            ("descriptor", size5(super::super::fs::serve_descriptor)),
-            ("session", size6(super::super::fs::upgrade_session)),
+            ("devices", size4(super::super::list_devices)),
+            ("services", size5(super::super::list_services)),
+            ("echo", size6(super::super::echo)),
+            ("stream", size6(super::super::echo_stream)),
+            ("descriptor", size6(super::super::fs::serve_descriptor)),
+            ("session", size7(super::super::fs::upgrade_session)),
         ];
         println!("{sizes:?}, running {}", size3(forward_with_place));
         for (name, size) in sizes {

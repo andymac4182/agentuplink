@@ -736,7 +736,7 @@ async fn a_relay_that_left_its_group_during_the_wait_passes_no_call_on() {
     };
     let context = tunnel_catalog::CallerRequestContext {
         route: tunnel_catalog::CallerRoute::HttpForward,
-        operation: super::HTTP_FORWARD_OPERATION,
+        operation: crate::HTTP_FORWARD_OPERATION,
         is_upgrade: true,
         transport_identity: None,
     };

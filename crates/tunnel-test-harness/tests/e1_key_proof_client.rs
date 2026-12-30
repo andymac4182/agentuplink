@@ -711,6 +711,86 @@ async fn gateway_broker_survives_supervised_reconnect_and_refuses_a_second_sourc
         .expect("relay shutdown");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_broker_file_checks_origin_and_refreshes_for_data_rotation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut gateway = deploy_gateway(&["localhost"], |options| {
+        options.rotation.interval_seconds = 6;
+        options.rotation.handshake_timeout_seconds = 4;
+        options.rotation.overlap_seconds = 5;
+    })
+    .await;
+    let directory = tempfile::tempdir().expect("private broker directory");
+    let path = directory.path().join("broker.json");
+    let publish = |origin: &str, serial: u64| {
+        let value = serde_json::json!({
+            "origin": origin,
+            "value": format!("Bearer synthetic-gateway-{serial}"),
+            "expires_at_unix_seconds": SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() + 90,
+        });
+        let temp = tempfile::NamedTempFile::new_in(directory.path()).unwrap();
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+        serde_json::to_writer(temp.as_file(), &value).unwrap();
+        temp.persist(&path).expect("atomic broker publication");
+    };
+    let mut config = gateway.deployment.client(key_proof());
+    config.gateway_credential_file = Some(path.clone());
+    publish("wss://other.example.test", 1);
+    let error = timeout(
+        BUDGET,
+        tunnel_exit_node::connect(ConnectOptions::new(config.clone())),
+    )
+    .await
+    .expect("origin check in time")
+    .expect_err("broker value bound to another origin");
+    assert!(matches!(error, ClientError::Invalid(_)));
+    assert!(!format!("{error:?}").contains("synthetic-gateway-"));
+    assert!(gateway.requests.try_recv().is_err());
+
+    let origin = format!("wss://localhost:{}", gateway.deployment.terminator.port());
+    publish(&origin, 2);
+    let handle = timeout(
+        BUDGET,
+        tunnel_exit_node::connect(ConnectOptions::new(config.clone())),
+    )
+    .await
+    .expect("first pair in time")
+    .expect("owner-only file is accepted");
+    publish(&origin, 3);
+    let requests = assert_gateway_and_forwarded_heads(&mut gateway, 3).await;
+    assert_eq!(requests[0].credential_serial, Some(2));
+    assert_eq!(requests[1].credential_serial, Some(2));
+    assert!(requests[2].path.ends_with("/data"));
+    assert_eq!(requests[2].credential_serial, Some(3));
+    timeout(BUDGET, async {
+        while handle.status_snapshot().rotations_completed == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("rotation commits with refreshed broker file");
+    let echo = gateway.deployment.echo(b"after file refresh").await;
+    assert_eq!(echo, (StatusCode::OK, expected_echo(b"after file refresh")));
+    assert!(
+        !serde_json::to_string(&config)
+            .unwrap()
+            .contains("synthetic-gateway-")
+    );
+    assert!(!format!("{:?}", handle.status_snapshot()).contains("synthetic-gateway-"));
+    handle.shutdown().await.expect("exit shutdown");
+    gateway
+        .deployment
+        .running
+        .shutdown()
+        .await
+        .expect("relay shutdown");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gateway_provider_outage_aborts_replacement_and_keeps_echo_working() {
     let mut gateway = deploy_gateway(&["localhost"], |options| {

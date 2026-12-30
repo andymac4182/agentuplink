@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T13:25:12+10:00
+Last updated: 2026-12-30T13:28:02+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6747,3 +6747,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T13:21:26+10:00 | IDP-404-INT | integration correction | Workspace Clippy found a stale authorization variable in HTTP admission after removing a raw proof copy. Remove the obsolete drop and recheck all targets. |
 | 2026-12-30T13:25:12+10:00 | IDP-404-INT | test compilation | The caller fixture required an explicit shared input lifetime and the OIDC test verifier's module path. Corrected both after the first all-target Clippy pass. Rerun pending. |
 | 2026-12-30T13:25:12+10:00 | IDP-408 | tighten rejection evidence | The exit returns a handle only after both sockets are ready. Require an explicit identity refusal at connect for unregistered and revoked viewers, or a key proof refusal for a mismatched signing key. Timeouts and unrelated transport errors cannot satisfy these cases. |
+| 2026-12-30T13:28:02+10:00 | IDP-407-INT | extend broker coverage | Added a Unix owner-only file test against the TLS gateway. It checks a mismatched origin before issuance, an atomic refresh during data rotation, echo, redaction and removal before upstream forwarding. Execution pending. |
+| 2026-12-30T13:28:02+10:00 | IDP-404-INT | waiting call size checks | The new trusted caller context changed the handler signatures. Correct the operation constant path and size helper arities, preserving the 4096-byte bound for each queued handler. Behavioural rerun pending. |

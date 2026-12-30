@@ -148,6 +148,7 @@ cargo test --locked -p tunnel-exit-core gateway_credential
 cargo test --locked -p tunnel-exit-node gateway_credential
 cargo test --locked -p tunnel-test-harness --test e1_key_proof_client origin_scoped_gateway_credentials_cover_pair_rotation_and_reconnect
 cargo test --locked -p tunnel-test-harness --test e1_key_proof_client gateway_broker_survives_supervised_reconnect_and_refuses_a_second_source
+cargo test --locked -p tunnel-test-harness --test e1_key_proof_client gateway_broker_file_checks_origin_and_refreshes_for_data_rotation
 cargo test --locked -p tunnel-test-harness --test e1_key_proof_client gateway_provider_outage_aborts_replacement_and_keeps_echo_working
 cargo test --locked -p tunnel-test-harness --test e1_key_proof_client gateway_provider_expiry_outage_cancellation_and_denial_are_bounded
 cargo test --locked -p tunnel-test-harness --test e1_key_proof_client gateway_credential_does_not_replace_device_mtls_or_key_proof
