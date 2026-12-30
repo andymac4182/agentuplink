@@ -112,9 +112,7 @@ fn describe() {
 
 struct Leaf {
     certificate_der: Vec<u8>,
-    certificate_pem: String,
     key_der: Vec<u8>,
-    key_pem: String,
 }
 
 fn leaf(ca: &CertifiedIssuer<'static, KeyPair>, node: &str) -> Result<Leaf, String> {
@@ -140,9 +138,7 @@ fn leaf(ca: &CertifiedIssuer<'static, KeyPair>, node: &str) -> Result<Leaf, Stri
         .map_err(|error| format!("sign leaf certificate: {error}"))?;
     Ok(Leaf {
         certificate_der: certificate.der().as_ref().to_vec(),
-        certificate_pem: certificate.pem(),
         key_der: key.serialize_der(),
-        key_pem: key.serialize_pem(),
     })
 }
 
@@ -159,16 +155,8 @@ fn make_pki(directory: &Path) -> Result<(), String> {
     let ca = CertifiedIssuer::self_signed(ca_params, ca_key)
         .map_err(|error| format!("create CA: {error}"))?;
     let peers = [("a", leaf(&ca, "a")?), ("b", leaf(&ca, "b")?)];
-    fs::write(directory.join("root.pem"), ca.pem()).map_err(|error| error.to_string())?;
     fs::write(directory.join("root.der"), ca.der().as_ref()).map_err(|error| error.to_string())?;
     for (name, peer) in peers {
-        fs::write(
-            directory.join(format!("{name}.pem")),
-            format!("{}{}", peer.certificate_pem, ca.pem()),
-        )
-        .map_err(|error| error.to_string())?;
-        fs::write(directory.join(format!("{name}.key")), &peer.key_pem)
-            .map_err(|error| error.to_string())?;
         fs::write(
             directory.join(format!("{name}-leaf.der")),
             peer.certificate_der,

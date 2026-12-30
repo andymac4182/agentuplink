@@ -5,6 +5,7 @@ import hashlib
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT = pathlib.Path(__file__).with_name("mesh-compat-qualify.py")
@@ -22,6 +23,24 @@ def identity(revision, digest):
 
 
 class CompatibilityReportControls(unittest.TestCase):
+    def test_pki_requires_only_the_selected_adapter_files(self):
+        for adapter in (qualify.SHARED_H3_ADAPTER, qualify.TUNNEL_ADAPTER):
+            with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as work:
+                directory = pathlib.Path(work)
+                paths = qualify.pki_paths(directory)
+                required = [path for name, path in paths.items()
+                            if name.endswith("_der") == (adapter == qualify.SHARED_H3_ADAPTER)]
+                for path in required:
+                    path.write_bytes(b"fixture")
+                with mock.patch.object(qualify.subprocess, "run", return_value=mock.Mock(returncode=0)):
+                    args = ({"path": "fixture"}, directory, 1, adapter)
+                    self.assertEqual(qualify.generate_pki(*args), paths)
+                    for path in required:
+                        path.unlink()
+                        with self.assertRaisesRegex(qualify.QualificationError, path.name):
+                            qualify.generate_pki(*args)
+                        path.write_bytes(b"fixture")
+
     def test_mixed_evidence_requires_distinct_executable_and_revision(self):
         baseline = identity("a" * 40, "1" * 64)
         candidate = identity("b" * 40, "2" * 64)

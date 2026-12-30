@@ -335,23 +335,24 @@ def generate_pki(binary, directory, timeout_seconds, adapter):
     if completed.returncode != 0:
         raise QualificationError("candidate fixture could not generate synthetic PKI")
     paths = pki_paths(directory)
-    required = [
-        paths["root"],
-        paths["a_certificate"],
-        paths["a_key"],
-        paths["b_certificate"],
-        paths["b_key"],
-    ]
     if adapter == TUNNEL_ADAPTER:
-        required.extend((paths["a_pin"], paths["b_pin"]))
+        required = [
+            paths["root"],
+            paths["a_certificate"],
+            paths["a_key"],
+            paths["a_pin"],
+            paths["b_certificate"],
+            paths["b_key"],
+            paths["b_pin"],
+        ]
     else:
-        required.extend((
+        required = [
             paths["root_der"],
             paths["a_certificate_der"],
             paths["a_key_der"],
             paths["b_certificate_der"],
             paths["b_key_der"],
-        ))
+        ]
     missing = [path.name for path in required if not path.is_file()]
     if missing:
         raise QualificationError(f"synthetic PKI is incomplete: {', '.join(missing)}")
