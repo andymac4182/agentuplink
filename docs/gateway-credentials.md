@@ -79,7 +79,7 @@ rejected before the credential can reach a socket.
 
 ```json
 {
-  "origin": "wss://relay.example.test:8443",
+  "origin": "wss://relay.example.test",
   "value": "Bearer synthetic-gateway-example",
   "expires_at_unix_seconds": 1893456000
 }
@@ -100,47 +100,85 @@ oversized files, unknown or duplicate fields and invalid values.
 
 ## Host callback
 
-Embedded Rust hosts can issue a value directly through the public provider
-trait. Implement `GatewayCredentialProvider::issue` as a bounded future and
-use the request's origin, path and role as the broker audience. Return a
-`GatewayCredential` with the value and absolute expiry:
+This synthetic broker accepts only the origin and socket paths of the
+[exit example](../examples/m1-client.toml). It creates a fresh test value
+on each call. In a deployment, replace the UUID and synthetic expiry with
+an asynchronous call to your issuer for that origin, path and role. Use
+the issuer's absolute expiry. Map a temporary outage to
+`GatewayCredentialError::Unavailable`. Keep issuance bounded and let
+cancellation drop the pending future.
 
-```rust,ignore
-impl GatewayCredentialProvider for HostBroker {
+```rust
+use std::{sync::Arc, time::{Duration, SystemTime}};
+use tunnel_exit_node::{
+    ConnectConfig, ConnectOptions, GatewayCredential, GatewayCredentialError,
+    GatewayCredentialFuture, GatewayCredentialProvider, GatewayHandshakeRequest,
+    GatewaySocketRole,
+};
+
+struct ExampleBroker;
+
+impl GatewayCredentialProvider for ExampleBroker {
     fn issue(&self, request: GatewayHandshakeRequest) -> GatewayCredentialFuture<'_> {
         Box::pin(async move {
-            let issued = self.exchange_for_device_socket(
-                request.origin(),
-                request.path(),
-                request.role(),
-            ).await.map_err(|_| GatewayCredentialError::Unavailable)?;
-
-            GatewayCredential::new(issued.value, issued.expires_at)
-                .map_err(|_| GatewayCredentialError::Invalid)
+            let expected = match request.role() {
+                GatewaySocketRole::Control => "/v1/tunnel/control",
+                GatewaySocketRole::Data => "/v1/tunnel/data",
+            };
+            if request.origin() != "wss://relay.example.test" || request.path() != expected {
+                return Err(GatewayCredentialError::Invalid);
+            }
+            GatewayCredential::new(
+                format!("Bearer synthetic-{}", uuid::Uuid::new_v4()),
+                SystemTime::now() + Duration::from_secs(60),
+            )
         })
     }
 }
 
-let options = ConnectOptions::new(config)
-    .with_gateway_credential_provider(Arc::new(host_broker));
+fn connect_options(config: ConnectConfig) -> ConnectOptions {
+    ConnectOptions::new(config).with_gateway_credential_provider(Arc::new(ExampleBroker))
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let request = |role| GatewayHandshakeRequest::new(
+        "wss://relay.example.test".into(), "/v1/tunnel/data".into(), role,
+    );
+    let broker = ExampleBroker;
+    assert!(broker.issue(request(GatewaySocketRole::Data)).await.is_ok());
+    assert!(matches!(
+        broker.issue(request(GatewaySocketRole::Control)).await,
+        Err(GatewayCredentialError::Invalid)
+    ));
+}
 ```
 
-`exchange_for_device_socket` and `issued` are host-defined broker types. Keep
-their values in memory, avoid logging their response, and let cancellation
-drop a pending issuance. Choose either a callback or a broker file.
+Run the examples with `cargo test --locked -p tunnel-exit-node --doc`.
+The synthetic broker uses Tokio and the `uuid` crate with its `v4` feature.
+Choose either a callback or a broker file.
 
 For automatic reconnects, pass the same broker to the supervisor. The
 supervisor holds the broker across attempts and fetches a fresh credential
 for every socket. The broker stays out of profile serialization and status
 events.
 
-```rust,ignore
-tunnel_exit_node::supervisor::run_with_gateway_credential_provider(
-    supervisor_options,
-    Arc::new(host_broker),
-    &mut stop,
-    &mut observer,
-).await?;
+```rust
+use std::sync::Arc;
+use tunnel_exit_node::GatewayCredentialProvider;
+use tunnel_exit_node::supervisor::{
+    Observer, StopSource, SupervisorError, SupervisorOptions,
+    run_with_gateway_credential_provider,
+};
+
+async fn supervise(
+    options: SupervisorOptions,
+    broker: Arc<dyn GatewayCredentialProvider>,
+    stop: &mut impl StopSource,
+    observer: &mut impl Observer,
+) -> Result<(), SupervisorError> {
+    run_with_gateway_credential_provider(options, broker, stop, observer).await
+}
 ```
 
 The CLI and embedded hosts using a file can continue to use

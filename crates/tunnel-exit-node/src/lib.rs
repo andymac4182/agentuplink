@@ -11,6 +11,8 @@
 //! credential-lifecycle, renewal, doctor, and built-in exporter facade.
 
 #![forbid(unsafe_code)]
+// Compile the gateway examples against the same public API available to a host.
+#![cfg_attr(doctest, doc = include_str!("../../../docs/gateway-credentials.md"))]
 
 /// The strict certificate-validity parser `doctor` and the supervisor share.
 pub mod certificate_validity;

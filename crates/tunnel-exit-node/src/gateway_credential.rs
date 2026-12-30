@@ -155,6 +155,23 @@ mod tests {
     };
     use tunnel_exit_core::gateway_credential::{GATEWAY_CREDENTIAL_HEADER, GatewaySocketRole};
 
+    #[test]
+    fn documented_broker_targets_the_example_profile() {
+        let profile: toml::Value = toml::from_str(include_str!("../../../examples/m1-client.toml"))
+            .expect("example exit profile");
+        let relay = url::Url::parse(profile["relay_url"].as_str().expect("relay URL"))
+            .expect("example relay URL");
+        let (_, sample) = include_str!("../../../docs/gateway-credentials.md")
+            .split_once("```json")
+            .expect("broker file example");
+        let (json, _) = sample
+            .split_once("```")
+            .expect("end of broker file example");
+        let broker: BrokerValue = serde_json::from_str(json).expect("strict broker file");
+        assert_eq!(broker.origin, relay.origin().ascii_serialization());
+        assert_eq!(relay.path(), "/v1/tunnel/control");
+    }
+
     fn request() -> GatewayHandshakeRequest {
         request_for("wss://gateway.example.test")
     }
