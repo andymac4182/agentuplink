@@ -104,6 +104,7 @@ mod e1_27_forwarded_clean_close;
 mod forwarded_control_liveness;
 mod i08_goaway_rotation;
 mod i08_synthetic_rotation;
+mod m5_cua_cluster;
 mod m7_i08_recovery_attempts;
 mod m7_i08_rotation_faults;
 #[cfg(feature = "masque")]
@@ -127,6 +128,7 @@ pub use i08_synthetic_rotation::{
     verify as verify_i08_synthetic_rotation,
     verify_partial_response_rotation as verify_i08_partial_response_rotation,
 };
+pub use m5_cua_cluster::run_m5_cua_cluster_fixture;
 pub use m7_i08_recovery_attempts::{
     AttemptObservation, CursorSample, I08RecoveryAttemptEvidence, RecoveryEpisodeEvidence,
     validate_i08_recovery_attempt_evidence, validate_recovery_episode_evidence,

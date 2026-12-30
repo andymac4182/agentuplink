@@ -26,6 +26,8 @@
 #   RELAY_BIN          host tunnel-relay (default: cargo build it)
 #   TART               tart binary (default: tart on PATH; pinned 2.38.0)
 #   M5_CUA_CONTROLLERS=1   check two more synthetic callers on this fresh guest
+#   M5_CUA_CLUSTER_MODE=1  route two runs through relay-b to the relay-a owner
+#   M5_CUA_CLUSTER_LEASE_REVOCATION=1  opt into the no-input M5-C05 subcase
 #   KEEP_VM=1          do not delete the clone (for debugging only)
 #
 # Prerequisite: OpenSSL >= 3.5 with ML-DSA-65 support. The direct device
@@ -47,6 +49,7 @@ VM="cua-demo-${NONCE}"
 # and macOS's TMPDIR (/var -> /private/var) is one.
 WORK="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/m5-cua-demo.${NONCE}.XXXX")" && pwd -P)"
 OUT="${1:-${WORK}/evidence}"
+RUN_STARTED_MS="$(python3 -c 'import time; print(int(time.time() * 1000))')"
 RELAY_HOST="relay.cua-demo.test"
 ISSUER="https://issuer.m5-cua-demo.invalid/"
 AUDIENCE="agent-tunnel"
@@ -56,6 +59,10 @@ SERVICE="77777777-7777-4777-8777-777777777777"
 SUBJECT="trial-user"
 NAMESPACE="m5-cua-demo-${NONCE}"
 DEMO_TEXT="agentuplink-demo"
+CLUSTER_MODE="${M5_CUA_CLUSTER_MODE:-0}"
+CLUSTER_LEASE_REVOCATION="${M5_CUA_CLUSTER_LEASE_REVOCATION:-0}"
+HARNESS_BIN="${M5_CUA_CLUSTER_HARNESS_BIN:-${ROOT}/target/debug/tunnel-test-harness}"
+if [ "${CLUSTER_MODE}" = 1 ]; then RELAY_HOST="localhost"; fi
 
 die() { echo "m5-cua-demo: $*" >&2; exit 1; }
 log() { echo "m5-cua-demo: $*" >&2; }
@@ -63,6 +70,24 @@ case "${M5_CUA_CONTROLLERS:-0}" in
   0|1) ;;
   *) die "M5_CUA_CONTROLLERS must be 0 or 1" ;;
 esac
+case "${CLUSTER_MODE}" in
+  0|1) ;;
+  *) die "M5_CUA_CLUSTER_MODE must be 0 or 1" ;;
+esac
+case "${CLUSTER_LEASE_REVOCATION}" in
+  0|1) ;;
+  *) die "M5_CUA_CLUSTER_LEASE_REVOCATION must be 0 or 1" ;;
+esac
+if [ "${CLUSTER_MODE}" = 1 ]; then M5_CUA_CONTROLLERS=1; fi
+if [ "${CLUSTER_LEASE_REVOCATION}" = 1 ]; then
+  [ "${CLUSTER_MODE}" = 1 ] || die "M5-C05 lease revocation requires the three-relay cluster fixture"
+  [ "${M5_C23_RECOVERY}" = 0 ] || die "M5-C05 lease revocation and M5-C23 recovery are separate opt-in fixtures"
+fi
+if [ "${CLUSTER_MODE}" = 1 ]; then
+  [ "${KEEP_VM:-0}" != 1 ] || die "cluster mode always removes its fresh guest; KEEP_VM=1 is not supported"
+  [ "${M5_C23_RECOVERY}" = 0 ] || die "M5 C23 recovery is a separate fixture and cannot run in cluster mode"
+  [ -x "${HARNESS_BIN}" ] || die "M5_CUA_CLUSTER_HARNESS_BIN is missing or not executable: ${HARNESS_BIN}"
+fi
 require_mldsa65() {
   probe="$1/.mldsa-65-probe"
   if ! openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=agent-uplink ML-DSA capability probe" \
@@ -83,11 +108,16 @@ for bin in tunnel-exit-node tunnel-deadman; do
 done
 
 mkdir -p "${OUT}"
-echo "nonce=${NONCE} head=${HEAD} m5-cua-demo start $(date +%Y-%m-%dT%H:%M:%S%z) vm=${VM} namespace=${NAMESPACE}" | tee "${OUT}/run.txt" >&2
+echo "nonce=${NONCE} head=${HEAD} m5-cua-demo start $(date +%Y-%m-%dT%H:%M:%S%z) vm=${VM} namespace=${NAMESPACE} cluster=${CLUSTER_MODE}" | tee "${OUT}/run.txt" >&2
 
 CLEANUP=()
 on_exit() {
   local i
+  if [ -n "${CLUSTER_PID:-}" ]; then
+    : >"${CLUSTER_STOP_PATH}"
+    wait "${CLUSTER_PID}" 2>/dev/null || true
+    CLUSTER_PID=""
+  fi
   if [ -n "${CONSUMER_PID:-}" ]; then
     kill "${CONSUMER_PID}" 2>/dev/null || true
     wait "${CONSUMER_PID}" 2>/dev/null || true
@@ -99,11 +129,15 @@ CLEANUP+=("rm -rf $(printf %q "${WORK}/secrets")")
 
 # ---- host binaries ---------------------------------------------------------
 if [ -z "${RELAY_BIN:-}" ]; then
-  log "building tunnel-relay"
-  cargo build --locked -p tunnel-relay --bin tunnel-relay --manifest-path "${ROOT}/Cargo.toml" >&2
-  RELAY_BIN="${CARGO_TARGET_DIR:-${ROOT}/target}/debug/tunnel-relay"
+  if [ "${CLUSTER_MODE}" = 0 ]; then
+    log "building tunnel-relay"
+    cargo build --locked -p tunnel-relay --bin tunnel-relay --manifest-path "${ROOT}/Cargo.toml" >&2
+    RELAY_BIN="${CARGO_TARGET_DIR:-${ROOT}/target}/debug/tunnel-relay"
+  fi
 fi
-[ -x "${RELAY_BIN}" ] || die "no tunnel-relay at ${RELAY_BIN}"
+if [ "${CLUSTER_MODE}" = 0 ]; then
+  [ -x "${RELAY_BIN}" ] || die "no tunnel-relay at ${RELAY_BIN}"
+fi
 
 # ---- the disposable guest --------------------------------------------------
 PATH="$(dirname "$(command -v "${TART}")"):${PATH}" "${VM_SCRIPT}" create "${VM}"
@@ -117,21 +151,56 @@ case "${GUEST_IP}" in 192.168.64.*) ;; *) die "unexpected guest address ${GUEST_
 log "guest ${GUEST_IP} on Tart's private network"
 gexec() { "${TART}" exec "${VM}" "$@"; }
 gexec_in() { "${TART}" exec -i "${VM}" "$@"; }
+capture_cua_backend_witness() {
+  local output_path="$1"
+  gexec_in sudo python3 - <<'PY' | python3 "${TOOLS}" backend-witness --run-id "${NONCE}" --out "${output_path}"
+import hashlib, json, re, subprocess
+from pathlib import Path
+
+address = Path("/home/cua/cua-export/backend.address").read_text().strip()
+match = re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})", address)
+if match is None or not 1 <= int(match.group(1)) <= 65535:
+    raise SystemExit("CUA backend address is absent or invalid")
+port = match.group(1)
+listeners = subprocess.run(
+    ["ss", "-Hltnp", f"sport = :{port}"], check=True, capture_output=True, text=True
+).stdout
+pids = sorted(set(re.findall(r"\bpid=([0-9]+)", listeners)))
+if len(pids) != 1:
+    raise SystemExit("CUA backend port does not have exactly one guest process")
+pid = int(pids[0])
+stat = Path(f"/proc/{pid}/stat").read_text()
+fields_after_comm = stat.rsplit(")", 1)[1].split()
+if len(fields_after_comm) < 20:
+    raise SystemExit("CUA backend process stat is incomplete")
+print(json.dumps({
+    "endpoint_sha256": hashlib.sha256(address.encode()).hexdigest(),
+    "pid": pid,
+    "start_ticks": int(fields_after_comm[19]),
+}, sort_keys=True))
+PY
+}
 gexec sudo bash /opt/cua-fixture/guest-manifest.sh >"${OUT}/manifest.json"
 gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-before.json"
 
 # ---- synthetic PKI and identity issuer (host, in WORK/secrets) -------------
 S="${WORK}/secrets"; mkdir -m 700 "${S}"
+SYNTH_SERVER_CA_CERT="${S}/server-ca.pem"
+SYNTH_SERVER_CA_KEY="${S}/server-ca-key.pem"
+if [ "${CLUSTER_MODE}" = 1 ]; then
+  SYNTH_SERVER_CA_CERT="${S}/local-server-ca.pem"
+  SYNTH_SERVER_CA_KEY="${S}/local-server-ca-key.pem"
+fi
 openssl req -x509 -newkey ML-DSA-65 -nodes -days 1 -subj "/CN=m5-cua-demo synthetic direct server CA" \
   -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
-  -keyout "${S}/server-ca-key.pem" -out "${S}/server-ca.pem" 2>/dev/null
+  -keyout "${SYNTH_SERVER_CA_KEY}" -out "${SYNTH_SERVER_CA_CERT}" 2>/dev/null
 openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=m5-cua-demo synthetic relay" \
   -keyout "${S}/relay-key.pem" -out "${S}/relay.csr" 2>/dev/null
 printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:%s,DNS:localhost,IP:127.0.0.1\n' \
   "${RELAY_HOST}" >"${S}/relay-ext.cnf"
-openssl x509 -req -in "${S}/relay.csr" -CA "${S}/server-ca.pem" -CAkey "${S}/server-ca-key.pem" \
+openssl x509 -req -in "${S}/relay.csr" -CA "${SYNTH_SERVER_CA_CERT}" -CAkey "${SYNTH_SERVER_CA_KEY}" \
   -CAcreateserial -days 1 -extfile "${S}/relay-ext.cnf" -out "${S}/relay-cert.pem" 2>/dev/null
-cat "${S}/relay-cert.pem" "${S}/server-ca.pem" >"${S}/relay-chain.pem"
+cat "${S}/relay-cert.pem" "${SYNTH_SERVER_CA_CERT}" >"${S}/relay-chain.pem"
 openssl req -x509 -newkey ML-DSA-65 -nodes -days 1 -subj "/CN=m5-cua-demo synthetic device CA" \
   -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
   -keyout "${S}/device-ca-key.pem" -out "${S}/device-ca.pem" 2>/dev/null
@@ -151,21 +220,98 @@ openssl req -new -newkey rsa:2048 -nodes -subj "/CN=m5-cua-demo synthetic Redis"
 openssl x509 -req -in "${S}/redis.csr" -CA "${S}/redis-ca.pem" -CAkey "${S}/redis-ca-key.pem" \
   -CAcreateserial -days 1 -extfile "${S}/relay-ext.cnf" -out "${S}/redis-cert.pem" 2>/dev/null
 cat "${S}/redis-cert.pem" "${S}/redis-ca.pem" >"${S}/redis-chain.pem"
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${S}/issuer-key.pem" 2>/dev/null
-python3 "${TOOLS}" jwks "${S}/issuer-key.pem" "${S}/jwks.json"
+controller_args=()
+if [ "${CLUSTER_MODE}" = 1 ]; then
+  CLUSTER_DIR="${WORK}/cluster"
+  mkdir -m 700 "${CLUSTER_DIR}"
+  CLEANUP+=("rm -rf $(printf %q "${CLUSTER_DIR}")")
+  CLUSTER_SETUP_PATH="${CLUSTER_DIR}/setup.json"
+  CLUSTER_READY_PATH="${CLUSTER_DIR}/ready.json"
+  CLUSTER_ROTATION_PATH="${OUT}/cluster-rotation-proof.json"
+  CLUSTER_FINAL_PATH="${OUT}/cluster-final-proof.json"
+  CLUSTER_STOP_PATH="${CLUSTER_DIR}/stop"
+  CLUSTER_SERVER_CA_PATH="${S}/server-ca.pem"
+  export M5_CUA_CLUSTER_RUN_ID="${NONCE}"
+  export M5_CUA_CLUSTER_DIR="${CLUSTER_DIR}"
+  export M5_CUA_CLUSTER_SETUP_PATH="${CLUSTER_SETUP_PATH}"
+  export M5_CUA_CLUSTER_READY_PATH="${CLUSTER_READY_PATH}"
+  export M5_CUA_CLUSTER_ROTATION_PATH="${CLUSTER_ROTATION_PATH}"
+  export M5_CUA_CLUSTER_FINAL_PATH="${CLUSTER_FINAL_PATH}"
+  export M5_CUA_CLUSTER_STOP_PATH="${CLUSTER_STOP_PATH}"
+  export M5_CUA_CLUSTER_DEVICE_CA_PATH="${S}/device-ca.pem"
+  export M5_CUA_CLUSTER_DEVICE_CERT_PATH="${S}/device-cert.pem"
+  export M5_CUA_CLUSTER_SERVER_CA_PATH="${CLUSTER_SERVER_CA_PATH}"
+  if [ "${CLUSTER_LEASE_REVOCATION}" = 1 ]; then
+    CLUSTER_LEASE_REVOCATION_REQUEST_PATH="${CLUSTER_DIR}/lease-revocation-request.json"
+    CLUSTER_LEASE_REVOCATION_SIGNAL_PATH="${OUT}/cluster-lease-revocation-signal.json"
+    CLUSTER_LEASE_REVOCATION_PROOF_PATH="${OUT}/cluster-lease-revocation-consumer.json"
+    CLUSTER_LEASE_REVOCATION_VALIDATION_PATH="${OUT}/cluster-lease-revocation-validation.json"
+    export M5_CUA_CLUSTER_LEASE_REVOCATION=1
+    export M5_CUA_CLUSTER_LEASE_REVOCATION_REQUEST_PATH
+    export M5_CUA_CLUSTER_LEASE_REVOCATION_SIGNAL_PATH
+  fi
+  RUST_LOG=warn "${HARNESS_BIN}" m5-cua-cluster-fixture 2>"${WORK}/cluster.log" &
+  CLUSTER_PID=$!
+  for _ in $(seq 1 300); do
+    [ -s "${CLUSTER_SETUP_PATH}" ] && break
+    kill -0 "${CLUSTER_PID}" 2>/dev/null || die "M5 cluster harness exited before setup: $(tail -8 "${WORK}/cluster.log")"
+    sleep 0.2
+  done
+  [ -s "${CLUSTER_SETUP_PATH}" ] || die "M5 cluster harness did not publish setup"
+  setup_values="$(python3 - "${CLUSTER_SETUP_PATH}" "${CLUSTER_DIR}" "${NONCE}" <<'PY'
+import json, os, sys
+setup = json.load(open(sys.argv[1]))
+root = os.path.realpath(sys.argv[2])
+tokens = setup["token_files"]
+paths = [tokens["primary_token_file"], tokens["competitor_token_file"], tokens["ungranted_token_file"]]
+if os.environ.get("M5_CUA_CLUSTER_LEASE_REVOCATION") == "1":
+    paths.append(tokens["revocation_holder_token_file"])
+if setup.get("schema") != "agentuplink.m5-cua-cluster-setup.v1" or setup.get("run_id") != sys.argv[3]:
+    raise SystemExit("unsupported M5 cluster setup schema")
+for path in paths:
+    if os.path.commonpath((root, os.path.realpath(path))) != root or not os.path.isfile(path):
+        raise SystemExit("cluster token file is outside the private fixture directory")
+print(setup["device_id"])
+print(setup["service_id"])
+for path in paths:
+    print(path)
+PY
+  )"
+  setup_count="$(printf '%s\n' "${setup_values}" | wc -l | tr -d ' ')"
+expected_setup_count=5
+if [ "${CLUSTER_LEASE_REVOCATION}" = 1 ]; then expected_setup_count=6; fi
+[ "${setup_count}" -eq "${expected_setup_count}" ] || die "M5 cluster setup is incomplete"
+  DEVICE="$(printf '%s\n' "${setup_values}" | sed -n '1p')"
+  SERVICE="$(printf '%s\n' "${setup_values}" | sed -n '2p')"
+  PRIMARY_TOKEN_FILE="$(printf '%s\n' "${setup_values}" | sed -n '3p')"
+  COMPETITOR_TOKEN_FILE="$(printf '%s\n' "${setup_values}" | sed -n '4p')"
+  UNGRANTED_TOKEN_FILE="$(printf '%s\n' "${setup_values}" | sed -n '5p')"
+if [ "${CLUSTER_LEASE_REVOCATION}" = 1 ]; then
+  REVOCATION_HOLDER_TOKEN_FILE="$(printf '%s\n' "${setup_values}" | sed -n '6p')"
+fi
+  if [ "${M5_CUA_CONTROLLERS:-0}" = 1 ]; then
+    controller_args=(--controller-tokens "${COMPETITOR_TOKEN_FILE}" "${UNGRANTED_TOKEN_FILE}")
+  fi
+else
+  openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${S}/issuer-key.pem" 2>/dev/null
+  python3 "${TOOLS}" jwks "${S}/issuer-key.pem" "${S}/jwks.json"
+fi
 
 # ---- Redis TLS terminator ----------------------------------------------------
-python3 "${TOOLS}" tls-forward "${S}/redis-chain.pem" "${S}/redis-key.pem" "${REDIS_HOSTPORT}" "${S}/redis-tls.port" &
-CLEANUP+=("kill $! 2>/dev/null")
-for _ in $(seq 1 50); do [ -s "${S}/redis-tls.port" ] && break; sleep 0.1; done
-REDIS_TLS_PORT="$(cat "${S}/redis-tls.port")"
-CLEANUP+=("python3 $(printf %q "${TOOLS}") redis-clean $(printf %q "${REDIS_HOSTPORT}") ${REDIS_DB} $(printf %q "${NAMESPACE}") >&2")
+if [ "${CLUSTER_MODE}" = 0 ]; then
+  python3 "${TOOLS}" tls-forward "${S}/redis-chain.pem" "${S}/redis-key.pem" "${REDIS_HOSTPORT}" "${S}/redis-tls.port" &
+  CLEANUP+=("kill $! 2>/dev/null")
+  for _ in $(seq 1 50); do [ -s "${S}/redis-tls.port" ] && break; sleep 0.1; done
+  REDIS_TLS_PORT="$(cat "${S}/redis-tls.port")"
+  CLEANUP+=("python3 $(printf %q "${TOOLS}") redis-clean $(printf %q "${REDIS_HOSTPORT}") ${REDIS_DB} $(printf %q "${NAMESPACE}") >&2")
+fi
 
 # ---- relay configuration -------------------------------------------------------
-free_port() { python3 -c 'import socket,sys; s=socket.socket(); s.bind((sys.argv[1], 0)); print(s.getsockname()[1]); s.close()' "$1"; }
-CONSUMER_PORT="$(free_port 127.0.0.1)"
-DEVICE_PORT="$(free_port 127.0.0.1)"
-python3 - "${ROOT}/examples/m1-relay.toml" "${WORK}/relay.toml" <<EOF
+if [ "${CLUSTER_MODE}" = 0 ]; then
+  free_port() { python3 -c 'import socket,sys; s=socket.socket(); s.bind((sys.argv[1], 0)); print(s.getsockname()[1]); s.close()' "$1"; }
+  CONSUMER_PORT="$(free_port 127.0.0.1)"
+  DEVICE_PORT="$(free_port 127.0.0.1)"
+  python3 - "${ROOT}/examples/m1-relay.toml" "${WORK}/relay.toml" <<EOF
 import re, sys
 text = open(sys.argv[1]).read()
 values = {
@@ -189,6 +335,7 @@ for key, value in values.items():
 text = 'redis_tls_root_ca_path = "${S}/redis-ca.pem"\n' + text + '\n[http_forward]\nprofiles = ["computer-v1"]\n'
 open(sys.argv[2], "w").write(text)
 EOF
+fi
 
 # ---- the device (guest): binaries, relay name, key, CSR ---------------------
 log "installing the device binaries and the backend wrapper in the guest"
@@ -216,7 +363,14 @@ gexec_in sudo -u cua tee "${GD}/server-ca.pem" >/dev/null <"${S}/server-ca.pem"
 python3 - "${ROOT}/examples/m1-client.toml" <<EOF | gexec_in sudo -u cua tee "${GD}/client.toml" >/dev/null
 import re, sys
 text = open(sys.argv[1]).read()
+text, count = re.subn(r'(?m)^device_id = .*$', 'device_id = "${DEVICE}"', text)
+assert count == 1, "expected one client device id"
 text = re.sub(r'(?m)^relay_url = .*$', 'relay_url = "wss://${RELAY_HOST}:${GUEST_PORT}/v1/tunnel/control"', text)
+if "${CLUSTER_MODE}" == "1":
+    standard = "[rotation]\ninterval_seconds = 300\nhandshake_timeout_seconds = 10\noverlap_seconds = 30"
+    fixture = "[rotation]\ninterval_seconds = 60\nhandshake_timeout_seconds = 1\noverlap_seconds = 2"
+    text, count = text.replace(standard, fixture), text.count(standard)
+    assert count == 1, "expected one default rotation policy"
 start = text.index("[exports.")
 end = text.index("\n\n", start)
 backend_args = ', "native", "--m5-c23-test-nonce", "${NONCE}"' if "${M5_C23_RECOVERY}" == "1" else ""
@@ -244,26 +398,68 @@ gexec sudo -u cua cat "${GD}/device.csr" >"${S}/device.csr"
 # ---- the issuer's step (host): sign the device CSR ---------------------------
 printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\nsubjectAltName=URI:urn:agent-tunnel:device:%s\n' "${DEVICE}" >"${S}/device-ext.cnf"
 openssl x509 -req -in "${S}/device.csr" -CA "${S}/device-ca.pem" -CAkey "${S}/device-ca-key.pem" \
-  -CAcreateserial -days 1 -extfile "${S}/device-ext.cnf" -out "${S}/device-cert.pem" 2>/dev/null
+  -CAcreateserial -days 1 -extfile "${S}/device-ext.cnf" -out "${S}/device-cert.pem.tmp" 2>/dev/null
+mv "${S}/device-cert.pem.tmp" "${S}/device-cert.pem"
+
+if [ "${CLUSTER_MODE}" = 1 ]; then
+  for _ in $(seq 1 300); do
+    [ -s "${CLUSTER_READY_PATH}" ] && break
+    kill -0 "${CLUSTER_PID}" 2>/dev/null || die "M5 cluster harness exited before ready: $(tail -8 "${WORK}/cluster.log")"
+    sleep 0.2
+  done
+  [ -s "${CLUSTER_READY_PATH}" ] || die "M5 cluster harness did not publish ready endpoints"
+  ready_values="$(python3 - "${CLUSTER_READY_PATH}" "${NONCE}" "${CLUSTER_SERVER_CA_PATH}" <<'PY'
+import ipaddress, json, os, sys
+ready = json.load(open(sys.argv[1]))
+if ready.get("schema") != "agentuplink.m5-cua-cluster-ready.v1" or ready.get("run_id") != sys.argv[2]:
+    raise SystemExit("M5 cluster ready proof is absent or belongs to another run")
+if ready.get("owner_node") != "relay-a" or ready.get("ingress_node") != "relay-b":
+    raise SystemExit("M5 cluster owner or ingress identity is invalid")
+if ready.get("server_ca_file") != sys.argv[3] or not os.path.isfile(sys.argv[3]):
+    raise SystemExit("M5 cluster server CA does not match the fresh harness")
+owner = ready.get("owner_device_addr", "").rsplit(":", 1)
+ingress = ready.get("ingress_consumer_addr", "").rsplit(":", 1)
+if len(owner) != 2 or len(ingress) != 2:
+    raise SystemExit("M5 cluster endpoints must bind loopback")
+addresses = (ipaddress.ip_address(owner[0]), ipaddress.ip_address(ingress[0]))
+if any(not address.is_loopback or not isinstance(address, ipaddress.IPv4Address) for address in addresses):
+    raise SystemExit("M5 cluster endpoints must bind IPv4 loopback for the guest forward")
+ports = []
+for pair in (owner, ingress):
+    port = int(pair[1])
+    if not 1 <= port <= 65535:
+        raise SystemExit("M5 cluster published an invalid port")
+    ports.append(port)
+print(ports[0])
+print(ports[1])
+PY
+  )"
+  ready_count="$(printf '%s\n' "${ready_values}" | wc -l | tr -d ' ')"
+  [ "${ready_count}" -eq 2 ] || die "M5 cluster ready endpoint record is incomplete"
+  DEVICE_PORT="$(printf '%s\n' "${ready_values}" | sed -n '1p')"
+  CONSUMER_PORT="$(printf '%s\n' "${ready_values}" | sed -n '2p')"
+  RELAY_PID="${CLUSTER_PID}"
+fi
 gexec_in sudo -u cua tee "${GD}/device-cert.pem" >/dev/null <"${S}/device-cert.pem"
 gexec sudo -u cua /opt/agentuplink/bin/tunnel-exit-node credentials import --config "${GD}/client.toml" \
   --certificate device-cert.pem --server-ca "${GD}/server-ca.pem" >&2
 
 # ---- the operator's steps (host): provision and serve --------------------------
-cp "${RECORDS}" "${S}/catalog.toml"
-( cd "${S}" && "${RELAY_BIN}" provision-catalog --config "${WORK}/relay.toml" --records catalog.toml --dry-run ) >&2
-"${RELAY_BIN}" activate-first-incarnation --config "${WORK}/relay.toml" >&2
-( cd "${S}" && "${RELAY_BIN}" provision-catalog --config "${WORK}/relay.toml" --records catalog.toml ) >&2
-# The third user has the same issuer, tenant and bearer scope as the
-# others. Only the service grant is absent.
-controller_args=()
-if [ "${M5_CUA_CONTROLLERS:-0}" = 1 ]; then
-  tenant="11111111-1111-4111-8111-111111111111"
-  peer="44444444-4444-4444-8444-444444444444"
-  for subject in trial-peer trial-ungranted; do
-    user="${peer}"
-    if [ "${subject}" = trial-ungranted ]; then user="55555555-5555-4555-8555-555555555555"; fi
-    cat >"${S}/user.toml" <<EOF
+if [ "${CLUSTER_MODE}" = 0 ]; then
+  cp "${RECORDS}" "${S}/catalog.toml"
+  ( cd "${S}" && "${RELAY_BIN}" provision-catalog --config "${WORK}/relay.toml" --records catalog.toml --dry-run ) >&2
+  "${RELAY_BIN}" activate-first-incarnation --config "${WORK}/relay.toml" >&2
+  ( cd "${S}" && "${RELAY_BIN}" provision-catalog --config "${WORK}/relay.toml" --records catalog.toml ) >&2
+  # The third user has the same issuer, tenant and bearer scope as the
+  # others. Only the service grant is absent.
+  controller_args=()
+  if [ "${M5_CUA_CONTROLLERS:-0}" = 1 ]; then
+    tenant="11111111-1111-4111-8111-111111111111"
+    peer="44444444-4444-4444-8444-444444444444"
+    for subject in trial-peer trial-ungranted; do
+      user="${peer}"
+      if [ "${subject}" = trial-ungranted ]; then user="55555555-5555-4555-8555-555555555555"; fi
+      cat >"${S}/user.toml" <<EOF
 [user]
 tenant = "${tenant}"
 id = "${user}"
@@ -271,10 +467,10 @@ display_name = "${subject}"
 oidc_subject = "${subject}"
 role = "member"
 EOF
-    ( cd "${S}" && "${RELAY_BIN}" add-user --config "${WORK}/relay.toml" --records user.toml ) >&2
-    python3 "${TOOLS}" token "${S}/issuer-key.pem" "${ISSUER}" "${AUDIENCE}" "${subject}" >"${S}/${subject}.token"
-  done
-  cat >"${S}/grant.toml" <<EOF
+      ( cd "${S}" && "${RELAY_BIN}" add-user --config "${WORK}/relay.toml" --records user.toml ) >&2
+      python3 "${TOOLS}" token "${S}/issuer-key.pem" "${ISSUER}" "${AUDIENCE}" "${subject}" >"${S}/${subject}.token"
+    done
+    cat >"${S}/grant.toml" <<EOF
 [grant]
 tenant = "${tenant}"
 user = "${peer}"
@@ -282,21 +478,22 @@ device = "${DEVICE}"
 service = "${SERVICE}"
 operations = ["http:invoke"]
 EOF
-  ( cd "${S}" && "${RELAY_BIN}" set-grant --config "${WORK}/relay.toml" --records grant.toml ) >&2
-  controller_args=(--controller-tokens "${S}/trial-peer.token" "${S}/trial-ungranted.token")
+    ( cd "${S}" && "${RELAY_BIN}" set-grant --config "${WORK}/relay.toml" --records grant.toml ) >&2
+    controller_args=(--controller-tokens "${S}/trial-peer.token" "${S}/trial-ungranted.token")
+  fi
+  RUST_LOG=warn "${RELAY_BIN}" serve --config "${WORK}/relay.toml" 2>"${WORK}/relay.log" &
+  RELAY_PID=$!
+  CLEANUP+=("kill ${RELAY_PID} 2>/dev/null; sleep 1")
+  for _ in $(seq 1 100); do grep -q "tunnel-relay listening" "${WORK}/relay.log" && break; kill -0 "${RELAY_PID}" || die "relay exited: $(tail -5 "${WORK}/relay.log")"; sleep 0.2; done
+  grep -q "tunnel-relay listening" "${WORK}/relay.log" || die "relay never listened"
 fi
-RUST_LOG=warn "${RELAY_BIN}" serve --config "${WORK}/relay.toml" 2>"${WORK}/relay.log" &
-RELAY_PID=$!
-CLEANUP+=("kill ${RELAY_PID} 2>/dev/null; sleep 1")
-for _ in $(seq 1 100); do grep -q "tunnel-relay listening" "${WORK}/relay.log" && break; kill -0 "${RELAY_PID}" || die "relay exited: $(tail -5 "${WORK}/relay.log")"; sleep 0.2; done
-grep -q "tunnel-relay listening" "${WORK}/relay.log" || die "relay never listened"
 
 # The ownership gate: each relay port has the relay as its ONLY listener.
 for port in "${CONSUMER_PORT}" "${DEVICE_PORT}"; do
   owners="$({ lsof -nP -iTCP:"${port}" -sTCP:LISTEN -t 2>/dev/null || true; } | sort -u | tr '\n' ' ')"
   [ "${owners}" = "${RELAY_PID} " ] || die "port ${port} listeners are '${owners}', expected only the relay ${RELAY_PID}"
 done
-log "relay ${RELAY_PID} owns consumer 127.0.0.1:${CONSUMER_PORT} and device 127.0.0.1:${DEVICE_PORT}"
+log "relay process ${RELAY_PID} owns consumer 127.0.0.1:${CONSUMER_PORT} and device 127.0.0.1:${DEVICE_PORT}"
 ssh -i "${SSH_STATE}/id_ed25519" -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${S}/known_hosts" \
     -o HostKeyAlgorithms=ssh-ed25519 -o IdentitiesOnly=yes -o LogLevel=ERROR \
     -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -N \
@@ -325,21 +522,86 @@ gexec sudo -u cua grep -q '"ready"' "${GD}/connect.log" || die "device not ready
 log "device session ready"
 
 # ---- the consumer (host) ---------------------------------------------------------
-python3 "${TOOLS}" token "${S}/issuer-key.pem" "${ISSUER}" "${AUDIENCE}" "${SUBJECT}" >"${S}/token"
-chmod 600 "${S}/token"
-gexec cat /tmp/cua-fixture/state.json >"${S}/state.json"
-set +e
-python3 "${TOOLS}" consumer --consumer-port "${CONSUMER_PORT}" --device "${DEVICE}" --service "${SERVICE}" \
-  --ca "${S}/consumer-ca.pem" --token-file "${S}/token" --state "${S}/state.json" --out "${OUT}" --text "${DEMO_TEXT}" ${controller_args[@]+"${controller_args[@]}"}
-consumer_exit=$?
-set -e
-if [ "${M5_C23_RECOVERY}" = 1 ]; then
-  run_m5_c23_recovery /home/cua/cua-export/backend.address
+if [ "${CLUSTER_MODE}" = 1 ]; then
+  gexec cat /tmp/cua-fixture/state.json >"${S}/state.json"
+  mkdir -p "${OUT}/consumer-first" "${OUT}/consumer-second"
+  set +e
+  python3 "${TOOLS}" consumer --consumer-host localhost --consumer-port "${CONSUMER_PORT}" \
+    --device "${DEVICE}" --service "${SERVICE}" --ca "${S}/server-ca.pem" \
+    --token-file "${PRIMARY_TOKEN_FILE}" --state "${S}/state.json" \
+    --out "${OUT}/consumer-first" --text "${DEMO_TEXT}" "${controller_args[@]}"
+  consumer_exit_first=$?
+  set -e
+  [ "${consumer_exit_first}" -eq 0 ] || die "first CUA consumer run failed with ${consumer_exit_first}"
+  gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-after-first.json"
+
+  for _ in $(seq 1 600); do
+    [ -s "${CLUSTER_ROTATION_PATH}" ] && break
+    kill -0 "${CLUSTER_PID}" 2>/dev/null || die "M5 cluster harness exited before rotation proof: $(tail -8 "${WORK}/cluster.log")"
+    sleep 0.2
+  done
+  [ -s "${CLUSTER_ROTATION_PATH}" ] || die "M5 cluster fixture did not observe a committed rotation"
+  python3 "${ROOT}/scripts/m5-cua-cluster.py" validate-rotation "${CLUSTER_ROTATION_PATH}" \
+    --run-id "${NONCE}" --run-start-ms "${RUN_STARTED_MS}" >"${OUT}/cluster-rotation-validation.json"
+
+  gexec cat /tmp/cua-fixture/state.json >"${S}/state-second.json"
+  set +e
+  python3 "${TOOLS}" consumer --consumer-host localhost --consumer-port "${CONSUMER_PORT}" \
+    --device "${DEVICE}" --service "${SERVICE}" --ca "${S}/server-ca.pem" \
+    --token-file "${PRIMARY_TOKEN_FILE}" --state "${S}/state-second.json" \
+    --out "${OUT}/consumer-second" --text "${DEMO_TEXT}" --reset-entry "${controller_args[@]}"
+  consumer_exit_second=$?
+  set -e
+  consumer_exit="${consumer_exit_second}"
+  gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-after.json"
+  if [ "${CLUSTER_LEASE_REVOCATION}" = 1 ]; then
+    capture_cua_backend_witness "${OUT}/cluster-backend-before.json"
+    python3 "${TOOLS}" lease-revocation \
+      --consumer-host localhost --consumer-port "${CONSUMER_PORT}" \
+      --device "${DEVICE}" --service "${SERVICE}" --ca "${S}/server-ca.pem" \
+      --holder-token-file "${REVOCATION_HOLDER_TOKEN_FILE}" \
+      --competitor-token-file "${COMPETITOR_TOKEN_FILE}" \
+      --request-path "${CLUSTER_LEASE_REVOCATION_REQUEST_PATH}" \
+      --signal-path "${CLUSTER_LEASE_REVOCATION_SIGNAL_PATH}" \
+      --out "${CLUSTER_LEASE_REVOCATION_PROOF_PATH}" --run-id "${NONCE}" \
+      --signal-timeout 15 --max-elapsed-ms 30000 --lease-idle-expiry-ms 300000 \
+      >"${OUT}/cluster-lease-revocation-run.json"
+    capture_cua_backend_witness "${OUT}/cluster-backend-after.json"
+    python3 "${ROOT}/scripts/m5-cua-cluster.py" validate-revocation \
+      "${CLUSTER_LEASE_REVOCATION_SIGNAL_PATH}" "${CLUSTER_LEASE_REVOCATION_PROOF_PATH}" \
+      "${OUT}/cluster-backend-before.json" "${OUT}/cluster-backend-after.json" \
+      --run-id "${NONCE}" --run-start-ms "${RUN_STARTED_MS}" \
+      >"${CLUSTER_LEASE_REVOCATION_VALIDATION_PATH}"
+    gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-after-revocation.json"
+  fi
+  : >"${CLUSTER_STOP_PATH}"
+  if wait "${CLUSTER_PID}"; then cluster_exit=0; else cluster_exit=$?; fi
+  CLUSTER_PID=""
+  [ "${cluster_exit}" -eq 0 ] || die "M5 cluster fixture failed: $(tail -8 "${WORK}/cluster.log")"
+  python3 "${ROOT}/scripts/m5-cua-cluster.py" validate-final "${CLUSTER_FINAL_PATH}" \
+    --rotation-proof "${CLUSTER_ROTATION_PATH}" --run-id "${NONCE}" \
+    --run-start-ms "${RUN_STARTED_MS}" >"${OUT}/cluster-final-validation.json"
+else
+  python3 "${TOOLS}" token "${S}/issuer-key.pem" "${ISSUER}" "${AUDIENCE}" "${SUBJECT}" >"${S}/token"
+  chmod 600 "${S}/token"
+  gexec cat /tmp/cua-fixture/state.json >"${S}/state.json"
+  set +e
+  python3 "${TOOLS}" consumer --consumer-port "${CONSUMER_PORT}" --device "${DEVICE}" --service "${SERVICE}" \
+    --ca "${S}/consumer-ca.pem" --token-file "${S}/token" --state "${S}/state.json" --out "${OUT}" --text "${DEMO_TEXT}" ${controller_args[@]+"${controller_args[@]}"}
+  consumer_exit=$?
+  set -e
+  if [ "${M5_C23_RECOVERY}" = 1 ]; then
+    run_m5_c23_recovery /home/cua/cua-export/backend.address
+  fi
+  sleep 1
+  gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-after.json"
 fi
-sleep 1
-gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-after.json"
 gexec sudo -u cua cat "${GD}/connect.log" | grep -v '^\s*$' >"${OUT}/connect.log" || true
-grep -v 'token\|Bearer' "${WORK}/relay.log" >"${OUT}/relay.log" || true
+if [ "${CLUSTER_MODE}" = 1 ]; then
+  grep -v 'token\|Bearer' "${WORK}/cluster.log" >"${OUT}/relay.log" || true
+else
+  grep -v 'token\|Bearer' "${WORK}/relay.log" >"${OUT}/relay.log" || true
+fi
 
 # ---- M5-C09a question (1): does held input survive the server? (guest only) ----
 # After the demo, with the device stopped: start the pinned server on guest
@@ -382,46 +644,119 @@ print(json.dumps({"button1_down": bool(mask & X.Button1Mask), "shift_mask": bool
 fi
 
 # ---- the verdict, from the application's own state file --------------------------
-python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" "${M5_CUA_CONTROLLERS:-0}" <<'EOF'
-import json, sys
+python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" "${M5_CUA_CONTROLLERS:-0}" "${CLUSTER_MODE}" "${consumer_exit_first:-${consumer_exit}}" "${CLUSTER_LEASE_REVOCATION}" <<'EOF'
+import hashlib, json, sys
 out, text, consumer_exit = sys.argv[1], sys.argv[2], int(sys.argv[3])
+cluster_mode = sys.argv[6] == "1"
+lease_revocation_mode = sys.argv[8] == "1"
 before = json.load(open(f"{out}/fixture-state-before.json"))
 after = json.load(open(f"{out}/fixture-state-after.json"))
-consumer = json.load(open(f"{out}/consumer.json"))
-verdict = {
-    "consumer_exit": consumer_exit,
-    "clicks_before": before["clicks"], "clicks_after": after["clicks"],
-    "text_before_chars": len(before["text"]),
-    "text_matches": after["text"] == text,
-    "markers_match_fixture": consumer.get("markers_match_fixture"),
-    "unleased_click": consumer.get("unleased_click"),
-    "stale_click": consumer.get("stale_click"),
-}
-verdict["ok"] = (consumer_exit == 0 and verdict["clicks_after"] == verdict["clicks_before"] + 1
-                 and verdict["text_matches"] and verdict["markers_match_fixture"]
-                 and verdict["unleased_click"] == "lease_not_held"
-                 and verdict["stale_click"] == "capture_superseded")
+if cluster_mode:
+    first_state = json.load(open(f"{out}/fixture-state-after-first.json"))
+    first = json.load(open(f"{out}/consumer-first/consumer.json"))
+    second = json.load(open(f"{out}/consumer-second/consumer.json"))
+    consumer = {"first": first, "second": second}
+    json.dump(consumer, open(f"{out}/consumer.json", "w"), indent=2, sort_keys=True)
+    first_exit = int(sys.argv[7])
+    verdict = {
+        "consumer_first_exit": first_exit,
+        "consumer_second_exit": consumer_exit,
+        "clicks_before": before["clicks"],
+        "clicks_after_first": first_state["clicks"],
+        "clicks_after": after["clicks"],
+        "first_click_delta": first_state["clicks"] - before["clicks"],
+        "second_click_delta": after["clicks"] - first_state["clicks"],
+        "total_click_delta": after["clicks"] - before["clicks"],
+        "text_before_chars": len(before["text"]),
+        "first_text_matches": first_state["text"] == text,
+        "text_matches": after["text"] == text,
+        "first_markers_match_fixture": first.get("markers_match_fixture"),
+        "second_markers_match_fixture": second.get("markers_match_fixture"),
+        "first_unleased_click": first.get("unleased_click"),
+        "second_unleased_click": second.get("unleased_click"),
+        "first_stale_click": first.get("stale_click"),
+        "second_stale_click": second.get("stale_click"),
+        "first_post_release_click": first.get("post_release_click"),
+        "second_post_release_click": second.get("post_release_click"),
+    }
+    verdict["ok"] = (first_exit == 0 and consumer_exit == 0
+                     and verdict["first_click_delta"] == 1
+                     and verdict["second_click_delta"] == 1
+                     and verdict["total_click_delta"] == 2
+                     and verdict["first_text_matches"]
+                     and verdict["text_matches"]
+                     and verdict["first_markers_match_fixture"] is True
+                     and verdict["second_markers_match_fixture"] is True
+                     and verdict["first_unleased_click"] == "lease_not_held"
+                     and verdict["second_unleased_click"] == "lease_not_held"
+                     and verdict["first_stale_click"] == "capture_superseded"
+                     and verdict["second_stale_click"] == "capture_superseded"
+                     and verdict["first_post_release_click"] == "lease_not_held"
+                     and verdict["second_post_release_click"] == "lease_not_held")
+else:
+    consumer = json.load(open(f"{out}/consumer.json"))
+    verdict = {
+        "consumer_exit": consumer_exit,
+        "clicks_before": before["clicks"], "clicks_after": after["clicks"],
+        "text_before_chars": len(before["text"]),
+        "text_matches": after["text"] == text,
+        "markers_match_fixture": consumer.get("markers_match_fixture"),
+        "unleased_click": consumer.get("unleased_click"),
+        "stale_click": consumer.get("stale_click"),
+    }
+    verdict["ok"] = (consumer_exit == 0 and verdict["clicks_after"] == verdict["clicks_before"] + 1
+                     and verdict["text_matches"] and verdict["markers_match_fixture"]
+                     and verdict["unleased_click"] == "lease_not_held"
+                     and verdict["stale_click"] == "capture_superseded")
 if sys.argv[5] == "1":
-    with open(f"{out}/controllers.json") as handle:
-        controllers = json.load(handle)
-    verdict["controllers"] = controllers
-    verdict["ok"] = verdict["ok"] and all(controllers.get(k) is True for k in (
-        "ok", "holder_warned", "ungranted_identity_confirmed", "peer_can_read", "peer_acquire_input_lease_denied",
-        "peer_press_key_denied", "ungranted_capture_denied", "ungranted_press_key_denied",
-    ))
+    if cluster_mode:
+        controller_evidence = [
+            json.load(open(f"{out}/consumer-first/controllers.json")),
+            json.load(open(f"{out}/consumer-second/controllers.json")),
+        ]
+        verdict["controllers"] = controller_evidence
+    else:
+        controller_evidence = [json.load(open(f"{out}/controllers.json"))]
+        verdict["controllers"] = controller_evidence[0]
+    controller_keys = (
+        "ok", "holder_warned", "ungranted_identity_confirmed", "peer_can_read",
+        "peer_acquire_input_lease_denied", "peer_press_key_denied",
+        "ungranted_capture_denied", "ungranted_press_key_denied",
+    )
+    verdict["ok"] = verdict["ok"] and all(
+        all(evidence.get(key) is True for key in controller_keys)
+        for evidence in controller_evidence
+    )
 c23_path = sys.argv[4]
 if c23_path:
     with open(c23_path) as recovery_file:
         c23 = json.load(recovery_file)
     verdict["m5_c23_recovery"] = c23
     verdict["ok"] = verdict["ok"] and c23.get("ok") is True
+if cluster_mode:
+    proof = json.load(open(f"{out}/cluster-final-validation.json"))
+    verdict["cluster_proof"] = proof
+    verdict["ok"] = verdict["ok"] and proof.get("ok") is True
+    if lease_revocation_mode:
+        lease_revocation = json.load(open(f"{out}/cluster-lease-revocation-validation.json"))
+        after_revocation = json.load(open(f"{out}/fixture-state-after-revocation.json"))
+        fixture_unchanged = (after_revocation["clicks"] == after["clicks"]
+                             and after_revocation["text"] == after["text"])
+        verdict["lease_revocation"] = lease_revocation
+        verdict["revocation_subcase_used_no_desktop_actions"] = fixture_unchanged
+        verdict["ok"] = verdict["ok"] and lease_revocation.get("ok") is True and fixture_unchanged
 json.dump(verdict, open(f"{out}/verdict.json", "w"), indent=2, sort_keys=True)
-# Typed text is never kept, even synthetic: replace it with its length and
-# digest once the verdict has compared it.
-import hashlib
-typed = after["text"]
-after["text"] = f"<redacted: {len(typed)} chars, sha256 {hashlib.sha256(typed.encode()).hexdigest()}>"
+states_to_redact = [first_state, after] if cluster_mode else [after]
+if cluster_mode and lease_revocation_mode:
+    states_to_redact.append(after_revocation)
+for state in states_to_redact:
+    typed = state["text"]
+    state["text"] = f"<redacted: {len(typed)} chars, sha256 {hashlib.sha256(typed.encode()).hexdigest()}>"
+if cluster_mode:
+    json.dump(first_state, open(f"{out}/fixture-state-after-first.json", "w"), sort_keys=True)
 json.dump(after, open(f"{out}/fixture-state-after.json", "w"), sort_keys=True)
+if cluster_mode and lease_revocation_mode:
+    json.dump(after_revocation, open(f"{out}/fixture-state-after-revocation.json", "w"), sort_keys=True)
 print("m5-cua-demo verdict: " + json.dumps(verdict, sort_keys=True))
 sys.exit(0 if verdict["ok"] else 1)
 EOF

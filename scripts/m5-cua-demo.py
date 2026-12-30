@@ -13,6 +13,8 @@ Subcommands:
   redis-clean HOST:PORT DB NAMESPACE
                                delete the demo namespace's keys
   consumer ...                 the demo consumer (see --help)
+  lease-revocation ...         no-input live M5-C05 cluster subcase
+  backend-witness ...          record a payload-free guest process identity
 """
 
 import argparse
@@ -243,11 +245,17 @@ def cmd_bounded(args):
         return 124
 
 
+CONSUMER_HOSTS = ("127.0.0.1", "localhost")
+
+
 class Consumer:
     def __init__(self, args):
         self.args = args
-        self.url = (f"https://127.0.0.1:{args.consumer_port}/v1/devices/{args.device}"
-                    f"/services/{args.service}/http/computer")
+        host = getattr(args, "consumer_host", CONSUMER_HOSTS[0])
+        if host not in CONSUMER_HOSTS:
+            raise ValueError("consumer host must be localhost or 127.0.0.1")
+        self.devices_url = f"https://{host}:{args.consumer_port}/v1/devices"
+        self.url = f"{self.devices_url}/{args.device}/services/{args.service}/http/computer"
         self.log = []
         self.lease_held = False
         # The bearer token goes in a 0600 header file, never on a command
@@ -279,7 +287,7 @@ class Consumer:
         proc = supervised(
             ["curl", "-sS", "--http2", "--max-time", "15", "--cacert", self.args.ca,
              "-H", f"@{self.header_file}", "-w", "\n%{http_code} %{http_version}",
-             f"https://127.0.0.1:{self.args.consumer_port}/v1/devices"],
+             self.devices_url],
             capture_output=True, timeout=20,
         )
         data, _, trailer = proc.stdout.rpartition("\n")
@@ -337,6 +345,223 @@ class Consumer:
 
 def cmd_consumer(args) -> int:
     return cmd_consumer_flow(args, consumer_flow)
+
+
+def write_json_new(path: Path, payload: dict) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.write("\n")
+
+
+def consumer_for_token(args, token_file: str) -> Consumer:
+    other = argparse.Namespace(**vars(args))
+    other.token_file = token_file
+    with open(token_file) as handle:
+        other.token = handle.read().strip()
+    return Consumer(other)
+
+
+def cmd_lease_revocation(args) -> int:
+    if re.fullmatch(r"[0-9a-f]{12}", args.run_id) is None:
+        raise ValueError("M5-C05 run id must be 12 lowercase hexadecimal characters")
+    request_path = Path(args.request_path)
+    signal_path = Path(args.signal_path)
+    proof_path = Path(args.out)
+    if any(path.exists() for path in (request_path, signal_path, proof_path)):
+        raise ValueError("refusing to reuse an M5-C05 revocation proof path")
+
+    started = time.monotonic()
+    holder = None
+    competitor = None
+    competitor_lease_acquired = False
+    operation_order = []
+    try:
+        holder = consumer_for_token(args, args.holder_token_file)
+        competitor = consumer_for_token(args, args.competitor_token_file)
+        held = holder.call("acquire_input_lease")
+        operation_order.append("holder.acquire_input_lease")
+        held_result = held.get("result") or {}
+        lease_id = held_result.get("lease")
+        target = held_result.get("target")
+        if (held.get("outcome") != "answered_locally" or held_result.get("held") is not True
+                or not isinstance(lease_id, str) or not lease_id
+                or not isinstance(target, str) or not target):
+            raise ValueError("fresh M5-C05 holder did not acquire the desktop lease")
+
+        blocked = competitor.call("acquire_input_lease")
+        operation_order.append("competitor.acquire_input_lease")
+        blocked_result = blocked.get("result")
+        competitor_refused = (
+            blocked.get("outcome") == "not_dispatched"
+            and (blocked.get("error") or {}).get("code") == "lease_held_by_another_session"
+            and blocked_result is None
+            and competitor.log[-1].get("http_status") == "200"
+            and competitor.log[-1].get("http_version") == "2"
+        )
+        if not competitor_refused:
+            raise ValueError("authorized M5-C05 competitor was not refused by the live lease")
+
+        lease_hash = hashlib.sha256(lease_id.encode()).hexdigest()
+        target_hash = hashlib.sha256(target.encode()).hexdigest()
+        write_json_new(request_path, {
+            "schema": "agentuplink.m5-cua-cluster-lease-revocation-request.v1",
+            "run_id": args.run_id,
+            "holder_acquired": True,
+            "competitor_refused_before_revoke": True,
+            "holder_lease_sha256": lease_hash,
+            "target_sha256": target_hash,
+        })
+
+        signal_deadline = time.monotonic() + args.signal_timeout
+        signal = None
+        while time.monotonic() < signal_deadline:
+            if signal_path.is_file():
+                with signal_path.open() as handle:
+                    signal = json.load(handle)
+                break
+            time.sleep(0.025)
+        if signal is None:
+            raise TimeoutError("M5-C05 relay did not publish a bounded principal-end signal proof")
+        if (signal.get("schema") != "agentuplink.m5-cua-cluster-lease-revocation-signal.v1"
+                or signal.get("run_id") != args.run_id
+                or signal.get("holder_lease_sha256") != lease_hash
+                or signal.get("target_sha256") != target_hash):
+            raise ValueError("M5-C05 relay signal does not bind to this held lease")
+
+        holder_after_revoke = holder.call("acquire_input_lease")
+        operation_order.append("holder.acquire_input_lease")
+        holder_error = holder_after_revoke.get("error") or {}
+        holder_refused = (
+            holder.log[-1].get("http_version") == "2"
+            and holder.log[-1].get("http_status") in ("403", "404")
+            and holder_after_revoke.get("execution") == "not_dispatched"
+            and ((holder.log[-1].get("http_status") == "403" and holder_error.get("code") == "FORBIDDEN")
+                 or (holder.log[-1].get("http_status") == "404"
+                     and holder_error.get("code") in ("DEVICE_NOT_FOUND", "SERVICE_NOT_FOUND")))
+            and "result" not in holder_after_revoke
+        )
+        if not holder_refused:
+            raise ValueError("revoked M5-C05 holder was not refused by the relay")
+
+        replacement = competitor.call("acquire_input_lease")
+        operation_order.append("competitor.acquire_input_lease")
+        replacement_result = replacement.get("result") or {}
+        replacement_lease = replacement_result.get("lease")
+        replacement_target = replacement_result.get("target")
+        competitor_lease_acquired = competitor.lease_held
+        replacement_answered = (
+            replacement.log[-1].get("http_status") == "200"
+            and replacement.log[-1].get("http_version") == "2"
+            and replacement.get("outcome") == "answered_locally"
+            and replacement_result.get("held") is True
+            and isinstance(replacement_lease, str) and bool(replacement_lease)
+            and isinstance(replacement_target, str) and bool(replacement_target)
+        )
+        if not replacement_answered:
+            raise ValueError("authorized M5-C05 competitor could not acquire after principal end")
+        replacement_lease_hash = hashlib.sha256(replacement_lease.encode()).hexdigest()
+        replacement_target_hash = hashlib.sha256(replacement_target.encode()).hexdigest()
+        same_target = replacement_target_hash == target_hash
+        distinct_lease = replacement_lease_hash != lease_hash
+        if not same_target or not distinct_lease:
+            raise ValueError("M5-C05 replacement lease did not identify the same target and a new lease")
+
+        released = competitor.call("release_input_lease")
+        operation_order.append("competitor.release_input_lease")
+        released_result = released.get("result") or {}
+        competitor_released = (
+            released.log[-1].get("http_status") == "200"
+            and released.log[-1].get("http_version") == "2"
+            and released.get("outcome") == "answered_locally"
+            and released_result.get("held") is False
+            and hashlib.sha256(str(released_result.get("target", "")).encode()).hexdigest() == target_hash
+        )
+        if not competitor_released:
+            raise ValueError("M5-C05 replacement caller did not release the same target lease")
+        competitor_lease_acquired = False
+
+        elapsed_ms = int((time.monotonic() - started) * 1000)
+        if elapsed_ms >= args.lease_idle_expiry_ms or elapsed_ms > args.max_elapsed_ms:
+            raise TimeoutError("M5-C05 lease transfer did not finish inside its bound and idle expiry")
+        operations = [call.get("operation") for client in (holder, competitor) for call in client.log]
+        desktop_action_count = sum(
+            operation not in ("acquire_input_lease", "release_input_lease")
+            for operation in operations
+        )
+        write_json_new(proof_path, {
+            "schema": "agentuplink.m5-cua-cluster-lease-revocation-consumer.v1",
+            "run_id": args.run_id,
+            "observed_at_ms": int(time.time() * 1000),
+            "holder_acquired": True,
+            "competitor_refused_before_revoke": True,
+            "former_holder_refused_by_relay": True,
+            "holder_refusal_status": holder.log[-1].get("http_status"),
+            "holder_refusal_code": holder_error.get("code"),
+            "holder_refusal_execution": holder_after_revoke.get("execution"),
+            "holder_release_attempted": any(
+                call.get("operation") == "release_input_lease" for call in holder.log
+            ),
+            "competitor_acquired_after_revoke": replacement_answered,
+            "competitor_released": True,
+            "same_target": same_target,
+            "distinct_lease": distinct_lease,
+            "operation_order": operation_order,
+            "desktop_action_count": desktop_action_count,
+            "holder_lease_sha256": lease_hash,
+            "replacement_lease_sha256": replacement_lease_hash,
+            "target_sha256": target_hash,
+            "replacement_target_sha256": replacement_target_hash,
+            "elapsed_ms": elapsed_ms,
+            "lease_idle_expiry_ms": args.lease_idle_expiry_ms,
+            "max_elapsed_ms": args.max_elapsed_ms,
+        })
+        print(json.dumps({"ok": True, "elapsed_ms": elapsed_ms,
+                          "holder_refusal_status": holder.log[-1].get("http_status"),
+                          "competitor_released": competitor_released}, sort_keys=True))
+        return 0
+    finally:
+        # The revoked holder never sends release. That lease must be freed by
+        # the device's principal-end control, not by this process's cleanup.
+        if holder is not None:
+            holder.lease_held = False
+            try:
+                os.unlink(holder.header_file)
+            except FileNotFoundError:
+                pass
+        if competitor is not None:
+            if competitor_lease_acquired:
+                try:
+                    competitor.call("release_input_lease")
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            try:
+                os.unlink(competitor.header_file)
+            except FileNotFoundError:
+                pass
+
+
+def cmd_backend_witness(args) -> int:
+    if re.fullmatch(r"[0-9a-f]{12}", args.run_id) is None:
+        raise ValueError("backend witness run id must be 12 lowercase hexadecimal characters")
+    identity = json.load(sys.stdin)
+    endpoint_hash = identity.get("endpoint_sha256")
+    pid = identity.get("pid")
+    start_ticks = identity.get("start_ticks")
+    if (not isinstance(endpoint_hash, str) or re.fullmatch(r"[0-9a-f]{64}", endpoint_hash) is None
+            or type(pid) is not int or pid <= 0 or type(start_ticks) is not int or start_ticks < 0):
+        raise ValueError("guest backend process identity is malformed")
+    write_json_new(Path(args.out), {
+        "schema": "agentuplink.m5-cua-cluster-backend-witness.v1",
+        "run_id": args.run_id,
+        "observed_at_ms": int(time.time() * 1000),
+        "endpoint_sha256": endpoint_hash,
+        "pid": pid,
+        "start_ticks": start_ticks,
+    })
+    return 0
 
 
 def cmd_c23_recovery(args) -> int:
@@ -796,12 +1021,27 @@ def main() -> int:
     p = sub.add_parser("consumer")
     for name in ("--consumer-port", "--device", "--service", "--ca", "--token-file", "--state", "--out", "--text"):
         p.add_argument(name, required=True)
+    p.add_argument("--consumer-host", choices=CONSUMER_HOSTS, default=CONSUMER_HOSTS[0])
     p.add_argument("--reset-entry", action="store_true")
     p.add_argument("--controller-tokens", nargs=2, metavar=("PEER_FILE", "UNGRANTED_FILE"))
     p.set_defaults(fn=cmd_consumer)
+    p = sub.add_parser("lease-revocation")
+    for name in ("--consumer-port", "--device", "--service", "--ca", "--holder-token-file",
+                 "--competitor-token-file", "--request-path", "--signal-path", "--out", "--run-id"):
+        p.add_argument(name, required=True)
+    p.add_argument("--consumer-host", choices=CONSUMER_HOSTS, default=CONSUMER_HOSTS[0])
+    p.add_argument("--signal-timeout", type=float, default=15)
+    p.add_argument("--max-elapsed-ms", type=int, default=30_000)
+    p.add_argument("--lease-idle-expiry-ms", type=int, default=300_000)
+    p.set_defaults(fn=cmd_lease_revocation)
+    p = sub.add_parser("backend-witness")
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--out", required=True)
+    p.set_defaults(fn=cmd_backend_witness)
     p = sub.add_parser("m5-c23-recovery")
     for name in ("--consumer-port", "--device", "--service", "--ca", "--token-file", "--state", "--out"):
         p.add_argument(name, required=True)
+    p.add_argument("--consumer-host", choices=CONSUMER_HOSTS, default=CONSUMER_HOSTS[0])
     p.add_argument("--nonce", required=True)
     p.add_argument("--ready-file", required=True)
     p.add_argument("--go-file", required=True)

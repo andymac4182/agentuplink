@@ -164,6 +164,16 @@ contents of the text field and exactly one button click. Both checks
 run in the same disposable guest. The service grant covers the entire
 export, so this does not establish separate read and input permissions.
 
+### Run through a non-owner relay and rotation
+
+[`scripts/m5-cua-cluster.sh`](../../scripts/m5-cua-cluster.sh) is an opt-in
+Linux lane that runs this consumer twice through relay-b while the device is
+owned by relay-a. It requires the production cluster fixture binary and proves
+the forwarded exchange, committed same-session rotation, both controller
+refusals, the five markers, and exactly one application click per run. See the
+[cluster CUA procedure](cua-cluster.md) for setup and evidence details. The
+single-relay command above remains the default.
+
 ### Exercise backend replacement in the guest
 
 Set `M5_C23_RECOVERY=1` on the demo command above to add the recovery
@@ -357,10 +367,11 @@ A missing warning from an older device gives no such assurance either.
 
 ## What is not covered
 
-- **macOS and Windows through the relay** (M5-03). The separate macOS
-  probes measured permission-denied guests. Testing granted access still
-  requires a person to approve Screen Recording and Accessibility inside
-  a disposable guest (M5-C31). Windows needs an interactive desktop.
+- **macOS and Windows through the relay** (M5-03). The opt-in cluster lane
+  covers a Linux guest only. The separate macOS probes measured
+  permission-denied guests; testing granted access still requires a person to
+  approve Screen Recording and Accessibility inside a disposable guest
+  (M5-C31). Windows needs an interactive desktop.
 - **A non-identity display scale through the relay** (M5-C19). The Linux
   guest runs at 1x. The 2x evidence comes from the synthetic fixture and
   dimension measurements on a macOS guest without permissions (M5-C33).

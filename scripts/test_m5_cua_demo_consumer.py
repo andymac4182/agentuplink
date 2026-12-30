@@ -360,6 +360,32 @@ class ConsumerControls(unittest.TestCase):
             finally:
                 Path(consumer.header_file).unlink()
 
+    def test_loopback_consumer_uses_one_host_for_both_routes(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = SimpleNamespace(consumer_port=18443, device="synthetic", service="synthetic",
+                                   token="synthetic", token_file=str(Path(root) / "token"), ca="ca")
+            for host in ("127.0.0.1", "localhost"):
+                with self.subTest(host=host):
+                    if host == "localhost":
+                        args.consumer_host = host
+                    consumer = demo.Consumer(args)
+                    try:
+                        devices = f"https://{host}:18443/v1/devices"
+                        self.assertEqual(consumer.url, devices + "/synthetic/services/synthetic/http/computer")
+                        answer = SimpleNamespace(stdout="[]\n200 2", returncode=0)
+                        with patch.object(demo, "supervised", return_value=answer) as request:
+                            self.assertTrue(consumer.authenticated_without_devices())
+                        self.assertEqual(request.call_args.args[0][-1], devices)
+                    finally:
+                        Path(consumer.header_file).unlink()
+
+    def test_reject_non_loopback_host_before_creating_header(self):
+        with patch.object(tempfile, "mkstemp") as create:
+            for host in ("remote.invalid", "", None):
+                with self.subTest(host=host), self.assertRaisesRegex(ValueError, "consumer host"):
+                    demo.Consumer(SimpleNamespace(consumer_host=host))
+            create.assert_not_called()
+
     def test_constructor_failure_removes_header(self):
         with tempfile.TemporaryDirectory() as root:
             args = SimpleNamespace(consumer_port=18443, device="synthetic", service="synthetic",
