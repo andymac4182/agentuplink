@@ -6469,6 +6469,7 @@ async fn start_relay(
         redis_url_path: None,
         redis_url: harness.redis.redis_url().to_owned(),
         redis_namespace: harness.redis.namespace().to_owned(),
+        redis_cluster: None,
         redis_tls_root_ca_path: None,
         redis_tls_client_cert_path: None,
         redis_tls_client_key_path: None,

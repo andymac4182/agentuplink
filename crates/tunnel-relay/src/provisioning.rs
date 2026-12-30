@@ -1125,15 +1125,26 @@ pub(crate) fn tls_material(config: &ServeConfig) -> RedisTlsMaterialPaths {
     }
 }
 
+fn catalog_scope(config: &ServeConfig) -> String {
+    match &config.redis_cluster {
+        Some(cluster) => format!(
+            "namespace {} partition {}",
+            config.redis_namespace, cluster.partition
+        ),
+        None => format!("namespace {}", config.redis_namespace),
+    }
+}
+
 /// `tunnel-relay activate-first-incarnation --config PATH`.  Returns the line
 /// to print.
 pub async fn activate_first_incarnation(config_path: &Path) -> Result<String, Box<dyn Error>> {
     let config = load_config(config_path)?;
-    let catalog: RedisCatalog = redis_connection::connect_for_first_activation(
+    let catalog: RedisCatalog = redis_connection::connect_for_first_activation_profile(
         &config.redis_endpoint().map_err(ProvisioningError::from)?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &tls_material(&config),
+        config.redis_cluster.as_ref(),
     )
     .await
     .map_err(ProvisioningError::from)?;
@@ -1143,8 +1154,9 @@ pub async fn activate_first_incarnation(config_path: &Path) -> Result<String, Bo
         .map_err(ProvisioningError::from)?;
     crate::startup::end_restart_witness(&config);
     Ok(format!(
-        "Activated deployment incarnation {} as the first incarnation of namespace {}.",
-        config.deployment_incarnation, config.redis_namespace
+        "Activated deployment incarnation {} as the first incarnation of {}.",
+        config.deployment_incarnation,
+        catalog_scope(&config)
     ))
 }
 
@@ -1198,6 +1210,12 @@ pub async fn rebind_redis_run(args: &[OsString]) -> Result<String, Box<dyn Error
     if config.cluster.is_some() {
         return Err(ProvisioningError::Usage(
             "rebind-redis-run is for a single relay; a [cluster] deployment recovers Redis with the recovery workflow",
+        )
+        .into());
+    }
+    if config.redis_cluster.is_some() {
+        return Err(ProvisioningError::Usage(
+            "rebind-redis-run is unavailable with [redis_cluster]; use the explicit recovery workflow",
         )
         .into());
     }
@@ -1288,30 +1306,43 @@ pub async fn provision_catalog(args: &[OsString]) -> Result<String, Box<dyn Erro
         plan_provisioning_for_config(&arguments.records, &config, &device_ca_pem, Utc::now())?;
     if arguments.dry_run {
         return Ok(format!(
-            "Provisioning records are valid for namespace {}: {}. \
+            "Provisioning records are valid for {}: {}. \
              This dry run contacted no Redis authority and wrote nothing.",
-            config.redis_namespace,
+            catalog_scope(&config),
             plan.summary()
         ));
     }
     // The same connection `serve` makes, including its active-incarnation
     // and Redis-run fence: records are only written where a relay can start.
-    let catalog = redis_connection::connect(
-        &config.redis_endpoint().map_err(ProvisioningError::from)?,
-        &config.redis_namespace,
-        &config.deployment_incarnation,
-        &tls_material(&config),
-    )
-    .await
-    .map_err(ProvisioningError::from)?;
+    let endpoint = config.redis_endpoint().map_err(ProvisioningError::from)?;
+    let catalog = if let Some(cluster) = &config.redis_cluster {
+        redis_connection::connect_cluster_profile_staged(
+            &endpoint,
+            &config.redis_namespace,
+            &config.deployment_incarnation,
+            &tls_material(&config),
+            cluster,
+        )
+        .await
+        .map_err(ProvisioningError::from)?
+    } else {
+        redis_connection::connect(
+            &endpoint,
+            &config.redis_namespace,
+            &config.deployment_incarnation,
+            &tls_material(&config),
+        )
+        .await
+        .map_err(ProvisioningError::from)?
+    };
     catalog
         .provision_initial_catalog(&plan.records)
         .await
         .map_err(ProvisioningError::from)?;
     crate::startup::end_restart_witness(&config);
     Ok(format!(
-        "Provisioned namespace {} for deployment incarnation {}: {}.",
-        config.redis_namespace,
+        "Provisioned {} for deployment incarnation {}: {}.",
+        catalog_scope(&config),
         config.deployment_incarnation,
         plan.summary()
     ))

@@ -9,7 +9,7 @@ mod descriptors;
 
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tunnel_catalog::validate_redis_namespace;
+use tunnel_catalog::{RedisClusterConfig, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 use tunnel_protocol::{
     HttpWindow,
@@ -206,6 +206,10 @@ pub struct ServeConfig {
     #[serde(default)]
     pub redis_url_path: Option<PathBuf>,
     pub redis_namespace: String,
+    /// Explicitly select one operator-provisioned Redis Cluster catalog
+    /// partition. Absent, the existing standalone Redis profile is used.
+    #[serde(default)]
+    pub redis_cluster: Option<RedisClusterConfig>,
     #[serde(default)]
     pub redis_tls_root_ca_path: Option<PathBuf>,
     #[serde(default)]
@@ -793,6 +797,20 @@ impl std::fmt::Debug for ServeConfig {
             .field("embedded", &self.embedded.is_some())
             .field("cluster", &self.cluster.is_some())
             .field("has_redis_url_path", &self.redis_url_path.is_some())
+            .field(
+                "redis_cluster_partition",
+                &self
+                    .redis_cluster
+                    .as_ref()
+                    .map(|profile| &profile.partition),
+            )
+            .field(
+                "redis_cluster_allowed_host_count",
+                &self
+                    .redis_cluster
+                    .as_ref()
+                    .map(|profile| profile.allowed_hosts.len()),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -1139,6 +1157,34 @@ impl ServeConfig {
                 "redis_namespace must contain 1..=96 ASCII letters, digits, dots, hyphens, or underscores",
             )
         })?;
+        if let Some(redis_cluster) = &self.redis_cluster {
+            redis_cluster
+                .validate()
+                .map_err(|_| ConfigError::Invalid("invalid [redis_cluster] profile"))?;
+            if self.redis_restart_continuity_seconds.is_some()
+                || self.redis_restart_witness_path.is_some()
+            {
+                return Err(ConfigError::Invalid(
+                    "[redis_cluster] cannot use single-run Redis restart continuity or rebind shortcuts",
+                ));
+            }
+            #[cfg(feature = "public")]
+            if self.public.is_some() {
+                return Err(ConfigError::Invalid(
+                    "[redis_cluster] cannot be combined with [public]; the public address store does not use the catalog partition",
+                ));
+            }
+            if self.redis_url_path.is_none() {
+                validate_redis_cluster_endpoint(&self.redis_url, redis_cluster)?;
+            }
+            if let Some(url) = self
+                .recovery
+                .as_ref()
+                .and_then(|recovery| recovery.redis_url.as_deref())
+            {
+                validate_redis_cluster_endpoint(url, redis_cluster)?;
+            }
+        }
         if uses_oidc {
             self.oidc_jwks_path
                 .resolve()
@@ -1913,6 +1959,35 @@ fn validate_redis_endpoint(endpoint: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+/// A Redis Cluster serve profile pins one verified configuration endpoint on
+/// database 0. Its node routing is derived only from this endpoint and the
+/// operator's `allowed_hosts` list; passwords and node addresses never enter
+/// client-controlled request routing.
+fn validate_redis_cluster_endpoint(
+    endpoint: &str,
+    cluster: &RedisClusterConfig,
+) -> Result<(), ConfigError> {
+    let invalid = || {
+        ConfigError::Invalid(
+            "[redis_cluster] requires an allow-listed rediss:// endpoint on database 0",
+        )
+    };
+    let parsed = url::Url::parse(endpoint).map_err(|_| invalid())?;
+    let host = parsed.host_str().ok_or_else(invalid)?;
+    if parsed.scheme() != "rediss"
+        || !matches!(parsed.path(), "" | "/" | "/0")
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !cluster
+            .allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub enum ConfigError {
     Toml(TomlErrorSummary),
@@ -2101,6 +2176,53 @@ consumer_tls_private_key = "consumer-key.pem"
                 .unwrap_err()
                 .to_string()
                 .contains("synthetic-private-value")
+        );
+    }
+
+    fn redis_cluster_toml() -> String {
+        format!(
+            "{}\n[redis_cluster]\npartition = \"east\"\nallowed_hosts = [\"redis.example.test\"]\n",
+            valid_toml()
+        )
+    }
+
+    #[test]
+    fn redis_cluster_is_an_explicit_fixed_database_zero_profile() {
+        assert!(
+            ServeConfig::parse(valid_toml())
+                .expect("standalone profile")
+                .redis_cluster
+                .is_none()
+        );
+
+        let cluster =
+            ServeConfig::parse(&redis_cluster_toml()).expect("allow-listed Redis Cluster profile");
+        let profile = cluster.redis_cluster.expect("explicit cluster profile");
+        assert_eq!(profile.partition, "east");
+        assert_eq!(profile.allowed_hosts, ["redis.example.test"]);
+
+        let nonzero_database = redis_cluster_toml().replace("6379/0", "6379/1");
+        assert!(ServeConfig::parse(&nonzero_database).is_err());
+
+        let unlisted_endpoint =
+            redis_cluster_toml().replace("redis.example.test\"]", "other.example.test\"]");
+        assert!(ServeConfig::parse(&unlisted_endpoint).is_err());
+
+        let unknown_field = format!("{}unknown = true\n", redis_cluster_toml());
+        assert!(ServeConfig::parse(&unknown_field).is_err());
+    }
+
+    #[test]
+    fn redis_cluster_refuses_single_run_restart_continuity() {
+        let config = format!(
+            "redis_restart_continuity_seconds = 10\n{}",
+            redis_cluster_toml()
+        );
+        let error = ServeConfig::parse(&config).expect_err("continuity is unsafe for cluster");
+        assert!(
+            error
+                .to_string()
+                .contains("single-run Redis restart continuity")
         );
     }
 

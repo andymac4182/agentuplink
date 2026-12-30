@@ -63,6 +63,14 @@ drop_request_headers = ["x-forwarded-for", "x-forwarded-proto", "x-request-id", 
 
 `[embedded]` requires `[cluster]`, refuses `device_tls_cert_chain`, `device_tls_private_key`, the `consumer_tls_*` paths and `metrics_bind` (an embedded relay opens no listener; see [Metrics](#metrics)), and `tunnel-relay serve` refuses a file that has it. `tunnel-relay check-serve-config` and `tunnel-relay initialize` accept it. `relay_hostnames` comes from configuration and never from a request's `Host` header.
 
+An optional `[redis_cluster]` selects the same fixed catalog partition as
+`serve` (see [Redis Cluster catalog partitions](redis-cluster.md)). The stock
+`startup::start_embedded_with_credentials` path opens that profile from the
+configuration. An embedder that supplies its own `SharedCatalog` to
+`ServeConfig::start_embedded_with_peer` must open that catalog with
+`startup::open_catalog` using the same configuration; the lower-level start
+method does not choose or verify a Redis connection for the caller.
+
 ### Headers your infrastructure adds
 
 An `http-forward` route (MCP, ACP, `computer-v1`) refuses a request that carries a header its profile does not list: `400` with `{"error":{"code":"HTTP_INVALID_HEAD","execution":"not_dispatched","header":"<name>"}}`, naming the first such header ([http-forwarding.md](http-forwarding.md), [mcp.md](mcp.md)). That is deliberate: nothing unlisted reaches a device, and a forwarded-identity header (`x-forwarded-*`, `forwarded`, `via`) can never be made to. Behind a load balancer every request has such headers, so **without configuration every MCP or ACP request through an embedded relay is refused that way**.

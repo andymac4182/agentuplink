@@ -6,6 +6,11 @@ loaded at `serve` startup through `tunnel_relay::redis_connection::connect`;
 the relay does not put PEM bytes, private keys, or credentials in Redis or
 TOML.
 
+The default profile below is a standalone Redis primary. For Redis Cluster or
+cluster-mode-enabled Valkey, use the explicit `[redis_cluster]` partition
+profile in [redis-cluster.md](redis-cluster.md); it still requires verified
+TLS and database 0.
+
 A self-hosted catalog can use a dedicated CA and a relay client identity.
 
 ```toml

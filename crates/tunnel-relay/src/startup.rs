@@ -291,11 +291,12 @@ pub use jwks::{oidc_verifier, parse_jwks};
 /// # Errors
 /// [`RedisConnectionError`] for every connection and provisioning refusal.
 pub async fn open_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupError> {
-    let catalog = redis_connection::connect(
+    let catalog = redis_connection::connect_profile(
         &config.redis_endpoint()?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &tls_material(config),
+        config.redis_cluster.as_ref(),
     )
     .await?;
     if let Err(error) = catalog.ensure_provisioned().await {
@@ -322,6 +323,11 @@ pub async fn open_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupE
 /// As [`open_catalog`]; a Redis that is refused has the class `run_changed`,
 /// `continuity`, `persistence` or `unbound`.
 pub async fn open_serving_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupError> {
+    // Redis Cluster mode is partition-bound and never adopts another Redis
+    // run through the single-relay continuity shortcut.
+    if config.redis_cluster.is_some() {
+        return open_catalog(config).await;
+    }
     let refused = match open_catalog(config).await {
         Err(error) => error,
         opened => return opened,

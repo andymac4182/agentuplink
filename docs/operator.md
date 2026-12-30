@@ -863,6 +863,14 @@ enabled behind the same password, the same file replayed to 69 keys. No least-pr
 tested; the Redis durability settings the design needs are in
 [cluster.md](cluster.md#redis-durability-backup-and-recovery).
 
+The standalone endpoint rule above is the default. An explicit `[redis_cluster]`
+table selects one fixed hash-slot partition for the relay or embedded profile;
+it requires `rediss://`, database 0, and an operator allow-list of the
+configuration endpoint and topology hosts. It is not a client routing setting
+and it cannot use the single-run restart-continuity shortcut. See
+[Redis Cluster catalog partitions](redis-cluster.md) for provisioning, safe
+migration, recovery and rollback.
+
 When `serve`, `activate-first-incarnation`, `provision-catalog`,
 `recovery-observe` or `recover` cannot open Redis, the error names where and
 how it failed, in fixed words only (M6-C72): `Redis catalog connection failed;
@@ -1120,9 +1128,11 @@ leave a namespace partly provisioned; one left partly written by an earlier
 ## 3. Deployment
 
 Redis is the only coordination store. There is no second store and no local
-catalog. One Redis primary serves every relay; use its managed primary DNS name
-with cluster mode off, not a cluster-mode/read-only/failover endpoint; there is
-no automatic failover.
+catalog. The standalone profile uses one managed primary with cluster mode
+off. The explicit Redis Cluster profile uses one operator-selected partition
+per profile. Neither profile turns asynchronous Redis replication into a
+consensus or automatic continuity proof; uncertain authority requires the
+documented recovery workflow.
 
 For end-user deployments, keep Redis, `tunnel-relay`, `tunnel-authority` and
 any public Node/HTTP server on controlled server hosts. Install

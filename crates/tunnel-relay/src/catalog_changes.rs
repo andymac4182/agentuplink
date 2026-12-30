@@ -779,10 +779,20 @@ pub fn plan_set_grant(
 
 fn dry_run_line(config: &ServeConfig, command: &str, summary: &str) -> String {
     format!(
-        "Catalog change is valid for namespace {}: {command} {summary}. \
+        "Catalog change is valid for {}: {command} {summary}. \
          This dry run contacted no Redis authority and wrote nothing.",
-        config.redis_namespace
+        catalog_scope(config)
     )
+}
+
+fn catalog_scope(config: &ServeConfig) -> String {
+    match &config.redis_cluster {
+        Some(cluster) => format!(
+            "namespace {} partition {}",
+            config.redis_namespace, cluster.partition
+        ),
+        None => format!("namespace {}", config.redis_namespace),
+    }
 }
 
 fn served_profiles(config: &ServeConfig) -> &[String] {
@@ -795,13 +805,23 @@ fn served_profiles(config: &ServeConfig) -> &[String] {
 /// The connection `serve` makes, including its active-incarnation and
 /// Redis-run fence: a change is only written where a relay is serving.
 async fn connect(config: &ServeConfig) -> Result<ChangingCatalog, ProvisioningError> {
-    let catalog = redis_connection::connect(
+    let catalog = redis_connection::connect_profile(
         &config.redis_endpoint()?,
         &config.redis_namespace,
         &config.deployment_incarnation,
         &tls_material(config),
+        config.redis_cluster.as_ref(),
     )
     .await?;
+    if config.redis_cluster.is_some() {
+        // Cluster construction is staged so first activation and recovery can
+        // configure the same partition without adopting it. Ordinary writers
+        // check its active, provisioned authority before changing records.
+        catalog
+            .ensure_provisioned()
+            .await
+            .map_err(ProvisioningError::from)?;
+    }
     ChangingCatalog::new(catalog, config)
         .map_err(|error| ProvisioningError::Records(error.to_string()))
 }
@@ -869,8 +889,8 @@ pub async fn rebuild_exit_node_group_index(args: &[OsString]) -> Result<String, 
         .await
         .map_err(|error| refused("rebuild-exit-node-group-index", "group index", error))?;
     Ok(format!(
-        "Rebuilt {count} exit group memberships in namespace {}.",
-        config.redis_namespace
+        "Rebuilt {count} exit group memberships in {}.",
+        catalog_scope(&config)
     ))
 }
 
@@ -887,8 +907,8 @@ pub async fn recheck_devices(args: &[OsString]) -> Result<String, Box<dyn Error>
     let checked = connect(&config).await?.recheck_devices().await;
     checked.map_err(|error| refused("recheck-devices", "devices", error))?;
     Ok(format!(
-        "Every relay checks its connected devices of namespace {} now.",
-        config.redis_namespace
+        "Every relay checks its connected devices in {} now.",
+        catalog_scope(&config)
     ))
 }
 
@@ -907,8 +927,8 @@ pub async fn add_user(args: &[OsString]) -> Result<String, Box<dyn Error>> {
         .await
         .map_err(|error| refused("add-user", &format!("user {}", plan.user.user_id), error))?;
     Ok(format!(
-        "Added to namespace {}: {}.",
-        config.redis_namespace,
+        "Added to {}: {}.",
+        catalog_scope(&config),
         plan.summary()
     ))
 }
@@ -936,8 +956,8 @@ pub async fn add_device(args: &[OsString]) -> Result<String, Box<dyn Error>> {
             )
         })?;
     Ok(format!(
-        "Added to namespace {}: {}.",
-        config.redis_namespace,
+        "Added to {}: {}.",
+        catalog_scope(&config),
         plan.summary()
     ))
 }
@@ -968,8 +988,8 @@ pub async fn add_credential(args: &[OsString]) -> Result<String, Box<dyn Error>>
         .await
         .map_err(|error| credential_write_error(&plan, error))?;
     Ok(format!(
-        "Added credential in namespace {}: {}.",
-        config.redis_namespace,
+        "Added credential in {}: {}.",
+        catalog_scope(&config),
         plan.summary()
     ))
 }
@@ -992,8 +1012,8 @@ pub async fn add_service(args: &[OsString]) -> Result<String, Box<dyn Error>> {
         )
     })?;
     Ok(format!(
-        "Added to namespace {}: {}.",
-        config.redis_namespace,
+        "Added to {}: {}.",
+        catalog_scope(&config),
         plan.summary()
     ))
 }
@@ -1080,13 +1100,13 @@ pub async fn set_grant(args: &[OsString]) -> Result<String, Box<dyn Error>> {
             other => refused("set-grant", &what, other),
         })?;
     Ok(format!(
-        "{} grant in namespace {}: {} revision={}.",
+        "{} grant in {}: {} revision={}.",
         if snapshot.revision == 1 {
             "Added"
         } else {
             "Replaced"
         },
-        config.redis_namespace,
+        catalog_scope(&config),
         plan.summary(),
         snapshot.revision
     ))
@@ -1167,9 +1187,9 @@ pub async fn set_body_zstd(args: &[OsString]) -> Result<String, Box<dyn Error>> 
         .await
         .map_err(|error| not_found("set-body-zstd", what(), error))?;
     Ok(format!(
-        "Changed service in namespace {}: {summary} version={version}. New requests follow it \
+        "Changed service in {}: {summary} version={version}. New requests follow it \
          now; a request already admitted keeps what it started with.",
-        config.redis_namespace
+        catalog_scope(&config)
     ))
 }
 
@@ -1207,9 +1227,9 @@ pub async fn revoke_grant(args: &[OsString]) -> Result<String, Box<dyn Error>> {
         .await
         .map_err(|error| not_found("revoke-grant", format!("grant ({summary})"), error))?;
     Ok(format!(
-        "Revoked grant in namespace {}: {summary} revision={revision}. New requests are \
+        "Revoked grant in {}: {summary} revision={revision}. New requests are \
          refused now; a stream already admitted ends within its 5 s authorization snapshot.",
-        config.redis_namespace
+        catalog_scope(&config)
     ))
 }
 
@@ -1229,10 +1249,10 @@ pub async fn revoke_device(args: &[OsString]) -> Result<String, Box<dyn Error>> 
         .await
         .map_err(|error| not_found("revoke-device", format!("device ({summary})"), error))?;
     Ok(format!(
-        "Revoked device in namespace {}: {summary} device_version={version}. Its credentials \
+        "Revoked device in {}: {summary} device_version={version}. Its credentials \
          and grants are revoked and its live session is closed at the relay's next \
          maintenance check.",
-        config.redis_namespace
+        catalog_scope(&config)
     ))
 }
 
@@ -1267,9 +1287,9 @@ pub async fn revoke_credential(args: &[OsString]) -> Result<String, Box<dyn Erro
             )
         })?;
     Ok(format!(
-        "Revoked credential in namespace {}: {summary} device_version={version}. A session \
+        "Revoked credential in {}: {summary} device_version={version}. A session \
          using it is closed at the relay's next maintenance check.",
-        config.redis_namespace
+        catalog_scope(&config)
     ))
 }
 

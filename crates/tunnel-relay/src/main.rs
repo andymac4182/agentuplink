@@ -651,12 +651,16 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
     if let Some(embedded) = &config.embedded {
         // An embedded relay has no listener of its own to name.
         println!(
-            "Relay embedded configuration is valid: relay_hostnames={} path_prefix={} drop_request_headers={} cluster=configured recovery={}. \
+            "Relay embedded configuration is valid: relay_hostnames={} path_prefix={} drop_request_headers={} cluster=configured redis_cluster={} recovery={}. \
              It is for a relay embedded in a host process; `serve` does not run it. \
              This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
             embedded.relay_hostnames.len(),
             embedded.path_prefix.as_deref().unwrap_or("/"),
             embedded.drop_request_headers.len(),
+            config.redis_cluster.as_ref().map_or_else(
+                || "absent".to_owned(),
+                |profile| { format!("partition={}", profile.partition) }
+            ),
             if config.recovery.is_some() {
                 "configured"
             } else {
@@ -687,7 +691,7 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
         }
     };
     println!(
-        "Relay serving configuration is valid: consumer_bind={} device_bind={} cluster={} recovery={}. \
+        "Relay serving configuration is valid: consumer_bind={} device_bind={} cluster={} redis_cluster={} recovery={}. \
          This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
         bind(config.consumer_bind),
         bind(config.device_bind),
@@ -696,6 +700,10 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
         } else {
             "absent"
         },
+        config.redis_cluster.as_ref().map_or_else(
+            || "absent".to_owned(),
+            |profile| { format!("partition={}", profile.partition) }
+        ),
         if config.recovery.is_some() {
             "configured"
         } else {
@@ -922,7 +930,8 @@ fn checked_recovery_config(config: &ServeConfig) -> Result<RecoveryWorkflowConfi
         recovery.fence_path.clone(),
         recovery.trusted_keys_path.clone(),
         redis_tls_material,
-    )?)
+    )?
+    .with_redis_cluster(config.redis_cluster.clone())?)
 }
 
 async fn recovery_initialize(args: &[OsString]) -> Result<(), Box<dyn Error>> {
@@ -941,8 +950,16 @@ async fn recovery_initialize(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     .await
     .map_err(|_| "recovery fence initialization task failed")??;
     println!(
-        "Initialized recovery approval fence for deployment {} namespace {}.",
-        workflow.deployment_id, workflow.redis_namespace
+        "Initialized recovery approval fence for deployment {} namespace {}{}.",
+        workflow.deployment_id,
+        workflow.redis_namespace,
+        workflow
+            .redis_cluster
+            .as_ref()
+            .map_or_else(String::new, |cluster| format!(
+                " partition {}",
+                cluster.partition
+            ))
     );
     Ok(())
 }

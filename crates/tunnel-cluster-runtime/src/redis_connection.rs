@@ -23,7 +23,7 @@ use std::{
 
 use tunnel_catalog::{
     CatalogConnectionError, CatalogConnectionFailure, CatalogConnectionLane,
-    CatalogConnectionStage, RedisCatalog, RedisTlsOptions,
+    CatalogConnectionStage, RedisCatalog, RedisClusterConfig, RedisTlsOptions,
 };
 
 /// Maximum size accepted for each Redis TLS PEM file.
@@ -420,6 +420,63 @@ pub async fn connect(
     .map_err(|error| map_catalog_connection_error(&error))
 }
 
+/// Connect one operator-selected Redis Cluster partition. The catalog
+/// connection is intentionally staged: this helper opens the partition and
+/// configures the owner-fencing incarnation, but the caller must still check
+/// the active authority or perform its explicit activation operation.
+pub async fn connect_cluster_profile_staged(
+    redis_url: &str,
+    namespace: &str,
+    deployment_incarnation: &str,
+    material: &RedisTlsMaterialPaths,
+    cluster: &RedisClusterConfig,
+) -> Result<RedisCatalog, RedisConnectionError> {
+    validate_redis_cluster_endpoint(redis_url, cluster)?;
+    if let Err(error) = cluster.validate() {
+        return Err(RedisConnectionError::CatalogConnectionFailed {
+            stage: RedisConnectionStage::AuthorityProfile,
+            lane: None,
+            failure: CatalogConnectionFailure::classify(&error),
+        });
+    }
+    let tls = material.load()?;
+    let mut catalog = RedisCatalog::connect_cluster_staged(redis_url, namespace, tls, cluster)
+        .await
+        .map_err(|error| map_catalog_connection_error(&error))?;
+    catalog
+        .configure_deployment_incarnation(deployment_incarnation)
+        .map_err(|error| RedisConnectionError::CatalogConnectionFailed {
+            stage: RedisConnectionStage::AuthorityProfile,
+            lane: None,
+            failure: CatalogConnectionFailure::classify(&error),
+        })?;
+    Ok(catalog)
+}
+
+/// Preserve standalone startup and select the cluster profile only when it
+/// is explicitly present in the operator's serve configuration.
+pub async fn connect_profile(
+    redis_url: &str,
+    namespace: &str,
+    deployment_incarnation: &str,
+    material: &RedisTlsMaterialPaths,
+    cluster: Option<&RedisClusterConfig>,
+) -> Result<RedisCatalog, RedisConnectionError> {
+    match cluster {
+        Some(cluster) => {
+            connect_cluster_profile_staged(
+                redis_url,
+                namespace,
+                deployment_incarnation,
+                material,
+                cluster,
+            )
+            .await
+        }
+        None => connect(redis_url, namespace, deployment_incarnation, material).await,
+    }
+}
+
 /// Connect the same Redis authority as [`connect`], with the same URL and TLS
 /// material rules, but **without** requiring an active deployment
 /// incarnation.
@@ -458,6 +515,140 @@ pub async fn connect_for_first_activation(
     )
     .await
     .map_err(|error| map_catalog_connection_error(&error))
+}
+
+/// `connect_for_first_activation` for the selected Redis Cluster partition.
+/// Like the standalone path, this does not activate the configured
+/// incarnation; the caller must invoke the explicit catalog activation.
+pub async fn connect_for_first_activation_profile(
+    redis_url: &str,
+    namespace: &str,
+    deployment_incarnation: &str,
+    material: &RedisTlsMaterialPaths,
+    cluster: Option<&RedisClusterConfig>,
+) -> Result<RedisCatalog, RedisConnectionError> {
+    match cluster {
+        Some(cluster) => {
+            connect_cluster_profile_staged(
+                redis_url,
+                namespace,
+                deployment_incarnation,
+                material,
+                cluster,
+            )
+            .await
+        }
+        None => {
+            connect_for_first_activation(redis_url, namespace, deployment_incarnation, material)
+                .await
+        }
+    }
+}
+
+/// Open the recovery observation/activation lane for the same fixed Redis
+/// Cluster partition selected by serve. Recovery remains an explicit
+/// operator action and never enables Redis-run continuity rebinding.
+pub async fn connect_for_recovery_profile(
+    redis_url: &str,
+    namespace: &str,
+    deployment_incarnation: &str,
+    material: &RedisTlsMaterialPaths,
+    cluster: Option<&RedisClusterConfig>,
+) -> Result<RedisCatalog, RedisConnectionError> {
+    match cluster {
+        Some(cluster) => {
+            connect_cluster_profile_staged(
+                redis_url,
+                namespace,
+                deployment_incarnation,
+                material,
+                cluster,
+            )
+            .await
+        }
+        None => {
+            if !material.is_configured() {
+                return RedisCatalog::connect_for_recovery_staged(
+                    redis_url,
+                    namespace,
+                    deployment_incarnation,
+                )
+                .await
+                .map_err(|error| map_catalog_connection_error(&error));
+            }
+            validate_verified_rediss_url(redis_url)?;
+            let Some(tls) = material.load()? else {
+                return Err(RedisConnectionError::InvalidInput(
+                    "Redis TLS material selection is inconsistent",
+                ));
+            };
+            RedisCatalog::connect_for_recovery_with_tls_staged(
+                redis_url,
+                namespace,
+                deployment_incarnation,
+                tls,
+            )
+            .await
+            .map_err(|error| map_catalog_connection_error(&error))
+        }
+    }
+}
+
+/// Validate the selected cluster's configuration endpoint before opening any
+/// connection. Cluster routing is based only on the operator's endpoint and
+/// allow-list; callers never supply node addresses or partition names.
+pub fn validate_redis_cluster_endpoint(
+    redis_url: &str,
+    cluster: &RedisClusterConfig,
+) -> Result<(), RedisConnectionError> {
+    let invalid = || {
+        RedisConnectionError::InvalidInput(
+            "Redis Cluster requires an allow-listed rediss:// endpoint on database 0",
+        )
+    };
+    if validate_verified_rediss_url(redis_url).is_err() {
+        return Err(invalid());
+    }
+    let rest = redis_url.strip_prefix("rediss://").ok_or_else(invalid)?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let suffix = &rest[authority_end..];
+    if !matches!(suffix, "" | "/" | "/0") || authority.matches('@').count() > 1 {
+        return Err(invalid());
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
+        let (host, remainder) = bracketed.split_once(']').ok_or_else(invalid)?;
+        if !valid_redis_port_suffix(remainder) {
+            return Err(invalid());
+        }
+        host
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') && valid_redis_port(port) => host,
+            Some(_) => return Err(invalid()),
+            None => host_port,
+        }
+    };
+    if host.is_empty()
+        || !cluster
+            .allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(host))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn valid_redis_port_suffix(suffix: &str) -> bool {
+    suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_redis_port)
+}
+
+fn valid_redis_port(port: &str) -> bool {
+    port.parse::<u16>().is_ok_and(|port| port > 0)
 }
 
 fn validate_verified_rediss_url(redis_url: &str) -> Result<(), RedisConnectionError> {
@@ -697,6 +888,32 @@ mod tests {
             Err(RedisConnectionError::InsecureTlsUrl)
         );
         assert!(validate_verified_rediss_url("rediss://localhost:6379/0").is_ok());
+    }
+
+    #[test]
+    fn redis_cluster_endpoint_is_allowlisted_and_uses_database_zero() {
+        let cluster = RedisClusterConfig {
+            partition: "east".to_owned(),
+            allowed_hosts: vec!["redis.example.test".to_owned()],
+        };
+        assert!(
+            validate_redis_cluster_endpoint("rediss://redis.example.test:6379/0", &cluster).is_ok()
+        );
+        assert!(
+            validate_redis_cluster_endpoint("rediss://redis.example.test:6379", &cluster).is_ok()
+        );
+        for endpoint in [
+            "redis://redis.example.test:6379/0",
+            "rediss://redis.example.test:6379/1",
+            "rediss://other.example.test:6379/0",
+            "rediss://redis.example.test:6379/0?read=replica",
+            "rediss://redis.example.test:6379/0#insecure",
+        ] {
+            assert!(
+                validate_redis_cluster_endpoint(endpoint, &cluster).is_err(),
+                "refused {endpoint}"
+            );
+        }
     }
 
     #[test]
