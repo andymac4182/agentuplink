@@ -433,7 +433,8 @@ async fn the_drain_set_is_bounded_and_a_full_set_keeps_the_predecessor_serving()
         let owner = format!("relay-owner-{index}");
         let leaf = pki.peer(&owner);
         let identity = RotatingPeerIdentity::new(pki.staged(&leaf));
-        let mut server = Server::start(&pki, &identity, &[first.spki, second.spki], release.clone());
+        let mut server =
+            Server::start(&pki, &identity, &[first.spki, second.spki], release.clone());
         // These owners share a TLS name but have independent admission budgets.
         server.destination = server.destination.with_peer_id(owner);
         servers.push((server, leaf.spki));
