@@ -161,6 +161,7 @@ pub struct HttpForwardRealPathEvidence {
     /// The ingress recorded the consumer's release of the `/events` body after
     /// its head as `released` (M3-32), not as an ordinary abort.
     pub cancel_ingress_response_released: bool,
+    pub cancel_device_request_heads: u32,
     pub cancel_device_response_aborted: bool,
     pub cancel_device_response_completed: bool,
     // (e) consumer disconnect cancels the handler.
@@ -240,9 +241,19 @@ pub struct HttpForwardRealPathEvidence {
     /// session survived all of them.
     pub cancelled_exchanges: usize,
     pub cancelled_handlers_observed: u64,
+    /// Exact `/events` handler invocations across both cancellation phases.
+    /// Each event is sent only after the production owner has dispatched it,
+    /// so an extra invocation is a replay.
+    pub cancelled_dispatches: u64,
     pub open_journal_entries_after_cancelled: usize,
     pub open_journal_stream_ids_after_cancelled: Vec<u64>,
     pub open_streams_retired_after_cancelled: u64,
+    /// A fresh remote-ingress sibling request after cancellation cleanup.
+    pub post_cancel_sibling_status: u16,
+    pub post_cancel_sibling_body_exact: bool,
+    pub post_cancel_sibling_dispatches: u64,
+    pub open_journal_entries_after_sibling: usize,
+    pub open_streams_retired_after_sibling: u64,
     pub cancelled_session_id_stable: bool,
     pub cancelled_ready_after: bool,
 }
@@ -263,7 +274,7 @@ pub fn validate_http_forward_real_path_evidence(
 #[allow(clippy::too_many_lines)]
 fn validate_with_window(evidence: &HttpForwardRealPathEvidence, expected: usize) -> Result<()> {
     let body_queue_bound = BODY_QUEUE_CHUNKS * MAX_BODY_PAYLOAD_LEN;
-    let checks: [(&str, bool); 58] = [
+    let checks: [(&str, bool); 62] = [
         (
             "owner-local ingress answers the permission request",
             evidence.owner_local_permission_exact,
@@ -501,7 +512,15 @@ fn validate_with_window(evidence: &HttpForwardRealPathEvidence, expected: usize)
             "every consumer-cancelled exchange cancelled its handler",
             evidence.cancelled_exchanges == CANCELLED_EXCHANGES
                 && CANCELLED_EXCHANGES > OPEN_JOURNAL_TRACKED_ENTRIES
-                && evidence.cancelled_handlers_observed >= CANCELLED_EXCHANGES as u64,
+                && evidence.cancelled_handlers_observed == CANCELLED_EXCHANGES as u64,
+        ),
+        (
+            "the interrupted response followed one owner-dispatched device request",
+            evidence.cancel_device_request_heads == 1,
+        ),
+        (
+            "one production-owner dispatch per interrupted event exchange, with no replay",
+            evidence.cancelled_dispatches == CANCELLED_EXCHANGES as u64 + 1,
         ),
         (
             "every consumer-cancelled exchange was reclaimed at the OPEN retry horizon",
@@ -514,6 +533,21 @@ fn validate_with_window(evidence: &HttpForwardRealPathEvidence, expected: usize)
             "the OPEN journal returned to its starting size after the cancelled exchanges",
             evidence.open_journal_entries_after_cancelled
                 == evidence.open_journal_entries_before_sequential,
+        ),
+        (
+            "a healthy remote-ingress sibling succeeds after cancellation cleanup",
+            evidence.post_cancel_sibling_status == 200
+                && evidence.post_cancel_sibling_body_exact
+                && evidence.post_cancel_sibling_dispatches == 1,
+        ),
+        (
+            "the healthy sibling was reclaimed and returned the journal to baseline",
+            evidence.open_streams_retired_after_sibling
+                == evidence
+                    .open_streams_retired_after_cancelled
+                    .saturating_add(1)
+                && evidence.open_journal_entries_after_sibling
+                    == evidence.open_journal_entries_before_sequential,
         ),
         (
             "the device session survived more cancelled exchanges than its journal holds",
@@ -585,6 +619,7 @@ pub(super) fn synthetic_chunk(offset: usize, len: usize) -> Bytes {
 #[derive(Default)]
 struct HandlerState {
     invocations: AtomicUsize,
+    event_invocations: AtomicUsize,
     /// Every header of every request the handler saw, in arrival order.
     headers: AppendLog<(String, String)>,
     received: AtomicU64,
@@ -659,6 +694,7 @@ fn handler(state: Arc<HandlerState>) -> Arc<dyn HttpHandler> {
                             .map_err(|_| HttpHandlerError)
                     }
                     "/events" => {
+                        state.event_invocations.fetch_add(1, Ordering::SeqCst);
                         let (tx, rx) = mpsc::channel::<Bytes>(1);
                         let state = Arc::clone(&state);
                         tokio::spawn(async move {
@@ -1339,10 +1375,28 @@ async fn exercise(
         .await
         .map_err(|_| HarnessError::Timeout("/events head timed out".into()))?
         .map_err(|error| HarnessError::Http(format!("/events request: {error}")))?;
+        if response.status().as_u16() != 200 {
+            return Err(HarnessError::Process(format!(
+                "/events answered {} before cancellation",
+                response.status()
+            )));
+        }
         let mut body = response.into_body();
-        let _first = timeout(Duration::from_secs(10), body.frame())
+        let first = timeout(Duration::from_secs(10), body.frame())
             .await
-            .map_err(|_| HarnessError::Timeout("/events first event timed out".into()))?;
+            .map_err(|_| HarnessError::Timeout("/events first event timed out".into()))?
+            .ok_or_else(|| HarnessError::Process("/events ended before its first event".into()))?
+            .map_err(|error| {
+                HarnessError::Http(format!("/events first event: {}", error_chain(&error)))
+            })?;
+        let first = first
+            .into_data()
+            .map_err(|_| HarnessError::Process("/events first frame was not DATA".into()))?;
+        if first.as_ref() != EVENT_BODY {
+            return Err(HarnessError::Process(
+                "/events first event did not match its synthetic bytes".into(),
+            ));
+        }
         let disconnected = Instant::now();
         drop(body);
         drop(sender);
@@ -1583,6 +1637,7 @@ async fn exercise(
             if let Some(device) = device_for(cancel_owner.stream_id)
                 && let Some(report) = device.report
             {
+                evidence.cancel_device_request_heads = device.request_heads;
                 evidence.cancel_device_response_aborted = report.response == Outcome::Aborted;
                 evidence.cancel_device_response_completed = report.response == Outcome::Complete;
             }
@@ -1699,6 +1754,7 @@ async fn exercise(
 /// spend a connector journal entry, and more cancellations than the journal
 /// holds would then wedge the session at `RESOURCE_EXHAUSTED`.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 async fn cancelled_exchanges(
     ingress_addr: SocketAddr,
     ca: &[u8],
@@ -1710,6 +1766,7 @@ async fn cancelled_exchanges(
     evidence: &mut HttpForwardRealPathEvidence,
 ) -> Result<()> {
     let retired_before = evidence.open_streams_retired;
+    let cancellations_before = state.cancellations.load(Ordering::SeqCst);
     for index in 0..CANCELLED_EXCHANGES {
         let observed_before = state.cancellations.load(Ordering::SeqCst);
         let (mut sender, task) = connect_consumer(ingress_addr, ca).await?;
@@ -1738,11 +1795,32 @@ async fn cancelled_exchanges(
             )));
         }
         let mut body = response.into_body();
-        timeout(SEQUENTIAL_REQUEST_TIMEOUT, body.frame())
+        let first = timeout(SEQUENTIAL_REQUEST_TIMEOUT, body.frame())
             .await
             .map_err(|_| {
                 HarnessError::Timeout(format!("cancelled exchange {index} first event timed out"))
+            })?
+            .ok_or_else(|| {
+                HarnessError::Process(format!(
+                    "cancelled exchange {index} ended before its first event"
+                ))
+            })?
+            .map_err(|error| {
+                HarnessError::Http(format!(
+                    "cancelled exchange {index} first event: {}",
+                    error_chain(&error)
+                ))
             })?;
+        let first = first.into_data().map_err(|_| {
+            HarnessError::Process(format!(
+                "cancelled exchange {index} first frame was not DATA"
+            ))
+        })?;
+        if first.as_ref() != EVENT_BODY {
+            return Err(HarnessError::Process(format!(
+                "cancelled exchange {index} first event did not match its synthetic bytes"
+            )));
+        }
         drop(body);
         drop(sender);
         task.abort();
@@ -1764,7 +1842,10 @@ async fn cancelled_exchanges(
         })?;
         evidence.cancelled_exchanges += 1;
     }
-    evidence.cancelled_handlers_observed = state.cancellations.load(Ordering::SeqCst);
+    evidence.cancelled_handlers_observed = state
+        .cancellations
+        .load(Ordering::SeqCst)
+        .saturating_sub(cancellations_before);
     let target_retired = retired_before.saturating_add(CANCELLED_EXCHANGES as u64);
     let final_status = wait_for_records("cancelled exchanges' journal", async || {
         let snapshot = client.status_snapshot();
@@ -1788,6 +1869,51 @@ async fn cancelled_exchanges(
     evidence.open_journal_entries_after_cancelled = final_status.open_journal_entries;
     evidence.open_journal_stream_ids_after_cancelled = final_status.open_journal_stream_ids.clone();
     evidence.open_streams_retired_after_cancelled = final_status.open_streams_retired;
+
+    // The disconnect happened after the owner dispatched `/events` and
+    // returned its first response record. Once every cancellation stream has
+    // reached STREAM_FORGET and the journal is back at baseline, a new
+    // request through the same non-owner ingress must still dispatch once and
+    // return its exact answer on the surviving device session.
+    let sibling_dispatches_before = state.invocations.load(Ordering::SeqCst) as u64;
+    let (mut sender, task) = connect_consumer(ingress_addr, ca).await?;
+    let response = timeout(
+        SEQUENTIAL_REQUEST_TIMEOUT,
+        sender.send_request(request(
+            "POST",
+            &format!("{base}/permission"),
+            Some(token),
+            &[("content-type", "application/json")],
+            once_stream(PERMISSION_REQUEST_BODY),
+        )?),
+    )
+    .await
+    .map_err(|_| HarnessError::Timeout("post-cancel sibling head timed out".into()))?
+    .map_err(|error| HarnessError::Http(format!("post-cancel sibling: {}", error_chain(&error))))?;
+    evidence.post_cancel_sibling_status = response.status().as_u16();
+    let body = timeout(SEQUENTIAL_REQUEST_TIMEOUT, response.into_body().collect())
+        .await
+        .map_err(|_| HarnessError::Timeout("post-cancel sibling body timed out".into()))?
+        .map_err(|error| HarnessError::Http(format!("post-cancel sibling body: {error}")))?
+        .to_bytes();
+    evidence.post_cancel_sibling_body_exact = body.as_ref() == PERMISSION_RESPONSE_BODY;
+    drop(sender);
+    task.abort();
+    let _ = task.await;
+    evidence.post_cancel_sibling_dispatches =
+        (state.invocations.load(Ordering::SeqCst) as u64).saturating_sub(sibling_dispatches_before);
+
+    let sibling_retired_target = final_status.open_streams_retired.saturating_add(1);
+    let final_status = wait_for_records("post-cancel sibling journal", async || {
+        let snapshot = client.status_snapshot();
+        Ok((snapshot.open_streams_retired >= sibling_retired_target
+            && snapshot.open_journal_entries <= evidence.open_journal_entries_before_sequential)
+            .then_some(snapshot))
+    })
+    .await?;
+    evidence.open_journal_entries_after_sibling = final_status.open_journal_entries;
+    evidence.open_streams_retired_after_sibling = final_status.open_streams_retired;
+    evidence.cancelled_dispatches = state.event_invocations.load(Ordering::SeqCst) as u64;
     evidence.cancelled_session_id_stable = final_status.session_id.as_deref() == Some(session_id);
     evidence.cancelled_ready_after = matches!(
         &*client.readiness().borrow(),
@@ -2023,6 +2149,7 @@ mod tests {
             cancel_owner_reset_reason: Some(CANCEL_REASON),
             cancel_ingress_error: Some("HTTP_CANCELLED".into()),
             cancel_ingress_response_released: true,
+            cancel_device_request_heads: 1,
             cancel_device_response_aborted: true,
             cancel_device_response_completed: false,
             handler_cancellation_observed: true,
@@ -2078,10 +2205,18 @@ mod tests {
             open_streams_retired: SEQUENTIAL_REQUESTS as u64 + 3,
             open_retired_ranges_coalesced: 0,
             cancelled_exchanges: CANCELLED_EXCHANGES,
-            cancelled_handlers_observed: CANCELLED_EXCHANGES as u64 + 1,
+            cancelled_handlers_observed: CANCELLED_EXCHANGES as u64,
+            cancelled_dispatches: CANCELLED_EXCHANGES as u64 + 1,
             open_journal_entries_after_cancelled: 0,
             open_journal_stream_ids_after_cancelled: Vec::new(),
             open_streams_retired_after_cancelled: (SEQUENTIAL_REQUESTS + CANCELLED_EXCHANGES)
+                as u64
+                + 3,
+            post_cancel_sibling_status: 200,
+            post_cancel_sibling_body_exact: true,
+            post_cancel_sibling_dispatches: 1,
+            open_journal_entries_after_sibling: 0,
+            open_streams_retired_after_sibling: (SEQUENTIAL_REQUESTS + CANCELLED_EXCHANGES + 1)
                 as u64
                 + 3,
             cancelled_session_id_stable: true,
@@ -2121,6 +2256,9 @@ mod tests {
             ("cancel ingress code", |e| e.cancel_ingress_error = None),
             ("cancel ingress released", |e| {
                 e.cancel_ingress_response_released = false;
+            }),
+            ("cancel was not dispatched to device", |e| {
+                e.cancel_device_request_heads = 0;
             }),
             ("cancel device completed", |e| {
                 e.cancel_device_response_completed = true;
@@ -2172,6 +2310,12 @@ mod tests {
             ("cancelled handler missed", |e| {
                 e.cancelled_handlers_observed = CANCELLED_EXCHANGES as u64 - 1;
             }),
+            ("cancelled request replayed after dispatch", |e| {
+                e.cancelled_dispatches += 1;
+            }),
+            ("cancelled request dispatch missed", |e| {
+                e.cancelled_dispatches -= 1;
+            }),
             ("cancelled exchange never reclaimed", |e| {
                 e.open_streams_retired_after_cancelled -= 1;
             }),
@@ -2183,6 +2327,21 @@ mod tests {
             }),
             ("cancelled session not ready", |e| {
                 e.cancelled_ready_after = false;
+            }),
+            ("post-cancel sibling status", |e| {
+                e.post_cancel_sibling_status = 502
+            }),
+            ("post-cancel sibling body", |e| {
+                e.post_cancel_sibling_body_exact = false;
+            }),
+            ("post-cancel sibling double dispatch", |e| {
+                e.post_cancel_sibling_dispatches += 1;
+            }),
+            ("post-cancel sibling journal leak", |e| {
+                e.open_journal_entries_after_sibling = 1;
+            }),
+            ("post-cancel sibling never reclaimed", |e| {
+                e.open_streams_retired_after_sibling -= 1;
             }),
             ("device receive buffer", |e| {
                 e.max_device_receive_buffer = STREAM_WINDOW_BYTES + 1;
