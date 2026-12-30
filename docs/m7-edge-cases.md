@@ -702,6 +702,15 @@ identity or extend its original expiry during forwarding or rotation.
 These additional checks are pending and separate from the historical
 98-row gate.
 
+## Redis Cluster catalog partitions
+
+[CAT-409](tasks.md#redis-cluster-catalog-partitions) adds checks for
+FP-03, FP-05, EC-011, EC-012 and EC-014. Each partition must retain its
+own authority fence. A slot movement or promotion must neither reinitialize
+authority nor repeat a possibly committed mutation. Exercise grants,
+device tickets and ownership against multiple TLS primaries. These are
+new checks outside the original mapped gate.
+
 ## Completion history
 
 Append events chronologically with their verification/change time, stable case
@@ -1007,3 +1016,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-30T05:30:00+10:00 — [MESH-CANCEL-01 and MESH-CANCEL-02](tasks.md) verify queued admission, staged transfer and flow-control cancellation on H2 and H3. The sibling and resource-reclamation witnesses supplement EC-051 and EC-052. [Joined cache cancellation](mesh-qualification.md#cache-cancellation-qualification-360).
 
 - 2026-12-30T10:19:58+10:00 — Added [IDP-405, IDP-406 and IDP-408](tasks.md#deployment-identity-extensions) as new scope for EC-001, EC-007 and EC-008. Authentication, tenant isolation, proxy evidence and expiry require new acceptance runs. No new verification claimed.
+
+- 2026-12-30T10:29:42+10:00 — Added [CAT-409](tasks.md#redis-cluster-catalog-partitions) for independent authority, failover and ambiguous writes on sharded Redis. Live tests pending.

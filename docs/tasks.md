@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T10:19:58+10:00
+Last updated: 2026-12-30T10:29:42+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2147,6 +2147,12 @@ addition to the issue-specific cases below.
 | IDP-405 | [ ] [External service verification and trusted proxy handoff](https://github.com/andymac4182/agentuplink/issues/405). | in progress | Codex | Exercise a service with explicit permissions on HTTP and WebSocket routes. Reject wrong issuers, audiences, key owners, stale and revoked keys, expired credentials, disallowed replay, OIDC substitution, duplicate input and untrusted proxy identities. Check redaction and refusal on verifier loss. | — |
 | IDP-406 | [ ] [Delegated user context and separate staff admission](https://github.com/andymac4182/agentuplink/issues/406). | in progress | Codex | Exercise separate service, employee and delegated policies with the common [caller interface](https://github.com/andymac4182/agentuplink/issues/404). Verify issuer-qualified catalog resolution, permission intersection, expiry, service binding, tenant isolation and revocation on requests, streams and upgrades. Exclude credentials from exit traffic and diagnostics. | — |
 | IDP-408 | [ ] [Authenticated viewer certificates through multiple proxies](https://github.com/andymac4182/agentuplink/issues/408). | in progress | Codex | Verify bounded CloudFront and RFC 9440 processing with a two-hop TLS proxy, real exit echo, reconnect and rotation. Refuse missing, malformed, spoofed, expired, mismatched and revoked credentials, an untrusted hop and direct access. Preserve direct TLS and key proof. | — |
+
+## Redis Cluster catalog partitions
+
+| ID | Task | Status | Owner | Acceptance or evidence | Completed at |
+|---|---|---|---|---|---|
+| CAT-409 | [ ] [Distribute independent catalog partitions across Redis Cluster and cluster-mode Valkey](https://github.com/andymac4182/agentuplink/issues/409). | in progress | Codex | Explicit TLS DB 0 topology, verified primary routing, same-slot scripts and a separate continuity fence per partition. Prove multi-primary distribution, real registration and authenticated calls, slot movement, failover, revocation, ticket consumption and recovery. Keep the standalone gates and [M7 authority checks](m7-edge-cases.md#redis-cluster-catalog-partitions). | — |
 
 ## Updating rules
 
@@ -6655,3 +6661,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T10:10:13+10:00 | PERF-HOST-05 | lint | The macOS Rust job reported unnecessary parentheses on the combined final-write pattern. Removed the parentheses and checked the file with Rust 1.100.1 rustfmt. Workspace Clippy still required. |
 | 2026-12-30T10:15:16+10:00 | CRATE-21 | new scope | Use AWS-LC in product and test builds and check all locked graphs for active Ring dependencies. |
 | 2026-12-30T10:19:58+10:00 | IDP-405, IDP-406, IDP-408 | new scope | Track opt-in service verification, delegated user context, staff policy and authenticated multi-hop viewer certificates. Verify with the independently developed [proxy listener](https://github.com/andymac4182/agentuplink/issues/403), [caller interface](https://github.com/andymac4182/agentuplink/issues/404) and [gateway client](https://github.com/andymac4182/agentuplink/issues/407). |
+| 2026-12-30T10:29:42+10:00 | CAT-409 | new scope | Add opt-in Redis Cluster catalog partitions. Require verified topology, independent fail-closed continuity, safe migration and rollback, and real multi-primary TLS tests. |
