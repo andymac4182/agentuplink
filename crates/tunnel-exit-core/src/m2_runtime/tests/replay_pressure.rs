@@ -92,7 +92,7 @@ async fn after_loss(
         "replay-pressure",
         old.generation,
         successor.generation,
-        old.connection_id,
+        old.connection_id.clone(),
         successor.connection_id.clone(),
     );
     let roster = tunnel_protocol::rotation_control::StreamRoster::new(

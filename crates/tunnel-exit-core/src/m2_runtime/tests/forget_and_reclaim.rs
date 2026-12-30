@@ -2105,7 +2105,7 @@ async fn verify_forget_across_quiesce(with_ack: bool) {
         .candidate_closed(
             &attempt,
             RotationSide::Owner,
-            ClosureEvidence::closed(candidate_key.connection_id),
+            ClosureEvidence::closed(candidate_key.connection_id.clone()),
             close_time,
         )
         .expect("owner candidate closure activates the old carrier");
