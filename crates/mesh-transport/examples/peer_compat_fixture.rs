@@ -278,11 +278,6 @@ struct ServeContext {
     held: Arc<Notify>,
 }
 
-enum AcceptEvent {
-    Drain,
-    Pending(Result<Option<http3::PendingRequest>, String>),
-}
-
 async fn serve_connection(
     incoming: quinn::Incoming,
     mut drain: watch::Receiver<bool>,
@@ -307,29 +302,18 @@ async fn serve_connection(
 
     let mut requests = JoinSet::new();
     loop {
-        let event = tokio::select! {
-            changed = drain.changed() => {
-                if changed.is_ok() && *drain.borrow() {
-                    AcceptEvent::Drain
-                } else {
-                    continue;
-                }
-            }
-            pending = server.accept_until(Instant::now() + context.handshake_timeout) => {
-                AcceptEvent::Pending(
-                    pending.map_err(|error| format!("accept shared HTTP/3 request: {error}"))
-                )
-            }
-        };
-        let pending = match event {
-            AcceptEvent::Drain => {
+        let pending = tokio::select! {
+            biased;
+            _ = drain.wait_for(|closing| *closing) => {
                 server
                     .graceful_shutdown(0)
                     .await
                     .map_err(|error| format!("send shared HTTP/3 drain marker: {error}"))?;
                 break;
             }
-            AcceptEvent::Pending(result) => result?,
+            pending = server.accept_until(Instant::now() + context.handshake_timeout) => {
+                pending.map_err(|error| format!("accept shared HTTP/3 request: {error}"))?
+            }
         };
         let Some(pending) = pending else {
             break;
