@@ -16,8 +16,9 @@ The cache workload and shared connection request code match between the
 two revisions. The production changes in `redis-transport` add exclusive
 CLIENT settings. The request classifier changes are tests. Different
 executables and background load still prevent attributing these differences
-to one code change. Keep the original failure and repeat with a fixed
-background load and a same-executable control before claiming a cause.
+to one code change. The [same-executable control](../same-binary/README.md) measures how much
+ratios moved when the build stayed fixed. A repeat with controlled host
+load remains necessary before claiming a cause.
 
 ## Results
 
@@ -68,7 +69,7 @@ and its own output file.
 --warmup-ms 500 --duration-ms 1500 --timeout-ms 10000 --minimum-samples 32 --repeats 2
 ```
 
-| Release executable | SHA-256 |
+| Dev executable | SHA-256 |
 | --- | --- |
 | `0d360c80f` | `2dbcb383cee01de9e11cd186b7e358fd9e27c5458472ff5a5c18f98ac2427735` |
 | `855c7bd2b` | `3263b30d8ad54000eedcd3c7ff0c41f79899e63e735ee5661f440cc4e0483a21` |

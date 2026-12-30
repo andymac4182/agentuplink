@@ -79,7 +79,10 @@ In [four balanced pairs](order-control/README.md), all 2,258,178 operations
 verified. The faster revision at p99 changed with run order for six of
 eight cases. The candidate still had a higher median paired p99 and lower
 median paired throughput in seven cases. Background compilation continued.
-These diagnostic observations leave the original decision unchanged.
+The [same-executable control](same-binary/README.md) repeats this schedule
+with one binary on both sides. The [relay holdout](../../../mesh-mixed-load.md#eight-stream-holdout)
+uses a separate policy fixed after the calibration run. Both diagnostics
+leave the original decision unchanged.
 
 ## Relay windows
 

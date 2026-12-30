@@ -1,0 +1,74 @@
+[
+  {
+    "block": 1,
+    "position": "baseline",
+    "observed_at": "2026-12-30T15:31:01Z",
+    "load_average_1m": 12.17,
+    "load_average_5m": 10.77,
+    "load_average_15m": 9.36,
+    "nonstopped_rustc": 0
+  },
+  {
+    "block": 1,
+    "position": "candidate",
+    "observed_at": "2026-12-30T15:31:33Z",
+    "load_average_1m": 11.06,
+    "load_average_5m": 10.66,
+    "load_average_15m": 9.37,
+    "nonstopped_rustc": 0
+  },
+  {
+    "block": 2,
+    "position": "candidate",
+    "observed_at": "2026-12-30T15:32:06Z",
+    "load_average_1m": 9.44,
+    "load_average_5m": 10.33,
+    "load_average_15m": 9.3,
+    "nonstopped_rustc": 0
+  },
+  {
+    "block": 2,
+    "position": "baseline",
+    "observed_at": "2026-12-30T15:32:38Z",
+    "load_average_1m": 7.11,
+    "load_average_5m": 9.67,
+    "load_average_15m": 9.1,
+    "nonstopped_rustc": 0
+  },
+  {
+    "block": 3,
+    "position": "candidate",
+    "observed_at": "2026-12-30T15:33:11Z",
+    "load_average_1m": 5.78,
+    "load_average_5m": 9.05,
+    "load_average_15m": 8.89,
+    "nonstopped_rustc": 0
+  },
+  {
+    "block": 3,
+    "position": "baseline",
+    "observed_at": "2026-12-30T15:33:43Z",
+    "load_average_1m": 5.85,
+    "load_average_5m": 8.75,
+    "load_average_15m": 8.79,
+    "nonstopped_rustc": 0
+  },
+  {
+    "block": 4,
+    "position": "baseline",
+    "observed_at": "2026-12-30T15:34:16Z",
+    "load_average_1m": 5.56,
+    "load_average_5m": 8.34,
+    "load_average_15m": 8.63,
+    "nonstopped_rustc": 2
+  },
+  {
+    "block": 4,
+    "position": "candidate",
+    "observed_at": "2026-12-30T15:34:48Z",
+    "load_average_1m": 5.85,
+    "load_average_5m": 8.15,
+    "load_average_15m": 8.55,
+    "nonstopped_rustc": 2
+  }
+]

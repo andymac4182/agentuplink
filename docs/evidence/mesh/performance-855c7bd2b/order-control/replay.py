@@ -4,6 +4,7 @@ Run from the repository root with the original performance directory and
 the directory of block artifacts. Does not change a release decision.
 """
 
+import argparse
 from collections import Counter, defaultdict
 from datetime import datetime
 import gzip
@@ -12,7 +13,6 @@ import json
 from pathlib import Path
 import runpy
 from statistics import median
-import sys
 
 
 SIDES = ("baseline", "candidate")
@@ -68,14 +68,22 @@ def summarize(records, field):
     }
 
 
-def replay(original, path):
+def replay(original, path, *, same_candidate=False):
     campaign = json.loads((original / "comparison.json").read_bytes())
     checked_order(path / "order")
     data = defaultdict(dict)
     verified = Counter()
     digests = {}
     conditions = {}
-    revisions = {side: campaign[f"{side}_commit"] for side in SIDES}
+    # In the A/A control, side labels name schedule positions only.
+    # Always validate the raw, unmodified revision in each measurement.
+    sources = {side: "candidate" if same_candidate else side for side in SIDES}
+    revisions = {side: campaign[f"{source}_commit"] for side, source in sources.items()}
+    purpose = "Order sensitivity diagnostic only"
+    if same_candidate:
+        need(revisions["candidate"] == "855c7bd2bec0e8aa837eb3be72c53a89bae8f669",
+             "unexpected A/A candidate")
+        purpose = "Same candidate in both positions, schedule diagnostic only"
     for block, sides in enumerate(BLOCKS, 1):
         indexed = {}
         for side in sides:
@@ -88,12 +96,12 @@ def replay(original, path):
             need(len(rows) == 20 and len(summaries) == 4, f"{name}: incomplete workload")
             need(all(s["repeat_count"] == 2 for s in summaries), f"{name}: wrong repeat count")
             source = {
-                "context": cache_context(campaign["sources"]["349"][side]),
+                "context": cache_context(campaign["sources"]["349"][sources[side]]),
                 "rows": rows,
                 "sha256": digests[name],
             }
             obs, problems = GATE["direct_measurement_observations"](
-                "349", side, source, revisions[side], campaign["machine_profiles"][side]
+                "349", side, source, revisions[side], campaign["machine_profiles"][sources[side]]
             )
             need(len(obs) == 16 and not problems, f"{name}: invalid measurements {problems}")
             need({s["match_id"] for s in summaries} == {r["match_id"] for r in obs},
@@ -116,7 +124,7 @@ def replay(original, path):
     need(len(data) == 8, "expected eight workload variants")
     return {
         "schema": 1,
-        "purpose": "Order sensitivity diagnostic only",
+        "purpose": purpose,
         "revisions": revisions,
         "raw_sha256": digests,
         "verified": verified,
@@ -128,5 +136,11 @@ def replay(original, path):
 
 
 if __name__ == "__main__":
-    result = replay(Path(sys.argv[1]), Path(sys.argv[2]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("original", type=Path)
+    parser.add_argument("path", type=Path)
+    parser.add_argument("--same-candidate", action="store_true",
+                        help="require the published candidate revision in both roles")
+    args = parser.parse_args()
+    result = replay(args.original, args.path, same_candidate=args.same_candidate)
     print(json.dumps(result, sort_keys=True, indent=2, allow_nan=False))
