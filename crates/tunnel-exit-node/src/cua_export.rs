@@ -31,7 +31,11 @@
 //! `release_input_lease` are answered locally from device state, in the same
 //! `computer.v1` envelope, before `tunnel_cua::schema` sees the body. The
 //! pure schema carries no lease operation, and an input operation never takes
-//! the lease as a side effect.
+//! the lease as a side effect. Every successful acquire result also carries
+//! `prior_input_residue` with may-be-down/held/partial booleans. This is a
+//! conservative warning, not a desktop observation or a reset claim; it stays
+//! present across replacement and reconnect because no reliable all-clear is
+//! available from the pinned backend.
 //!
 //! **The display scale comes from a declared point space** (M5-C19 option
 //! (b), applied by default pending owner confirmation, 2026-09-25): each
@@ -485,11 +489,19 @@ impl CuaExport {
         };
         match outcome {
             Ok(grant) => {
-                let result = json!({
+                let mut result = json!({
                     "target": self.inner.shared.target.as_str(),
                     "held": grant.is_some(),
                     "lease": grant.as_ref().map(|grant| grant.lease().value()),
                 });
+                if let Some(grant) = &grant {
+                    let residue = grant.prior_input_residue();
+                    result["prior_input_residue"] = json!({
+                        "pointer_button_may_be_down": residue.pointer_button_may_be_down(),
+                        "key_may_be_held": residue.key_may_be_held(),
+                        "effect_may_be_partial": residue.effect_may_be_partial(),
+                    });
+                }
                 counters.answered_locally.fetch_add(1, Ordering::Relaxed);
                 lease_response(name, "answered_locally", Some(result), None)
             }

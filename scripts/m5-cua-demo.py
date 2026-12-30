@@ -274,6 +274,17 @@ class Consumer:
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
+    def authenticated_without_devices(self) -> bool:
+        """Prove the ungranted identity is recognized before checking denials."""
+        proc = supervised(
+            ["curl", "-sS", "--http2", "--max-time", "15", "--cacert", self.args.ca,
+             "-H", f"@{self.header_file}", "-w", "\n%{http_code} %{http_version}",
+             f"https://127.0.0.1:{self.args.consumer_port}/v1/devices"],
+            capture_output=True, timeout=20,
+        )
+        data, _, trailer = proc.stdout.rpartition("\n")
+        return (proc.returncode == 0 and trailer == "200 2" and json.loads(data) == [])
+
     def call(self, operation: str, params: dict | None = None) -> dict:
         body = json.dumps({"version": "computer.v1", "operation": operation,
                            "params": params or {}})
@@ -295,6 +306,7 @@ class Consumer:
         except json.JSONDecodeError:
             answer = {"unparsed_bytes": len(text)}
         record = {"operation": operation, "http_status": status, "http_version": version,
+                  "curl_exit": proc.returncode,
                   "elapsed_ms": elapsed, "outcome": answer.get("outcome"),
                   "error": answer.get("error")}
         # Never record typed text; params are recorded only for pointer input.
@@ -395,6 +407,14 @@ def c23_read_until_ready(consumer, operation, deadline):
         time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
 
 
+def prior_input_warning(result) -> bool:
+    """Each lease warns about possible prior input, even with a fresh backend."""
+    warning = result.get("prior_input_residue")
+    return isinstance(warning, dict) and all(warning.get(field) is True for field in (
+        "pointer_button_may_be_down", "key_may_be_held", "effect_may_be_partial",
+    ))
+
+
 def c23_recovery_flow(args, consumer) -> int:
     """Exercise one supervised restart using only authenticated reads/refusals."""
     with open(args.state) as handle:
@@ -469,6 +489,7 @@ def c23_recovery_flow(args, consumer) -> int:
     stale_capture = None
     new_release = None
     new_lease_changed = False
+    new_lease_result = {}
     if screen_info.get("outcome") == "ok" and fresh_markers_match and fresh_capture_id is not None:
         new_lease = consumer.call("acquire_input_lease")
         new_lease_result = new_lease.get("result") or {}
@@ -505,6 +526,8 @@ def c23_recovery_flow(args, consumer) -> int:
         "fresh_capture_changed": fresh_capture_id is not None and fresh_capture_id != old_capture_id,
         "new_lease": None if new_lease is None else new_lease.get("outcome"),
         "new_lease_changed": new_lease_changed,
+        "initial_input_warning": prior_input_warning(old_lease_result),
+        "replacement_input_warning": prior_input_warning(new_lease_result),
         "old_capture_refusal": None if stale_capture is None else stale_capture.get("outcome"),
         "old_capture_refusal_code": None if stale_capture is None else (stale_capture.get("error") or {}).get("code"),
         "old_capture_invalidated": (stale_capture is not None
@@ -521,6 +544,8 @@ def c23_recovery_flow(args, consumer) -> int:
         and evidence["fresh_markers_match_fixture"]
         and evidence["fresh_capture_changed"]
         and evidence["new_lease_changed"]
+        and evidence["initial_input_warning"]
+        and evidence["replacement_input_warning"]
         and evidence["old_capture_invalidated"]
         and evidence["new_lease_release"] == "answered_locally"
         and evidence["input_calls_not_dispatched"]
@@ -537,6 +562,8 @@ def c23_recovery_verdict(consumer_evidence, guest_evidence):
     exit_status = guest_evidence.get("old_child_exit_status")
     checks = {
         "consumer_protocol_passed": consumer_evidence.get("ok") is True,
+        "both_grants_warn_of_prior_input": (consumer_evidence.get("initial_input_warning") is True
+                                            and consumer_evidence.get("replacement_input_warning") is True),
         "prior_grant_invalidated": consumer_evidence.get("old_lease_invalidated") is True,
         "prior_capture_invalidated": consumer_evidence.get("old_capture_invalidated") is True,
         "new_lease_acquired_and_released": (consumer_evidence.get("new_lease_changed") is True
@@ -587,6 +614,62 @@ def cmd_c23_verdict(args):
     print("m5-c23 recovery verdict: " + json.dumps(verdict, sort_keys=True))
     return 0 if verdict["ok"] else 1
 
+
+def check_controllers(args, lease, evidence):
+    """Run only after recognizing the fixture and acquiring the first lease."""
+    competitor, ungranted = args.controller_tokens
+
+    def h2_status(caller):
+        call = caller.log[-1]
+        return call["http_status"] if call["curl_exit"] == 0 and call["http_version"] == "2" else None
+
+    def check_competitor(_, other):
+        info = other.call("screen_info")
+        evidence["peer_can_read"] = (info.get("outcome") == "ok" and h2_status(other) == "200")
+        if not evidence["peer_can_read"]:
+            return 4
+        for operation, params in (("acquire_input_lease", {}), ("press_key", {"key": "a"})):
+            reply = other.call(operation, params)
+            denied = (h2_status(other) == "200" and reply.get("outcome") == "not_dispatched"
+                      and (reply.get("error") or {}).get("code") == "lease_held_by_another_session"
+                      and "result" not in reply)
+            evidence["peer_" + operation + "_denied"] = denied
+            if not denied:
+                return 4
+        return 0
+
+    def check_ungranted(_, outsider):
+        evidence["ungranted_identity_confirmed"] = outsider.authenticated_without_devices()
+        if not evidence["ungranted_identity_confirmed"]:
+            return 4
+        for operation, params in (("capture", {}), ("press_key", {"key": "a"})):
+            reply = outsider.call(operation, params)
+            # A malformed token, a network failure or a device refusal cannot
+            # establish that the authenticated caller lacked a catalog grant.
+            status = h2_status(outsider)
+            denied = ((status, reply.get("code")) in {
+                ("404", "DEVICE_NOT_FOUND"), ("404", "SERVICE_NOT_FOUND"), ("403", "FORBIDDEN"),
+            } and reply.get("execution") == "not_dispatched"
+                      and "result" not in reply and "_png" not in reply)
+            evidence["ungranted_" + operation + "_denied"] = denied
+            evidence["ungranted_" + operation + "_status"] = status
+            if not denied:
+                return 4
+        return 0
+
+    evidence["holder_warned"] = (lease.get("held") is True and prior_input_warning(lease))
+    if not evidence["holder_warned"]:
+        return False
+    for token_file, check in ((competitor, check_competitor), (ungranted, check_ungranted)):
+        # Each temporary caller gets the same signal-safe header cleanup and
+        # release-on-error path. Do not copy its raw calls into public evidence.
+        other = argparse.Namespace(**vars(args))
+        other.token_file, other.out = token_file, None
+        if cmd_consumer_flow(other, check) != 0:
+            return False
+    return True
+
+
 def consumer_flow(args, consumer) -> int:
     with open(args.state) as handle:
         state = json.load(handle)
@@ -621,6 +704,13 @@ def consumer_flow(args, consumer) -> int:
     lease = consumer.call("acquire_input_lease")
     if lease.get("outcome") != "answered_locally":
         return 4
+    if getattr(args, "controller_tokens", None):
+        controllers = {}
+        controllers["ok"] = check_controllers(args, lease.get("result") or {}, controllers)
+        with open(os.path.join(out, "controllers.json"), "w") as handle:
+            json.dump(controllers, handle, indent=2, sort_keys=True)
+        if not controllers["ok"]:
+            return 4
     entry, button = state["entry"], state["button"]
     focus = consumer.call("click", {"capture": identity,
                                     "x": entry["x"] + entry["width"] // 2,
@@ -707,6 +797,7 @@ def main() -> int:
     for name in ("--consumer-port", "--device", "--service", "--ca", "--token-file", "--state", "--out", "--text"):
         p.add_argument(name, required=True)
     p.add_argument("--reset-entry", action="store_true")
+    p.add_argument("--controller-tokens", nargs=2, metavar=("PEER_FILE", "UNGRANTED_FILE"))
     p.set_defaults(fn=cmd_consumer)
     p = sub.add_parser("m5-c23-recovery")
     for name in ("--consumer-port", "--device", "--service", "--ca", "--token-file", "--state", "--out"):

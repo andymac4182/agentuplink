@@ -25,6 +25,7 @@
 #                      tunnel-exit-node (built --features cua) and tunnel-deadman
 #   RELAY_BIN          host tunnel-relay (default: cargo build it)
 #   TART               tart binary (default: tart on PATH; pinned 2.38.0)
+#   M5_CUA_CONTROLLERS=1   check two more synthetic callers on this fresh guest
 #   KEEP_VM=1          do not delete the clone (for debugging only)
 #
 # Prerequisite: OpenSSL >= 3.5 with ML-DSA-65 support. The direct device
@@ -58,6 +59,10 @@ DEMO_TEXT="agentuplink-demo"
 
 die() { echo "m5-cua-demo: $*" >&2; exit 1; }
 log() { echo "m5-cua-demo: $*" >&2; }
+case "${M5_CUA_CONTROLLERS:-0}" in
+  0|1) ;;
+  *) die "M5_CUA_CONTROLLERS must be 0 or 1" ;;
+esac
 require_mldsa65() {
   probe="$1/.mldsa-65-probe"
   if ! openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=agent-uplink ML-DSA capability probe" \
@@ -249,6 +254,37 @@ cp "${RECORDS}" "${S}/catalog.toml"
 ( cd "${S}" && "${RELAY_BIN}" provision-catalog --config "${WORK}/relay.toml" --records catalog.toml --dry-run ) >&2
 "${RELAY_BIN}" activate-first-incarnation --config "${WORK}/relay.toml" >&2
 ( cd "${S}" && "${RELAY_BIN}" provision-catalog --config "${WORK}/relay.toml" --records catalog.toml ) >&2
+# The third user has the same issuer, tenant and bearer scope as the
+# others. Only the service grant is absent.
+controller_args=()
+if [ "${M5_CUA_CONTROLLERS:-0}" = 1 ]; then
+  tenant="11111111-1111-4111-8111-111111111111"
+  peer="44444444-4444-4444-8444-444444444444"
+  for subject in trial-peer trial-ungranted; do
+    user="${peer}"
+    if [ "${subject}" = trial-ungranted ]; then user="55555555-5555-4555-8555-555555555555"; fi
+    cat >"${S}/user.toml" <<EOF
+[user]
+tenant = "${tenant}"
+id = "${user}"
+display_name = "${subject}"
+oidc_subject = "${subject}"
+role = "member"
+EOF
+    ( cd "${S}" && "${RELAY_BIN}" add-user --config "${WORK}/relay.toml" --records user.toml ) >&2
+    python3 "${TOOLS}" token "${S}/issuer-key.pem" "${ISSUER}" "${AUDIENCE}" "${subject}" >"${S}/${subject}.token"
+  done
+  cat >"${S}/grant.toml" <<EOF
+[grant]
+tenant = "${tenant}"
+user = "${peer}"
+device = "${DEVICE}"
+service = "${SERVICE}"
+operations = ["http:invoke"]
+EOF
+  ( cd "${S}" && "${RELAY_BIN}" set-grant --config "${WORK}/relay.toml" --records grant.toml ) >&2
+  controller_args=(--controller-tokens "${S}/trial-peer.token" "${S}/trial-ungranted.token")
+fi
 RUST_LOG=warn "${RELAY_BIN}" serve --config "${WORK}/relay.toml" 2>"${WORK}/relay.log" &
 RELAY_PID=$!
 CLEANUP+=("kill ${RELAY_PID} 2>/dev/null; sleep 1")
@@ -294,7 +330,7 @@ chmod 600 "${S}/token"
 gexec cat /tmp/cua-fixture/state.json >"${S}/state.json"
 set +e
 python3 "${TOOLS}" consumer --consumer-port "${CONSUMER_PORT}" --device "${DEVICE}" --service "${SERVICE}" \
-  --ca "${S}/consumer-ca.pem" --token-file "${S}/token" --state "${S}/state.json" --out "${OUT}" --text "${DEMO_TEXT}"
+  --ca "${S}/consumer-ca.pem" --token-file "${S}/token" --state "${S}/state.json" --out "${OUT}" --text "${DEMO_TEXT}" ${controller_args[@]+"${controller_args[@]}"}
 consumer_exit=$?
 set -e
 if [ "${M5_C23_RECOVERY}" = 1 ]; then
@@ -346,7 +382,7 @@ print(json.dumps({"button1_down": bool(mask & X.Button1Mask), "shift_mask": bool
 fi
 
 # ---- the verdict, from the application's own state file --------------------------
-python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" <<'EOF'
+python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" "${M5_CUA_CONTROLLERS:-0}" <<'EOF'
 import json, sys
 out, text, consumer_exit = sys.argv[1], sys.argv[2], int(sys.argv[3])
 before = json.load(open(f"{out}/fixture-state-before.json"))
@@ -365,6 +401,14 @@ verdict["ok"] = (consumer_exit == 0 and verdict["clicks_after"] == verdict["clic
                  and verdict["text_matches"] and verdict["markers_match_fixture"]
                  and verdict["unleased_click"] == "lease_not_held"
                  and verdict["stale_click"] == "capture_superseded")
+if sys.argv[5] == "1":
+    with open(f"{out}/controllers.json") as handle:
+        controllers = json.load(handle)
+    verdict["controllers"] = controllers
+    verdict["ok"] = verdict["ok"] and all(controllers.get(k) is True for k in (
+        "ok", "holder_warned", "ungranted_identity_confirmed", "peer_can_read", "peer_acquire_input_lease_denied",
+        "peer_press_key_denied", "ungranted_capture_denied", "ungranted_press_key_denied",
+    ))
 c23_path = sys.argv[4]
 if c23_path:
     with open(c23_path) as recovery_file:

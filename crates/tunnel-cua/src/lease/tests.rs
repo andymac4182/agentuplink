@@ -9,6 +9,27 @@ const B: SessionId = SessionId::new(2);
 const R0: GrantRevision = GrantRevision::new(0);
 const R1: GrantRevision = GrantRevision::new(1);
 
+/// Every grant carries a conservative warning, including a later holder and
+/// a fresh registry standing in for a device reconnect.
+#[test]
+fn every_grant_warns_about_unresolved_prior_input_after_replacement() {
+    let target = target();
+    let mut leases = InputLeases::new();
+    let first = leases.acquire(&target, A, R0).unwrap();
+    assert_eq!(first.prior_input_residue(), RESTART_RESIDUE);
+
+    leases.release(&first).unwrap();
+    let later = leases.acquire(&target, B, R0).unwrap();
+    assert_eq!(later.prior_input_residue(), RESTART_RESIDUE);
+
+    // A new registry has no in-memory relationship to the prior one. The
+    // warning still appears because it is policy, not supervisor state.
+    let reconnected = InputLeases::new()
+        .acquire(&target, A, R0)
+        .expect("the fresh registry starts unleased");
+    assert_eq!(reconnected.prior_input_residue(), RESTART_RESIDUE);
+}
+
 /// **The refusal, with a holder that genuinely holds.**
 ///
 /// The trap the scoping document names is *a lease refusal where no lease was

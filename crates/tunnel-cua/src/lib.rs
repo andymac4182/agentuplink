@@ -94,6 +94,7 @@ pub mod marker;
 pub mod operation;
 pub mod outcome;
 pub mod plan;
+mod residue;
 pub mod schema;
 pub mod supervision;
 

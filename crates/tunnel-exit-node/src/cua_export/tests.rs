@@ -97,6 +97,19 @@ fn outcome(answer: &Value) -> &str {
     answer["outcome"].as_str().unwrap_or_default()
 }
 
+fn assert_prior_input_warning(answer: &Value) {
+    assert_eq!(outcome(answer), "answered_locally", "{answer}");
+    assert_eq!(
+        answer["result"]["prior_input_residue"],
+        json!({
+            "pointer_button_may_be_down": true,
+            "key_may_be_held": true,
+            "effect_may_be_partial": true,
+        }),
+        "every lease grant warns that prior input may remain unresolved"
+    );
+}
+
 /// **The demo path, against the ledger.** Capture, take the lease, click on
 /// the capture through a 2x scale derived from the declared point space, and
 /// type -- and the fixture records exactly one click, at the converted point,
@@ -136,7 +149,7 @@ async fn a_consumer_captures_clicks_and_types_through_the_export() {
     assert_eq!(backend.ledger().pointer_clicks(), 0);
 
     let lease = call(&export, "agent-a", LEASE_ACQUIRE, json!({})).await;
-    assert_eq!(outcome(&lease), "answered_locally", "{lease}");
+    assert_prior_input_warning(&lease);
     assert_eq!(lease["result"]["held"], true);
 
     let clicked = call(
@@ -161,6 +174,7 @@ async fn a_consumer_captures_clicks_and_types_through_the_export() {
     let other = call(&export, "agent-b", LEASE_ACQUIRE, json!({})).await;
     assert_eq!(outcome(&other), "not_dispatched");
     assert_eq!(other["error"]["code"], "lease_held_by_another_session");
+    assert!(other.get("result").is_none());
     let refused = call(&export, "agent-b", "press_key", json!({"key": "a"})).await;
     assert_eq!(outcome(&refused), "not_dispatched");
 
@@ -172,10 +186,36 @@ async fn a_consumer_captures_clicks_and_types_through_the_export() {
     // Released, the second principal may act.
     let released = call(&export, "agent-a", LEASE_RELEASE, json!({})).await;
     assert_eq!(outcome(&released), "answered_locally", "{released}");
+    assert!(released["result"].get("prior_input_residue").is_none());
     let taken = call(&export, "agent-b", LEASE_ACQUIRE, json!({})).await;
-    assert_eq!(outcome(&taken), "answered_locally");
+    assert_prior_input_warning(&taken);
     assert_eq!(export.diagnostics().sessions, 2);
     export.shutdown().await;
+    backend.stop();
+}
+
+/// The warning survives a backend/export replacement because it is returned
+/// with each grant, rather than retained by one supervisor instance. This
+/// synthetic backend never sends input to a desktop.
+#[tokio::test]
+async fn a_replacement_export_warns_on_the_later_lease_grant() {
+    let backend = FixtureBackend::start().await.expect("fixture");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let settings = settings(workspace.path(), &backend, None);
+    let previous = CuaExport::from_settings(&settings).expect("previous export");
+
+    let first = call(&previous, "agent-a", LEASE_ACQUIRE, json!({})).await;
+    assert_prior_input_warning(&first);
+    previous.shutdown().await;
+
+    let replacement = CuaExport::from_settings(&settings).expect("replacement export");
+    let later = call(&replacement, "agent-b", LEASE_ACQUIRE, json!({})).await;
+    assert_prior_input_warning(&later);
+    assert_eq!(backend.ledger().pointer_clicks(), 0);
+    assert_eq!(backend.ledger().typed_characters(), 0);
+    assert!(backend.ledger().points().is_empty());
+
+    replacement.shutdown().await;
     backend.stop();
 }
 
