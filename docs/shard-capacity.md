@@ -262,6 +262,78 @@ or associated snapshots. After cleanup the demo reported the pinned commit
 and readiness. The guest flow verified both exits, group routing, token
 exchange, both Envoys and sign-out.
 
+## December 30 AWS cold starts and repeated saturation
+
+Candidate `c621ff243` used the same three-zone topology, shared TLS Redis,
+120-second parking and quiet TLS as the published trial. The direct relay
+wake path now uses the existing combined Redis identity and owner read for
+relay-issued wake tickets. Catalog-issued tickets still require consumption.
+Parking releases unused request table storage. The candidate also includes
+changes on main since the published baseline, so this comparison cannot
+attribute the full cold-start change to one patch.
+
+Each cycle started with parked exits. Each worker offered 800 POSTs/s for
+25 seconds to open all 20,000 data sockets, then started a 1,250 POST/s
+phase 37 seconds after the first offer. That phase included five seconds of
+warmup and 60 aligned seconds with 384 callers. Each request carried 256
+bytes each way. The idle samples began 150 seconds after the window ended
+and covered 30 seconds at four samples/s. Each cycle verified all 303,750
+requests across the three hosts, including the primer, warmup and drain.
+
+| Allocator and cycle | Cold p99, worst host | Lowest verified calls/s by zone A, B, C | Highest parked RSS |
+| --- | ---: | --- | ---: |
+| System 1 | 243 ms | 1,230 / 1,223 / 1,232 | 848.0 MiB |
+| System 2 | 406 ms | 1,222 / 1,216 / 1,223 | 883.9 MiB |
+| System 3 | 3,706 ms | 1,162 / 1,185 / 1,167 | 905.2 MiB |
+| jemalloc 1 | 265 ms | 1,167 / 1,170 / 1,170 | 510.6 MiB |
+| jemalloc 2 | 910 ms | 1,176 / 1,177 / 1,179 | 532.7 MiB |
+| jemalloc 3 | 990 ms | 1,236 / 1,233 / 1,230 | 537.7 MiB |
+
+The only build change between these two series was `alloc-jemalloc`.
+The first restart logged a membership bootstrap failure. All three processes
+recovered before load. Both target groups were healthy, executable digests
+matched and the three process IDs stayed fixed within each series.
+The jemalloc series held 20,000 exits per host with zero worker losses,
+retries or ended exits. Each host returned to 20,000 sockets at idle.
+The peak under load was 945.5 MiB. The 900 MiB limit applies to parked RSS.
+The release workflow selects jemalloc for Linux ARM64 GNU and includes the
+allocator in the dependency notices. Other release targets are unchanged.
+These AWS runs tested a private build, not the later merged release archive.
+
+### Replacement checks on the same jemalloc processes
+
+We stopped and immediately replaced all worker processes. All exits were
+ready in 128 seconds, with 1,354 / 1,348 / 1,351 startup refusals.
+Every refusal reported `OWNER_BUSY`. The lifetime error check correctly
+failed. No ready exit disconnected and the counters stayed fixed through
+the window. The sustained minima were 1,164 / 1,165 / 1,165 and the
+highest idle sample was 527.5 MiB.
+
+For planned replacement we stopped all workers, waited for zero sessions
+on all relays and allowed 35 more seconds for the 30-second leases to
+expire before connecting at 160 exits/s per worker. All 60,000 exits were
+ready in 128 seconds with zero retries or losses. Each relay verified
+at least 1,168 calls in every common second. Peak parked RSS was 526.5 MiB.
+Each replacement trial verified another 303,750 requests. Do not override
+owner fencing to suppress an immediate replacement refusal.
+
+The candidate passed 1,547 relay-engine library tests and strict Clippy for
+the engine library and tests on ARM64. A separate disposable Redis trial
+exercised the new two-cycle gate with 24 exits. For a single-host check,
+build the fleet example and a release relay with `--features alloc-jemalloc`
+as described in the fleet script and run the following on a suitable host.
+
+```sh
+python3 scripts/relay-fleet.py --private --ws 20000 --rate 160 --idle 30 \
+  --settings 'device_quiet_tls = true' --park-cycles 3 --park-seconds 120 \
+  --parked-limit-mib 900 --prime-rps 800 --calls 1250x256/256 --callers 384 \
+  --call-seconds 70 --trim-seconds 5 --target-rps 1000
+```
+
+This local regression check uses one host and trims both ends of its own
+call window. The AWS results used synchronized workers and independent
+relay samples. No single-host test certifies three-host capacity.
+
 ## Check a saved trial offline
 
 Use one opt-in `relay_groups` stdout JSONL file or `-` for stdin. Pin the duration,
