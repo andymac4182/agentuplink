@@ -1,5 +1,106 @@
 # Small RPCs beside bulk relay traffic
 
+## Eight streams under contention
+
+Reserving a stream for short calls kept them moving in all four heavy
+paused-reader trials. Two of the four unpartitioned trials completed **zero
+calls**. The smaller transfers also exposed a trade-off. With isolation,
+HTTP/2 mixed uploads lost useful throughput and HTTP/3 mixed downloads had
+higher RPC p99. Isolation stays opt-in. This exploration used two repeats on
+a shared host. It has no frozen limits or holdout and leaves the six-stream
+result below unchanged.
+
+### One caller and eight bulk workers
+
+Each side used one connection with eight streams. The shared pool let
+either class use all eight. The partition reserved one for RPC and seven for
+bulk. Each bulk operation transferred 32 KiB. The paused reader waited
+25 ms. The table gives the median of two window p99 values and the median
+useful throughput, counting only verified bytes in the measured interval.
+A dash means the profile did not offer that class.
+
+| Carrier | Profile | Shared p99 (ms) | Split p99 (ms) | Shared MiB/s | Split MiB/s |
+| --- | --- | ---: | ---: | ---: | ---: |
+| HTTP/2 | `bulk-down` | — | — | 115.56 | 84.34 |
+| HTTP/2 | `bulk-down-paused` | — | — | 8.37 | 7.28 |
+| HTTP/2 | `bulk-up` | — | — | 91.28 | 104.73 |
+| HTTP/2 | `mixed-down` | 16.20 | 6.65 | 75.81 | 92.38 |
+| HTTP/2 | `mixed-down-paused` | 42.19 | 32.85 | 7.34 | 7.42 |
+| HTTP/2 | `mixed-up` | 22.58 | 24.19 | 66.92 | 55.02 |
+| HTTP/2 | `rpc-only` | 0.76 | 0.62 | — | — |
+| HTTP/3 | `bulk-down` | — | — | 36.87 | 33.88 |
+| HTTP/3 | `bulk-down-paused` | — | — | 8.35 | 7.57 |
+| HTTP/3 | `bulk-up` | — | — | 31.66 | 35.67 |
+| HTTP/3 | `mixed-down` | 13.12 | 19.03 | 40.27 | 39.14 |
+| HTTP/3 | `mixed-down-paused` | 3.60 | 2.72 | 8.19 | 8.18 |
+| HTTP/3 | `mixed-up` | 28.94 | 19.01 | 31.89 | 34.28 |
+| HTTP/3 | `rpc-only` | 2.62 | 1.73 | — | — |
+
+All 56 windows passed native validation. The shared pool completed 77,638
+calls and 200,637 bulk operations. The partition completed 86,890 calls
+and 195,799 bulk operations. Neither side reported errors, refusals or
+timeouts. Each mixed window recorded at least 283 overlapping operations
+with shared capacity and 287 with partitioned capacity. Both peaked at
+eight active streams and 274,224 charged bytes. The maximum queue depth
+rose from two to seven. The longest observed RPC queue delay fell from
+480.08 ms to 0.69 ms.
+
+### Larger paused downloads
+
+Both follow-ups used 128 KiB downloads with a 125 ms pause and a one
+second warmup. The order alternated within each HTTP version. Each cell
+shows the first and second repeat in that order.
+
+| Offered calls + bulk | Carrier | Shared calls completed | Split calls completed | Shared p99 (ms) | Split p99 (ms) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 + 12 | HTTP/2 | 66, 0 | 97, 104 | 1,899.07, unavailable | 165.22, 134.57 |
+| 1 + 12 | HTTP/3 | 0, 171 | 3,026, 2,872 | unavailable, 2,347.21 | 14.13, 15.81 |
+| 2 + 7 | HTTP/2 | 131, 308 | 300, 312 | 147.45, 131.06 | 136.79, 143.38 |
+| 2 + 7 | HTTP/3 | 6,155, 6,929 | 6,072, 8,840 | 7.66, 7.26 | 16.60, 10.81 |
+
+With one caller and twelve transfers, the shared HTTP/2 second window
+and HTTP/3 first window had no latency samples or overlap. They failed
+validation even though bulk work continued. Neither is assigned a latency.
+With two callers and seven transfers, all eight windows passed. Reserving
+two streams for calls and six for bulk increased HTTP/3 p99 in both
+repeats. Useful HTTP/3 throughput fell from 6.77 and 6.75 MiB/s to
+5.69 and 5.62 MiB/s.
+
+### Reproduce the eight-stream probes
+
+The [72 sanitized records](evidence/mesh-mixed/eight-stream-probes.jsonl.gz)
+retain the window settings, ordering, revisions, binary digest, native
+counters, per-class latency and validation results. The two failed records
+carry a reason and null latency. They are excluded from any claim of
+successful validation. The driver recorded its original pre-rebase revision
+`d659fb52b`. The benchmark driver, workload validator and report script
+are byte-identical at the published `0b2935fe2`. The same Rust 1.100.1
+binary ran both sides on macOS arm64, Apple M1 Pro, with two runtime
+workers and a 256-byte request and 1,024-byte reply.
+
+Set `BINARY` to the release build of the `tunnel-transport` example
+`mesh_bench` at the revision below. Use fresh output files for each run.
+
+```sh
+revision=c8fcc9ccccb6a0243714c5a55b861aa1163423d4
+out=$(mktemp -d)
+python3 -I -B scripts/mesh-mixed-load.py \
+  --link loopback --mode h2 --mode h3 --toolchain rustc-1.100.1 \
+  --baseline-revision "$revision" --candidate-revision "$revision" \
+  --baseline-binary "$BINARY" --candidate-binary "$BINARY" \
+  --baseline-out "$out/baseline.jsonl" --candidate-out "$out/candidate.jsonl" \
+  --rounds 2 --streams 8 --rpc-slots 1 --bulk-slots 7 --workers 2 \
+  --call-c 1 --call-in 256 --call-out 1024 --bulk-k 8 --bulk-bytes 32768 \
+  --pause-ms 25 --warm-ms 750 --duration-s 6 --min-samples 100 \
+  --seed 741 --calibration-only
+```
+
+For the larger downloads, select `--profile mixed-down-paused` and set
+`--bulk-bytes 131072 --pause-ms 125 --warm-ms 1000`. The one-caller run
+used `--bulk-k 12 --min-samples 32`. The two-caller run used
+`--call-c 2 --bulk-k 7 --rpc-slots 2 --bulk-slots 6 --duration-s 8`
+and retained the 100-sample minimum.
+
 ## Six streams with FIFO handoff
 
 **This holdout missed 21 checks.** Twelve were RPC p99 limits and nine
