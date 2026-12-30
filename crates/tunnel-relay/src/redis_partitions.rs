@@ -71,15 +71,14 @@ fn read_profiles(args: &[OsString]) -> Result<Vec<Profile>, Box<dyn Error>> {
                 "a partition group requires distinct partition names and Redis slots".into(),
             );
         }
-        for bind in [
-            Some(config.consumer_bind),
-            Some(config.device_bind),
-            config.metrics_bind,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            reserve(&mut listeners, bind)?;
+        if let Some(proxy) = &config.proxy_terminated {
+            reserve(&mut listeners, proxy.bind)?;
+        } else {
+            reserve(&mut listeners, config.consumer_bind)?;
+            reserve(&mut listeners, config.device_bind)?;
+            if let Some(metrics) = config.metrics_bind {
+                reserve(&mut listeners, metrics)?;
+            }
         }
         profiles.push(Profile {
             path: path.to_owned(),
@@ -139,20 +138,30 @@ async fn shutdown(all: Vec<Serving>) -> Result<(), Box<dyn Error>> {
             Serving::Single {
                 running,
                 continuity,
+                mut proxy_ingress,
                 #[cfg(feature = "public")]
                 public,
             } => {
                 if let Some(task) = continuity {
                     task.stop();
                 }
+                let stopped = match &mut proxy_ingress {
+                    Some(listener) => listener.stop_accepting().await,
+                    None => Ok(()),
+                };
                 #[cfg(feature = "public")]
                 if let Some(service) = public {
                     service.shutdown().await;
                 }
-                running
+                let drained = running
                     .shutdown()
                     .await
-                    .map_err(|e| Box::new(e) as Box<dyn Error>)
+                    .map_err(|e| Box::new(e) as Box<dyn Error>);
+                let joined = match proxy_ingress {
+                    Some(listener) => listener.finish().await,
+                    None => Ok(()),
+                };
+                stopped.and(drained).and(joined)
             }
             // read_profiles rejects private peer membership for a group.
             Serving::Cluster(_) => Err("unexpected peer cluster in partition group".into()),
@@ -183,8 +192,16 @@ pub(super) async fn serve(args: &[OsString]) -> Result<(), Box<dyn Error>> {
                     return Err("a serving partition stopped during startup".into());
                 }
             };
-            if let Serving::Single { running: relay, .. } = &started {
+            if let Serving::Single {
+                running: relay,
+                proxy_ingress,
+                ..
+            } = &started
+            {
                 failures.push(relay.shutdown_requested());
+                if let Some(listener) = proxy_ingress {
+                    failures.push(listener.ended.clone().cancelled_owned());
+                }
             }
             running.push(started);
         }

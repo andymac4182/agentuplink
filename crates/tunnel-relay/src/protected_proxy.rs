@@ -56,9 +56,9 @@ impl ServeConfig {
                 "[cloudfront] and [protected_proxy] are separate device ingress profiles",
             ));
         }
-        if self.embedded.is_some() || self.device_masque {
+        if self.embedded.is_some() || self.proxy_terminated.is_some() || self.device_masque {
             return Err(ConfigError::Invalid(
-                "[protected_proxy] requires a dedicated device WebSocket listener without [embedded] or device_masque",
+                "[protected_proxy] requires a dedicated device WebSocket listener without [embedded], [proxy_terminated] or device_masque",
             ));
         }
         if config.last_hop_client_ca.as_os_str().is_empty()

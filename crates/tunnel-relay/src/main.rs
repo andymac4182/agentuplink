@@ -1123,6 +1123,7 @@ enum Serving {
 /// The owned origin accept loop for `[proxy_terminated]`.
 struct ProxyTerminatedListener {
     stop: CancellationToken,
+    ended: CancellationToken,
     stopped_accepting: Option<oneshot::Receiver<()>>,
     task: JoinHandle<Result<(), std::io::Error>>,
 }
@@ -1132,7 +1133,7 @@ impl ProxyTerminatedListener {
         listener: TcpListener,
         router: Router,
         config: &tunnel_relay::ProxyTerminatedConfig,
-        relay_stop: CancellationToken,
+        relay_stop: tokio_util::sync::WaitForCancellationFutureOwned,
         max_connections: usize,
     ) -> Result<Self, Box<dyn Error>> {
         let networks = config.trusted_proxy_networks();
@@ -1149,7 +1150,7 @@ impl ProxyTerminatedListener {
         ));
         let stop = CancellationToken::new();
         let (stopped_tx, stopped_accepting) = oneshot::channel();
-        let task = tokio::spawn(serve_proxy_origin(
+        let serving = serve_proxy_origin(
             listener,
             router,
             networks,
@@ -1157,9 +1158,19 @@ impl ProxyTerminatedListener {
             relay_stop,
             max_connections,
             stopped_tx,
-        ));
+        );
+        // The partition supervisor also needs to notice a listener failure
+        // while a later partition is still starting. Keep the join handle
+        // here for orderly drain and preserve failures, including panics.
+        let ended = CancellationToken::new();
+        let on_drop = ended.clone().drop_guard();
+        let task = tokio::spawn(async move {
+            let _on_drop = on_drop;
+            serving.await
+        });
         Ok(Self {
             stop,
+            ended,
             stopped_accepting: Some(stopped_accepting),
             task,
         })
@@ -1208,17 +1219,22 @@ async fn serve_proxy_origin(
     router: Router,
     networks: Vec<tunnel_relay::TrustedProxyCidr>,
     stop: CancellationToken,
-    relay_stop: CancellationToken,
+    relay_stop: tokio_util::sync::WaitForCancellationFutureOwned,
     max_connections: usize,
     stopped_accepting: oneshot::Sender<()>,
 ) -> Result<(), std::io::Error> {
     let permits = Arc::new(tokio::sync::Semaphore::new(max_connections));
     let connections_stop = CancellationToken::new();
     let mut connections = JoinSet::new();
+    tokio::pin!(relay_stop);
+    let mut relay_stopped = false;
     let accept_result = loop {
         tokio::select! {
             _ = stop.cancelled() => break Ok(()),
-            _ = relay_stop.cancelled() => break Ok(()),
+            _ = &mut relay_stop => {
+                relay_stopped = true;
+                break Ok(());
+            }
             joined = connections.join_next(), if !connections.is_empty() => {
                 let _ = joined;
             }
@@ -1255,8 +1271,8 @@ async fn serve_proxy_origin(
     // remain available for the relay's ordered drain. The relay token is
     // cancelled after it closes its sessions; then any remaining origin
     // connections are cut off and joined.
-    if accept_result.is_ok() && !relay_stop.is_cancelled() {
-        relay_stop.cancelled().await;
+    if accept_result.is_ok() && !relay_stopped {
+        relay_stop.await;
     }
     connections_stop.cancel();
     while connections.join_next().await.is_some() {}
@@ -1645,7 +1661,7 @@ async fn start_listeners(
             listener,
             router,
             proxy,
-            running.shutdown_token(),
+            running.shutdown_requested(),
             config.listener_max_connections.saturating_mul(2),
         )?;
         eprintln!("tunnel-relay proxy-terminated listening: origin={address} protocol=http/1.1");
