@@ -113,13 +113,39 @@ class Capacity(unittest.TestCase):
         with self.assertRaises(ValueError):
             script["host_summary"]([], 10000)
 
+    def test_cpu_time_is_for_one_continuous_non_root_cgroup(self):
+        sample, cores = script["cgroup_cpu"], script["cgroup_cores"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            membership = root / "current"
+            self.assertIsNone(sample(membership, root))
+            (root / "cpu.stat").write_text("usage_usec 1234\n")
+            for invalid in ["0::/", "1:cpu:/", "0::/child/..", "0:://"]:
+                membership.write_text(invalid)
+                self.assertIsNone(sample(membership, root))
+            membership.write_text("2:cpu:/other\n0::/child\n")
+            (root / "child").mkdir()
+            stats = root / "child" / "cpu.stat"
+            for invalid in ["user_usec 10", "usage_usec bad", "usage_usec -3"]:
+                stats.write_text(invalid)
+                self.assertIsNone(sample(membership, root))
+            stats.write_text("user_usec 100\nusage_usec 1000000\n")
+            first = sample(membership, root)
+            stats.write_text("usage_usec 4500000\n")
+            last = sample(membership, root)
+            self.assertEqual(cores(first, last, 2), 1.75)
+            self.assertEqual(cores(first, first, 2), 0)
+            for a, b in [(None, last), (first, None), (last, first), (first, (0, 0, last[2]))]:
+                self.assertIsNone(cores(a, b, 2))
+
     def test_host_cpu_covers_one_interval_and_incomplete_totals_are_unknown(self):
         row = dict(sample_seconds=10, relay_mib=80, relay_footprint_mib=None, exits_footprint_mib=None,
                    relay_files=31, redis_mib=10, exits_mib=20, redis_script_us=888,
                    relay_cores=3, redis_cores=0.25, exits_cores=1, computer_cores=16)
         other = dict(row, sample_seconds=8, relay_cores=2, redis_script_us=None)
-        result = script["host_usage"]([row, other], 12, dict(computer_cores=16, stolen_cores=None))
+        result = script["host_usage"]([row, other], 12, dict(computer_cores=16, stolen_cores=None, cgroup_cores=9.5))
         self.assertEqual(result["computer_cores"], 16)
+        self.assertEqual(result["cgroup_cores"], 9.5)
         self.assertEqual(result["relay_files"], 62)
         self.assertEqual(result["relay_mib"], 160)
         self.assertEqual(result["relay_cores"], round((30 + 16) / 12, 6))

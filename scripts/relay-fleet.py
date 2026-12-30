@@ -25,6 +25,8 @@ On Linux, to count what Redis saves, and to give the disk a speed:
 
 Each step prints one line of JSON. docs/relay-capacity.md says what they mean.
 On macOS relay_peak_mib, relay_waited and stolen_cores are unavailable (null).
+cgroup_cores measures the runner's non-root Linux cgroup v2, including
+other processes in that group. It is null when unavailable or discontinuous.
 redis_script_us covers all EVAL and EVALSHA work during the sample, including
 maintenance. Unavailable or reset counters have null rates.
 """
@@ -208,6 +210,35 @@ def busy():
         return DARWIN["busy"]()
     user, nice, system, _, _, irq, softirq, steal = map(int, Path("/proc/stat").read_text().split()[1:9])
     return (user + nice + system + irq + softirq) / TICK, steal / TICK
+
+
+def cgroup_cpu(membership=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup")):
+    """Read the current non-root cgroup v2's scheduler CPU time in microseconds."""
+    try:
+        for line in membership.read_text().splitlines():
+            if not line.startswith("0::/"):
+                continue
+            relative = Path(line[4:])
+            if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+                return None
+            with (root / relative / "cpu.stat").open() as stats:
+                identity = os.fstat(stats.fileno())
+                for field in stats:
+                    name, _, value = field.partition(" ")
+                    if name == "usage_usec":
+                        usage = int(value)
+                        if usage >= 0:
+                            return identity.st_dev, identity.st_ino, usage
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def cgroup_cores(before, after, seconds):
+    # Never difference unrelated groups, a reset or a partial observation.
+    if before is None or after is None or before[:2] != after[:2] or after[2] < before[2]:
+        return None
+    return round((after[2] - before[2]) / (seconds * 1e6), 6)
 
 
 def listens(port):
@@ -737,6 +768,7 @@ class Fleet:
             "at": time.monotonic(),
             "relay": {**usage(self.relay.pid), "waited": waited(self.relay.pid)},
             "computer": busy(),
+            "cgroup": cgroup_cpu() if sys.platform.startswith("linux") else None,
             "redis": usage(self.redis.pid),
             "counters": self.redis_counters(),
             "exits": {name: sum(one[name] for one in exits) for name in ("cpu", "mib", "files")},
@@ -768,6 +800,7 @@ class Fleet:
             "relay_waited": optional_rate("relay", "waited"),
             "computer_cores": round((after["computer"][0] - before["computer"][0]) / seconds, 2),
             "stolen_cores": optional_rate("computer", 1),
+            "cgroup_cores": cgroup_cores(before["cgroup"], after["cgroup"], seconds),
             "relay_files": after["relay"]["files"],
             "redis_cores": rate("redis"),
             **redis_rates(before["counters"], after["counters"], seconds),
@@ -1116,7 +1149,7 @@ def host_summary(summaries, expected):
 def host_usage(rows, seconds, host):
     """Combine process totals. Sample host CPU once and keep the separate process costs."""
     result = dict(sample_seconds=seconds, computer_cores=host["computer_cores"],
-                  stolen_cores=host["stolen_cores"], by_relay=rows)
+                  stolen_cores=host["stolen_cores"], cgroup_cores=host["cgroup_cores"], by_relay=rows)
     for field in ("relay_mib", "relay_footprint_mib", "exits_footprint_mib", "relay_files",
                   "redis_mib", "exits_mib", "redis_script_us"):
         values = [r[field] for r in rows]
@@ -1186,6 +1219,7 @@ class RelayHost(Fleet):
         # outermost difference, even when multiple relay processes are busy.
         first, last = before[0]["computer"], after[-1]["computer"]
         host = dict(computer_cores=round((last[0] - first[0]) / seconds, 2),
+                    cgroup_cores=cgroup_cores(before[0]["cgroup"], after[-1]["cgroup"], seconds),
                     stolen_cores=round((last[1] - first[1]) / seconds, 2) if last[1] is not None else None)
         return host_usage(rows, seconds, host)
 
