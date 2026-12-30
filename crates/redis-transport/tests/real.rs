@@ -775,6 +775,9 @@ async fn every_command_of_this_redis_has_a_place() {
             "xread" | "xreadgroup" => Place::Shared, // BLOCK is checked separately.
             "wait" | "waitaof" => Place::Leased,
             "auth" | "select" | "hello" | "client|setname" | "client|setinfo" => Place::Setup,
+            // Valkey's CAPA and IMPORT-SOURCE change the current socket.
+            // Neither may leak to a generic shared, pooled or pipelined call.
+            "client|capa" | "client|import-source" => Place::Refused,
             "client" | "client|reply" | "client|caching" | "client|tracking"
             | "client|no-evict" | "client|no-touch" | "script|debug" | "monitor" | "psync"
             | "sync" | "replconf" | "shutdown" | "quit" | "reset" | "asking" | "readonly"
@@ -1721,7 +1724,15 @@ async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
                 break;
             }
         }
-        assert!(rdb.starts_with(b"REDIS"));
+        // Both snapshot formats start with nine bytes. Redis and older
+        // Valkey use REDIS plus four digits. Valkey 9 can write VALKEY
+        // followed by three digits. Keep the framing and payload checks.
+        let header = rdb.get(..9).expect("complete RDB header");
+        let version = header
+            .strip_prefix(b"REDIS")
+            .or_else(|| header.strip_prefix(b"VALKEY"))
+            .expect("Redis or Valkey RDB signature");
+        assert!(version.iter().all(u8::is_ascii_digit));
         assert!(rdb.windows(key.len()).any(|field| field == key));
         if let SnapshotFraming::FixedLength { bytes } = snapshot {
             assert_eq!(rdb.len() as u64, bytes);
