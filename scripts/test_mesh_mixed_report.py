@@ -1,0 +1,371 @@
+"""Offline orchestration and sanitization tests for mesh-mixed-report.py."""
+
+from __future__ import annotations
+
+import gzip
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+
+SCRIPT = Path(__file__).with_name("mesh-mixed-report.py")
+SPEC = importlib.util.spec_from_file_location("mesh_mixed_report", SCRIPT)
+report = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(report)
+
+
+class FakeValidator:
+    def __init__(self):
+        self.failures = [
+            "h2/mixed-down/repeat=1: useful bulk throughput ratio 0.7000 is below reviewed floor 0.80",
+            "h2/mixed-down/repeat=2: candidate RPC p99 9.000 ms exceeds reviewed limit 8.000 ms",
+        ]
+
+    @staticmethod
+    def counterbalanced_order(repeat):
+        return ["baseline", "candidate"] if repeat % 2 else ["candidate", "baseline"]
+
+    @staticmethod
+    def match_id(mode, profile, repeat, settings):
+        return f"match-{mode}-{profile}-{repeat}"
+
+    @staticmethod
+    def phase_parts(profile, *, side, match_id, repeat, **settings):
+        return f"{profile}:{side}:{match_id}:{repeat}"
+
+    @staticmethod
+    def inspect_native_row(row, **kwargs):
+        if row.get("synthetic_native_valid") is not True:
+            return {}, ["synthetic row rejected"]
+        return row["synthetic_metrics"], []
+
+    @staticmethod
+    def load_threshold_policy(path, modes, profiles, **kwargs):
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+
+    def compare_thresholds(self, rows, policy):
+        return list(self.failures)
+
+    @staticmethod
+    def summarize(rows):
+        groups = {}
+        for row in rows:
+            key = (row["mode"], row["profile"], row["variant"])
+            groups.setdefault(key, []).append(row)
+        result = []
+        for (mode, profile, variant), samples in sorted(groups.items()):
+            calls = [row["validated"].get("call") for row in samples]
+            calls = [item for item in calls if item is not None]
+            bulks = [row["validated"].get("bulk") for row in samples]
+            bulks = [item for item in bulks if item is not None]
+
+            def stat(values):
+                if not values:
+                    return None
+                return {"min": min(values), "median": sum(values) / len(values), "max": max(values)}
+
+            rates = [item["bytes_per_second"] for item in bulks]
+            result.append({
+                "mode": mode,
+                "profile": profile,
+                "variant": variant,
+                "repeat_count": len(samples),
+                "invalid_rows": 0,
+                "rpc_p50_ms": stat([item["p50_ms"] for item in calls]),
+                "rpc_p95_ms": stat([item["p95_ms"] for item in calls]),
+                "rpc_p99_ms": stat([item["p99_ms"] for item in calls]),
+                "useful_bulk_throughput": (
+                    {"median_bytes_per_second": sum(rates) / len(rates)} if rates else None
+                ),
+            })
+        return result
+
+
+class MeshMixedReportTests(unittest.TestCase):
+    REVISION = "a" * 40
+    BINARY_SHA = "b" * 64
+    RUNNER_COMMIT = "c" * 40
+    CONFIG_SHA = "d" * 64
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="mesh-mixed-report-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.validator = FakeValidator()
+        self.settings = {
+            "baseline_revision": self.REVISION,
+            "candidate_revision": self.REVISION,
+            "binary_sha256": {"baseline": self.BINARY_SHA, "candidate": self.BINARY_SHA},
+            "modes": ["h2"],
+            "profiles": ["rpc-only", "mixed-down"],
+            "rounds": 2,
+            "link": "loopback",
+            "call_c": 2,
+            "call_in": 256,
+            "call_out": 1024,
+            "bulk_k": 2,
+            "bulk_bytes": 4096,
+            "pause_ms": 100,
+            "warm_ms": 20,
+            "duration_s": 1,
+            "min_samples": 2,
+            "streams": 4,
+            "rpc_slots": 2,
+            "bulk_slots": 2,
+            "workers": 2,
+            "seed": 741,
+            "toolchain": "rustc-test",
+        }
+        self.policy = {
+            "schema_version": 1,
+            "status": "reviewed",
+            "baseline_revision": self.REVISION,
+            "candidate_revision": self.REVISION,
+            "configuration_sha256": self.CONFIG_SHA,
+            "basis": "Synthetic frozen policy for the offline unit test.",
+            "reviewed_by": "synthetic test",
+            "reviewed_at": "2026-12-30T00:00:00+00:00",
+            "limits": {
+                "h2/rpc-only": {
+                    "basis": "synthetic",
+                    "max_p99_regression_percent": 25,
+                },
+                "h2/mixed-down": {
+                    "basis": "synthetic",
+                    "max_p99_regression_percent": 25,
+                    "min_bulk_throughput_ratio": 0.8,
+                },
+            },
+        }
+        self.policy_path = self.root / "policy.json"
+        self.write_json(self.policy_path, self.policy)
+        self.policy_digest = hashlib.sha256(self.policy_path.read_bytes()).hexdigest()
+
+    def write_json(self, path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value, sort_keys=True, separators=(",", ":")) + "\n",
+                        encoding="utf-8")
+
+    def metrics(self, profile, side):
+        call = {
+            "done": 2,
+            "latency_samples": 2,
+            "p50_ms": 1.0 if side == "baseline" else 1.1,
+            "p95_ms": 2.0 if side == "baseline" else 2.2,
+            "p99_ms": 3.0 if side == "baseline" else 3.3,
+            "refusals": 0,
+            "timeouts": 0,
+            "peak_charged_bytes": 4096,
+            "peak_queue": 1,
+            "queue_delay_total_ms": 2.0,
+            "queue_delay_max_ms": 1.0,
+            "useful_bytes": 2560,
+        }
+        if profile == "rpc-only":
+            return {"call": call}
+        return {
+            "call": call,
+            "bulk": {
+                "done": 2,
+                "refusals": 0,
+                "timeouts": 0,
+                "peak_charged_bytes": 8192,
+                "peak_queue": 2,
+                "queue_delay_total_ms": 4.0,
+                "queue_delay_max_ms": 2.0,
+                "useful_bytes": 8192,
+                "bytes_per_second": 8192.0 if side == "baseline" else 7168.0,
+            },
+        }
+
+    def native_load(self, name, profile, metrics):
+        value = metrics[name]
+        return {
+            "load": name,
+            "errors": 0,
+            "verified_requests": value["done"],
+            "verified_replies": value["done"],
+            "verified_request_bytes": value["done"] * (256 if name == "call" else 4096),
+            "verified_reply_bytes": value["done"] * (1024 if name == "call" else 0),
+        }
+
+    def make_campaign(self, name, threshold_policy=None, failures=None, verdict=None):
+        directory = self.root / f"{name}-artifacts"
+        directory.mkdir()
+        workload = {field: self.settings[field] for field in report.WORKLOAD_FIELDS}
+        rows_by_side = {"baseline": [], "candidate": []}
+        for repeat in range(1, self.settings["rounds"] + 1):
+            order = self.validator.counterbalanced_order(repeat)
+            for mode in self.settings["modes"]:
+                for profile in self.settings["profiles"]:
+                    row_workload = {**workload, "repeat": repeat}
+                    match = self.validator.match_id(mode, profile, repeat, row_workload)
+                    for side in order:
+                        metrics = self.metrics(profile, side)
+                        phase = self.validator.phase_parts(
+                            profile, side=side, match_id=match, repeat=repeat,
+                        )
+                        loads = [self.native_load(key, profile, metrics) for key in metrics]
+                        row = {
+                            "mode": mode,
+                            "profile": profile,
+                            "variant": side,
+                            "round": repeat,
+                            "repeat": repeat,
+                            "match_id": match,
+                            "pair_order": order,
+                            "trial_order": order.index(side),
+                            "phase": phase,
+                            "revision": self.REVISION,
+                            "source_commit": self.REVISION,
+                            "binary_sha256": self.BINARY_SHA,
+                            "isolation": report.SIDE_ISOLATION[side],
+                            "workload_settings": row_workload,
+                            "actual_dials": 1,
+                            "overlapped_operations": 1 if profile.startswith("mixed-") else 0,
+                            "runner_source_commit": self.RUNNER_COMMIT,
+                            "runner_source_clean": True,
+                            "process_usage": {
+                                "client": {"cpu_s": 0.2, "peak_rss_bytes": 1048576,
+                                           "hostname": "must-not-leak"},
+                                "server": {"cpu_s": 0.3, "peak_rss_bytes": 2097152},
+                            },
+                            "host": "must-not-leak",
+                            "raw_payload": "must-not-leak",
+                            "loads": loads,
+                            "synthetic_native_valid": True,
+                            "synthetic_metrics": metrics,
+                        }
+                        rows_by_side[side].append(row)
+        for side in report.SIDES:
+            self.write_jsonl(directory / f"{side}.jsonl", rows_by_side[side])
+        rows = rows_by_side["baseline"] + rows_by_side["candidate"]
+        for row in rows:
+            row["validated"] = row["synthetic_metrics"]
+        summary = self.validator.summarize(rows)
+        if failures is None:
+            failures = []
+        log = {
+            "schema_version": 1,
+            "configuration_sha256": self.CONFIG_SHA,
+            "experiment_settings": self.settings,
+            "artifacts": {
+                side: str((directory / f"{side}.jsonl").resolve()) for side in report.SIDES
+            },
+            "summaries": summary,
+            "threshold_failures": failures,
+            "threshold_policy": threshold_policy,
+            "verdict": verdict or ("failed" if failures else "calibration-only"),
+        }
+        self.write_json(self.root / f"{name}.log", log)
+        outpath = self.root / f"{name}.outpath"
+        outpath.write_text(str(directory.resolve()) + "\n", encoding="utf-8")
+        return report.load_campaign(outpath, name)
+
+    def write_jsonl(self, path, rows):
+        path.write_text(
+            "".join(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n"
+                    for row in rows),
+            encoding="utf-8",
+        )
+
+    def test_report_reuses_validator_and_counts_profile_specific_misses(self):
+        calibration = self.make_campaign("calibration", verdict="calibration-only")
+        failures = list(self.validator.failures)
+        holdout = self.make_campaign(
+            "holdout", threshold_policy=self.policy, failures=failures, verdict="failed",
+        )
+        validated_holdout = report.validate_campaign(holdout, self.validator)
+        validated_calibration = report.validate_campaign(calibration, self.validator)
+        validated_holdout["configuration_sha256"] = self.CONFIG_SHA
+        output, evidence, _ = report.prepare_report(
+            calibration,
+            holdout,
+            self.policy_path,
+            self.policy_digest,
+            self.validator,
+            "synthetic-validator",
+            "e" * 64,
+        )
+        self.assertEqual(output["holdout"]["threshold_failure_count"], 2)
+        self.assertEqual(output["holdout"]["threshold_misses_by_kind"],
+                         {"latency": 1, "throughput": 1, "other": 0})
+        mixed = next(item for item in output["profile_interpretations"]
+                     if item["mode"] == "h2" and item["profile"] == "mixed-down")
+        self.assertEqual(mixed["misses"], {"latency": 1, "throughput": 1, "other": 0})
+        self.assertIn("RPC p99 misses 1/2", mixed["interpretation"])
+        self.assertEqual(output["holdout"]["overlap"]["positive_overlap_row_count"], 4)
+        self.assertEqual(output["holdout"]["byte_verification"]["call"]["errors"], 0)
+        self.assertEqual(output["holdout"]["byte_verification"]["bulk"]["useful_bytes"], 32768)
+        self.assertEqual(len(validated_calibration["rows"]), 8)
+        self.assertEqual(len(validated_holdout["rows"]), 8)
+        self.assertEqual(output["sanitized_evidence"]["sha256"], hashlib.sha256(evidence).hexdigest())
+
+    def test_sanitized_evidence_is_deterministic_and_omits_host_and_payload(self):
+        calibration = self.make_campaign("calibration", verdict="calibration-only")
+        holdout = self.make_campaign(
+            "holdout", threshold_policy=self.policy, failures=list(self.validator.failures),
+            verdict="failed",
+        )
+        validated = {
+            "calibration": report.validate_campaign(calibration, self.validator),
+            "holdout": report.validate_campaign(holdout, self.validator),
+        }
+        first = report.sanitized_evidence_bytes(validated)
+        second = report.sanitized_evidence_bytes(validated)
+        self.assertEqual(first, second)
+        contents = gzip.decompress(first).decode("utf-8")
+        self.assertNotIn("must-not-leak", contents)
+        self.assertNotIn("hostname", contents)
+        self.assertNotIn("raw_payload", contents)
+        record = json.loads(contents.splitlines()[0])
+        self.assertEqual(set(record["process_usage"]["client"]), {"cpu_s", "peak_rss_bytes"})
+        self.assertIn("verified_request_bytes", contents)
+
+    def test_policy_digest_mismatch_is_rejected(self):
+        calibration = self.make_campaign("calibration", verdict="calibration-only")
+        holdout = self.make_campaign(
+            "holdout", threshold_policy=self.policy, failures=list(self.validator.failures),
+            verdict="failed",
+        )
+        with self.assertRaisesRegex(report.ReportError, "frozen policy"):
+            report.prepare_report(
+                calibration,
+                holdout,
+                self.policy_path,
+                "f" * 64,
+                self.validator,
+                "synthetic-validator",
+                "e" * 64,
+            )
+
+    def test_cross_campaign_configuration_mismatch_is_rejected(self):
+        calibration = self.make_campaign("calibration", verdict="calibration-only")
+        holdout = self.make_campaign(
+            "holdout", threshold_policy=self.policy, failures=list(self.validator.failures),
+            verdict="failed",
+        )
+        holdout["log"]["configuration_sha256"] = "f" * 64
+        with self.assertRaisesRegex(report.ReportError, "configuration digests differ"):
+            report.prepare_report(
+                calibration,
+                holdout,
+                self.policy_path,
+                self.policy_digest,
+                self.validator,
+                "synthetic-validator",
+                "e" * 64,
+            )
+
+    def test_saved_summary_must_match_recomputed_summary(self):
+        calibration = self.make_campaign("calibration", verdict="calibration-only")
+        calibration["log"]["summaries"] = []
+        with self.assertRaisesRegex(report.ReportError, "saved summary differs"):
+            report.validate_campaign(calibration, self.validator)
+
+
+if __name__ == "__main__":
+    unittest.main()
