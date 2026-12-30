@@ -250,11 +250,11 @@ jobs:
       - name: Check crypto providers across all locked workspaces
         if: runner.os == 'Linux'
         run: python3 scripts/check-crypto-provider.py
-      - name: Check vendored Quinn flow control
+      - name: Test vendored Quinn library including connection admission
         if: runner.os == 'Linux'
         run: >-
           cargo +1.100.1 test --locked --manifest-path vendor/quinn-proto/Cargo.toml
-          --target-dir target --lib -- connection:: transport_parameters::
+          --target-dir target --lib
       - name: Check lints
         run: cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
       - name: Populate the cargo registry cache for every target
