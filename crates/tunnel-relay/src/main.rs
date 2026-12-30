@@ -23,8 +23,15 @@ mod demo_certificate;
 mod demo_enrollment;
 mod redis_partitions;
 
+use axum::{
+    extract::State,
+    http::{StatusCode, header::HOST},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+};
 use chrono::Utc;
 use std::{
+    collections::HashSet,
     env,
     error::Error,
     ffi::{OsStr, OsString},
@@ -35,7 +42,12 @@ use std::{
     time::Duration,
 };
 
+use axum::Router;
+use axum::extract::Request;
 use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::{EnvFilter, fmt};
 use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
 use tunnel_relay::{
@@ -541,6 +553,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
 /// a certificate from a relay that exits on every start.
 fn check_credentials(path: &Path) -> Result<(), Box<dyn Error>> {
     let config = ServeFile::parse(&fs::read_to_string(path)?)?.config;
+    if config.proxy_terminated.is_some() {
+        println!(
+            "This proxy-terminated profile has no relay TLS serving key: the HTTPS terminator owns the public certificate. Device TLS identities are checked through protocol key proof against the configured device CA ({}).",
+            config.device_tls_client_ca.display()
+        );
+        return Ok(());
+    }
     if !config.has_own_listeners() {
         println!(
             "This configuration has no listener of its own (a relay embedded in a host process): there is no serving credential to check."
@@ -661,6 +680,21 @@ fn check_credentials(path: &Path) -> Result<(), Box<dyn Error>> {
 
 fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
     let config = ServeFile::parse(&fs::read_to_string(path)?)?.config;
+    if let Some(proxy) = &config.proxy_terminated {
+        println!(
+            "Proxy-terminated single-node configuration is valid: origin_bind={} protocol=http/1.1 relay_hostnames={} trusted_proxy_cidrs={} path_prefix={} recovery={}. `serve` owns this one HTTP/1.1 listener; the configured HTTPS proxy terminates public TLS and only the listed source networks and Host names are admitted. This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
+            proxy.bind,
+            proxy.relay_hostnames.len(),
+            proxy.trusted_proxy_cidrs.len(),
+            proxy.path_prefix.as_deref().unwrap_or("/"),
+            if config.recovery.is_some() {
+                "configured"
+            } else {
+                "absent"
+            },
+        );
+        return Ok(());
+    }
     if let Some(embedded) = &config.embedded {
         // An embedded relay has no listener of its own to name.
         println!(
@@ -1021,13 +1055,35 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
         Serving::Single {
             running,
             continuity,
+            mut proxy_ingress,
             #[cfg(feature = "public")]
             public,
         } => {
-            let signal = stop.recv().await?;
+            let signal = if let Some(proxy_ingress) = &mut proxy_ingress {
+                tokio::select! {
+                    signal = stop.recv() => signal?,
+                    result = &mut proxy_ingress.task => {
+                        if let Some(continuity) = &continuity {
+                            continuity.stop();
+                        }
+                        let _ = running.shutdown().await;
+                        let error = match result {
+                            Ok(Ok(())) => "listener ended without a stop request".to_owned(),
+                            Ok(Err(error)) => error.to_string(),
+                            Err(error) => format!("listener task failed: {error}"),
+                        };
+                        return Err(format!("proxy-terminated origin listener stopped: {error}").into());
+                    }
+                }
+            } else {
+                stop.recv().await?
+            };
             eprintln!("tunnel-relay stopping: signal={}", signal.name());
             if let Some(continuity) = continuity {
                 continuity.stop();
+            }
+            if let Some(proxy_ingress) = &mut proxy_ingress {
+                proxy_ingress.stop_accepting().await?;
             }
             drain_unless_interrupted(&mut stop, signal, async move {
                 #[cfg(feature = "public")]
@@ -1037,6 +1093,9 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
                 running.shutdown().await.map_err(Into::into)
             })
             .await?;
+            if let Some(proxy_ingress) = proxy_ingress {
+                proxy_ingress.finish().await?;
+            }
             eprintln!("tunnel-relay stopped: signal={}", signal.name());
             Ok(())
         }
@@ -1051,11 +1110,157 @@ enum Serving {
     Single {
         running: tunnel_relay::RunningRelay,
         continuity: Option<ContinuityTask>,
+        /// The single plain HTTP/1.1 origin listener, when this process is
+        /// configured behind an HTTPS terminator.
+        proxy_ingress: Option<ProxyTerminatedListener>,
         /// With `[public]`.
         #[cfg(feature = "public")]
         public: Option<tunnel_public::Service>,
     },
     Cluster(ClusterServing),
+}
+
+/// The owned origin accept loop for `[proxy_terminated]`.
+struct ProxyTerminatedListener {
+    stop: CancellationToken,
+    stopped_accepting: Option<oneshot::Receiver<()>>,
+    task: JoinHandle<Result<(), std::io::Error>>,
+}
+
+impl ProxyTerminatedListener {
+    fn start(
+        listener: TcpListener,
+        router: Router,
+        config: &tunnel_relay::ProxyTerminatedConfig,
+        relay_stop: CancellationToken,
+        max_connections: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        let networks = config.trusted_proxy_networks();
+        let hostnames = config
+            .relay_hostnames
+            .iter()
+            .filter_map(|hostname| {
+                tunnel_protocol::device_proof::normalize_relay_hostname(hostname)
+            })
+            .collect::<HashSet<_>>();
+        let router = router.layer(middleware::from_fn_with_state(
+            Arc::new(hostnames),
+            require_configured_proxy_host,
+        ));
+        let stop = CancellationToken::new();
+        let (stopped_tx, stopped_accepting) = oneshot::channel();
+        let task = tokio::spawn(serve_proxy_origin(
+            listener,
+            router,
+            networks,
+            stop.clone(),
+            relay_stop,
+            max_connections,
+            stopped_tx,
+        ));
+        Ok(Self {
+            stop,
+            stopped_accepting: Some(stopped_accepting),
+            task,
+        })
+    }
+
+    async fn stop_accepting(&mut self) -> Result<(), Box<dyn Error>> {
+        self.stop.cancel();
+        if let Some(stopped) = self.stopped_accepting.take() {
+            stopped.await.map_err(|error| {
+                format!("proxy-terminated listener accept loop did not stop: {error}")
+            })?;
+        }
+        Ok(())
+    }
+
+    async fn finish(self) -> Result<(), Box<dyn Error>> {
+        self.task.await??;
+        Ok(())
+    }
+}
+
+async fn require_configured_proxy_host(
+    State(hostnames): State<Arc<HashSet<String>>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let configured_host = request.headers().get_all(HOST).iter().collect::<Vec<_>>();
+    let allowed = (configured_host.len() == 1)
+        .then(|| configured_host[0].to_str().ok())
+        .flatten()
+        .and_then(|authority| authority.parse::<http::uri::Authority>().ok())
+        .filter(|authority| !authority.as_str().contains('@'))
+        .and_then(|authority| {
+            tunnel_protocol::device_proof::normalize_relay_hostname(authority.host())
+        })
+        .is_some_and(|hostname| hostnames.contains(&hostname));
+    if allowed {
+        next.run(request).await
+    } else {
+        StatusCode::MISDIRECTED_REQUEST.into_response()
+    }
+}
+
+async fn serve_proxy_origin(
+    listener: TcpListener,
+    router: Router,
+    networks: Vec<tunnel_relay::TrustedProxyCidr>,
+    stop: CancellationToken,
+    relay_stop: CancellationToken,
+    max_connections: usize,
+    stopped_accepting: oneshot::Sender<()>,
+) -> Result<(), std::io::Error> {
+    let permits = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    let connections_stop = CancellationToken::new();
+    let mut connections = JoinSet::new();
+    let accept_result = loop {
+        tokio::select! {
+            _ = stop.cancelled() => break Ok(()),
+            _ = relay_stop.cancelled() => break Ok(()),
+            joined = connections.join_next(), if !connections.is_empty() => {
+                let _ = joined;
+            }
+            accepted = listener.accept() => {
+                let (socket, peer) = match accepted {
+                    Ok(accepted) => accepted,
+                    Err(error) => break Err(error),
+                };
+                if !networks.iter().any(|network| network.contains(peer.ip())) {
+                    continue;
+                }
+                let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                    continue;
+                };
+                let router = router.clone();
+                let connection_stop = connections_stop.child_token();
+                connections.spawn(async move {
+                    let _permit = permit;
+                    let _ = tunnel_transport::serve_io_with_options(
+                        socket,
+                        router,
+                        None,
+                        connection_stop,
+                        tunnel_transport::ListenerTimeouts::default(),
+                        tunnel_transport::ServeIoOptions { single_request: true },
+                    )
+                    .await;
+                });
+            }
+        }
+    };
+    let _ = stopped_accepting.send(());
+    // Stop accepting before `RunningRelay::shutdown`, while upgraded sockets
+    // remain available for the relay's ordered drain. The relay token is
+    // cancelled after it closes its sessions; then any remaining origin
+    // connections are cut off and joined.
+    if accept_result.is_ok() && !relay_stop.is_cancelled() {
+        relay_stop.cancelled().await;
+    }
+    connections_stop.cancel();
+    while connections.join_next().await.is_some() {}
+    accept_result
 }
 
 /// A library startup error as this executable's error type.  The concrete
@@ -1423,6 +1628,36 @@ async fn start_listeners(
     if config.cluster.is_some() && config.public.is_some() {
         options.public_edge = Some(tunnel_relay::public::public_edge(config).map_err(boxed)?);
     }
+    if let Some(proxy) = &config.proxy_terminated {
+        // Bind after authority startup, so an activated-but-unprovisioned
+        // namespace refuses before any listener can serve or claim the node.
+        let listener = TcpListener::bind(proxy.bind).await?;
+        let address = listener.local_addr()?;
+        let device_ca_pem = fs::read(&config.device_tls_client_ca)?;
+        let running = file
+            .start_proxy_terminated(options, catalog, &device_ca_pem)
+            .await?;
+        let router = running
+            .embedded()
+            .ok_or("proxy-terminated relay did not expose its public router")?
+            .router();
+        let proxy_ingress = ProxyTerminatedListener::start(
+            listener,
+            router,
+            proxy,
+            running.shutdown_token(),
+            config.listener_max_connections.saturating_mul(2),
+        )?;
+        eprintln!("tunnel-relay proxy-terminated listening: origin={address} protocol=http/1.1");
+        return single(
+            config,
+            running,
+            redis_catalog,
+            continuity,
+            Some(proxy_ingress),
+        )
+        .await;
+    }
     let consumer_listener = tunnel_transport::listen(config.consumer_bind)?;
     let device_listener = tunnel_transport::listen(config.device_bind)?;
     if config.http_window_large_pool
@@ -1517,7 +1752,7 @@ async fn start_listeners(
     if let Some(listener) = metrics_listener {
         start_metrics(&running, listener);
     }
-    single(config, running, redis_catalog, continuity).await
+    single(config, running, redis_catalog, continuity, None).await
 }
 
 /// Start the public listener beside a running relay, if it is configured.
@@ -1554,6 +1789,7 @@ async fn single(
     running: tunnel_relay::RunningRelay,
     catalog: Arc<RedisCatalog>,
     continuity: Option<(RedisCatalog, Duration)>,
+    proxy_ingress: Option<ProxyTerminatedListener>,
 ) -> Result<Serving, Box<dyn Error>> {
     #[cfg(feature = "public")]
     let public = match start_public(config, &running, catalog).await {
@@ -1574,6 +1810,7 @@ async fn single(
     Ok(Serving::Single {
         running,
         continuity,
+        proxy_ingress,
         #[cfg(feature = "public")]
         public,
     })
@@ -1596,7 +1833,7 @@ async fn start_public_alone(
     if let Some(listener) = metrics_listener {
         start_metrics(&running, listener);
     }
-    single(config, running, catalog, continuity).await
+    single(config, running, catalog, continuity, None).await
 }
 
 #[cfg(not(feature = "public"))]

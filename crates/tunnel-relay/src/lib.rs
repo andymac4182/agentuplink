@@ -25,7 +25,8 @@ pub mod threads;
 
 pub use cloudfront::CloudFrontConfig;
 pub use config::{
-    EmbeddedConfig, HttpForwardServeConfig, OidcJwksSource, RecoveryConfig, ServeConfig, ServeFile,
+    EmbeddedConfig, HttpForwardServeConfig, OidcJwksSource, ProxyTerminatedConfig, RecoveryConfig,
+    ServeConfig, ServeFile, TrustedProxyCidr,
 };
 pub use protected_proxy::ProtectedProxyConfig;
 pub use tunnel_relay_engine::*;

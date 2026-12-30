@@ -248,6 +248,11 @@ pub struct ServeConfig {
     /// proof in protocol.  Requires `[cluster]`.
     #[serde(default)]
     pub embedded: Option<EmbeddedConfig>,
+    /// Opt-in stock process behind an HTTPS-terminating reverse proxy. The
+    /// relay opens one plain HTTP/1.1 origin listener and authenticates the
+    /// proxy by its configured source CIDRs; device sockets use key proof.
+    #[serde(default)]
+    pub proxy_terminated: Option<ProxyTerminatedConfig>,
     #[serde(default)]
     pub node_id: String,
     #[serde(default)]
@@ -486,7 +491,11 @@ impl ServeFile {
                 }
             };
         config.validate()?;
-        if device_quiet_tls && (config.embedded.is_some() || !config.has_own_listeners()) {
+        if device_quiet_tls
+            && (config.embedded.is_some()
+                || config.proxy_terminated.is_some()
+                || !config.has_own_listeners())
+        {
             return Err(ConfigError::Invalid(
                 "device_quiet_tls requires the relay's own device listener",
             ));
@@ -571,6 +580,126 @@ pub struct EmbeddedConfig {
     /// load.
     #[serde(default = "default_embedded_drop_request_headers")]
     pub drop_request_headers: Vec<String>,
+}
+
+/// The stock `tunnel-relay serve` profile for a trusted HTTPS terminator.
+/// Unlike `[embedded]`, this profile owns its HTTP/1.1 listener and runs as
+/// one ordinary, non-cluster relay process.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyTerminatedConfig {
+    /// Plain HTTP origin socket. Restrict it at the network layer to the
+    /// proxy; `trusted_proxy_cidrs` is checked on every accepted TCP socket.
+    #[serde(default = "default_proxy_terminated_bind")]
+    pub bind: SocketAddr,
+    /// Public names devices use, without ports. These names configure key
+    /// proof independently of the request's `Host` header.
+    pub relay_hostnames: Vec<String>,
+    /// Source networks allowed to reach the origin. A `/0` network is refused.
+    pub trusted_proxy_cidrs: Vec<String>,
+    /// Mount every relay route under this path; absent, routes are at root.
+    #[serde(default)]
+    pub path_prefix: Option<String>,
+    /// Headers added by the trusted proxy, removed before relay routes see
+    /// them. An explicit list replaces the defaults.
+    #[serde(default = "default_embedded_drop_request_headers")]
+    pub drop_request_headers: Vec<String>,
+}
+
+/// One parsed, bounded source network for the proxy origin listener.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TrustedProxyCidr {
+    network: std::net::IpAddr,
+    prefix: u8,
+}
+
+impl TrustedProxyCidr {
+    fn parse(value: &str) -> Option<Self> {
+        let (network, prefix) = value.split_once('/')?;
+        let network = network.parse().ok()?;
+        if matches!(network, std::net::IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some()) {
+            return None;
+        }
+        let prefix = prefix.parse::<u8>().ok()?;
+        let bits = match network {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        (prefix > 0 && prefix <= bits).then_some(Self { network, prefix })
+    }
+
+    /// Whether `address` belongs to this configured proxy source network.
+    #[must_use]
+    pub fn contains(self, address: std::net::IpAddr) -> bool {
+        use std::net::IpAddr;
+
+        let normalize = |address: IpAddr| match address {
+            IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or(address, IpAddr::V4),
+            _ => address,
+        };
+        match (normalize(self.network), normalize(address)) {
+            (IpAddr::V4(network), IpAddr::V4(address)) => {
+                let shift = 32_u32 - u32::from(self.prefix);
+                (u32::from(network) >> shift) == (u32::from(address) >> shift)
+            }
+            (IpAddr::V6(network), IpAddr::V6(address)) => {
+                let shift = 128_u32 - u32::from(self.prefix);
+                (u128::from(network) >> shift) == (u128::from(address) >> shift)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl ProxyTerminatedConfig {
+    /// Parse source CIDRs after configuration validation. The result can be
+    /// shared by the accept loop without parsing text for every connection.
+    pub fn trusted_proxy_networks(&self) -> Vec<TrustedProxyCidr> {
+        self.trusted_proxy_cidrs
+            .iter()
+            .filter_map(|value| TrustedProxyCidr::parse(value))
+            .collect()
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        if self.bind.port() == 0 {
+            return Err(ConfigError::Invalid(
+                "proxy_terminated.bind must use a nonzero port",
+            ));
+        }
+        if self.relay_hostnames.is_empty()
+            || self.relay_hostnames.len() > crate::MAX_KEY_PROOF_HOSTNAMES
+            || self.relay_hostnames.iter().any(|hostname| {
+                tunnel_protocol::device_proof::normalize_relay_hostname(hostname).is_none()
+            })
+        {
+            return Err(ConfigError::Invalid(
+                "proxy_terminated.relay_hostnames must list 1..=16 host names without a port",
+            ));
+        }
+        if self.trusted_proxy_cidrs.is_empty()
+            || self.trusted_proxy_cidrs.len() > 64
+            || self
+                .trusted_proxy_cidrs
+                .iter()
+                .any(|value| TrustedProxyCidr::parse(value).is_none())
+        {
+            return Err(ConfigError::Invalid(
+                "proxy_terminated.trusted_proxy_cidrs must list 1..=64 valid non-global CIDRs",
+            ));
+        }
+        if let Some(refusal) = embedded_drop_request_headers_refusal(&self.drop_request_headers) {
+            return Err(ConfigError::Invalid(refusal));
+        }
+        if let Some(prefix) = &self.path_prefix
+            && !embedded_path_prefix_is_valid(prefix)
+        {
+            return Err(ConfigError::Invalid(
+                "proxy_terminated.path_prefix must be 1..=128 bytes of `/segment` parts using ASCII letters, digits, `.`, `-`, `_` or `~`",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// What `embedded.drop_request_headers` is when the key is absent (task row
@@ -800,6 +929,7 @@ impl std::fmt::Debug for ServeConfig {
         f.debug_struct("ServeConfig")
             .field("device_masque", &self.device_masque)
             .field("embedded", &self.embedded.is_some())
+            .field("proxy_terminated", &self.proxy_terminated.is_some())
             .field("cluster", &self.cluster.is_some())
             .field("has_redis_url_path", &self.redis_url_path.is_some())
             .field(
@@ -1036,6 +1166,11 @@ impl ServeConfig {
                 "[public] opens a listener, and [embedded] is for a relay that opens none",
             ));
         }
+        if self.proxy_terminated.is_some() {
+            return Err(ConfigError::Invalid(
+                "[public] cannot be combined with [proxy_terminated]",
+            ));
+        }
         if self.cluster.is_some() && !self.has_own_listeners() {
             return Err(ConfigError::Invalid(
                 "[public] with [cluster] needs the relay's own listeners",
@@ -1064,7 +1199,7 @@ impl ServeConfig {
         self.validate_public()?;
         self.cloudfront_pins()?;
         self.protected_proxy_pins()?;
-        if self.device_masque && self.embedded.is_some() {
+        if self.device_masque && (self.embedded.is_some() || self.proxy_terminated.is_some()) {
             return Err(ConfigError::Invalid(
                 "device_masque requires the relay's own mTLS device listener",
             ));
@@ -1075,7 +1210,9 @@ impl ServeConfig {
             ));
         }
         if self.device_tcp_slow_start != Mode::System
-            && (self.embedded.is_some() || !self.has_own_listeners())
+            && (self.embedded.is_some()
+                || self.proxy_terminated.is_some()
+                || !self.has_own_listeners())
         {
             return Err(ConfigError::Invalid(
                 "device_tcp_slow_start requires the relay's own device listener",
@@ -1202,7 +1339,10 @@ impl ServeConfig {
         ];
         match &self.embedded {
             None => {
-                if own_listeners && listener_tls.iter().any(|path| path.as_os_str().is_empty()) {
+                if self.proxy_terminated.is_none()
+                    && own_listeners
+                    && listener_tls.iter().any(|path| path.as_os_str().is_empty())
+                {
                     return Err(ConfigError::Invalid("TLS and OIDC paths must not be empty"));
                 }
             }
@@ -1231,6 +1371,36 @@ impl ServeConfig {
                         "[embedded] opens no listener: remove metrics_bind; the host process serves the relay's metrics itself",
                     ));
                 }
+            }
+        }
+        if let Some(proxy) = &self.proxy_terminated {
+            proxy.validate()?;
+            if self.embedded.is_some() {
+                return Err(ConfigError::Invalid(
+                    "[proxy_terminated] cannot be combined with [embedded]",
+                ));
+            }
+            if self.cluster.is_some() {
+                return Err(ConfigError::Invalid(
+                    "[proxy_terminated] is a single-node profile and cannot be combined with [cluster]",
+                ));
+            }
+            if listener_tls.iter().any(|path| !path.as_os_str().is_empty())
+                || self.consumer_tls_client_ca.is_some()
+            {
+                return Err(ConfigError::Invalid(
+                    "[proxy_terminated] has no TLS listener of its own: remove device_tls_cert_chain, device_tls_private_key, consumer_tls_cert_chain, consumer_tls_private_key and consumer_tls_client_ca",
+                ));
+            }
+            if self.metrics_bind.is_some() {
+                return Err(ConfigError::Invalid(
+                    "[proxy_terminated] uses one listener: remove metrics_bind",
+                ));
+            }
+            if self.device_tcp_congestion != TcpCongestion::System {
+                return Err(ConfigError::Invalid(
+                    "device_tcp_congestion requires the relay's own device listener",
+                ));
             }
         }
         let mut limits = RelayLimits::default();
@@ -1282,14 +1452,14 @@ impl ServeConfig {
             // inherits the already validated inline URL or the same private file.
         }
         if let Some(http_forward) = &self.http_forward {
-            if self.embedded.is_some()
+            if (self.embedded.is_some() || self.proxy_terminated.is_some())
                 && http_forward
                     .profiles
                     .iter()
                     .any(|id| id == tunnel_http_forward::proxy::PROFILE_ID)
             {
                 return Err(ConfigError::Invalid(
-                    "http-proxy-v1 requires a dedicated consumer listener and cannot use [embedded]",
+                    "http-proxy-v1 requires a dedicated consumer listener and cannot use [embedded] or [proxy_terminated]",
                 ));
             }
             http_forward.exports()?;
@@ -1754,9 +1924,80 @@ impl ServeConfig {
         )
         .await
     }
+
+    /// Start the stock single-node profile behind an HTTPS terminator. The
+    /// returned ingress is served by `tunnel-relay serve` on the profile's
+    /// one HTTP/1.1 origin listener.
+    pub async fn start_proxy_terminated(
+        &self,
+        mut options: RelayOptions,
+        catalog: tunnel_catalog::SharedCatalog,
+        device_ca_pem: &[u8],
+    ) -> Result<crate::RunningRelay, crate::RelayError> {
+        options.idle_data_park_seconds = self.idle_data_park_seconds;
+        self.config
+            .start_proxy_terminated(options, catalog, device_ca_pem)
+            .await
+    }
 }
 
 impl ServeConfig {
+    /// Start the `[proxy_terminated]` single-node relay without a peer
+    /// listener. The TLS terminator owns the public HTTPS certificate; the
+    /// relay verifies every device socket using the configured device CA and
+    /// the protocol key proof bound to `relay_hostnames`.
+    ///
+    /// # Errors
+    /// A configuration without `[proxy_terminated]`, a refused device CA, or
+    /// any error of the relay start itself.
+    pub async fn start_proxy_terminated(
+        &self,
+        mut options: RelayOptions,
+        catalog: tunnel_catalog::SharedCatalog,
+        device_ca_pem: &[u8],
+    ) -> Result<crate::RunningRelay, crate::RelayError> {
+        let Some(proxy) = &self.proxy_terminated else {
+            return Err(crate::RelayError::Config(
+                "a proxy-terminated start requires the [proxy_terminated] table".to_owned(),
+            ));
+        };
+        let device_key_proof =
+            crate::DeviceKeyProofConfig::new(device_ca_pem, &proxy.relay_hostnames)
+                .map_err(|error| crate::RelayError::Config(error.to_string()))?;
+        let listener_options = self
+            .listener_options()
+            .map_err(|error| crate::RelayError::Config(error.to_string()))?;
+        crate::extension::attach(&mut options);
+        if !self.node_id.is_empty() {
+            options.node_id.clone_from(&self.node_id);
+        }
+        if !self.boot_id.is_empty() {
+            options.boot_id.clone_from(&self.boot_id);
+        }
+        if !self.deployment_incarnation.is_empty() {
+            options
+                .deployment_incarnation
+                .clone_from(&self.deployment_incarnation);
+        }
+        self.apply_limits(&mut options.limits);
+        options.rotation = self.rotation.clone();
+        options.device_follow_network = self.device_follow_network;
+        options.cluster = None;
+        crate::Relay::start_embedded(
+            options,
+            catalog,
+            None,
+            listener_options,
+            crate::EmbeddedOptions {
+                device_key_proof,
+                path_prefix: proxy.path_prefix.clone(),
+                drop_request_headers: proxy.drop_request_headers.clone(),
+                max_connections: self.listener_max_connections.saturating_mul(2),
+            },
+        )
+        .await
+    }
+
     /// Start an `[embedded]` relay: the private peer listener and no public
     /// one (task row E1-05).  The host serves the returned relay's
     /// [`crate::RunningRelay::embedded`] routes.  `device_ca_pem` is the
@@ -1833,6 +2074,10 @@ fn stricter<T: Ord>(existing: Option<T>, configured: Option<T>) -> Option<T> {
 
 fn default_consumer_bind() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8443))
+}
+
+fn default_proxy_terminated_bind() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 8080))
 }
 
 fn default_device_bind() -> SocketAddr {
@@ -2268,6 +2513,85 @@ consumer_tls_private_key = "consumer-key.pem"
             .collect::<Vec<_>>()
             .join("\n");
         format!("{base}\n\n[embedded]\n{embedded}\n")
+    }
+
+    fn proxy_terminated_toml(proxy: &str) -> String {
+        let base = valid_toml()
+            .lines()
+            .filter(|line| {
+                ![
+                    "device_tls_cert_chain",
+                    "device_tls_private_key",
+                    "consumer_tls_cert_chain",
+                    "consumer_tls_private_key",
+                ]
+                .iter()
+                .any(|listener| line.starts_with(listener))
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!(
+            "{base}\n\n[proxy_terminated]\nbind = \"127.0.0.1:8080\"\nrelay_hostnames = [\"relay.example.test\"]\ntrusted_proxy_cidrs = [\"127.0.0.1/32\"]\n{proxy}\n"
+        )
+    }
+
+    #[test]
+    fn proxy_terminated_is_an_opt_in_single_node_http1_profile() {
+        let config = ServeConfig::parse(&proxy_terminated_toml("")).expect("proxy profile");
+        let proxy = config.proxy_terminated.as_ref().expect("profile table");
+        assert!(config.cluster.is_none());
+        assert!(config.embedded.is_none());
+        assert!(config.has_own_listeners());
+        assert_eq!(proxy.bind, "127.0.0.1:8080".parse().unwrap());
+        assert_eq!(proxy.relay_hostnames, ["relay.example.test"]);
+        let networks = proxy.trusted_proxy_networks();
+        assert!(networks[0].contains("127.0.0.1".parse().unwrap()));
+        assert!(!networks[0].contains("127.0.0.2".parse().unwrap()));
+
+        for (input, refusal) in [
+            (
+                proxy_terminated_toml("").replace(
+                    "relay_hostnames = [\"relay.example.test\"]",
+                    "relay_hostnames = []",
+                ),
+                "relay_hostnames",
+            ),
+            (
+                proxy_terminated_toml("").replace("127.0.0.1/32", "0.0.0.0/0"),
+                "trusted_proxy_cidrs",
+            ),
+            (
+                proxy_terminated_toml("").replace("127.0.0.1/32", "not-a-cidr"),
+                "trusted_proxy_cidrs",
+            ),
+            (
+                proxy_terminated_toml("").replace("127.0.0.1:8080", "0.0.0.0:0"),
+                "nonzero port",
+            ),
+        ] {
+            let error = ServeConfig::parse(&input).unwrap_err().to_string();
+            assert!(error.contains(refusal), "{input}: {error}");
+        }
+    }
+
+    #[test]
+    fn proxy_terminated_refuses_cluster_and_unread_listener_settings() {
+        let embedded = format!(
+            "{}\n\n[proxy_terminated]\nrelay_hostnames = [\"relay.example.test\"]\ntrusted_proxy_cidrs = [\"127.0.0.1/32\"]\n",
+            embedded_toml("relay_hostnames = [\"relay.example.test\"]")
+        );
+        let error = ServeConfig::parse(&embedded).unwrap_err().to_string();
+        assert!(
+            error.contains("proxy_terminated") || error.contains("embedded"),
+            "{error}"
+        );
+
+        let listener_tls = format!(
+            "device_tls_cert_chain = \"ignored.pem\"\n{}",
+            proxy_terminated_toml("")
+        );
+        let error = ServeConfig::parse(&listener_tls).unwrap_err().to_string();
+        assert!(error.contains("no TLS listener"), "{error}");
     }
 
     #[test]

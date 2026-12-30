@@ -49,9 +49,9 @@ impl ServeConfig {
         let Some(config) = &self.cloudfront else {
             return Ok(None);
         };
-        if self.embedded.is_some() || self.device_masque {
+        if self.embedded.is_some() || self.proxy_terminated.is_some() || self.device_masque {
             return Err(ConfigError::Invalid(
-                "[cloudfront] requires a dedicated device WebSocket listener without [embedded] or device_masque",
+                "[cloudfront] requires a dedicated device WebSocket listener without [embedded], [proxy_terminated] or device_masque",
             ));
         }
         if config.origin_client_ca.as_os_str().is_empty()

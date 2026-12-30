@@ -27,6 +27,8 @@ describing a procedure the code does not have.**
 For first enrollment, see [device approval and certificate renewal](device-certificate-lifecycle.md).
 For two independent devices serving the same HTTP endpoint, see
 [active-active groups](http-proxy.md#active-active-client-groups).
+For the stock single-node relay behind an HTTPS-terminating proxy, see
+[proxy-terminated deployment](proxy-terminated-deployment.md).
 
 > **Same-device credential replacement (M6-C56).** The earlier limitation was
 > deferred by owner decision on 2026-09-25; it is superseded by the operator

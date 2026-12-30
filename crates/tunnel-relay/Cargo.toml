@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+axum = { version = "0.8.9", features = ["ws"] }
 # Opt-in process allocators for the relay binary. Off unless a feature is
 # selected. The crates implement `GlobalAlloc`; this package only names the
 # static. See `src/main.rs`.
@@ -103,7 +104,6 @@ winapi-util = "0.1.11"
 
 [dev-dependencies]
 async-trait = "0.1.95"
-axum = { version = "0.8.9", features = ["ws"] }
 http-body = "1.1.0"
 tower = "0.5.3"
 x509-parser = "0.18.1"
