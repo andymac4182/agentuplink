@@ -1657,6 +1657,9 @@ async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
         ReplicationResponse, SnapshotFraming,
     };
 
+    // Start with SYNC, which advertises no EOF capability and must
+    // therefore return a fixed-length snapshot in the native format.
+    let mut native_valkey = false;
     for (command, diskless) in [
         (ReplicationRequest::Sync, false),
         (ReplicationRequest::Psync(PsyncCursor::Fresh), false),
@@ -1712,7 +1715,12 @@ async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
             command != ReplicationRequest::Sync
         );
         assert_eq!(offset.is_some(), command != ReplicationRequest::Sync);
-        assert_eq!(matches!(snapshot, SnapshotFraming::DisklessEof), diskless);
+        // Valkey 9 serves RDB 11 to this PSYNC client, which declares
+        // EOF support but no server version. Converting the native file
+        // forces an EOF-framed transfer even with diskless sync disabled.
+        let converted = native_valkey && command != ReplicationRequest::Sync;
+        let expect_eof = diskless || converted;
+        assert_eq!(matches!(snapshot, SnapshotFraming::DisklessEof), expect_eof);
         let mut rdb = Vec::new();
         loop {
             let chunk = session.pull(deadline).await.unwrap();
@@ -1733,11 +1741,16 @@ async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
             .or_else(|| header.strip_prefix(b"VALKEY"))
             .expect("Redis or Valkey RDB signature");
         assert!(version.iter().all(u8::is_ascii_digit));
+        if command == ReplicationRequest::Sync {
+            native_valkey = header.starts_with(b"VALKEY");
+        } else if converted {
+            assert_eq!(header, b"REDIS0011");
+        }
         assert!(rdb.windows(key.len()).any(|field| field == key));
         if let SnapshotFraming::FixedLength { bytes } = snapshot {
             assert_eq!(rdb.len() as u64, bytes);
         }
-        if diskless {
+        if expect_eof {
             let boundary = offset.expect("PSYNC full sync offset");
             let deadline = soon();
             // Redis reports the replica online when the background snapshot
