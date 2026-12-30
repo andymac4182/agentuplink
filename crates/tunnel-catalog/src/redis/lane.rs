@@ -877,6 +877,7 @@ pub(super) struct LaneGroup {
     went_back: watch::Sender<u64>,
     cluster_slot: Option<u16>,
     cluster_fence: OnceLock<ClusterFence>,
+    returned_to_redis_rs: AtomicU64,
 }
 
 impl LaneGroup {
@@ -924,6 +925,10 @@ impl LaneGroup {
     /// How often a lane went back to redis-rs by itself.
     pub(super) fn went_back(&self) -> watch::Receiver<u64> {
         self.went_back.subscribe()
+    }
+
+    pub(super) fn returned_to_redis_rs(&self) -> u64 {
+        self.returned_to_redis_rs.load(Ordering::Acquire)
     }
 
     pub(super) fn binding(&self) -> &RunBinding {
@@ -1146,6 +1151,15 @@ enum LaneCommand {
     Inspect(oneshot::Sender<LaneSnapshot>),
 }
 
+/// One bounded, payload-free view of the lane owner's current carrier.
+#[derive(Clone)]
+struct LaneTelemetry {
+    carrier: super::RedisLaneCarrier,
+    connected: bool,
+    reconnecting: bool,
+    diagnostics: Option<redis_transport::Diagnostics>,
+}
+
 /// The lane's bookkeeping as a test reads it.
 #[cfg(test)]
 struct LaneSnapshot {
@@ -1166,8 +1180,17 @@ struct LaneActor {
     home: Connector,
     group: Arc<LaneGroup>,
     state: LaneState<BatchedConnection>,
+    telemetry: watch::Sender<LaneTelemetry>,
+    reconnect_attempts: Arc<AtomicU64>,
     /// The change to another connector under way, if there is one.
     change: Option<Change>,
+}
+
+fn connector_carrier(connector: &Connector) -> super::RedisLaneCarrier {
+    match connector {
+        Connector::RedisRs(_) => super::RedisLaneCarrier::RedisRs,
+        Connector::Transport(_) => super::RedisLaneCarrier::RedisTransport,
+    }
 }
 
 /// A lane gets another connector while it serves: it opens a connection with
@@ -1208,11 +1231,13 @@ impl LaneActor {
             LaneCommand::Admit { probed, reply } => {
                 // Record the result only for the connection it probed: a
                 // sibling caller may have released or replaced it since.
+                let mut publish = matches!(&self.state.phase, LanePhase::Disconnected);
                 if let Some(report) = probed
                     && self.state.holds(report.connection_generation)
                 {
                     if !report.passed {
                         self.fallback_if_unreadable();
+                        publish = true;
                     }
                     let _ = self.state.transition(if report.passed {
                         LaneEvent::ProbePassed {
@@ -1222,7 +1247,11 @@ impl LaneActor {
                         LaneEvent::ConnectionLost
                     });
                 }
-                let _ = reply.send(self.verify());
+                let verified = self.verify();
+                if publish {
+                    self.publish_telemetry();
+                }
+                let _ = reply.send(verified);
             }
             LaneCommand::ReleaseLost {
                 connection_generation,
@@ -1235,6 +1264,7 @@ impl LaneActor {
                     self.fallback_if_unreadable();
                     let _ = self.state.transition(LaneEvent::ConnectionLost);
                     self.group.loss_generation.fetch_add(1, Ordering::AcqRel);
+                    self.publish_telemetry();
                 }
                 let _ = done.send(());
             }
@@ -1293,8 +1323,27 @@ impl LaneActor {
     fn go_back(&mut self) {
         if let (Connector::Transport(_), Connector::RedisRs(_)) = (&self.connector, &self.home) {
             self.connector = self.home.clone();
-            self.group.went_back.send_modify(|times| *times += 1);
+            increment_saturating(&self.group.returned_to_redis_rs);
+            self.group
+                .went_back
+                .send_modify(|times| *times = (*times).saturating_add(1));
         }
+    }
+
+    fn publish_telemetry(&self) {
+        let (connected, reconnecting, diagnostics) = match &self.state.phase {
+            LanePhase::Connected { connection, .. } => {
+                (true, false, connection.transport_diagnostics())
+            }
+            LanePhase::Reconnecting(_) => (false, true, None),
+            LanePhase::Disconnected => (false, false, None),
+        };
+        self.telemetry.send_replace(LaneTelemetry {
+            carrier: connector_carrier(&self.connector),
+            connected,
+            reconnecting,
+            diagnostics,
+        });
     }
 
     /// Decide, without I/O, what the caller does next.
@@ -1340,6 +1389,7 @@ impl LaneActor {
     /// [`LANE_RECONNECT_BUDGET`]; the actor learns its result in
     /// [`Self::reconnected`].
     fn start_reconnect(&self, loss_generation: u64) -> ReconnectAttempt<BatchedConnection> {
+        increment_saturating(&self.reconnect_attempts);
         ReconnectAttempt {
             task: self.open(self.connector.clone()),
             outcome: watch::channel(None).0,
@@ -1378,6 +1428,9 @@ impl LaneActor {
                 attempt.outcome.send_replace(Some(Ok(())));
             }
         });
+        if result.is_ok() {
+            self.publish_telemetry();
+        }
         let _ = change.done.send(result);
     }
 
@@ -1400,7 +1453,14 @@ impl LaneActor {
         if let Ok(Some(attempt)) = self.state.transition(event) {
             attempt.outcome.send_replace(Some(outcome));
         }
+        self.publish_telemetry();
     }
+}
+
+fn increment_saturating(counter: &AtomicU64) {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        value.checked_add(1)
+    });
 }
 
 /// Resolves when the lane's in-flight reconnect has ended; never while the
@@ -1430,6 +1490,8 @@ async fn change_finished(
 pub(super) struct AuthorityLane {
     group: Arc<LaneGroup>,
     commands: mpsc::Sender<LaneCommand>,
+    telemetry: watch::Receiver<LaneTelemetry>,
+    reconnect_attempts: Arc<AtomicU64>,
 }
 
 /// A verified connection handed to one caller, and the run it belongs to.
@@ -1452,6 +1514,13 @@ impl AuthorityLane {
         group.binding.initialize(&verified_run_id);
         let verified_generation = group.loss_generation.load(Ordering::Acquire);
         let (commands, queue) = mpsc::channel(ACTOR_QUEUE_BOUND);
+        let reconnect_attempts = Arc::new(AtomicU64::new(0));
+        let (telemetry, observed) = watch::channel(LaneTelemetry {
+            carrier: connector_carrier(&connector),
+            connected: true,
+            reconnecting: false,
+            diagnostics: connection.transport_diagnostics(),
+        });
         tokio::spawn(
             LaneActor {
                 home: connector.clone(),
@@ -1465,11 +1534,18 @@ impl AuthorityLane {
                     },
                     connection_generation: 0,
                 },
+                telemetry,
+                reconnect_attempts: Arc::clone(&reconnect_attempts),
                 change: None,
             }
             .run(queue),
         );
-        Self { group, commands }
+        Self {
+            group,
+            commands,
+            telemetry: observed,
+            reconnect_attempts,
+        }
     }
 
     /// Have `connector` open this lane's connections from now on, the next
@@ -1483,6 +1559,23 @@ impl AuthorityLane {
             .await
             .map_err(|_| actor_gone(GONE))?;
         changed.await.map_err(|_| actor_gone(GONE))?
+    }
+
+    /// Read the lane's current carrier and its bounded transport counters.
+    /// This is an in-memory watch and atomic snapshot; it never queues behind
+    /// the lane actor or waits on Redis.
+    pub(super) fn diagnostics(&self) -> super::RedisLaneDiagnostics {
+        let telemetry = self.telemetry.borrow();
+        super::RedisLaneDiagnostics {
+            carrier: telemetry.carrier,
+            connected: telemetry.connected,
+            reconnecting: telemetry.reconnecting,
+            reconnect_attempts: self.reconnect_attempts.load(Ordering::Acquire),
+            connection: telemetry
+                .diagnostics
+                .as_ref()
+                .map(redis_transport::Diagnostics::snapshot),
+        }
     }
 
     #[cfg(test)]
@@ -4400,10 +4493,27 @@ mod tests {
         let lane = verified_lane(&home, "lane-run-a", &group).await;
         let transport = Over::Transport.connector(&server.url());
         lane.change(transport.clone()).await.unwrap();
+        let diagnostics = lane.diagnostics();
+        assert_eq!(
+            diagnostics.carrier,
+            super::super::RedisLaneCarrier::RedisTransport
+        );
+        assert!(diagnostics.connected && !diagnostics.reconnecting);
+        let connection = diagnostics.connection.expect("bounded transport snapshot");
+        assert_eq!(connection.queued_commands.limit, 1_024);
+        assert_eq!(connection.queued_bytes.limit, 4 * 1024 * 1024);
+        assert!(connection.queued_commands.current <= connection.queued_commands.limit);
+        assert!(connection.queued_bytes.current <= connection.queued_bytes.limit);
         server.malformed_ping.store(true, Ordering::Release);
         group.loss_generation.fetch_add(1, Ordering::AcqRel);
         assert_eq!(ping(&lane).await.unwrap(), "PONG");
         assert_eq!(*group.went_back().borrow(), 1);
+        assert_eq!(group.returned_to_redis_rs(), 1);
+        let diagnostics = lane.diagnostics();
+        assert_eq!(diagnostics.carrier, super::super::RedisLaneCarrier::RedisRs);
+        assert!(diagnostics.connected && !diagnostics.reconnecting);
+        assert!(diagnostics.connection.is_none());
+        assert_eq!(diagnostics.reconnect_attempts, 1);
 
         lane.change(transport).await.unwrap();
         let Verified::Ready(mut admitted) = lane.verify(None).await.unwrap() else {
@@ -4421,6 +4531,7 @@ mod tests {
         .await;
         discover_the_loss(Over::Transport, &lane, "competing observer").await;
         assert_eq!(*group.went_back().borrow(), 2);
+        assert_eq!(group.returned_to_redis_rs(), 2);
         assert!(query.await.is_err());
         lane.release_lost(admitted.connection_generation).await;
         assert_eq!(ping(&lane).await.unwrap(), "PONG");
@@ -4457,6 +4568,14 @@ mod tests {
             ping(&lane).await.expect("connects again");
             assert!(on_the_transport().await);
             assert_eq!(*group.went_back().borrow(), round - 1);
+            let diagnostics = lane.diagnostics();
+            assert_eq!(
+                diagnostics.carrier,
+                super::super::RedisLaneCarrier::RedisTransport
+            );
+            assert!(diagnostics.connected && !diagnostics.reconnecting);
+            assert!(diagnostics.connection.is_some());
+            assert_eq!(diagnostics.reconnect_attempts, 2 * round - 1);
 
             server.script_reply.send_replace(Some(b"?what\r\n"));
             let error = write().await.expect_err("unreadable");
@@ -4468,6 +4587,11 @@ mod tests {
             write().await.expect("redis-rs");
             assert!(!on_the_transport().await);
             assert_eq!(*group.went_back().borrow(), round);
+            assert_eq!(group.returned_to_redis_rs(), round);
+            let diagnostics = lane.diagnostics();
+            assert_eq!(diagnostics.carrier, super::super::RedisLaneCarrier::RedisRs);
+            assert!(diagnostics.connected && diagnostics.connection.is_none());
+            assert_eq!(diagnostics.reconnect_attempts, 2 * round);
         }
         server.shutdown().await;
     }

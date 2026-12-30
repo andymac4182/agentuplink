@@ -6,7 +6,7 @@
 //! and says whether the command had left, so nothing here has to guess it.
 
 use redis::{Arg, Cmd, ErrorKind, Pipeline, RedisError, RedisResult, Value};
-use redis_transport::{Error, Kind, Request, Sent, Shared, Value as Answer};
+use redis_transport::{Diagnostics, Error, Kind, Request, Sent, Shared, Value as Answer};
 use tokio::time::{Duration, Instant};
 
 use super::{REDIS_OPERATION_TIMEOUT, redis_timeout};
@@ -34,6 +34,10 @@ impl Transport {
 
     pub(super) fn is_unreadable(&self) -> bool {
         self.shared.protocol_failed()
+    }
+
+    pub(super) fn diagnostics(&self) -> Diagnostics {
+        self.shared.diagnostics()
     }
 
     pub(super) fn is_lost(&self) -> bool {

@@ -14,11 +14,11 @@ use super::{
     DEFAULT_MAX_LIST_ITEMS, LANE_CONNECTIONS, LaneGroup, MAINTENANCE_CONNECTIONS,
     MAX_IDENTIFIER_BYTES, MAX_REDIS_TLS_PEM_BYTES, MAX_SEED_SCAN_KEYS, NAMESPACE_UNBOUND,
     OWNER_CONNECTIONS, PERSISTENCE_UNSOUND, REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT,
-    RUN_BINDING_CHANGED, RebindScope, RedisCatalog, RedisClusterConfig, RestartWitness,
-    SCRIPT_ACTIVATE_FIRST_INCARNATION, SCRIPT_ACTIVATE_INCARNATION, SCRIPT_ADVANCE_CONTINUITY,
-    SCRIPT_CLEAR_CONTINUITY, SCRIPT_ENSURE_INCARNATION, SCRIPT_OPERATOR_REBIND_RUN, bound_run_id,
-    cluster_routing::ClusterConnector, lane, renewals, validate_identifier,
-    validate_redis_namespace,
+    RUN_BINDING_CHANGED, RebindScope, RedisCatalog, RedisClusterConfig, RedisTransportDiagnostics,
+    RestartWitness, SCRIPT_ACTIVATE_FIRST_INCARNATION, SCRIPT_ACTIVATE_INCARNATION,
+    SCRIPT_ADVANCE_CONTINUITY, SCRIPT_CLEAR_CONTINUITY, SCRIPT_ENSURE_INCARNATION,
+    SCRIPT_OPERATOR_REBIND_RUN, bound_run_id, cluster_routing::ClusterConnector, lane, renewals,
+    validate_identifier, validate_redis_namespace,
 };
 use crate::{
     CatalogError,
@@ -390,6 +390,23 @@ impl RedisCatalog {
     #[must_use]
     pub fn lanes_gone_back(&self) -> tokio::sync::watch::Receiver<u64> {
         self.lane_group.went_back()
+    }
+
+    /// Snapshot bounded queue and lane-recovery state for authorization and
+    /// maintenance connections. Reading it never waits for a Redis command
+    /// or lane owner. The six fixed entries contain no Redis keys, endpoints,
+    /// credentials, payloads, or request identifiers.
+    #[must_use]
+    pub fn transport_diagnostics(&self) -> RedisTransportDiagnostics {
+        RedisTransportDiagnostics {
+            maintenance: std::array::from_fn(|index| {
+                self.maintenance_connections[index].diagnostics()
+            }),
+            authorization: std::array::from_fn(|index| {
+                self.authorization_connections[index].diagnostics()
+            }),
+            returned_to_redis_rs: self.lane_group.returned_to_redis_rs(),
+        }
     }
 
     /// Connect with the operator-provisioned incarnation used for owner

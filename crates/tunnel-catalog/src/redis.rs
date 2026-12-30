@@ -134,6 +134,47 @@ const MAX_IDENTIFIER_BYTES: usize = 128;
 pub const MAX_REDIS_NAMESPACE_BYTES: usize = 96;
 /// The reply deadline of one Redis authority command.
 pub const REDIS_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Which client currently owns one Redis catalog lane.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RedisLaneCarrier {
+    /// The catalog's existing redis-rs connection and batcher.
+    #[default]
+    RedisRs,
+    /// The opt-in bounded `redis-transport` connection.
+    RedisTransport,
+}
+
+/// Bounded, payload-free state for one authorization or maintenance lane.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RedisLaneDiagnostics {
+    /// Client currently selected for later use, including while reconnecting.
+    pub carrier: RedisLaneCarrier,
+    /// Whether the lane currently has a verified connection.
+    pub connected: bool,
+    /// Whether one lane-owned reconnect is in flight.
+    pub reconnecting: bool,
+    /// Reconnect attempts started by this lane since catalog construction.
+    pub reconnect_attempts: u64,
+    /// Queue and recovery counters for the active `redis-transport`
+    /// connection. This is absent for redis-rs and while disconnected.
+    pub connection: Option<redis_transport::DiagnosticsSnapshot>,
+}
+
+/// Fixed-size diagnostics for the six lanes that may use `redis-transport`.
+///
+/// The arrays follow the catalog's stable physical order within each lane
+/// family. They contain no keys, endpoints, credentials, or payloads.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RedisTransportDiagnostics {
+    /// The two owner renewal and device-check lanes.
+    pub maintenance: [RedisLaneDiagnostics; 2],
+    /// The four grant authorization lanes.
+    pub authorization: [RedisLaneDiagnostics; 4],
+    /// Number of lane-local protocol failures that returned to redis-rs.
+    pub returned_to_redis_rs: u64,
+}
+
 /// Placeholder for the Redis run id in a script's arguments.  The lane that
 /// runs the script replaces it with the run its connection was verified
 /// against (see `AuthorityLane::query_eval` and `query_evalsha`), so a script's run fence never
