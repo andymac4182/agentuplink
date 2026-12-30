@@ -48,7 +48,10 @@ with the actual buffer. An HTTP/2 driver may accept DATA before draining
 it to the socket. Both request and response bodies remain charged during
 that interval, even after the send future returns. Budgeted HTTP/2 writes
 share a per-sender queue window of one maximum chunk. Multiple smaller
-writes can fill the window. A full window waits for the driver's last DATA
+writes can fill the window. When the body splitter reduces the outbound
+chunk to leave room for a reply, the queue counts each outgoing byte twice
+toward its window, up to the window size. The body budget continues to
+charge only actual bytes. A full window waits for the driver's last DATA
 slice to drop, using the same absolute deadline as the write. Returning
 capacity wakes that sender only after releasing the body charge.
 An aggregate budget refusal still returns immediately after queue admission
@@ -135,6 +138,12 @@ spare connection capacity the ordinary staggered race still runs. This
 choice is made during setup, before dispatch. Losing a reply after dispatch
 does not authorize replay on another carrier.
 
+When a new dial finds the local pool full, the relay's 250 ms slot-release
+grace period runs alongside shared admission, within the caller's deadline.
+If the pool stays full through the grace period, checkout reports capacity
+and cancels the pending reservation. If a slot returns first, admission
+can keep waiting on the original deadline without holding a local slot.
+
 A retained stream keeps its link charged, including after an error. Drop
 the failed stream when its outcome is known. If one link is draining and
 a failed stream still holds the other, a new call queues within its deadline.
@@ -177,7 +186,7 @@ and timeout, cancellation, rollback, carrier-race high-water tracking,
 authenticated inbound identity, shared inbound HTTP/3/TCP byte accounting,
 stream return and retained-byte return. The formal workspace models the pure
 capacity decision and class limits with Kani and Lean. Before the rebase,
-`1a365df7e` (same transport sources as `e4bb5301b`) passed 21 shared HTTP,
+`1a365df7e` (same transport sources as `cd0f9a356`) passed 21 shared HTTP,
 113 shared transport and 134 relay transport
 unit tests. All 49 carrier tests, 12 automated stall cases and the live
 `PeerRuntime` forwarded HTTP round trip passed. Four manual stall probes
