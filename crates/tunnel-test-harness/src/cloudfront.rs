@@ -11,6 +11,7 @@ use crate::{Harness, HarnessError, HarnessOptions, OidcTokenOptions, Result};
 use futures_util::{SinkExt, StreamExt};
 use http::StatusCode;
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{collections::BTreeMap, fs, net::SocketAddr, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::{
@@ -27,7 +28,11 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::SharedCatalog;
 use tunnel_core::RotationConfig;
-use tunnel_exit_node::{ConnectOptions, LocalExport, LocalExportKind};
+use tunnel_exit_node::{
+    ConnectOptions, DeviceAuth, GatewayCredential, GatewayCredentialFuture,
+    GatewayCredentialProvider, GatewayHandshakeRequest, GatewaySocketRole, LocalExport,
+    LocalExportKind,
+};
 use tunnel_relay::{
     CloudFrontOptions, ListenerSocketOptions, Relay, RelayOptions, RunningRelay,
     ViewerCertificateFormat,
@@ -208,7 +213,7 @@ async fn run_valid_flow(
             service_id,
             canary,
             (proxy.local_addr(), relay.consumer_addr),
-            tunnel_exit_node::DeviceAuth::Mtls,
+            (DeviceAuth::Mtls, None),
         ),
     )
     .await
@@ -241,7 +246,10 @@ pub(crate) async fn run_connected_flow(
     service_id: Uuid,
     canary: &str,
     (proxy_addr, consumer_addr): (SocketAddr, SocketAddr),
-    device_auth: tunnel_exit_node::DeviceAuth,
+    (device_auth, gateway_credential_provider): (
+        DeviceAuth,
+        Option<Arc<dyn GatewayCredentialProvider>>,
+    ),
 ) -> Result<()> {
     let mut profile = write_client_profile(
         harness,
@@ -258,7 +266,7 @@ pub(crate) async fn run_connected_flow(
         tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: cancellation.clone(),
-            gateway_credential_provider: None,
+            gateway_credential_provider,
         }),
     )
     .await
@@ -639,9 +647,59 @@ pub(crate) async fn shutdown_relay(relay: RunningRelay, context: &str) -> Result
     result
 }
 
+/// One clean control/data pair followed by fresh data credentials. Only
+/// counts survive a handshake. An old value cannot authorize a later socket.
+#[derive(Default)]
+pub(crate) struct SyntheticBroker {
+    issued: AtomicUsize,
+    consumed: AtomicUsize,
+}
+
+impl GatewayCredentialProvider for SyntheticBroker {
+    fn issue(&self, request: GatewayHandshakeRequest) -> GatewayCredentialFuture<'_> {
+        let role = match request.role() {
+            GatewaySocketRole::Control => "control",
+            GatewaySocketRole::Data => "data",
+        };
+        let serial = self.issued.fetch_add(1, Ordering::AcqRel);
+        Box::pin(async move {
+            GatewayCredential::new(
+                format!("Bearer fixture-{role}-{serial}"),
+                std::time::SystemTime::now() + Duration::from_secs(30),
+            )
+        })
+    }
+}
+
+impl SyntheticBroker {
+    fn consume(&self, request: &[u8], credential: Option<&[u8]>) -> Result<()> {
+        let serial = self.consumed.load(Ordering::Acquire);
+        let role = if serial == 0 { "control" } else { "data" };
+        if !request.starts_with(format!("GET /v1/tunnel/{role} HTTP/1.1\r\n").as_bytes())
+            || credential != Some(format!("Bearer fixture-{role}-{serial}").as_bytes())
+            || self.issued.load(Ordering::Acquire) != serial + 1
+            || self
+                .consumed
+                .compare_exchange(serial, serial + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
+            return Err(HarnessError::Http(
+                "edge refused the gateway credential".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn observed_rotation(&self) -> bool {
+        let consumed = self.consumed.load(Ordering::Acquire);
+        consumed >= 3 && consumed == self.issued.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum HeaderMode {
     Valid,
+    Brokered(Arc<SyntheticBroker>),
     Missing,
     Malformed,
     /// Substitute a specific leaf for a refusal test.
@@ -1046,29 +1104,38 @@ fn rewrite_request(
         .position(|window| window == b"\r\n\r\n")
         .ok_or_else(|| HarnessError::Http("CloudFront request head was incomplete".to_owned()))?;
     let mut rewritten = Vec::with_capacity(request.len() + 1024);
+    let mut credential = None;
     for line in request[..end].split(|byte| *byte == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.is_empty() {
             continue;
         }
-        let is_viewer_header = line
-            .iter()
-            .position(|byte| *byte == b':')
-            .map(|colon| trim_ascii(&line[..colon]))
-            .is_some_and(|name| {
-                name.eq_ignore_ascii_case(b"client-cert")
-                    || name.eq_ignore_ascii_case(b"client-cert-chain")
-            });
-        if !is_viewer_header {
-            rewritten.extend_from_slice(line);
-            rewritten.extend_from_slice(b"\r\n");
+        if let Some(colon) = line.iter().position(|byte| *byte == b':') {
+            let name = trim_ascii(&line[..colon]);
+            if name.eq_ignore_ascii_case(b"client-cert")
+                || name.eq_ignore_ascii_case(b"client-cert-chain")
+            {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(tunnel_exit_node::GATEWAY_CREDENTIAL_HEADER.as_bytes()) {
+                if !matches!(mode, HeaderMode::Brokered(_)) || credential.is_some() {
+                    return Err(HarnessError::Http("unexpected gateway credential".into()));
+                }
+                credential = Some(trim_ascii(&line[colon + 1..]));
+                continue;
+            }
         }
+        rewritten.extend_from_slice(line);
+        rewritten.extend_from_slice(b"\r\n");
     }
     match mode {
-        HeaderMode::Valid => {
+        HeaderMode::Valid | HeaderMode::Brokered(_) => {
             let der = viewer_der.ok_or_else(|| {
                 HarnessError::Http("CloudFront viewer certificate was absent".to_owned())
             })?;
+            if let HeaderMode::Brokered(broker) = mode {
+                broker.consume(request, credential)?;
+            }
             append_viewer_header(&mut rewritten, der, format);
         }
         HeaderMode::Missing => {}
@@ -1079,6 +1146,46 @@ fn rewrite_request(
     }
     rewritten.extend_from_slice(b"\r\n");
     Ok(rewritten)
+}
+
+#[test]
+fn brokered_edge_consumes_each_value_once_before_forwarding_viewer_evidence() {
+    let broker = Arc::new(SyntheticBroker::default());
+    let rewrite = |input: &str| {
+        rewrite_request(
+            input.as_bytes(),
+            HeaderMode::Brokered(broker.clone()),
+            Some(b"viewer"),
+            ViewerCertificateFormat::Rfc9440,
+        )
+    };
+    let control = "GET /v1/tunnel/control HTTP/1.1\r\n";
+    let header = "X-Agent-Uplink-Gateway-Credential: Bearer fixture-control-0\r\n";
+    let request = format!("{control}{header}Client-Cert: :spoofed:\r\n\r\n");
+    assert!(rewrite(&request).is_err(), "an unissued value was accepted");
+    broker.issued.store(1, Ordering::Release);
+    assert!(rewrite(&format!("{control}\r\n")).is_err());
+    assert!(rewrite(&format!("{control}{header}{header}\r\n")).is_err());
+    assert!(rewrite(&request.replace("/control ", "/data ")).is_err());
+    let forwarded = rewrite(&request).expect("one valid control credential");
+    assert!(
+        forwarded
+            == format!("{control}client-cert: {}\r\n\r\n", rfc9440_field(b"viewer")).as_bytes()
+    );
+    assert!(rewrite(&request).is_err(), "credential replay was accepted");
+    for serial in [1, 2] {
+        broker.issued.store(serial + 1, Ordering::Release);
+        let head = "GET /v1/tunnel/data HTTP/1.1\r\nAuthorization: Bearer attachment\r\n";
+        let header = format!("x-agent-uplink-gateway-credential: Bearer fixture-data-{serial}\r\n");
+        let request = format!("{head}{header}\r\n");
+        let forwarded = rewrite(&request).expect("fresh data credential");
+        assert!(
+            forwarded
+                == format!("{head}client-cert: {}\r\n\r\n", rfc9440_field(b"viewer")).as_bytes()
+        );
+        assert!(rewrite(&request).is_err());
+    }
+    assert!(broker.observed_rotation());
 }
 
 fn append_viewer_header(request: &mut Vec<u8>, der: &[u8], format: ViewerCertificateFormat) {

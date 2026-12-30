@@ -7,7 +7,7 @@
 
 use crate::{
     Harness, HarnessError, HarnessOptions, OidcTokenOptions, Result,
-    cloudfront::{self, HeaderMode, SyntheticCloudFront},
+    cloudfront::{self, HeaderMode, SyntheticBroker, SyntheticCloudFront},
 };
 use chrono::Utc;
 use rustls::{ClientConfig, pki_types::ServerName};
@@ -71,7 +71,7 @@ pub async fn verify() -> Result<()> {
     match (result, cleanup) {
         (Ok(()), Ok(())) => {
             println!(
-                "protected-proxy acceptance passed: two_hop_tls=true real_exit_echo=true data_rotation=true reconnect=true cloudfront=true rfc9440=true matching_key_proof=true proof_mismatch_refused=true missing_viewer=true spoofed_header=true expired_viewer=true mismatched_credential=true revoked_credential=true untrusted_last_hop=true direct_origin_blocked=true"
+                "protected-proxy acceptance passed: two_hop_tls=true real_exit_echo=true data_rotation=true reconnect=true cloudfront=true rfc9440=true matching_key_proof=true proof_mismatch_refused=true missing_viewer=true spoofed_header=true expired_viewer=true mismatched_credential=true revoked_credential=true untrusted_last_hop=true direct_origin_blocked=true brokered_dual_rotation=true"
             );
             Ok(())
         }
@@ -135,7 +135,7 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         service_id,
         &canary,
         (edge.local_addr(), relay.consumer_addr),
-        DeviceAuth::Mtls,
+        (DeviceAuth::Mtls, None),
     )
     .await?;
     run_reconnect_flow(
@@ -293,10 +293,40 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         service_id,
         &canary,
         (dual_edge.local_addr(), dual.consumer_addr),
-        DeviceAuth::MtlsAndKeyProof,
+        (DeviceAuth::MtlsAndKeyProof, None),
     )
     .await?;
     dual_edge.shutdown().await?;
+    // A gateway can require its own credential before forwarding the viewer
+    // certificate. The device must still prove the matching key on every
+    // socket, including the replacement serving the original echo stream.
+    let broker = Arc::new(SyntheticBroker::default());
+    let broker_edge = SyntheticCloudFront::open_with_mode(
+        harness,
+        dual_gateway.local_addr(),
+        &edge_chain,
+        &edge_client.private_key_pem,
+        HeaderMode::Brokered(broker.clone()),
+        ViewerCertificateFormat::Rfc9440,
+    )
+    .await?;
+    let broker_result = cloudfront::run_connected_flow(
+        harness,
+        &rotation,
+        device.id,
+        service_id,
+        &canary,
+        (broker_edge.local_addr(), dual.consumer_addr),
+        (DeviceAuth::MtlsAndKeyProof, Some(broker.clone())),
+    )
+    .await;
+    broker_edge.shutdown().await?;
+    broker_result?;
+    if !broker.observed_rotation() {
+        return Err(HarnessError::Process(
+            "edge did not consume a fresh credential for each device socket".into(),
+        ));
+    }
     let changed_leaf = SyntheticCloudFront::open_with_mode(
         harness,
         dual_gateway.local_addr(),
@@ -966,6 +996,14 @@ async fn gateway_connection(
         Ok(Ok(request)) => request,
         _ => return,
     };
+    // A credential for the edge must never reach this second hop.
+    if request.split(|byte| *byte == b'\n').any(|line| {
+        line.split(|byte| *byte == b':').next().is_some_and(|name| {
+            name.eq_ignore_ascii_case(tunnel_exit_node::GATEWAY_CREDENTIAL_HEADER.as_bytes())
+        })
+    }) {
+        return;
+    }
     let upstream = match timeout(IO_TIMEOUT, TcpStream::connect(relay_addr)).await {
         Ok(Ok(stream)) => stream,
         _ => return,

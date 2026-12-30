@@ -170,3 +170,8 @@ To see the broker operate alongside a service verifier, run the
 [combined stock process gate](deployment-extensions.md#exercise-the-combination-locally).
 It replaces the broker file while a delegated user's WebSocket stays open
 and checks both echoes on the same device session.
+
+For a callback combined with viewer mTLS and device key proof, run the
+[two-hop acceptance fixture](protected-proxy.md#local-acceptance). The
+edge consumes each gateway credential. A second proxy passes on the viewer
+certificate and data attachment ticket, and refuses a leaked edge credential.

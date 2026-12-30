@@ -135,5 +135,10 @@ or unpinned final hop, direct-origin refusal, real echo, a data rotation and a
 gateway cut followed by exit reconnect. The stock client supervisor must
 establish a new session and echo a new call over a fresh consumer stream.
 An interrupted operation is never replayed as proof of recovery.
-The gate also exercises the optional dual
-proof across rotation and refuses a different credential for the same device.
+The gate also exercises the optional dual proof across rotation and refuses a
+different credential for the same device. A further run combines both proofs
+with a [gateway credential callback](gateway-credentials.md). The edge requires
+a fresh value for control, data and the replacement. It strips that value,
+preserves the data ticket and forwards the actual viewer certificate. The
+second hop rejects any leaked gateway credential. The original consumer stream
+must still echo after rotation.
