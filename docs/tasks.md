@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T12:22:02+10:00
+Last updated: 2026-12-30T12:26:07+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2132,6 +2132,7 @@ cargo test --workspace --locked
 | PERF-HOST-18 | [x] Make shared copy deadline coverage deterministic under load. | verified (loopback 9P client, Node 24.22.3) | Codex | Drive read and write timers at observed protocol boundaries, retain the partial-byte and no-late-write checks, and rerun the full client suite. Client tree `4b5e2912efdb4e461ef6873154ba88504e254705` (documentation clarified after checks) over `75ea9e812`. In [packages/client](../packages/client/test/operation-deadlines.test.ts), `npm run check` passed 620 tests, 40 peer tests and the package smoke check. Six repetitions of the five affected tests using `node --test --test-reporter=spec --test-name-pattern` on `test/operation-deadlines.test.ts` passed 30/30. They require the exact partial copy of 490 bytes, bounded read counts, correct post-order removal and reuse of both fids after confirmed clunks. Production timers and request handling are unchanged. | 2026-12-30T11:30:58+10:00 |
 | PERF-HOST-19 | [ ] Prevent the fleet fixture from assigning the same loopback port to multiple services. | in progress | Codex | One four-process startup failed with EADDRINUSE after the full single-relay run. Keep temporary sockets bound while choosing separate listener ports, check UDP on the device port and recheck local and Linux launch. | — |
 | PERF-HOST-20 | [ ] Compare uniform exit-worker traffic with contiguous destination bursts. | in progress | Codex | Add opt-in interleaving for one-step fleet measurements, verify the selected order in caller output, and keep the existing default, caller clock, receipts and per-second gate. | — |
+| PERF-HOST-21 | [ ] Cross-check host CPU with the Linux workload cgroup. | in progress | Codex | Under heavy loopback traffic /proc/stat reported fewer busy cores than the sum of live processes. Preserve the whole-machine counter and independently report cgroup v2 usage over the same interval, once per host. Test missing, migrated, root and reset counters and check against the live workload. | — |
 
 ### Idle connections on the relay
 
@@ -6690,3 +6691,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T12:16:12+10:00 | MESH-PARTITION-01 | new scope | Track directional setup, in-flight data, unknown outcomes, retired identities, cleanup and stale-owner fencing separately from the mixed-version matrix. |
 | 2026-12-30T12:16:12+10:00 | MESH-COMPAT-01 | first completion | At `0f2324736` both independently built profiles passed all 176 checks, with five relay and three standalone runs. [Reproducible evidence](mesh-qualification.md#published-mixed-version-matrix). |
 | 2026-12-30T12:18:26+10:00 | PERF-HOST-16 | Longer one-link controls | The default 10,000-operation control finished before three Linux samples were available. Support a configurable operation floor for paired samples and preserve the original default and capacity workloads. |
+| 2026-12-30T12:26:07+10:00 | PERF-HOST-21 | new scope | Cross-check host CPU with the Linux workload cgroup. Under heavy loopback traffic /proc/stat reported fewer busy cores than the sum of live processes. Preserve the whole-machine counter and independently report cgroup v2 usage over the same interval, once per host. Test missing, migrated, root and reset counters and check against the live workload. |
