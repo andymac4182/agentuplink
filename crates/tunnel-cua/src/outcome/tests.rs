@@ -249,6 +249,7 @@ fn retry_is_safe_exactly_for_not_dispatched_and_for_a_reported_failure() {
         Dispatch::NotDispatched(NotDispatched::NotReached),
         Dispatch::NotDispatched(NotDispatched::EndpointRefused),
         Dispatch::NotDispatched(NotDispatched::NotPermitted),
+        Dispatch::NotDispatched(NotDispatched::SessionEnded),
         Dispatch::NotDispatched(NotDispatched::BackendRejected { status: 400 }),
         Dispatch::NotDispatched(NotDispatched::BackendUnavailable),
         Dispatch::Dispatched(Completion::Failed {

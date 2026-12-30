@@ -529,8 +529,13 @@ fn hold_clock() -> tokio::task::JoinHandle<()> {
 }
 
 async fn borrow_session(export: &CuaExport, binding: &str) -> SessionUse {
+    let admission = export
+        .inner
+        .revocations
+        .register(binding)
+        .expect("registered binding");
     export
-        .session(binding.to_owned(), "describe")
+        .session(admission, "describe")
         .await
         .expect("admitted")
 }
@@ -622,6 +627,381 @@ async fn idle_limit_starts_when_the_last_exchange_finishes() {
     let typed = call(&export, "b", "type_text", json!({"text":"y"})).await;
     assert_eq!(outcome(&typed), "ok", "{typed}");
     assert_eq!(backend.ledger().typed_characters(), 1);
+    export.shutdown().await;
+    backend.stop();
+}
+
+#[tokio::test]
+async fn revoking_an_idle_lease_is_idempotent_and_allows_a_fresh_session() {
+    let backend = FixtureBackend::start().await.expect("fixture");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let export =
+        CuaExport::from_settings(&settings(workspace.path(), &backend, None)).expect("export");
+
+    assert_eq!(export.end_principal_sessions("absent-binding"), 0);
+    assert_eq!(export.diagnostics().backend_starts, 0);
+
+    let first = call(&export, "agent-a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&first), "answered_locally", "{first}");
+    let first_lease = first["result"]["lease"].clone();
+    assert_eq!(export.end_principal_sessions("agent-a"), 1);
+    assert_eq!(export.end_principal_sessions("agent-a"), 0);
+
+    // The relay admits this binding again only after a new grant. Device-side
+    // retirement gives that ordinary reacquisition a fresh session and lease.
+    let second = call(&export, "agent-a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&second), "answered_locally", "{second}");
+    assert_ne!(first_lease, second["result"]["lease"]);
+    assert_eq!(export.diagnostics().backend_starts, 1);
+
+    export.shutdown().await;
+    backend.stop();
+}
+
+#[tokio::test]
+async fn a_first_request_is_revocable_while_its_body_is_still_arriving() {
+    use std::future::Future;
+    use std::task::Poll;
+
+    let backend = FixtureBackend::start().await.expect("fixture");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let export =
+        CuaExport::from_settings(&settings(workspace.path(), &backend, None)).expect("export");
+    let (sender, body) = ChannelBody::channel(1, None, None);
+    let request = Request::post("/computer")
+        .header("content-type", "application/json")
+        .header(tunnel_cua::headers::TUNNEL_PRINCIPAL_BINDING, "agent-a")
+        .body(body)
+        .expect("request");
+    let mut pending = Box::pin(export.handle(request));
+    let polled = std::future::poll_fn(|context| Poll::Ready(pending.as_mut().poll(context))).await;
+    assert!(matches!(polled, Poll::Pending), "the body is still open");
+    assert_eq!(export.diagnostics().backend_starts, 0);
+
+    assert_eq!(export.end_principal_sessions("agent-a"), 1);
+    assert_eq!(export.end_principal_sessions("agent-a"), 0);
+    sender
+        .send(Bytes::from_static(
+            br#"{"version":"computer.v1","operation":"acquire_input_lease","params":{}}"#,
+        ))
+        .await
+        .expect("body receiver");
+    sender.finish();
+
+    let response = pending.await;
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("CUA response body")
+        .to_bytes();
+    let answer: Value = serde_json::from_slice(&body).expect("CUA response JSON");
+    assert_eq!(answer["error"]["code"], "session_ended", "{answer}");
+    assert_eq!(export.diagnostics().backend_starts, 0);
+    assert_eq!(export.end_principal_sessions("agent-a"), 0);
+
+    // The sibling binding remains usable, and a genuinely new relay request
+    // for agent-a can establish a new session after the stale ingress drains.
+    let sibling = call(&export, "agent-b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&sibling), "answered_locally", "{sibling}");
+    let released = call(&export, "agent-b", LEASE_RELEASE, json!({})).await;
+    assert_eq!(outcome(&released), "answered_locally", "{released}");
+    let reacquired = call(&export, "agent-a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&reacquired), "answered_locally", "{reacquired}");
+
+    export.shutdown().await;
+    backend.stop();
+}
+
+#[tokio::test]
+async fn revocation_matches_only_its_binding_and_export() {
+    let backend = FixtureBackend::start().await.expect("fixture");
+    let first_workspace = tempfile::tempdir().expect("first workspace");
+    let second_workspace = tempfile::tempdir().expect("second workspace");
+    let first = CuaExport::from_settings(&settings(first_workspace.path(), &backend, None))
+        .expect("first export");
+    let second = CuaExport::from_settings(&settings(second_workspace.path(), &backend, None))
+        .expect("second export");
+
+    for binding in ["agent-a", "agent-b"] {
+        let answer = call(&first, binding, "describe", json!({})).await;
+        assert_eq!(outcome(&answer), "answered_locally", "{answer}");
+    }
+    let answer = call(&second, "agent-a", "describe", json!({})).await;
+    assert_eq!(outcome(&answer), "answered_locally", "{answer}");
+
+    assert_eq!(first.end_principal_sessions("agent-a"), 1);
+    assert_eq!(first.end_principal_sessions("agent-a"), 0);
+    assert_eq!(first.end_principal_sessions("agent-b"), 1);
+    assert_eq!(second.end_principal_sessions("agent-a"), 1);
+
+    first.shutdown().await;
+    second.shutdown().await;
+    backend.stop();
+}
+
+#[test]
+fn revocation_seals_overlapping_uses_and_waits_for_the_last_one() {
+    let registry = RevocationRegistry::new();
+    let revocation = registry.register("agent-a").expect("binding admission");
+    let first = revocation.start().expect("first active use");
+    let second = revocation.start().expect("overlapping active use");
+
+    assert_eq!(registry.end("agent-a"), 1);
+    assert_eq!(registry.end("agent-a"), 0);
+    assert_eq!(revocation.in_flight(), 2);
+    assert!(revocation.start().is_none(), "new uses are sealed");
+    drop(first);
+    assert_eq!(revocation.in_flight(), 1);
+    drop(second);
+    assert_eq!(revocation.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn revocation_keeps_exclusion_for_an_in_flight_ambiguous_input() {
+    use tunnel_cua_fixture::Fault;
+
+    let backend = FixtureBackend::start().await.expect("fixture");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let export =
+        CuaExport::from_settings(&settings(workspace.path(), &backend, None)).expect("export");
+    let lease = call(&export, "agent-a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&lease), "answered_locally", "{lease}");
+    let before = backend.ledger().typed_characters();
+    backend.faults().set("type_text", Fault::HangAfterLedger);
+
+    let mut input = Box::pin(call(&export, "agent-a", "type_text", json!({"text": "x"})));
+    let landed = async {
+        while backend.ledger().typed_characters() == before {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    };
+    tokio::select! {
+        result = &mut input => panic!("input unexpectedly finished: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), landed) => {
+            result.expect("the fixture recorded the input before hanging");
+        }
+    }
+
+    assert_eq!(export.end_principal_sessions("agent-a"), 1);
+    let refused = call(&export, "agent-a", "type_text", json!({"text": "y"})).await;
+    assert_eq!(refused["error"]["code"], "session_ended", "{refused}");
+    let blocked = call(&export, "agent-b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(blocked["error"]["code"], "lease_held_by_another_session");
+
+    // Cancelling after the fixture recorded the effect leaves an ambiguous
+    // outcome. The retired session keeps the lease as an exclusion barrier.
+    drop(input);
+    tokio::task::yield_now().await;
+    let still_blocked = call(&export, "agent-b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(
+        still_blocked["error"]["code"],
+        "lease_held_by_another_session"
+    );
+    assert_eq!(backend.ledger().typed_characters(), before + 1);
+
+    export.shutdown().await;
+    backend.stop();
+}
+
+#[tokio::test]
+async fn first_ingress_revocation_survives_a_full_owner_queue() {
+    let backend = FixtureBackend::start().await.expect("fixture");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let export =
+        CuaExport::from_settings(&settings(workspace.path(), &backend, None)).expect("export");
+
+    let owner = export.owner();
+    let (started, started_rx) = oneshot::channel();
+    let (release, release_rx) = oneshot::channel();
+    assert!(
+        owner
+            .send(Command::Pause {
+                started,
+                release: release_rx,
+            })
+            .await
+            .is_ok()
+    );
+    started_rx.await.expect("the owner is paused");
+
+    let queued = (0..OWNER_QUEUE)
+        .map(|index| {
+            let export = export.clone();
+            tokio::spawn(async move {
+                let binding = if index % 2 == 0 { "agent-a" } else { "agent-b" };
+                let operation = if binding == "agent-a" {
+                    LEASE_ACQUIRE
+                } else {
+                    "describe"
+                };
+                let answer = call(&export, binding, operation, json!({})).await;
+                (binding, answer)
+            })
+        })
+        .collect::<Vec<_>>();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner.capacity() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the bounded owner queue fills");
+    assert_eq!(owner.capacity(), 0);
+    assert_eq!(export.end_principal_sessions("agent-a"), 1);
+    assert_eq!(export.end_principal_sessions("agent-a"), 0);
+
+    assert!(release.send(()).is_ok());
+    for answer in queued {
+        let (binding, answer) = answer.await.expect("queued request task");
+        if binding == "agent-a" {
+            assert_eq!(answer["error"]["code"], "session_ended", "{answer}");
+        } else {
+            assert_eq!(outcome(&answer), "answered_locally", "{answer}");
+        }
+    }
+
+    let sibling_lease = call(&export, "agent-b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(
+        outcome(&sibling_lease),
+        "answered_locally",
+        "{sibling_lease}"
+    );
+    assert_eq!(export.end_principal_sessions("agent-a"), 0);
+    let sibling_release = call(&export, "agent-b", LEASE_RELEASE, json!({})).await;
+    assert_eq!(
+        outcome(&sibling_release),
+        "answered_locally",
+        "{sibling_release}"
+    );
+    let fresh_lease = call(&export, "agent-a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&fresh_lease), "answered_locally", "{fresh_lease}");
+
+    export.shutdown().await;
+    backend.stop();
+}
+
+#[test]
+fn overlapping_ingress_uses_one_generation_until_the_last_owner_drops() {
+    let registry = RevocationRegistry::new();
+    let ingress = registry.register("agent-a").unwrap();
+    let sibling = registry.register("agent-a").unwrap();
+    assert!(Arc::ptr_eq(&ingress, &sibling));
+
+    // Release both ingress requests while an operation still owns the
+    // generation. No owner is available to run a separate registry sweep.
+    let activity = ingress.start().unwrap();
+    drop((ingress, sibling));
+    assert_eq!(registry.len(), 1);
+    drop(activity);
+    assert_eq!(registry.len(), 0);
+    assert_eq!(registry.end("agent-a"), 0);
+    let next = registry.register("agent-b").unwrap();
+    assert_eq!(registry.len(), 1);
+    assert!(!next.is_ended());
+}
+
+#[test]
+fn concurrent_first_requests_share_one_seal_and_reacquisition_is_independent() {
+    let registry = RevocationRegistry::new();
+    let first = std::thread::scope(|scope| {
+        let readers = (0..8)
+            .map(|_| scope.spawn(|| registry.register("agent-a").unwrap()))
+            .collect::<Vec<_>>();
+        readers
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(registry.len(), 1);
+    assert!(first.iter().all(|entry| Arc::ptr_eq(&first[0], entry)));
+    assert_eq!(registry.end("agent-a"), 1);
+    let replacement = registry.register("agent-a").unwrap();
+    assert!(first.iter().all(|entry| entry.start().is_none()));
+    drop(first);
+    assert!(replacement.start().is_some());
+    assert_eq!(registry.end("agent-a"), 1);
+    assert!(replacement.start().is_none());
+}
+
+#[test]
+fn ingress_revocation_registry_is_bounded_and_retires_unowned_entries() {
+    let registry = RevocationRegistry::new();
+    let mut admissions = Vec::new();
+    for index in 0..=MAX_SESSIONS {
+        let binding = format!("agent-{index}");
+        admissions.push(registry.register(&binding).expect("bounded admission"));
+    }
+    assert_eq!(registry.len(), MAX_SESSIONS + 1);
+    assert!(registry.register("overflow").is_err());
+
+    drop(admissions.pop());
+    assert_eq!(registry.len(), MAX_SESSIONS);
+    let replacement = registry.register("replacement").expect("retired slot");
+    assert_eq!(registry.len(), MAX_SESSIONS + 1);
+
+    drop(admissions);
+    drop(replacement);
+    assert_eq!(registry.len(), 0);
+}
+
+#[tokio::test]
+async fn cancelled_queued_ingress_does_not_leave_revocation_tombstones() {
+    let backend = FixtureBackend::start().await.expect("fixture");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let export =
+        CuaExport::from_settings(&settings(workspace.path(), &backend, None)).expect("export");
+
+    let owner = export.owner();
+    let (started, started_rx) = oneshot::channel();
+    let (release, release_rx) = oneshot::channel();
+    assert!(
+        owner
+            .send(Command::Pause {
+                started,
+                release: release_rx,
+            })
+            .await
+            .is_ok()
+    );
+    started_rx.await.expect("the owner is paused");
+
+    let request_export = export.clone();
+    let request =
+        tokio::spawn(
+            async move { call(&request_export, "agent-a", LEASE_ACQUIRE, json!({})).await },
+        );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while owner.capacity() != OWNER_QUEUE - 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the initial request reached the owner queue");
+    request.abort();
+    let _ = request.await;
+
+    assert_eq!(export.end_principal_sessions("agent-a"), 1);
+    assert_eq!(export.inner.revocations.len(), 1);
+    assert!(release.send(()).is_ok());
+
+    let (barrier_started, barrier_rx) = oneshot::channel();
+    let (barrier_release, barrier_release_rx) = oneshot::channel();
+    assert!(
+        owner
+            .send(Command::Pause {
+                started: barrier_started,
+                release: barrier_release_rx,
+            })
+            .await
+            .is_ok()
+    );
+    barrier_rx
+        .await
+        .expect("the owner passed the stale command");
+    assert_eq!(export.inner.revocations.len(), 0);
+    assert!(barrier_release.send(()).is_ok());
+
     export.shutdown().await;
     backend.stop();
 }
@@ -783,9 +1163,22 @@ async fn confirmed_failure_drains_then_replaces_the_endpoint_and_invalidates_aut
     assert_eq!(export.diagnostics().health_probes, 2);
     assert_eq!(export.diagnostics().backend_restarts, 0);
     assert!(second.ledger().is_empty());
+    // An ingress can be registered before recovery and reach the owner
+    // after it. Hold only its binding token, so the backend can drain.
+    let pending = export.inner.revocations.register("a").unwrap();
     drop(active);
     advance_check(1).await;
+    let Err(stale) = export.session(pending, "type_text").await else {
+        panic!("a pre-restart ingress must not enter the replacement session");
+    };
+    let stale = serde_json::to_value(stale).unwrap();
+    assert_eq!(outcome(&stale), "not_dispatched");
+    assert_eq!(stale["error"]["code"], "session_ended");
+    assert_eq!(export.diagnostics().sessions, 0);
+
+    // A fresh ingress receives a new session but no inherited lease.
     let denied = call(&export, "a", "type_text", json!({"text":"synthetic"})).await;
+    assert_eq!(outcome(&denied), "not_dispatched");
     assert_eq!(denied["error"]["code"], "lease_not_held", "{denied}");
     assert_eq!(export.diagnostics().backend_restarts, 1);
     assert_ne!(borrow_session(&export, "a").await.id(), old_session);

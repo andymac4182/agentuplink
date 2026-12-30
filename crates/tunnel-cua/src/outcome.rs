@@ -209,6 +209,9 @@ pub enum NotDispatched {
     /// is safe. A cancellation after writing began is
     /// [`UnknownReason::Cancelled`] instead, never this.
     Cancelled,
+    /// The relay ended this principal's device-side session after its grant
+    /// was revoked. The backend did not receive this operation.
+    SessionEnded,
     /// The relay refused the request because the device-side peer was not
     /// ready: a rotation freeze, no active carrier, an unfenced owner.
     ///

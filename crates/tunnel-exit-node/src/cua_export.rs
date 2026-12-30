@@ -48,13 +48,15 @@
 //! A confirmed failure retires the backend after current exchanges finish.
 //! A replacement gets a new negotiation and no prior lease or capture.
 //!
-//! Grant revision delivery (M5-C05) and per-operation grants remain open.
-//! The catalog grants `http:invoke`, so local configuration narrows the
-//! operations available to an authorized caller.
+//! Grant revocation (M5-C05) uses the relay's existing
+//! `PRINCIPAL_SESSIONS_END` signal. Per-operation grants remain outside this
+//! profile: the catalog grants `http:invoke`, so local configuration narrows
+//! the operations available to an authorized caller.
 
 mod backend;
 mod monitor;
 mod retention;
+mod revocation;
 mod sessions;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,6 +81,7 @@ use tunnel_cua_device::DeviceState;
 use tunnel_cua_export::BackendProcess;
 
 use self::backend::Ready;
+use self::revocation::{RevocationRegistry, SessionActivity, SessionRevocation};
 use self::sessions::{SessionUse, Sessions};
 use crate::config::{CUA_PROFILE_ID, CuaExportSettings};
 use crate::http_forward::HttpBody;
@@ -167,6 +170,9 @@ struct Inner {
     /// export needs no runtime; it ends, dropping (and so killing) the
     /// backend, when the last clone of this export is dropped.
     owner: OnceLock<mpsc::Sender<Command>>,
+    /// Bounded registry of relay-derived bindings, including first requests
+    /// before the owner has reserved a session.
+    revocations: Arc<RevocationRegistry>,
 }
 
 /// Configuration and counters the requests and the owner task both read.
@@ -195,19 +201,24 @@ enum Command {
     /// Negotiate and admit in one turn so a queued request cannot bring
     /// an endpoint from a previous backend into the current session table.
     Session {
-        binding: String,
+        admission: Arc<SessionRevocation>,
         operation: String,
         reply: oneshot::Sender<OwnerReply<SessionUse>>,
     },
     /// Admit and record the lease change together. Dropping the receiver
     /// cannot leave a grant in the device registry that the owner forgot.
     Lease {
-        binding: String,
+        admission: Arc<SessionRevocation>,
         acquire: bool,
         reply: oneshot::Sender<OwnerReply<LeaseOutcome>>,
     },
     /// Stop the supervised backend.
     Shutdown(oneshot::Sender<()>),
+    #[cfg(test)]
+    Pause {
+        started: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    },
 }
 
 /// The state only the owner task touches. One task owns both, so the
@@ -219,6 +230,7 @@ struct Owner {
     /// negotiated; `None` before the first request and after a shutdown.
     backend: Option<Ready>,
     sessions: Sessions,
+    revocations: Arc<RevocationRegistry>,
 }
 
 const OWNER_STOPPED: &str = "the cua export's backend owner is not running";
@@ -270,6 +282,7 @@ impl CuaExport {
             _ => None,
         };
         let target = TargetSession::new(settings.target.as_deref().unwrap_or(DEFAULT_TARGET));
+        let revocations = Arc::new(RevocationRegistry::new());
         Ok(Self {
             inner: Arc::new(Inner {
                 shared: Arc::new(Shared {
@@ -282,6 +295,7 @@ impl CuaExport {
                     counters: Counters::default(),
                 }),
                 owner: OnceLock::new(),
+                revocations,
             }),
         })
     }
@@ -294,6 +308,7 @@ impl CuaExport {
                 shared: Arc::clone(&self.inner.shared),
                 backend: None,
                 sessions: Sessions::default(),
+                revocations: Arc::clone(&self.inner.revocations),
             };
             tokio::spawn(owner.run(receiver));
             commands
@@ -348,6 +363,17 @@ impl CuaExport {
         }
     }
 
+    /// End the CUA session for one relay-derived principal binding.
+    ///
+    /// This is the synchronous `PRINCIPAL_SESSIONS_END` hook. It seals
+    /// matching entries in the export's bounded ingress registry atomically,
+    /// and nudges the owner to retire them. It never starts the backend, waits
+    /// for the owner queue, or changes another binding.
+    #[must_use]
+    pub fn end_principal_sessions(&self, binding: &str) -> u64 {
+        self.inner.revocations.end(binding)
+    }
+
     /// Serve one `POST /computer` exchange.
     ///
     /// Every outcome is a `200` whose `computer.v1` body carries the outcome:
@@ -370,7 +396,6 @@ impl CuaExport {
             .get(tunnel_cua::headers::TUNNEL_PRINCIPAL_BINDING)
             .and_then(|value| value.to_str().ok())
             .filter(|value| !value.is_empty())
-            .map(str::to_owned)
         else {
             self.inner
                 .shared
@@ -384,6 +409,25 @@ impl CuaExport {
                 false,
             ));
         };
+        // Register before reading the body or waiting for owner queue space.
+        // A revoke can therefore seal a first request that has no Session
+        // entry yet; later queued requests keep this exact token.
+        let admission = match self.inner.revocations.register(binding) {
+            Ok(admission) => admission,
+            Err(()) => {
+                self.inner
+                    .shared
+                    .counters
+                    .not_dispatched
+                    .fetch_add(1, Ordering::Relaxed);
+                return self.reply(&CuaResponse::not_dispatched_retryable(
+                    "",
+                    "session_capacity",
+                    "the export cannot reserve another principal session",
+                    true,
+                ));
+            }
+        };
         let Ok(bytes) = collect_limited(body, self.inner.shared.limits.request_body()).await else {
             return self.reply(&CuaResponse::not_dispatched(
                 "",
@@ -393,9 +437,9 @@ impl CuaExport {
         };
         let name = operation_name(&bytes);
         if name == LEASE_ACQUIRE || name == LEASE_RELEASE {
-            return self.reply(&self.lease(binding, &name, &bytes).await);
+            return self.reply(&self.lease(admission, &name, &bytes).await);
         }
-        let session = match self.session(binding, &name).await {
+        let session = match self.session(admission, &name).await {
             Ok(session) => session,
             Err(response) => return self.reply(&response),
         };
@@ -432,9 +476,13 @@ impl CuaExport {
         out
     }
 
-    async fn session(&self, binding: String, name: &str) -> OwnerReply<SessionUse> {
+    async fn session(
+        &self,
+        admission: Arc<SessionRevocation>,
+        name: &str,
+    ) -> OwnerReply<SessionUse> {
         self.ask(name, |reply| Command::Session {
-            binding,
+            admission,
             operation: name.to_owned(),
             reply,
         })
@@ -464,7 +512,12 @@ impl CuaExport {
 
     /// `acquire_input_lease` / `release_input_lease`, answered from device
     /// state. The envelope is `computer.v1`'s, with empty `params`.
-    async fn lease(&self, binding: String, name: &str, bytes: &[u8]) -> CuaResponse {
+    async fn lease(
+        &self,
+        admission: Arc<SessionRevocation>,
+        name: &str,
+        bytes: &[u8],
+    ) -> CuaResponse {
         if !is_lease_envelope(bytes, name) {
             return CuaResponse::not_dispatched(
                 name,
@@ -475,7 +528,7 @@ impl CuaExport {
         let counters = &self.inner.shared.counters;
         let outcome = match self
             .ask(name, |reply| Command::Lease {
-                binding,
+                admission,
                 acquire: name == LEASE_ACQUIRE,
                 reply,
             })
@@ -524,29 +577,35 @@ impl CuaExport {
 impl Owner {
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         loop {
-            let command = if let Some(ready) = &self.backend {
-                tokio::select! {
-                    biased;
-                    () = tokio::time::sleep_until(ready.next_check) => {
-                        self.maintain().await;
-                        continue;
+            let next_check = self.backend.as_ref().map(|ready| ready.next_check);
+            let command = tokio::select! {
+                biased;
+                () = async {
+                    if let Some(at) = next_check {
+                        tokio::time::sleep_until(at).await;
                     }
-                    command = commands.recv() => command,
+                }, if next_check.is_some() => {
+                    self.maintain().await;
+                    continue;
                 }
-            } else {
-                commands.recv().await
+                command = commands.recv() => command,
+                () = self.revocations.prune().notified() => {
+                    self.sessions.reap_ended(&self.shared).await;
+                    continue;
+                }
             };
             let Some(command) = command else { break };
             match command {
                 Command::Session {
-                    binding,
+                    admission,
                     operation,
                     reply,
                 } => {
-                    let _ = reply.send(self.admit(binding, &operation).await);
+                    let answer = self.admit(admission, &operation).await;
+                    let _ = reply.send(answer);
                 }
                 Command::Lease {
-                    binding,
+                    admission,
                     acquire,
                     reply,
                 } => {
@@ -555,7 +614,7 @@ impl Owner {
                     } else {
                         LEASE_RELEASE
                     };
-                    let outcome = match self.admit(binding, name).await {
+                    let outcome = match self.admit(admission, name).await {
                         Ok(session) => Ok(self.sessions.lease(session, acquire).await),
                         Err(response) => Err(response),
                     };
@@ -568,27 +627,44 @@ impl Owner {
                     }
                     let _ = reply.send(());
                 }
+                #[cfg(test)]
+                Command::Pause { started, release } => {
+                    let _ = started.send(());
+                    let _ = release.await;
+                }
             }
         }
     }
 
-    async fn admit(&mut self, binding: String, operation: &str) -> OwnerReply<SessionUse> {
+    async fn admit(
+        &mut self,
+        revocation: Arc<SessionRevocation>,
+        operation: &str,
+    ) -> OwnerReply<SessionUse> {
+        // One task owns admission, including across backend startup.
+        // The ingress token remains visible to synchronous revocation.
+        self.sessions
+            .prepare_slot(&revocation, operation, &self.shared)
+            .await?;
         let ready = match &mut self.backend {
             Some(ready) => ready,
             None => {
                 let counters = &self.shared.counters;
                 counters.backend_starts.fetch_add(1, Ordering::Relaxed);
-                let started = Ready::start(&self.shared).await.map_err(|reason| {
-                    counters
-                        .backend_start_failures
-                        .fetch_add(1, Ordering::Relaxed);
-                    Box::new(CuaResponse::not_dispatched_retryable(
-                        operation,
-                        "backend_unavailable",
-                        reason,
-                        true,
-                    ))
-                })?;
+                let started = match Ready::start(&self.shared).await {
+                    Ok(started) => started,
+                    Err(reason) => {
+                        counters
+                            .backend_start_failures
+                            .fetch_add(1, Ordering::Relaxed);
+                        return Err(Box::new(CuaResponse::not_dispatched_retryable(
+                            operation,
+                            "backend_unavailable",
+                            reason,
+                            true,
+                        )));
+                    }
+                };
                 self.backend.insert(started)
             }
         };
@@ -601,8 +677,7 @@ impl Owner {
             )));
         }
         self.sessions
-            .admit(binding, operation, ready, &self.shared)
-            .await
+            .admit(revocation, operation, ready, &self.shared)
     }
 
     async fn maintain(&mut self) {

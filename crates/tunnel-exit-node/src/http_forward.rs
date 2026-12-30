@@ -129,16 +129,20 @@ impl HttpHandlers {
         Self::default()
     }
 
-    /// Task row M3-16: end every MCP protocol session held on the export
-    /// `service_id` for the consumer whose opaque principal binding is
-    /// `binding`, because the relay reported that consumer's authorization
-    /// ended. Returns how many sessions ended; `0` for an unknown service or
-    /// a service that is not an MCP export.
+    /// Route the relay's `PRINCIPAL_SESSIONS_END` to the export registered for
+    /// `service_id`. MCP keeps its existing synchronous behavior; CUA seals
+    /// matching sessions without waiting for its owner queue. Returns the
+    /// number of matching sessions newly marked ended.
     #[must_use]
     pub fn end_principal_sessions(&self, service_id: &str, binding: &str) -> u64 {
-        self.mcp
-            .get(service_id)
-            .map_or(0, |export| export.end_principal_sessions(binding))
+        if let Some(export) = self.mcp.get(service_id) {
+            return export.end_principal_sessions(binding);
+        }
+        #[cfg(feature = "cua")]
+        if let Some(export) = self.cua.get(service_id) {
+            return export.end_principal_sessions(binding);
+        }
+        0
     }
 
     /// Register the handler for the export whose catalog service identifier
@@ -414,6 +418,60 @@ mod proxy_registration_tests {
     use super::HttpHandlers;
     use crate::config::ExportConfig;
 
+    #[cfg(feature = "cua")]
+    fn cua_settings(
+        workspace: &std::path::Path,
+        backend: &tunnel_cua_fixture::FixtureBackend,
+    ) -> crate::config::CuaExportSettings {
+        let address_file = workspace.join("backend.address");
+        crate::config::CuaExportSettings {
+            profile: crate::config::CUA_PROFILE_ID.to_owned(),
+            target: None,
+            point_width: None,
+            point_height: None,
+            operations: vec!["describe".to_owned()],
+            backend: crate::config::CuaBackendSettings {
+                command: std::path::PathBuf::from("/bin/sh"),
+                args: vec![
+                    "-c".to_owned(),
+                    "printf %s \"$0\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\" && exec cat >/dev/null"
+                        .to_owned(),
+                    backend.address().to_string(),
+                    address_file.display().to_string(),
+                ],
+                workspace: workspace.to_path_buf(),
+                address_file,
+                inherit_env: Vec::new(),
+                env: [("PATH".to_owned(), "/usr/bin:/bin".to_owned())].into(),
+                startup_seconds: Some(10),
+            },
+        }
+    }
+
+    #[cfg(feature = "cua")]
+    async fn open_cua(export: &crate::cua_export::CuaExport, binding: &str) -> serde_json::Value {
+        use http_body_util::BodyExt;
+
+        let request = http::Request::post("/computer")
+            .header("content-type", "application/json")
+            .header(tunnel_cua::headers::TUNNEL_PRINCIPAL_BINDING, binding)
+            .body(tunnel_http_bridge::ChannelBody::full(
+                bytes::Bytes::from_static(
+                    br#"{"version":"computer.v1","operation":"describe","params":{}}"#,
+                ),
+            ))
+            .expect("CUA request");
+        let response = export.handle(request).await;
+        assert_eq!(response.status(), http::StatusCode::OK);
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .expect("CUA response body")
+            .to_bytes();
+        serde_json::from_slice(&body).expect("CUA response JSON")
+    }
+
     #[test]
     fn only_the_exclusive_session_can_skip_unobserved_exchange_history() {
         use super::SessionServiceRegistry;
@@ -551,5 +609,68 @@ mod proxy_registration_tests {
             .with_proxy_exports(&config)
             .expect_err("proxy table on echo export");
         assert!(error.contains("only valid on an http-forward export"));
+    }
+
+    #[cfg(feature = "cua")]
+    #[tokio::test]
+    async fn principal_sessions_end_routes_only_to_the_matching_cua_service() {
+        let backend = tunnel_cua_fixture::FixtureBackend::start()
+            .await
+            .expect("fixture");
+        let first_workspace = tempfile::tempdir().expect("first workspace");
+        let second_workspace = tempfile::tempdir().expect("second workspace");
+        let mut config = crate::RuntimeConfig::default();
+        for (service, workspace) in [
+            ("service-a", first_workspace.path()),
+            ("service-b", second_workspace.path()),
+        ] {
+            config.exports.insert(
+                service.to_owned(),
+                ExportConfig {
+                    kind: crate::ExportKind::HttpForward,
+                    device_canary: None,
+                    mcp: None,
+                    acp: None,
+                    fs: None,
+                    cua: Some(cua_settings(workspace, &backend)),
+                    proxy: None,
+                },
+            );
+        }
+        let handlers = HttpHandlers::new()
+            .with_cua_exports(&config, true)
+            .expect("CUA export registration");
+        let service_a = handlers.cua.get("service-a").expect("service A").clone();
+        let service_b = handlers.cua.get("service-b").expect("service B").clone();
+
+        for answer in [
+            open_cua(&service_a, "agent-a").await,
+            open_cua(&service_a, "agent-b").await,
+            open_cua(&service_b, "agent-a").await,
+        ] {
+            assert_eq!(answer["outcome"], "answered_locally", "{answer}");
+        }
+
+        assert_eq!(
+            handlers.end_principal_sessions("missing-service", "agent-a"),
+            0
+        );
+        assert_eq!(handlers.end_principal_sessions("service-a", "agent-a"), 1);
+        assert_eq!(handlers.end_principal_sessions("service-a", "agent-a"), 0);
+
+        let sibling = open_cua(&service_a, "agent-b").await;
+        assert_eq!(sibling["outcome"], "answered_locally", "{sibling}");
+        let other_service = open_cua(&service_b, "agent-a").await;
+        assert_eq!(
+            other_service["outcome"], "answered_locally",
+            "{other_service}"
+        );
+
+        assert_eq!(handlers.end_principal_sessions("service-a", "agent-b"), 1);
+        assert_eq!(handlers.end_principal_sessions("service-b", "agent-a"), 1);
+
+        service_a.shutdown().await;
+        service_b.shutdown().await;
+        backend.stop();
     }
 }

@@ -108,6 +108,9 @@ fn session_retention_never_expires_live_or_ambiguous_input() {
 #[path = "../../../crates/tunnel-exit-node/src/cua_export/monitor.rs"]
 mod monitor;
 
+#[path = "../../../crates/tunnel-exit-node/src/cua_export/revocation/word.rs"]
+mod revocation_word;
+
 #[kani::proof]
 fn confirmed_retirement_is_irreversible_until_renegotiation() {
     use monitor::{Monitor, Observation, observe};
@@ -141,4 +144,66 @@ fn confirmed_retirement_is_irreversible_until_renegotiation() {
     kani::cover!(before == Monitor::Confirming && event == Observation::ProbeFailed);
     kani::cover!(before == Monitor::Ready && event == Observation::Exited);
     kani::cover!(before == Monitor::Draining && event == Observation::Working);
+}
+
+#[kani::proof]
+fn revocation_admission_respects_seal_and_exact_capacity() {
+    use revocation_word::{ACTIVE_MASK, ENDED, admission_successor};
+
+    let state: u64 = kani::any();
+    let active = state & ACTIVE_MASK;
+    let next = admission_successor(state);
+
+    match next {
+        Some(admitted) => {
+            assert_eq!(state.checked_add(1), Some(admitted));
+            assert_eq!(admitted & ENDED, 0);
+            assert_eq!(admitted & ACTIVE_MASK, active + 1);
+            assert!(state & ENDED == 0);
+            assert!(active < ACTIVE_MASK);
+        }
+        None => assert!(state & ENDED != 0 || active == ACTIVE_MASK),
+    }
+
+    kani::cover!(state == 0 && next == Some(1));
+    kani::cover!(state == ENDED && next.is_none());
+    kani::cover!(state == ACTIVE_MASK && next.is_none());
+    kani::cover!(state == ACTIVE_MASK - 1 && next == Some(ACTIVE_MASK));
+    kani::cover!(state == (ENDED | ACTIVE_MASK) && next.is_none());
+}
+
+#[kani::proof]
+fn revocation_end_is_idempotent_and_preserves_active_count() {
+    use revocation_word::{ACTIVE_MASK, ENDED, newly_sealed};
+
+    let previous: u64 = kani::any();
+    let once = previous | ENDED;
+    let twice = once | ENDED;
+
+    assert_eq!(once, twice);
+    assert_eq!(once & ACTIVE_MASK, previous & ACTIVE_MASK);
+    assert_eq!(twice & ACTIVE_MASK, previous & ACTIVE_MASK);
+    assert_eq!(newly_sealed(previous), previous & ENDED == 0);
+    assert!(!newly_sealed(once));
+
+    kani::cover!(previous == 0 && newly_sealed(previous));
+    kani::cover!(previous == 1 && newly_sealed(previous));
+    kani::cover!(previous == ACTIVE_MASK && newly_sealed(previous));
+    kani::cover!(previous == (ENDED | 1) && !newly_sealed(previous));
+    kani::cover!(previous == (ENDED | ACTIVE_MASK) && !newly_sealed(previous));
+}
+
+#[kani::proof]
+fn revocation_completion_notifies_only_for_last_sealed_activity() {
+    use revocation_word::{ACTIVE_MASK, ENDED, activity_drop_notifies_prune};
+
+    let previous: u64 = kani::any();
+    let notify = activity_drop_notifies_prune(previous);
+    assert_eq!(notify, previous & ENDED != 0 && previous & ACTIVE_MASK == 1);
+
+    kani::cover!(previous == (ENDED | 1) && notify);
+    kani::cover!(previous == 1 && !notify);
+    kani::cover!(previous == ENDED && !notify);
+    kani::cover!(previous == (ENDED | 2) && !notify);
+    kani::cover!(previous == (ENDED | ACTIVE_MASK) && !notify);
 }

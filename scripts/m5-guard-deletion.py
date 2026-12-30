@@ -2270,11 +2270,9 @@ CASES_C20_CLIENT: list[tuple[str, list[Edit], bool]] = [
             (
                 CLIENT_CUA_EXPORT,
                 """            .filter(|value| !value.is_empty())
-            .map(str::to_owned)
         else {""",
                 """            .filter(|value| !value.is_empty())
             .or(Some("none"))
-            .map(str::to_owned)
         else {""",
             )
         ],
@@ -2295,11 +2293,32 @@ CASES_C20_CLIENT: list[tuple[str, list[Edit], bool]] = [
         "M5-C20: each principal binding is its own device-side session",
         [
             (
-                CLIENT_CUA_SESSIONS,
-                """        if let Some(entry) = self.by_binding.get(&binding) {""",
+                CLIENT_CUA_EXPORT,
+                """        let admission = match self.inner.revocations.register(binding) {""",
                 """        let _ = binding;
-        let binding = String::from("shared");
-        if let Some(entry) = self.by_binding.get(&binding) {""",
+        let admission = match self.inner.revocations.register("shared") {""",
+            )
+        ],
+        False,
+    ),
+    (
+        "M5-C05: a sealed binding stops admitting new requests",
+        [
+            (
+                CLIENT_CUA_SESSIONS.parent / "revocation" / "word.rs",
+                "if state & ENDED != 0 || state & ACTIVE_MASK == ACTIVE_MASK {",
+                "if state & ACTIVE_MASK == ACTIVE_MASK {",
+            )
+        ],
+        False,
+    ),
+    (
+        "M5-C05: ambiguous input keeps the revoked session exclusive",
+        [
+            (
+                CLIENT_CUA_SESSIONS,
+                "                && !session.ambiguous_input.load(Ordering::Acquire)",
+                "",
             )
         ],
         False,
@@ -2763,6 +2782,14 @@ WITNESSES: dict[tuple[str, str], frozenset[str]] = {
         "m5c20-client",
         "M5-C20: each principal binding is its own device-side session",
     ): frozenset({"cua_export::tests::a_consumer_captures_clicks_and_types_through_the_export"}),
+    (
+        "m5c20-client",
+        "M5-C05: a sealed binding stops admitting new requests",
+    ): frozenset({"cua_export::tests::revocation_seals_overlapping_uses_and_waits_for_the_last_one"}),
+    (
+        "m5c20-client",
+        "M5-C05: ambiguous input keeps the revoked session exclusive",
+    ): frozenset({"cua_export::tests::revocation_keeps_exclusion_for_an_in_flight_ambiguous_input"}),
     (
         "m5c20-client",
         "M5-C19: the export declares no point space the backend's screen size contradicts",

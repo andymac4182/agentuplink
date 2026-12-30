@@ -644,18 +644,12 @@ impl DeviceState {
         self.registries.reconcile_grant(session, revision).await
     }
 
-    /// End a device-side session: drop every input lease it holds, whatever
-    /// its revision, and report which targets were freed.
+    /// End a device-side session and report the targets its leases held.
     ///
-    /// **The device-local half of M3-16 option (c)**, which is the only
-    /// option that closes M5-C05 for a *revoked* grant rather than a changed
-    /// one. That option is a connector control message naming an opaque
-    /// principal binding whose sessions must end; the relay already derives
-    /// the binding, and a device that received the message would map it to
-    /// its sessions and call this for each. The message itself is a protocol
-    /// addition and is queued as an owner decision, so this has no production
-    /// caller -- but the effect is pinned here, so the decision is about the
-    /// delivery and not about what a device does on receipt.
+    /// The CUA export seals the relay-supplied binding on receipt of
+    /// `PRINCIPAL_SESSIONS_END`. Its owner invokes this method for the
+    /// matching session once accepted work has drained and no input has an
+    /// ambiguous outcome. Other sessions using this device keep their leases.
     pub async fn end_session(&self, session: SessionId) -> Vec<TargetSession> {
         self.registries.end_session(session).await
     }
@@ -804,15 +798,9 @@ impl SessionFacade {
     /// [`LeaseRefusal::NotHeld`] rather than `GrantRevoked`, because there is
     /// no holding left to be revoked -- and nothing is dispatched either way.
     ///
-    /// **A revision is not a revocation**, and this does not pretend to tell
-    /// them apart: the session may take the lease again under the revision
-    /// it now carries, exactly as `release` then `acquire` always allowed.
-    /// A *revoked* principal is expected not to, because the relay fences a
-    /// revoked principal's `http-forward/1` traffic (M3-16 measured ~10 ms for
-    /// MCP) -- **not measured for CUA**, which is not relay-routed yet. Ending
-    /// the device-side session of a revoked grant is
-    /// [`DeviceState::end_session`], and delivering that signal to a device is
-    /// the M3-16 option (c) protocol decision.
+    /// The holder may acquire another lease under a new revision. A
+    /// revocation instead seals the matching binding. The export calls
+    /// [`DeviceState::end_session`] when it can safely retire that session.
     ///
     /// **The cost of releasing on a non-revoking change**, stated because it is
     /// real: if the revision moved because the grant was *changed* rather than
@@ -827,8 +815,8 @@ impl SessionFacade {
     /// value at or below the one already recorded is an out-of-order delivery
     /// and is ignored rather than moving the session's belief backwards.
     ///
-    /// Nothing calls this in production yet, because nothing tells a device
-    /// that a grant moved. See `docs/tasks.md` M5-C05.
+    /// This explicit revision API is separate from the service-scoped
+    /// session end delivered by the relay. See `docs/tasks.md` M5-C05.
     pub async fn note_grant_revision(&mut self, revision: GrantRevision) -> Vec<TargetSession> {
         if revision <= self.grant_revision {
             return Vec::new();
