@@ -77,6 +77,48 @@ fn relay_ids_separate_shared_tls_names_and_join_alternate_routes() {
     assert_eq!(directory.global_usage().connections.used, 0);
 }
 
+#[test]
+fn destinations_without_ids_share_the_tls_name_budget_even_at_distinct_addresses() {
+    use mesh_transport::admission::{
+        AdmissionBudgetDirectory, AdmissionError, AdmissionLimits, AdmissionResource,
+        AdmissionScope,
+    };
+
+    let directory = AdmissionBudgetDirectory::new(
+        AdmissionLimits::new(1, 1, 1, 8),
+        AdmissionLimits::new(2, 2, 2, 16),
+        2,
+    )
+    .unwrap();
+    let budget_for = |port| {
+        let peer = PeerDestination::new(([127, 0, 0, 1], port).into(), "gateway.test");
+        directory
+            .budget_for(peer.admission_key().to_owned())
+            .unwrap()
+    };
+    let first = budget_for(11);
+    let second = budget_for(12);
+    let held = first
+        .try_reserve(AdmissionResource::Connections, 1)
+        .unwrap();
+    assert!(matches!(
+        second.try_reserve(AdmissionResource::Connections, 1),
+        Err(AdmissionError::BudgetExceeded {
+            scope: AdmissionScope::Peer,
+            ..
+        })
+    ));
+    assert_eq!(second.usage().peer.connections.used, 1);
+    assert_eq!(directory.global_usage().connections.used, 1);
+    drop(held);
+    let next = second
+        .try_reserve(AdmissionResource::Connections, 1)
+        .unwrap();
+    assert_eq!(first.usage().peer.connections.used, 1);
+    drop(next);
+    assert_eq!(directory.global_usage().connections.used, 0);
+}
+
 #[tokio::test]
 async fn shared_peer_directory_bounds_links_across_clients_and_preserves_global_exhaustion() {
     use mesh_transport::admission::{

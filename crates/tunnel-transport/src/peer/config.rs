@@ -593,13 +593,11 @@ impl PeerBodyChunk {
 
 /// A peer destination selected by the caller's membership snapshot.
 ///
-/// The transport never resolves or chooses a destination.  The `server_name`
-/// is used only for TLS certificate-name verification; the address must come
-/// from an already-authorized membership record. Production cluster routing
-/// also supplies the authenticated relay's canonical node ID with
-/// [`Self::with_peer_id`], so admission scopes do not merge distinct relays
-/// that share a TLS name. Standalone callers that omit it keep the historical
-/// server-name admission key.
+/// The address must come from an already-authorized membership record.
+/// `server_name` is the TLS certificate name. Without [`Self::with_peer_id`],
+/// it is also the admission key, so all addresses with that name share
+/// one peer budget. Supply distinct canonical IDs for separate relays
+/// behind the same TLS name. Production routing uses the verified node ID.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PeerDestination {
     /// Private QUIC endpoint address.
