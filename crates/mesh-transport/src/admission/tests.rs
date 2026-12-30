@@ -617,11 +617,25 @@ fn measure_twenty_thousand_live_peer_scopes() {
     let active = started.elapsed();
     assert_eq!(directory.global_usage().active_streams.used, 0);
     assert_eq!(directory.global_usage().active_streams.high_water, 1);
+    let started = std::time::Instant::now();
+    for _ in 0..10 {
+        for budget in &held {
+            let charge = budget
+                .try_reserve(AdmissionResource::ChargedBytes, 1024)
+                .unwrap();
+            std::hint::black_box(charge);
+        }
+    }
+    let body = started.elapsed();
+    assert_eq!(directory.global_usage().charged_bytes.used, 0);
+    assert_eq!(directory.global_usage().charged_bytes.high_water, 1024);
     eprintln!(
-        "live_peers={COUNT} setup_us={} reservations={} stream_and_bytes_us={}",
+        "live_peers={COUNT} setup_us={} reservations={} stream_and_bytes_us={} byte_charges_us={} peer_scope_bytes={}",
         setup.as_micros(),
         10 * COUNT,
-        active.as_micros()
+        active.as_micros(),
+        body.as_micros(),
+        std::mem::size_of::<PeerScope>(),
     );
     drop(held);
     assert_eq!(directory.live_peer_count(), 0);
