@@ -115,8 +115,12 @@ each. No global transaction spans these slots.
 1. Provision the Redis Cluster/Valkey topology, TLS certificates, ACL, durable
    settings, and the complete host allow-list. The catalog ACL needs the
    commands used by the catalog scripts on every primary that can own the
-   partition slot. A separate membership publisher keeps its separate ACL and
-   trust role.
+   partition slot. An operator publishing signed peer membership uses
+   `RedisMembershipPublisher::connect_cluster_staged` and then
+   `bind_cluster_authority` with the independently approved incarnation and
+   primary identity. Limit its writes to `membership:operator:*` and allow
+   `GET` on `meta:active_incarnation` and `meta:redis_run_id` under the same
+   partition prefix. The publisher cannot activate a new primary.
 2. Create one serving configuration for the realm. Keep the same
    `redis_namespace` if it is an independent partition of an existing logical
    deployment, and choose a new `partition`, `deployment_id`, and

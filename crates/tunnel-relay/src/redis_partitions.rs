@@ -281,6 +281,20 @@ mod tests {
                 .to_string()
                 .contains("Redis slots")
         );
+        // A stock proxy origin opens just one HTTP listener. The two
+        // unused direct TLS defaults must not collide across profiles.
+        let proxy = |partition: &str, port: u16| {
+            let base = include_str!("../../../examples/proxy-terminated-relay.toml")
+                .replace(":8080", &format!(":{port}"));
+            format!(
+                "{base}\n[redis_cluster]\npartition = '{partition}'\nallowed_hosts = ['redis.example.internal']\n"
+            )
+        };
+        fs::write(&a, proxy("east", 8080)).unwrap();
+        fs::write(&b, proxy("west", 8081)).unwrap();
+        assert_eq!(read_profiles(&args).unwrap().len(), 2);
+        fs::write(&b, proxy("west", 8080)).unwrap();
+        assert!(read_profiles(&args).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

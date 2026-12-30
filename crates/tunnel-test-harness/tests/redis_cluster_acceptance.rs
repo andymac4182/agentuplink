@@ -15,7 +15,8 @@ use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 use tunnel_catalog::{
     AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest, Catalog, OwnerClaimRequest,
     RecoveryApproval, RecoveryApprovalIssuer, RecoveryApprovalVerifier, RecoveryPolicy,
-    RedisCatalog, RedisClusterConfig, TrustedRecoveryKey, VerifiedRecoveryApproval,
+    RedisCatalog, RedisClusterConfig, RedisMembershipPublisher, SignedMembershipRecord,
+    TrustedRecoveryKey, VerifiedRecoveryApproval,
 };
 use tunnel_test_harness::{
     DeviceFixture, FixturePki, FixtureTopology, OidcFixture, acceptance, redis_cluster_local,
@@ -123,6 +124,52 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
     west.check_authority()
         .await
         .expect("west catalog authority is live");
+
+    // A separate operator ACL must still bind to the independently approved
+    // authority before publishing into the selected partition.
+    let directory = RedisClusterConfig {
+        partition: "west".into(),
+        allowed_hosts: profile.cluster.allowed_hosts.clone(),
+    };
+    let record = SignedMembershipRecord {
+        version: 1,
+        bytes: br#"{"node_id":"west-relay","signed":"opaque fixture"}"#.to_vec(),
+    };
+    for incarnation in ["obsolete", INCARNATION] {
+        let mut publisher = RedisMembershipPublisher::connect_cluster_staged(
+            &redis_url,
+            namespace,
+            Some(profile.tls.clone()),
+            &directory,
+        )
+        .await
+        .expect("connect west publisher");
+        assert!(
+            publisher
+                .publish_signed_membership_for_node("west-relay", &record)
+                .await
+                .is_err()
+        );
+        assert!(
+            publisher
+                .bind_cluster_authority(incarnation, &east.bound_redis_run_id())
+                .is_err()
+        );
+        publisher
+            .bind_cluster_authority(incarnation, &west.bound_redis_run_id())
+            .unwrap();
+        let published = publisher
+            .publish_signed_membership_for_node("west-relay", &record)
+            .await;
+        if incarnation == INCARNATION {
+            published.expect("the approved west publisher can write");
+        } else {
+            assert!(published.is_err());
+            assert!(west.read_signed_memberships().await.unwrap().is_empty());
+        }
+    }
+    assert_eq!(west.read_signed_memberships().await.unwrap(), [record]);
+    assert!(east.read_signed_memberships().await.unwrap().is_empty());
 
     for (partition, catalog) in [("east", &east), ("west", &west)] {
         let identity = catalog

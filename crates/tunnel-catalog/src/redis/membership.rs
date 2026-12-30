@@ -28,7 +28,8 @@ struct MembershipNodeId {
 
 /// A separately constructed publisher handle for the operator-only signed
 /// membership namespace.  Relay/catalog handles expose reads only; deployments
-/// should give this connection a Redis ACL limited to `membership:operator:*`.
+/// should limit writes to `membership:operator:*`. A partitioned publisher
+/// also needs read-only access to the two authority keys in its partition.
 #[derive(Clone)]
 pub struct RedisMembershipPublisher {
     catalog: RedisCatalog,
@@ -76,8 +77,8 @@ impl RedisMembershipPublisher {
     }
 
     /// Open an operator-only publisher for one explicit Redis Cluster
-    /// partition. Recovery and authority activation remain separate from this
-    /// staged connection, as they are for [`RedisCatalog`].
+    /// partition. Call [`Self::bind_cluster_authority`] with independently
+    /// approved values before publishing. This handle cannot activate Redis.
     pub async fn connect_cluster_staged(
         redis_url: &str,
         namespace: &str,
@@ -88,6 +89,25 @@ impl RedisMembershipPublisher {
             catalog: RedisCatalog::connect_cluster_staged(redis_url, namespace, tls, cluster)
                 .await?,
         })
+    }
+
+    /// Bind this publisher to the operator's approved partition authority.
+    /// A topology refresh cannot authorize a new run. Every publish also
+    /// checks both values atomically on the directory's primary.
+    ///
+    /// # Errors
+    /// Refuses standalone connections, a different Redis run or an invalid
+    /// or conflicting deployment incarnation.
+    pub fn bind_cluster_authority(
+        &mut self,
+        deployment_incarnation: &str,
+        approved_run: &str,
+    ) -> Result<(), CatalogError> {
+        if self.catalog.cluster_router.is_none() || self.bound_redis_run_id() != approved_run {
+            return Err(CatalogError::Conflict("membership publisher authority"));
+        }
+        self.catalog
+            .configure_deployment_incarnation(deployment_incarnation)
     }
 
     /// Publish one independently signed relay record into the bounded
@@ -146,20 +166,30 @@ impl RedisCatalog {
     ) -> Result<Vec<String>, CatalogError> {
         // Not by hash: the publisher's Redis user, as the guide sets it up, may
         // run EVAL and not EVALSHA.
-        let directory_key = self.signed_membership_directory_key();
-        self.validate_cluster_keys(std::slice::from_ref(&directory_key))?;
+        let mut keys = vec![self.signed_membership_directory_key()];
+        let mut source = format!("{LUA_DECIMAL_HELPERS}{SCRIPT_PUBLISH_MEMBERSHIP_DIRECTORY}");
+        let authority = if self.cluster_router.is_some() {
+            let incarnation = self.configured_incarnation()?;
+            keys.extend([self.active_incarnation_key(), self.redis_run_id_key()]);
+            source = super::scripts::fenced_cluster_source(&source);
+            Some((incarnation, self.bound_redis_run_id()))
+        } else {
+            None
+        };
+        self.validate_cluster_keys(&keys)?;
         let mut command = redis::cmd("EVAL");
         command
-            .arg(format!(
-                "{LUA_DECIMAL_HELPERS}{SCRIPT_PUBLISH_MEMBERSHIP_DIRECTORY}"
-            ))
-            .arg(1_i64)
-            .arg(directory_key)
+            .arg(source)
+            .arg(keys.len())
+            .arg(&keys)
             .arg(node_id)
             .arg(version)
             .arg(envelope)
             .arg(MAX_SIGNED_MEMBERSHIP_RECORDS.to_string())
             .arg(cluster::MEMBERSHIP_TTL_SECONDS.to_string());
+        if let Some((incarnation, run_id)) = authority {
+            command.arg(incarnation).arg(run_id);
+        }
         self.connection.query_write(&command).await
     }
 
