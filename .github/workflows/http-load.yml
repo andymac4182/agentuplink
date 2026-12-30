@@ -130,6 +130,7 @@ jobs:
             python3 -IB scripts/peer_cost_summary.py --revisions < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
             if [[ "$PEER_BASELINE" == certificates ]]; then
               cat "$RUNNER_TEMP/http-load/peer-saturation.jsonl"
+              python3 -IB scripts/peer_cost_summary.py --saturation < "$RUNNER_TEMP/http-load/peer-saturation.jsonl"
             fi
             exit 0
           fi

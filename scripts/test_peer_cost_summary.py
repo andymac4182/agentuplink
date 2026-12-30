@@ -126,6 +126,27 @@ class RevisionCostTests(unittest.TestCase):
         self.assertEqual(sum(r["unsent"] for r in candidate), 19)
         self.assertEqual(sum(r["answered_after_window"] for r in candidate), 74)
 
+    def test_uncapped_report_checks_distinct_workload_and_cpu_cost(self):
+        rows = [dict(row, test="connection_cost", links=256, operations=128000,
+                     seconds=8, idle_seconds=6, memory_metric="rss", active_cpu_cores=2,
+                     operations_per_second=16000, cpu_us_per_operation=125) for row in self.rows]
+        report = summary["report_revisions"]
+        metrics = summary["saturation_metrics"]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            report(rows, metrics)
+        self.assertIn("cpu_us_per_operation,125.000,125.000,125.000,+0.00%,+0.00%", output.getvalue())
+        self.assertNotIn("minimum_rps", output.getvalue())
+        for field, value in (("links", 255), ("operations", 127999), ("seconds", 0),
+                             ("active_samples", 2), ("active_cpu_cores", 3), ("idle_rss_kib", -1),
+                             ("operations_per_second", 15999), ("sha256", rows[0]["sha256"])):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                report([rows[0], dict(rows[1], **{field: value})] + rows[2:], metrics)
+        with self.assertRaises(ValueError):
+            report(rows)
+        with self.assertRaises(ValueError):
+            report(self.rows, metrics)
+
     def test_missing_failure_and_mixed_builds_produce_no_summary(self):
         for rows in (self.rows[:-1], self.rows[:4] + [None] + self.rows[5:],
                      self.rows[3:6] + self.rows[:3] + self.rows[6:]):
