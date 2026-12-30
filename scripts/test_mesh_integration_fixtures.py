@@ -115,7 +115,7 @@ def hedge_observation(scenario, variant, repeat):
                 "loser_bytes_after_cancel": 0,
                 "origin_calls": 0,
                 "attempt_limit": 2,
-                "concurrency_limit": attempts,
+                "concurrency_limit": 2 if variant == "hedged" else 1,
                 "peak_peer_concurrency": attempts,
                 "canceled_attempts": cancelled,
                 "stages_created": attempts,
@@ -350,6 +350,23 @@ class MeshIntegrationFixtureTests(unittest.TestCase):
         replace_embedded_raw(row, incomplete_child)
         errors = fixtures.case_evidence_errors(row, "issue-358-fault", CANDIDATE)
         self.assertTrue(any("http3 identity scratch cleanup" in error for error in errors))
+
+    def test_fast_winner_preserves_the_configured_hedge_limit(self):
+        scenario = "fast-primary-control"
+        observation = hedge_observation(scenario, "hedged", 0)
+        operation = observation["operations"][0]
+        self.assertEqual(operation["concurrency_limit"], 2)
+        self.assertEqual(operation["peak_peer_concurrency"], 1)
+        self.assertEqual(operation["attempts"], 1)
+        self.assertEqual(
+            fixtures._hedge_observation_errors(observation, scenario, "hedged", 0), []
+        )
+        for field, wrong in (("concurrency_limit", 1), ("peak_peer_concurrency", 2), ("attempts", 2)):
+            with self.subTest(field=field):
+                changed = copy.deepcopy(observation)
+                changed["operations"][0][field] = wrong
+                errors = fixtures._hedge_observation_errors(changed, scenario, "hedged", 0)
+                self.assertIn(f"hedge operation 0 has wrong {field}", errors)
 
     def test_paired_hedge_requires_all_exact_scenarios_and_cleanup_metrics(self):
         records = hedge_source_records()

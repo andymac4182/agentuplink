@@ -510,7 +510,8 @@ def _hedge_observation_errors(record, scenario, variant, repeat):
             "loser_bytes_after_cancel": 0,
             "origin_calls": 0,
             "attempt_limit": 2,
-            "concurrency_limit": expected_attempts,
+            # A fast primary can win before a permitted alternate starts.
+            "concurrency_limit": 2 if variant == "hedged" else 1,
             "peak_peer_concurrency": expected_attempts,
             "canceled_attempts": expected_cancelled,
             "stages_created": expected_attempts,
