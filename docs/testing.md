@@ -705,6 +705,13 @@ Linux arm64 executable, disabled external networking, a writable temporary
 filesystem and disposable servers. The Mac run with Redis 8.10.3
 passed all 383 crate tests including the opt-in cases.
 
+At `3593ad0b5`, [the expanded matrix](evidence/mesh/resp2-semantics-3593ad0b5.json)
+passed 38 cases per server. The live semantics probe checks stream entries,
+pending consumer-group ownership and acknowledgments, sorted sets,
+geospatial results and HyperLogLog merges through both client lanes.
+Optional commands run when their server version and the fixed command
+metadata checks support them. Each server runs in a fresh fixture.
+
 The real server supplies the top-level and nested `COMMAND` inventory.
 The routing test classifies each entry alone and in a pipeline. For
 every shared and leased entry the [framing fixture](../crates/redis-transport/tests/support/resp2_inventory.rs)
