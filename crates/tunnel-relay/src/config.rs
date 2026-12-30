@@ -550,6 +550,21 @@ impl ServeFile {
             )
             .await
     }
+
+    /// Start the stock single-node profile behind an HTTPS terminator. The
+    /// returned ingress is served by `tunnel-relay serve` on the profile's
+    /// one HTTP/1.1 origin listener.
+    pub async fn start_proxy_terminated(
+        &self,
+        mut options: RelayOptions,
+        catalog: tunnel_catalog::SharedCatalog,
+        device_ca_pem: &[u8],
+    ) -> Result<crate::RunningRelay, crate::RelayError> {
+        options.idle_data_park_seconds = self.idle_data_park_seconds;
+        self.config
+            .start_proxy_terminated(options, catalog, device_ca_pem)
+            .await
+    }
 }
 
 /// The `[embedded]` table (task row E1-05).
@@ -1925,23 +1940,6 @@ impl ServeConfig {
         .await
     }
 
-    /// Start the stock single-node profile behind an HTTPS terminator. The
-    /// returned ingress is served by `tunnel-relay serve` on the profile's
-    /// one HTTP/1.1 origin listener.
-    pub async fn start_proxy_terminated(
-        &self,
-        mut options: RelayOptions,
-        catalog: tunnel_catalog::SharedCatalog,
-        device_ca_pem: &[u8],
-    ) -> Result<crate::RunningRelay, crate::RelayError> {
-        options.idle_data_park_seconds = self.idle_data_park_seconds;
-        self.config
-            .start_proxy_terminated(options, catalog, device_ca_pem)
-            .await
-    }
-}
-
-impl ServeConfig {
     /// Start the `[proxy_terminated]` single-node relay without a peer
     /// listener. The TLS terminator owns the public HTTPS certificate; the
     /// relay verifies every device socket using the configured device CA and
