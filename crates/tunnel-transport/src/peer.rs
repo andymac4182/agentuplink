@@ -13,6 +13,7 @@ mod client;
 mod config;
 mod connection;
 mod drain;
+mod drain_state;
 mod pool;
 mod server;
 mod streams;
@@ -49,6 +50,8 @@ pub use streams::{
 };
 pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
 
+use tokio::time::Instant;
+
 use client::Dialed;
 use config::{
     CAPACITY_RELEASE_GRACE, VerifyPinSnapshot, configure_quic_connection, map_probe_error,
@@ -57,7 +60,7 @@ use config::{
 #[cfg(test)]
 use config::{DEFAULT_PEER_DRAIN_TIMEOUT, DEFAULT_PEER_IDLE_TIMEOUT};
 use connection::{
-    ClientConnection, ClientConnectionEvent, ClientConnectionEvents, ConnectionTasks, DrainOutcome,
+    ClientConnection, ClientConnectionEvent, ClientConnectionEvents, ConnectionTasks,
     FORCED_JOIN_GRACE, PeerLink, RequestSender, drain_peer_tasks, drain_peer_tasks_with_grace,
     drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
     observe_h2_goaway, publish_client_connection_event, remote_goaway_observed, spawn_pin_watcher,
@@ -65,11 +68,12 @@ use connection::{
 #[cfg(test)]
 use connection::{ClientConnectionPhase, LocalCloseCause, after_stream_wait};
 use drain::{
-    ConnectionDrain, DiagnosticsSlot, DrainEvent, PeerConnectionDrain,
-    PeerServerConnectionDiagnostics, PeerShutdownMode, PlannedDrainSignal, PlannedDrainStep,
+    ConnectionDrain, DiagnosticsSlot, PeerServerConnectionDiagnostics, PeerShutdownMode,
+    PlannedDrainSignal,
 };
+use drain_state::{DrainEvent, DrainOutcome, PeerConnectionDrain, PlannedDrainStep};
 #[cfg(test)]
-use drain::{
+use drain_state::{
     DrainReport, IllegalDrainEvent, IllegalPlannedDrainEvent, PlannedDrainEvent, PlannedDrainPhase,
 };
 use pool::{PeerAdmission, PeerKey, PeerPolicyId, PeerPool, PeerRoute};
@@ -104,7 +108,7 @@ use std::{
 use tokio::{
     sync::{Semaphore, mpsc, oneshot},
     task::JoinSet,
-    time::{Instant, timeout},
+    time::timeout,
 };
 #[cfg(test)]
 use tokio_util::sync::CancellationToken;

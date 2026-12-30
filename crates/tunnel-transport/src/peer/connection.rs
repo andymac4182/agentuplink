@@ -25,7 +25,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ClientSender, PeerCarrier, PeerClientStream, PeerDestination, PeerOpenProgress,
+    ClientSender, DrainOutcome, PeerCarrier, PeerClientStream, PeerDestination, PeerOpenProgress,
     PeerRequestPolicy, PeerTransportError, PeerTransportLimits, PeerTransportOpenStage,
     SharedPeerPins, VerifyPinSnapshot, classify_client_stream_error, map_probe_error,
     stream_budgets, tcp,
@@ -915,31 +915,6 @@ pub(super) async fn join_handle_until_bounded<T>(
 }
 
 pub(super) const FORCED_JOIN_GRACE: Duration = Duration::from_millis(100);
-
-/// How the bounded join of one task group ended.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(super) enum DrainOutcome {
-    /// Every task joined before the deadline.
-    #[default]
-    Joined,
-    /// The deadline passed and the remaining tasks were aborted; they then
-    /// joined.
-    Forced,
-    /// The aborted tasks did not join within the final bounded window.
-    Incomplete,
-}
-
-impl DrainOutcome {
-    /// Whether tasks had to be aborted at the deadline.
-    pub(super) fn forced(self) -> bool {
-        self != Self::Joined
-    }
-
-    /// Whether aborted tasks were left unjoined.
-    pub(super) fn incomplete(self) -> bool {
-        self == Self::Incomplete
-    }
-}
 
 pub(super) async fn drain_peer_tasks(
     tasks: &mut JoinSet<Result<(), PeerTransportError>>,
