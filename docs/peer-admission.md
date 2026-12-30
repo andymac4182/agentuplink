@@ -108,6 +108,48 @@ connection charge remains held through drain and teardown. HTTP/3 and TCP
 inbound streams use the same peer/global stream, queue and retained-byte
 counters as outbound requests.
 
+## Cloned clients and fallback
+
+Installing a different admission directory on a cloned client creates a
+distinct pool policy. Reinstalling the same `Arc` preserves reuse. Existing
+streams stay charged to their original directory, and the client's outer
+connection semaphore still covers clones. Give separate logical relays
+distinct stable peer IDs even if they share a TLS name. Keep one ID for
+alternate routes to the same relay.
+
+Each physical handshake needs a reservation. When an earlier carrier takes
+the last available peer or global connection slot, it gets at most its
+one-second head start and an equal share of the remaining setup time among
+the carriers still to try. Its reservation returns before the next attempt
+can take that slot. The last carrier keeps the remaining deadline. With
+spare connection capacity the ordinary staggered race still runs. This
+choice is made during setup, before dispatch. Losing a reply after dispatch
+does not authorize replay on another carrier.
+
+A retained stream keeps its link charged, including after an error. Drop
+the failed stream when its outcome is known. If one link is draining and
+a failed stream still holds the other, a new call queues within its deadline.
+The waiter can proceed when the caller drops the failed stream. Retaining
+only a received body chunk holds the byte charge independently.
+
+## Optional RPC and bulk partition
+
+Applications classify work as `WorkClass::Rpc` or `WorkClass::Bulk`. Share
+one `IsolationBudget` for the streams protected by a partition. Each class
+has a nonzero stream limit and their sum must fit both the peer and global
+active-stream limits. Both classes still share connections, queue capacity
+and charged bytes. Unused stream slots remain reserved for their class,
+so a single-class workload can lose throughput. This policy is opt-in.
+
+`reserve_until` tries the immediate path before charging a queue entry.
+A waiting operation owns a queued-work charge and releases it on admission,
+cancellation or timeout. Hold the returned reservation until the stream
+finishes. When transferring ownership with `into_parts`, retain both the
+ordinary stream reservation and the class permit for that lifetime.
+`usage()` exposes two fixed sets of counters for saturation, refusals,
+deadlines, cancellation and queue delay. No route or payload determines
+the class.
+
 ## Verification boundary
 
 Source tests exercise peer isolation, same-name distinct relays, alternate
@@ -115,7 +157,11 @@ routes to one relay, replacement accounting, global exhaustion, deadline wake
 and timeout, cancellation, rollback, carrier-race high-water tracking,
 authenticated inbound identity, shared inbound HTTP/3/TCP byte accounting,
 stream return and retained-byte return. The formal workspace models the pure
-capacity decision with Kani and Lean. Production construction now shares one
-directory across inbound and outbound adapters. The full issue acceptance
-still requires the focused Rust and workspace checks plus the joined M7 relay
-admission gate; these have not been run for this source revision.
+capacity decision with Kani and Lean. At `1a365df7e` the combined
+branch passed 21 shared HTTP, 113 shared transport and 134 relay transport
+unit tests. All 49 carrier tests, 12 automated stall cases and the live
+`PeerRuntime` forwarded HTTP round trip passed. Four manual stall probes
+were excluded. These checks include a 65-entry wake-list fixture, separate
+refusal of waiter 65 under the 64-entry default, the one-slot handshake,
+terminal stream release and cloned-directory isolation. Workspace,
+formal and full M7 qualification remain separate gates.
