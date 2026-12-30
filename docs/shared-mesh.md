@@ -716,6 +716,65 @@ locked dependency digest and feature profiles recorded by this manifest, see
 the [shared mesh release recovery guide](mesh-release-recovery.md). The
 planner leaves release tags, evidence, and consumer repositories untouched.
 
+## Independent gateway consumers
+
+A gateway can opt into either integration on its own. The
+[cache fixture](../tests/mesh-gateway-cache/README.md) keeps authorization,
+object identity, read verification and authoritative writes in the application.
+It moves from direct reads to local caching, peer reads and coordinated fills,
+then returns to the direct path. The
+[HTTP/2 fixture](../tests/mesh-gateway-http2/README.md) supplies its own TLS
+provider, trusted pins, discovery and request policy. It can shut down the
+shared pool and return to the original HTTP/2 client independently.
+
+Use Git, Python 3.11 or later, rustup and a dedicated target on the host.
+After priming the registry, both consumers can run with local sources alone.
+
+```sh
+rustup toolchain install 1.95.0 --profile minimal
+cargo +1.100.1 fetch --locked
+target=$(mktemp -d)
+revision=$(git rev-parse HEAD)
+for fixture in cache http2; do
+  python3 -I -B scripts/mesh-gateway-qualification.py "$fixture" \
+    --candidate "$revision" --target-dir "$target"
+done
+```
+
+Use `--bundle "$CHECKED_BUNDLE"` in place of `--candidate "$revision"`
+to bind the result to a checked release manifest. Add `--previous` to check
+the predecessor recorded in that bundle. Make both commits available locally
+for the two runs. Use a source the consumer permits. Each invocation creates
+a temporary local Git source advertising only the selected revision, including
+when the checkout is shallow. It seeds the consumer lock from that commit,
+checks the exact source of every mesh package and the checksum of every
+registry package, then builds offline with `--locked`. A shared writer lock
+protects the target. The application templates live outside the workspace
+and do not inherit its feature union.
+
+The runner checks observations before exporting a single JSON report.
+It includes the fixture digest, full source commit, selected package versions,
+normal graph, and a lock digest that replaces only the verified local Git
+URL. A bundle run also records the manifest digest. Linux CI runs both
+candidate profiles on Rust 1.95.0 alongside the standalone consumer matrix.
+
+The [local candidate report](evidence/mesh/gateway-ec4d8b1e0.json) at
+`ec4d8b1e0` covers 145 cache operations in 12 cases. The application checked
+all 145 operations and verified every successful read. A denied read, an
+origin outage and a cancelled follower account for the three operations that
+did not succeed. In the nine HTTP/2 cases, the blocked bulk stream released
+its permit, its sibling met the deadline on the same connection, and a lost
+reply after one effect produced an unknown outcome with no replay. Both
+fixtures returned to direct access. The cache graph resolved 26 packages
+and the HTTP/2 graph resolved 60, including the consumer itself in each case.
+Both excluded Redis, QUIC and HTTP/3.
+
+All 36 repetitions per fixture passed. Across two alternating warm builds,
+Cargo reported all 32 cache artifacts and all 79 HTTP/2 artifacts fresh each
+time. Timings describe this synthetic run on one Mac. Release qualification
+still needs a checked package set and its predecessor. Downstream adoption
+and production performance require separate evidence.
+
 ## Peer carrier retirement and live trust qualification
 
 The pinned application M7 run at `5a36d993` on macOS arm64 passed all 92

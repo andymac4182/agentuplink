@@ -287,6 +287,7 @@ jobs:
           python3 -I -B scripts/test_mesh_consumer_update.py
           python3 -I -B scripts/test_mesh_consumer_proposal.py
           python3 -I -B scripts/test_mesh_mount_pins.py
+          python3 -I -B scripts/test_mesh_gateway_qualification.py
       - name: Install standalone mesh MSRV
         if: runner.os == 'Linux'
         run: rustup toolchain install 1.95.0 --profile minimal
@@ -311,6 +312,16 @@ jobs:
           --require-profile mesh-cache-redis-coordination-consumer
           --require-profile mesh-transport-http2-consumer
           --require-profile mesh-transport-http2-http3-consumer
+      - name: Qualify independent cache and HTTP/2 gateways on Rust 1.95.0
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          revision="$(git rev-parse HEAD)"
+          for fixture in cache http2; do
+            python3 -I -B scripts/mesh-gateway-qualification.py "$fixture" \
+              --candidate "$revision" --target-dir "$RUNNER_TEMP/mesh-consumer-msrv-target" \
+              > "$RUNNER_TEMP/mesh-gateway-$fixture.json"
+          done
       - name: Save standalone mesh compiler cache
         if: runner.os == 'Linux' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.mesh-msrv-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -322,7 +333,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: standalone-mesh-rust-1.95.0-${{ github.run_id }}
-          path: ${{ runner.temp }}/mesh-consumer-msrv.json
+          path: |
+            ${{ runner.temp }}/mesh-consumer-msrv.json
+            ${{ runner.temp }}/mesh-gateway-cache.json
+            ${{ runner.temp }}/mesh-gateway-http2.json
           if-no-files-found: ignore
           retention-days: 90
       - name: Check the opt-in MASQUE client and harness
