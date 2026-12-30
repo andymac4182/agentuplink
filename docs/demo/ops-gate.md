@@ -9,12 +9,11 @@ What this shows, end to end through a real local relay:
    `8` (`SUPERVISOR_ABSENT`) and `9` (`SUPERVISOR_RUNNING`).
 3. Neither `status` nor `doctor` prints a path, an endpoint, a key, a token,
    a canary or payload bytes.
-4. The client and the relay each stop in order on SIGTERM in every data
-   rotation phase -- active, preparing, quiescing, draining, committing,
-   aborting, retiring (recovering is still open, task row M6-C136) -- with the device's owner slot released and an explicit outcome
-   for the request in flight.
+4. The client and the relay each receive SIGTERM during eight phases.
+   The test checks orderly exit, owner release and the outcome of the
+   request in flight.
 
-Everything is synthetic. Run from a checkout of this branch, macOS or Linux.
+Everything is synthetic. Run from the repository root on macOS or Linux.
 
 ## Part A: the supervisor socket, without a relay (2 minutes)
 
@@ -22,8 +21,9 @@ A profile whose relay is a refused port keeps `connect` alive in its
 reconnect loop, which is all the supervisor socket needs.
 
 ```sh
-cargo build --locked -p tunnel-exit-node
-export PATH="$PWD/target/debug:$PATH"      # or ${CARGO_TARGET_DIR}/debug
+repo=$PWD
+cargo build --locked -p tunnel-exit-node --bin tunnel-exit-node
+export PATH="${CARGO_TARGET_DIR:-$repo/target}/debug:$PATH"
 demo=$(mktemp -d) && chmod 700 "$demo" && cd "$demo"
 cat > client.toml <<'EOF'
 device_id = "33333333-3333-4333-8333-333333333333"
@@ -95,37 +95,45 @@ ls: credentials/supervisor.sock: No such file or directory
 A SIGKILLed supervisor cannot remove its socket; `status` reads the stale file
 as absent (`8`) and the next `connect` replaces it.
 
-The same checks, automated, with planted canaries and every subcommand's exit
-status: `cargo test -p tunnel-exit-node --test ops_gate_cli`.
-
-## Part B: SIGTERM in every rotation phase, through a real local relay (6 minutes)
-
-This provisions a real relay against a disposable Redis exactly as the
-operator guide does (device key and CSR, an `openssl`-issued device
-certificate, `activate-first-incarnation`, `provision-catalog`, `serve`), runs
-`connect` against it with a 12 s rotation interval, pins each rotation phase
-with the test-only hook, witnesses the phase (client: `tunnel-exit-node status
---json`; relay: `tunnel_relay_sessions_by_rotation_phase` on its private
-metrics listener), sends SIGTERM with an echo in flight, and checks the stop.
+Return to the repository root for the automated tests of the supervisor
+socket, output redaction and CLI exit codes.
 
 ```sh
-docker run -d --name demo-redis -p 127.0.0.1:63790:6379 redis:7   # or any disposable Redis
-TEST_REDIS_URL=redis://127.0.0.1:63790/ scripts/m6-shutdown-phases-verify.sh
+cd "$repo"
+cargo test --locked -p tunnel-exit-node --test ops_gate_cli -- --test-threads=1
 ```
 
-Expected: fourteen `m606-shutdown ok case=...` lines, two `m606-shutdown matrix
-ok` lines, `test result: ok. 2 passed`, and `m6-shutdown-phases-verify: ok`.
-Each `ok` line names the hold, both sides' witnessed phases, the exit
-latency, the in-flight echo's outcome and how fast the owner slot was
-re-admitted, for example:
+## Part B — SIGTERM during rotation and recovery
 
-```text
-m606-shutdown ok case=client-draining hold="ROTATE_DRAINED,ROTATE_COMMIT" client_phase=Some("draining") relay_phase=Some("committing") exit=0 stop_ms=... inflight=... readmitted_ms=...
+Run this test against a disposable plaintext Redis on database zero.
+The fixture provisions a real relay and a synthetic device with the
+shared ML-DSA certificate issuer. It uses a 12 second rotation interval.
+The build helper selects the `m606-shutdown-client` executable from
+Cargo's output. This target compiles the ordinary CLI entry point with
+`test-hooks` enabled and leaves the default `tunnel-exit-node` path alone.
+The integration test builds the relay itself. The script clears any
+inherited `TUNNEL_RELAY_BIN` so it uses that exact Cargo artifact.
+
+```sh
+TEST_REDIS_URL=redis://127.0.0.1:63790/ sh scripts/m6-shutdown-phases-verify.sh
 ```
 
-The hook exists only in a client built with `--features test-hooks`, which
-the script builds into its own directory (`$CARGO_TARGET_DIR/m606-test-hooks`)
-so it can never be mistaken for the shipped binary.
+For each side, the test observes `active`, `preparing`, `quiescing`,
+`draining`, `committing`, `aborting` and `retiring` before sending
+SIGTERM to that side. It reads the client phase from `status --json`
+and the relay phase from the `tunnel_relay_sessions_by_rotation_phase`
+metric. The recovery test cuts the active data connection, holds its
+replacement and requires both processes to report `recovering` before
+each signal. Holding an ordinary rotation past its deadline can end
+the session without entering recovery.
+
+A passing run includes 16 `m606-shutdown ok case=` lines, the two
+seven-case summaries, two recovery witnesses, `m606-shutdown recovery
+matrix ok cases=2`, `test result: ok. 3 passed` and the final
+`m6-shutdown-phases-verify: ok`. Each case reports exit latency,
+the in-flight echo outcome and owner re-admission time. The test also
+checks that the process group is empty and an echo succeeds after
+re-admission.
 
 To watch a rotation phase by hand against the same relay, keep the script's
 work directory (`M606_KEEP_WORKDIR=1`) and poll
@@ -146,7 +154,7 @@ rotation runs: `result.session.phase` moves through `preparing`, `quiescing`,
 * `connect` exits `9` `SUPERVISOR_RUNNING`: another `connect` holds the
   profile. `tunnel-exit-node status` names its pid.
 * The matrix script fails a case: the log names the case, both witnessed
-  phases and the client's events. A gate failure while `uptime` shows a load
-  above about 20 is not evidence; rerun it.
+  phases and the client's events. Keep the failed log, record the host load
+  and investigate the first failing assertion before rerunning.
 * Redis keys: each run uses its own namespace (`m606-<side>-<nonce>`) and
   deletes it however the test ends.

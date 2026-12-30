@@ -4,11 +4,10 @@
 #
 #   TEST_REDIS_URL=redis://127.0.0.1:63790/ scripts/m6-shutdown-phases-verify.sh
 #
-# 1. Builds `tunnel-relay` and `tunnel-exit-node` **with `--features
-#    test-hooks`** in the selected Cargo target, then copies the hooked client
-#    to a named gate path. The gate never runs a stale build or mistakes the
-#    hooked binary for the shipped one. The hook (`TUNNEL_EXIT_NODE_TEST_HOLD`)
-#    holds a rotation at a chosen step; the default build has no such variable.
+# 1. Builds a separate m606-shutdown-client using
+#    the exit node CLI entry point with test-hooks. Cargo reports the exact
+#    binary path, including any configured target triple. The instrumented
+#    client never replaces the ordinary tunnel-exit-node executable.
 # 2. Runs `crates/tunnel-relay/tests/m6_shutdown_phases_process.rs`: for each
 #    of active, preparing, quiescing, draining, committing, aborting and
 #    retiring, the client and relay are sent SIGTERM while they report that
@@ -30,18 +29,15 @@ if [ -z "${TEST_REDIS_URL:-}" ]; then
 fi
 export TEST_REDIS_URL
 
-target_dir=${CARGO_TARGET_DIR:-$(pwd)/target}
-hooks_bin="$target_dir/m606-test-hooks/tunnel-exit-node"
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/m6-shutdown-phases-verify.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-echo "m6-shutdown-phases-verify: build tunnel-relay" >&2
-cargo build --locked -p tunnel-relay --bins
-echo "m6-shutdown-phases-verify: build tunnel-exit-node --features test-hooks" >&2
-cargo build --locked -p tunnel-exit-node --bins --features test-hooks
-mkdir -p "$(dirname "$hooks_bin")"
-cp "$target_dir/debug/tunnel-exit-node" "$hooks_bin"
-export TUNNEL_EXIT_NODE_BIN="$hooks_bin"
+# The integration test already builds the relay and obtains its path from
+# CARGO_BIN_EXE_tunnel-relay. Do not let a stale override select another one.
+unset TUNNEL_RELAY_BIN
+echo "m6-shutdown-phases-verify: build separate rotation test client" >&2
+TUNNEL_EXIT_NODE_BIN=$(python3 -I -B "$(dirname -- "$0")/build-test-harness.py" --shutdown-client)
+export TUNNEL_EXIT_NODE_BIN
 
 echo "m6-shutdown-phases-verify: shutdown matrix" >&2
 cargo test -p tunnel-relay --test m6_shutdown_phases_process --locked -- --ignored --nocapture --test-threads=1 \
@@ -51,7 +47,7 @@ for needle in "test result: ok. 3 passed" \
   "m606-shutdown matrix ok side=client cases=7" "m606-shutdown matrix ok side=relay cases=7" \
   "m606-shutdown recovery matrix ok cases=2" \
   "client=$TUNNEL_EXIT_NODE_BIN"; do
-  if ! grep -q -- "$needle" "$scratch/shutdown.log"; then
+  if ! grep -Fq -- "$needle" "$scratch/shutdown.log"; then
     echo "m6-shutdown-phases-verify: FAILED: output lacks '$needle'" >&2
     exit 1
   fi
