@@ -1,0 +1,9 @@
+theorems = [
+  "MeshCacheBudgets.zero_allocation_rows_keep_a_zero_byte_ceiling",
+  "MeshCacheBudgets.positive_rows_use_the_reviewed_ceiling",
+  "MeshCacheBudgets.unconfigured_positive_rows_use_the_u64_ceiling",
+]
+source_check = false
+
+[harnesses]
+cache_byte_ceiling_selection_matches_all_allocation_cases = 5

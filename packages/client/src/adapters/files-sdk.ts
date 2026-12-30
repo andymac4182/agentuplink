@@ -317,8 +317,12 @@ export function createFilesAdapter(options: FilesAdapterOptions): FilesAdapter {
     stat: Stat,
     size: number,
     range: { offset: bigint; length: number | undefined } | undefined,
+    opts: OperationOptions | undefined,
   ): StoredFile => {
-    const readOptions = range === undefined ? {} : { offset: range.offset, ...(range.length === undefined ? {} : { length: range.length }) };
+    const readOptions = {
+      ...(range === undefined ? {} : { offset: range.offset, ...(range.length === undefined ? {} : { length: range.length }) }),
+      ...signalOf(opts),
+    };
     const bytes = async (): Promise<Uint8Array> => {
       try {
         return await remote.readFile(path, readOptions);
@@ -551,7 +555,7 @@ export function createFilesAdapter(options: FilesAdapterOptions): FilesAdapter {
         }
         const total = sizeOf(stat, 'download', key);
         if (opts?.range === undefined) {
-          return storedFile(key, path, stat, total, undefined);
+          return storedFile(key, path, stat, total, undefined, opts);
         }
         const { start, end } = opts.range;
         if (!Number.isInteger(start) || start < 0 || (end !== undefined && (!Number.isInteger(end) || end < start))) {
@@ -568,7 +572,7 @@ export function createFilesAdapter(options: FilesAdapterOptions): FilesAdapter {
         // `end - start + 1` and is written once, here.
         const length = end === undefined ? undefined : end - start + 1;
         const ranged = length === undefined ? Math.max(0, total - start) : Math.min(length, Math.max(0, total - start));
-        return storedFile(key, path, stat, ranged, { offset: BigInt(start), length });
+        return storedFile(key, path, stat, ranged, { offset: BigInt(start), length }, opts);
       } catch (error) {
         return rethrow(error);
       }

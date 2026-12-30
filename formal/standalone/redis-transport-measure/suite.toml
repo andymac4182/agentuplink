@@ -1,0 +1,8 @@
+theorems = [
+  "RedisTransportMeasure.lookup_counts_all_slots_and_only_found_payload_bytes",
+  "RedisTransportMeasure.lookup_byte_total_is_bounded_by_all_slots",
+]
+source_check = false
+
+[harnesses]
+lookup_counting_separates_slots_from_found_bytes = 4

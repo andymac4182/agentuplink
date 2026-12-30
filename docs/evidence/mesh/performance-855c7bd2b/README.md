@@ -30,6 +30,20 @@ timeouts or errors. The mixed transfers also verified 6,037,372,928 and
 regression, incomparable inputs and missing samples were rejected. Replaying
 the candidate-release performance check refused the result.
 
+## Combined release decision
+
+The [integration summary](../integration-855c7bd2b.json) and
+[performance result](performance.json) have the same candidate commit.
+The compatibility peer was `33feac3dd`. The performance baseline was
+`0d360c80f`. The [release dry run](../../../mesh-candidate-release.md#failed-performance-check-at-855c7bd2b)
+accepted all 43 integration cases and stopped at the failed performance
+check. It produced no release bundle.
+
+The private integration records include process output. Their SHA-256
+digest is in the summary. The public measurements below reproduce the
+performance report and its paired sample digest. Only the original files
+can be used as prerequisites for the release command.
+
 ## Scope and interpretation
 
 - The [input manifest](comparison.json) pins `0d360c80f9fadf3382c4f9057b96b800fdd6723a`
@@ -58,6 +72,17 @@ the candidate-release performance check refused the result.
 - Peak allocation and retired-instruction meters ran in separate release
   binaries. Each scenario records three allocation trials and five
   instruction-count trials. The local verdict is specific to these inputs.
+
+## Redis follow-up
+
+In [four balanced pairs](order-control/README.md), all 2,258,178 operations
+verified. The faster revision at p99 changed with run order for six of
+eight cases. The candidate still had a higher median paired p99 and lower
+median paired throughput in seven cases. Background compilation continued.
+The [same-executable control](same-binary/README.md) repeats this schedule
+with one binary on both sides. The [relay holdout](../../../mesh-mixed-load.md#eight-stream-holdout)
+uses a separate policy fixed after the calibration run. Both diagnostics
+leave the original decision unchanged.
 
 ## Relay windows
 

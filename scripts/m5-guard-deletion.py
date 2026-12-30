@@ -149,6 +149,7 @@ REGISTRIES = DEVICE / "src" / "registries.rs"
 EXPORT = REPO / "crates" / "tunnel-cua-export"
 DEADMAN = REPO / "crates" / "tunnel-deadman"
 SUPERVISION = CRATE / "src" / "supervision.rs"
+RESIDUE = CRATE / "src" / "residue.rs"
 CHILD_PROCESS = REPO / "crates" / "tunnel-child-process" / "src" / "process.rs"
 EXPORT_HEALTH = EXPORT / "src" / "health.rs"
 EXPORT_SUPERVISOR = EXPORT / "src" / "supervisor.rs"
@@ -1720,7 +1721,7 @@ CASES_C6: list[tuple[str, list[Edit], bool]] = [
         "an interrupted drag declares the button it may have left down",
         [
             (
-                SUPERVISION,
+                RESIDUE,
                 "        Operation::Drag => DesktopResidue::POINTER_BUTTON.union(DesktopResidue::PARTIAL_EFFECT),",
                 "        Operation::Drag => DesktopResidue::NONE,",
             )
@@ -1734,7 +1735,7 @@ CASES_C6: list[tuple[str, list[Edit], bool]] = [
         "an operation that synthesises no input declares no residue",
         [
             (
-                SUPERVISION,
+                RESIDUE,
                 """        | Operation::CursorPosition => DesktopResidue::NONE,""",
                 """        | Operation::CursorPosition => DesktopResidue::POINTER_BUTTON,""",
             )
@@ -1749,7 +1750,7 @@ CASES_C6: list[tuple[str, list[Edit], bool]] = [
         "a held key and a held button stay different declarations",
         [
             (
-                SUPERVISION,
+                RESIDUE,
                 "        Operation::PressKey | Operation::Hotkey => DesktopResidue::KEY_HELD,",
                 "        Operation::PressKey | Operation::Hotkey => DesktopResidue::POINTER_BUTTON,",
             )
@@ -2111,6 +2112,7 @@ CASES_C9: list[tuple[str, list[Edit], bool]] = [
 #: `WITNESSES`.
 CLIENT_CRATE = REPO / "crates" / "tunnel-exit-node"
 CLIENT_CUA_EXPORT = CLIENT_CRATE / "src" / "cua_export.rs"
+CLIENT_CUA_SESSIONS = CLIENT_CRATE / "src" / "cua_export" / "sessions.rs"
 CLIENT_HTTP_FORWARD = CLIENT_CRATE / "src" / "http_forward.rs"
 
 CASES_C20: list[tuple[str, list[Edit], bool]] = [
@@ -2293,11 +2295,11 @@ CASES_C20_CLIENT: list[tuple[str, list[Edit], bool]] = [
         "M5-C20: each principal binding is its own device-side session",
         [
             (
-                CLIENT_CUA_EXPORT,
-                """        if let Some(entry) = sessions.by_binding.get(binding) {""",
+                CLIENT_CUA_SESSIONS,
+                """        if let Some(entry) = self.by_binding.get(&binding) {""",
                 """        let _ = binding;
-        let binding = "shared";
-        if let Some(entry) = sessions.by_binding.get(binding) {""",
+        let binding = String::from("shared");
+        if let Some(entry) = self.by_binding.get(&binding) {""",
             )
         ],
         False,

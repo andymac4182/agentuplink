@@ -20,8 +20,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Check Kani report acceptance and rejection
-        run: python3 -I -B formal/workspace/test_reports.py
+      - name: Check package coverage and Kani report validation
+        run: |
+          python3 -I -B formal/workspace/test_inventory.py
+          python3 -I -B formal/workspace/test_reports.py
+          python3 -I -B formal/workspace/verify.py --inventory --require-all
       - name: Install the pinned solver pair
         run: |
           set -eu
@@ -31,7 +34,7 @@ jobs:
           printf '%s  %s\n' bcc5ce27e3ac0ea388335430fb42169f86d33a1815f2d616dc58b815b2a44e92 \
             "$RUNNER_TEMP/install-proof-tools.sh" | shasum -a 256 -c -
           sh "$RUNNER_TEMP/install-proof-tools.sh" "$RUNNER_TEMP/proof-tools"
-      - name: Inventory and verify workspace suites
+      - name: Verify workspace and standalone suites
         run: |
           python3 -I -B formal/workspace/verify.py --require-all --tools "$RUNNER_TEMP/proof-tools"
       - name: Verify catalog projections and bounded production properties

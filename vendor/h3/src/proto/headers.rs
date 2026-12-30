@@ -134,7 +134,10 @@ impl Header {
         [
             (":method", pseudo.method.as_ref().map(Method::as_str)),
             (":scheme", pseudo.scheme.as_ref().map(Scheme::as_str)),
-            (":authority", pseudo.authority.as_ref().map(Authority::as_str)),
+            (
+                ":authority",
+                pseudo.authority.as_ref().map(Authority::as_str),
+            ),
             (":path", pseudo.path.as_ref().map(PathAndQuery::as_str)),
             (":status", pseudo.status.as_ref().map(StatusCode::as_str)),
             (":protocol", pseudo.protocol.as_ref().map(Protocol::as_str)),

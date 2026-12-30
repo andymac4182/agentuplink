@@ -1174,6 +1174,15 @@ impl RelayActor {
                 session_id: session.key.session_id.clone(),
                 epoch: session.key.epoch,
                 profile: session.profile.as_str(),
+                owner_id: session.owner_id().to_owned(),
+                owner_lease_deadline_ms: if session.lease_maintenance.is_outcome_unknown() {
+                    None
+                } else {
+                    session
+                        .last_lease_renewal
+                        .checked_add(self.options.owner_lease)
+                        .map(runtime::monotonic_millis_at)
+                },
                 owner_write_unknown: session
                     .lease_maintenance
                     .unknown()

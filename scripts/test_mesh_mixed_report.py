@@ -19,6 +19,87 @@ SPEC.loader.exec_module(report)
 calibration = runpy.run_path(str(SCRIPT.with_name("mesh-mixed-calibration.py")))
 
 
+class PublishedMixedLoadTests(unittest.TestCase):
+    """Recompute the published decision using only the public window records."""
+
+    def replay(self, prefix, policy_name=None):
+        directory = SCRIPT.resolve().parents[1] / "docs/evidence/mesh-mixed"
+        result = json.loads((directory / f"{prefix}report.json").read_bytes())
+        compressed = (directory / f"{prefix}trials.jsonl.gz").read_bytes()
+        evidence = result["sanitized_evidence"]
+        self.assertEqual(report.sha256(compressed), evidence["sha256"])
+        self.assertEqual(len(compressed), evidence["compressed_bytes"])
+        records = [json.loads(line) for line in gzip.decompress(compressed).splitlines()]
+        self.assertEqual(len(records), evidence["record_count"])
+        validator, _, _ = report.load_validator()
+        config, policy = result["configuration"], result["policy"]
+        if policy_name:
+            raw = (directory / policy_name).read_bytes()
+            self.assertEqual(report.sha256(raw), policy["sha256"])
+            frozen = json.loads(raw)
+            for field in ("limits", "basis", "configuration_sha256",
+                          "baseline_revision", "candidate_revision"):
+                self.assertEqual(frozen[field], policy[field])
+
+        expected = {(mode, profile, repeat, side)
+                    for mode in config["modes"] for profile in config["profiles"]
+                    for repeat in range(1, config["rounds"] + 1)
+                    for side in ("baseline", "candidate")}
+        self.assertEqual(len(records), 2 * len(expected))
+        for campaign in ("calibration", "holdout"):
+            rows = [dict(row, round=row["repeat"],
+                         validated={load["load"]: load for load in row["loads"]})
+                    for row in records if row["campaign"] == campaign]
+            saved = result[campaign]
+            self.assertEqual(len(rows), saved["row_count"])
+            self.assertCountEqual(
+                [(r["mode"], r["profile"], r["round"], r["variant"]) for r in rows],
+                expected,
+            )
+            self.assertEqual(saved["configuration_sha256"], policy["configuration_sha256"])
+            pairs = {}
+            for row in rows:
+                side = row["variant"]
+                self.assertEqual(row["binary_revision"], policy[f"{side}_revision"])
+                self.assertEqual(row["binary_sha256"], result["source"]["binary_sha256"][side])
+                self.assertEqual(row["runner_source_commit"], saved["runner_source_commit"])
+                self.assertTrue(row["runner_source_clean"])
+                order = validator.counterbalanced_order(row["round"])
+                self.assertEqual(row["pair_order"], order)
+                self.assertEqual(row["trial_order"], order.index(side))
+                self.assertEqual(row["isolation"], validator.SIDES[side])
+                key = (row["mode"], row["profile"], row["round"])
+                self.assertEqual(pairs.setdefault(key, row["match_id"]), row["match_id"])
+            self.assertEqual(len(set(pairs.values())), saved["matched_pair_count"])
+            self.assertEqual(report.overlap_summary(rows), saved["overlap"])
+            self.assertEqual(report.byte_verification(rows), saved["byte_verification"])
+            summaries = validator.summarize(rows)
+            self.assertEqual(summaries, saved["summaries"])
+            if campaign == "calibration":
+                for name, limits in policy["limits"].items():
+                    baseline = [row["validated"] for row in rows
+                                if row["variant"] == "baseline"
+                                and name == row["mode"] + "/" + row["profile"]]
+                    self.assertEqual(calibration["profile_limits"](baseline), limits)
+            else:
+                failures = validator.compare_thresholds(rows, policy)
+                self.assertEqual(failures, saved["threshold_failures"])
+                self.assertEqual(len(failures), saved["threshold_failure_count"])
+                self.assertEqual("failed" if failures else "passed", saved["log_verdict"])
+                checked = dict(rows=rows, settings=config, summaries=summaries)
+                self.assertEqual(report.build_profile_report(checked, policy, failures),
+                                 result["profile_interpretations"])
+
+    def test_five_streams(self):
+        self.replay("")
+
+    def test_six_streams(self):
+        self.replay("fifo-six-", "fifo-six-calibration.limits.json")
+
+    def test_eight_streams(self):
+        self.replay("eight-855c7bd2b.", "eight-855c7bd2b.limits.json")
+
+
 class FakeValidator:
     def __init__(self):
         self.failures = [

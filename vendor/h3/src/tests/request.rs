@@ -53,7 +53,11 @@ async fn empty_data_is_not_eof_on_either_half() {
             assert!(stream.recv_data().await.unwrap().is_none());
         };
         let response = async {
-            let (_, mut stream) = get_stream_blocking(&mut incoming).await.unwrap();
+            let mut resolver = incoming.accept().await.unwrap().unwrap();
+            // Probe for STOP_SENDING just as the peer server does after
+            // admission. A finished upload must still allow a response.
+            assert!(!resolver.transport_stream().is_stopped());
+            let (_, mut stream) = resolver.resolve_request().await.unwrap();
             let upload = stream.recv_data().await.unwrap().expect("request DATA");
             assert_eq!(upload.chunk(), b"u");
             assert!(stream.recv_data().await.unwrap().is_none());

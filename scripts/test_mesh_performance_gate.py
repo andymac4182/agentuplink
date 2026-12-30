@@ -1,10 +1,11 @@
-"""Synthetic input and control tests for the #374 performance gate."""
+"""Synthetic controls and public replays for the #374 performance gate."""
 
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -18,6 +19,29 @@ RELEASE_SCRIPT = SCRIPT.with_name("mesh-candidate-release.py")
 RELEASE_SPEC = importlib.util.spec_from_file_location("mesh_candidate_release", RELEASE_SCRIPT)
 RELEASE = importlib.util.module_from_spec(RELEASE_SPEC)
 RELEASE_SPEC.loader.exec_module(RELEASE)
+
+
+class PublishedOrderTests(unittest.TestCase):
+    def test_replay_requires_the_recorded_revision_in_each_position(self):
+        repo = SCRIPT.resolve().parent.parent
+        root = repo / "docs/evidence/mesh/performance-855c7bd2b"
+        replay = root / "order-control/replay.py"
+        for directory in ("order-control", "same-binary"):
+            data = root / directory
+            for same in (False, True):
+                with self.subTest(directory=directory, same_candidate=same):
+                    args = [sys.executable, "-I", "-B", str(replay), str(root), str(data)]
+                    if same:
+                        args.append("--same-candidate")
+                    result = subprocess.run(args, cwd=repo, capture_output=True, timeout=30)
+                    if same == (directory == "same-binary"):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(json.loads(result.stdout),
+                                         json.loads((data / "summary.json").read_bytes()))
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(b"baseline line 1 names revision", result.stderr)
+                        self.assertEqual(result.stdout, b"")
 
 
 class MeshPerformanceGateTests(unittest.TestCase):

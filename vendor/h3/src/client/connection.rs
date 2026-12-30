@@ -422,10 +422,7 @@ where
         }
     }
 
-    fn poll_remote_goaway(
-        &mut self,
-        cx: &mut Context<'_>,
-    ) -> Poll<Result<(), ConnectionError>> {
+    fn poll_remote_goaway(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ConnectionError>> {
         while let Poll::Ready(result) = self.inner.poll_control(cx) {
             match result {
                 // Settings may precede a peer GOAWAY on the control stream.
@@ -470,13 +467,12 @@ where
         // server-initiated bidirectional stream is a connection error, not a
         // reason to infer a GOAWAY.
         if self.inner.poll_accept_bi(cx).is_ready() {
-            return Poll::Ready(Err(
-                self.inner
-                    .handle_connection_error(InternalConnectionError::new(
-                        Code::H3_STREAM_CREATION_ERROR,
-                        "client received a server-initiated bidirectional stream".to_string(),
-                    )),
-            ));
+            return Poll::Ready(Err(self.inner.handle_connection_error(
+                InternalConnectionError::new(
+                    Code::H3_STREAM_CREATION_ERROR,
+                    "client received a server-initiated bidirectional stream".to_string(),
+                ),
+            )));
         }
 
         Poll::Pending

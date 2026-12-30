@@ -30,3 +30,13 @@ active requests and characterize both eviction eligibility and lease
 release in both directions. The fixture tests cover the owner queue, the
 monotonic clock, handle lifetime and actual dispatch counts. Neither solver
 models scheduling, the backend process or a real desktop.
+
+## Computer backend health
+
+The [production transition](../../../crates/tunnel-exit-node/src/cua_export/monitor.rs)
+holds admission after a failed screen-size read. Health can recover after
+one failure. A second failure or a known child exit retires the generation.
+Kani checks the exact outcome for every state and observation. Lean also
+proves that no finite sequence of observations can restore a retired
+generation. The owner must create a new one. Probe timing, child restart,
+draining and invalidation rely on fixture and guest tests.

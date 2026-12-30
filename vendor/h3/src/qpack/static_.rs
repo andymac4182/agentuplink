@@ -351,10 +351,7 @@ mod tests {
 
     #[test]
     fn find() {
-        assert_eq!(
-            StaticTable::find(b":method", b"GET"),
-            Some(17usize)
-        );
+        assert_eq!(StaticTable::find(b":method", b"GET"), Some(17usize));
         assert_eq!(StaticTable::find(b"foo", b"bar"), None);
     }
 }

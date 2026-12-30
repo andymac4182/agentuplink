@@ -224,4 +224,3 @@ impl std::fmt::Display for StreamError {
 }
 
 impl std::error::Error for StreamError {}
-

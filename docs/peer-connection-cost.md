@@ -393,9 +393,16 @@ workers, 256 links, six idle seconds and 500 echoes per link. The
 separate file records the revision, executable hash, position, memory
 and CPU costs, and uncapped rate. This measures throughput changes that
 the fixed offer can hide. Only the 20,000-link runs qualify a host.
-Use `python3 -IB scripts/peer_cost_summary.py --saturation < peer-saturation.jsonl`
-to compare the uncapped Linux runs. Memory here is process RSS for both
-endpoints, including fixed costs.
+Use the two files together so the report can match the executable names,
+digests and revisions in all 18 positions before printing either table.
+Memory here is process RSS for both endpoints, including fixed costs.
+
+```sh
+python3 -IB scripts/peer_cost_summary.py --revisions peer-saturation.jsonl < peer-fleet.jsonl
+```
+
+The standalone `--saturation` mode can read an older uncapped file by itself.
+It cannot establish that the same binaries handled a separate fixed-rate run.
 
 A setup timeout can leave no request samples. The driver records an
 `incomplete` row with its position, revision, sampler exit code and last
@@ -658,12 +665,14 @@ set -o pipefail
 dir=$(mktemp -d)
 python3 -IB scripts/peer_event_cost.py --event-throughput "$dir/uncapped.jsonl" \
   | tee "$dir/windows.jsonl"
-python3 -IB scripts/peer_cost_summary.py --events < "$dir/windows.jsonl"
-python3 -IB scripts/peer_cost_summary.py < "$dir/uncapped.jsonl"
+python3 -IB scripts/peer_cost_summary.py --events "$dir/uncapped.jsonl" < "$dir/windows.jsonl"
 ```
 
-The event report requires the setup time recorded by the current sampler.
-The older results below predate that field.
+The report matches the executable and digest of each uncapped process
+to its fixed-rate window. It checks the recorded CPU pair, workers, idle
+duration, operation counts, throughput and CPU cost before printing either
+table. To inspect only the fixed-rate windows, omit the uncapped filename.
+The older results below predate the required setup timing.
 
 This experiment measures both ends of a private HTTP/3 connection. It
 leaves the release default unchanged. The [device relay

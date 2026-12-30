@@ -352,8 +352,17 @@ dropped at the ingress for this profile (M5-C26).
 
   | Operation | Request `params` | Answer |
   | --- | --- | --- |
-  | `acquire_input_lease` | `{}` (may be omitted; nothing else allowed) | `answered_locally`, `result: {"held": true, "lease": <id>, "target": <name>}`; or `not_dispatched` with `lease_held_by_another_session`, retryable |
+  | `acquire_input_lease` | `{}` (may be omitted; nothing else allowed) | `answered_locally`, `result: {"held": true, "lease": <id>, "target": <name>, "prior_input_residue": <warning>}`; or `not_dispatched` with `lease_held_by_another_session`, retryable |
   | `release_input_lease` | `{}` | `answered_locally`, `result: {"held": false, "lease": null, "target": <name>}`; or `not_dispatched` with `lease_not_held`, retryable |
+
+  Each successful acquisition includes an object called
+  `prior_input_residue`. Its three boolean fields are
+  `pointer_button_may_be_down`, `key_may_be_held` and `effect_may_be_partial`.
+  All three are true because this backend cannot confirm the state of prior
+  input. Treat the desktop as potentially affected even after release,
+  replacement or reconnect. These flags convey uncertainty. They neither
+  grant permission nor report an observed key press. When reading a response
+  from an older device, a missing warning gives no assurance of a clean state.
 
   Both are answered from device state before the schema sees the body, and
   never reach the backend. An input operation never takes the lease itself:
@@ -430,6 +439,23 @@ The device **supervises** the CUA backend rather than merely pointing at a
 configured endpoint: it starts it, stops it, restarts it, and probes whether it
 can act. `crates/tunnel-cua-export` is that supervisor, and the three things it
 does are separated on purpose.
+
+**Recovery.** After startup the export owner sends a read-only
+`screen_info` probe every 30 seconds. It checks the supervised process as
+well as the response. A failed probe suspends admission with retryable
+`backend_unavailable`. A successful confirmation 500 ms later restores the
+same generation. A second failure or a known child exit retires it.
+The owner waits until outstanding requests finish, then calls
+`Supervisor::restart`. The device invalidates all leases and captures even
+if the replacement fails to start. The owner re-reads the endpoint, command
+list, version and display size before admitting new sessions. A failed
+restart leaves the backend stopped until another request arrives.
+
+Reacquire the lease and capture the replacement desktop before sending
+coordinates. A restart cannot establish whether an operation with an
+unknown outcome took effect. The export never replays it. Counters report
+periodic probes, successful restarts and failed restarts without request
+contents.
 
 **Lifecycle.** The backend is started in its own process group. On every end of
 its life that the device lives to see, the device signals that whole group with
@@ -527,17 +553,18 @@ at all. Neither registry reuses an identifier after a restart: a reissued captur
 id would let a stale click resolve against a different image, pass the bounds
 check, and be dispatched at coordinates nobody picked.
 
-**Declared, not resolved.** A backend killed mid-drag may have left a button
-down, one killed mid-hotkey a modifier held, one killed mid-type a prefix
-entered. Nothing in this repository observes any of that, and nothing here
-repairs it — **by decision, not by impossibility**; see below. What a restart now
-does is **say so**: every `Invalidation` carries a
-`DesktopResidue` naming which kinds of input state the departed backend may have
-left asserted on the target, folded over every operation that synthesises input,
-because the device keeps no register of what was in flight. It is stamped
-unconditionally — including on a restart that freed no lease and no capture,
-since the device's own registries are not a witness to the desktop, and the agent
-who inherits a held button holds no lease at the moment of the restart at all.
+**Prior input can outlive the backend.** A stopped drag may leave a
+button down. A hotkey may leave a modifier pressed. A text field may
+already contain part of a message. The device cannot determine which
+operation was in flight, so it combines every input operation's possible
+effects into one [warning](../crates/tunnel-cua/src/residue.rs).
+
+Every restart reports it in `Invalidation::residue`, even if the device
+held no leases or captures. Every successful acquisition also reports it
+through `LeaseGrant::prior_input_residue` and the wire result. This covers
+an agent that arrives after the restart, including after a reconnect
+with an empty lease table. Callers must account for prior effects before
+acting. The warning does not authorize input or make replay safe.
 
 **A release sweep is available and is refused, which is a policy decision.** The
 pinned 0.3.46 registry **does** carry the primitives a sweep would need:

@@ -12,7 +12,8 @@ Nothing is written to the checkout unless a caller explicitly chooses a path
 inside it for evidence or ``--target-dir``. A persistent target is serialized
 between invocations and records the most recent compiler context. Use
 ``--report-build-states`` on matched cold and warm runs to record elapsed time
-and Cargo's Fresh, Checking, and Compiling units.
+and Cargo's Fresh, Checking, and Compiling units. Dirty diagnostics are
+reported separately using package names and reason categories only.
 """
 
 from __future__ import annotations
@@ -56,7 +57,7 @@ class GateError(RuntimeError):
 class Fixture:
     name: str
     dependencies: tuple[str, ...]
-    source: str
+    source: Path
     direct: dict[str, frozenset[str]]
     present: dict[str, frozenset[str]]
     forbidden: dict[str, frozenset[str]]
@@ -105,274 +106,7 @@ def root_environment(channel: str | None = None) -> dict[str, str]:
     return env
 
 
-DEVICE_SOURCE = """\
-fn main() {
-    let _: Option<tunnel_exit_node::ConnectOptions> = None;
-    let _: Option<tunnel_exit_node::ConnectCancellation> = None;
-    let _: Option<tunnel_identity::TlsIdentity> = None;
-    let _: Option<tunnel_device_key::HardwareKey> = None;
-    let _ = tunnel_exit_node::DeviceKeyPolicy::RequireHardware;
-    let _ = tunnel_exit_node::credentials::generate_device_csr_with_policy;
-    let _ = tunnel_exit_node::credentials::PinnedCredentials::from_device_key;
-    let _: Option<tunnel_identity::SpkiSha256> = None;
-    let _: Option<tunnel_fs_core::VirtualPath> = None;
-    let _: Option<tunnel_fs_ninep::record::Record> = None;
-    let _: Option<tunnel_fs_ninep::record::RecordDecoder> = None;
-    let _ = tunnel_identity::spki_sha256_from_der(&[]);
-    let _ = tunnel_identity::load_direct_device_client_config_from_pem_with_alpn;
-    let _ = tunnel_identity::load_direct_device_server_config_from_pem_with_alpn;
-    let _ = tunnel_identity::KeyProofSigner::new_ml_dsa_65;
-    let _ = tunnel_identity::KeyProofVerifier::from_ml_dsa_65_client_ca_pem;
-    let _ = tunnel_identity::require_ml_dsa_65_root_certificates;
-    let _ = tunnel_identity::verify_ml_dsa_65_device_certificate_chain_pem;
-    let _ = tunnel_identity::process_provider_is_aws_lc_rs;
-    let _: Option<tunnel_fs_provider::record::RecordDecoder> =
-        None::<tunnel_fs_ninep::record::RecordDecoder>;
-    let _ = tunnel_fs_core::default_limits();
-    let _ = tunnel_fs_provider::default_limits();
-}
-"""
-
-CALLER_SOURCE = """\
-fn main() {
-    let _: Option<tunnel_caller::Caller> = None;
-    let _: Option<tunnel_caller::CallerConfig> = None;
-    let _: Option<tunnel_caller::Origin> = None;
-    let _: Option<tunnel_caller::Trust> = None;
-    let _: Option<tunnel_caller::Target> = None;
-    let _: Option<tunnel_caller::ServiceRoute> = None;
-    let _: Option<tunnel_caller::CallRequest> = None;
-    let _: Option<tunnel_caller::CallResponse> = None;
-    fn shared<T: Clone + Send + Sync>() {}
-    shared::<tunnel_caller::Http2Caller>();
-    let _ = tunnel_caller::Caller::connect_http2;
-    let _ = tunnel_caller::Caller::connect_http2_pool;
-    let _ = tunnel_caller::Http2Caller::call;
-    let _ = tunnel_caller::Http2Caller::active_connections;
-    let _ = tunnel_caller::Http2CallError::Busy;
-    let _: usize = tunnel_caller::HTTP2_MAX_IN_FLIGHT;
-    let _: Option<tunnel_http_forward::Profile> = None;
-    let _ = tunnel_identity::process_provider_is_aws_lc_rs;
-    let _ = tunnel_identity::require_ml_dsa_65_root_certificates;
-}
-"""
-
-CUA_DEVICE_SOURCE = """\
-fn main() {
-    let _: Option<tunnel_exit_node::ConnectOptions> = None;
-    let _: Option<tunnel_cua_device::DeviceState> = None;
-    let _: Option<tunnel_cua_device::Dispatcher> = None;
-}
-"""
-
-SERVICES_SOURCE = """\
-fn profiles() -> (
-    Result<tunnel_http_forward::Profile, tunnel_http_forward::PolicyError>,
-    Result<tunnel_http_forward::Profile, tunnel_http_forward::PolicyError>,
-    Result<tunnel_http_forward::Profile, tunnel_http_forward::PolicyError>,
-) {
-    (
-        tunnel_mcp::McpProfile::V2026_07_28.policies(tunnel_mcp::McpLimits::default()),
-        tunnel_acp::AcpProfile::HttpV1.policies(tunnel_acp::AcpLimits::default()),
-        tunnel_cua::CuaProfile::ComputerV1.policies(tunnel_cua::CuaLimits::default()),
-    )
-}
-
-fn main() {
-    let _: Option<tunnel_http_forward::Profile> = None;
-    let _ = profiles();
-}
-"""
-
-CLUSTER_SOURCE = """\
-fn main() {
-    let _: Option<tunnel_authority_core::AuthenticatedConsumer> = None;
-    let _: Option<tunnel_authority_core::OwnerToken> = None;
-    let _: Option<tunnel_authority_core::ValidatedAccessToken> = None;
-    let _: Option<tunnel_cluster::membership::MembershipRecord> = None;
-    let _: String = tunnel_cluster::membership::spki_sha256_hex(&[]);
-}
-"""
-
-RELAY_SOURCE = """\
-fn main() {
-    let _: Option<tunnel_relay::RelayOptions> = None;
-    let _: Option<tunnel_relay::EmbeddedIngress> = None;
-    let _: Option<tunnel_relay::RelayReadiness> = None;
-    // These must remain the same Rust types across the compatibility imports.
-    let _: Option<tunnel_transport::TlsIdentity> = None::<tunnel_identity::TlsIdentity>;
-    let _: Option<tunnel_transport::StagedPeerIdentity> =
-        None::<tunnel_identity::peer::StagedPeerIdentity>;
-    let _: Option<tunnel_catalog::OwnerToken> = None::<tunnel_authority_core::OwnerToken>;
-    let _: Option<tunnel_catalog::ValidatedAccessToken> =
-        None::<tunnel_authority_core::ValidatedAccessToken>;
-    let _: Option<tunnel_catalog::SignedRecoveryApproval> =
-        None::<tunnel_authority_core::recovery::SignedRecoveryApproval>;
-    let _: Option<tunnel_http_bridge::Profile> = None::<tunnel_http_forward::Profile>;
-    let _: Option<tunnel_fs_ninep::record::Record> = None;
-}
-"""
-
-RELAY_ENGINE_SOURCE = """\
-use std::sync::Arc;
-
-struct Host;
-
-impl tunnel_relay_engine::RelayExtension for Host {
-    fn is_shared_user(&self, _: &tunnel_catalog::AuthenticatedConsumer) -> bool {
-        false
-    }
-    fn write_metrics(&self, _: &mut tunnel_relay_engine::MetricsText) {}
-}
-
-fn main() {
-    // A program adds itself through the options, never through a dependency.
-    let _: Arc<dyn tunnel_relay_engine::RelayExtension> = Arc::new(Host);
-    let _: Arc<dyn tunnel_relay_engine::RelayExtension> =
-        Arc::new(tunnel_relay_engine::NoExtension);
-    let _: Option<tunnel_relay_engine::RelayOptions> = None;
-    let _: Option<tunnel_relay_engine::RelayLimits> = None;
-    let _: Option<tunnel_relay_engine::Relay> = None;
-    let _: Option<tunnel_relay_engine::RunningRelay> = None;
-    let _: Option<tunnel_relay_engine::RelayHandle> = None;
-    let _: Option<tunnel_relay_engine::EmbeddedIngress> = None;
-    let _: Option<tunnel_relay_engine::RelayReadiness> = None;
-    let _: Option<tunnel_relay_engine::composition::PublicListeners> = None;
-    let _: Option<tunnel_relay_engine::peer_runtime::PeerRuntime> =
-        None::<tunnel_cluster_runtime::peer_runtime::PeerRuntime>;
-    let _: Option<tunnel_transport::TlsIdentity> = None;
-}
-"""
-
-CHILD_PROCESS_SOURCE = """\
-fn main() {
-    let phase = tunnel_child_process::ChildPhase::Running;
-    let next = phase.on_event(tunnel_child_process::ChildTransition::KillRequested);
-    assert_eq!(next, Ok(tunnel_child_process::ChildPhase::KillRequested));
-    let _ = tunnel_child_process::PhaseCell::default();
-    let _ = tunnel_child_process::ChildCounters::default();
-    let _: Option<tunnel_child_process::ProcessSpec<'_>> = None;
-    let _: Option<tunnel_child_process::SupervisedChild> = None;
-    let _: Option<tunnel_child_process::StdioChild> = None;
-    let _ = tunnel_child_process::ChildEnd::<()>::OversizedLine;
-    let _ = tunnel_child_process::DrainStream::Stderr;
-    let _: usize = tunnel_child_process::STDIN_QUEUE + tunnel_child_process::STDOUT_QUEUE;
-    let _ = tunnel_child_process::spawn_process_group;
-    let _ = tunnel_child_process::supervise;
-}
-"""
-
-CLUSTER_RUNTIME_SOURCE = """\
-fn main() {
-    let _: Option<tunnel_cluster_runtime::ClusterConfig> = None;
-    let _: Option<tunnel_cluster_runtime::MembershipRuntime> = None;
-    let _: Option<tunnel_cluster_runtime::MembershipRuntimeHandle> = None;
-    let _: Option<tunnel_cluster_runtime::MembershipReadiness> = None;
-    let _: Option<tunnel_cluster_runtime::PeerRuntime> = None;
-    let _: Option<tunnel_cluster_runtime::PeerReadiness> = None;
-    let _: Option<tunnel_cluster_runtime::PeerReadinessSnapshot> = None;
-    let _: Option<tunnel_cluster_runtime::RecoveryWorkflowConfig> = None;
-    let _: Option<tunnel_cluster_runtime::RelayLiveness> = None;
-    let _: Option<tunnel_cluster_runtime::routing::OwnerScope> = None;
-    let _: Option<tunnel_cluster_runtime::routing::OwnerRouter> = None;
-    let _ = tunnel_cluster_runtime::monotonic_millis;
-    let _: Option<tunnel_cluster::membership::MembershipRecord> = None;
-    let _: Option<tunnel_catalog::OwnerToken> = None;
-    let _: Option<tunnel_transport::PeerClient> = None;
-}
-"""
-
-EXIT_CORE_SOURCE = """\
-fn main() {
-    let _: Option<tunnel_exit_core::SessionConnectOptions> = None;
-    let _: Option<tunnel_exit_core::SessionConfig> = None;
-    let _: Option<tunnel_exit_core::ConnectionHandle> = None;
-    let _: Option<tunnel_exit_core::ConnectionStatus> = None;
-    let _: Option<tunnel_exit_core::ConnectCancellation> = None;
-    let _: Option<tunnel_exit_core::DeviceTransport> = None;
-    let _: Option<tunnel_exit_core::ServiceHandlers> = None;
-    let _: Option<tunnel_exit_core::DefaultStatusProjection> = None;
-    let _ = tunnel_exit_core::ConnectionTransport::WebSocket;
-    let _ = tunnel_exit_core::Readiness::Connecting;
-    let _ = tunnel_exit_core::connect_session;
-    let _ = tunnel_exit_core::max_candidate_dials(std::time::Duration::from_secs(5));
-    let _: Option<tunnel_protocol::Frame> = None;
-    let _: Option<tunnel_identity::TlsIdentity> = None;
-    let _: Option<tunnel_http_bridge::Profile> = None;
-}
-"""
-
-
-# A pool of links over no transport at all, from outside the workspace.
-MESH_CORE_SOURCE = """\
-use mesh_transport::pool::{self, LinkUsage, Pool, PoolAdapter, PoolError, PoolLink};
-
-struct Link {
-    usage: LinkUsage,
-    cancel: tokio_util::sync::CancellationToken,
-}
-
-impl PoolLink for Link {
-    type Error = PoolError;
-    fn usage(&self) -> &LinkUsage {
-        &self.usage
-    }
-    fn cancelled(&self) -> &tokio_util::sync::CancellationToken {
-        &self.cancel
-    }
-    fn is_closed(&self) -> bool {
-        self.cancel.is_cancelled()
-    }
-    fn close(&self) {
-        self.cancel.cancel();
-    }
-    async fn shutdown(&self, _: tokio::time::Instant) -> Result<(), PoolError> {
-        self.close();
-        Ok(())
-    }
-}
-
-struct Trust;
-
-impl pool::Admission<Link> for Trust {
-    fn admits(&self, _: &Link) -> bool {
-        true
-    }
-}
-
-struct Adapter;
-
-impl PoolAdapter for Adapter {
-    type Destination = &'static str;
-    type Policy = &'static str;
-    type Link = Link;
-    type Admission = Trust;
-}
-
-fn main() {
-    let _: Option<Pool<Adapter>> = None;
-    let _: Option<mesh_transport::pins::PinUpdates<u8>> = None;
-    let _: Option<mesh_transport::flow::StreamLease> = None;
-    let _ = mesh_transport::ListenerTimeouts::default();
-}
-"""
-
-MESH_HTTP3_SOURCE = """\
-fn main() {
-    let _: Option<mesh_transport::flow::PeerWindows> = None;
-    let _: Option<mesh_transport::h3_body::Error> = None;
-    let _: Option<mesh_transport::http3::PeerClient> = None;
-    let _: Option<mesh_transport::http3::ClientTls> = None;
-    let _: Option<mesh_transport::http3::ServerTls> = None;
-    let _: Option<mesh_transport::pool::PoolLimits> = None;
-}
-"""
-
-MESH_CACHE_SOURCE = """\
-fn main() {
-    let _: Option<mesh_cache_distributed::MemoryStore> = None;
-}
-"""
+CONSUMERS = ROOT / "scripts" / "crate-consumers"
 
 
 def names(*names: str) -> frozenset[str]:
@@ -399,14 +133,6 @@ CACHE_COORDINATION_FORBIDDEN = CACHE_TRANSPORT_FORBIDDEN | names(
 )
 
 
-def example_source(relative_path: str) -> str:
-    path = ROOT / relative_path
-    try:
-        return path.read_text(encoding="utf-8")
-    except OSError as error:
-        raise GateError(f"cannot read source-only consumer example {path}: {error}") from error
-
-
 def cache_fixture(
     name: str,
     *,
@@ -416,7 +142,7 @@ def cache_fixture(
     forbidden: frozenset[str] = CACHE_MINIMAL_FORBIDDEN,
     extra_dependencies: tuple[str, ...] = (),
     extra_features: dict[str, tuple[str, ...]] | None = None,
-    source: str = MESH_CACHE_SOURCE,
+    source: Path = CONSUMERS / "mesh_cache.rs",
     registry: tuple[str, ...] = (),
     registry_features: dict[str, tuple[str, ...]] | None = None,
     registry_no_default_features: frozenset[str] = frozenset(),
@@ -457,7 +183,7 @@ def transport_fixture(
     patches: dict[str, str] | None = None,
     pending_features: tuple[tuple[str, str], ...] = (),
     enabled_features: dict[str, frozenset[str]] | None = None,
-    source: str = MESH_CORE_SOURCE,
+    source: Path = CONSUMERS / "mesh_core.rs",
     registry: tuple[str, ...] = ("tokio", "tokio-util"),
     registry_features: dict[str, tuple[str, ...]] | None = None,
     registry_no_default_features: frozenset[str] = frozenset(),
@@ -483,7 +209,7 @@ def transport_fixture(
 MESH_FIXTURES = (
     cache_fixture(
         "mesh-cache-default-consumer",
-        source=example_source("crates/mesh-cache-distributed/examples/minimal.rs"),
+        source=ROOT / "crates/mesh-cache-distributed/examples/minimal.rs",
         registry=("tokio",),
         registry_features={"tokio": ("macros", "rt", "time")},
     ),
@@ -494,7 +220,7 @@ MESH_FIXTURES = (
         present=names("sha2"),
         forbidden=CACHE_DISK_FORBIDDEN,
         extra_dependencies=("mesh-cache",),
-        source=example_source("crates/mesh-cache-distributed/examples/disk_tier.rs"),
+        source=ROOT / "crates/mesh-cache-distributed/examples/disk_tier.rs",
         registry=("tokio",),
         registry_features={"tokio": ("macros", "rt", "sync", "time")},
     ),
@@ -504,7 +230,7 @@ MESH_FIXTURES = (
         present=names("redis-transport"),
         forbidden=CACHE_REDIS_FORBIDDEN,
         extra_dependencies=("redis-transport",),
-        source=example_source("crates/mesh-cache-distributed/examples/redis.rs"),
+        source=ROOT / "crates/mesh-cache-distributed/examples/redis.rs",
         registry=("tokio",),
         registry_features={"tokio": ("macros", "net", "rt", "sync", "time")},
     ),
@@ -521,7 +247,7 @@ MESH_FIXTURES = (
         forbidden=CACHE_TRANSPORT_FORBIDDEN,
         extra_dependencies=("mesh-coordination", "redis-transport"),
         extra_features={"mesh-coordination": ("redis",)},
-        source=example_source("crates/mesh-cache-distributed/examples/redis_singleflight.rs"),
+        source=ROOT / "crates/mesh-cache-distributed/examples/redis_singleflight.rs",
         registry=("bytes", "tokio"),
         registry_features={"tokio": ("macros", "net", "rt", "sync", "time")},
     ),
@@ -560,7 +286,7 @@ MESH_FIXTURES = (
         direct=names("bytes", "h2", "http", "mesh-http", "rustls", "thiserror", "tokio", "tokio-rustls", "tokio-util"),
         pending_features=(("mesh-transport", "http2"),),
         enabled_features={"mesh-transport": names("http2")},
-        source=example_source("crates/mesh-transport/examples/authenticated_http2.rs"),
+        source=ROOT / "crates/mesh-transport/examples/authenticated_http2.rs",
         registry=("bytes", "http", "rcgen", "rustls", "tokio", "tokio-util"),
         registry_features={
             "rcgen": ("aws_lc_rs",),
@@ -578,7 +304,7 @@ MESH_FIXTURES = (
         direct=names("bytes", "h3", "h3-quinn", "http", "mesh-http", "quinn", "rustls", "thiserror", "tokio", "tokio-util"),
         patches=PATCHES,
         enabled_features={"mesh-transport": names("http3", "quic")},
-        source=MESH_HTTP3_SOURCE,
+        source=CONSUMERS / "mesh_http3.rs",
     ),
     transport_fixture(
         "mesh-transport-http2-http3-consumer",
@@ -590,7 +316,7 @@ MESH_FIXTURES = (
         patches=PATCHES,
         pending_features=(("mesh-transport", "http2"),),
         enabled_features={"mesh-transport": names("http2", "http3", "quic")},
-        source=MESH_HTTP3_SOURCE,
+        source=CONSUMERS / "mesh_http3.rs",
     ),
     transport_fixture(
         "mesh-transport-pinned-origin-consumer",
@@ -609,7 +335,7 @@ FIXTURES = (
     Fixture(
         "m0-20-device-consumer",
         ("tunnel-exit-node", "tunnel-device-key", "tunnel-identity", "tunnel-fs-core", "tunnel-fs-ninep", "tunnel-fs-provider"),
-        DEVICE_SOURCE,
+        CONSUMERS / "device.rs",
         {"tunnel-exit-node": names("tunnel-device-key", "tunnel-identity", "tunnel-fs-ninep")},
         {},
         {
@@ -621,7 +347,7 @@ FIXTURES = (
     Fixture(
         "m0-20-cua-device-consumer",
         ("tunnel-exit-node", "tunnel-cua-device"),
-        CUA_DEVICE_SOURCE,
+        CONSUMERS / "cua_device.rs",
         {"tunnel-exit-node": names("tunnel-cua-device")},
         {},
         {"tunnel-exit-node": RELAY_STACK | names("tunnel-cua-fixture")},
@@ -630,16 +356,7 @@ FIXTURES = (
     Fixture(
         "m0-23-masque-consumer",
         ("tunnel-exit-node", "tunnel-masque"),
-        """fn main() {
-    let _ = tunnel_exit_node::ConnectionTransport::Masque;
-    let _ = tunnel_exit_node::ConnectionTransport::MasqueH2;
-    let _ = tunnel_exit_node::ConnectionTransport::Auto;
-    let _ = tunnel_masque::connect;
-    let _ = tunnel_masque::connect_h2;
-    let _ = tunnel_masque::Role::Data;
-    let _: Option<tunnel_masque::Socket> = None;
-}
-""",
+        CONSUMERS / "masque.rs",
         {"tunnel-exit-node": names("tunnel-masque"), "tunnel-masque": names("tunnel-identity")},
         {"tunnel-masque": names(*PATCHES)},
         {
@@ -652,7 +369,7 @@ FIXTURES = (
     Fixture(
         "m0-20-services-consumer",
         ("tunnel-mcp", "tunnel-acp", "tunnel-cua", "tunnel-http-forward"),
-        SERVICES_SOURCE,
+        CONSUMERS / "services.rs",
         {
             package: names("tunnel-http-forward")
             for package in ("tunnel-mcp", "tunnel-acp", "tunnel-cua")
@@ -666,7 +383,7 @@ FIXTURES = (
     Fixture(
         "m0-20-cluster-consumer",
         ("tunnel-cluster", "tunnel-authority-core"),
-        CLUSTER_SOURCE,
+        CONSUMERS / "cluster.rs",
         {"tunnel-cluster": names("tunnel-authority-core")},
         {},
         {
@@ -680,7 +397,7 @@ FIXTURES = (
             "tunnel-relay", "tunnel-fs-ninep", "tunnel-transport", "tunnel-identity",
             "tunnel-catalog", "tunnel-authority-core", "tunnel-http-bridge", "tunnel-http-forward",
         ),
-        RELAY_SOURCE,
+        CONSUMERS / "relay.rs",
         {"tunnel-relay": names("tunnel-relay-engine", "tunnel-transport")},
         {"tunnel-relay": names("tunnel-fs-ninep", "tunnel-masque", *PATCHES)},
         {"tunnel-relay": names("tunnel-fs-provider", "tunnel-fs-host", "tunnel-device-key")},
@@ -689,7 +406,7 @@ FIXTURES = (
     Fixture(
         "m0-24-caller-consumer",
         ("tunnel-caller", "tunnel-http-forward", "tunnel-identity"),
-        CALLER_SOURCE,
+        CONSUMERS / "caller.rs",
         {"tunnel-caller": names("tunnel-http-forward", "tunnel-identity")},
         {},
         {
@@ -708,7 +425,7 @@ FIXTURES = (
     Fixture(
         "m0-25-child-process-consumer",
         ("tunnel-child-process",),
-        CHILD_PROCESS_SOURCE,
+        CONSUMERS / "child_process.rs",
         {"tunnel-child-process": names("tunnel-deadman")},
         {},
         {
@@ -728,7 +445,7 @@ FIXTURES = (
     Fixture(
         "m0-25-cluster-runtime-consumer",
         ("tunnel-cluster-runtime", "tunnel-cluster", "tunnel-catalog", "tunnel-transport"),
-        CLUSTER_RUNTIME_SOURCE,
+        CONSUMERS / "cluster_runtime.rs",
         {"tunnel-cluster-runtime": names("tunnel-cluster", "tunnel-catalog", "tunnel-transport")},
         {"tunnel-cluster-runtime": names(*PATCHES)},
         {
@@ -754,7 +471,7 @@ FIXTURES = (
     Fixture(
         "m0-25-relay-engine-consumer",
         ("tunnel-relay-engine", "tunnel-cluster-runtime", "tunnel-catalog", "tunnel-transport"),
-        RELAY_ENGINE_SOURCE,
+        CONSUMERS / "relay_engine.rs",
         {
             "tunnel-relay-engine": names(
                 "axum",
@@ -793,7 +510,7 @@ FIXTURES = (
     Fixture(
         "m0-25-exit-core-consumer",
         ("tunnel-exit-core", "tunnel-protocol", "tunnel-identity", "tunnel-http-bridge"),
-        EXIT_CORE_SOURCE,
+        CONSUMERS / "exit_core.rs",
         {"tunnel-exit-core": names("tunnel-protocol", "tunnel-identity", "tunnel-http-bridge")},
         {},
         {
@@ -824,6 +541,44 @@ FIXTURES = (
 )
 
 
+def dirty_reason(message: str) -> str:
+    """Classify a Cargo diagnostic without copying its paths or environment values."""
+    if message.startswith("the dependency "):
+        return "dependency"
+    if message.startswith(("the file ", "the local file ")):
+        return "file"
+    if message.startswith(("the environment variable ", "the env variable ")):
+        return "environment"
+    if message.startswith(("the features ", "features changed", "the declared features ")):
+        return "features"
+    if message.startswith(("the compiler ", "rustc changed")):
+        return "compiler"
+    if message.startswith(("the profile ", "the rustflags ", "the compile kind ")):
+        return "settings"
+    if message.startswith(("couldn't read ", "missing ")):
+        return "unavailable-input"
+    return "other"
+
+
+def build_states(stderr: str) -> dict[str, list]:
+    """Keep diagnostics separate from actual units, including repeated packages."""
+    units = {"Fresh": [], "Checking": [], "Compiling": []}
+    dirty = []
+    for line in stderr.splitlines():
+        parts = line.strip().split(maxsplit=1)
+        if len(parts) != 2:
+            continue
+        status, detail = parts
+        if status in units:
+            units[status].append(detail)
+        elif status == "Dirty":
+            # The optional source location may contain a colon (drive or URL).
+            match = re.match(r"([A-Za-z0-9_-]+) v[^ :]+(?: \(.*?\))?: (.*)$", detail)
+            if match:
+                dirty.append({"package": match[1], "reason": dirty_reason(match[2])})
+    return {**{key.lower(): value for key, value in units.items()}, "dirty": dirty}
+
+
 def run(
     cargo: str,
     args: list[str],
@@ -840,23 +595,11 @@ def run(
         output = (result.stdout + result.stderr).strip().splitlines()
         raise GateError(f"Cargo failed ({result.returncode}): {' '.join(command)}\n" + "\n".join(output[-30:]))
     if timing is not None:
-        states = {"Fresh": [], "Checking": [], "Compiling": []}
-        # Cargo writes verbose artifact states to stderr. Ignore stdout so a
-        # smoke executable cannot be mistaken for a Cargo build event.
-        for line in result.stderr.splitlines():
-            parts = line.strip().split(maxsplit=1)
-            if len(parts) == 2 and parts[0] in states:
-                states[parts[0]].append(parts[1])
-        if not any(states.values()):
+        # Smoke executables can write to stdout. Inspect only Cargo's stderr.
+        states = build_states(result.stderr)
+        if not any(states[key] for key in ("fresh", "checking", "compiling")):
             raise GateError(f"Cargo --verbose reported no artifact states for {timing['fixture']}")
-        timing.update(
-            {
-                "elapsed_ms": elapsed_ms,
-                "fresh": states["Fresh"],
-                "checking": states["Checking"],
-                "compiling": states["Compiling"],
-            }
-        )
+        timing.update(elapsed_ms=elapsed_ms, **states)
         print(
             "CARGO_BUILD_TIMING "
             + json.dumps(timing, sort_keys=True, separators=(",", ":")),
@@ -894,27 +637,60 @@ def activated_features(document: dict) -> dict[str, set[str]]:
     return result
 
 
-def tree(
-    cargo: str, root: Path, package: str, target: str | None, env: dict[str, str]
-) -> tuple[set[str], set[str], list[str]]:
-    args = ["tree", "--locked", "--offline"]
+@dataclass
+class NormalTree:
+    names: set[str] = field(default_factory=set)
+    direct: set[str] = field(default_factory=set)
+    lines: list[str] = field(default_factory=list)
+
+
+def normal_trees(
+    cargo: str, root: Path, packages: set[str], target: str | None, env: dict[str, str]
+) -> tuple[dict[str, NormalTree], list[str]]:
+    # Only batch roots within one resolved consumer. Separate consumers
+    # must resolve independently so one cannot enable another's features.
+    args = ["tree", "--locked", "--offline", "--edges", "normal",
+            "--prefix", "depth", "--no-dedupe", "--format", "{p}"]
     if target:
         args += ["--target", target]
-    args += ["--edges", "normal", "--prefix", "depth", "--no-dedupe", "--format", "{p}", "-p", package]
-    names: set[str] = set()
-    direct: set[str] = set()
-    rendered: list[str] = []
-    for line in run(cargo, args, root, env).splitlines():
+    for name in sorted(packages):
+        args += ["-p", name]
+    output = run(cargo, args, root, env)
+    return parse_normal_trees(output, packages, root)
+
+
+def parse_normal_trees(
+    output: str, packages: set[str], root: Path
+) -> tuple[dict[str, NormalTree], list[str]]:
+    # Cargo prints a complete tree per -p, even for a root also reached
+    # transitively. A missing/duplicate root must never borrow its edges
+    # from an earlier tree. Keep the full line order for graph hashes.
+    trees: dict[str, NormalTree] = {}
+    identities: set[str] = set()
+    current = None
+    checkout, consumer = str(ROOT), str(root)
+    for line in output.splitlines():
+        if not line.strip():
+            continue
         match = TREE_LINE.match(line)
-        if match:
-            depth, name = int(match[1]), match[2]
-            names.add(name)
-            if depth == 1:
-                direct.add(name)
-            rendered.append(line.replace(str(ROOT), "$CHECKOUT").replace(str(root), "$CONSUMER"))
-    if package not in names:
-        raise GateError(f"cargo tree omitted {package}")
-    return names, direct, rendered
+        if not match:
+            raise GateError(f"unrecognized cargo tree line: {line[:120]}")
+        depth, name = int(match[1]), match[2]
+        if depth == 0:
+            if name not in packages or name in trees:
+                raise GateError(f"unexpected or duplicate cargo tree root: {name}")
+            current = trees[name] = NormalTree()
+        elif current is None:
+            raise GateError(f"cargo tree entry without a root: {name}")
+        current.names.add(name)
+        if depth == 1:
+            current.direct.add(name)
+        rendered = line.replace(checkout, "$CHECKOUT").replace(consumer, "$CONSUMER")
+        current.lines.append(rendered)
+        identities.add(rendered[match.end(1) :])
+    if missing := packages - trees.keys():
+        raise GateError(f"cargo tree omitted {sorted(missing)}")
+    return trees, sorted(identities)
 
 
 def missing_profile_features(fixture: Fixture) -> list[str]:
@@ -972,12 +748,21 @@ def candidate_identity() -> dict[str, object]:
 
 
 def manifest(fixture: Fixture) -> str:
+    # Targets can be evicted between metadata, tree and check. Only the
+    # independent manifest and lockfile are temporary. The Rust input is
+    # the same checked-in file in every profile that exercises it.
+    if not fixture.source.is_file():
+        raise GateError(f"missing consumer source for {fixture.name}: {fixture.source}")
     lines = [
         "[package]",
         f"name = {json.dumps(fixture.name)}",
         'version = "0.0.0"',
         f"edition = {json.dumps(workspace_edition())}",
         "publish = false",
+        "",
+        "[[bin]]",
+        f"name = {json.dumps(fixture.name)}",
+        f"path = {json.dumps(str(fixture.source))}",
         "",
         "[dependencies]",
     ]
@@ -1022,23 +807,6 @@ def crate_version(name: str) -> str:
     return version
 
 
-def consumer_source(target_dir: Path, fixture: Fixture) -> Path:
-    """Keep one source file per profile under the gate's single-writer lock."""
-    directory = target_dir / ".boundary-consumers"
-    directory.mkdir(exist_ok=True)
-    path = directory / f"{fixture.name}.rs"
-    if directory.is_symlink() or path.is_symlink():
-        raise GateError(f"expected a regular consumer source in {target_dir}")
-    source = fixture.source.encode("utf-8")
-    if not path.exists() or path.read_bytes() != source:
-        # Never truncate an existing file in a restored target. Even after
-        # interruption the next run compares the bytes, never just a stamp.
-        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as pending:
-            pending.write(source)
-        os.replace(pending.name, path)
-    return path
-
-
 def check_fixture(
     fixture: Fixture,
     seed: set[tuple[str, str, str | None, str | None]],
@@ -1052,18 +820,6 @@ def check_fixture(
     with tempfile.TemporaryDirectory(prefix=fixture.name + "-") as directory:
         root = Path(directory)
         package = manifest(fixture)
-        if compile_fixture:
-            # A new copy of src/main.rs forces Cargo to rebuild even when
-            # the source is identical. Keep only that input stable. Each
-            # independent manifest and normalized lock is still disposable.
-            source_path = consumer_source(target_dir, fixture)
-            package += (
-                f'\n[[bin]]\nname = {json.dumps(fixture.name)}\n'
-                f'path = {json.dumps(str(source_path))}\n'
-            )
-        else:
-            (root / "src").mkdir()
-            (root / "src" / "main.rs").write_text(fixture.source, encoding="utf-8")
         (root / "Cargo.toml").write_text(package, encoding="utf-8")
         shutil.copy2(LOCK, root / "Cargo.lock")
         # Cargo runs outside ROOT for the consumer. Rustup would otherwise
@@ -1091,31 +847,29 @@ def check_fixture(
                     f"{fixture.name}: {package} did not resolve requested features {sorted(missing)}"
                 )
 
-        graph = {
-            package: tree(cargo, root, package, target, env)
-            for package in (
-                {fixture.name}
-                | set(fixture.dependencies)
-                | set(fixture.direct)
-                | set(fixture.present)
-                | set(fixture.forbidden)
-                | set(fixture.forbidden_direct)
-            )
-        }
+        roots = (
+            {fixture.name}
+            | set(fixture.dependencies)
+            | set(fixture.direct)
+            | set(fixture.present)
+            | set(fixture.forbidden)
+            | set(fixture.forbidden_direct)
+        )
+        graph, normal_packages = normal_trees(cargo, root, roots, target, env)
         for package, required in fixture.direct.items():
-            names, direct, _ = graph[package]
-            if required - names or required - direct:
+            direct = graph[package].direct
+            if required - direct:
                 raise GateError(f"{fixture.name}: {package} lost direct edges {sorted(required - direct)}")
         for package, required in fixture.present.items():
-            missing = required - graph[package][0]
+            missing = required - graph[package].names
             if missing:
                 raise GateError(f"{fixture.name}: {package} lost transitive edges {sorted(missing)}")
         for package, forbidden in fixture.forbidden.items():
-            present = forbidden & graph[package][0]
+            present = forbidden & graph[package].names
             if present:
                 raise GateError(f"{fixture.name}: {package} reached forbidden dependencies {sorted(present)}")
         for package, forbidden in fixture.forbidden_direct.items():
-            present = forbidden & graph[package][1]
+            present = forbidden & graph[package].direct
             if present:
                 raise GateError(
                     f"{fixture.name}: {package} reached forbidden direct dependencies {sorted(present)}"
@@ -1169,18 +923,7 @@ def check_fixture(
                     smoke_args.append("--quiet")
                 run(cargo, smoke_args, root, env, timing=smoke_timing)
 
-        tree_lines = {
-            package: graph[package][2]
-            for package in sorted(graph)
-        }
-        normal_packages = sorted(
-            {
-                line[TREE_LINE.match(line).end(1) :]
-                for lines in tree_lines.values()
-                for line in lines
-                if TREE_LINE.match(line)
-            }
-        )
+        tree_lines = {package: graph[package].lines for package in sorted(graph)}
         return {
             "name": fixture.name,
             "status": "passed",
@@ -1430,9 +1173,11 @@ def main(argv: list[str]) -> int:
     def run_selected(target_dir: Path) -> None:
         if not args.mesh_msrv:
             # The authority is a binary and cannot be an external dependency.
-            packages, direct, _ = tree(
-                args.cargo, ROOT, "tunnel-authority", args.target, root_environment(toolchain)
+            graph, _ = normal_trees(
+                args.cargo, ROOT, {"tunnel-authority"}, args.target, root_environment(toolchain)
             )
+            authority = graph["tunnel-authority"]
+            packages, direct = authority.names, authority.direct
             if "tunnel-identity" not in direct or packages & RELAY_STACK:
                 raise GateError(f"authority must use identity without relay transport: {sorted(packages & RELAY_STACK)}")
         for fixture in fixtures:

@@ -70,7 +70,6 @@ respectively.
 ```sh
 dir=docs/benchmarks/peer-events-20261230
 for run in first repeat; do
-  python3 -IB scripts/peer_cost_summary.py --events < "$dir/$run.jsonl"
-  python3 -IB scripts/peer_cost_summary.py < "$dir/$run-uncapped.jsonl"
+  python3 -IB scripts/peer_cost_summary.py --events "$dir/$run-uncapped.jsonl" < "$dir/$run.jsonl"
 done
 ```

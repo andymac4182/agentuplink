@@ -231,6 +231,11 @@ jobs:
       - name: Check CUA reuse tooling without desktop access
         if: runner.os == 'Linux'
         run: |
+          bash -n scripts/m5-cua-vm.sh
+          python3 -I -B scripts/test_m5_cua_guest_registry.py
+          bash -n scripts/m5-cua-demo.sh
+          bash -n scripts/m5-cua-recovery.sh
+          bash -n tests/cua-fixture/cua-backend-supervised.sh
           bash -n scripts/m5-cua-demo-reuse.sh
           python3 scripts/test_m5_cua_demo_consumer.py
       # E1-16: a guard-deletion case whose anchor no longer occurs in the
@@ -260,6 +265,13 @@ jobs:
         run: CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" bash scripts/check-quic-event-allocations.sh
       - name: Check lints
         run: cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
+      - name: Format and lint independently locked first-party packages
+        if: runner.os == 'Linux'
+        # Reuse the pinned workspace target. Each Cargo invocation resolves
+        # only its own manifest, lockfile and feature selection.
+        run: |
+          python3 -I -B scripts/test_check_standalone_packages.py
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" python3 -I -B scripts/check-standalone-packages.py
       - name: Populate the cargo registry cache for every target
         # `tunnel-cua/tests/host_untouched.rs` runs `cargo metadata --offline
         # --filter-platform` for Windows, Linux and Apple triples (M5-C04). A
@@ -314,7 +326,7 @@ jobs:
           path: ${{ runner.temp }}/mesh-consumer-msrv-target
           # A change to the dependency graph can still reuse compatible units.
           # Cargo checks all profiles on a hit, a prefix restore or a miss.
-          key: mesh-msrv-1.95.0-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_INCREMENTAL }}-${{ hashFiles('.cargo/config.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'scripts/check-crate-boundaries.py', 'crates/**/Cargo.toml', 'vendor/**/Cargo.toml') }}
+          key: mesh-msrv-1.95.0-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_INCREMENTAL }}-${{ hashFiles('.cargo/config.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'scripts/check-crate-boundaries.py', 'scripts/crate-consumers/*.rs', 'crates/mesh-*/examples/*.rs', 'crates/**/Cargo.toml', 'vendor/**/Cargo.toml') }}
           restore-keys: mesh-msrv-1.95.0-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_INCREMENTAL }}-${{ hashFiles('.cargo/config.toml') }}-
       - name: Qualify standalone mesh consumers on Rust 1.95.0
         if: runner.os == 'Linux'

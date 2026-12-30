@@ -147,6 +147,28 @@ class RevisionCostTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             report(self.rows, metrics)
 
+    def test_separate_valid_saturation_artifact_must_match_every_window(self):
+        folder = Path(__file__).resolve().parents[1] / "docs/benchmarks/pool-20261230"
+        fixed, controls = ([json.loads(line) for line in (folder / filename).read_text().splitlines()]
+                           for filename in ("peer-fleet.jsonl", "peer-saturation.jsonl"))
+        report = summary["report_revisions"]
+        with redirect_stdout(io.StringIO()) as out:
+            report(fixed, uncapped=controls)
+        self.assertEqual(out.getvalue().count("metric,"), 2)
+        for field, value in (("sha256", "a" * 64), ("revision", "b" * 40), ("binary", "other")):
+            changed = [dict(r, **{field: value}) if r["sha256"] == controls[0]["sha256"] else r
+                       for r in controls]
+            # This second artifact is internally consistent in isolation.
+            with redirect_stdout(io.StringIO()):
+                report(changed, summary["saturation_metrics"])
+            with self.subTest(field=field), redirect_stdout(io.StringIO()) as out, self.assertRaises(ValueError):
+                report(fixed, uncapped=changed)
+            self.assertEqual(out.getvalue(), "")
+        for bad in (controls[:-1], controls + controls[:1], [dict(controls[0], seconds=0), *controls[1:]]):
+            with redirect_stdout(io.StringIO()) as out, self.assertRaises(ValueError):
+                report(fixed, uncapped=bad)
+            self.assertEqual(out.getvalue(), "")
+
     def test_missing_failure_and_mixed_builds_produce_no_summary(self):
         for rows in (self.rows[:-1], self.rows[:4] + [None] + self.rows[5:],
                      self.rows[3:6] + self.rows[:3] + self.rows[6:]):
@@ -220,6 +242,57 @@ class PeerEventCostTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             summary["revision_metrics"](rows[1])
 
+    def test_events_bind_uncapped_controls_before_printing_any_cost(self):
+        directory = Path(__file__).resolve().parents[1] / "docs/benchmarks/peer-events-20261230"
+
+        def read(name):
+            return [json.loads(line) for line in (directory / name).read_text().splitlines()]
+
+        windows, controls = read("repeat.jsonl"), read("repeat-uncapped.jsonl")
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            summary["report_events"](windows, controls)
+        self.assertIn("operations_per_second,", out.getvalue())
+        self.assertIn("echoes/s,", out.getvalue())
+        self.assertEqual(len(compare(controls)), 4)
+        bad = [controls[4:], controls[:-1], controls + controls[-4:], controls[2:] + controls[:2]]
+        for field, value in (
+            ("binary", "wrong"), ("sha256", "b" * 64), ("pair", 3), ("layout", "compact"),
+            ("cpus", [1, 4]), ("active_samples", 1), ("idle_cpu_cores", -1), ("passed", False),
+            ("operations", 50_001), ("links", 2), ("incomplete", True), ("seconds", 0),
+            ("test", "other"), ("links", True),
+            ("operations_per_second", 5), ("cpu_us_per_operation", 42), ("active_rss_kib", -1),
+        ):
+            bad.append([dict(controls[0], **{field: value}), *controls[1:]])
+        for field, value in (
+            ("cpus", [1, 1]), ("cpus", [True, 3]), ("cpus", [-1, 3]),
+            ("idle_seconds", 10), ("tokio_worker_threads_env", "4"), ("memory_metric", "footprint"),
+        ):
+            bad.append([dict(r, **{field: value}) for r in controls])
+        for i, invalid in enumerate(bad):
+            with self.subTest(index=i), self.assertRaises(ValueError):
+                compare(invalid)
+        # Replacing every control for a layout is internally consistent, but
+        # no longer measures the binary that served the 20,000 connections.
+        switched = [dict(r, sha256="a" * 64) if r["layout"] == "default" else r
+                    for r in controls]
+        self.assertEqual(len(compare(switched)), 4)
+        for i, invalid in enumerate([*bad, switched]):
+            with self.subTest(pairing=i), redirect_stdout(io.StringIO()) as out, \
+                    redirect_stderr(io.StringIO()), self.assertRaises(ValueError):
+                summary["report_events"](windows, invalid)
+            self.assertEqual(out.getvalue(), "")
+
+    def test_capacity_sampler_rejects_same_named_binary_in_another_checkout(self):
+        import subprocess
+        from unittest.mock import patch
+
+        image = Path("before/peer_stalls")
+        wrong = subprocess.CompletedProcess([], 0, json.dumps({"binary": "after/peer_stalls"}), "")
+        with patch.object(subprocess, "run", return_value=wrong), \
+                redirect_stdout(io.StringIO()) as out, self.assertRaisesRegex(ValueError, "binary"):
+            events["run_schedule"]([(image, {})], {image: "a" * 64})
+        self.assertEqual(out.getvalue(), "")
+
     def test_uncapped_events_bind_each_one_link_control_and_two_cpu_sample(self):
         from unittest.mock import patch
 
@@ -292,9 +365,11 @@ class PeerEventCostTests(unittest.TestCase):
                "peer issued=720000 unsent=0 errors=0 answered_after_window=0 unique_links=20000 "
                "slowest_second=12000 scheduled_to_response_us p50=1 p95=2 p99=3 max=4\n"
                "peer completed_per_second=" + json.dumps([12000] * 60))
-        good = subprocess.CompletedProcess([], 0, json.dumps(dict(
-            links=20000, seconds=60, operations=720000, passed=True)), log)
-        samples = [good] * len(ordered)
+        def good(binary, _tags):
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(
+                binary=str(binary), links=20000, seconds=60, operations=720000, passed=True)), log)
+
+        samples = [good(*sample) for sample in ordered]
         samples[1] = subprocess.CompletedProcess(
             [], 1, "", "peer setup ready=15000 target=20000 elapsed_s=29.784\nError: Timeout\n")
         output, errors = io.StringIO(), io.StringIO()
@@ -312,7 +387,8 @@ class PeerEventCostTests(unittest.TestCase):
         self.assertEqual(rows[2]["setup_seconds"], 10.5)
         self.assertIn("Error: Timeout", errors.getvalue())
         control, compact = list(versions)[:2]
-        with patch.object(subprocess, "run", return_value=good), \
+        samples = [good(*sample) for sample in events["event_schedule"](control, compact)]
+        with patch.object(subprocess, "run", side_effect=samples), \
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
             events["run_schedule"](events["event_schedule"](control, compact), versions)
         self.assertEqual([json.loads(row)["setup_seconds"] for row in output.getvalue().splitlines()],

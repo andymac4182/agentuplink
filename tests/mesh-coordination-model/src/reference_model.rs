@@ -266,15 +266,21 @@ impl ReferenceModel {
     }
 
     fn lease_is_current(&self, key: KeyId, lease: &Lease) -> bool {
-        self.live_holder(key).is_some_and(|holder| {
-            holder.token == lease.token && holder.generation == lease.generation
-        })
+        crate::owner_fence::lease_fence_is_current(
+            self.live_holder(key)
+                .map(|holder| (&holder.token, holder.generation)),
+            &lease.token,
+            lease.generation,
+        )
     }
 
     fn current_ad_lease(&self, key: AdKey, lease: &Lease) -> bool {
-        self.live_advertisement(key).is_some_and(|holder| {
-            holder.token == lease.token && holder.generation == lease.generation
-        })
+        crate::owner_fence::lease_fence_is_current(
+            self.live_advertisement(key)
+                .map(|holder| (&holder.token, holder.generation)),
+            &lease.token,
+            lease.generation,
+        )
     }
 
     fn set_publication(

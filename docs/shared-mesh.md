@@ -287,6 +287,16 @@ gate writer at a time. It records the latest toolchain and build context.
 Cargo can retain compatible artifacts when the context changes. The
 `--report-build-states` option reports which units were fresh or rebuilt.
 
+The `dirty` array in each timing line records Cargo's invalidation
+diagnostics separately. Each entry gives a package name and a category.
+For example, `dependency` means Cargo named a dependency as the reason
+for another check. The array omits the diagnostic text, which can contain
+local paths and environment values. An unfamiliar reason is `other`.
+A missing diagnostic gives no information about why a unit ran. Count
+work using `fresh`, `checking` and `compiling` only. A single command may
+report multiple units for the same package. Timing and diagnostics stay
+outside the reproducible graph evidence.
+
 On macOS arm64 at `124910b0`, two Rust 1.95.0 builds checked all 14
 standalone profiles and ran the HTTP/2 smoke executable. The 15
 measured Cargo commands took a combined 11.62 s on the first invocation
@@ -329,12 +339,46 @@ are observations from two hosted runs.
 
 ### Reusing consumer sources
 
-The checker now keeps one Rust source file per profile in the target.
-It compares the bytes before each build and replaces only changed files.
-Every invocation still creates independent temporary Cargo manifests and
-offline lockfiles, checks normal dependency edges and runs the authenticated
+Each consumer uses a checked-in [Rust input](../scripts/crate-consumers)
+or one of the public crate examples. Profiles that exercise the same API
+share the source file. Each generated manifest names that file as its
+binary and has its own offline lock resolution. Only Cargo outputs and
+the writer metadata go into the build directory. Reclaiming a target
+between dependency inspection and compilation can require a rebuild,
+but it cannot remove the source file.
+
+Both matrices still check normal dependency edges and run the authenticated
 HTTP/2 exchange. The checker tags a new target as a cache so Cargo can
 clean it. Existing directories keep their original cache policy.
+
+The [checked-in source measurements](evidence/mesh/consumer-builds-df394863f.json)
+used the local candidate `df394863f` before the next upstream rebase.
+The report includes the source, checker and lock digests. The two suites
+exercise different consumers. Each runs 14 independent locked checks and
+one authenticated HTTP/2 exchange. Repeating a suite produced byte-identical
+dependency and feature reports. The separate graph-only checks agreed with
+the compiled profiles.
+
+| Consumer suite | Pass | Cargo seconds | Fresh | Checking | Compiling |
+| --- | --- | ---: | ---: | ---: | ---: |
+| General, 1.100.1 | First | 1,616.595 | 1,271 | 591 | 165 |
+| General, 1.100.1 | Unchanged | 143.197 | 1,921 | 103 | 3 |
+| Mesh, 1.95.0 | First | 384.023 | 406 | 122 | 78 |
+| Mesh, 1.95.0 | Unchanged | 3.674 | 606 | 0 | 0 |
+
+The shared macOS arm64 host used one Cargo job, debug info off and
+incremental compilation off. The existing worktree target was reused.
+These are sums of check and run times, including scheduling delays.
+They exclude graph resolution. The general repeat still checked 31
+units for the relay consumer and compiled three for the HTTP/2 exchange.
+The logs identify which units ran but omit Cargo's invalidation reasons.
+Measure those reasons separately before attributing the remaining work to
+a particular dependency or the cache manager.
+
+The earlier measurements below used stable copies in the target. On a
+shared Mac, the target manager later reclaimed a copy while the cluster
+consumer was being checked. The failed check reported a missing binary
+source. This is why the gate now reads Rust directly from the checkout.
 
 The [per-command results](evidence/mesh/consumer-builds-169b9c4bf.json)
 cover all 14 profiles and the extra HTTP/2 run on the sources at
@@ -363,6 +407,47 @@ the original and revised measurements changed dependency fingerprints.
 The raw file includes the first run after that change and the run after
 restoring the fixture. Host load varied, so use the rebuilt units to
 identify the effect of the change.
+
+### Batching consumer dependency checks
+
+The [boundary checker](../scripts/check-crate-boundaries.py) asks Cargo
+for all normal dependency roots of **one consumer at a time**. Each
+consumer still has an independent manifest, feature selection and lockfile.
+Repeated `-p` arguments select the roots. `--no-dedupe` preserves each
+subtree even when several roots use the same dependency. The checker
+rejects missing or duplicate roots. The authority check stays separate.
+
+The [paired measurements](evidence/mesh/consumer-tree-batch-0953d77f8.json)
+ran the original and batched scripts against the same sources at
+`39c5319da` on a shared arm64 Mac, offline. Each compiler ran the original,
+batched, batched and original scripts in that order. All four runs on
+each compiler wrote byte-identical dependency evidence for 14 profiles.
+Each time below is the mean of two observations, including metadata.
+
+| Rust | Consumer roots | Rendered lines | Original (s) | Batched (s) |
+| --- | ---: | ---: | ---: | ---: |
+| 1.100.1 | 57 | 1,005,125 | 15.293 | 9.499 |
+| 1.95.0 | 32 | 6,147 | 6.806 | 5.012 |
+
+At `0953d77f8`, both 14-profile sets also passed twice with `--compile`
+and `--report-build-states`. Each repeat produced the same evidence as
+its first compile run. Both compilers used one job, no incremental
+compilation, no debug info and an existing managed target. The following
+times sum the Cargo build commands and exclude the graph check.
+
+| Rust | Run | Cargo seconds | Fresh | Checking | Compiling |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1.100.1 | First | 621.516 | 1,290 | 571 | 166 |
+| 1.100.1 | Repeat | 230.653 | 1,873 | 151 | 3 |
+| 1.95.0 | First | 227.477 | 401 | 125 | 80 |
+| 1.95.0 | Repeat | 13.558 | 585 | 21 | 0 |
+
+On the 1.100.1 repeat Cargo reported one file change in `serde_core`
+and 153 dependency invalidations. The 1.95.0 repeat reported 21 dependency
+invalidations. The logs do not identify the writer of the changed file.
+Concurrent work on this host and the existing cache limit the timing
+comparison to the paired graph runs. The compile runs measure local
+reuse and leave hosted cache restoration to a separate check.
 
 ## Reusing workspace binaries in acceptance
 

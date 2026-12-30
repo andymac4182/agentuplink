@@ -21,6 +21,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import socket
 import signal
 import ssl
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import time
 import zlib
+from pathlib import Path
 
 
 def b64url(data: bytes) -> str:
@@ -272,6 +274,17 @@ class Consumer:
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, mask)
 
+    def authenticated_without_devices(self) -> bool:
+        """Prove the ungranted identity is recognized before checking denials."""
+        proc = supervised(
+            ["curl", "-sS", "--http2", "--max-time", "15", "--cacert", self.args.ca,
+             "-H", f"@{self.header_file}", "-w", "\n%{http_code} %{http_version}",
+             f"https://127.0.0.1:{self.args.consumer_port}/v1/devices"],
+            capture_output=True, timeout=20,
+        )
+        data, _, trailer = proc.stdout.rpartition("\n")
+        return (proc.returncode == 0 and trailer == "200 2" and json.loads(data) == [])
+
     def call(self, operation: str, params: dict | None = None) -> dict:
         body = json.dumps({"version": "computer.v1", "operation": operation,
                            "params": params or {}})
@@ -293,6 +306,7 @@ class Consumer:
         except json.JSONDecodeError:
             answer = {"unparsed_bytes": len(text)}
         record = {"operation": operation, "http_status": status, "http_version": version,
+                  "curl_exit": proc.returncode,
                   "elapsed_ms": elapsed, "outcome": answer.get("outcome"),
                   "error": answer.get("error")}
         # Never record typed text; params are recorded only for pointer input.
@@ -305,6 +319,10 @@ class Consumer:
             record["result"]["image_sha256"] = hashlib.sha256(png).hexdigest()
             record["result"]["image_bytes"] = len(png)
             answer["_png"] = png
+        elif operation in ("acquire_input_lease", "release_input_lease"):
+            # Lease IDs are useful in memory for comparisons, but the demo's
+            # evidence only needs to say whether a grant was held.
+            record["result"] = {"held": result.get("held")} if isinstance(result, dict) else None
         elif result is not None:
             record["result"] = result
         if operation == "acquire_input_lease" and answer.get("outcome") == "answered_locally":
@@ -318,6 +336,14 @@ class Consumer:
 
 
 def cmd_consumer(args) -> int:
+    return cmd_consumer_flow(args, consumer_flow)
+
+
+def cmd_c23_recovery(args) -> int:
+    return cmd_consumer_flow(args, c23_recovery_flow)
+
+
+def cmd_consumer_flow(args, flow) -> int:
     with open(args.token_file) as handle:
         args.token = handle.read().strip()
     previous_term = signal.getsignal(signal.SIGTERM)
@@ -331,7 +357,7 @@ def cmd_consumer(args) -> int:
     consumer = None
     try:
         consumer = Consumer(args)
-        return consumer_flow(args, consumer)
+        return flow(args, consumer)
     finally:
         try:
             if consumer is not None and consumer.lease_held:
@@ -343,10 +369,306 @@ def cmd_consumer(args) -> int:
                 os.unlink(consumer.header_file)
             if consumer is not None and getattr(args, "out", None):
                 evidence = os.path.join(args.out, "consumer.json")
-                if not os.path.exists(evidence):
+                recovery = os.path.join(args.out, "recovery.json")
+                if not os.path.exists(evidence) and not os.path.exists(recovery):
                     os.makedirs(args.out, exist_ok=True)
                     with open(evidence, "w") as handle:
                         json.dump({"aborted": True, "calls": consumer.log}, handle, indent=2)
+
+
+def write_c23_evidence(args, evidence):
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, "recovery.json"), "w") as handle:
+        json.dump(evidence, handle, indent=2, sort_keys=True)
+
+
+def wait_for_c23_go(args) -> bool:
+    deadline = time.monotonic() + args.timeout
+    path = Path(args.go_file)
+    while time.monotonic() < deadline:
+        try:
+            value = path.read_text().strip()
+        except FileNotFoundError:
+            time.sleep(0.05)
+            continue
+        return value == args.nonce
+    return False
+
+
+def c23_read_until_ready(consumer, operation, deadline):
+    while True:
+        answer = consumer.call(operation)
+        error = answer.get("error") or {}
+        if (answer.get("outcome") != "not_dispatched"
+                or error.get("code") != "backend_unavailable"
+                or error.get("retryable") is not True
+                or time.monotonic() >= deadline):
+            return answer
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+
+
+def prior_input_warning(result) -> bool:
+    """Each lease warns about possible prior input, even with a fresh backend."""
+    warning = result.get("prior_input_residue")
+    return isinstance(warning, dict) and all(warning.get(field) is True for field in (
+        "pointer_button_may_be_down", "key_may_be_held", "effect_may_be_partial",
+    ))
+
+
+def c23_recovery_flow(args, consumer) -> int:
+    """Exercise one supervised restart using only authenticated reads/refusals."""
+    with open(args.state) as handle:
+        state = json.load(handle)
+    os.makedirs(args.out, exist_ok=True)
+    evidence = {"ok": False, "calls": consumer.log}
+    if re.fullmatch(r"[0-9a-f]{12}", args.nonce) is None:
+        evidence["failure"] = "invalid_nonce"
+        write_c23_evidence(args, evidence)
+        return 4
+
+    old_capture = consumer.call("capture")
+    if old_capture.get("outcome") != "ok" or "_png" not in old_capture:
+        evidence.update({"initial_capture": old_capture.get("outcome"),
+                         "failure": "initial_capture_failed"})
+        write_c23_evidence(args, evidence)
+        return 4
+    old_markers = markers(old_capture.pop("_png"), state)
+    old_markers_match = markers_match(old_markers, state)
+    old_capture_id = (old_capture.get("result") or {}).get("capture")
+    if not old_markers_match or old_capture_id is None:
+        evidence.update({"initial_capture": "ok", "initial_markers_match_fixture": old_markers_match,
+                         "failure": "initial_capture_not_fixture"})
+        write_c23_evidence(args, evidence)
+        return 3
+
+    old_lease = consumer.call("acquire_input_lease")
+    old_lease_result = old_lease.get("result") or {}
+    old_lease_id = old_lease_result.get("lease")
+    if old_lease.get("outcome") != "answered_locally" or old_lease_result.get("held") is not True or old_lease_id is None:
+        evidence.update({"initial_capture": "ok", "initial_markers_match_fixture": True,
+                         "initial_lease": old_lease.get("outcome"),
+                         "failure": "initial_lease_not_held"})
+        write_c23_evidence(args, evidence)
+        return 4
+
+    ready_path = Path(args.ready_file)
+    ready_path.parent.mkdir(parents=True, exist_ok=True)
+    ready_tmp = ready_path.with_name(ready_path.name + ".tmp")
+    ready_tmp.write_text("prepared\n")
+    os.replace(ready_tmp, ready_path)
+    if not wait_for_c23_go(args):
+        evidence.update({"initial_capture": "ok", "initial_markers_match_fixture": True,
+                         "initial_lease": "answered_locally", "failure": "gate_go_missing_or_invalid"})
+        write_c23_evidence(args, evidence)
+        return 4
+
+    deadline = time.monotonic() + args.timeout
+    screen_info = c23_read_until_ready(consumer, "screen_info", deadline)
+    if screen_info.get("outcome") != "ok":
+        evidence.update({"failure": "replacement_not_ready",
+                         "post_restart_screen_info": screen_info.get("outcome")})
+        write_c23_evidence(args, evidence)
+        return 4
+
+    old_release = consumer.call("release_input_lease")
+    old_release_code = (old_release.get("error") or {}).get("code")
+    old_lease_invalidated = (old_release.get("outcome") == "not_dispatched"
+                             and old_release_code == "lease_not_held")
+    if old_lease_invalidated:
+        # The device has affirmatively reported that the prior grant is gone.
+        consumer.lease_held = False
+
+    fresh_capture = c23_read_until_ready(consumer, "capture", deadline)
+    fresh_markers_match = False
+    fresh_capture_id = None
+    if fresh_capture.get("outcome") == "ok" and "_png" in fresh_capture:
+        fresh_markers_match = markers_match(markers(fresh_capture.pop("_png"), state), state)
+        fresh_capture_id = (fresh_capture.get("result") or {}).get("capture")
+
+    new_lease = None
+    stale_capture = None
+    new_release = None
+    new_lease_changed = False
+    new_lease_result = {}
+    if screen_info.get("outcome") == "ok" and fresh_markers_match and fresh_capture_id is not None:
+        new_lease = consumer.call("acquire_input_lease")
+        new_lease_result = new_lease.get("result") or {}
+        new_lease_id = new_lease_result.get("lease")
+        new_lease_changed = (new_lease.get("outcome") == "answered_locally"
+                             and new_lease_result.get("held") is True
+                             and new_lease_id is not None and new_lease_id != old_lease_id)
+        if new_lease_changed:
+            # This request is an explicit negative control. The export must
+            # reject the pre-restart capture before dispatching any input.
+            # Coordinates are deliberately outside the fixture even if a
+            # broken supervisor retained the old capture identity.
+            stale_capture = consumer.call("click", {
+                "capture": old_capture_id,
+                "x": old_markers["png_width"], "y": old_markers["png_height"],
+            })
+            new_release = consumer.call("release_input_lease")
+
+    input_calls = [call for call in consumer.log if call.get("operation") in {
+        "click", "double_click", "move", "drag", "scroll", "type_text", "press_key", "hotkey",
+        "mouse_down", "mouse_up", "key_down", "key_up",
+    }]
+    input_not_dispatched = all(call.get("outcome") == "not_dispatched" for call in input_calls)
+    evidence.update({
+        "initial_capture": "ok",
+        "initial_markers_match_fixture": old_markers_match,
+        "initial_lease": "answered_locally",
+        "old_lease_release": old_release.get("outcome"),
+        "old_lease_release_code": old_release_code,
+        "old_lease_invalidated": old_lease_invalidated,
+        "post_restart_screen_info": screen_info.get("outcome"),
+        "fresh_capture": fresh_capture.get("outcome"),
+        "fresh_markers_match_fixture": fresh_markers_match,
+        "fresh_capture_changed": fresh_capture_id is not None and fresh_capture_id != old_capture_id,
+        "new_lease": None if new_lease is None else new_lease.get("outcome"),
+        "new_lease_changed": new_lease_changed,
+        "initial_input_warning": prior_input_warning(old_lease_result),
+        "replacement_input_warning": prior_input_warning(new_lease_result),
+        "old_capture_refusal": None if stale_capture is None else stale_capture.get("outcome"),
+        "old_capture_refusal_code": None if stale_capture is None else (stale_capture.get("error") or {}).get("code"),
+        "old_capture_invalidated": (stale_capture is not None
+                                     and stale_capture.get("outcome") == "not_dispatched"
+                                     and (stale_capture.get("error") or {}).get("code") == "capture_unknown"),
+        "new_lease_release": None if new_release is None else new_release.get("outcome"),
+        "input_calls_not_dispatched": input_not_dispatched,
+        "calls": consumer.log,
+    })
+    evidence["ok"] = (
+        evidence["old_lease_invalidated"]
+        and evidence["post_restart_screen_info"] == "ok"
+        and evidence["fresh_capture"] == "ok"
+        and evidence["fresh_markers_match_fixture"]
+        and evidence["fresh_capture_changed"]
+        and evidence["new_lease_changed"]
+        and evidence["initial_input_warning"]
+        and evidence["replacement_input_warning"]
+        and evidence["old_capture_invalidated"]
+        and evidence["new_lease_release"] == "answered_locally"
+        and evidence["input_calls_not_dispatched"]
+    )
+    write_c23_evidence(args, evidence)
+    return 0 if evidence["ok"] else 4
+
+
+def c23_recovery_verdict(consumer_evidence, guest_evidence):
+    """Combine relay-visible recovery evidence with wrapper/session witnesses."""
+    address = guest_evidence.get("new_address")
+    address_match = re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})", address) if isinstance(address, str) else None
+    address_is_loopback = address_match is not None and 1 <= int(address_match.group(1)) <= 65535
+    exit_status = guest_evidence.get("old_child_exit_status")
+    checks = {
+        "consumer_protocol_passed": consumer_evidence.get("ok") is True,
+        "both_grants_warn_of_prior_input": (consumer_evidence.get("initial_input_warning") is True
+                                            and consumer_evidence.get("replacement_input_warning") is True),
+        "prior_grant_invalidated": consumer_evidence.get("old_lease_invalidated") is True,
+        "prior_capture_invalidated": consumer_evidence.get("old_capture_invalidated") is True,
+        "new_lease_acquired_and_released": (consumer_evidence.get("new_lease_changed") is True
+                                             and consumer_evidence.get("new_lease_release") == "answered_locally"),
+        "no_input_dispatched": consumer_evidence.get("input_calls_not_dispatched") is True,
+        "old_child_exit_reaped": (guest_evidence.get("retirement_marker_matches") is True
+                                   and type(exit_status) is int and 0 <= exit_status <= 255),
+        "nonce_scoped": guest_evidence.get("nonce_scoped") is True,
+        "backend_generation_replaced": (
+            isinstance(guest_evidence.get("old_generation"), str)
+            and re.fullmatch(r"[0-9a-f]{32}", guest_evidence["old_generation"]) is not None
+            and isinstance(guest_evidence.get("new_generation"), str)
+            and re.fullmatch(r"[0-9a-f]{32}", guest_evidence["new_generation"]) is not None
+            and guest_evidence["old_generation"] != guest_evidence["new_generation"]
+        ),
+        "backend_address_replaced": (
+            isinstance(guest_evidence.get("old_address"), str)
+            and isinstance(guest_evidence.get("new_address"), str)
+            and guest_evidence["old_address"] != guest_evidence["new_address"]
+        ),
+        "old_endpoint_closed": guest_evidence.get("old_endpoint_closed") is True,
+        "replacement_endpoint_loopback": address_is_loopback,
+        "same_device_process": guest_evidence.get("same_device_process") is True,
+        "authenticated_fresh_capture": (
+            consumer_evidence.get("post_restart_screen_info") == "ok"
+            and consumer_evidence.get("fresh_capture") == "ok"
+            and consumer_evidence.get("fresh_markers_match_fixture") is True
+            and consumer_evidence.get("fresh_capture_changed") is True
+        ),
+    }
+    return {"ok": all(checks.values()), "checks": checks,
+            "old_generation": guest_evidence.get("old_generation"),
+            "new_generation": guest_evidence.get("new_generation"),
+            "old_address": guest_evidence.get("old_address"),
+            "new_address": guest_evidence.get("new_address"),
+            "old_child_exit_status": guest_evidence.get("old_child_exit_status"),
+            "same_device_process": guest_evidence.get("same_device_process") is True}
+
+
+def cmd_c23_verdict(args):
+    with open(args.consumer) as handle:
+        consumer_evidence = json.load(handle)
+    with open(args.guest) as handle:
+        guest_evidence = json.load(handle)
+    verdict = c23_recovery_verdict(consumer_evidence, guest_evidence)
+    with open(args.out, "w") as handle:
+        json.dump(verdict, handle, indent=2, sort_keys=True)
+    print("m5-c23 recovery verdict: " + json.dumps(verdict, sort_keys=True))
+    return 0 if verdict["ok"] else 1
+
+
+def check_controllers(args, lease, evidence):
+    """Run only after recognizing the fixture and acquiring the first lease."""
+    competitor, ungranted = args.controller_tokens
+
+    def h2_status(caller):
+        call = caller.log[-1]
+        return call["http_status"] if call["curl_exit"] == 0 and call["http_version"] == "2" else None
+
+    def check_competitor(_, other):
+        info = other.call("screen_info")
+        evidence["peer_can_read"] = (info.get("outcome") == "ok" and h2_status(other) == "200")
+        if not evidence["peer_can_read"]:
+            return 4
+        for operation, params in (("acquire_input_lease", {}), ("press_key", {"key": "a"})):
+            reply = other.call(operation, params)
+            denied = (h2_status(other) == "200" and reply.get("outcome") == "not_dispatched"
+                      and (reply.get("error") or {}).get("code") == "lease_held_by_another_session"
+                      and "result" not in reply)
+            evidence["peer_" + operation + "_denied"] = denied
+            if not denied:
+                return 4
+        return 0
+
+    def check_ungranted(_, outsider):
+        evidence["ungranted_identity_confirmed"] = outsider.authenticated_without_devices()
+        if not evidence["ungranted_identity_confirmed"]:
+            return 4
+        for operation, params in (("capture", {}), ("press_key", {"key": "a"})):
+            reply = outsider.call(operation, params)
+            # A malformed token, a network failure or a device refusal cannot
+            # establish that the authenticated caller lacked a catalog grant.
+            status = h2_status(outsider)
+            denied = ((status, reply.get("code")) in {
+                ("404", "DEVICE_NOT_FOUND"), ("404", "SERVICE_NOT_FOUND"), ("403", "FORBIDDEN"),
+            } and reply.get("execution") == "not_dispatched"
+                      and "result" not in reply and "_png" not in reply)
+            evidence["ungranted_" + operation + "_denied"] = denied
+            evidence["ungranted_" + operation + "_status"] = status
+            if not denied:
+                return 4
+        return 0
+
+    evidence["holder_warned"] = (lease.get("held") is True and prior_input_warning(lease))
+    if not evidence["holder_warned"]:
+        return False
+    for token_file, check in ((competitor, check_competitor), (ungranted, check_ungranted)):
+        # Each temporary caller gets the same signal-safe header cleanup and
+        # release-on-error path. Do not copy its raw calls into public evidence.
+        other = argparse.Namespace(**vars(args))
+        other.token_file, other.out = token_file, None
+        if cmd_consumer_flow(other, check) != 0:
+            return False
+    return True
+
 
 def consumer_flow(args, consumer) -> int:
     with open(args.state) as handle:
@@ -382,6 +704,13 @@ def consumer_flow(args, consumer) -> int:
     lease = consumer.call("acquire_input_lease")
     if lease.get("outcome") != "answered_locally":
         return 4
+    if getattr(args, "controller_tokens", None):
+        controllers = {}
+        controllers["ok"] = check_controllers(args, lease.get("result") or {}, controllers)
+        with open(os.path.join(out, "controllers.json"), "w") as handle:
+            json.dump(controllers, handle, indent=2, sort_keys=True)
+        if not controllers["ok"]:
+            return 4
     entry, button = state["entry"], state["button"]
     focus = consumer.call("click", {"capture": identity,
                                     "x": entry["x"] + entry["width"] // 2,
@@ -468,7 +797,21 @@ def main() -> int:
     for name in ("--consumer-port", "--device", "--service", "--ca", "--token-file", "--state", "--out", "--text"):
         p.add_argument(name, required=True)
     p.add_argument("--reset-entry", action="store_true")
+    p.add_argument("--controller-tokens", nargs=2, metavar=("PEER_FILE", "UNGRANTED_FILE"))
     p.set_defaults(fn=cmd_consumer)
+    p = sub.add_parser("m5-c23-recovery")
+    for name in ("--consumer-port", "--device", "--service", "--ca", "--token-file", "--state", "--out"):
+        p.add_argument(name, required=True)
+    p.add_argument("--nonce", required=True)
+    p.add_argument("--ready-file", required=True)
+    p.add_argument("--go-file", required=True)
+    p.add_argument("--timeout", type=float, default=90)
+    p.set_defaults(fn=cmd_c23_recovery)
+    p = sub.add_parser("m5-c23-verdict")
+    p.add_argument("--consumer", required=True)
+    p.add_argument("--guest", required=True)
+    p.add_argument("--out", required=True)
+    p.set_defaults(fn=cmd_c23_verdict)
     args = parser.parse_args()
     return args.fn(args)
 

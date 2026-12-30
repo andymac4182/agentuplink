@@ -47,3 +47,24 @@ theorem a_trace_never_opens_and_freezes_together (events : List Event) (initial 
   cases events.foldl step initial <;> rfl
 
 end ExitAdmission
+
+namespace CursorReport
+
+def validCounts (total limit reported omitted entries : Nat) : Prop :=
+  reported = min total limit ∧ omitted = total - min total limit ∧ entries = reported
+
+theorem counts_are_exact (total limit reported omitted entries : Nat) :
+    validCounts total limit reported omitted entries ↔
+      entries = reported ∧ reported ≤ limit ∧ (omitted = 0 ∨ reported = limit) ∧
+      reported + omitted = total := by
+  unfold validCounts
+  omega
+
+def confirmed (fence : Option Nat) (accepted : Bool) : Option Nat :=
+  if accepted then fence else none
+
+theorem exact_ack (fence : Option Nat) (accepted : Bool) (cursor : Nat) :
+    confirmed fence accepted = some cursor ↔ accepted = true ∧ fence = some cursor := by
+  cases accepted <;> simp [confirmed]
+
+end CursorReport

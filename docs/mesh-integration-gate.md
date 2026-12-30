@@ -248,6 +248,31 @@ The controls use synthetic records and temporary repositories. A real
 decision still requires all 43 results from the same candidate, the named
 previous peer and the live fixtures above.
 
+## Local decision at `855c7bd2b`
+
+The [integration result](evidence/mesh/integration-855c7bd2b.json) passed
+at 2026-12-31T00:37:44+10:00 on macOS arm64 with Rust 1.100.1. The
+[performance decision](evidence/mesh/performance-855c7bd2b/README.md)
+blocked promotion of the same candidate. Both decisions were supplied
+together to the [candidate dry run](mesh-candidate-release.md#failed-performance-check-at-855c7bd2b).
+
+The `peer-compat-fixture` profile exercised 25 wire cases against
+`33feac3dd` and the candidate, seven supervised scenarios and 30 named
+tests across eleven Cargo cases. All 43 cases and ten coverage groups
+passed. The gate rejected both an incompatible peer and a missing result.
+
+The rolling run used one candidate relay, two previous relays and one
+disposable Redis. Six exits answered 89 calls. Owners recorded ten admitted
+service calls and zero denied calls. All three relays returned to the
+previous build and its default catalog path. The three relay children,
+authority and Redis were reaped. Both directional fault fixtures reported
+zero active workers and zero buffered bytes after cleanup.
+
+The linked summary preserves the full commit IDs, per-case results and
+digests of the private raw records and rolling report. It omits captured
+process output and machine-local paths. A changed candidate needs its own
+raw evidence.
+
 ## Local decision at `90ab47180`
 
 All 43 required rows passed on macOS arm64 with Rust 1.100.1 at

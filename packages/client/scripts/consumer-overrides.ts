@@ -1,7 +1,7 @@
 /**
  * C252: exercise npm's actual consumer resolver with a packed local client.
  * This explicit gate needs registry access; offline unit/peer tests do not.
- * No package scripts execute and neither consumer installs node_modules.
+ * No package scripts execute and no consumer installs node_modules.
  */
 import { strict as assert } from 'node:assert';
 import { execFileSync } from 'node:child_process';
@@ -43,6 +43,9 @@ try {
   const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
   assert.deepEqual(manifest.overrides['just-bash'], { minimatch: '11.0.25' });
   assert.equal(manifest.peerDependencies['just-bash'], '3.6.4');
+  assert.equal(manifest.peerDependencies['bash-tool'], '1.3.19');
+  assert.equal(manifest.peerDependencies.zod, '4.6.7');
+  assert.deepEqual(manifest.overrides['bash-tool@1.3.19'], { zod: '4.6.7' });
   const packed: { filename: string }[] = JSON.parse(command([
     'pack', '--ignore-scripts', '--json', '--pack-destination', work,
   ], source));
@@ -51,37 +54,60 @@ try {
   assert.ok(item);
   const archive = resolve(work, item.filename);
   assert.equal(archive, join(work, 'agent-tunnel-client-0.0.0.tgz'));
-  const observations = [];
-  for (const rootOverride of [false, true]) {
-    const consumer = join(work, rootOverride ? 'with-root-override' : 'without-root-override');
+  function resolveConsumer(rootOverride: boolean, legacy: boolean) {
+    const peers = manifest.peerDependencies;
+    const name = ['consumer', legacy ? 'legacy' : 'current', rootOverride ? 'fixed' : 'control'].join('-');
+    const consumer = join(work, name);
     mkdirSync(consumer);
     writeFileSync(join(consumer, 'package.json'), JSON.stringify({
-      name: rootOverride ? 'consumer-fixed' : 'consumer-negative-control',
-      version: '0.0.0', private: true,
+      name, version: '0.0.0', private: true,
       dependencies: {
         '@agent-tunnel/client': `file:${archive}`,
-        'just-bash': legacyJustBash,
+        'just-bash': legacy ? legacyJustBash : peers['just-bash'],
+        'bash-tool': peers['bash-tool'],
+        zod: peers.zod,
+        ...(!legacy ? { ai: peers.ai } : {}),
       },
-      ...(rootOverride ? { overrides: { 'just-bash': { minimatch: '11.0.25' } } } : {}),
+      ...(rootOverride ? { overrides: {
+        'just-bash': manifest.overrides['just-bash'],
+        'bash-tool@1.3.19': manifest.overrides['bash-tool@1.3.19'],
+      } } : {}),
     }, null, 2) + '\n');
     command([
-      'install', '--package-lock-only', '--ignore-scripts', '--legacy-peer-deps', '--no-audit', '--no-fund',
+      'install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund',
+      ...(legacy ? ['--legacy-peer-deps'] : ['--no-legacy-peer-deps']),
     ], consumer);
     const lockPath = join(consumer, 'package-lock.json');
     const lock: Lock = JSON.parse(readFileSync(lockPath, 'utf8'));
-    assert.equal(lock.packages['node_modules/just-bash']?.version, legacyJustBash);
+    const packages = lock.packages;
+    assert.equal(packages['node_modules/just-bash']?.version, legacy ? legacyJustBash : peers['just-bash']);
+    if (!legacy) assert.equal(packages['node_modules/ai']?.version, peers.ai);
+    assert.equal(packages['node_modules/bash-tool']?.version, peers['bash-tool']);
+    assert.equal(packages['node_modules/zod']?.version, peers.zod);
+    const nested = packages['node_modules/bash-tool/node_modules/zod'];
+    if (rootOverride) assert.equal(nested, undefined);
+    else assert.match(nested?.version ?? '', /^3\./u, 'a direct Zod pin alone must expose the nested 3.x control');
+    return { packages, bashToolZod: nested?.version ?? peers.zod, lockSha256: digest(lockPath) };
+  }
+
+  const observations = [];
+  const currentPeers = [];
+  for (const rootOverride of [false, true]) {
+    const lock = resolveConsumer(rootOverride, true);
     const matcher = lock.packages['node_modules/just-bash/node_modules/minimatch']
       ?? lock.packages['node_modules/minimatch'];
     assert.ok(matcher?.version);
     if (rootOverride) assert.equal(matcher.version, '11.0.25');
     else assert.match(matcher.version, /^10\./u, 'the packaged override must not masquerade as consumer protection');
     observations.push({
-      rootOverride, matcher: matcher.version, lockSha256: digest(lockPath),
+      rootOverride, matcher: matcher.version, bashToolZod: lock.bashToolZod, lockSha256: lock.lockSha256,
     });
+    const { bashToolZod, lockSha256 } = resolveConsumer(rootOverride, false);
+    currentPeers.push({ rootOverride, bashToolZod, lockSha256 });
   }
   process.stdout.write(JSON.stringify({
     gate: 'consumer-root-overrides', passed: true,
-    archiveSha256: digest(archive), observations,
+    archiveSha256: digest(archive), observations, currentPeers,
     ...(keep ? { artifacts: work } : {}),
   }) + '\n');
 } finally {

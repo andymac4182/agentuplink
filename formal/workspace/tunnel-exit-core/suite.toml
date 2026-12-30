@@ -2,7 +2,11 @@ theorems = [
     "ExitAdmission.step_refinement",
     "ExitAdmission.trace_refinement",
     "ExitAdmission.a_trace_never_opens_and_freezes_together",
+    "CursorReport.counts_are_exact",
+    "CursorReport.exact_ack",
 ]
 
 [harnesses]
 admission_transitions_refine_writer_and_open_flags = 3
+reported_prefix_is_bounded_and_wire_counts_are_exact = 4
+reported_drain_requires_exact_fence_and_accepted_proof = 4

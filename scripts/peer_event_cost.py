@@ -207,6 +207,8 @@ def run_schedule(schedule, hashes):
                 row["last_reported_ready"] = int(progress[-1])
         else:
             row = json.loads(sample.stdout)
+            if row.get("binary") != str(binary):
+                raise ValueError("unexpected peer capacity binary")
             append_counts(row, sample.stderr)
             setup, = re.findall(r"^cost idle links=20000 setup_s=(\d+(?:\.\d+)?)$", sample.stderr, re.M)
             row["setup_seconds"] = float(setup)

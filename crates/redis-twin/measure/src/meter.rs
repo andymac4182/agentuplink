@@ -1,6 +1,9 @@
 //! The instrumented and uninstrumented builds are different executables.
 use std::time::Instant;
 
+#[path = "budget_policy.rs"]
+mod budget_policy;
+
 #[cfg(not(feature = "cpu"))]
 mod heap {
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -32,6 +35,9 @@ mod heap {
         PEAK.store(live, Ordering::Relaxed);
     }
 
+    #[cfg(not(feature = "peak-allocation"))]
+    fn observe_peak(_: u64) {}
+
     #[cfg(feature = "peak-allocation")]
     fn observe_peak(live: u64) {
         let mut peak = PEAK.load(Ordering::Relaxed);
@@ -48,7 +54,6 @@ mod heap {
             ALLOC.fetch_add(1, Ordering::Relaxed);
             REQUESTED.fetch_add(size as u64, Ordering::Relaxed);
             let live = LIVE.fetch_add(size as u64, Ordering::Relaxed) + size as u64;
-            #[cfg(feature = "peak-allocation")]
             observe_peak(live);
         }
         ptr
@@ -83,7 +88,6 @@ mod heap {
                     LIVE.fetch_sub((old.size() - size) as u64, Ordering::Relaxed)
                         - (old.size() - size) as u64
                 };
-                #[cfg(feature = "peak-allocation")]
                 observe_peak(new_live);
             }
             p
@@ -194,6 +198,12 @@ impl Sample {
         self.values[2]
     }
 
+    // Grouped CSV windows sum positive growth. A later free in a different
+    // window must not cancel an earlier retained allocation.
+    fn positive_live_bytes(&self) -> u64 {
+        self.values[3]
+    }
+
     pub fn net_live_bytes(&self) -> i128 {
         self.net_live
     }
@@ -223,9 +233,9 @@ impl Sample {
             for (v, delta) in total.values.iter_mut().zip(sample.values) {
                 *v += delta;
             }
-            total.net_live += sample.net_live;
-            total.peak_extra_live = total.peak_extra_live.max(sample.peak_extra_live);
-            total.ns += sample.ns;
+            total.net_live += sample.net_live_bytes();
+            total.peak_extra_live = total.peak_extra_live.max(sample.peak_extra_live_bytes());
+            total.ns += sample.elapsed_ns();
         }
         total
     }
@@ -259,7 +269,6 @@ pub struct Report {
 }
 
 pub const CPU: bool = cfg!(feature = "cpu");
-pub const PEAK: bool = cfg!(feature = "peak-allocation");
 pub const REPEATS: usize = if CPU { 5 } else { 3 };
 
 impl Report {
@@ -314,52 +323,54 @@ impl Report {
         };
         let mut fields: [String; 5] = std::array::from_fn(|_| String::new());
         let mut verdict = if limit.is_some() { "pass" } else { "reference" };
-        for (j, name) in [
-            "alloc_op",
-            "realloc_op",
-            "bytes_op",
-            "live_bytes_op",
-            "instructions_op",
-        ]
-        .iter()
-        .enumerate()
-        {
+        type Column = (&'static str, fn(&Sample) -> u64);
+        const COLUMNS: [Column; 5] = [
+            ("alloc_op", Sample::allocations),
+            ("realloc_op", Sample::reallocations),
+            ("bytes_op", Sample::requested_bytes),
+            ("live_bytes_op", Sample::positive_live_bytes),
+            ("instructions_op", Sample::instructions),
+        ];
+        for (j, (name, read)) in COLUMNS.into_iter().enumerate() {
             if CPU != (j == 4) {
                 continue;
             }
-            let mut totals = samples.each_ref().map(|s| s.values[j]);
+            let mut totals = samples.each_ref().map(read);
             totals.sort_unstable();
-            let median_total = totals[N / 2];
-            fields[j] = format!("{:.6}", median_total as f64 / count as f64);
             if let Some(Limit(a, r, b, l, i)) = limit {
                 let budget = [a, r, b, l, i][j];
-                // The CSV stays comparable across runs. A zero heap limit,
-                // even on one field of a mixed rule, applies to every repeat.
-                let strict = !CPU && budget == 0;
-                let checked = if strict { totals[N - 1] } else { median_total };
-                if u128::from(checked) > u128::from(budget) * (count / units) as u128 {
+                let decision =
+                    budget_policy::check_sorted_totals(totals, budget, count, units, CPU);
+                fields[j] = format!("{:.6}", decision.median_total as f64 / count as f64);
+                if decision.exceeded {
                     self.failures += 1;
                     verdict = "fail";
-                    let detail = if strict {
-                        let repeat =
-                            samples.iter().position(|s| s.values[j] == checked).unwrap() + 1;
+                    let detail = if decision.strict_zero {
+                        let repeat = samples
+                            .iter()
+                            .position(|s| read(s) == decision.checked_total)
+                            .unwrap()
+                            + 1;
                         format!(
-                            " (repeat {repeat}/{N}, total={checked}, median={})",
-                            fields[j]
+                            " (repeat {repeat}/{N}, total={}, median={})",
+                            decision.checked_total, fields[j]
                         )
                     } else {
                         String::new()
                     };
                     eprintln!(
                         "OVER BUDGET {driver}/{case}/{size} {name}={:.6} > {:.6} per {unit}{detail}",
-                        checked as f64 / count as f64,
+                        decision.checked_total as f64 / count as f64,
                         budget as f64 / units as f64
                     );
                 }
+            } else {
+                let median_total = totals[N / 2];
+                fields[j] = format!("{:.6}", median_total as f64 / count as f64);
             }
         }
         let mode = if CPU { "cpu" } else { "alloc" };
-        let ns = median(|s| s.ns) as f64 / count as f64;
+        let ns = median(Sample::elapsed_ns) as f64 / count as f64;
         println!(
             "{driver},{mode},{case},{size},{unit},{count},{N},{},{ns:.3},{verdict}",
             fields.join(",")

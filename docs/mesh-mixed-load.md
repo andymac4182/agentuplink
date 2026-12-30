@@ -1,5 +1,83 @@
 # Small RPCs beside bulk relay traffic
 
+## Eight-stream holdout
+
+The split pool missed **1 of 32 latency limits** and
+**8 of 48 throughput floors**. Every pair must pass.
+All 48 mixed windows made progress on both classes. The 112 holdout
+windows verified 396,942 RPCs and 1,073,232 bulk operations without
+errors, timeouts or refusals. Each window used one connection. The highest
+reported class queue depth was 7 and the largest class charge was
+274,224 bytes. The [full report](evidence/mesh-mixed/eight-855c7bd2b.report.json)
+includes per-class queue delays, process memory, verified byte counts
+and the individual misses.
+
+Each row shows the median of four window p99 values or useful rates.
+The shared pool at `0d360c80f` is on the left and the split pool at
+`855c7bd2b` is on the right. A dash means the workload omitted that
+class. Counts compare each pair against its own limit before any
+aggregation. Lower p99 and higher useful throughput are better.
+
+| Carrier | Workload | RPC p99 (ms) | Useful bulk (MiB/s) | p99 / rate misses |
+| --- | --- | ---: | ---: | ---: |
+| H2 | `rpc-only` | 0.57 / 0.55 | — | 0 / 0 |
+| H2 | `bulk-up` | — | 124.98 / 120.31 | 0 / 0 |
+| H2 | `bulk-down` | — | 127.57 / 129.02 | 0 / 0 |
+| H2 | `bulk-down-paused` | — | 8.36 / 7.58 | 0 / 4 |
+| H2 | `mixed-up` | 8.18 / 4.67 | 107.20 / 106.99 | 0 / 0 |
+| H2 | `mixed-down` | 3.98 / 4.87 | 120.92 / 111.33 | 1 / 0 |
+| H2 | `mixed-down-paused` | 33.49 / 31.16 | 7.56 / 7.58 | 0 / 0 |
+| H3 | `rpc-only` | 0.85 / 0.99 | — | 0 / 0 |
+| H3 | `bulk-up` | — | 43.08 / 44.24 | 0 / 0 |
+| H3 | `bulk-down` | — | 51.43 / 49.42 | 0 / 0 |
+| H3 | `bulk-down-paused` | — | 8.81 / 7.75 | 0 / 4 |
+| H3 | `mixed-up` | 8.42 / 7.56 | 45.99 / 45.58 | 0 / 0 |
+| H3 | `mixed-down` | 7.46 / 7.43 | 51.30 / 50.86 | 0 / 0 |
+| H3 | `mixed-down-paused` | 1.52 / 1.53 | 8.39 / 8.39 | 0 / 0 |
+
+All eight throughput misses came from paused bulk-only downloads. In
+that control no RPC can use the reserved slot. Seven of eight available
+slots is 87.5% of the original stream count, below the 95% HTTP/2 and
+90% HTTP/3 throughput floors. The measured ratios ranged from 0.843
+to 0.915. In mixed uploads median RPC p99 fell on both carriers, but
+the second HTTP/2 mixed download took 9.115 ms against a 6.454 ms limit.
+
+These are two different source revisions. The change in pool policy
+is one of several differences. Another build used the host during part
+of the holdout. Keep isolation opt-in and repeat at a single revision
+on an idle host before attributing the differences to the pool policy.
+The [release decision](evidence/mesh/performance-855c7bd2b/README.md)
+continues to use its own limits.
+
+### Repeat the comparison
+
+Both unoptimized `mesh_bench` builds used Rust 1.100.1 on a ten-core
+M1 Pro over loopback. The [published records](evidence/mesh-mixed/eight-855c7bd2b.trials.jsonl.gz)
+include all 112 calibration windows and all 112 subsequent holdout
+windows. The [policy](evidence/mesh-mixed/eight-855c7bd2b.limits.json) came
+from the unpartitioned calibration windows and was fixed before the
+holdout. Its SHA-256 is `7cfc3d7f03bdda109e9770cf17024572fd0bdb16b225625a7b66af258fa3ad06`.
+
+Run the public replay from the repository root. It checks the paired
+records and regenerates the calibration limits, byte totals, summaries,
+threshold failures and per-profile decisions. Validating each raw
+latency sample separately requires the original local inputs.
+
+```sh
+python3 -I -B scripts/test_mesh_mixed_report.py PublishedMixedLoadTests
+```
+
+For a fresh measurement use the [six-stream procedure](#reproduce-the-six-stream-run)
+with each revision's dev build of the same example and these
+settings. Change the two revision and executable arguments separately.
+Use a fresh calibration and reserve the second run for the holdout.
+
+```sh
+--streams 8 --rpc-slots 1 --bulk-slots 7 --workers 2 \
+--call-c 1 --call-in 256 --call-out 1024 --bulk-k 8 --bulk-bytes 32768 \
+--pause-ms 25 --warm-ms 750 --duration-s 6 --min-samples 100 --rounds 4 --seed 741
+```
+
 ## Eight streams under contention
 
 Reserving a stream for short calls kept them moving in all four heavy

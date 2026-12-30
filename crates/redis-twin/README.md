@@ -1,6 +1,9 @@
 # redis-twin
 
-An experimental RESP2 transport for one already-connected asynchronous byte stream. This workspace member is independent of the production catalog. The caller opens, configures and replaces connections. There is no background retry.
+An experimental RESP2 transport for one already-connected asynchronous byte
+stream. This standalone package is outside the root workspace and is not used
+by production code. The caller opens, configures and replaces connections.
+There is no background retry.
 
 ## Pick a connection model
 
@@ -67,10 +70,14 @@ The driver owns all connection state. Shared bookkeeping uses atomic operations,
 
 ## Verification
 
-Run from the workspace root with the same `CARGO_TARGET_DIR` for all commands.
+Run from the repository root. Name the standalone manifest explicitly.
+The root workspace builds the maintained Redis transport. The combined
+[Linux trial](../../docs/testing.md#redis-contract-fixture-review) uses one
+private target for both clients.
 
 ```sh
-cargo test --locked -p redis-twin
+cargo test --locked --manifest-path crates/redis-twin/Cargo.toml
+cargo test --locked --manifest-path crates/redis-twin/Cargo.toml --test redis
 cargo run --locked --manifest-path tests/redis-transport-contract/Cargo.toml
 cargo run --locked --manifest-path tests/redis-transport-contract/Cargo.toml --features transport
 cargo test --release --locked --manifest-path crates/redis-twin/measure/Cargo.toml

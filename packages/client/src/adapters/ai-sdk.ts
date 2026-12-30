@@ -436,3 +436,20 @@ export {
   type FilesystemToolsOptions,
   type ToolFailure,
 } from './ai-sdk-tools.ts';
+
+export {
+  createFilesSdkAiTools,
+  DEFAULT_FILES_SDK_DOWNLOAD_BYTES,
+  type FilesSdkAiFactories,
+  type FilesSdkAiTools,
+  type FilesSdkAiToolsOptions,
+} from './files-sdk-ai-tools.ts';
+
+export {
+  BashToolExecutionError,
+  createTunnelBashTool,
+  type BashToolResult,
+  type TunnelBashTool,
+  type TunnelBashTools,
+  type TunnelBashToolOptions,
+} from './bash-tool.ts';

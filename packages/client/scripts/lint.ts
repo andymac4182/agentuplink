@@ -19,7 +19,15 @@ import { join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
-const FRAMEWORKS = ['files-sdk', '@mastra/core', 'just-bash', 'ai', '@ai-sdk/provider', '@ai-sdk/provider-utils'];
+const FRAMEWORKS = [
+  'files-sdk',
+  '@mastra/core',
+  'just-bash',
+  'bash-tool',
+  'ai',
+  '@ai-sdk/provider',
+  '@ai-sdk/provider-utils',
+];
 
 interface Finding {
   where: string;
@@ -156,6 +164,7 @@ const manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')) as
   dependencies?: Record<string, string>;
   devDependencies?: Record<string, string>;
   peerDependencies?: Record<string, string>;
+  peerDependenciesMeta?: Record<string, { optional?: boolean }>;
 };
 scanned.set('package-manifest', 1);
 if (Object.keys(manifest.dependencies ?? {}).length !== 0) {
@@ -172,6 +181,9 @@ for (const block of ['devDependencies', 'peerDependencies'] as const) {
 for (const [name, version] of Object.entries(manifest.peerDependencies ?? {})) {
   if (manifest.devDependencies?.[name] !== version) {
     findings.push({ where: `package.json peerDependencies.${name}`, rule: 'peer-equals-dev-pin' });
+  }
+  if (manifest.peerDependenciesMeta?.[name]?.optional !== true) {
+    findings.push({ where: `package.json peerDependenciesMeta.${name}`, rule: 'framework-peer-optional' });
   }
 }
 const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8')) as {

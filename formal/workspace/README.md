@@ -1,6 +1,9 @@
 # Workspace formal verification
 
-The inventory reads workspace package manifests. For each checked crate,
+The inventory reads first-party Cargo manifests, including excluded packages
+and nested workspaces. Each package needs a workspace suite, a
+[standalone suite](../standalone/README.md) or the dedicated catalog suite.
+For each checked crate,
 the suite lists its precise theorem and harness inventory and documents
 which implementation is compiled, what gets modeled and what remains open.
 
@@ -12,19 +15,19 @@ python3 -I -B formal/workspace/verify.py --inventory --require-all
 
 Use Python 3.11 or later and the [pinned installer](../redis/catalog/README.md#combined-verification-after-a-solver-slot-is-reserved)
 for the solver directory. Pass `--crate NAME` to rerun an individual
-workspace suite. On a contended host, `--timeout-multiplier 6` gives
+workspace or standalone suite. On a contended host, `--timeout-multiplier 6` gives
 Lean and Kani six times their normal wall-clock allowance. It scales
 the existing per-suite limits without changing the theorem list, Kani
 checks, unwind bounds or cover requirements. The default is 1.
 
 The [catalog suite](../redis/catalog/README.md) has its own
-runner and source audit. The standard workspace run checks the workspace
-suites. CI runs both catalog phases with `--negative`. After the Rust and
+runner and source audit. The standard run checks the workspace and
+standalone suites. CI runs both catalog phases with `--negative`. After the Rust and
 Lean comparison, Kani first verifies the original source. It then checks
 each of the 20 deliberate changes in a private copy. Each one must fail
 at its designated assertion. A build failure or timeout cannot satisfy a
 control. Both phases use the same pinned solvers. The strict inventory
-command fails while any workspace crate is pending.
+command fails while any first-party crate is pending.
 
 `Proof.lean` describes a specification and proves named properties under
 Lean's standard axioms. The runner rejects additional axioms, including
@@ -48,6 +51,7 @@ exceptions and counterexample checks. Run the workspace controls without
 installing either solver.
 
 ```sh
+python3 -I -B formal/workspace/test_inventory.py
 python3 -I -B formal/workspace/test_reports.py
 ```
 
@@ -55,6 +59,47 @@ A suite is scoped to the properties it names. Add properties for code with
 other obligations and retain integration tests for scheduling, network I/O,
 persistence, and external APIs. [The task tracker](../../docs/tasks.md#crate-factoring)
 records the rollout.
+
+## Workspace and standalone verification at `a03646789`
+
+All 63 first-party packages have a Lean suite and Kani harnesses.
+The [local arm64 results](../../docs/evidence/mesh/package-proofs-a03646789.json)
+list the counts per package. Rust feature graphs remain independent.
+The inventory and the [standalone lint check](../standalone/README.md#checking-standalone-packages)
+use the same [manifest discovery](../../scripts/rust_packages.py).
+
+| Scope | Packages | Named Lean theorems | Kani harnesses | Reached cover sites |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary workspace suites | 53 | 315 | 151 | 561 |
+| Separate Redis catalog suite | 1 | 23 | 15 | 43 |
+| Standalone suites | 9 | 44 | 16 | 61 |
+| Total | 63 | 382 | 182 | 665 |
+
+On macOS, Lean 4.22.0 and Kani 0.69.0 verified the 62 ordinary and
+standalone suites with `--require-all --timeout-multiplier 10`.
+The [catalog runner](../redis/catalog/README.md) ran separately at
+`39c5319da`. The catalog sources and suite match `a03646789`. It passed
+16 Rust comparisons and 60 report fixtures. The controls detected all
+11 Lean and 20 Kani mutations. These results cover each suite's stated
+properties and input bounds. The [Linux fixtures](../../docs/testing.md#combined-transport-and-twin-result)
+exercise scheduling, server behavior and cleanup separately.
+
+## Hosted verification at `1e9f42472`
+
+[Linux CI](https://github.com/andymac4182/agentuplink/actions/runs/52754250743/job/163283380983)
+verified all 54 crates. The [per-crate counts](../../docs/evidence/mesh/workspace-proofs-1e9f42472.json)
+match the declared theorem, harness and cover lists in all 53 ordinary
+suites. Those suites ran with the default time limits and checked
+310 named Lean theorems, 147 Kani harnesses and 546 cover sites.
+The separate catalog suite verified 23 axiom-free theorems, 15 harnesses
+and 43 covers. Its 16 Rust comparisons and 60 report controls passed.
+It caught all 11 Lean and 20 Kani mutations.
+
+The [exit node](tunnel-exit-node/README.md) now checks backend admission
+during health probes, confirmation after a missed read and irreversible
+retirement until renegotiation. These properties concern the state
+transitions. The device process, backend and relay still require a
+[guest recovery check](../../docs/demo/cua.md#exercise-backend-replacement-in-the-guest).
 
 ## Local verification at `0b2935fe2`
 

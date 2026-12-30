@@ -129,24 +129,26 @@ jobs:
           mkdir -p "$RUNNER_TEMP/http-load"
           if [[ "$SUITE" == peer-revisions ]]; then
             extra=()
+            controls=()
             if [[ "$PEER_BASELINE" == certificates || "$PEER_BASELINE" == pool || "$PEER_BASELINE" == headers ]]; then
-              extra=(--saturation "$RUNNER_TEMP/http-load/peer-saturation.jsonl")
+              controls=("$RUNNER_TEMP/http-load/peer-saturation.jsonl")
+              extra=(--saturation "${controls[0]}")
             fi
             python3 -IB scripts/peer_event_cost.py --revisions peer-before peer-admission "${extra[@]}" \
               | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
-            python3 -IB scripts/peer_cost_summary.py --revisions < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
-            if (( ${#extra[@]} )); then
-              cat "$RUNNER_TEMP/http-load/peer-saturation.jsonl"
-              python3 -IB scripts/peer_cost_summary.py --saturation < "$RUNNER_TEMP/http-load/peer-saturation.jsonl"
+            if (( ${#controls[@]} )); then
+              cat "${controls[0]}"
             fi
+            python3 -IB scripts/peer_cost_summary.py --revisions "${controls[@]}" \
+              < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
             exit 0
           fi
           if [[ "$COMPARE_PEER_EVENTS" == true ]]; then
             python3 -IB scripts/peer_event_cost.py --event-throughput "$RUNNER_TEMP/http-load/peer-uncapped.jsonl" \
               | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
-            python3 -IB scripts/peer_cost_summary.py --events < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
             cat "$RUNNER_TEMP/http-load/peer-uncapped.jsonl"
-            python3 -IB scripts/peer_cost_summary.py < "$RUNNER_TEMP/http-load/peer-uncapped.jsonl"
+            python3 -IB scripts/peer_cost_summary.py --events "$RUNNER_TEMP/http-load/peer-uncapped.jsonl" \
+              < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
             exit 0
           fi
           cargo test --release --locked -p tunnel-transport --test peer_stalls --no-run \

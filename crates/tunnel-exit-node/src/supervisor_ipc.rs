@@ -172,11 +172,37 @@ pub struct ExportStatus {
     pub kind: String,
 }
 
+fn valid_owner_digest(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// Apply the same identity contract when reading another supervisor's
+// response. Do not echo an arbitrary string in text or JSON diagnostics.
+fn deserialize_owner_digest<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let id = Option::<String>::deserialize(deserializer)?;
+    if id
+        .as_deref()
+        .is_some_and(|value| !valid_owner_digest(value))
+    {
+        return Err(serde::de::Error::custom("invalid owner digest"));
+    }
+    Ok(id)
+}
+
 /// The live session, copied from the connector actor's bounded snapshot.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SessionStatus {
     pub phase: String,
     pub session_id: Option<String>,
+    /// The stock relay's opaque owner digest. Older supervisors omit it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_owner_digest"
+    )]
+    pub owner_id: Option<String>,
     pub epoch: Option<u64>,
     pub active_generation: Option<u64>,
     pub active_connection_id: Option<String>,
@@ -227,6 +253,10 @@ pub struct SessionStatus {
     pub drain_wait_unknown_nonzero_streams: usize,
     #[serde(default)]
     pub drain_wait_below_fence_streams: usize,
+    /// Ordered per-stream and per-direction cursors, immutable rotation
+    /// fences and drain acknowledgements. Absent on an older supervisor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_cursors: Option<crate::StreamCursorReport>,
     pub queue_frames: usize,
     pub queue_bytes: usize,
     pub replay_frames: usize,
@@ -288,6 +318,11 @@ impl From<&crate::ConnectionStatus> for SessionStatus {
         Self {
             phase: status.phase.clone(),
             session_id: status.session_id.clone(),
+            owner_id: status
+                .owner_id
+                .as_deref()
+                .filter(|id| valid_owner_digest(id))
+                .map(str::to_owned),
             epoch: status.epoch,
             active_generation: status.active_generation,
             active_connection_id: status.active_connection_id.clone(),
@@ -311,6 +346,7 @@ impl From<&crate::ConnectionStatus> for SessionStatus {
             drain_wait_unknown_streams: status.drain_wait_unknown_streams,
             drain_wait_unknown_nonzero_streams: status.drain_wait_unknown_nonzero_streams,
             drain_wait_below_fence_streams: status.drain_wait_below_fence_streams,
+            stream_cursors: Some(status.stream_cursors),
             queue_frames: status.queue_frames,
             queue_bytes: status.queue_bytes,
             replay_frames: status.replay_frames,
@@ -1407,3 +1443,6 @@ mod m7c168_tests {
         assert!(refusals.get("SOME_FUTURE_CODE").is_none(), "{refusals}");
     }
 }
+
+#[cfg(test)]
+mod stream_cursor_status_tests;

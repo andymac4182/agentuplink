@@ -1,4 +1,4 @@
-"""Run Lean and Kani proof suites and inventory workspace coverage."""
+"""Run Lean and Kani proof suites and inventory first-party packages."""
 
 import argparse
 import json
@@ -13,6 +13,7 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+package_paths = runpy.run_path(str(ROOT / "scripts" / "rust_packages.py"))["package_paths"]
 REPORTS = runpy.run_path(str(HERE.parent / "kani_reports.py"))
 KANI = REPORTS["KANI"]
 require = REPORTS["require"]
@@ -36,33 +37,77 @@ REDIS_ASSERTIONS = {
 }
 
 
-def inventory():
-    manifest = tomllib.loads((ROOT / "Cargo.toml").read_text())
-    crates = {}
-    for member in manifest["workspace"]["members"]:
-        paths = sorted(ROOT.glob(f"{member}/Cargo.toml"))
-        require(paths, f"No package manifest for workspace member {member}")
-        for path in paths:
-            name = tomllib.loads(path.read_text())["package"]["name"]
-            require(name not in crates, f"Duplicate workspace crate {name}")
-            crates[name] = "pending"
-    suites = sorted(path for path in HERE.iterdir() if path.is_dir())
-    for path in suites:
-        require(path.name in crates, f"Unknown workspace crate {path.name}")
-        for file in ("Proof.lean", "Proof.rs", "README.md", "suite.toml"):
-            require((path / file).is_file(), f"Missing {path / file}")
-        crates[path.name] = "workspace suite"
-    catalog = HERE.parent / "redis" / "catalog" / "verify.py"
-    if catalog.is_file():
-        require(crates["tunnel-catalog"] == "pending", "Duplicate catalog suites")
-        crates["tunnel-catalog"] = "catalog suite"
-    return crates
+def validate_theorems(suite, theorems):
+    require(isinstance(theorems, list) and theorems
+            and all(isinstance(name, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", name)
+                    for name in theorems)
+            and len(theorems) == len(set(theorems)), f"{suite}: invalid theorem list")
+
+
+def suite_manifest(path):
+    for filename in ("Proof.lean", "Proof.rs", "README.md", "suite.toml"):
+        require((path / filename).is_file(), f"Missing {path / filename}")
+    spec = tomllib.loads((path / "suite.toml").read_text())
+    theorems = spec.get("theorems")
+    harnesses = spec.get("harnesses")
+    validate_theorems(path, theorems)
+    require(isinstance(harnesses, dict) and harnesses
+            and all(name and type(count) is int and count > 0 for name, count in harnesses.items()),
+            f"{path}: declare the expected reachable covers for every harness")
+    require(type(spec.get("source_check", False)) is bool, f"{path}: invalid source_check")
+    timeout = spec.get("harness_timeout_seconds", 60)
+    require(type(timeout) is int and timeout > 0, f"{path}: invalid harness timeout")
+    if spec.get("source_check", False):
+        require((path / "source.py").is_file(), f"Missing {path / 'source.py'}")
+    return spec
+
+
+def inventory(root=ROOT):
+    groups = {group: dict.fromkeys(packages, "pending")
+              for group, packages in package_paths(root).items()}
+
+    for group, packages in groups.items():
+        directory = root / "formal" / group
+        if not directory.is_dir():
+            continue
+        for suite in sorted(directory.iterdir()):
+            if not suite.is_dir() or suite.name == "__pycache__":
+                continue
+            require(suite.name in packages, f"Unknown {group} crate {suite.name}")
+            suite_manifest(suite)
+            packages[suite.name] = f"{group} suite"
+    catalog = groups["workspace"].get("tunnel-catalog")
+    require(catalog in (None, "pending"), "Catalog requires its dedicated suite")
+    if (root / "formal/redis/catalog/verify.py").is_file():
+        require(catalog == "pending", "Catalog runner has no corresponding workspace member")
+        groups["workspace"]["tunnel-catalog"] = "catalog suite"
+    return groups
+
+
+def select_suites(groups, requested, *, show_inventory=False, require_all=False):
+    suites = {}
+    missing = []
+    for group, packages in groups.items():
+        for name, status in sorted(packages.items()):
+            if show_inventory:
+                print(f"{name}: {status}")
+            if status == "pending":
+                missing.append(name)
+            elif status != "catalog suite":
+                suites[name] = HERE.parent / group / name
+        if show_inventory:
+            covered = sum(status != "pending" for status in packages.values())
+            print(f"{covered}/{len(packages)} {group} crates have proof suites")
+    if require_all:
+        require(not missing, "Incomplete proof coverage for " + ", ".join(missing))
+    names = requested or list(suites)
+    require(names and len(set(names)) == len(names) and all(name in suites for name in names),
+            "Select a workspace or standalone suite. The catalog suite has its own runner.")
+    return [suites[name] for name in names]
 
 
 def verify_lean(tool, suite, theorems, *, timeout_multiplier=1):
-    require(theorems and len(set(theorems)) == len(theorems), f"{suite}: invalid theorem list")
-    require(all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", name) for name in theorems),
-            f"{suite}: invalid theorem name")
+    validate_theorems(suite, theorems)
     source = (suite / "Proof.lean").read_text()
     audits = "".join(f"\n#print axioms {name}" for name in theorems)
     output = subprocess.run(
@@ -110,43 +155,33 @@ def verify_kani(tools, suite, target, expected, harness_timeout, *, timeout_mult
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tools", type=Path, help="Directory from the pinned solver installer")
-    parser.add_argument("--crate", action="append", help="Run only a named workspace suite")
+    parser.add_argument("--crate", action="append", help="Run only a named workspace or standalone suite")
     parser.add_argument("--inventory", action="store_true", help="Print suite inventory without running")
     parser.add_argument("--require-all", action="store_true",
-                        help="Fail if any workspace crate is missing proof artifacts")
+                        help="Fail if any first-party crate is missing proof artifacts")
     parser.add_argument("--timeout-multiplier", type=int, default=1, metavar="N",
                         help="Multiply Lean and Kani wall-clock limits on slower hosts")
     args = parser.parse_args()
     if args.timeout_multiplier < 1:
         parser.error("--timeout-multiplier must be a positive integer")
 
-    crates = inventory()
-    if args.inventory or args.require_all:
-        for name, status in sorted(crates.items()):
-            print(f"{name}: {status}")
-        covered = sum(status != "pending" for status in crates.values())
-        print(f"{covered}/{len(crates)} workspace crates have proof suites")
-    if args.require_all:
-        require("pending" not in crates.values(), "Workspace proof coverage is incomplete")
+    suites = select_suites(inventory(), args.crate,
+                           show_inventory=args.inventory or args.require_all,
+                           require_all=args.require_all)
     if args.inventory:
         return
     if not args.tools:
         parser.error("--tools is required to execute the suites")
 
-    names = args.crate or [name for name, status in sorted(crates.items())
-                           if status == "workspace suite"]
-    require(names and len(set(names)) == len(names)
-            and all(crates.get(name) == "workspace suite" for name in names),
-            "Select a crate with a workspace suite. The catalog suite has its own runner.")
     tools = args.tools.resolve(strict=True)
     lean = tools / "lean" / "bin" / "lean"
     version = subprocess.check_output([lean, "--version"], text=True, timeout=10)
     require(version.startswith(f"Lean (version {LEAN},"), f"Unexpected Lean version: {version}")
     with tempfile.TemporaryDirectory(prefix="au-proof-") as directory:
         target = Path(directory)
-        for name in names:
-            suite = HERE / name
-            manifest = tomllib.loads((suite / "suite.toml").read_text())
+        for suite in suites:
+            name = suite.name
+            manifest = suite_manifest(suite)
             if manifest.get("source_check", False):
                 subprocess.run([sys.executable, "-I", "-B", suite / "source.py"],
                                cwd=suite, check=True, timeout=60)

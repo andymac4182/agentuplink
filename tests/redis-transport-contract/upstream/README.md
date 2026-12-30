@@ -15,6 +15,33 @@ tree delta. Both manifests and notices are unchanged.
 The [source record](../../../docs/sources.md#redis-client-test-reference-2026-12-27)
 includes the manifest and both notice checksums.
 
+## Two-client verification at `266c0ba25`
+
+The [Linux qualification](../../../docs/evidence/mesh/standalone-linux-266c0ba25.json)
+ran both pinned redis-rs audits on Linux aarch64 with Rust 1.100.1 and
+Redis 8.10.3. It used a fresh registry archive and disposable loopback
+servers with external networking disabled. Transport used the root lockfile
+for its crate checks. Twin used its own [manifest](../../../crates/redis-twin/Cargo.toml)
+and lockfile. The two contract binaries used the contract fixture's lockfile
+and their respective feature selections.
+
+| Source pin | Source rows | Both | Transport only | Twin only | Neither |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `beae89b8` | 1,498 | 235 | 276 | 9 | 978 |
+| `50ff1eb9` | 1,500 | 235 | 276 | 9 | 980 |
+
+Each pin passed all 520 mapped source rows. Transport covered 511 and Twin
+covered 244. These counts overlap across clients and pins. Each audit ran
+212 Transport and 128 Twin contract checks, including 12 and 11 local-only
+checks respectively. Each client passed all 78 baseline probes. Transport
+also passed 297 counted crate checks. The five HOTKEYS cases passed on
+each run, including CPU selection, counts and automatic stop.
+
+Every TSV row records `upstream_execution=not_run`. Only the local
+adaptations ran. Rows excluded from a client remain excluded even when
+a related local check passed. The [reproduction guide](../../../docs/testing.md#redis-contract-fixture-review)
+describes the separate process, exact result and fixture cleanup checks.
+
 ## Maintained Transport evidence
 
 On 2026-12-30 the two pinned audits ran independently on Linux aarch64 with
@@ -34,9 +61,8 @@ Transport and earns no source credit. Each run also passed 294 counted
 Transport crate checks and 78 baseline probes. The two source inventories
 overlap. Do not add these counts together.
 
-The runner executed local adaptations. All upstream executions and Twin
-results remain unclaimed. See the [fixture and commands](../../../docs/testing.md#redis-contract-fixture-review)
-for the maintained scope and separate historical two-client procedure.
+This earlier run covered Transport only. See the [fixture and commands](../../../docs/testing.md#redis-contract-fixture-review)
+for the later run with both clients.
 
 ### Repeat the focused offline checks
 
@@ -54,7 +80,12 @@ URL and two stream checks. Only Twin has `runtime::excluded_verbs`.
 Both clients run the library checks, including the request, reply, wire
 and pool tests. Every case has a separate invocation and residue check.
 The [Twin doctest check](../../../docs/testing.md#coordinator-runner-check)
-uses unique whitespace-free filters and verifies full result names.
+uses the exact standalone Redis Twin manifest, unique whitespace-free line
+filters and full listed result names. The offline, live and repeat-live Twin
+selectors also use that manifest directly, check its artifact provenance and
+reject any change to the reviewed ignored-test roster. The repeat stage runs
+the three disposable fixture cases per pass; the short live stage runs all
+five ignored Twin cases. No root-workspace `-p redis-twin` selector is used.
 Other Rust cases keep `--exact`.
 The two scripted cleanup workers re-enter their test binary with a
 private directory and a held loopback port. They start no Redis and
@@ -249,8 +280,15 @@ its own binary channel, pattern, shard and mixed-family tests. A control
 socket subscription does not credit that API.
 
 Use the [private target setup](../../../docs/testing.md#redis-contract-fixture-review)
-and complete the cleared short trial first. To run all unseeded contracts
-and the Transport crate independently of the two source audits, use
+and complete the cleared short trial first. Redis Twin is a standalone
+package, so any direct preflight or test command must name its manifest. From
+the repository root, for example:
+
+```sh
+cargo test --locked --manifest-path crates/redis-twin/Cargo.toml --no-run
+```
+
+To run all unseeded contracts and the Transport crate independently of the two source audits, use
 
 ```sh
 export REDIS_CONTRACT_MODULES=/opt/homebrew/lib/redis/modules
@@ -383,7 +421,8 @@ does not establish server acceptance or measure elapsed time.
 Use the scratch directory from the inventory step and the module path
 from the local checks. Run these commands at the repository root.
 For the maintained workspace select `--transport-only` for each pin.
-A historical two-client result requires a checkout with both test targets.
+For the combined audit omit that flag. The runner uses the standalone
+Twin manifest and checks the identity of the resulting test executable.
 Use the [private target and wrapper](../../../docs/testing.md#redis-contract-fixture-review)
 with both the archive and module settings in the same shell.
 
@@ -469,8 +508,8 @@ with at least one adaptation. The [mock queue extension](cases/groups.cases)
 at redis-test/src/lib.rs line 1160 is excluded on both clients.
 Ordinary SET and GET checks cannot verify adding more mock expectations.
 That correction reduces the earlier total from 521 to 520 without
-removing a single source row. These are mapped scopes. Fresh live
-verification is pending.
+removing a single source row. The [two-client run](#two-client-verification-at-266c0ba25)
+verified the mapped scopes against both source revisions.
 
 For example, a scripted redirect reply checks preservation of the
 server's code. It gives no credit for cluster discovery, slot routing or
