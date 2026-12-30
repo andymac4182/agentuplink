@@ -84,7 +84,8 @@ async fn verify_viewer(
     else {
         return forbidden();
     };
-    if request.extensions().get::<TlsIdentity>().is_some() {
+    let now = SystemTime::now();
+    if !origin.is_current_at(now) || request.extensions().get::<TlsIdentity>().is_some() {
         return forbidden();
     }
 
@@ -92,7 +93,7 @@ async fn verify_viewer(
         Ok(chain) => chain,
         Err(()) => return forbidden(),
     };
-    let identity = match verifier.verify_device_certificate_chain(&chain, SystemTime::now()) {
+    let identity = match verifier.verify_forwarded_device_chain(&chain, now) {
         Ok(identity) => identity,
         Err(_) => return forbidden(),
     };

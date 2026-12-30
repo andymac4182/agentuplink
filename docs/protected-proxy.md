@@ -33,13 +33,12 @@ terminator, remove caller-supplied `Client-Cert` and `Client-Cert-Chain`
 fields, then create new fields only from the certificate presented on that
 viewer TLS connection. Do not trust source IP, `Host`, forwarded-address
 fields, or a certificate header by itself. Restrict network access to the
-gateway as an additional filter; the mTLS identity and pin make the final
-decision.
+gateway as an additional filter. The relay requires both mTLS and a pin.
 
 ## Configuration
 
 Start with [the relay profile example](../examples/protected-proxy-relay.toml).
-The two CA files have separate jobs:
+The two CA files establish separate trust decisions.
 
 | Setting | Trust decision |
 | --- | --- |
@@ -49,7 +48,7 @@ The two CA files have separate jobs:
 
 The relay rejects overlapping trust-root SPKIs between the viewer/device and
 last-hop CA bundles. The pin is the lower-case SHA-256 digest of the gateway
-client certificate's DER SubjectPublicKeyInfo:
+client certificate's DER SubjectPublicKeyInfo. Compute it from the leaf.
 
 ```sh
 openssl x509 -in gateway-client-cert.pem -pubkey -noout |
@@ -62,10 +61,11 @@ gateway certificate, confirm new device connections, then remove the old
 pin. Restart the relay to load changed CA and pin configuration. A failed
 TLS or pin check closes the request before the relay serves HTTP.
 
-`viewer_certificate_format` selects the input representation:
+`viewer_certificate_format` selects the input representation.
 
-- `"rfc9440"` accepts RFC 9440 structured-field byte sequences.
-- `"cloudfront"` accepts those byte sequences and CloudFront's `%2B`, `%2F`
+- `"rfc9440"` accepts [RFC 9440](https://www.rfc-editor.org/rfc/rfc9440.html)
+  structured-field byte sequences.
+- `"cloudfront"` accepts those byte sequences and [CloudFront's](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/mtls-validation-modes.html) `%2B`, `%2F`
   and `%3D` escapes inside base64 data.
 
 The leaf uses `Client-Cert`. An optional ordered chain uses
@@ -73,8 +73,11 @@ The leaf uses `Client-Cert`. An optional ordered chain uses
 relay caps the chain at four certificates, all encoded certificate headers at
 32 KiB, and aggregate decoded DER at 16 KiB. Duplicate certificates,
 ambiguous leaf fields, malformed structured fields, unsupported escapes and
-invalid chains are refused with a static 403. Header values are removed before
-routing and are not part of diagnostics.
+invalid chains are refused with a static 403. Intermediates must match the
+verified path in leaf-to-root order. The chain may end with the selected
+device trust anchor. The relay rechecks the final hop certificate's validity
+for each request on a pooled connection. It removes the evidence headers
+before routing and excludes their values from diagnostics.
 
 This is a separate ingress profile from `[cloudfront]`. Do not configure both
 profiles, `[embedded]`, or `device_masque` on the same relay. It requires a

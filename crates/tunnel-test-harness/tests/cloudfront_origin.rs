@@ -37,16 +37,77 @@ fn every_forwarded_certificate_must_be_a_complete_der_object() -> Result<(), sta
     )?;
     let leaf = CertificateDer::from(viewer.certificate_der);
     let now = std::time::SystemTime::now();
-    verifier.verify_device_certificate_chain(std::slice::from_ref(&leaf), now)?;
+    verifier.verify_forwarded_device_chain(std::slice::from_ref(&leaf), now)?;
     // Even an extra certificate not used to establish the chain must parse.
     let mut trailing = pki.device_ca.certificate_der.clone();
     trailing.push(0);
     assert!(
         verifier
-            .verify_device_certificate_chain(&[leaf, CertificateDer::from(trailing)], now)
+            .verify_forwarded_device_chain(&[leaf, CertificateDer::from(trailing)], now)
             .is_err()
     );
     Ok(())
+}
+
+#[test]
+fn forwarded_intermediates_must_match_the_verified_path_in_order() {
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair, SanType};
+    let ca = |name: &str| {
+        let mut params = CertificateParams::default();
+        params.distinguished_name.push(DnType::CommonName, name);
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+    };
+    let root_key = KeyPair::generate().unwrap();
+    let root = ca("device root").self_signed(&root_key).unwrap();
+    let root_issuer = Issuer::from_ca_cert_der(root.der(), &root_key).unwrap();
+    let upper_key = KeyPair::generate().unwrap();
+    let upper = ca("upper").signed_by(&upper_key, &root_issuer).unwrap();
+    let upper_issuer = Issuer::from_ca_cert_der(upper.der(), &upper_key).unwrap();
+    let lower_key = KeyPair::generate().unwrap();
+    let lower = ca("lower").signed_by(&lower_key, &upper_issuer).unwrap();
+    let issuer = Issuer::from_ca_cert_der(lower.der(), &lower_key).unwrap();
+    let mut params = CertificateParams::default();
+    params.subject_alt_names.push(SanType::URI(
+        format!("urn:agent-tunnel:device:{}", Uuid::new_v4())
+            .try_into()
+            .unwrap(),
+    ));
+    let viewer = params
+        .signed_by(&KeyPair::generate().unwrap(), &issuer)
+        .unwrap();
+    let verifier =
+        tunnel_transport::KeyProofVerifier::from_client_ca_pem(root.pem().as_bytes()).unwrap();
+    let now = std::time::SystemTime::now();
+    let mut ordered = vec![
+        viewer.der().clone(),
+        lower.der().clone(),
+        upper.der().clone(),
+    ];
+    verifier
+        .verify_forwarded_device_chain(&ordered, now)
+        .unwrap();
+    ordered.push(root.der().clone());
+    verifier
+        .verify_forwarded_device_chain(&ordered, now)
+        .unwrap();
+    ordered.swap(1, 2);
+    assert!(
+        verifier
+            .verify_forwarded_device_chain(&ordered, now)
+            .is_err()
+    );
+    ordered.swap(1, 2);
+    ordered[3] = ca("unrelated")
+        .self_signed(&KeyPair::generate().unwrap())
+        .unwrap()
+        .der()
+        .clone();
+    assert!(
+        verifier
+            .verify_forwarded_device_chain(&ordered, now)
+            .is_err()
+    );
 }
 
 #[tokio::test]
