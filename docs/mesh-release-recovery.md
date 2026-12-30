@@ -180,9 +180,13 @@ state safety before any real consumer rollback.
 
 ## Remaining acceptance
 
-This change has only source and synthetic local Git/Python fixture evidence.
-The first real shared-mesh release and the independently built #362
-mixed-version fixture remain prerequisites for external rehearsal. Before
+The independent `tunnel-transport` fixtures built at local pins `1f3eb1715`
+and `15c9b7351` passed all 31 cases with seed 741. The affected peer took
+78 ms to roll back and serve the probe. The healthy peer stayed on the
+candidate and returned the exact 96 KiB payload before, during and after the
+affected peer's move. The original fixture handled one held mutation and both
+successors reported zero dispatches of it. External rehearsal requires a
+supported release and its independently built #362 fixture pair. Before
 closing #382, the release owner still needs to:
 
 1. Produce the real #373/#374/#376/#377 evidence and checked #380/#381 bundle
