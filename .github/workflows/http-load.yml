@@ -17,6 +17,7 @@ on:
           - peer-fleet
           - peer-revisions
           - relay-fleet
+          - wake-fleet
           - caller
           - http-windows
           - concurrency
@@ -29,9 +30,9 @@ on:
         type: boolean
         default: false
       peer_baseline:
-        description: In peer-revisions, choose an admission baseline or the builds before and after removing redundant certificates
+        description: In peer-revisions, compare admission, certificate, pooled link or header changes
         type: choice
-        options: [initial, partitioned, certificates]
+        options: [initial, partitioned, certificates, pool, headers]
         default: initial
       generator_workers:
         description: HTTP/2 generator threads for the capacity suite, sharing one concurrency limit
@@ -94,7 +95,11 @@ jobs:
         if: inputs.suite == 'peer-revisions'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.peer_baseline == 'certificates' && '97631650688bfcc89241330cdc5aa527d497cb2d' || 'a2f0d530cf1a8f1ee0090abd8156ad8fc2108e57' }}
+          ref: >-
+            ${{ inputs.peer_baseline == 'headers' && '795c86c7c608c7324b384bf28cf7801d9e22f964' ||
+                inputs.peer_baseline == 'pool' && 'b396a5e26eeaf17123d4dfc7152684eff12eb67c' ||
+                inputs.peer_baseline == 'certificates' && '97631650688bfcc89241330cdc5aa527d497cb2d' ||
+                'a2f0d530cf1a8f1ee0090abd8156ad8fc2108e57' }}
           path: peer-before
           persist-credentials: false
       - name: Check out the second HTTP/3 control
@@ -102,7 +107,9 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: >-
-            ${{ inputs.peer_baseline == 'certificates' && 'b889d36aa7b5f279d0d99f6eda174a24b92f5320' ||
+            ${{ inputs.peer_baseline == 'headers' && 'f61f48108f4769de559949a752f67059399778a2' ||
+                inputs.peer_baseline == 'pool' && '7d56f6f3d64f1e34698c1f438dc2b2aa97537686' ||
+                inputs.peer_baseline == 'certificates' && 'b889d36aa7b5f279d0d99f6eda174a24b92f5320' ||
                 inputs.peer_baseline == 'partitioned' && 'a786da4146ffb380c093b9b2693cbfa4de35c9e9' ||
                 '2a40311b3a19e618478e17183bde8bcd6bc95543' }}
           path: peer-admission
@@ -122,20 +129,24 @@ jobs:
           mkdir -p "$RUNNER_TEMP/http-load"
           if [[ "$SUITE" == peer-revisions ]]; then
             extra=()
-            if [[ "$PEER_BASELINE" == certificates ]]; then
+            if [[ "$PEER_BASELINE" == certificates || "$PEER_BASELINE" == pool || "$PEER_BASELINE" == headers ]]; then
               extra=(--saturation "$RUNNER_TEMP/http-load/peer-saturation.jsonl")
             fi
             python3 -IB scripts/peer_event_cost.py --revisions peer-before peer-admission "${extra[@]}" \
               | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
             python3 -IB scripts/peer_cost_summary.py --revisions < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
-            if [[ "$PEER_BASELINE" == certificates ]]; then
+            if (( ${#extra[@]} )); then
               cat "$RUNNER_TEMP/http-load/peer-saturation.jsonl"
               python3 -IB scripts/peer_cost_summary.py --saturation < "$RUNNER_TEMP/http-load/peer-saturation.jsonl"
             fi
             exit 0
           fi
           if [[ "$COMPARE_PEER_EVENTS" == true ]]; then
-            python3 -IB scripts/peer_event_cost.py | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+            python3 -IB scripts/peer_event_cost.py --event-throughput "$RUNNER_TEMP/http-load/peer-uncapped.jsonl" \
+              | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+            python3 -IB scripts/peer_cost_summary.py --events < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+            cat "$RUNNER_TEMP/http-load/peer-uncapped.jsonl"
+            python3 -IB scripts/peer_cost_summary.py < "$RUNNER_TEMP/http-load/peer-uncapped.jsonl"
             exit 0
           fi
           cargo test --release --locked -p tunnel-transport --test peer_stalls --no-run \
@@ -148,7 +159,7 @@ jobs:
           python3 -IB scripts/peer-connection-cost.py --capacity peer "$binary" \
             | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
       - name: Verify one relay with 20,000 authenticated exits
-        if: inputs.suite == 'relay-fleet'
+        if: inputs.suite == 'relay-fleet' || inputs.suite == 'wake-fleet'
         shell: bash
         env:
           TOKIO_WORKER_THREADS: '1'
@@ -158,9 +169,29 @@ jobs:
           ulimit -Sn "$(ulimit -Hn)"
           mkdir -p "$RUNNER_TEMP/http-load"
           # Keep loopback-only client features out of the shipping relay.
-          cargo build --release --locked -p tunnel-relay --bin tunnel-relay
+          if [[ "$SUITE" == wake-fleet ]]; then
+            cargo build --release --locked -p tunnel-relay --bin tunnel-relay --features alloc-jemalloc
+          else
+            cargo build --release --locked -p tunnel-relay --bin tunnel-relay
+          fi
           cargo test --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
           cargo build --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
+          # Round-robin across exit processes so each one shares the handshake load.
+          if [[ "$SUITE" == wake-fleet ]]; then
+            python3 -IB scripts/relay-fleet.py --relay target/release/tunnel-relay \
+              --program target/release/examples/relay_fleet --private --loopback-ports \
+              --relay-workers 3 --exit-workers 1 --ws 20000 --per-process 2500 --interleave-workers --rate 160 \
+              --idle 30 --prime-rps 800 --calls 1250x256/256 --callers 384 \
+              --call-seconds 70 --trim-seconds 5 --target-rps 1000 --park-cycles 3 \
+              --park-seconds 90 --park-check-after 150 --parked-limit-mib 900 \
+              --settings 'max_devices = 21000
+          max_devices_per_user = 64
+          max_pending_operations = 4096
+          listener_max_connections = 1024
+          http_wide_credit_mib = 2048
+          device_quiet_tls = true' --out "$RUNNER_TEMP/http-load/relay-fleet.jsonl"
+            exit 0
+          fi
           settings='max_devices = 21000
           max_devices_per_user = 64
           max_pending_operations = 4096
@@ -175,7 +206,7 @@ jobs:
             --call-seconds 70 --trim-seconds 5 --target-rps 10000 --settings "$settings" \
             --out "$RUNNER_TEMP/http-load/relay-fleet.jsonl"
       - name: Build the locked release binaries
-        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'peer-revisions' && inputs.suite != 'relay-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
+        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'peer-revisions' && inputs.suite != 'relay-fleet' && inputs.suite != 'wake-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -234,7 +265,7 @@ jobs:
           cp "$RUNNER_TEMP/round-trips.md" "$reports/comparison.md"
           cat "$reports/comparison.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure validated requests and reconcile origin receipts
-        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'peer-revisions' && inputs.suite != 'relay-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' && inputs.suite != 'http-windows' && inputs.suite != 'concurrency' && inputs.suite != 'transports' }}
+        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'peer-revisions' && inputs.suite != 'relay-fleet' && inputs.suite != 'wake-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' && inputs.suite != 'http-windows' && inputs.suite != 'concurrency' && inputs.suite != 'transports' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -347,6 +378,7 @@ jobs:
             ${{ runner.temp }}/http-load/round-trips/serial-*/report.json
             ${{ runner.temp }}/http-load/round-trips/serial-*/report.html
             ${{ runner.temp }}/http-load/peer-fleet.jsonl
+            ${{ runner.temp }}/http-load/peer-uncapped.jsonl
             ${{ runner.temp }}/http-load/peer-saturation.jsonl
             ${{ runner.temp }}/http-load/relay-fleet.jsonl
             ${{ runner.temp }}/http-load/caller/direct.jsonl

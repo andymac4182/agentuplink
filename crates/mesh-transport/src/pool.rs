@@ -607,20 +607,22 @@ impl<A: PoolAdapter> Pool<A> {
     ) -> Result<Handle<A::Link>, PoolError> {
         // Held before the link is pooled, so it is never pooled without its
         // dialer's handle counted.
-        let lease = LinkLease::dialed(link.usage());
-        match turn.connected(Arc::clone(&link)).await {
-            // No task is left to refuse it, which only a stopped runtime
-            // causes.
-            Ok(true) | Err(_) => Ok(Handle { link, lease }),
-            Ok(false) => {
-                let _ = link.shutdown(Instant::now() + self.drain_timeout).await;
-                Err(if self.cancel.is_cancelled() {
-                    PoolError::Cancelled
-                } else {
-                    PoolError::LinkClosed
-                })
-            }
+        let lease = LinkLease::hold(link.usage());
+        let admitted = match turn.connected(Arc::clone(&link)).await {
+            Ok(admitted) => admitted,
+            // A stopped runtime can leave no task to perform the use
+            // check. Even then, never hand out an already claimed link.
+            Err(_) => link.usage().record_use(),
+        };
+        if admitted {
+            return Ok(Handle { link, lease });
         }
+        let _ = link.shutdown(Instant::now() + self.drain_timeout).await;
+        Err(if self.cancel.is_cancelled() {
+            PoolError::Cancelled
+        } else {
+            PoolError::LinkClosed
+        })
     }
 
     /// The permit for one more link.
@@ -665,7 +667,7 @@ impl<A: PoolAdapter> Pool<A> {
         key: AdapterKey<A>,
         link: Arc<A::Link>,
     ) -> Option<Handle<A::Link>> {
-        let lease = LinkLease::dialed(link.usage());
+        let lease = LinkLease::hold(link.usage());
         let offered = Arc::clone(&link);
         let command = |reply| Command::Replace {
             key,

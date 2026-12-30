@@ -251,6 +251,22 @@ pub fn decode_stateless<T: Buf>(buf: &mut T, max_size: u64) -> Result<Decoded, D
         if mem_size > max_size {
             return Err(DecoderError::HeaderTooLong(mem_size));
         }
+        if fields.is_empty() {
+            // A single field (often just :status) needs exactly one slot.
+            if !buf.has_remaining() {
+                return Ok(Decoded {
+                    fields: vec![field],
+                    mem_size,
+                    dyn_ref: false,
+                });
+            }
+            // Make room for the usual request pseudo-fields plus a few
+            // regular headers. Each remaining field needs at least one
+            // encoded byte. Never reserve directly from an input length.
+            if field.name.as_ref() == b":method" {
+                fields.reserve_exact(1 + buf.remaining().min(7));
+            }
+        }
         fields.push(field);
     }
 
@@ -344,6 +360,59 @@ impl From<TryFromIntError> for DecoderError {
 mod tests {
     use super::*;
     use crate::qpack::tests::helpers::{build_table_with_size, TABLE_SIZE};
+
+    #[test]
+    fn singleton_field_checks_decoded_limit_before_returning() {
+        for (name, value) in [
+            (b":status".as_slice(), b"200".as_slice()),
+            (b"x-note".as_slice(), b"one field".as_slice()),
+        ] {
+            let mut wire = Vec::new();
+            let size = crate::qpack::encode_fields(&mut wire, [(name, value)]).unwrap();
+            for split in 0..=wire.len() {
+                let input = || wire[..split].chain(&wire[split..]);
+                assert_eq!(
+                    decode_stateless(&mut input(), size - 1),
+                    Err(DecoderError::HeaderTooLong(size))
+                );
+                let mut buf = input();
+                let decoded = decode_stateless(&mut buf, size).unwrap();
+                assert!(!buf.has_remaining());
+                assert_eq!(decoded.fields, vec![HeaderField::new(name, value)]);
+                assert_eq!(decoded.mem_size, size);
+                assert!(!decoded.dyn_ref);
+                assert_eq!(decoded.fields.capacity(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn method_first_request_still_checks_every_following_field() {
+        let fields: &[(&[u8], &[u8])] = &[
+            (b":method", b"POST"),
+            (b":scheme", b"https"),
+            (b":authority", b"relay.test"),
+            (b":path", b"/echo"),
+            (b"content-type", b"application/octet-stream"),
+            (b"x-route", b"owner"),
+        ];
+        let mut wire = Vec::new();
+        let size = crate::qpack::encode_fields(&mut wire, fields.iter().copied()).unwrap();
+        for split in 0..=wire.len() {
+            let input = || wire[..split].chain(&wire[split..]);
+            assert_eq!(
+                decode_stateless(&mut input(), size - 1),
+                Err(DecoderError::HeaderTooLong(size))
+            );
+            let decoded = decode_stateless(&mut input(), size).unwrap();
+            assert_eq!(decoded.mem_size, size);
+            assert_eq!(decoded.fields.len(), fields.len());
+            for (field, (name, value)) in decoded.fields.iter().zip(fields) {
+                assert_eq!(field.name.as_ref(), *name);
+                assert_eq!(field.value.as_ref(), *value);
+            }
+        }
+    }
 
     #[test]
     fn test_header_too_long() {

@@ -778,7 +778,7 @@ impl<A: PoolAdapter> PoolTask<A> {
             pooled,
         }) = outcome
         {
-            if !self.can_install(&link) || !admission.admits(&link) {
+            if !self.admit_installation(&link) || !admission.admits(&link) {
                 link.close();
             } else {
                 self.adapter.connected(&key, &link);
@@ -933,7 +933,7 @@ impl<A: PoolAdapter> PoolTask<A> {
     /// silent on that. What the pooled one carries ends there.
     fn replace_silent(&mut self, key: AdapterKey<A>, link: Arc<A::Link>) -> bool {
         let idle = matches!(self.dials.get(&key), Some(DialSlot::Idle));
-        if !idle || !self.can_install(&link) {
+        if !idle || !self.admit_installation(&link) {
             return false;
         }
         match self.links.get(&key).cloned() {
@@ -957,7 +957,7 @@ impl<A: PoolAdapter> PoolTask<A> {
             .links
             .get(&key)
             .is_some_and(|pooled| pooled.rank() > link.rank() && pooled.epoch() <= link.epoch());
-        if !idle || !better || !self.can_install(&link) {
+        if !idle || !better || !self.admit_installation(&link) {
             return false;
         }
         let Some(previous) = self.links.get(&key).cloned() else {
@@ -971,8 +971,14 @@ impl<A: PoolAdapter> PoolTask<A> {
         true
     }
 
-    fn can_install(&self, link: &A::Link) -> bool {
-        !self.cancel.is_cancelled() && !has_ended(link) && link.permits_installation()
+    /// The idle watcher can claim a link before its transport reports
+    /// closure. Order every installation against that claim here, before
+    /// retiring a predecessor or acknowledging the new caller's hold.
+    fn admit_installation(&self, link: &A::Link) -> bool {
+        !self.cancel.is_cancelled()
+            && !has_ended(link)
+            && link.permits_installation()
+            && link.usage().record_use()
     }
 
     /// Move `link` into the bounded drain set, or refuse when the set is

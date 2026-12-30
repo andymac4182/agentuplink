@@ -234,9 +234,18 @@ impl Iterator for HeaderIter {
 impl TryFrom<Vec<HeaderField>> for Header {
     type Error = HeaderError;
     fn try_from(headers: Vec<HeaderField>) -> Result<Self, Self::Error> {
-        // A status-only response needs no regular header storage. A single
-        // regular field can still allocate through try_append below.
-        let capacity = if headers.len() == 1 { 0 } else { headers.len() };
+        // Pseudo-fields have dedicated slots. Count only the leading run
+        // in small sections. Keep the original up-front capacity check for
+        // large sections and the allocation-free status-only case.
+        let mut capacity = headers.len();
+        if capacity == 1 {
+            capacity = 0;
+        } else if capacity <= 32 {
+            capacity -= headers
+                .iter()
+                .take_while(|field| field.name.starts_with(b":"))
+                .count();
+        }
         let mut fields = HeaderMap::try_with_capacity(capacity)
             .map_err(|_| HeaderError::HeaderMapCapacityExceeded)?;
         let mut pseudo = Pseudo::default();
@@ -586,6 +595,30 @@ mod tests {
         let (status, fields) = headers.into_response_parts().unwrap();
         assert_eq!(status, StatusCode::OK);
         assert_eq!(fields.capacity(), 0);
+    }
+
+    #[test]
+    fn small_requests_size_the_map_for_regular_fields_only() {
+        let mut request = vec![
+            (b":method", b"GET").into(),
+            (b":scheme", b"https").into(),
+            (b":authority", b"relay.test").into(),
+            (b":path", b"/").into(),
+        ];
+        let header = Header::try_from(request.clone()).unwrap();
+        let (_, _, _, fields) = header.into_request_parts().unwrap();
+        assert_eq!(fields.capacity(), 0);
+
+        request.push((b"x-route", b"owner").into());
+        request.push((b"x-type", b"test").into());
+        let header = Header::try_from(request).unwrap();
+        let (_, _, _, fields) = header.into_request_parts().unwrap();
+        assert_eq!(
+            fields.capacity(),
+            HeaderMap::<HeaderValue>::with_capacity(2).capacity()
+        );
+        assert_eq!(fields["x-route"], "owner");
+        assert_eq!(fields["x-type"], "test");
     }
 
     #[test]

@@ -1,0 +1,4 @@
+version,allocations,heap_bytes,usage_bytes,lease_bytes
+before,5,608,32,24
+retirement,2,144,24,24
+candidate,2,184,24,24

@@ -31,3 +31,6 @@ TLS features are left out of `Cargo.toml`, with what only they needed.
 Recheck an idle connection's buffers after a large message before dropping
 this patch. Recheck a buffered Close after a peer shutdown before dropping the
 flush change.
+
+The two unlimited-size fallbacks use the standard `usize::MAX` constant
+in place of the deprecated function. Explicit limits are unchanged.

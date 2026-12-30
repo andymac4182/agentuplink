@@ -271,7 +271,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           python3 -I -B scripts/test_check_crate_boundaries.py
-          python3 -P scripts/check-crate-boundaries.py --compile
+          # Clippy has finished writing this runner's Rust 1.100.1 target.
+          # Each external consumer still resolves its own locked graph.
+          python3 -P scripts/check-crate-boundaries.py --compile \
+            --target-dir "$GITHUB_WORKSPACE/target" --report-build-states
       - name: Verify independent mesh versions
         run: |
           python3 -P scripts/check-mesh-versions.py
@@ -309,7 +312,10 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ runner.temp }}/mesh-consumer-msrv-target
-          key: mesh-msrv-1.95.0-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', '.cargo/config.toml', '.github/workflows/ci.yml', 'scripts/check-crate-boundaries.py', 'crates/**/Cargo.toml', 'vendor/**/Cargo.toml') }}
+          # A change to the dependency graph can still reuse compatible units.
+          # Cargo checks all profiles on a hit, a prefix restore or a miss.
+          key: mesh-msrv-1.95.0-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_INCREMENTAL }}-${{ hashFiles('.cargo/config.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'scripts/check-crate-boundaries.py', 'crates/**/Cargo.toml', 'vendor/**/Cargo.toml') }}
+          restore-keys: mesh-msrv-1.95.0-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_INCREMENTAL }}-${{ hashFiles('.cargo/config.toml') }}-
       - name: Qualify standalone mesh consumers on Rust 1.95.0
         if: runner.os == 'Linux'
         run: >-
@@ -382,6 +388,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
+          sh scripts/test_m6_shutdown_dispatch.sh
           sh scripts/test_m7_harness_dispatch.sh
           cargo +1.100.1 test --locked -p tunnel-transport --test e1_peer_liveness mesh_bursts -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/mesh-bursts.log"
           for mode in delayed impaired; do

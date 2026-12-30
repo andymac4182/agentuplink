@@ -35,6 +35,7 @@ impl From<Side> for rustls::Side {
 pub struct TlsSession {
     version: Version,
     got_handshake_data: bool,
+    read_space: rustls::quic::Space,
     next_secrets: Option<Secrets>,
     inner: Connection,
     suite: Suite,
@@ -100,18 +101,33 @@ impl crypto::Session for TlsSession {
         self.inner.is_handshaking()
     }
 
+    fn read_handshake_in_space(
+        &mut self,
+        buf: &[u8],
+        space: crypto::SpaceId,
+    ) -> Result<bool, TransportError> {
+        self.read_space = match space {
+            crypto::SpaceId::Initial => rustls::quic::Space::Initial,
+            crypto::SpaceId::Handshake => rustls::quic::Space::Handshake,
+            crypto::SpaceId::Data => rustls::quic::Space::ApplicationData,
+        };
+        self.read_handshake(buf)
+    }
+
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError> {
-        self.inner.read_hs(buf).map_err(|e| {
-            if let Some(alert) = self.inner.alert() {
-                TransportError {
-                    code: TransportErrorCode::crypto(alert.into()),
-                    frame: None,
-                    reason: e.to_string(),
+        self.inner
+            .read_hs_in_space(buf, self.read_space)
+            .map_err(|e| {
+                if let Some(alert) = self.inner.alert() {
+                    TransportError {
+                        code: TransportErrorCode::crypto(alert.into()),
+                        frame: None,
+                        reason: e.to_string(),
+                    }
+                } else {
+                    TransportError::PROTOCOL_VIOLATION(format!("TLS error: {e}"))
                 }
-            } else {
-                TransportError::PROTOCOL_VIOLATION(format!("TLS error: {e}"))
-            }
-        })?;
+            })?;
         if !self.got_handshake_data {
             // Hack around the lack of an explicit signal from rustls to reflect ClientHello being
             // ready on incoming connections, or ALPN negotiation completing on outgoing
@@ -361,6 +377,7 @@ impl crypto::ClientConfig for QuicClientConfig {
         Ok(Box::new(TlsSession {
             version,
             got_handshake_data: false,
+            read_space: rustls::quic::Space::Initial,
             next_secrets: None,
             inner: rustls::quic::Connection::Client(
                 rustls::quic::ClientConnection::new(
@@ -517,6 +534,7 @@ impl crypto::ServerConfig for QuicServerConfig {
         Box::new(TlsSession {
             version,
             got_handshake_data: false,
+            read_space: rustls::quic::Space::Initial,
             next_secrets: None,
             inner: rustls::quic::Connection::Server(
                 rustls::quic::ServerConnection::new(self.inner.clone(), version, to_vec(params))

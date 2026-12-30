@@ -72,3 +72,35 @@ fn terminal_phase_rejects_all_events() {
     kani::cover!(event_kind == 2 && rejected.is_err());
     kani::cover!(event_kind == 5 && rejected.is_err());
 }
+
+#[path = "../../../crates/tunnel-exit-node/src/cua_export/retention.rs"]
+mod retention;
+
+#[kani::proof]
+fn session_retention_never_expires_live_or_ambiguous_input() {
+    use retention::{Retention, retention};
+
+    let idle: Option<u64> = kani::any();
+    let held: bool = kani::any();
+    let ambiguous: bool = kani::any();
+    let action = retention(idle, held, ambiguous);
+    let expired = matches!(action, Retention::ReleaseLease);
+    let victim = match action {
+        Retention::Evictable { idle_ns } => Some(idle_ns),
+        _ => None,
+    };
+    assert_eq!(victim, if held { None } else { idle });
+    assert_eq!(
+        expired,
+        held && !ambiguous && matches!(idle, Some(t) if t >= 300_000_000_000)
+    );
+    if idle.is_none() || (held && ambiguous) {
+        assert!(matches!(action, Retention::Keep));
+    }
+    kani::cover!(idle.is_none() && held && !ambiguous);
+    kani::cover!(idle.is_none() && !held);
+    kani::cover!(victim == Some(u64::MAX));
+    kani::cover!(held && !ambiguous && idle == Some(299_999_999_999) && !expired);
+    kani::cover!(expired && idle == Some(300_000_000_000));
+    kani::cover!(held && ambiguous && idle == Some(u64::MAX) && !expired);
+}

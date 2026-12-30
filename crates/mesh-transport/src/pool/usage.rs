@@ -10,7 +10,7 @@ use std::{
 };
 
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore},
     time::Instant,
 };
 
@@ -18,30 +18,22 @@ use tokio::{
 /// No checkout or open is admitted after that.
 const EVICTED: u64 = u64::MAX;
 
+// Every checkout owns an Arc to Counters, so the high bit is free.
+// The release and registration race on this one word. Only a checkout
+// that kept an eviction task waiting needs to wake it on drop.
+const EVICTION_WAITING: usize = 1 << (usize::BITS - 1);
+
 #[derive(Debug, Default)]
 struct Counters {
     /// Checkouts and opens; [`EVICTED`] once claimed.
     uses: AtomicU64,
-    /// Handles that callers currently hold.
+    /// Number of outstanding checkouts, plus the idle waiter flag.
     handles: AtomicUsize,
-}
-
-#[derive(Debug)]
-struct Retirement {
+    /// Wake an eviction task parked behind the last checkout.
+    released: Notify,
     retired: AtomicBool,
     drained: AtomicBool,
-    changed: watch::Sender<bool>,
-}
-
-impl Retirement {
-    fn new() -> Self {
-        let (changed, _) = watch::channel(false);
-        Self {
-            retired: AtomicBool::new(false),
-            drained: AtomicBool::new(false),
-            changed,
-        }
-    }
+    retirement: Notify,
 }
 
 /// The stream places and counters of one link.
@@ -53,7 +45,6 @@ pub struct LinkUsage {
     streams: Arc<Semaphore>,
     max_streams: usize,
     counters: Arc<Counters>,
-    retirement: Arc<Retirement>,
 }
 
 impl LinkUsage {
@@ -64,7 +55,6 @@ impl LinkUsage {
             streams: Arc::new(Semaphore::new(max_streams)),
             max_streams,
             counters: Arc::default(),
-            retirement: Arc::new(Retirement::new()),
         }
     }
 
@@ -79,19 +69,19 @@ impl LinkUsage {
     /// valid, and waiters can observe the retirement without closing the
     /// semaphore that drains use to wait for those permits to return.
     pub fn retire(&self) {
-        if !self.retirement.retired.swap(true, Ordering::AcqRel) {
-            self.retirement.changed.send_replace(true);
+        if !self.counters.retired.swap(true, Ordering::AcqRel) {
+            self.counters.retirement.notify_waiters();
         }
     }
 
     /// Whether this link has stopped admitting streams.
     #[must_use]
     pub fn is_retired(&self) -> bool {
-        self.retirement.retired.load(Ordering::Acquire)
+        self.counters.retired.load(Ordering::Acquire)
     }
 
     pub(super) fn mark_drained(&self) {
-        self.retirement.drained.store(true, Ordering::Release);
+        self.counters.drained.store(true, Ordering::Release);
     }
 
     /// The pool reclaimed every stream permit and is closing this retired
@@ -99,7 +89,7 @@ impl LinkUsage {
     /// Only an open that has not won admission may use this distinction.
     #[must_use]
     pub fn drained_by_pool(&self) -> bool {
-        self.retirement.drained.load(Ordering::Acquire)
+        self.counters.drained.load(Ordering::Acquire)
     }
 
     /// Linearize admission after a stream permit has been acquired.
@@ -110,7 +100,7 @@ impl LinkUsage {
     /// request has not been dispatched and the permit should be returned.
     #[must_use]
     pub fn try_admit_open(&self) -> bool {
-        self.retirement
+        self.counters
             .retired
             .compare_exchange(false, false, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -118,11 +108,12 @@ impl LinkUsage {
 
     /// Wait until this link stops admitting streams.
     pub async fn wait_retired(&self) {
-        let mut changed = self.retirement.changed.subscribe();
-        if self.is_retired() {
-            return;
+        // Retirement is permanent. Subscribe before checking the flag
+        // so a concurrent retirement either wakes us or is already visible.
+        let retired = self.counters.retirement.notified();
+        if !self.is_retired() {
+            retired.await;
         }
-        let _ = changed.wait_for(|retired| *retired).await;
     }
 
     /// The number of requests the link has places for.
@@ -134,7 +125,7 @@ impl LinkUsage {
     /// Handles to the link that callers currently hold.
     #[must_use]
     pub fn handles(&self) -> usize {
-        self.counters.handles.load(Ordering::Acquire)
+        self.counters.handles.load(Ordering::Acquire) & !EVICTION_WAITING
     }
 
     /// Count one request open. `false` when idle eviction has already claimed
@@ -152,7 +143,10 @@ impl LinkUsage {
     /// between its checkout and its stream, so a link may seem full early and
     /// never late.
     pub(super) fn carried(&self) -> usize {
-        self.max_streams - self.streams.available_permits() + self.handles()
+        // The last handle can pass its work to a stream between reads.
+        // Count the handle first so that handoff can only overestimate.
+        let held = self.handles();
+        self.max_streams - self.streams.available_permits() + held
     }
 }
 
@@ -172,22 +166,17 @@ impl LinkLease {
     /// when idle eviction has already claimed the link: it is unusable and
     /// must be replaced.
     ///
-    /// The use is counted first. Once that has succeeded a pending claim can
-    /// no longer win its compare-and-swap, and the next claim needs a fresh
-    /// idle period, by which time the handle count is visible.
+    /// Reserve the handle before publishing the use. A sampler that sees
+    /// the new use must also see our hold or a later release. A claim
+    /// against the old use can still win, in which case drop the hold.
     pub(super) fn checkout(usage: &LinkUsage) -> Option<Self> {
-        usage.record_use().then(|| Self::hold(usage))
-    }
-
-    /// Take a lease on a link this caller has just dialed, which no idle
-    /// period can have elapsed on.
-    pub(super) fn dialed(usage: &LinkUsage) -> Self {
         let lease = Self::hold(usage);
-        let _ = usage.record_use();
-        lease
+        usage.record_use().then_some(lease)
     }
 
-    fn hold(usage: &LinkUsage) -> Self {
+    /// Reserve the prospective caller's handle. For a new link the pool
+    /// records the use at installation. Only hand it out after that succeeds.
+    pub(super) fn hold(usage: &LinkUsage) -> Self {
         usage.counters.handles.fetch_add(1, Ordering::AcqRel);
         Self {
             counters: Arc::clone(&usage.counters),
@@ -213,9 +202,17 @@ impl Drop for LinkLease {
         if self
             .shared
             .take()
-            .is_none_or(|group| Arc::into_inner(group).is_some())
+            .is_some_and(|group| Arc::into_inner(group).is_none())
         {
-            self.counters.handles.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        if self.counters.handles.fetch_sub(1, Ordering::AcqRel) == (EVICTION_WAITING | 1) {
+            // A new checkout that parks before the clear also receives
+            // this broadcast. One parking later sets the flag afresh.
+            self.counters
+                .handles
+                .fetch_and(!EVICTION_WAITING, Ordering::AcqRel);
+            self.counters.released.notify_waiters();
         }
     }
 }
@@ -253,24 +250,44 @@ impl IdleEviction {
     /// Resolve once the link is claimed. No checkout hands it out after that,
     /// so close it without waiting for anything else.
     ///
+    /// A held checkout cannot be evicted. Wait for its last owner to
+    /// leave, then sample normally while a stream may still be active.
     /// Keep one future for the life of the link. A new one starts a new idle
     /// period.
     pub async fn claimed(self) {
         let mut mark = None;
-        let mut next = Instant::now();
         loop {
-            tokio::time::sleep_until(next).await;
+            if self.usage.handles() != 0 {
+                mark = None;
+                let counters = &self.usage.counters;
+                // Subscribe before publishing the flag. If the last
+                // release has already won, sample the link again now.
+                let released = counters.released.notified();
+                if counters
+                    .handles
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        (count & !EVICTION_WAITING != 0).then_some(count | EVICTION_WAITING)
+                    })
+                    .is_ok()
+                {
+                    released.await;
+                }
+                continue;
+            }
+            let sample = self.idle_uses();
+            // A task paused during the sample cannot know when the last
+            // stream finished. Start the idle interval after observing it.
             let now = Instant::now();
-            if self.claim_if_idle(&mut mark, now) {
+            if self.claim_sample(&mut mark, sample, now) {
                 return;
             }
-            next = self.next_sample(mark, now);
+            tokio::time::sleep_until(self.next_sample(mark, now)).await;
         }
     }
 
-    /// How often the link is sampled. A use is therefore noticed within one
-    /// interval, and eviction happens between one and one and a quarter idle
-    /// timeouts after the last use, never earlier.
+    /// Sample a link without a checkout every quarter timeout. A use is
+    /// noticed within one interval, so eviction happens between one and
+    /// one and a quarter idle timeouts after the last use, never earlier.
     fn sample_interval(&self) -> Duration {
         std::cmp::max(self.idle_timeout / 4, Duration::from_millis(1))
     }
@@ -292,6 +309,21 @@ impl IdleEviction {
         }
     }
 
+    /// A new use publishes the handle. Its final release in turn
+    /// publishes any stream permit it handed off. A use that starts
+    /// later will invalidate the claim's counter.
+    fn idle_uses(&self) -> Option<u64> {
+        let uses = self.usage.counters.uses.load(Ordering::Acquire);
+        (self.usage.handles() == 0
+            && self.usage.streams.available_permits() == self.usage.max_streams)
+            .then_some(uses)
+    }
+
+    #[cfg(test)]
+    fn claim_if_idle(&self, mark: &mut Option<IdleMark>, now: Instant) -> bool {
+        self.claim_sample(mark, self.idle_uses(), now)
+    }
+
     /// Sample the link. Returns `true` once it has been claimed.
     ///
     /// The claim is one compare-and-swap on the use counter against the value
@@ -301,17 +333,12 @@ impl IdleEviction {
     /// fails and the link stays) or finds the link claimed, and the pool
     /// dials a replacement. A handle that was handed out is counted until its
     /// last clone is dropped, so a link is never claimed under its holder.
-    fn claim_if_idle(&self, mark: &mut Option<IdleMark>, now: Instant) -> bool {
-        // A caller holding a handle may open on it at any moment, however
-        // long ago it was checked out: the link is in use.
-        if self.usage.streams.available_permits() != self.usage.max_streams
-            || self.usage.handles() != 0
-        {
+    fn claim_sample(&self, mark: &mut Option<IdleMark>, sample: Option<u64>, now: Instant) -> bool {
+        let Some(uses) = sample else {
             *mark = None;
             return false;
-        }
+        };
         let counter = &self.usage.counters.uses;
-        let uses = counter.load(Ordering::Acquire);
         match *mark {
             Some(seen) if seen.uses == uses => {
                 if now.saturating_duration_since(seen.since) < self.idle_timeout {
@@ -382,6 +409,137 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn held_links_sleep_until_the_last_checkout_even_across_reacquisition() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let usage = eviction.usage.clone();
+        let lease = LinkLease::checkout(&usage).unwrap();
+        let last = lease.clone();
+        let other = LinkLease::checkout(&usage).unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = polls.clone();
+        let task = tokio::spawn(async move {
+            let mut claimed = std::pin::pin!(eviction.claimed());
+            std::future::poll_fn(|cx| {
+                count.fetch_add(1, Ordering::Relaxed);
+                claimed.as_mut().poll(cx)
+            })
+            .await;
+            Instant::now()
+        });
+        // On a paused runtime each sleep lets all ready tasks run first.
+        tokio::time::sleep(idle * 3).await;
+        assert_eq!(usage.handles(), 2);
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        drop((lease, other));
+        tokio::time::sleep(idle).await;
+        assert_eq!(usage.handles(), 1);
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+
+        // The last drop wakes the owner. Reacquire before it can sample.
+        drop(last);
+        let successor = LinkLease::checkout(&usage).unwrap();
+        tokio::time::sleep(idle * 3).await;
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+        assert_eq!(usage.handles(), 1);
+        drop(successor);
+        let released = Instant::now();
+        let claimed = tokio::time::timeout(idle * 2, task).await.unwrap().unwrap();
+        let after = claimed.duration_since(released);
+        assert!((idle..=idle * 5 / 4).contains(&after), "{after:?}");
+        assert!(LinkLease::checkout(&usage).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_outliving_the_last_lease_gets_a_full_idle_period() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let usage = eviction.usage.clone();
+        let lease = LinkLease::checkout(&usage).unwrap();
+        let permit = usage.streams().acquire().await.unwrap();
+        let mut claim = Box::pin(eviction.claimed());
+        let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(claim.as_mut().poll(&mut ctx).is_pending());
+        drop(lease);
+        assert!(
+            tokio::time::timeout(idle * 2 + idle / 10, claim.as_mut())
+                .await
+                .is_err()
+        );
+        drop(permit);
+        let released = Instant::now();
+        tokio::time::timeout(idle * 2, claim).await.unwrap();
+        assert!((idle..=idle * 5 / 4).contains(&released.elapsed()));
+    }
+
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Wakes {
+        fn poll_pending<F: Future>(self: &Arc<Self>, mut future: std::pin::Pin<&mut F>) {
+            let waker = std::task::Waker::from(self.clone());
+            let mut ctx = std::task::Context::from_waker(&waker);
+            assert!(future.as_mut().poll(&mut ctx).is_pending());
+        }
+
+        fn count(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn last_release_wakes_a_replacement_after_a_parked_eviction_was_cancelled() {
+        let eviction = fixture(Duration::from_secs(60));
+        let lease = LinkLease::checkout(&eviction.usage).unwrap();
+        let cancelled = Arc::<Wakes>::default();
+        let mut old = Box::pin(eviction.clone().claimed());
+        cancelled.poll_pending(old.as_mut());
+        drop(old);
+        let active = Arc::<Wakes>::default();
+        let mut replacement = Box::pin(eviction.claimed());
+        active.poll_pending(replacement.as_mut());
+        drop(lease);
+        assert_eq!(cancelled.count(), 0);
+        assert_eq!(active.count(), 1);
+        tokio::time::timeout(Duration::from_secs(90), replacement)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retirement_wakes_all_live_waiters_independently_of_last_release() {
+        let usage = LinkUsage::new(4);
+        let held = LinkLease::checkout(&usage).unwrap();
+        let wakes = [(); 3].map(|()| Arc::<Wakes>::default());
+        let [first, cancelled, last] = wakes.each_ref().map(|waker| {
+            let mut waiting = Box::pin(usage.wait_retired());
+            waker.poll_pending(waiting.as_mut());
+            waiting
+        });
+        drop(cancelled);
+        let mut eviction =
+            Box::pin(IdleEviction::new(usage.clone(), Duration::from_secs(60)).claimed());
+        Arc::<Wakes>::default().poll_pending(eviction.as_mut());
+        drop(held);
+        assert_eq!(wakes.each_ref().map(|w| w.count()), [0, 0, 0]);
+        usage.retire();
+        usage.retire();
+        assert_eq!(wakes.each_ref().map(|w| w.count()), [1, 0, 1]);
+        for mut waiting in [first, last, Box::pin(usage.wait_retired())] {
+            let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(waiting.as_mut().poll(&mut ctx).is_ready());
+        }
+        assert!(!usage.try_admit_open());
+        assert!(!usage.drained_by_pool());
+    }
+
     /// The future a link's owner waits on keeps that schedule.
     #[tokio::test(start_paused = true)]
     async fn claimed_resolves_one_idle_timeout_after_the_last_handle() {
@@ -422,6 +580,42 @@ mod tests {
             LinkLease::checkout(&eviction.usage).is_none(),
             "a claimed connection was handed out"
         );
+        assert_eq!(eviction.usage.handles(), 0);
+    }
+
+    #[test]
+    fn a_sample_taken_before_checkout_cannot_claim_a_published_handle() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        let sample = eviction.idle_uses();
+        assert!(sample.is_some());
+        let lease = LinkLease::checkout(&eviction.usage).unwrap();
+        assert!(!eviction.claim_sample(&mut mark, sample, start + idle));
+        assert!(mark.is_none());
+        assert!(eviction.idle_uses().is_none());
+        drop(lease);
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle * 2));
+        assert!(eviction.claim_if_idle(&mut mark, start + idle * 3));
+    }
+
+    #[test]
+    fn a_claim_between_handle_reservation_and_publication_refuses_the_use() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        let sample = eviction.idle_uses();
+        let pending = LinkLease::hold(&eviction.usage);
+        assert!(eviction.idle_uses().is_none());
+        assert!(eviction.claim_sample(&mut mark, sample, start + idle));
+        assert!(!eviction.usage.record_use());
+        drop(pending);
+        assert_eq!(eviction.usage.handles(), 0);
+        assert!(LinkLease::checkout(&eviction.usage).is_none());
         assert_eq!(eviction.usage.handles(), 0);
     }
 

@@ -506,6 +506,37 @@ fn reject_self_signed_server_cert() {
 }
 
 #[test]
+fn handshake_fragments_must_stay_in_one_packet_number_space() {
+    use crate::crypto::SpaceId;
+
+    let params = TransportParameters::default();
+    let mut client = client_config()
+        .crypto
+        .start_session(1, "localhost", &params)
+        .unwrap();
+    let mut hello = Vec::new();
+    client.write_handshake(&mut hello);
+    let (first, rest) = hello.split_at(4);
+
+    for space in SpaceId::iter() {
+        let mut server = server_config().crypto.start_session(1, &params);
+        let ready = server
+            .read_handshake_in_space(first, SpaceId::Initial)
+            .unwrap();
+        assert!(!ready);
+        let result = server.read_handshake_in_space(rest, space);
+        if space == SpaceId::Initial {
+            assert!(result.unwrap());
+        } else {
+            assert_eq!(
+                result.unwrap_err().code,
+                TransportErrorCode::crypto(AlertDescription::UnexpectedMessage.into())
+            );
+        }
+    }
+}
+
+#[test]
 fn reject_missing_client_cert() {
     let _guard = subscribe();
 

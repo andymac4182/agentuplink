@@ -894,12 +894,14 @@ const KEY_PHASE_BIT: u8 = 0x04;
 pub enum SpaceId {
     /// Unprotected packets, used to bootstrap the handshake
     Initial = 0,
+    /// Packets protected with handshake keys
     Handshake = 1,
     /// Application data space, used for 0-RTT and post-handshake/1-RTT packets
     Data = 2,
 }
 
 impl SpaceId {
+    /// Iterate in increasing encryption level order.
     pub fn iter() -> impl Iterator<Item = Self> {
         [Self::Initial, Self::Handshake, Self::Data].iter().cloned()
     }

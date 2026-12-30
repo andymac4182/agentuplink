@@ -297,11 +297,20 @@ The timing covers the Cargo commands in the report. The two target
 writer and context controls passed, and Rust 1.100.1 passed the 14
 graph-only boundary profiles.
 
-Linux CI restores a dedicated Rust 1.95.0 consumer target keyed by runner
-architecture, the lockfile, manifests and build configuration. Every run
-still executes the locked checks. Only a successful main push saves the
-compiled target. The qualification logs report reused and rebuilt Cargo
-units for both cache hits and misses.
+On Linux, the general consumer checks use the Rust 1.100.1 workspace
+target after Clippy finishes. Each consumer still gets its own manifest,
+offline lock resolution and dependency tree. To measure local reuse, run
+`python3 -P scripts/check-crate-boundaries.py --compile --target-dir target --report-build-states`
+after the workspace checks finish.
+
+The Rust 1.95.0 job uses a separate target. Its cache key includes the OS,
+architecture, debug and incremental settings, Cargo configuration, lockfile,
+manifests and fixture script. A change to the last three inputs allows a
+prefix restore under the same compiler and build settings. Cargo then
+checks every profile and runs the HTTP/2 smoke test. The gateway examples
+use the same dedicated target in sequence. Only a push to main that passes
+those checks can save a new exact entry. The job logs report reused and
+rebuilt units on hits, partial restores and misses.
 
 At `9ff60d93`, the 15 Cargo commands for 14 standalone profiles took
 39.26 s on a local macOS arm64 target following an all-feature test build.
@@ -646,12 +655,16 @@ real review before using it:
 
 ```sh
 cargo +1.95.0 install --locked --version 0.52.0 cargo-semver-checks
+EVIDENCE=$(mktemp -d)
+AGENTUPLINK=$(git rev-parse --show-toplevel)
+CANDIDATE_COMMIT=$(git rev-parse HEAD)
+REVIEWED_BASELINE_COMMIT=33feac3ddb520a01c8e5b4c334cde44a1ec10bfb
 python3 -I -B scripts/check-mesh-api-compatibility.py \
   --candidate-commit "$CANDIDATE_COMMIT" \
   --baseline-commit "$REVIEWED_BASELINE_COMMIT" \
-  --baseline-review docs/mesh-compatibility-baselines/review.json \
+  --baseline-review docs/mesh-compatibility-baselines/first-mesh.json \
   --migration-notes docs/mesh-release-notes.md \
-  --output /tmp/mesh-compatibility.json \
+  --output "$EVIDENCE/mesh-compatibility.json" \
   --target-dir target/mesh-api-compatibility-1.95
 ```
 
@@ -691,6 +704,24 @@ shared-mesh distribution release remains pending.
 | `ninep-wire` | ninep-wire-default |
 | `redis-transport` | redis-transport-default |
 
+#### Candidate check at `855c7bd2b`
+
+All 21 profiles passed against `33feac3dd` under the pre-1.0 version
+policy. The [consumer results](evidence/mesh/consumer-checks-855c7bd2b.json)
+separate that verdict from a second comparison. A 0.1 to 0.2 change lets
+`cargo-semver-checks` skip incompatibility checks. For the eight affected
+profiles we also ran `--release-type minor` to force all 208 checks per
+profile. That comparison reported the unwind safety changes to five HTTP
+body types and `StreamLease`, the HTTP/2 body limit error and the Redis
+replication stages on the newly non-exhaustive `Stage` enum. See the
+[migration notes](mesh-release-notes.md) before updating a consumer.
+
+At this commit both standalone Rust 1.95 runs covered 14 profiles and a
+smoke test using the same target. The first reused 584 of 606 Cargo units.
+The repeat reused all 606, with byte-identical evidence. The gateway and
+peer identity checks also used this candidate. Released-version testing
+still requires a supported distribution and its predecessor.
+
 ### Versioned API documentation
 
 See the [local staging guide](mesh-api-docs.md) for the Rustdoc build,
@@ -699,23 +730,44 @@ manifest checks and version selector.
 ### Release manifest
 
 Generate the manifest from a local Git checkout that contains both immutable
-commits. Use the compiled Rust 1.95 report from the standalone consumer
-matrix and the benchmark JSONL from the same candidate. The benchmark driver
-records the full source ID alongside its abbreviated display label. Keep the
-reports with the manifest under their original filenames.
+commits. Supply the schema 2 source comparison from
+[`check-mesh-api-compatibility.py`](../scripts/check-mesh-api-compatibility.py)
+and the benchmark JSONL from the same candidate. The first comparison uses
+the [reviewed predecessor](mesh-compatibility-baselines/first-mesh.json).
+Keep the standalone Rust 1.95 consumer report as separate evidence for the
+[candidate gate](mesh-candidate-release.md). Keep the three reports under
+their original filenames.
+
+The comparison runner and manifest verifier derive the complete profile
+matrix from the candidate's committed package manifests. They cover the five
+Git consumer configurations plus the other default, minimal and all-feature
+checks listed above. A package with a new feature table also needs the
+corresponding minimal and all-feature runs. An omitted, duplicated or
+unexpected row fails verification. Each row has to match the package, feature
+flags, dependency list, host target, baseline, exact command and successful
+compiler result.
 
 ```sh
-python3.11 scripts/mesh-release-manifest.py \
-  --release "$RELEASE" --candidate "$CANDIDATE_COMMIT" \
-  --previous-release "$PREVIOUS_RELEASE" --previous-commit "$PREVIOUS_COMMIT" \
-  --notes docs/mesh-release-notes.md \
-  --compatibility compatibility.json --benchmark benchmark.jsonl > mesh-release.json
+mesh_release_manifest() {
+  python3.11 -I -B "$AGENTUPLINK/scripts/mesh-release-manifest.py" \
+    --repository "$AGENTUPLINK" \
+    --release "$RELEASE" --candidate "$CANDIDATE_COMMIT" \
+    --previous-release "$PREVIOUS_RELEASE" --previous-commit "$REVIEWED_BASELINE_COMMIT" \
+    --notes docs/mesh-release-notes.md \
+    --compatibility "$EVIDENCE/mesh-compatibility.json" \
+    --benchmark "$EVIDENCE/benchmark.jsonl" "$@"
+}
+mesh_release_manifest > "$EVIDENCE/mesh-release.json"
+cd "$CLEAN_CONSUMER"
+mesh_release_manifest --check "$EVIDENCE/mesh-release.json"
 ```
 
-In a clean consumer checkout, repeat the command with
-`--repository /path/to/agentuplink` and `--check mesh-release.json` instead of
-shell redirection. Verification resolves both full commit IDs, reconstructs
-the crate versions and coupled protocol patch trees, and checks the locked
+Set `RELEASE` and `PREVIOUS_RELEASE` to distinct release identifiers and
+`CLEAN_CONSUMER` to the consumer checkout before running these commands.
+The example uses the absolute paths from the comparison step, so the consumer
+can run the same verifier without copying it. Verification resolves both full
+commit IDs, reconstructs the crate versions and coupled protocol patch trees,
+and checks the locked
 consumer profiles and benchmark report against the candidate. The notes path
 names a Markdown file committed in that candidate. The manifest stores
 artifact digests and source identities for the separate release gates.

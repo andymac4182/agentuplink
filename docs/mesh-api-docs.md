@@ -34,12 +34,19 @@ python3 -I -B scripts/stage-mesh-docs.py \
   --check --output /path/outside/checkout/mesh-docs
 ```
 
-The stage copies the complete `target/doc` tree, including Rustdoc assets and
-source pages, so links between the selected crates keep working. It checks
-local `href` and `src` targets and HTML anchors after copying. External
-dependency links remain external; an unresolved local cross-crate link fails
-staging. The focused offline tests model Rustdoc's local cross-crate links,
-assets, anchors and external dependency links without building Rustdoc.
+Staging works on a copy of the complete Rustdoc tree. Cargo 1.95 can
+omit the root crate index even though its help page links there. In that
+case, the stager builds an index from the manifest. Links in embedded crate
+READMEs point to files and directories verified at the source commit.
+Known references inherited from tracing and Tokio link to docs.rs at the
+unique version in that commit's Cargo lockfile. The stager omits an absent
+Rustdoc implementor script only for its own trait with an empty list.
+
+The local check follows HTML links and assets and verifies anchors,
+including encoded implementation IDs and both endpoints of source ranges.
+Missing cross-crate links, unresolved Rust paths and missing required
+scripts stop staging. Rechecking the stage reads local files and Git
+objects. Check external URLs separately before publication.
 
 `staging.html` lists release labels in lexical order and selects the label
 installed by the latest successful stage command. `--check` requires every
@@ -101,3 +108,19 @@ include migration instructions when the compatibility review requires them.
 The predecessor commit is checked as an ancestor, and its package and protocol
 patch snapshots are checked against that exact source tree. A supplied release
 label is only a manifest label.
+
+## Candidate documentation at 855c7bd2b
+
+Two staging passes from the same [candidate manifest](evidence/mesh/performance-855c7bd2b/release-manifest.json)
+and Rust 1.95 API output produced 694 API pages with the same directory
+digest. Both passed the independent stage check. The sole version selector
+chose the local candidate. Staging left the top-level release index absent.
+
+The link check followed 116,392 references. Of 537 distinct external URLs,
+29 GitHub source references resolved to the intended objects at commits
+reachable from main, including the filesystem-store heading. GitHub also
+returned issues #355 and #356. All other links resolved across 186 public
+pages. The check followed ten Rustdoc redirections and validated anchors
+and complete source line ranges at their destinations. These are local
+checks of an unpublished candidate. The [performance decision](mesh-performance-gate.md#local-decision-at-855c7bd2b)
+prevents promotion.

@@ -228,3 +228,14 @@ A repeated datagram reuses the normal refusal response without extending
 the deadline. A fresh connection ID is immediately eligible for admission.
 Run `refused_initial_cannot_claim_a_released_slot` and the manual refusal
 and Retry tests on upgrades.
+
+## Reassembled TLS input
+
+Following [mount-rs 39419043](https://github.com/andymac4182/mount-rs/commit/394190438da48a61e59ea416d65626354cbd4d61),
+pass the packet number space of each reassembled CRYPTO chunk through
+`Session::read_handshake_in_space`. Its default forwards to existing
+session implementations. The Rustls adapter calls `read_hs_in_space`
+with the original space so Rustls can enforce handshake message alignment.
+Legacy callers continue in the most recently reported space, starting
+in Initial. Both default and compact event queues must pass the shared
+packet space and packet fragmentation tests on the pinned Rustls 0.23.49.

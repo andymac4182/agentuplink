@@ -48,4 +48,4 @@ jobs:
             rustup toolchain install 1.100.1 --profile minimal --no-self-update \
               --component rustfmt --component clippy
           python3 -I -B formal/redis/catalog/verify.py "$catalog" --only compare --negative
-          python3 -I -B formal/redis/catalog/verify.py "$catalog" --only kani
+          python3 -I -B formal/redis/catalog/verify.py "$catalog" --only kani --negative

@@ -19,10 +19,12 @@ checks, unwind bounds or cover requirements. The default is 1.
 
 The [catalog suite](../redis/catalog/README.md) has its own
 runner and source audit. The standard workspace run checks the workspace
-suites. CI also runs the catalog Rust and Lean comparison with negative
-controls, and the positive catalog Kani harnesses. Both steps use the same
-pinned solver installation. The strict inventory command fails while any
-workspace crate is pending.
+suites. CI runs both catalog phases with `--negative`. After the Rust and
+Lean comparison, Kani first verifies the original source. It then checks
+each of the 20 deliberate changes in a private copy. Each one must fail
+at its designated assertion. A build failure or timeout cannot satisfy a
+control. Both phases use the same pinned solvers. The strict inventory
+command fails while any workspace crate is pending.
 
 `Proof.lean` describes a specification and proves named properties under
 Lean's standard axioms. The runner rejects additional axioms, including
@@ -53,6 +55,47 @@ A suite is scoped to the properties it names. Add properties for code with
 other obligations and retain integration tests for scheduling, network I/O,
 persistence, and external APIs. [The task tracker](../../docs/tasks.md#crate-factoring)
 records the rollout.
+
+## Local verification at `0b2935fe2`
+
+All 54 workspace crates ran against the same commit on macOS arm64 with
+the shared Kani report checker. The [per-crate results](../../docs/evidence/mesh/workspace-proofs-0b2935fe2.json)
+account for 327 Lean theorems, 160 Kani harnesses and 578 reached cover
+sites. These totals describe the named properties and their bounds.
+
+- The 53 ordinary suites checked 304 named Lean theorems and 145 Kani
+  harnesses with 535 reached cover sites. The run used `--require-all
+  --timeout-multiplier 10`. Only the wall-clock allowances change.
+- The [catalog procedure](../redis/catalog/README.md) passed 16 comparison
+  tests, 23 axiom-free Lean theorems, 15 Kani harnesses and 43 cover sites.
+  It detected all 11 deliberate Lean mutations and 20 Kani mutations.
+  The report checks also passed 60 synthetic cases.
+
+Compared with `ec4d8b1e0`, only the `tunnel-transport` counts changed.
+[Listener and connection drain checks](tunnel-transport/README.md#planned-listener-and-connection-drain)
+added eight theorems, three harnesses and fifteen reached cover sites.
+The [hosted job at this commit](https://github.com/andymac4182/agentuplink/actions/runs/52722816948/job/163173151515)
+matched each of the 53 suite counts. It also passed the catalog comparison
+and positive Kani checks. Only the local run executed the 20 Kani mutations
+at this revision.
+
+## Hosted verification at `b396a5e26`
+
+The [Linux proof job](https://github.com/andymac4182/agentuplink/actions/runs/52726652586/job/163192309094)
+ran with the catalog Kani mutation checks enabled. All 53 ordinary suites
+matched the [earlier per-crate counts](../../docs/evidence/mesh/workspace-proofs-0b2935fe2.json).
+The catalog passed 16 Rust comparisons, 23 Lean theorems, 15 Kani harnesses
+and 43 cover sites. Lean detected all 11 mutations and Kani detected all
+20. The report checker passed 60 synthetic cases. This gives 327 named
+theorems, 160 harnesses and 578 reached cover sites across 54 crates.
+Network scheduling, live shutdown and carrier fallback still need runtime
+tests.
+
+The [Linux rerun at `855c7bd2b`](https://github.com/andymac4182/agentuplink/actions/runs/52732439168/job/163208944515)
+checked the versioned consumer candidate. Each of the 53 ordinary suites
+matched the same per-crate counts. The catalog repeated all positive
+checks, caught all 31 deliberate mutations and passed all 60 report
+controls. The separate general CI run was cancelled.
 
 ## Local verification at `ec4d8b1e0`
 

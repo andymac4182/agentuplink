@@ -394,6 +394,104 @@ http3 = []
         self.assertIn('value="versions/0.1.1/index.html" selected', selector)
         self.assertEqual(selector.count(" selected>"), 1)
 
+    def test_cargo_rustdoc_links_to_the_pinned_sources_and_dependency_docs(self):
+        self.write(
+            self.repository, "Cargo.lock",
+            'version = 4\n[[package]]\nname = "tracing"\nversion = "0.1.45"\n'
+            '[[package]]\nname = "tokio"\nversion = "1.55.1"\n',
+        )
+        self.write(self.repository, "crates/mesh-cache/README.md",
+                   "[transport](../mesh-transport) and [store](src/lib.rs)\n")
+        pin = self.commit("source links for the embedded readme")
+        self.write_manifest(self.manifest_for("0.1.2", pin, self.candidate, "0.1.1"))
+        self.rustdoc.joinpath("index.html").unlink()
+        self.write(self.rustdoc, "help.html", '<a href="./index.html">crates</a>')
+        content = (
+            '<meta name="generator" content="rustdoc">'
+            '<h1 id="cache">cache</h1>'
+            '<a href="../mesh-transport">transport</a><a href="src/lib.rs">store</a>'
+            '<a href="dispatcher#setting-the-default-subscriber">default</a>'
+            '<a href="super::Subscriber">Subscriber</a>'
+            '<a href="AsyncWrite::poll_write">poll_write</a>'
+            '<a href="#impl-Borrow%3CT%3E" id="impl-Borrow%3CT%3E">impl</a>'
+            '<a href="../src/mesh_cache/lib.rs.html#3-4">source</a>'
+        )
+        self.write(self.rustdoc, "mesh_cache/index.html", content)
+        self.write(self.rustdoc, "src/mesh_cache/lib.rs.html",
+                   '<meta name="generator" content="rustdoc"><a id=3></a><a id=4></a>')
+        trait = ('<meta name="generator" content="rustdoc"><div id="implementors-list"></div>'
+                 '<script src="../trait.impl/mesh_cache/trait.Store.js" async></script>')
+        self.write(self.rustdoc, "mesh_cache/trait.Store.html", trait)
+        for _ in range(2):
+            result = self.run_stage()
+            self.assertEqual(result.returncode, 0, result.stderr)
+        api = self.output / "versions/0.1.2/api"
+        self.assertFalse((self.rustdoc / "index.html").exists())
+        self.assertEqual((self.rustdoc / "mesh_cache/index.html").read_text(), content)
+        self.assertIn('href="mesh_cache/index.html"', (api / "index.html").read_text())
+        staged = (api / "mesh_cache/index.html").read_text()
+        self.assertIn(f"/tree/{pin}/crates/mesh-transport", staged)
+        self.assertIn(f"/blob/{pin}/crates/mesh-cache/src/lib.rs", staged)
+        self.assertIn("/tracing/0.1.45/tracing/dispatcher/index.html#setting-the-default-subscriber", staged)
+        self.assertIn("/tracing/0.1.45/tracing/trait.Subscriber.html", staged)
+        self.assertIn("/tokio/1.55.1/tokio/io/trait.AsyncWrite.html#tymethod.poll_write", staged)
+        self.assertNotIn("trait.Store.js", (api / "mesh_cache/trait.Store.html").read_text())
+
+    def test_dependency_links_require_a_known_path_and_a_unique_pin(self):
+        for href, message in (("super::Subscriber", "no unique locked dependency"),
+                              ("UnknownTrait::write", "unresolved Rustdoc path")):
+            with self.subTest(href=href):
+                self.write(self.rustdoc, "mesh_cache/trait.Store.html",
+                           f'<meta name="generator" content="rustdoc"><a href="{href}">ref</a>')
+                result = self.run_stage()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_readme_must_point_at_a_committed_source(self):
+        self.write(self.repository, "crates/mesh-cache/README.md", "[missing](src/missing.rs)\n")
+        pin = self.commit("broken embedded source link")
+        self.write_manifest(self.manifest_for("0.1.2", pin, self.candidate, "0.1.1"))
+        self.write(self.rustdoc, "mesh_cache/index.html",
+                   '<meta name="generator" content="rustdoc"><a href="src/missing.rs">missing</a>')
+        result = self.run_stage()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("src/missing.rs", result.stderr)
+        self.assertFalse((self.output / "versions/0.1.2").exists())
+
+    def test_supplied_index_and_real_trait_scripts_are_preserved(self):
+        page = ('<meta name="generator" content="rustdoc"><div id="implementors-list"></div>'
+                '<script src="../trait.impl/mesh_cache/trait.Store.js" async></script>')
+        self.write(self.rustdoc, "mesh_cache/trait.Store.html", page)
+        self.write(self.rustdoc, "trait.impl/mesh_cache/trait.Store.js", "registerImplementors({})")
+        staged = self.run_stage()
+        self.assertEqual(staged.returncode, 0, staged.stderr)
+        api = self.output / "versions/0.1.1/api"
+        self.assertEqual((api / "index.html").read_bytes(), (self.rustdoc / "index.html").read_bytes())
+        self.assertEqual((api / "mesh_cache/trait.Store.html").read_text(), page)
+
+    def test_real_source_range_checks_both_endpoints_and_order(self):
+        source = '<meta name="generator" content="rustdoc"><a id=1></a><a id=3></a>'
+        self.write(self.rustdoc, "src/mesh_cache/lib.rs.html", source)
+        for fragment in ("1-4", "2-3", "3-1"):
+            with self.subTest(fragment=fragment):
+                self.write(self.rustdoc, "help.html",
+                           f'<a href="src/mesh_cache/lib.rs.html#{fragment}">invalid</a>')
+                result = self.run_stage()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("broken local documentation anchor", result.stderr)
+
+    def test_missing_trait_assets_and_unrelated_source_paths_still_fail(self):
+        for link in ('<script src="../trait.impl/mesh_cache/trait.Other.js" async></script>',
+                     '<script src="../static.files/missing.js" async></script>',
+                     '<a href="src/missing.rs">missing source</a>'):
+            with self.subTest(link=link):
+                self.write(self.rustdoc, "mesh_cache/trait.Store.html",
+                           '<meta name="generator" content="rustdoc">'
+                           '<div id="implementors-list"></div>' + link)
+                result = self.run_stage()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("broken local documentation link", result.stderr)
+
     def test_rustdoc_cross_crate_missing_link_rolls_back_the_selector(self):
         first = self.run_stage()
         self.assertEqual(first.returncode, 0, first.stderr)

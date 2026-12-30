@@ -1,0 +1,918 @@
+{
+  "baseline_commit": "0d360c80f9fadf3382c4f9057b96b800fdd6723a",
+  "candidate_commit": "855c7bd2bec0e8aa837eb3be72c53a89bae8f669",
+  "gate": "mesh-performance-budgets",
+  "machine_profiles": {
+    "baseline": {
+      "arch": "aarch64",
+      "cpu_model": "Apple M1 Pro",
+      "id": "macos-arm64-m1-pro-10",
+      "logical_cores": 10,
+      "memory_bytes": 17179869184,
+      "os": "macos",
+      "os_version": "27.0"
+    },
+    "candidate": {
+      "arch": "aarch64",
+      "cpu_model": "Apple M1 Pro",
+      "id": "macos-arm64-m1-pro-10",
+      "logical_cores": 10,
+      "memory_bytes": 17179869184,
+      "os": "macos",
+      "os_version": "27.0"
+    }
+  },
+  "metrics": {
+    "allocations": {
+      "basis_method": "No growth above the observed baseline median for each allocation field.",
+      "cases": {
+        "351/coordination_read_published_64/match=mesh-allocation-351": {
+          "allowance_percent": {
+            "allocations_per_operation": 0,
+            "peak_extra_live_bytes": 0,
+            "requested_bytes_per_operation": 0
+          },
+          "baseline_artifact_sha256": "b1f68481c94f5be01892c943112a8350f6782e053729cc3227fab43086cbed54",
+          "max_allocations_per_operation": 2.0,
+          "max_peak_extra_live_bytes": 712.0,
+          "max_requested_bytes_per_operation": 712.0,
+          "measured_baseline": {
+            "allocations_per_operation": {
+              "count": 1,
+              "max": 2.0,
+              "median": 2.0,
+              "min": 2.0
+            },
+            "peak_extra_live_bytes": {
+              "count": 1,
+              "max": 712.0,
+              "median": 712.0,
+              "min": 712.0
+            },
+            "requested_bytes_per_operation": {
+              "count": 1,
+              "max": 712.0,
+              "median": 712.0,
+              "min": 712.0
+            }
+          }
+        },
+        "351/peer_body_handoff_16384/match=mesh-allocation-351": {
+          "allowance_percent": {
+            "allocations_per_operation": 0,
+            "peak_extra_live_bytes": 0,
+            "requested_bytes_per_operation": 0
+          },
+          "baseline_artifact_sha256": "b1f68481c94f5be01892c943112a8350f6782e053729cc3227fab43086cbed54",
+          "max_allocations_per_operation": 2.0,
+          "max_peak_extra_live_bytes": 16416.0,
+          "max_requested_bytes_per_operation": 16416.0,
+          "measured_baseline": {
+            "allocations_per_operation": {
+              "count": 1,
+              "max": 2.0,
+              "median": 2.0,
+              "min": 2.0
+            },
+            "peak_extra_live_bytes": {
+              "count": 1,
+              "max": 16416.0,
+              "median": 16416.0,
+              "min": 16416.0
+            },
+            "requested_bytes_per_operation": {
+              "count": 1,
+              "max": 16416.0,
+              "median": 16416.0,
+              "min": 16416.0
+            }
+          }
+        },
+        "351/peer_body_handoff_64/match=mesh-allocation-351": {
+          "allowance_percent": {
+            "allocations_per_operation": 0,
+            "peak_extra_live_bytes": 0,
+            "requested_bytes_per_operation": 0
+          },
+          "baseline_artifact_sha256": "b1f68481c94f5be01892c943112a8350f6782e053729cc3227fab43086cbed54",
+          "max_allocations_per_operation": 2.0,
+          "max_peak_extra_live_bytes": 96.0,
+          "max_requested_bytes_per_operation": 96.0,
+          "measured_baseline": {
+            "allocations_per_operation": {
+              "count": 1,
+              "max": 2.0,
+              "median": 2.0,
+              "min": 2.0
+            },
+            "peak_extra_live_bytes": {
+              "count": 1,
+              "max": 96.0,
+              "median": 96.0,
+              "min": 96.0
+            },
+            "requested_bytes_per_operation": {
+              "count": 1,
+              "max": 96.0,
+              "median": 96.0,
+              "min": 96.0
+            }
+          }
+        },
+        "351/warm_cache_hit_16384/match=mesh-allocation-351": {
+          "allowance_percent": {
+            "allocations_per_operation": 0,
+            "peak_extra_live_bytes": 0,
+            "requested_bytes_per_operation": 0
+          },
+          "baseline_artifact_sha256": "b1f68481c94f5be01892c943112a8350f6782e053729cc3227fab43086cbed54",
+          "max_allocations_per_operation": 0.0,
+          "max_peak_extra_live_bytes": 0.0,
+          "max_requested_bytes_per_operation": 0.0,
+          "measured_baseline": {
+            "allocations_per_operation": {
+              "count": 1,
+              "max": 0.0,
+              "median": 0.0,
+              "min": 0.0
+            },
+            "peak_extra_live_bytes": {
+              "count": 1,
+              "max": 0.0,
+              "median": 0.0,
+              "min": 0.0
+            },
+            "requested_bytes_per_operation": {
+              "count": 1,
+              "max": 0.0,
+              "median": 0.0,
+              "min": 0.0
+            }
+          }
+        },
+        "351/warm_cache_hit_64/match=mesh-allocation-351": {
+          "allowance_percent": {
+            "allocations_per_operation": 0,
+            "peak_extra_live_bytes": 0,
+            "requested_bytes_per_operation": 0
+          },
+          "baseline_artifact_sha256": "b1f68481c94f5be01892c943112a8350f6782e053729cc3227fab43086cbed54",
+          "max_allocations_per_operation": 0.0,
+          "max_peak_extra_live_bytes": 0.0,
+          "max_requested_bytes_per_operation": 0.0,
+          "measured_baseline": {
+            "allocations_per_operation": {
+              "count": 1,
+              "max": 0.0,
+              "median": 0.0,
+              "min": 0.0
+            },
+            "peak_extra_live_bytes": {
+              "count": 1,
+              "max": 0.0,
+              "median": 0.0,
+              "min": 0.0
+            },
+            "requested_bytes_per_operation": {
+              "count": 1,
+              "max": 0.0,
+              "median": 0.0,
+              "min": 0.0
+            }
+          }
+        }
+      }
+    },
+    "cpu": {
+      "basis_method": "Maximum baseline retired instructions per verified operation plus three relative MAD rounded up to one percentage point and clamped to 1-5%.",
+      "cases": {
+        "352/coordination_read_published_64/match=mesh-cpu-352": {
+          "allowance_percent": {
+            "retired_instructions_per_operation": 1
+          },
+          "baseline_artifact_sha256": "f44c53c591676a8fdf2142cc02ad3119eb88ee7030b84b6bde1ddf19a7e38ea9",
+          "max_retired_instructions_per_operation": 5618.67795985,
+          "measured_baseline": {
+            "retired_instructions_per_operation": {
+              "count": 5,
+              "max": 5563.047485,
+              "median": 5559.835938,
+              "min": 5549.807861
+            }
+          }
+        },
+        "352/peer_body_handoff_16384/match=mesh-cpu-352": {
+          "allowance_percent": {
+            "retired_instructions_per_operation": 1
+          },
+          "baseline_artifact_sha256": "f44c53c591676a8fdf2142cc02ad3119eb88ee7030b84b6bde1ddf19a7e38ea9",
+          "max_retired_instructions_per_operation": 4530.581054159999,
+          "measured_baseline": {
+            "retired_instructions_per_operation": {
+              "count": 5,
+              "max": 4485.723816,
+              "median": 4473.13623,
+              "min": 4467.151733
+            }
+          }
+        },
+        "352/peer_body_handoff_64/match=mesh-cpu-352": {
+          "allowance_percent": {
+            "retired_instructions_per_operation": 1
+          },
+          "baseline_artifact_sha256": "f44c53c591676a8fdf2142cc02ad3119eb88ee7030b84b6bde1ddf19a7e38ea9",
+          "max_retired_instructions_per_operation": 1361.14618995,
+          "measured_baseline": {
+            "retired_instructions_per_operation": {
+              "count": 5,
+              "max": 1347.669495,
+              "median": 1344.596436,
+              "min": 1341.010559
+            }
+          }
+        },
+        "352/warm_cache_hit_16384/match=mesh-cpu-352": {
+          "allowance_percent": {
+            "retired_instructions_per_operation": 1
+          },
+          "baseline_artifact_sha256": "f44c53c591676a8fdf2142cc02ad3119eb88ee7030b84b6bde1ddf19a7e38ea9",
+          "max_retired_instructions_per_operation": 582.7004019100001,
+          "measured_baseline": {
+            "retired_instructions_per_operation": {
+              "count": 5,
+              "max": 576.931091,
+              "median": 576.351807,
+              "min": 576.350281
+            }
+          }
+        },
+        "352/warm_cache_hit_64/match=mesh-cpu-352": {
+          "allowance_percent": {
+            "retired_instructions_per_operation": 1
+          },
+          "baseline_artifact_sha256": "f44c53c591676a8fdf2142cc02ad3119eb88ee7030b84b6bde1ddf19a7e38ea9",
+          "max_retired_instructions_per_operation": 591.4699077,
+          "measured_baseline": {
+            "retired_instructions_per_operation": {
+              "count": 5,
+              "max": 585.61377,
+              "median": 576.354858,
+              "min": 576.352112
+            }
+          }
+        }
+      }
+    },
+    "mixed_workload": {
+      "basis_method": "Minimum baseline useful rate per field less three relative MAD rounded up to 5 percentage points and clamped to 5-20%.",
+      "cases": {
+        "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "bulk_bytes_per_second": 20,
+            "verified_operations_per_second": 20
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "measured_baseline": {
+            "bulk_bytes_per_second": {
+              "count": 4,
+              "max": 113000448.0,
+              "median": 90969429.33333333,
+              "min": 59812522.666666664
+            },
+            "verified_operations_per_second": {
+              "count": 4,
+              "max": 491.6666666666667,
+              "median": 413.5,
+              "min": 266.0
+            }
+          },
+          "min_bulk_bytes_per_second": 47850018.13333333,
+          "min_verified_operations_per_second": 212.8
+        },
+        "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=25,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "bulk_bytes_per_second": 10,
+            "verified_operations_per_second": 20
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "measured_baseline": {
+            "bulk_bytes_per_second": {
+              "count": 4,
+              "max": 7995392.0,
+              "median": 7831552.0,
+              "min": 5947392.0
+            },
+            "verified_operations_per_second": {
+              "count": 4,
+              "max": 52.666666666666664,
+              "median": 51.833333333333336,
+              "min": 33.166666666666664
+            }
+          },
+          "min_bulk_bytes_per_second": 5352652.8,
+          "min_verified_operations_per_second": 26.53333333333333
+        },
+        "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=up,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "bulk_bytes_per_second": 20,
+            "verified_operations_per_second": 20
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "measured_baseline": {
+            "bulk_bytes_per_second": {
+              "count": 4,
+              "max": 123928576.0,
+              "median": 102629376.0,
+              "min": 34985301.333333336
+            },
+            "verified_operations_per_second": {
+              "count": 4,
+              "max": 432.1666666666667,
+              "median": 372.6666666666667,
+              "min": 173.16666666666666
+            }
+          },
+          "min_bulk_bytes_per_second": 27988241.06666667,
+          "min_verified_operations_per_second": 138.53333333333333
+        },
+        "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "bulk_bytes_per_second": 20,
+            "verified_operations_per_second": 20
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "measured_baseline": {
+            "bulk_bytes_per_second": {
+              "count": 4,
+              "max": 43679744.0,
+              "median": 36552704.0,
+              "min": 32838997.333333332
+            },
+            "verified_operations_per_second": {
+              "count": 4,
+              "max": 175.0,
+              "median": 153.66666666666666,
+              "min": 137.33333333333334
+            }
+          },
+          "min_bulk_bytes_per_second": 26271197.866666667,
+          "min_verified_operations_per_second": 109.86666666666667
+        },
+        "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=25,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "bulk_bytes_per_second": 10,
+            "verified_operations_per_second": 20
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "measured_baseline": {
+            "bulk_bytes_per_second": {
+              "count": 4,
+              "max": 8820053.333333334,
+              "median": 8792746.666666666,
+              "min": 8208384.0
+            },
+            "verified_operations_per_second": {
+              "count": 4,
+              "max": 1588.3333333333333,
+              "median": 920.0,
+              "min": 153.16666666666666
+            }
+          },
+          "min_bulk_bytes_per_second": 7387545.600000001,
+          "min_verified_operations_per_second": 122.53333333333333
+        },
+        "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=up,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "bulk_bytes_per_second": 20,
+            "verified_operations_per_second": 20
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "measured_baseline": {
+            "bulk_bytes_per_second": {
+              "count": 4,
+              "max": 37563050.666666664,
+              "median": 36132181.333333336,
+              "min": 17350656.0
+            },
+            "verified_operations_per_second": {
+              "count": 4,
+              "max": 178.66666666666666,
+              "median": 159.5,
+              "min": 67.5
+            }
+          },
+          "min_bulk_bytes_per_second": 13880524.8,
+          "min_verified_operations_per_second": 54.0
+        }
+      }
+    },
+    "tail_latency": {
+      "basis_method": "Maximum baseline p99 plus three relative MAD rounded up to 5 percentage points and clamped to 10-25%.",
+      "cases": {
+        "349/mesh-bench-call/h2/profile=58bb279434aefb5ff93da4bdfedd46d2a28dcc2a58b4c8ff216958a8d5884d39": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "max_ns": 10499635.0,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 4,
+              "max": 8399708.0,
+              "median": 2659750.0,
+              "min": 816458.0
+            }
+          }
+        },
+        "349/mesh-bench-call/h3/profile=8f185328206769d6021c6e1ffc1f519b8fe67b31632a2f1ff2e8c783deedc57d": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "max_ns": 15443437.5,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 4,
+              "max": 12354750.0,
+              "median": 10807291.0,
+              "min": 1851042.0
+            }
+          }
+        },
+        "349/redis-cache-get/match=redis-cache-get-seed741-c1-conn2-bytes4096-q128/script=direct_eval": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "max_ns": 1034271.25,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 3,
+              "max": 827417.0,
+              "median": 574834.0,
+              "min": 518875.0
+            }
+          }
+        },
+        "349/redis-cache-get/match=redis-cache-get-seed741-c1-conn2-bytes4096-q128/script=prepared_evalsha": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "max_ns": 1030000.0,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 3,
+              "max": 824000.0,
+              "median": 458417.0,
+              "min": 220417.0
+            }
+          }
+        },
+        "349/redis-cache-get/match=redis-cache-get-seed741-c2-conn2-bytes4096-q128/script=direct_eval": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "max_ns": 377500.0,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 3,
+              "max": 302000.0,
+              "median": 264333.0,
+              "min": 246416.0
+            }
+          }
+        },
+        "349/redis-cache-get/match=redis-cache-get-seed741-c2-conn2-bytes4096-q128/script=prepared_evalsha": {
+          "allowance_percent": {
+            "p99_ns": 20
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "max_ns": 301700.39999999997,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 3,
+              "max": 251417.0,
+              "median": 238583.0,
+              "min": 184250.0
+            }
+          }
+        },
+        "349/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c1-conn2-bytes4096-q128/script=direct_eval": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "max_ns": 906093.75,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 3,
+              "max": 724875.0,
+              "median": 607334.0,
+              "min": 562000.0
+            }
+          }
+        },
+        "349/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c1-conn2-bytes4096-q128/script=prepared_evalsha": {
+          "allowance_percent": {
+            "p99_ns": 10
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "max_ns": 1235345.1,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 3,
+              "max": 1123041.0,
+              "median": 1101042.0,
+              "min": 918334.0
+            }
+          }
+        },
+        "349/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c2-conn2-bytes4096-q128/script=direct_eval": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "max_ns": 1371041.25,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 3,
+              "max": 1096833.0,
+              "median": 937750.0,
+              "min": 773709.0
+            }
+          }
+        },
+        "349/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c2-conn2-bytes4096-q128/script=prepared_evalsha": {
+          "allowance_percent": {
+            "p99_ns": 15
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "max_ns": 2321322.15,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 3,
+              "max": 2018541.0,
+              "median": 1448750.0,
+              "min": 1388458.0
+            }
+          }
+        },
+        "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "max_ns": 25663958.75,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 4,
+              "max": 20531167.0,
+              "median": 11563167.0,
+              "min": 4962625.0
+            }
+          }
+        },
+        "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=25,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "max_ns": 197960886.25,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 4,
+              "max": 158368709.0,
+              "median": 40180834.0,
+              "min": 29847958.0
+            }
+          }
+        },
+        "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=up,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "max_ns": 43153906.25,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 4,
+              "max": 34523125.0,
+              "median": 11374625.0,
+              "min": 3757333.0
+            }
+          }
+        },
+        "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "max_ns": 42240833.75,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 4,
+              "max": 33792667.0,
+              "median": 25253583.0,
+              "min": 10753291.0
+            }
+          }
+        },
+        "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=25,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "max_ns": 10323750.0,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 4,
+              "max": 8259000.0,
+              "median": 7542459.0,
+              "min": 1523584.0
+            }
+          }
+        },
+        "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=up,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0": {
+          "allowance_percent": {
+            "p99_ns": 25
+          },
+          "baseline_artifact_sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+          "max_ns": 110664843.75,
+          "measured_baseline": {
+            "p99_ns": {
+              "count": 4,
+              "max": 88531875.0,
+              "median": 43461416.0,
+              "min": 15218042.0
+            }
+          }
+        }
+      }
+    },
+    "verified_throughput": {
+      "basis_method": "Minimum baseline rate per field less three relative MAD rounded up to 5 percentage points and clamped to 5-20%.",
+      "cases": {
+        "350/mesh-bench-call/h2/profile=58bb279434aefb5ff93da4bdfedd46d2a28dcc2a58b4c8ff216958a8d5884d39": {
+          "allowance_percent": {
+            "operations_per_second": 20,
+            "useful_bytes_per_second": 20
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "measured_baseline": {
+            "operations_per_second": {
+              "count": 4,
+              "max": 2817.5,
+              "median": 2253.5,
+              "min": 1035.1666666666667
+            },
+            "useful_bytes_per_second": {
+              "count": 4,
+              "max": 3606400.0,
+              "median": 2884480.0,
+              "min": 1325013.3333333333
+            }
+          },
+          "min_operations_per_second": 828.1333333333334,
+          "min_useful_bytes_per_second": 1060010.6666666667
+        },
+        "350/mesh-bench-call/h3/profile=8f185328206769d6021c6e1ffc1f519b8fe67b31632a2f1ff2e8c783deedc57d": {
+          "allowance_percent": {
+            "operations_per_second": 20,
+            "useful_bytes_per_second": 20
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "measured_baseline": {
+            "operations_per_second": {
+              "count": 4,
+              "max": 1650.6666666666667,
+              "median": 674.1666666666666,
+              "min": 474.8333333333333
+            },
+            "useful_bytes_per_second": {
+              "count": 4,
+              "max": 2112853.3333333335,
+              "median": 862933.3333333334,
+              "min": 607786.6666666666
+            }
+          },
+          "min_operations_per_second": 379.8666666666667,
+          "min_useful_bytes_per_second": 486229.3333333333
+        },
+        "350/redis-cache-get/match=redis-cache-get-seed741-c1-conn2-bytes4096-q128/script=direct_eval": {
+          "allowance_percent": {
+            "operations_per_second": 20,
+            "useful_bytes_per_second": 20
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "measured_baseline": {
+            "operations_per_second": {
+              "count": 3,
+              "max": 12046.666666666666,
+              "median": 11393.333333333334,
+              "min": 8890.0
+            },
+            "useful_bytes_per_second": {
+              "count": 3,
+              "max": 49343146.666666664,
+              "median": 46667093.333333336,
+              "min": 36413440.0
+            }
+          },
+          "min_operations_per_second": 7112.0,
+          "min_useful_bytes_per_second": 29130752.0
+        },
+        "350/redis-cache-get/match=redis-cache-get-seed741-c1-conn2-bytes4096-q128/script=prepared_evalsha": {
+          "allowance_percent": {
+            "operations_per_second": 20,
+            "useful_bytes_per_second": 20
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "measured_baseline": {
+            "operations_per_second": {
+              "count": 3,
+              "max": 14548.0,
+              "median": 12246.0,
+              "min": 8024.666666666667
+            },
+            "useful_bytes_per_second": {
+              "count": 3,
+              "max": 59588608.0,
+              "median": 50159616.0,
+              "min": 32869034.666666668
+            }
+          },
+          "min_operations_per_second": 6419.733333333334,
+          "min_useful_bytes_per_second": 26295227.733333334
+        },
+        "350/redis-cache-get/match=redis-cache-get-seed741-c2-conn2-bytes4096-q128/script=direct_eval": {
+          "allowance_percent": {
+            "operations_per_second": 20,
+            "useful_bytes_per_second": 20
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "measured_baseline": {
+            "operations_per_second": {
+              "count": 3,
+              "max": 31370.0,
+              "median": 29142.0,
+              "min": 27624.0
+            },
+            "useful_bytes_per_second": {
+              "count": 3,
+              "max": 128491520.0,
+              "median": 119365632.0,
+              "min": 113147904.0
+            }
+          },
+          "min_operations_per_second": 22099.2,
+          "min_useful_bytes_per_second": 90518323.2
+        },
+        "350/redis-cache-get/match=redis-cache-get-seed741-c2-conn2-bytes4096-q128/script=prepared_evalsha": {
+          "allowance_percent": {
+            "operations_per_second": 10,
+            "useful_bytes_per_second": 10
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "measured_baseline": {
+            "operations_per_second": {
+              "count": 3,
+              "max": 27695.333333333332,
+              "median": 27038.0,
+              "min": 26012.0
+            },
+            "useful_bytes_per_second": {
+              "count": 3,
+              "max": 113440085.33333333,
+              "median": 110747648.0,
+              "min": 106545152.0
+            }
+          },
+          "min_operations_per_second": 23410.8,
+          "min_useful_bytes_per_second": 95890636.8
+        },
+        "350/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c1-conn2-bytes4096-q128/script=direct_eval": {
+          "allowance_percent": {
+            "operations_per_second": 5,
+            "useful_bytes_per_second": 5
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "measured_baseline": {
+            "operations_per_second": {
+              "count": 3,
+              "max": 5066.666666666667,
+              "median": 4777.333333333333,
+              "min": 4720.0
+            },
+            "useful_bytes_per_second": {
+              "count": 3,
+              "max": 20753066.666666668,
+              "median": 19567957.333333332,
+              "min": 19333120.0
+            }
+          },
+          "min_operations_per_second": 4484.0,
+          "min_useful_bytes_per_second": 18366464.0
+        },
+        "350/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c1-conn2-bytes4096-q128/script=prepared_evalsha": {
+          "allowance_percent": {
+            "operations_per_second": 10,
+            "useful_bytes_per_second": 10
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "measured_baseline": {
+            "operations_per_second": {
+              "count": 3,
+              "max": 2744.6666666666665,
+              "median": 2632.0,
+              "min": 2564.6666666666665
+            },
+            "useful_bytes_per_second": {
+              "count": 3,
+              "max": 11242154.666666666,
+              "median": 10780672.0,
+              "min": 10504874.666666666
+            }
+          },
+          "min_operations_per_second": 2308.2,
+          "min_useful_bytes_per_second": 9454387.2
+        },
+        "350/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c2-conn2-bytes4096-q128/script=direct_eval": {
+          "allowance_percent": {
+            "operations_per_second": 10,
+            "useful_bytes_per_second": 10
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "measured_baseline": {
+            "operations_per_second": {
+              "count": 3,
+              "max": 8002.0,
+              "median": 7812.0,
+              "min": 7269.333333333333
+            },
+            "useful_bytes_per_second": {
+              "count": 3,
+              "max": 32776192.0,
+              "median": 31997952.0,
+              "min": 29775189.333333332
+            }
+          },
+          "min_operations_per_second": 6542.4,
+          "min_useful_bytes_per_second": 26797670.4
+        },
+        "350/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c2-conn2-bytes4096-q128/script=prepared_evalsha": {
+          "allowance_percent": {
+            "operations_per_second": 5,
+            "useful_bytes_per_second": 5
+          },
+          "baseline_artifact_sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+          "measured_baseline": {
+            "operations_per_second": {
+              "count": 3,
+              "max": 3486.6666666666665,
+              "median": 3451.3333333333335,
+              "min": 3312.0
+            },
+            "useful_bytes_per_second": {
+              "count": 3,
+              "max": 14281386.666666666,
+              "median": 14136661.333333334,
+              "min": 13565952.0
+            }
+          },
+          "min_operations_per_second": 3146.3999999999996,
+          "min_useful_bytes_per_second": 12887654.399999999
+        }
+      }
+    }
+  },
+  "policy_commit": "e9493ca77f1a30e770a44d211ca164c5c3c8021c",
+  "rationale": "Single macOS arm64 Apple M1 Pro host on Rust 1.100.1. Limits follow the pre-run policy in docs/mesh-performance-gate.md at e9493ca77. Time and throughput limits use bounded baseline variability. Process instructions use a narrower allowance. Allocation medians have no headroom. Applies only to these local measurements.",
+  "reviewed_at": "2026-12-30T11:38:49+00:00",
+  "reviewed_by": "Codex (local comparison owner)",
+  "schema": 1,
+  "source_artifact_sha256": {
+    "349": {
+      "baseline": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+      "candidate": "ef35b5b23ff3f75e5dfe0f9de5ac7a43ea1355423a90e2c8969a114f745a77cf"
+    },
+    "350": {
+      "baseline": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+      "candidate": "ef35b5b23ff3f75e5dfe0f9de5ac7a43ea1355423a90e2c8969a114f745a77cf"
+    },
+    "351": {
+      "baseline": "b1f68481c94f5be01892c943112a8350f6782e053729cc3227fab43086cbed54",
+      "candidate": "6d0763faa71a591992e20919c3f9f25ee2711393f7012bd1975a409f684ef991"
+    },
+    "352": {
+      "baseline": "f44c53c591676a8fdf2142cc02ad3119eb88ee7030b84b6bde1ddf19a7e38ea9",
+      "candidate": "7a9128a5c2cc8a347144744773e6a7d082754dd4a062500b6ce310975309066c"
+    },
+    "361": {
+      "baseline": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+      "candidate": "81561b4b7307e3454c5b2898bb188179703851b42b31d9ff0963ab33dd6b2f70"
+    }
+  },
+  "status": "reviewed"
+}

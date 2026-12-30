@@ -414,7 +414,7 @@ async fn a_click_on_a_superseded_capture_is_refused_at_the_export() {
     backend.stop();
 }
 
-/// A lease the device state holds is always one the session's entry names,
+/// A lease the device state holds is always one the owner records,
 /// **wherever the exchange that asked for it is dropped**. An earlier
 /// revision took the lease and recorded it in two awaits of the requesting
 /// exchange; dropped between them, the lease stayed held with nothing
@@ -473,6 +473,172 @@ async fn a_dropped_acquire_never_strands_a_lease() {
         completed,
         "the acquire ran to completion within the poll budget"
     );
+    export.shutdown().await;
+    backend.stop();
+}
+
+async fn borrow_session(export: &CuaExport, binding: &str) -> SessionUse {
+    export
+        .session(binding.to_owned(), "describe")
+        .await
+        .expect("admitted")
+}
+
+#[tokio::test]
+async fn capacity_protects_active_and_leased_bindings_then_evicts_oldest_idle() {
+    let backend = FixtureBackend::start().await.expect("fixture");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let export = CuaExport::from_settings(&settings(workspace.path(), &backend, None)).unwrap();
+    let held = call(&export, "holder", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&held), "answered_locally");
+    let before = backend.ledger().len();
+    tokio::time::pause();
+    let mut loans = Vec::new();
+    for index in 1..MAX_SESSIONS {
+        loans.push(borrow_session(&export, &format!("active-{index}")).await);
+    }
+    let full = call(&export, "newcomer", "describe", json!({})).await;
+    assert_eq!(full["operation"], "describe");
+    assert_eq!(full["error"]["code"], "session_capacity");
+    assert_eq!(export.diagnostics().session_evictions, 0);
+
+    // Finish in the opposite order to admission. All older sessions are
+    // still busy or leased. The first finished one must go first.
+    let oldest = loans.remove(1);
+    let old_id = oldest.id();
+    drop(oldest);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let newer = loans.remove(0);
+    let new_id = newer.id();
+    drop(newer);
+    let newcomer = borrow_session(&export, "newcomer").await;
+    assert_eq!(export.diagnostics().session_evictions, 1);
+    assert_eq!(borrow_session(&export, "active-1").await.id(), new_id);
+    assert_eq!(export.diagnostics().session_evictions, 1);
+    assert_ne!(borrow_session(&export, "active-2").await.id(), old_id);
+    assert_eq!(export.diagnostics().session_evictions, 2);
+    assert_eq!(export.diagnostics().sessions, MAX_SESSIONS as u64);
+    let still_held = call(&export, "newcomer", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(still_held["error"]["code"], "lease_held_by_another_session");
+    assert_eq!(backend.ledger().len(), before);
+    drop((newcomer, loans));
+    tokio::time::resume();
+    export.shutdown().await;
+    backend.stop();
+}
+
+#[tokio::test]
+async fn idle_limit_starts_when_the_last_exchange_finishes() {
+    let backend = FixtureBackend::start().await.expect("fixture");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let export = CuaExport::from_settings(&settings(workspace.path(), &backend, None)).unwrap();
+    let first = call(&export, "a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&first), "answered_locally");
+    let before = backend.ledger().len();
+    tokio::time::pause();
+    let earlier = borrow_session(&export, "a").await;
+    let later = borrow_session(&export, "a").await;
+    drop(later);
+    tokio::time::advance(Duration::from_secs(600)).await;
+    let blocked = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(blocked["error"]["code"], "lease_held_by_another_session");
+    drop(earlier);
+    tokio::time::advance(Duration::from_secs(300) - Duration::from_nanos(1)).await;
+    let blocked = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(blocked["error"]["code"], "lease_held_by_another_session");
+    assert_eq!(export.diagnostics().idle_lease_releases, 0);
+    tokio::time::advance(Duration::from_nanos(1)).await;
+    let second = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&second), "answered_locally");
+    assert_ne!(first["result"]["lease"], second["result"]["lease"]);
+    let stale = call(&export, "a", LEASE_RELEASE, json!({})).await;
+    assert_eq!(stale["error"]["code"], "lease_not_held");
+    let denied = call(&export, "a", "type_text", json!({"text":"x"})).await;
+    assert_eq!(outcome(&denied), "not_dispatched");
+    assert_eq!(export.diagnostics().idle_lease_releases, 1);
+    assert_eq!(backend.ledger().len(), before);
+    tokio::time::resume();
+    let typed = call(&export, "b", "type_text", json!({"text":"y"})).await;
+    assert_eq!(outcome(&typed), "ok", "{typed}");
+    assert_eq!(backend.ledger().typed_characters(), 1);
+    export.shutdown().await;
+    backend.stop();
+}
+
+#[tokio::test]
+async fn ambiguous_or_cancelled_input_requires_explicit_release_without_replay() {
+    use tunnel_cua_fixture::Fault;
+    let backend = FixtureBackend::start().await.expect("fixture");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let export = CuaExport::from_settings(&settings(workspace.path(), &backend, None)).unwrap();
+    for fault in [Fault::DropAfterLedger, Fault::HangAfterLedger] {
+        let first = call(&export, "a", LEASE_ACQUIRE, json!({})).await;
+        assert_eq!(outcome(&first), "answered_locally");
+        let before = backend.ledger().typed_characters();
+        backend.faults().set("type_text", fault);
+        let mut input = Box::pin(call(&export, "a", "type_text", json!({"text":"x"})));
+        if matches!(fault, Fault::HangAfterLedger) {
+            let landed = async {
+                while backend.ledger().typed_characters() == before {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            };
+            tokio::select! {
+                result = &mut input => panic!("input unexpectedly finished: {result}"),
+                result = tokio::time::timeout(Duration::from_secs(5), landed) => result.expect("ledger entry"),
+            }
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(600)).await;
+            let blocked = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
+            assert_eq!(blocked["error"]["code"], "lease_held_by_another_session");
+            drop(input);
+        } else {
+            let lost = input.await;
+            assert_eq!(outcome(&lost), "unknown", "{lost}");
+            tokio::time::pause();
+        }
+        let renewed = call(&export, "a", LEASE_ACQUIRE, json!({})).await;
+        assert_eq!(renewed["result"]["lease"], first["result"]["lease"]);
+        tokio::time::advance(Duration::from_secs(600)).await;
+        let blocked = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
+        assert_eq!(blocked["error"]["code"], "lease_held_by_another_session");
+        let release = call(&export, "a", LEASE_RELEASE, json!({})).await;
+        assert_eq!(outcome(&release), "answered_locally");
+        let second = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
+        assert_eq!(outcome(&second), "answered_locally");
+        assert_eq!(export.diagnostics().idle_lease_releases, 0);
+        assert_eq!(backend.ledger().typed_characters(), before + 1);
+        let released = call(&export, "b", LEASE_RELEASE, json!({})).await;
+        assert_eq!(outcome(&released), "answered_locally");
+        tokio::time::resume();
+    }
+    export.shutdown().await;
+    backend.stop();
+}
+
+#[tokio::test]
+async fn malformed_leases_do_not_consume_sessions_and_stop_discards_old_grants() {
+    let backend = FixtureBackend::start().await.expect("fixture");
+    let workspace = tempfile::tempdir().expect("workspace");
+    let export = CuaExport::from_settings(&settings(workspace.path(), &backend, None)).unwrap();
+    let refused = call(&export, "a", LEASE_ACQUIRE, json!({"unexpected": true})).await;
+    assert_eq!(refused["error"]["code"], "schema");
+    assert_eq!(export.diagnostics().sessions, 0);
+    assert_eq!(export.diagnostics().backend_starts, 0);
+    assert!(backend.ledger().is_empty());
+    let acquired = call(&export, "a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&acquired), "answered_locally");
+    let old = borrow_session(&export, "a").await.id();
+    export.shutdown().await;
+    assert_eq!(export.diagnostics().sessions, 0);
+    assert_ne!(old, borrow_session(&export, "a").await.id());
+    let stale = call(&export, "a", LEASE_RELEASE, json!({})).await;
+    assert_eq!(stale["error"]["code"], "lease_not_held");
+    let acquired = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&acquired), "answered_locally");
+    assert_eq!(export.diagnostics().backend_starts, 2);
+    assert_eq!(backend.ledger().typed_characters(), 0);
+    assert_eq!(backend.ledger().pointer_clicks(), 0);
     export.shutdown().await;
     backend.stop();
 }

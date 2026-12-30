@@ -39,6 +39,13 @@ The gate reads native samples and recomputes the measured values. A summary row 
 
 For #349 and #350, supply schema-1 measurement rows with the full revision, toolchain, features, scenario, load, variant, match ID and repeat. Include one raw latency sample per verified operation. The gate recomputes p99, verified operations per second and useful bytes per second. The sample minimum must agree with the declared load. If both metrics use the same input file, each issue receives its own counts and the overall totals count each file digest and line only once.
 
+For the relay RPC-only controls, the native runner includes the repeat
+number in each match ID. The gate still pairs by ID and repeat. It groups
+the resulting samples by carrier and the complete normalized workload
+profile for the budget. Two identical runs with different repeat IDs
+contribute to the same baseline spread. A change to the payload size,
+feature set or link produces a different profile.
+
 The Redis cache and coordination driver runs both `direct_eval` and `prepared_evalsha` at **each** revision. Keep both records for each scenario, match and repeat, even when a script is slower. The gate pairs each script with itself across revisions. It checks the dedicated loopback fixture, the rejected corrupt-payload control, and the exact useful byte count. The two scripts within a repeat must use the same key prefix. Across processes only the validated PID prefix may vary. The keyspace, address including port, queue limits and remaining profile must match. Both raw prefixes stay in the paired result.
 
 - **#351**: allocation `ScenarioRecord` rows. Exactly the five shared cache/peer/coordination scenarios are required. The gate checks offered/completed/success/failure totals, required fixtures, cleanup, all allocation repeat vectors, repeated payload work, and that the row is not a synthetic negative-control run. The native runner reports allocation count, requested bytes and peak extra live bytes as per-scenario medians; those values stay one summary observation per scenario. Its raw per-repeat allocation and peak arrays remain in the raw result. The gate does not duplicate a summary value to manufacture repeat-level samples.
@@ -79,6 +86,35 @@ The budget JSON uses schema `1` and gate `mesh-performance-budgets`. It must con
 | `mixed_workload` | higher | `min_verified_operations_per_second`, `min_bulk_bytes_per_second` |
 
 Thresholds must be selected from the inspected baseline and its observed variance, for the pinned host and workload. Baseline summaries use the upper middle observation when the count is even, which keeps the summary tied to an observed sample. `basis_method` and the rationale state how the reviewer chose the limits. Copying one host's limits to another profile is not valid. The script cannot establish that a reviewer or threshold is appropriate; it only binds the review declaration to the data and checks the decision.
+
+### Local macOS arm64 comparison policy
+
+The local run compares `0d360c80f` with `855c7bd2b` on a ten-core
+Apple M1 Pro with Rust 1.100.1. These limits apply to that machine and
+workload only. Fix the following rule before collecting the paired
+observations. Calculate limits from baseline values alone, then bind
+the reviewed numbers to both sets of raw inputs.
+
+* Use three repeats per Redis script and load. Collect four counterbalanced
+  pairs per HTTP/2 and HTTP/3 profile. Keep the RPC-only and bulk-only
+  controls alongside the mixed windows.
+* For p99 and throughput use the same spread calculation as the
+  [mixed-load calibration](../scripts/mesh-mixed-calibration.py). Divide
+  three times the median absolute deviation by the median and round the
+  percentage up to a multiple of five. Bound the allowance to 10–25% for
+  p99 growth and 5–20% for throughput loss. Compare the slowest p99 and
+  lowest useful rates to their respective worst baseline values with
+  these allowances. Count all failures even if a rate meets its floor.
+* Allow no growth in the per-scenario median allocations, requested bytes
+  or peak extra live bytes. Repeated work and payload sizes must match.
+* For the five process-instruction measurements per scenario, round the
+  same relative spread up to one percentage point and bound it to 1–5%.
+  Apply that allowance to the highest baseline instruction cost. This
+  narrower allowance reflects a count of work, independent of wall time.
+
+An observation outside its budget blocks promotion. Retain a failed
+comparison with the inputs, limits and per-case verdicts. Run a new
+campaign for changed conditions. Never adjust a limit to fit a candidate.
 
 ## Commands
 
@@ -127,3 +163,18 @@ the workload and accounting checks. These inputs exercise the parsers.
 A release verdict requires a single matched campaign for the selected
 baseline and candidate, reviewed host limits and the corresponding
 integration report.
+
+## Local decision at 855c7bd2b
+
+**Promotion blocked.** The [matched run and replay instructions](evidence/mesh/performance-855c7bd2b/README.md)
+cover both revisions, all 118 paired records and 42 metric cases. The
+portable verdict passed. Five latency cases and seven throughput cases
+missed their host limits. The biggest p99 miss was a two-caller Redis cache
+read. Its worst trial reached 1.256 ms against a 0.378 ms limit. The
+two-caller coordination EVAL path fell to 4,108 verified operations/s
+against a floor of 6,542.
+
+The candidate-release reader rejected the report. Keep the original
+decision when investigating trial order and host contention. A future
+qualification must bind its own complete raw samples, reviewed budgets
+and [integration result](mesh-integration-gate.md) to the same candidate.

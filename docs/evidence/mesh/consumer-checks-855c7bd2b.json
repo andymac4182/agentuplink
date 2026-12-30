@@ -1,0 +1,885 @@
+{
+  "compatibility": {
+    "baseline": "33feac3ddb520a01c8e5b4c334cde44a1ec10bfb",
+    "forced_minor_command_suffix": [
+      "--release-type",
+      "minor"
+    ],
+    "migration_notes": {
+      "path": "docs/mesh-release-notes.md",
+      "sha256": "02d2dbe3149f08a630465993ceb790ec43b7d1386b3771d7fa68c0a67f421e8a"
+    },
+    "profiles": {
+      "mesh-cache-all-features": {
+        "package": "mesh-cache",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-cache-default-consumer": {
+        "package": "mesh-cache",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-cache-distributed-all-features": {
+        "package": "mesh-cache-distributed",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-cache-distributed-default": {
+        "package": "mesh-cache-distributed",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-cache-distributed-minimal": {
+        "package": "mesh-cache-distributed",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-cache-minimal-consumer": {
+        "package": "mesh-cache",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-coordination-all-features": {
+        "package": "mesh-coordination",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-coordination-default": {
+        "package": "mesh-coordination",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-coordination-minimal": {
+        "package": "mesh-coordination",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-http-default": {
+        "forced_minor": {
+          "changes": [
+            "type BodyBudget is no longer RefUnwindSafe",
+            "type BodyBudget is no longer UnwindSafe",
+            "type BodyCharge is no longer RefUnwindSafe",
+            "type BodyCharge is no longer UnwindSafe",
+            "type BodyDirection is no longer RefUnwindSafe",
+            "type BodyDirection is no longer UnwindSafe",
+            "type Chunk is no longer RefUnwindSafe",
+            "type Chunk is no longer UnwindSafe",
+            "type ReceivedChunk is no longer RefUnwindSafe",
+            "type ReceivedChunk is no longer UnwindSafe"
+          ],
+          "checks": 208,
+          "lints": [
+            "auto_trait_impl_removed"
+          ]
+        },
+        "package": "mesh-http",
+        "version_aware_checks": 0,
+        "version_aware_status": "passed"
+      },
+      "mesh-redis-all-features": {
+        "package": "mesh-redis",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-redis-default": {
+        "package": "mesh-redis",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-redis-minimal": {
+        "package": "mesh-redis",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "mesh-transport-all-features": {
+        "forced_minor": {
+          "changes": [
+            "type StreamLease is no longer RefUnwindSafe",
+            "type StreamLease is no longer UnwindSafe",
+            "variant Error:BodyTooLarge"
+          ],
+          "checks": 208,
+          "lints": [
+            "auto_trait_impl_removed",
+            "enum_variant_added"
+          ]
+        },
+        "package": "mesh-transport",
+        "version_aware_checks": 0,
+        "version_aware_status": "passed"
+      },
+      "mesh-transport-default": {
+        "forced_minor": {
+          "changes": [
+            "type StreamLease is no longer RefUnwindSafe",
+            "type StreamLease is no longer UnwindSafe"
+          ],
+          "checks": 208,
+          "lints": [
+            "auto_trait_impl_removed"
+          ]
+        },
+        "package": "mesh-transport",
+        "version_aware_checks": 0,
+        "version_aware_status": "passed"
+      },
+      "mesh-transport-http2-consumer": {
+        "forced_minor": {
+          "changes": [
+            "type StreamLease is no longer RefUnwindSafe",
+            "type StreamLease is no longer UnwindSafe",
+            "variant Error:BodyTooLarge"
+          ],
+          "checks": 208,
+          "lints": [
+            "auto_trait_impl_removed",
+            "enum_variant_added"
+          ]
+        },
+        "package": "mesh-transport",
+        "version_aware_checks": 0,
+        "version_aware_status": "passed"
+      },
+      "mesh-transport-http2-http3-consumer": {
+        "forced_minor": {
+          "changes": [
+            "type StreamLease is no longer RefUnwindSafe",
+            "type StreamLease is no longer UnwindSafe",
+            "variant Error:BodyTooLarge"
+          ],
+          "checks": 208,
+          "lints": [
+            "auto_trait_impl_removed",
+            "enum_variant_added"
+          ]
+        },
+        "package": "mesh-transport",
+        "version_aware_checks": 0,
+        "version_aware_status": "passed"
+      },
+      "mesh-transport-http3-consumer": {
+        "forced_minor": {
+          "changes": [
+            "type StreamLease is no longer RefUnwindSafe",
+            "type StreamLease is no longer UnwindSafe"
+          ],
+          "checks": 208,
+          "lints": [
+            "auto_trait_impl_removed"
+          ]
+        },
+        "package": "mesh-transport",
+        "version_aware_checks": 0,
+        "version_aware_status": "passed"
+      },
+      "mesh-transport-minimal": {
+        "forced_minor": {
+          "changes": [
+            "type StreamLease is no longer RefUnwindSafe",
+            "type StreamLease is no longer UnwindSafe"
+          ],
+          "checks": 208,
+          "lints": [
+            "auto_trait_impl_removed"
+          ]
+        },
+        "package": "mesh-transport",
+        "version_aware_checks": 0,
+        "version_aware_status": "passed"
+      },
+      "ninep-wire-default": {
+        "package": "ninep-wire",
+        "version_aware_checks": 208,
+        "version_aware_status": "passed"
+      },
+      "redis-transport-default": {
+        "forced_minor": {
+          "changes": [
+            "enum Stage",
+            "variant Stage:ReplicationHandshake",
+            "variant Stage:ReplicationSnapshot",
+            "variant Stage:ReplicationStream"
+          ],
+          "checks": 208,
+          "lints": [
+            "enum_marked_non_exhaustive",
+            "enum_variant_added"
+          ]
+        },
+        "package": "redis-transport",
+        "version_aware_checks": 0,
+        "version_aware_status": "passed"
+      }
+    },
+    "tool": "0.52.0",
+    "version_breaks": {
+      "mesh-http": [
+        {
+          "from": "0.1.0",
+          "kind": "breaking-version-increment",
+          "to": "0.2.0"
+        }
+      ],
+      "mesh-transport": [
+        {
+          "from": "0.1.0",
+          "kind": "breaking-version-increment",
+          "to": "0.2.0"
+        }
+      ],
+      "redis-transport": [
+        {
+          "from": "0.1.0",
+          "kind": "breaking-version-increment",
+          "to": "0.2.0"
+        }
+      ]
+    }
+  },
+  "gateways": {
+    "cache": {
+      "fixture": "cache",
+      "fixture_sha256": "e6cd393164fc71ff7de7292e3de558d919819dae7de320fd21e617c406875537",
+      "git_packages": {
+        "mesh-cache": "0.1.0",
+        "mesh-cache-distributed": "0.1.0",
+        "mesh-coordination": "0.1.0"
+      },
+      "manifest_sha256": null,
+      "normal_packages": [
+        "arc-swap",
+        "block-buffer",
+        "bytes",
+        "cfg-if",
+        "const-oid",
+        "cpufeatures",
+        "crypto-common",
+        "digest",
+        "getrandom",
+        "hybrid-array",
+        "libc",
+        "mesh-cache",
+        "mesh-cache-distributed",
+        "mesh-coordination",
+        "mesh-gateway-cache-fixture",
+        "pin-project-lite",
+        "proc-macro2",
+        "quote",
+        "rustversion",
+        "sha2",
+        "syn",
+        "tokio",
+        "tokio-macros",
+        "typenum",
+        "unicode-ident",
+        "uuid"
+      ],
+      "normalized_lock_sha256": "afcd1b8e1e6e7c2d07e75bc88e753576de414031a6f287212ece86ce92b339ce",
+      "pin": "candidate",
+      "result": {
+        "authoritative-write": {
+          "app_verifications": 1,
+          "attempted_ops_per_second": 169606.513,
+          "authorization_checks": 2,
+          "authorization_denials": 0,
+          "cancelled": 0,
+          "coordination_capacity": 0,
+          "coordination_followers": 0,
+          "corrupt_peer_replies": 0,
+          "elapsed_ns": 11792,
+          "expected_rejections": 0,
+          "latency_p50_ns": 4042,
+          "latency_p95_ns": 6834,
+          "latency_p99_ns": 6834,
+          "mesh_verifications": 0,
+          "operations": 2,
+          "origin_failures": 0,
+          "origin_reads": 1,
+          "origin_writes": 1,
+          "peer_errors": 0,
+          "peer_hits": 0,
+          "peer_reads": 0,
+          "peer_writes": 0,
+          "successes": 2
+        },
+        "cache-pressure": {
+          "app_verifications": 3,
+          "attempted_ops_per_second": 50775.168,
+          "authorization_checks": 3,
+          "authorization_denials": 0,
+          "cancelled": 0,
+          "coordination_capacity": 0,
+          "coordination_followers": 0,
+          "corrupt_peer_replies": 0,
+          "elapsed_ns": 59084,
+          "expected_rejections": 0,
+          "latency_p50_ns": 19209,
+          "latency_p95_ns": 20416,
+          "latency_p99_ns": 20416,
+          "mesh_verifications": 3,
+          "operations": 3,
+          "origin_failures": 0,
+          "origin_reads": 3,
+          "origin_writes": 0,
+          "peer_errors": 0,
+          "peer_hits": 0,
+          "peer_reads": 0,
+          "peer_writes": 0,
+          "successes": 3
+        },
+        "cancelled-follower": {
+          "app_verifications": 2,
+          "attempted_ops_per_second": 635.156,
+          "authorization_checks": 3,
+          "authorization_denials": 0,
+          "cancelled": 1,
+          "coordination_capacity": 32,
+          "coordination_followers": 1,
+          "corrupt_peer_replies": 0,
+          "elapsed_ns": 4723250,
+          "expected_rejections": 0,
+          "latency_p50_ns": 1625375,
+          "latency_p95_ns": 4586084,
+          "latency_p99_ns": 4586084,
+          "mesh_verifications": 2,
+          "operations": 3,
+          "origin_failures": 0,
+          "origin_reads": 1,
+          "origin_writes": 0,
+          "peer_errors": 0,
+          "peer_hits": 0,
+          "peer_reads": 0,
+          "peer_writes": 0,
+          "successes": 2
+        },
+        "coordinated-cold-fill": {
+          "app_verifications": 32,
+          "attempted_ops_per_second": 8618.658,
+          "authorization_checks": 32,
+          "authorization_denials": 0,
+          "cancelled": 0,
+          "coordination_capacity": 128,
+          "coordination_followers": 33,
+          "corrupt_peer_replies": 0,
+          "elapsed_ns": 3712875,
+          "expected_rejections": 0,
+          "latency_p50_ns": 2704000,
+          "latency_p95_ns": 2789084,
+          "latency_p99_ns": 3682750,
+          "mesh_verifications": 32,
+          "operations": 32,
+          "origin_failures": 0,
+          "origin_reads": 1,
+          "origin_writes": 0,
+          "peer_errors": 0,
+          "peer_hits": 0,
+          "peer_reads": 0,
+          "peer_writes": 0,
+          "successes": 32
+        },
+        "corrupt-peer-reply": {
+          "app_verifications": 1,
+          "attempted_ops_per_second": 21428.418,
+          "authorization_checks": 1,
+          "authorization_denials": 0,
+          "cancelled": 0,
+          "coordination_capacity": 0,
+          "coordination_followers": 0,
+          "corrupt_peer_replies": 1,
+          "elapsed_ns": 46667,
+          "expected_rejections": 0,
+          "latency_p50_ns": 46458,
+          "latency_p95_ns": 46458,
+          "latency_p99_ns": 46458,
+          "mesh_verifications": 1,
+          "operations": 1,
+          "origin_failures": 0,
+          "origin_reads": 1,
+          "origin_writes": 0,
+          "peer_errors": 0,
+          "peer_hits": 1,
+          "peer_reads": 1,
+          "peer_writes": 0,
+          "successes": 1
+        },
+        "direct-baseline": {
+          "app_verifications": 32,
+          "attempted_ops_per_second": 265284.974,
+          "authorization_checks": 32,
+          "authorization_denials": 0,
+          "cancelled": 0,
+          "coordination_capacity": 0,
+          "coordination_followers": 0,
+          "corrupt_peer_replies": 0,
+          "elapsed_ns": 120625,
+          "expected_rejections": 0,
+          "latency_p50_ns": 3625,
+          "latency_p95_ns": 4083,
+          "latency_p99_ns": 5792,
+          "mesh_verifications": 0,
+          "operations": 32,
+          "origin_failures": 0,
+          "origin_reads": 32,
+          "origin_writes": 0,
+          "peer_errors": 0,
+          "peer_hits": 0,
+          "peer_reads": 0,
+          "peer_writes": 0,
+          "successes": 32
+        },
+        "local-cache": {
+          "app_verifications": 32,
+          "attempted_ops_per_second": 179020.979,
+          "authorization_checks": 32,
+          "authorization_denials": 0,
+          "cancelled": 0,
+          "coordination_capacity": 0,
+          "coordination_followers": 0,
+          "corrupt_peer_replies": 0,
+          "elapsed_ns": 178750,
+          "expected_rejections": 0,
+          "latency_p50_ns": 3250,
+          "latency_p95_ns": 15250,
+          "latency_p99_ns": 52167,
+          "mesh_verifications": 0,
+          "operations": 32,
+          "origin_failures": 0,
+          "origin_reads": 1,
+          "origin_writes": 0,
+          "peer_errors": 0,
+          "peer_hits": 0,
+          "peer_reads": 0,
+          "peer_writes": 0,
+          "successes": 32
+        },
+        "origin-outage": {
+          "app_verifications": 1,
+          "attempted_ops_per_second": 135593.22,
+          "authorization_checks": 2,
+          "authorization_denials": 0,
+          "cancelled": 0,
+          "coordination_capacity": 0,
+          "coordination_followers": 0,
+          "corrupt_peer_replies": 0,
+          "elapsed_ns": 14750,
+          "expected_rejections": 1,
+          "latency_p50_ns": 5958,
+          "latency_p95_ns": 8625,
+          "latency_p99_ns": 8625,
+          "mesh_verifications": 1,
+          "operations": 2,
+          "origin_failures": 1,
+          "origin_reads": 1,
+          "origin_writes": 0,
+          "peer_errors": 0,
+          "peer_hits": 0,
+          "peer_reads": 0,
+          "peer_writes": 0,
+          "successes": 1
+        },
+        "peer-read": {
+          "app_verifications": 32,
+          "attempted_ops_per_second": 19414.036,
+          "authorization_checks": 32,
+          "authorization_denials": 0,
+          "cancelled": 0,
+          "coordination_capacity": 0,
+          "coordination_followers": 0,
+          "corrupt_peer_replies": 0,
+          "elapsed_ns": 1648292,
+          "expected_rejections": 0,
+          "latency_p50_ns": 44708,
+          "latency_p95_ns": 73958,
+          "latency_p99_ns": 154083,
+          "mesh_verifications": 32,
+          "operations": 32,
+          "origin_failures": 0,
+          "origin_reads": 0,
+          "origin_writes": 0,
+          "peer_errors": 0,
+          "peer_hits": 32,
+          "peer_reads": 32,
+          "peer_writes": 0,
+          "successes": 32
+        },
+        "rollback-to-direct": {
+          "app_verifications": 2,
+          "attempted_ops_per_second": 75950.328,
+          "authorization_checks": 2,
+          "authorization_denials": 0,
+          "cancelled": 0,
+          "coordination_capacity": 0,
+          "coordination_followers": 0,
+          "corrupt_peer_replies": 0,
+          "elapsed_ns": 26333,
+          "expected_rejections": 0,
+          "latency_p50_ns": 4084,
+          "latency_p95_ns": 21708,
+          "latency_p99_ns": 21708,
+          "mesh_verifications": 0,
+          "operations": 2,
+          "origin_failures": 0,
+          "origin_reads": 2,
+          "origin_writes": 0,
+          "peer_errors": 0,
+          "peer_hits": 0,
+          "peer_reads": 0,
+          "peer_writes": 0,
+          "successes": 2
+        },
+        "stale-owner": {
+          "app_verifications": 1,
+          "attempted_ops_per_second": 21164.021,
+          "authorization_checks": 1,
+          "authorization_denials": 0,
+          "cancelled": 0,
+          "coordination_capacity": 0,
+          "coordination_followers": 0,
+          "corrupt_peer_replies": 0,
+          "elapsed_ns": 47250,
+          "expected_rejections": 0,
+          "latency_p50_ns": 47084,
+          "latency_p95_ns": 47084,
+          "latency_p99_ns": 47084,
+          "mesh_verifications": 1,
+          "operations": 1,
+          "origin_failures": 0,
+          "origin_reads": 1,
+          "origin_writes": 0,
+          "peer_errors": 1,
+          "peer_hits": 0,
+          "peer_reads": 1,
+          "peer_writes": 0,
+          "successes": 1
+        },
+        "tenant-isolation": {
+          "app_verifications": 2,
+          "attempted_ops_per_second": 76353.363,
+          "authorization_checks": 3,
+          "authorization_denials": 1,
+          "cancelled": 0,
+          "coordination_capacity": 0,
+          "coordination_followers": 0,
+          "corrupt_peer_replies": 0,
+          "elapsed_ns": 39291,
+          "expected_rejections": 1,
+          "latency_p50_ns": 17750,
+          "latency_p95_ns": 18875,
+          "latency_p99_ns": 18875,
+          "mesh_verifications": 2,
+          "operations": 3,
+          "origin_failures": 0,
+          "origin_reads": 2,
+          "origin_writes": 0,
+          "peer_errors": 0,
+          "peer_hits": 0,
+          "peer_reads": 0,
+          "peer_writes": 0,
+          "successes": 2
+        }
+      },
+      "schema": 1,
+      "scope": "synthetic-gateway",
+      "source_commit": "855c7bd2bec0e8aa837eb3be72c53a89bae8f669",
+      "toolchain": "1.95.0"
+    },
+    "http2": {
+      "fixture": "http2",
+      "fixture_sha256": "33306ee53554577d68645960cdc2b9b71148df28c88ea14730008054fd38c1da",
+      "git_packages": {
+        "mesh-cache": "0.1.0",
+        "mesh-http": "0.2.0",
+        "mesh-transport": "0.2.0"
+      },
+      "manifest_sha256": null,
+      "normal_packages": [
+        "arc-swap",
+        "atomic-waker",
+        "aws-lc-rs",
+        "aws-lc-sys",
+        "bitflags",
+        "bytes",
+        "deranged",
+        "equivalent",
+        "errno",
+        "fnv",
+        "futures-core",
+        "futures-macro",
+        "futures-sink",
+        "futures-task",
+        "futures-util",
+        "h2",
+        "hashbrown",
+        "http",
+        "indexmap",
+        "itoa",
+        "libc",
+        "memchr",
+        "mesh-cache",
+        "mesh-gateway-http2",
+        "mesh-http",
+        "mesh-transport",
+        "mio",
+        "num-conv",
+        "once_cell",
+        "pin-project-lite",
+        "powerfmt",
+        "proc-macro2",
+        "quote",
+        "rcgen",
+        "rustix",
+        "rustls",
+        "rustls-pki-types",
+        "rustls-webpki",
+        "rustversion",
+        "serde_core",
+        "serde_json",
+        "slab",
+        "socket2",
+        "subtle",
+        "syn",
+        "thiserror",
+        "thiserror-impl",
+        "time",
+        "time-core",
+        "tokio",
+        "tokio-macros",
+        "tokio-rustls",
+        "tokio-util",
+        "tracing",
+        "tracing-core",
+        "unicode-ident",
+        "untrusted",
+        "yasna",
+        "zeroize",
+        "zmij"
+      ],
+      "normalized_lock_sha256": "23c7aae32a8e25cb238496aa090a2d9d8fa696d3804ea1a662de278929123dbf",
+      "pin": "candidate",
+      "result": {
+        "blackhole_isolation": {
+          "external_services": 0,
+          "healthy_sibling": true,
+          "outcome": "timeout"
+        },
+        "cancelled_bulk_backpressure": {
+          "admitted": 1,
+          "cancel_observed": true,
+          "client_send_accepted_bytes": 8192,
+          "sender_blocked": true,
+          "stream_permit_returned": true
+        },
+        "direct_h2_baseline": {
+          "connections": 1,
+          "dispatches": 1,
+          "mutual_tls": true,
+          "setup_and_echo_micros": 3429,
+          "status": 200,
+          "transport": "direct_h2"
+        },
+        "healthy_sibling_latency": {
+          "elapsed_micros": 403,
+          "limit_micros": 1000000,
+          "same_http2_connection": true
+        },
+        "pin_rotation_overlap": {
+          "live_links": 2,
+          "pin_revision": 1,
+          "predecessor_admitted": true,
+          "successor_admitted": true
+        },
+        "pin_withdrawal": {
+          "old_peer_dispatches": 1,
+          "pin_revision": 2,
+          "predecessor_admitted": false,
+          "retained_handle_rejected": true,
+          "successor_health": true
+        },
+        "pooled_http2_adapter": {
+          "connections": 1,
+          "mutual_tls": true,
+          "requests": 2,
+          "reused_health_micros": 292,
+          "setup_and_echo_micros": 2834,
+          "shared_pool": true,
+          "transport": "mesh_transport_http2"
+        },
+        "possible_dispatch_no_replay": {
+          "automatic_replays": 0,
+          "client_outcome": "unknown",
+          "connections": 2,
+          "headers_before_body": true,
+          "later_health": true,
+          "request_attempts": 1,
+          "server_effects": 1
+        },
+        "rollback_to_direct": {
+          "connections": 1,
+          "dispatches": 1,
+          "mutual_tls": true,
+          "setup_and_echo_micros": 2448,
+          "status": 200,
+          "transport": "direct_h2"
+        }
+      },
+      "schema": 1,
+      "scope": "synthetic-gateway",
+      "source_commit": "855c7bd2bec0e8aa837eb3be72c53a89bae8f669",
+      "toolchain": "1.95.0"
+    }
+  },
+  "identity": [
+    {
+      "cleanup": {
+        "checks": {},
+        "scratch_removed": true,
+        "teardown_completed": true
+      },
+      "environment": {
+        "arch": "aarch64",
+        "os": "macos"
+      },
+      "evidence": {
+        "empty_scope": "refused",
+        "fresh_predecessor": "refused_before_request",
+        "inflight_successor_dial": "admitted_after_current_snapshot",
+        "overlap_keys": "predecessor,successor",
+        "pin_revisions": "0->1->2",
+        "predecessor_stream": "completed_during_overlap",
+        "protocol": "http2",
+        "request_counts": "predecessor:1,successor:1,control:1,refused:0",
+        "stale_predecessor_dial": "refused_after_withdrawal",
+        "successor_request": "target-successor",
+        "successor_revision": "1",
+        "tls_ticket_resumption": "resumed_predecessor_refused_before_request",
+        "unaffected_peer": "control-stable",
+        "unrelated_scope": "refused",
+        "warm_predecessor": "refused_before_request"
+      },
+      "failure": null,
+      "failure_count": 0,
+      "features": [
+        "http2",
+        "http3"
+      ],
+      "fixtures": [
+        {
+          "name": "loopback_tcp",
+          "reason": null,
+          "required": true,
+          "status": "available"
+        }
+      ],
+      "load": {
+        "completed": 10,
+        "concurrency": 2,
+        "duration_ms": 49,
+        "offered": 10
+      },
+      "phases_ms": {
+        "check": 0,
+        "run": 50,
+        "setup": 0,
+        "teardown": 0
+      },
+      "revision": "855c7bd2bec0e8aa837eb3be72c53a89bae8f669",
+      "scenario": "peer_identity_rotation_http2",
+      "schema_version": 1,
+      "seed": 1,
+      "success_count": 10,
+      "timeout_ms": 40000,
+      "toolchain": "1.95.0",
+      "units": "rotation checks",
+      "verdict": "passed"
+    },
+    {
+      "cleanup": {
+        "checks": {},
+        "scratch_removed": true,
+        "teardown_completed": true
+      },
+      "environment": {
+        "arch": "aarch64",
+        "os": "macos"
+      },
+      "evidence": {
+        "empty_scope": "refused",
+        "fresh_predecessor": "refused_before_request",
+        "inflight_successor_dial": "admitted_after_current_snapshot",
+        "overlap_keys": "predecessor,successor",
+        "pin_revisions": "0->1->2",
+        "predecessor_stream": "completed_during_overlap",
+        "protocol": "http3",
+        "request_counts": "predecessor:1,successor:1,control:1,refused:0",
+        "stale_predecessor_dial": "refused_after_withdrawal",
+        "successor_request": "target-successor",
+        "successor_revision": "1",
+        "tls_ticket_resumption": "resumed_predecessor_refused_before_request",
+        "unaffected_peer": "control-stable",
+        "unrelated_scope": "refused",
+        "warm_predecessor": "refused_before_request"
+      },
+      "failure": null,
+      "failure_count": 0,
+      "features": [
+        "http2",
+        "http3"
+      ],
+      "fixtures": [
+        {
+          "name": "loopback_udp",
+          "reason": null,
+          "required": true,
+          "status": "available"
+        }
+      ],
+      "load": {
+        "completed": 10,
+        "concurrency": 2,
+        "duration_ms": 35,
+        "offered": 10
+      },
+      "phases_ms": {
+        "check": 0,
+        "run": 35,
+        "setup": 0,
+        "teardown": 0
+      },
+      "revision": "855c7bd2bec0e8aa837eb3be72c53a89bae8f669",
+      "scenario": "peer_identity_rotation_http3",
+      "schema_version": 1,
+      "seed": 1,
+      "success_count": 10,
+      "timeout_ms": 40000,
+      "toolchain": "1.95.0",
+      "units": "rotation checks",
+      "verdict": "passed"
+    }
+  ],
+  "msrv": {
+    "evidence_sha256": "2600fe339c239438bbbbabae87be7752281999b6aa3705d837373517b38ea53e",
+    "first": {
+      "cargo_commands": 15,
+      "cargo_elapsed_ms": 11982.962,
+      "checking": 19,
+      "compiling": 3,
+      "fresh": 584
+    },
+    "profiles": 14,
+    "shared_target": true,
+    "warm": {
+      "cargo_commands": 15,
+      "cargo_elapsed_ms": 2539.281,
+      "checking": 0,
+      "compiling": 0,
+      "fresh": 606
+    }
+  },
+  "platform": "macOS arm64",
+  "schema": 1,
+  "scope": "Local candidate checks, no release publication or bundle qualification",
+  "source_commit": "855c7bd2bec0e8aa837eb3be72c53a89bae8f669",
+  "toolchain": "1.95.0"
+}

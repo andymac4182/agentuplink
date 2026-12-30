@@ -15,9 +15,12 @@ SAMPLER = Path(__file__).with_name("peer-connection-cost.py")
 LINKS, SECONDS, RATE, FLOOR = 20_000, 60, 12_000, 10_000
 
 
-def build_info(messages, compact):
+def build_info(messages, compact, forwarding_targets=("tunnel_masque",)):
     # Both invocations select the same packages. Check what Cargo actually
     # compiled for the peer, including dependencies reused from its cache.
+    forwarding_targets = frozenset(forwarding_targets)
+    if forwarding_targets not in ({"tunnel_masque"}, {"tunnel_transport", "peer_stalls"}):
+        raise ValueError("unexpected compact event forwarding targets")
     graph, quinn, binaries = set(), [], []
     for item in messages:
         if item.get("reason") != "compiler-artifact":
@@ -26,7 +29,9 @@ def build_info(messages, compact):
         features = set(item["features"])
         if target == "quinn_proto":
             quinn.append(FEATURE in features)
-        if target in ("quinn_proto", "tunnel_masque"):
+        if target in forwarding_targets and (FEATURE in features) != compact:
+            raise ValueError(f"unexpected {FEATURE} setting for {target}")
+        if target == "quinn_proto" or target in forwarding_targets:
             features.discard(FEATURE)
         graph.add((item["package_id"], target, tuple(sorted(features))))
         if target == "peer_stalls" and item["executable"]:
@@ -120,13 +125,42 @@ def saturation_rows(binaries, hashes):
         yield row
 
 
+def event_throughput_rows(binaries, hashes):
+    """Repeat the two layouts uncapped with one-link controls on two Linux CPUs."""
+    cpus = sorted(os.sched_getaffinity(0))[:2]
+    if len(cpus) != 2:
+        raise ValueError("event throughput requires two CPUs")
+    links, rounds, minimum = 256, 500, 50_000
+    output = subprocess.check_output(
+        ["taskset", "-c", ",".join(map(str, cpus)), sys.executable, "-IB", SAMPLER,
+         "--repeats", "4", "--links", str(links), "--rounds", str(rounds),
+         "--minimum-operations", str(minimum), "--idle", "6", *binaries],
+        text=True, env=dict(os.environ, TOKIO_WORKER_THREADS="2"),
+    )
+    expected = ((binary, tags, count, operations)
+                for binary, tags in event_schedule(*binaries)
+                for count, operations in [(1, minimum), (links, links * rounds)])
+    for line, (binary, tags, count, operations) in zip(output.splitlines(), expected, strict=True):
+        row = json.loads(line)
+        if (row["binary"] != str(binary) or row["links"] != count or row["operations"] != operations
+                or row["passed"] is not True or row["tokio_worker_threads_env"] != "2"
+                or row["idle_seconds"] != 6 or row["memory_metric"] != "rss"):
+            raise ValueError("inconsistent event throughput workload or binary order")
+        row.update(binary=binary.name, sha256=hashes[binary], cpus=cpus, **tags)
+        yield row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revisions", type=Path, nargs=2, metavar=("BEFORE", "ADMISSION"),
                         help="compare two clean checkouts and the current one in all six orders")
     parser.add_argument("--saturation", type=Path, metavar="JSONL",
                         help="also measure uncapped throughput on the same three revision builds")
+    parser.add_argument("--event-throughput", type=Path, metavar="JSONL",
+                        help="also compare uncapped event throughput on two Linux CPUs")
     args = parser.parse_args()
+    if args.event_throughput and args.revisions:
+        parser.error("--event-throughput only applies to the two event layouts")
     if args.saturation and not args.revisions:
         parser.error("--saturation requires --revisions")
     if args.revisions:
@@ -145,6 +179,9 @@ def main():
     if len(set(hashes.values())) != (3 if args.revisions else 2):
         raise SystemExit("expected different executable images")
     run_schedule(schedule, hashes)
+    if args.event_throughput:
+        rows = event_throughput_rows(binaries, hashes)
+        args.event_throughput.write_text("".join(json.dumps(row) + "\n" for row in rows))
     if args.saturation:
         rows = list(saturation_rows(binaries, hashes))
         args.saturation.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -171,9 +208,8 @@ def run_schedule(schedule, hashes):
         else:
             row = json.loads(sample.stdout)
             append_counts(row, sample.stderr)
-            if "revision" in tags:
-                setup, = re.findall(r"^cost idle links=20000 setup_s=(\d+(?:\.\d+)?)$", sample.stderr, re.M)
-                row["setup_seconds"] = float(setup)
+            setup, = re.findall(r"^cost idle links=20000 setup_s=(\d+(?:\.\d+)?)$", sample.stderr, re.M)
+            row["setup_seconds"] = float(setup)
         row.update(binary=binary.name, sha256=hashes[binary], **tags)
         print(json.dumps(row), flush=True)
         passed &= sample.returncode == 0 and row["passed"]

@@ -293,6 +293,36 @@ class MeshPerformanceGateTests(unittest.TestCase):
             ],
         }
 
+    def test_rpc_only_budgets_group_repeats_but_require_each_exact_match(self):
+        def read(side):
+            revision = self.baseline if side == "baseline" else self.candidate
+            rows = []
+            for mode in ("h2", "h3"):
+                for repeat in (1, 2):
+                    item = self.mixed_row(side, revision, repeat)["loads"][0]["measurement"]
+                    item["environment"]["mode"] = mode
+                    item["load"]["match_id"] = f"rpc-only-{mode}-{repeat}"
+                    rows.append(item)
+            source = {"rows": rows, "sha256": "1" * 64,
+                      "context": {"workload_cases": {"integrated_relay": ["mesh-bench-call"]}}}
+            observations, reasons = GATE.direct_measurement_observations(
+                "349", side, source, revision, self.profile)
+            self.assertFalse(reasons)
+            return observations
+
+        baseline, candidate = read("baseline"), read("candidate")
+        self.assertEqual(baseline[0]["case_key"], baseline[1]["case_key"])
+        self.assertNotEqual(baseline[0]["match_id"], baseline[1]["match_id"])
+        self.assertNotEqual(baseline[0]["case_key"], baseline[2]["case_key"])
+        GATE.compare_observation_profiles(baseline, candidate, "349")
+        with self.assertRaisesRegex(GATE.GateError, "match IDs differ"):
+            GATE.compare_observation_profiles(
+                baseline, [{**candidate[0], "match_id": "wrong"}, *candidate[1:]], "349")
+        with self.assertRaisesRegex(GATE.GateError, "case/repeat samples differ"):
+            GATE.compare_observation_profiles(baseline, candidate[:-1], "349")
+        with self.assertRaisesRegex(GATE.GateError, "duplicates comparison key"):
+            GATE.compare_observation_profiles(baseline, candidate + [candidate[0]], "349")
+
     def test_mixed_sample_requires_overlap_and_counts_only_verified_bulk_exchanges(self):
         def read(rows):
             source = {"rows": rows, "context": self.context("361"), "sha256": "1" * 64}

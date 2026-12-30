@@ -101,15 +101,40 @@ struct Results {
     /// Time of the last completion or error, before joining and sorting samples.
     elapsed: Duration,
     micros: Vec<u32>,
+    queue_micros: Vec<u32>,
+    request_micros: Vec<u32>,
     failures: BTreeMap<String, u64>,
     /// Answers in each second.
     seconds: BTreeMap<u64, u64>,
 }
 
+fn latency_ms(values: &mut [u32]) -> Option<serde_json::Value> {
+    values.sort_unstable();
+    let at = |hundredths: usize| {
+        let index = (values.len() * hundredths / 10_000).min(values.len() - 1);
+        f64::from(values[index]) / 1_000.0
+    };
+    (!values.is_empty())
+        .then(|| json!({"p50": at(5_000), "p95": at(9_500), "p99": at(9_900), "max": at(10_000)}))
+}
+
 impl Results {
-    fn record(&mut self, started: Instant, due: Instant, finished: Instant, answered: bool) {
+    fn record(
+        &mut self,
+        started: Instant,
+        due: Instant,
+        dispatched: Instant,
+        finished: Instant,
+        answered: bool,
+    ) {
         self.elapsed = finished.duration_since(started);
         if answered {
+            let queue = dispatched.duration_since(due).as_micros();
+            let request = finished.duration_since(dispatched).as_micros();
+            self.queue_micros
+                .push(u32::try_from(queue).unwrap_or(u32::MAX));
+            self.request_micros
+                .push(u32::try_from(request).unwrap_or(u32::MAX));
             let took = finished.duration_since(due).as_micros();
             self.micros.push(u32::try_from(took).unwrap_or(u32::MAX));
             *self.seconds.entry(self.elapsed.as_secs()).or_default() += 1;
@@ -273,10 +298,12 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
             tokio::time::sleep_until(due).await;
         }
         let target = &load.targets[slot];
+        let dispatched = Instant::now();
         let asked = tokio::time::timeout(TIMEOUT, caller.ask(&load, target, index + 1)).await;
         results.record(
             load.started,
             due,
+            dispatched,
             Instant::now(),
             matches!(&asked, Ok(Ok(()))),
         );
@@ -490,6 +517,8 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
         let one = one.await?;
         results.elapsed = results.elapsed.max(one.elapsed);
         results.micros.extend(one.micros);
+        results.queue_micros.extend(one.queue_micros);
+        results.request_micros.extend(one.request_micros);
         for (failure, count) in one.failures {
             *results.failures.entry(failure).or_default() += count;
         }
@@ -497,7 +526,6 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
             *results.seconds.entry(second).or_default() += count;
         }
     }
-    results.micros.sort_unstable();
     let completions = results.completions(seconds);
     let steady = interior(&completions);
     let late: u64 = results
@@ -505,12 +533,6 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
         .range(u64::from(seconds)..)
         .map(|(_, n)| n)
         .sum();
-    let at = |hundredths: usize| {
-        let index = (results.micros.len() * hundredths / 10_000).min(results.micros.len() - 1);
-        f64::from(results.micros[index]) / 1_000.0
-    };
-    let times = (!results.micros.is_empty())
-        .then(|| json!({"p50": at(5_000), "p95": at(9_500), "p99": at(9_900), "max": at(10_000)}));
     println!(
         "{}",
         json!({
@@ -527,7 +549,9 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
             "answered": results.micros.len(),
             "failures": results.failures,
             "seconds": results.elapsed.as_secs_f64(),
-            "milliseconds": times,
+            "milliseconds": latency_ms(&mut results.micros),
+            "schedule_delay_ms": latency_ms(&mut results.queue_micros),
+            "request_ms": latency_ms(&mut results.request_micros),
             "completed_per_second": completions,
             "answered_after_window": late,
             "slowest_second_range": steady.map(|_| json!({"start": 1, "end_exclusive": seconds - 1})),
@@ -632,9 +656,23 @@ mod tests {
         let mut results = Results::default();
         let start = Instant::now();
         let due = start + Duration::from_millis(750);
-        results.record(start, due, start + Duration::from_secs(2), true);
-        results.record(start, due, start + Duration::from_secs(3), false);
+        results.record(
+            start,
+            due,
+            start + Duration::from_secs(1),
+            start + Duration::from_secs(2),
+            true,
+        );
+        results.record(
+            start,
+            due,
+            start + Duration::from_secs(1),
+            start + Duration::from_secs(3),
+            false,
+        );
         assert_eq!(results.micros, [1_250_000]);
+        assert_eq!(results.queue_micros, [250_000]);
+        assert_eq!(results.request_micros, [1_000_000]);
         assert_eq!(results.completions(4), [0, 0, 1, 0]);
         assert_eq!(results.elapsed, Duration::from_secs(3));
     }

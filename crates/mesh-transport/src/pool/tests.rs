@@ -629,6 +629,41 @@ async fn a_link_that_ended_before_its_dial_did_is_not_pooled() {
     net.assert_reclaimed().await;
 }
 
+/// Eviction claimed the link but the transport task has yet to close it.
+async fn claim_before_close(link: &FakeLink) {
+    IdleEviction::new(link.usage.clone(), Duration::from_millis(100))
+        .claimed()
+        .await;
+    assert!(!link.is_closed());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_dial_claimed_before_installation_releases_the_turn_and_permit() {
+    let net = Net::new(small());
+    let to = key(1, "peer.test");
+    let request = Request {
+        key: to.clone(),
+        any_link: false,
+        admission: Fake::default(),
+        deadline: Instant::now() + DIAL,
+    };
+    let result = net
+        .pool
+        .checkout(request, |dial| async {
+            let link = FakeLink::new(dial, net.cancel.child_token(), 0);
+            claim_before_close(&link).await;
+            Ok::<_, PoolError>(link)
+        })
+        .await;
+    assert_eq!(result.unwrap_err(), PoolError::LinkClosed);
+    assert_eq!(net.connected.load(Ordering::SeqCst), 0);
+    let next = net.checkout(to, Plan::Connect).await.unwrap();
+    assert_eq!(net.connected.load(Ordering::SeqCst), 1);
+    drop(next);
+    net.pool.shutdown().await.unwrap();
+    net.assert_reclaimed().await;
+}
+
 /// A caller that still holds a link says nothing about whether it works.
 #[tokio::test(start_paused = true)]
 async fn a_held_link_that_ended_is_not_handed_out_again() {
@@ -739,6 +774,18 @@ async fn a_link_made_beside_the_pooled_one_replaces_it_only_while_it_is_open() {
         permit,
     };
     let make = |permit| FakeLink::new(beside(permit), net.cancel.child_token(), 0);
+    let claimed = make(net.pool.spare_permit().unwrap());
+    claim_before_close(&claimed).await;
+    assert!(
+        net.pool
+            .replace_silent(to.clone(), claimed.clone())
+            .await
+            .is_none()
+    );
+    assert!(claimed.is_closed());
+    assert_eq!(claimed.usage.handles(), 0);
+    assert!(!pooled.link().usage.is_retired());
+    drop(claimed);
     let closed = make(net.pool.spare_permit().unwrap());
     closed.close();
     assert!(net.pool.replace_silent(to.clone(), closed).await.is_none());
@@ -1091,6 +1138,13 @@ async fn a_better_carrier_takes_new_requests_and_leaves_the_old_ones_alone() {
         };
         link(dial, rank)
     };
+    let claimed = made(net.pool.spare_permit().unwrap(), 0);
+    claim_before_close(&claimed).await;
+    assert!(!net.pool.prefer(to.clone(), claimed.clone()).await);
+    assert!(claimed.is_closed());
+    assert_eq!(claimed.usage.handles(), 0);
+    assert!(!worse.handle.link().usage.is_retired());
+    drop(claimed);
     let same = made(net.pool.spare_permit().unwrap(), 1);
     assert!(!net.pool.prefer(to.clone(), same).await);
     let revoked = made(net.pool.spare_permit().unwrap(), 0);

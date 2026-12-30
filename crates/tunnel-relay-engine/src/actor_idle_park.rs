@@ -641,10 +641,16 @@ impl RelayActor {
     }
 
     pub(super) fn finish_park_wake(&mut self, key: &SessionKey) {
-        let held = self
-            .session_mut(key)
-            .map(|session| std::mem::take(&mut session.idle_park.held))
-            .unwrap_or_default();
+        let Some(session) = self.session_mut(key) else {
+            return;
+        };
+        // Only a verified, installed wake carrier reaches this point. Its
+        // predecessor may have been parked for several rotation intervals.
+        // Do not immediately replace the new socket while admitting held work.
+        session.last_rotation = Instant::now();
+        session.rotation_deferred_since = None;
+        session.rotation_unready_since = None;
+        let held = std::mem::take(&mut session.idle_park.held);
         for item in held {
             match item {
                 HeldKind::Echo(request) => {
@@ -702,6 +708,37 @@ mod tests {
         fleet_maintenance_tests::{identity, key},
         stream_identity_tests::{admitted_control_actor, enable_active_rotation},
     };
+
+    #[test]
+    fn successful_wake_starts_a_full_rotation_interval() {
+        let active = key(0);
+        let (mut actor, _control) = admitted_control_actor(identity(&active, 0), active.clone());
+        enable_active_rotation(&mut actor, &active);
+        let session = actor.session_mut(&active).unwrap();
+        let interval = Duration::from_millis(
+            session
+                .rotation
+                .as_ref()
+                .unwrap()
+                .state
+                .config()
+                .rotation_interval_ms,
+        );
+        let before = Instant::now();
+        session.last_rotation = before - interval;
+        session.rotation_deferred_since = Some(before);
+        session.rotation_unready_since = Some(before);
+        assert!(session.rotation_is_due(before));
+
+        actor.finish_park_wake(&active);
+        let session = actor.session_for(&active).unwrap();
+        assert!(session.last_rotation >= before);
+        assert!(session.rotation_deferred_since.is_none());
+        assert!(session.rotation_unready_since.is_none());
+        let deadline = session.last_rotation + interval;
+        assert!(!session.rotation_is_due(deadline - Duration::from_millis(1)));
+        assert!(session.rotation_is_due(deadline));
+    }
 
     #[test]
     fn completed_park_releases_spare_storage_and_preserves_stream_fences() {

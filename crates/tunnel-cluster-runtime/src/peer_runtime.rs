@@ -1306,7 +1306,7 @@ impl PeerRuntime {
         let mut unread = None;
         let envelope_record = loop {
             if unread.is_none() {
-                let Some(chunk) = recv.recv_chunk().await? else {
+                let Some(chunk) = recv.recv_owned_chunk().await? else {
                     return Err(PeerRuntimeError::Closed);
                 };
                 unread = Some(Unread::from(chunk));

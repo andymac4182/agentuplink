@@ -1,11 +1,21 @@
 [package]
 name = "tunnel-exit-node"
+default-run = "tunnel-exit-node"
 description = "Mutually authenticated outbound agent tunnel CLI and client runtime"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
+
+# Keep the shutdown gate's instrumented client out of the ordinary CLI path.
+[[bin]]
+name = "m606-shutdown-client"
+path = "src/m606_shutdown_client.rs"
+required-features = ["test-hooks"]
+test = false
+bench = false
+doc = false
 
 [dependencies]
 tunnel-core.workspace = true

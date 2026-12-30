@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+from functools import cache
 import hashlib
 from html import escape
 from html.parser import HTMLParser
@@ -10,10 +11,12 @@ from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from urllib.parse import unquote, urlsplit
 
 
@@ -329,7 +332,99 @@ def render_staging_page(releases, selected):
 '''
 
 
-def copy_rustdoc(source, destination, manifest):
+# Cargo 1.95 --no-deps emits these unresolved links in documentation
+# inherited from dependency traits. Resolve only the observed Rust paths.
+INHERITED_LINKS = {
+    "dispatcher#setting-the-default-subscriber": ("tracing", "dispatcher/index.html#setting-the-default-subscriber"),
+    "super::Subscriber": ("tracing", "trait.Subscriber.html"),
+    "super::Span::current()": ("tracing", "struct.Span.html#method.current"),
+    "crate::Span": ("tracing", "struct.Span.html"),
+    "AsyncWrite::poll_write": ("tokio", "io/trait.AsyncWrite.html#tymethod.poll_write"),
+    "AsyncWrite::poll_write_vectored": ("tokio", "io/trait.AsyncWrite.html#method.poll_write_vectored"),
+    "AsyncWriteExt::write": ("tokio", "io/trait.AsyncWriteExt.html#method.write"),
+}
+
+
+def dependency_links(lock):
+    packages = tomllib.loads(lock.decode("utf-8")).get("package", [])
+    for reference, (crate, item) in INHERITED_LINKS.items():
+        versions = {p["version"] for p in packages if p["name"] == crate}
+        if len(versions) == 1:
+            version, = versions
+            if MANIFEST_MODULE.SEMVER.fullmatch(version):
+                yield reference, f"https://docs.rs/{crate}/{version}/{crate}/{item}"
+
+
+def readme_links(reader, commit, package, page):
+    """Resolve links embedded by include_str! relative to their committed README."""
+    readme = f"crates/{package}/README.md"
+    if readme not in {path for _, path in SOURCE_LINKS}:
+        return
+    contents = reader.committed_files(commit, [readme])[readme].decode("utf-8")
+    for href in sorted(set(re.findall(r"\]\(([\w./-]+(?:#[\w-]+)?)\)", contents))):
+        if f'href="{href}"' not in page:
+            continue
+        relative, separator, fragment = href.partition("#")
+        path = posixpath.normpath(posixpath.join(posixpath.dirname(readme), relative))
+        if not path.startswith(("crates/", "tests/")):
+            raise StageError(f"README link outside supported source roots: {href}")
+        if posixpath.splitext(path)[1]:
+            reader.committed_files(commit, [path])
+            kind = "blob"
+        else:
+            reader.tree_ids(commit, [path])
+            kind = "tree"
+        yield href, f"{REPOSITORY_URL}/{kind}/{commit}/{path}{separator}{fragment}"
+
+
+def omit_empty_implementors(api, page, text):
+    # Rustdoc references an optional implementation list even for traits
+    # with no implementors. Keep existing lists and all other script tags.
+    path = page.relative_to(api)
+    prefix = "../" * (len(path.parts) - 1)
+    empty = '<div id="implementors-list"></div>'
+    optional = re.compile(
+        re.escape(empty) + r'<script src="(' + re.escape(prefix + "trait.impl/" + path.parts[0] + "/")
+        + r'(?:\w+/)*' + re.escape(page.stem + ".js") + r')" async></script>'
+    )
+    return optional.sub(lambda m: m[0] if (page.parent / m[1]).exists() else empty, text)
+
+
+def prepare_rustdoc(api, manifest, reader):
+    """Adapt a staged copy of Cargo's multi-crate output, leaving the input intact."""
+    commit = manifest["source_commit"]
+    packages = {safe_package_doc_name(name): name for name in sorted(manifest["packages"])}
+    index = api / "index.html"
+    if not index.exists() and (api / "help.html").is_file():
+        links = "".join(f'<li><a href="{key}/index.html">{name}</a></li>' for key, name in packages.items())
+        index.write_text(
+            '<!doctype html><html lang="en"><meta charset="utf-8"><title>Shared mesh API</title>'
+            '<main><a href="../index.html">Version and migration notes</a>'
+            f'<h1>Crate documentation</h1><ul>{links}</ul></main></html>\n', encoding="utf-8",
+        )
+    inherited = dict(dependency_links(reader.committed_files(commit, ["Cargo.lock"])["Cargo.lock"]))
+    for page in api.rglob("*.html"):
+        original = page.read_text(encoding="utf-8")
+        if '<meta name="generator" content="rustdoc">' not in original:
+            continue
+        text = original
+        if page.name == "index.html" and page.parent.parent == api and page.parent.name in packages:
+            for source, url in readme_links(reader, commit, packages[page.parent.name], text):
+                text = text.replace(f'href="{source}"', f'href="{url}"')
+        for source in INHERITED_LINKS:
+            old = f'href="{source}"'
+            if old in text:
+                if source not in inherited:
+                    raise StageError(f"no unique locked dependency for Rustdoc link: {source}")
+                text = text.replace(old, f'href="{inherited[source]}"')
+
+        if page.name.startswith("trait."):
+            text = omit_empty_implementors(api, page, text)
+        if text != original:
+            page.write_text(text, encoding="utf-8")
+
+
+def copy_rustdoc(source, destination, manifest, reader):
     if source.is_symlink() or not source.is_dir():
         raise StageError(f"rustdoc output directory does not exist: {source}")
     for name in manifest["packages"]:
@@ -340,6 +435,7 @@ def copy_rustdoc(source, destination, manifest):
         if path.is_symlink():
             raise StageError("rustdoc output must not contain symlinks")
     shutil.copytree(source, destination, symlinks=False)
+    prepare_rustdoc(destination, manifest, reader)
 
 
 def file_digest(path):
@@ -367,6 +463,7 @@ class HtmlReferences(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.references = []
         self.anchors = set()
+        self.rustdoc = False
         self.options = []
         self.selected_options = []
         self.stage_schema = None
@@ -375,6 +472,8 @@ class HtmlReferences(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
+        if tag == "meta" and values.get("name") == "generator" and values.get("content") == "rustdoc":
+            self.rustdoc = True
         if tag == "meta" and values.get("name") == "mesh-doc-stage-schema":
             self.stage_schema = values.get("content")
         elif tag == "meta" and values.get("name") == "mesh-doc-selector-schema":
@@ -401,30 +500,47 @@ def html_info(path):
     return parser
 
 
+def has_anchor(page, info, fragment):
+    # Rustdoc percent-encodes some generated impl IDs in both attributes.
+    decoded = unquote(fragment)
+    if fragment in info.anchors or decoded in info.anchors:
+        return True
+    # Source pages use JavaScript to select a range of numbered line IDs.
+    if info.rustdoc and page.name.endswith(".rs.html") and re.fullmatch(r"[0-9]+-[0-9]+", decoded):
+        start, end = decoded.split("-")
+        return start in info.anchors and end in info.anchors and int(start) <= int(end)
+    return False
+
+
 def verify_local_links(output):
-    html_files = sorted(output.rglob("*.html"))
-    pages = {path: html_info(path) for path in html_files}
     root = output.resolve()
+    pages = {path: html_info(path) for path in sorted(root.rglob("*.html"))}
+
+    # Resolve each path once per check. Rustdoc links many fragments to the
+    # same source page, and a later --check must notice any file changes.
+    @cache
+    def local_file(path):
+        target = path.resolve()
+        if target.is_dir():
+            target = (target / "index.html").resolve()
+        if not target.is_relative_to(root):
+            raise StageError(f"local documentation link escapes staging output: {path}")
+        return target if target.is_file() else None
+
     for page, content in pages.items():
         for reference, _ in content.references:
+            if content.rustdoc and re.match(r"^\w+::", reference):
+                raise StageError(f"unresolved Rustdoc path: {page.relative_to(root)}: {reference}")
             parts = urlsplit(reference)
             if parts.scheme or parts.netloc:
                 continue
-            relative = unquote(parts.path)
-            target = (page.parent / relative).resolve() if relative else page.resolve()
-            if target.is_dir():
-                target = target / "index.html"
-            try:
-                target.relative_to(root)
-            except ValueError as error:
-                raise StageError(f"local documentation link escapes staging output: {page}: {reference}") from error
-            if not target.is_file():
-                raise StageError(f"broken local documentation link: {page.relative_to(output)}: {reference}")
-            fragment = unquote(parts.fragment)
-            if fragment and target.suffix.lower() == ".html" and (
-                target not in pages or fragment not in pages[target].anchors
+            target = local_file(page.parent / unquote(parts.path) if parts.path else page)
+            if target is None:
+                raise StageError(f"broken local documentation link: {page.relative_to(root)}: {reference}")
+            if parts.fragment and target.suffix.lower() == ".html" and (
+                target not in pages or not has_anchor(target, pages[target], parts.fragment)
             ):
-                raise StageError(f"broken local documentation anchor: {page.relative_to(output)}: {reference}")
+                raise StageError(f"broken local documentation anchor: {page.relative_to(root)}: {reference}")
 
 
 def verify_version_source_links(repository, page, manifest, reader=None):
@@ -597,7 +713,7 @@ def install_stage(repository, manifest_data, rustdoc, output, manifest, feature_
     installed = False
     try:
         (temporary / "release-manifest.json").write_bytes(manifest_data)
-        copy_rustdoc(rustdoc, temporary / "api", manifest)
+        copy_rustdoc(rustdoc, temporary / "api", manifest, reader)
         (temporary / "index.html").write_text(
             render_version_page(manifest, feature_defaults), encoding="utf-8"
         )

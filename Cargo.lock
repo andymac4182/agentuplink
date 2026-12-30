@@ -2108,7 +2108,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "http",
@@ -2133,7 +2133,7 @@ dependencies = [
 
 [[package]]
 name = "mesh-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -4359,6 +4359,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "mesh-http",
  "quinn",
  "rcgen",
  "rustls",

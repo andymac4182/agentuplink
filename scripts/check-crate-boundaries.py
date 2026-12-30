@@ -1469,8 +1469,8 @@ def main(argv: list[str]) -> int:
             profiles.append(profile)
             print_profile(profile, toolchain)
 
-    # Preserve the original throwaway target for the general gate. The mesh
-    # MSRV lane accepts an owned target so it can reuse a warm local build.
+    # Both suites can reuse a serialized target. A caller without an owned
+    # target gets a disposable directory for this invocation.
     if args.target_dir:
         target_dir = args.target_dir.expanduser().absolute()
         if args.compile:

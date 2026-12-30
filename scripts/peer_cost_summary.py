@@ -1,4 +1,4 @@
-"""Compare alternating connection samples or all six orders of three peer revisions."""
+"""Compare alternating connection samples, QUIC event layouts or three peer revisions."""
 
 import itertools
 import json
@@ -65,9 +65,10 @@ def compare(rows):
     return pairs
 
 
-def report(pairs):
-    print(f"Pairs: {len(pairs)}. Control and candidate in first appearance order.", file=sys.stderr)
-    print("metric,control median,candidate median,median paired change,lower,equal,higher")
+def report(pairs, names=("control", "candidate")):
+    print(f"Pairs: {len(pairs)}. {names[0].capitalize()} and {names[1]} in first appearance order.",
+          file=sys.stderr)
+    print(f"metric,{names[0]} median,{names[1]} median,median paired change,lower,equal,higher")
     for key in pairs[0][0]:
         values = [(a[key], b[key]) for a, b in pairs]
         a, b = zip(*values)
@@ -82,16 +83,16 @@ def report(pairs):
               f"{change},{lower},{len(values) - lower - higher},{higher}")
 
 
-def revision_metrics(row):
+def revision_metrics(row, *, layout="default"):
     """Validate one complete peer capacity window and its per-pair denominators."""
     counts = row["completed_per_second"]
-    if (row["test"] != "sustained_peer_capacity" or row["layout"] != "default"
+    if (row["test"] != "sustained_peer_capacity" or row["layout"] != layout
             or row["links"] != 20_000 or row["unique_links"] != row["links"]
             or row["seconds"] != 60 or row["offered_rps"] != 12_000
             or len(counts) != 60 or any(type(n) is not int or n < 10_000 for n in counts)
             or row["minimum_rps"] != min(counts) or sum(counts) != row["operations"]
             or any(type(row[k]) is not int or row[k] < 0
-                   for k in ("issued", "unsent", "answered_after_window"))
+                   for k in ("issued", "unsent", "answered_after_window", "operations", "errors"))
             or row["issued"] + row["unsent"] != 720_000
             or row["operations"] + row["answered_after_window"] != row["issued"]
             or row["errors"] != 0):
@@ -103,7 +104,7 @@ def revision_metrics(row):
     costs = {"operations_per_second": rate,
              "cpu_us_per_operation": row["active_cpu_cores"] * 1e6 / rate}
     for phase in ("idle", "active"):
-        if row[f"{phase}_samples"] < 3:
+        if type(row[f"{phase}_samples"]) is not int or row[f"{phase}_samples"] < 3:
             raise ValueError("insufficient process samples")
         costs[f"{phase}_rss_kib_per_pair"] = row[f"{phase}_rss_kib"] / row["links"]
         costs[f"{phase}_cpu_us_per_pair_second"] = row[f"{phase}_cpu_cores"] * 1e6 / row["links"]
@@ -114,6 +115,29 @@ def revision_metrics(row):
     if not all(math.isfinite(v) and v >= 0 for v in (*metrics.values(), latency["max"])):
         raise ValueError("non-finite or negative metric")
     return metrics
+
+
+def report_events(rows):
+    """Match four alternating pairs by layout, executable and workload."""
+    if len(rows) != 8 or any(not isinstance(r, dict) or r.get("incomplete")
+                             or r.get("passed") is not True for r in rows):
+        raise ValueError("expected eight passing event windows")
+    layouts = ("default", "compact")
+    hashes = [r.get("sha256") for r in rows[:2]]
+    if (not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in hashes)
+            or hashes[0] == hashes[1]):
+        raise ValueError("expected distinct default and compact binary digests")
+    pairs = []
+    for pair in range(1, 5):
+        group = rows[2 * (pair - 1):2 * pair]
+        if pair % 2 == 0:
+            group.reverse()
+        for row, digest in zip(group, hashes):
+            if (type(row.get("pair")) is not int or row["pair"] != pair
+                    or row.get("sha256") != digest):
+                raise ValueError(f"mismatched pair or build in pair {pair}")
+        pairs.append(tuple(revision_metrics(row, layout=layout) for row, layout in zip(group, layouts)))
+    report(pairs, layouts)
 
 
 def saturation_metrics(row):
@@ -175,11 +199,13 @@ if __name__ == "__main__":
         rows = [json.loads(line) for line in sys.stdin]
         if sys.argv[1:] == ["--revisions"]:
             report_revisions(rows)
+        elif sys.argv[1:] == ["--events"]:
+            report_events(rows)
         elif sys.argv[1:] == ["--saturation"]:
             report_revisions(rows, saturation_metrics)
         elif not sys.argv[1:]:
             report(compare(rows))
         else:
-            sys.exit("usage: peer_cost_summary.py [--revisions | --saturation] < samples.jsonl")
+            sys.exit("usage: peer_cost_summary.py [--events | --revisions | --saturation] < samples.jsonl")
     except (KeyError, TypeError, ValueError, OverflowError) as error:
         sys.exit(f"Invalid paired input: {error}")

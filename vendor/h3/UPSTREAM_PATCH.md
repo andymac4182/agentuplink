@@ -13,6 +13,12 @@ from the encoder handles short symbols, falling back to the original bit
 decoder for longer ones and padding. The test build exposes the same
 state trait as the optional backend to run both feature configurations.
 
+The stateless decoder now keeps a single valid field in a one-element
+vector and reserves up to eight entries when the first field is
+`:method`. The hint is capped by the remaining encoded bytes. The first
+field must pass the decoded limit before either optimization, and the
+decoder checks the full section at every split in the new tests.
+
 The client exposes `wait_for_remote_goaway` for the private peer driver.
 It waits for a validated GOAWAY without opening a new stream. Client and
 server connections expose `wait_for_peer_settings` to wait for the peer's
@@ -57,6 +63,12 @@ Run the buffer and frame tests and `client_close_only_on_last_sender_drop`.
 
 Reuse parsed URI components when reconstructing requests. A status-only
 response skips the allocation for regular headers. Run the header tests.
+
+For small sections the regular header map reserves slots only for fields
+after the leading pseudo-fields. Every field still goes through the same
+validation. Larger sections keep the up-front capacity check on the full
+field count. Run `small_requests_size_the_map_for_regular_fields_only`
+and `rejects_too_many_header_fields` as well as the ordering tests.
 
 A 200 response with no other fields uses a static three-byte QPACK block.
 Only the exact block takes the client shortcut, and both ends still apply

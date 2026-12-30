@@ -141,6 +141,8 @@ publish = false
                         *(
                             ["--default-features"]
                             if name.endswith("-default") or name == "mesh-cache-default-consumer"
+                            else ["--all-features"]
+                            if name.endswith("-all-features")
                             else ["--only-explicit-features", "--features", ",".join(peer_features[name])]
                             if name in peer_features
                             else ["--only-explicit-features"]
@@ -159,6 +161,10 @@ publish = false
                     ("mesh-transport-http2-consumer", "mesh-transport"),
                     ("mesh-transport-http3-consumer", "mesh-transport"),
                     ("mesh-transport-http2-http3-consumer", "mesh-transport"),
+                    ("mesh-cache-all-features", "mesh-cache"),
+                    ("mesh-transport-default", "mesh-transport"),
+                    ("mesh-transport-minimal", "mesh-transport"),
+                    ("mesh-transport-all-features", "mesh-transport"),
                     ("ninep-wire-default", "ninep-wire"),
                     ("redis-transport-default", "redis-transport"),
                     ("mesh-redis-default", "mesh-redis"),
@@ -215,6 +221,33 @@ publish = false
                 self.assertIn("differs", checked.stderr)
                 self.assertNotEqual(checked.returncode, 0)
 
+    def test_check_preserves_json_value_types(self):
+        original = self.run_manifest()
+        self.assertEqual(original.returncode, 0, original.stderr)
+        for schema in (True, 1.0):
+            with self.subTest(schema=schema):
+                changed = {**json.loads(original.stdout), "schema": schema}
+                manifest = self.write(self.root, "tampered.json", json.dumps(changed))
+                checked = self.run_manifest("--check", manifest)
+                self.assertNotEqual(checked.returncode, 0)
+                self.assertIn("differs", checked.stderr)
+
+    def test_candidate_cannot_drop_a_baseline_library(self):
+        workspace = self.source / "Cargo.toml"
+        old = workspace.read_text(encoding="utf-8")
+        changed = old.replace('compatibility = ["mesh-redis"]', 'compatibility = []')
+        changed = changed.replace('fixtures = [', 'fixtures = ["mesh-redis", ')
+        workspace.write_text(changed, encoding="utf-8")
+        result = self.run_manifest(repository=self.source, candidate=self.commit())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("supported package inventory changed", result.stderr)
+
+    def test_comparison_requires_empty_pending_and_missing_lists(self):
+        for field in ("pending_profiles", "required_profiles_missing"):
+            with self.subTest(field=field):
+                self.compatibility.write_text(json.dumps({**self.report, field: False}))
+                self.assertNotEqual(self.run_manifest().returncode, 0)
+
     def test_reports_from_another_commit_cannot_qualify_candidate(self):
         self.report["candidate"]["commit"] = self.previous
         self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
@@ -223,6 +256,34 @@ publish = false
         self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
         self.benchmark.write_text(json.dumps({"source_commit": self.previous, "source_clean": True, "variant": "http3"}))
         self.assertIn("benchmark evidence must contain successful samples", self.run_manifest().stderr)
+
+    def test_every_compared_profile_is_required(self):
+        for name in ("mesh-cache-all-features", "mesh-transport-minimal", "mesh-transport-default",
+                     "mesh-transport-all-features", "mesh-redis-default"):
+            with self.subTest(name=name):
+                remaining = [p for p in self.report["profiles"] if p["name"] != name]
+                self.compatibility.write_text(json.dumps({**self.report, "profiles": remaining}))
+                result = self.run_manifest()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(name, result.stderr)
+
+    def test_rejects_untested_configuration_on_non_consumer_profile(self):
+        for change in ({"dependencies": ["unverified"]}, {"exit_code": False}, {"features": ["extra"]}):
+            with self.subTest(change=change):
+                profiles = [{**p, **change} if p["name"] == "ninep-wire-default" else p
+                            for p in self.report["profiles"]]
+                self.compatibility.write_text(json.dumps({**self.report, "profiles": profiles}))
+                self.assertIn("invalid or incomplete compatibility profile ninep-wire-default",
+                              self.run_manifest().stderr)
+
+    def test_rejects_profile_not_selected_by_the_source_matrix(self):
+        extra = next(p.copy() for p in self.report["profiles"] if p["name"] == "ninep-wire-default")
+        extra.update(name="ninep-wire-minimal", default_features=False,
+                     command=[*extra["command"][:-1], "--only-explicit-features"])
+        self.report["profiles"].append(extra)
+        self.compatibility.write_text(json.dumps(self.report))
+        self.assertIn("invalid or incomplete compatibility profile ninep-wire-minimal",
+                      self.run_manifest().stderr)
 
     def test_http2_profile_must_enable_http2(self):
         profile = next(

@@ -73,3 +73,13 @@ the real #373/#374/#376/#377 evidence artifacts, a first clean-consumer build
 from the qualified immutable release, a supervised failed-gate/interruption
 rehearsal, and an operator-owned publication review. This source task does not
 claim those release outcomes.
+
+## Failed performance check at 855c7bd2b
+
+The [candidate manifest and input records](evidence/mesh/performance-855c7bd2b/README.md)
+resolve both pinned revisions and reproduce the failed decision. Passing
+the actual report and raw samples to `check_performance` blocked the
+candidate before publication. The manifest identifies a local API baseline
+and a proposed candidate. The baseline is available for comparison and
+does not establish a previously supported library release. No release
+tag, consumer recommendation or current documentation pointer changed.

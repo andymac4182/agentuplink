@@ -13,22 +13,15 @@ import re
 import runpy
 import subprocess
 import sys
-import tomllib
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOL_VERSION = "0.52.0"
-TOOLCHAIN = "1.95.0"
 REPORT_SCHEMA = 2
-REQUIRED_CONSUMER_PROFILES = (
-    "mesh-cache-default-consumer",
-    "mesh-cache-minimal-consumer",
-    "mesh-transport-http2-consumer",
-    "mesh-transport-http3-consumer",
-    "mesh-transport-http2-http3-consumer",
-)
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 VERSION_CHECK = runpy.run_path(str(ROOT / "scripts" / "check-mesh-versions.py"))["check"]
 RELEASE = runpy.run_path(str(ROOT / "scripts" / "mesh-release-manifest.py"))
+TOOLCHAIN = RELEASE["API_TOOLCHAIN"]
+REQUIRED_CONSUMER_PROFILES = tuple(RELEASE["REQUIRED_PROFILE_SPECS"])
 
 
 class CompatibilityError(ValueError):
@@ -51,14 +44,6 @@ def checked_commit(repository, value, label):
     return value
 
 
-def manifest_at(repository, commit, path):
-    return tomllib.loads(git(repository, "show", f"{commit}:{path}").decode("utf-8"))
-
-
-def source_inventory(repository, commit):
-    return RELEASE["source_inventory"](repository, commit)
-
-
 def path_in_docs(value, suffix):
     if (
         not isinstance(value, str)
@@ -79,7 +64,8 @@ def baseline_review(repository, candidate, baseline, review_path):
         raise CompatibilityError(f"cannot read committed baseline review {review_path}: {error}") from error
     if (
         not isinstance(review, dict)
-        or review.get("schema") != 1
+        or type(review.get("schema")) is not int
+        or review["schema"] != 1
         or review.get("decision") != "approved"
         or review.get("baseline_commit") != baseline
         or not isinstance(review.get("scope"), str)
@@ -110,80 +96,10 @@ def baseline_review(repository, candidate, baseline, review_path):
     }, review
 
 
-def feature_sets(repository, commit, packages):
-    result = {}
-    for package in packages:
-        document = manifest_at(repository, commit, f"crates/{package}/Cargo.toml")
-        result[package] = set(document.get("features", {}))
-    return result
-
-
-def profile(name, package, mode, features=()):
-    return {
-        "name": name,
-        "package": package,
-        "mode": mode,
-        "features": list(features),
-        "default_features": mode == "default",
-    }
-
-
-def compatibility_profiles(packages, candidate_features):
-    profiles = [
-        profile("mesh-cache-default-consumer", "mesh-cache", "default"),
-        profile("mesh-cache-minimal-consumer", "mesh-cache", "minimal"),
-        profile("mesh-transport-http2-consumer", "mesh-transport", "features", ("http2",)),
-        profile("mesh-transport-http3-consumer", "mesh-transport", "features", ("http3",)),
-        profile("mesh-transport-http2-http3-consumer", "mesh-transport", "features", ("http2", "http3")),
-    ]
-
-    for package in packages:
-        names = candidate_features[package]
-        if package == "mesh-cache":
-            profiles.append(profile("mesh-cache-all-features", package, "all"))
-        elif package == "mesh-transport":
-            profiles.extend((
-                profile("mesh-transport-default", package, "default"),
-                profile("mesh-transport-minimal", package, "minimal"),
-                profile("mesh-transport-all-features", package, "all"),
-            ))
-        else:
-            profiles.append(profile(f"{package}-default", package, "default"))
-            if names:
-                profiles.extend((
-                    profile(f"{package}-minimal", package, "minimal"),
-                    profile(f"{package}-all-features", package, "all"),
-                ))
-
-    available = set(packages)
-    required_packages = {entry["package"] for entry in profiles if entry["name"] in REQUIRED_CONSUMER_PROFILES}
-    absent = {"mesh-cache", "mesh-transport"} - available
-    if absent:
-        raise CompatibilityError(f"required consumer-profile packages are missing: {sorted(absent)}")
-    if not set(REQUIRED_CONSUMER_PROFILES).issubset({entry["name"] for entry in profiles}):
-        raise CompatibilityError("compatibility profile matrix is missing a required consumer profile")
-    if not required_packages.issubset(available):
-        raise CompatibilityError(f"consumer profiles reference missing packages: {sorted(required_packages - available)}")
-    return profiles
-
-
 def rust_version_key(value, package):
     if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+(?:\.\d+)?", value):
         raise CompatibilityError(f"{package} has unsupported rust-version syntax {value!r}")
     return tuple(int(part) for part in value.split("."))
-
-
-def profile_arguments(item):
-    mode = item["mode"]
-    if mode == "default":
-        return ["--default-features"]
-    if mode == "minimal":
-        return ["--only-explicit-features"]
-    if mode == "all":
-        return ["--all-features"]
-    if mode == "features":
-        return ["--only-explicit-features", "--features", ",".join(item["features"])]
-    raise CompatibilityError(f"unknown compatibility profile mode {mode!r}")
 
 
 def read_tool_version(cargo, root, environment):
@@ -245,7 +161,7 @@ def migration_notes(repository, candidate, path, breaking_packages):
 def source_hashes(repository, commit, packages, patches):
     paths = [f"crates/{name}" for name in packages]
     paths.extend(item["path"] for item in patches.values())
-    return {path: RELEASE["source_digest"](repository, commit, path) for path in sorted(paths)}
+    return RELEASE["source_digests"](repository, commit, sorted(paths))
 
 
 def write_report(path, report):
@@ -287,14 +203,13 @@ def run_check(args):
         with redirect_stdout(io.StringIO()):
             VERSION_CHECK(repository, args.cargo)
 
-        previous_packages, _, _, _ = source_inventory(repository, baseline)
-        packages, patches, manifest_digest, lock_digest = source_inventory(repository, candidate)
-        if set(previous_packages) != set(packages):
-            raise CompatibilityError(
-                "the supported package inventory changed; package additions or removals need an explicit distribution decision"
-            )
-        previous_features = feature_sets(repository, baseline, previous_packages)
-        current_features = feature_sets(repository, candidate, packages)
+        previous = RELEASE["source_snapshot"](repository, baseline)
+        current = RELEASE["source_snapshot"](repository, candidate)
+        previous_packages = previous["packages"]
+        packages, patches = current["packages"], current["patches"]
+        RELEASE["check_package_continuity"](previous_packages, packages)
+        previous_features = RELEASE["feature_sets"](previous["package_manifests"])
+        current_features = RELEASE["feature_sets"](current["package_manifests"])
         break_reasons = check_breaking_metadata(previous_features, current_features, previous_packages, packages)
         notes = migration_notes(repository, candidate, args.migration_notes, break_reasons)
 
@@ -315,30 +230,17 @@ def run_check(args):
                 "commit": candidate,
                 "source_sha256": source_hashes(repository, candidate, packages, patches),
             },
-            "workspace_manifest_sha256": hashlib.sha256(git(repository, "show", f"{candidate}:Cargo.toml")).hexdigest(),
-            "workspace_lock_sha256": hashlib.sha256(git(repository, "show", f"{candidate}:Cargo.lock")).hexdigest(),
+            "workspace_manifest_sha256": current["manifest_sha256"],
+            "workspace_lock_sha256": current["lock_sha256"],
             "tool": {"name": "cargo-semver-checks", "version": TOOL_VERSION, "reported_version": tool},
             "version_breaks": break_reasons,
             "migration_notes": notes,
         })
 
-        profiles = compatibility_profiles(sorted(packages), current_features)
+        profiles = RELEASE["compatibility_matrix"](current_features, baseline)
         all_passed = True
-        for item in profiles:
-            command = [
-                args.cargo,
-                f"+{TOOLCHAIN}",
-                "semver-checks",
-                "check-release",
-                "--manifest-path",
-                f"crates/{item['package']}/Cargo.toml",
-                "--package",
-                item["package"],
-                "--baseline-rev",
-                baseline,
-                "--verbose",
-                *profile_arguments(item),
-            ]
+        for item in profiles.values():
+            command = [args.cargo, *item["command"]]
             result = subprocess.run(
                 command,
                 cwd=repository,
@@ -349,17 +251,10 @@ def run_check(args):
             status = "passed" if result.returncode == 0 else "failed"
             all_passed &= result.returncode == 0
             report["profiles"].append({
-                "name": item["name"],
-                "package": item["package"],
-                "features": item["features"],
-                "default_features": item["default_features"],
-                "dependencies": [],
-                "target": "host",
+                **item,
                 "compile": result.returncode == 0,
                 "status": status,
-                "baseline_commit": baseline,
                 "exit_code": result.returncode,
-                "command": command[1:],
                 "stdout_tail": result.stdout[-8000:],
                 "stderr_tail": result.stderr[-8000:],
             })

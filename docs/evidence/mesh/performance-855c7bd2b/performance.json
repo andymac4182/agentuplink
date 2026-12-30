@@ -1,0 +1,2026 @@
+{
+  "baseline_commit": "0d360c80f9fadf3382c4f9057b96b800fdd6723a",
+  "baseline_counts": {
+    "completed": 1206488,
+    "errors": 0,
+    "failed": 0,
+    "offered": 1206488,
+    "refusals": 0,
+    "rejections": 0,
+    "timeouts": 0,
+    "verified": 1206488
+  },
+  "baseline_mixed_bulk": {
+    "errors": 0,
+    "refusals": 0,
+    "timeouts": 0,
+    "transferred_bytes": 6037372928,
+    "verified_exchanges": 184246
+  },
+  "budget_review": {
+    "rationale": "Single macOS arm64 Apple M1 Pro host on Rust 1.100.1. Limits follow the pre-run policy in docs/mesh-performance-gate.md at e9493ca77. Time and throughput limits use bounded baseline variability. Process instructions use a narrower allowance. Allocation medians have no headroom. Applies only to these local measurements.",
+    "reviewed_at": "2026-12-30T11:38:49+00:00",
+    "reviewed_by": "Codex (local comparison owner)",
+    "status": "reviewed"
+  },
+  "candidate_commit": "855c7bd2bec0e8aa837eb3be72c53a89bae8f669",
+  "candidate_counts": {
+    "completed": 1154457,
+    "errors": 0,
+    "failed": 0,
+    "offered": 1154457,
+    "refusals": 0,
+    "rejections": 0,
+    "timeouts": 0,
+    "verified": 1154457
+  },
+  "candidate_mixed_bulk": {
+    "errors": 0,
+    "refusals": 0,
+    "timeouts": 0,
+    "transferred_bytes": 6348865536,
+    "verified_exchanges": 193752
+  },
+  "comparison_manifest_sha256": "7677b8df8bca39a73b13bac270cde22aae60ea84a2ffd7be0332e2fc40819fb7",
+  "counts_by_issue": {
+    "baseline": {
+      "349": {
+        "completed": 505876,
+        "errors": 0,
+        "failed": 0,
+        "offered": 505876,
+        "refusals": 0,
+        "rejections": 0,
+        "timeouts": 0,
+        "verified": 505876
+      },
+      "350": {
+        "completed": 505876,
+        "errors": 0,
+        "failed": 0,
+        "offered": 505876,
+        "refusals": 0,
+        "rejections": 0,
+        "timeouts": 0,
+        "verified": 505876
+      },
+      "351": {
+        "completed": 245760,
+        "errors": 0,
+        "failed": 0,
+        "offered": 245760,
+        "refusals": 0,
+        "rejections": 0,
+        "timeouts": 0,
+        "verified": 245760
+      },
+      "352": {
+        "completed": 409600,
+        "errors": 0,
+        "failed": 0,
+        "offered": 409600,
+        "refusals": 0,
+        "rejections": 0,
+        "timeouts": 0,
+        "verified": 409600
+      },
+      "361": {
+        "completed": 45252,
+        "errors": 0,
+        "failed": 0,
+        "offered": 45252,
+        "refusals": 0,
+        "rejections": 0,
+        "timeouts": 0,
+        "verified": 45252
+      }
+    },
+    "candidate": {
+      "349": {
+        "completed": 437993,
+        "errors": 0,
+        "failed": 0,
+        "offered": 437993,
+        "refusals": 0,
+        "rejections": 0,
+        "timeouts": 0,
+        "verified": 437993
+      },
+      "350": {
+        "completed": 437993,
+        "errors": 0,
+        "failed": 0,
+        "offered": 437993,
+        "refusals": 0,
+        "rejections": 0,
+        "timeouts": 0,
+        "verified": 437993
+      },
+      "351": {
+        "completed": 245760,
+        "errors": 0,
+        "failed": 0,
+        "offered": 245760,
+        "refusals": 0,
+        "rejections": 0,
+        "timeouts": 0,
+        "verified": 245760
+      },
+      "352": {
+        "completed": 409600,
+        "errors": 0,
+        "failed": 0,
+        "offered": 409600,
+        "refusals": 0,
+        "rejections": 0,
+        "timeouts": 0,
+        "verified": 409600
+      },
+      "361": {
+        "completed": 61104,
+        "errors": 0,
+        "failed": 0,
+        "offered": 61104,
+        "refusals": 0,
+        "rejections": 0,
+        "timeouts": 0,
+        "verified": 61104
+      }
+    }
+  },
+  "gate": "mesh-performance",
+  "machine_profiles": {
+    "baseline": {
+      "arch": "aarch64",
+      "cpu_model": "Apple M1 Pro",
+      "id": "macos-arm64-m1-pro-10",
+      "logical_cores": 10,
+      "memory_bytes": 17179869184,
+      "os": "macos",
+      "os_version": "27.0"
+    },
+    "candidate": {
+      "arch": "aarch64",
+      "cpu_model": "Apple M1 Pro",
+      "id": "macos-arm64-m1-pro-10",
+      "logical_cores": 10,
+      "memory_bytes": 17179869184,
+      "os": "macos",
+      "os_version": "27.0"
+    }
+  },
+  "metrics": {
+    "allocations": {
+      "baseline": 1.0,
+      "basis_method": "No growth above the observed baseline median for each allocation field.",
+      "budget": 1.0,
+      "candidate": 1.0,
+      "comparisons": [
+        {
+          "baseline": 1.0,
+          "budget": 1.0,
+          "candidate": 1.0,
+          "case": "351/coordination_read_published_64/match=mesh-allocation-351",
+          "direction": "lower",
+          "fields": {
+            "allocations_per_operation": {
+              "baseline": {
+                "count": 1,
+                "max": 2.0,
+                "median": 2.0,
+                "min": 2.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 2.0,
+                "median": 2.0,
+                "min": 2.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 2.0,
+              "status": "passed",
+              "unit": "allocations per operation"
+            },
+            "peak_extra_live_bytes": {
+              "baseline": {
+                "count": 1,
+                "max": 712.0,
+                "median": 712.0,
+                "min": 712.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 712.0,
+                "median": 712.0,
+                "min": 712.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 712.0,
+              "status": "passed",
+              "unit": "bytes"
+            },
+            "requested_bytes_per_operation": {
+              "baseline": {
+                "count": 1,
+                "max": 712.0,
+                "median": 712.0,
+                "min": 712.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 712.0,
+                "median": 712.0,
+                "min": 712.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 712.0,
+              "status": "passed",
+              "unit": "bytes per operation"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.0,
+          "budget": 1.0,
+          "candidate": 1.0,
+          "case": "351/peer_body_handoff_16384/match=mesh-allocation-351",
+          "direction": "lower",
+          "fields": {
+            "allocations_per_operation": {
+              "baseline": {
+                "count": 1,
+                "max": 2.0,
+                "median": 2.0,
+                "min": 2.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 2.0,
+                "median": 2.0,
+                "min": 2.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 2.0,
+              "status": "passed",
+              "unit": "allocations per operation"
+            },
+            "peak_extra_live_bytes": {
+              "baseline": {
+                "count": 1,
+                "max": 16416.0,
+                "median": 16416.0,
+                "min": 16416.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 16416.0,
+                "median": 16416.0,
+                "min": 16416.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 16416.0,
+              "status": "passed",
+              "unit": "bytes"
+            },
+            "requested_bytes_per_operation": {
+              "baseline": {
+                "count": 1,
+                "max": 16416.0,
+                "median": 16416.0,
+                "min": 16416.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 16416.0,
+                "median": 16416.0,
+                "min": 16416.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 16416.0,
+              "status": "passed",
+              "unit": "bytes per operation"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.0,
+          "budget": 1.0,
+          "candidate": 1.0,
+          "case": "351/peer_body_handoff_64/match=mesh-allocation-351",
+          "direction": "lower",
+          "fields": {
+            "allocations_per_operation": {
+              "baseline": {
+                "count": 1,
+                "max": 2.0,
+                "median": 2.0,
+                "min": 2.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 2.0,
+                "median": 2.0,
+                "min": 2.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 2.0,
+              "status": "passed",
+              "unit": "allocations per operation"
+            },
+            "peak_extra_live_bytes": {
+              "baseline": {
+                "count": 1,
+                "max": 96.0,
+                "median": 96.0,
+                "min": 96.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 96.0,
+                "median": 96.0,
+                "min": 96.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 96.0,
+              "status": "passed",
+              "unit": "bytes"
+            },
+            "requested_bytes_per_operation": {
+              "baseline": {
+                "count": 1,
+                "max": 96.0,
+                "median": 96.0,
+                "min": 96.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 96.0,
+                "median": 96.0,
+                "min": 96.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 96.0,
+              "status": "passed",
+              "unit": "bytes per operation"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.0,
+          "budget": 1.0,
+          "candidate": 0.0,
+          "case": "351/warm_cache_hit_16384/match=mesh-allocation-351",
+          "direction": "lower",
+          "fields": {
+            "allocations_per_operation": {
+              "baseline": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 0.0,
+              "status": "passed",
+              "unit": "allocations per operation"
+            },
+            "peak_extra_live_bytes": {
+              "baseline": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 0.0,
+              "status": "passed",
+              "unit": "bytes"
+            },
+            "requested_bytes_per_operation": {
+              "baseline": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 0.0,
+              "status": "passed",
+              "unit": "bytes per operation"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.0,
+          "budget": 1.0,
+          "candidate": 0.0,
+          "case": "351/warm_cache_hit_64/match=mesh-allocation-351",
+          "direction": "lower",
+          "fields": {
+            "allocations_per_operation": {
+              "baseline": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 0.0,
+              "status": "passed",
+              "unit": "allocations per operation"
+            },
+            "peak_extra_live_bytes": {
+              "baseline": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 0.0,
+              "status": "passed",
+              "unit": "bytes"
+            },
+            "requested_bytes_per_operation": {
+              "baseline": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "candidate": {
+                "count": 1,
+                "max": 0.0,
+                "median": 0.0,
+                "min": 0.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 0.0,
+              "status": "passed",
+              "unit": "bytes per operation"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        }
+      ],
+      "direction": "lower",
+      "status": "passed",
+      "unit": "fraction of reviewed per-case limit"
+    },
+    "cpu": {
+      "baseline": 0.9900990099009902,
+      "basis_method": "Maximum baseline retired instructions per verified operation plus three relative MAD rounded up to one percentage point and clamped to 1-5%.",
+      "budget": 1.0,
+      "candidate": 0.9995995181928223,
+      "comparisons": [
+        {
+          "baseline": 0.9900990099009902,
+          "budget": 1.0,
+          "candidate": 0.9973113586580422,
+          "case": "352/coordination_read_published_64/match=mesh-cpu-352",
+          "direction": "lower",
+          "fields": {
+            "retired_instructions_per_operation": {
+              "baseline": {
+                "count": 5,
+                "max": 5563.047485,
+                "median": 5559.835938,
+                "min": 5549.807861
+              },
+              "candidate": {
+                "count": 5,
+                "max": 5603.57135,
+                "median": 5569.457397,
+                "min": 5543.027344
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 5618.67795985,
+              "status": "passed",
+              "unit": "retired instructions per verified operation"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.9900990099009902,
+          "budget": 1.0,
+          "candidate": 0.9744060142013068,
+          "case": "352/peer_body_handoff_16384/match=mesh-cpu-352",
+          "direction": "lower",
+          "fields": {
+            "retired_instructions_per_operation": {
+              "baseline": {
+                "count": 5,
+                "max": 4485.723816,
+                "median": 4473.13623,
+                "min": 4467.151733
+              },
+              "candidate": {
+                "count": 5,
+                "max": 4414.625427,
+                "median": 4408.639404,
+                "min": 4404.49884
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 4530.581054159999,
+              "status": "passed",
+              "unit": "retired instructions per verified operation"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.9900990099009902,
+          "budget": 1.0,
+          "candidate": 0.9893671597827919,
+          "case": "352/peer_body_handoff_64/match=mesh-cpu-352",
+          "direction": "lower",
+          "fields": {
+            "retired_instructions_per_operation": {
+              "baseline": {
+                "count": 5,
+                "max": 1347.669495,
+                "median": 1344.596436,
+                "min": 1341.010559
+              },
+              "candidate": {
+                "count": 5,
+                "max": 1346.67334,
+                "median": 1341.040466,
+                "min": 1340.357849
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 1361.14618995,
+              "status": "passed",
+              "unit": "retired instructions per verified operation"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.99009900990099,
+          "budget": 1.0,
+          "candidate": 0.9995995181928223,
+          "case": "352/warm_cache_hit_16384/match=mesh-cpu-352",
+          "direction": "lower",
+          "fields": {
+            "retired_instructions_per_operation": {
+              "baseline": {
+                "count": 5,
+                "max": 576.931091,
+                "median": 576.351807,
+                "min": 576.350281
+              },
+              "candidate": {
+                "count": 5,
+                "max": 582.467041,
+                "median": 578.619629,
+                "min": 577.129761
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 582.7004019100001,
+              "status": "passed",
+              "unit": "retired instructions per verified operation"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.9900990099009901,
+          "budget": 1.0,
+          "candidate": 0.9883724977205631,
+          "case": "352/warm_cache_hit_64/match=mesh-cpu-352",
+          "direction": "lower",
+          "fields": {
+            "retired_instructions_per_operation": {
+              "baseline": {
+                "count": 5,
+                "max": 585.61377,
+                "median": 576.354858,
+                "min": 576.352112
+              },
+              "candidate": {
+                "count": 5,
+                "max": 584.59259,
+                "median": 580.6073,
+                "min": 578.472473
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 591.4699077,
+              "status": "passed",
+              "unit": "retired instructions per verified operation"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        }
+      ],
+      "direction": "lower",
+      "status": "passed",
+      "unit": "fraction of reviewed per-case limit"
+    },
+    "mixed_workload": {
+      "baseline": 1.111111111111111,
+      "basis_method": "Minimum baseline useful rate per field less three relative MAD rounded up to 5 percentage points and clamped to 5-20%.",
+      "budget": 1.0,
+      "candidate": 1.0631132546150008,
+      "comparisons": [
+        {
+          "baseline": 1.25,
+          "budget": 1.0,
+          "candidate": 1.439463111760409,
+          "case": "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0",
+          "direction": "higher",
+          "fields": {
+            "bulk_bytes_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 113000448.0,
+                "median": 90969429.33333333,
+                "min": 59812522.666666664
+              },
+              "candidate": {
+                "count": 4,
+                "max": 102356309.33333333,
+                "median": 99685717.33333333,
+                "min": 68878336.0
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 47850018.13333333,
+              "status": "passed",
+              "unit": "bytes per second"
+            },
+            "verified_operations_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 491.6666666666667,
+                "median": 413.5,
+                "min": 266.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 541.3333333333334,
+                "median": 524.5,
+                "min": 365.6666666666667
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 212.8,
+              "status": "passed",
+              "unit": "verified operations per second"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.1111111111111112,
+          "budget": 1.0,
+          "candidate": 1.2651770227527803,
+          "case": "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=25,warm=750,dur=6|client=0",
+          "direction": "higher",
+          "fields": {
+            "bulk_bytes_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 7995392.0,
+                "median": 7831552.0,
+                "min": 5947392.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 7940778.666666667,
+                "median": 7673173.333333333,
+                "min": 6772053.333333333
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 5352652.8,
+              "status": "passed",
+              "unit": "bytes per second"
+            },
+            "verified_operations_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 52.666666666666664,
+                "median": 51.833333333333336,
+                "min": 33.166666666666664
+              },
+              "candidate": {
+                "count": 4,
+                "max": 53.0,
+                "median": 52.833333333333336,
+                "min": 46.666666666666664
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 26.53333333333333,
+              "status": "passed",
+              "unit": "verified operations per second"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.25,
+          "budget": 1.0,
+          "candidate": 2.718545113955666,
+          "case": "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=up,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0",
+          "direction": "higher",
+          "fields": {
+            "bulk_bytes_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 123928576.0,
+                "median": 102629376.0,
+                "min": 34985301.333333336
+              },
+              "candidate": {
+                "count": 4,
+                "max": 127401984.0,
+                "median": 89757013.33333333,
+                "min": 76087296.0
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 27988241.06666667,
+              "status": "passed",
+              "unit": "bytes per second"
+            },
+            "verified_operations_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 432.1666666666667,
+                "median": 372.6666666666667,
+                "min": 173.16666666666666
+              },
+              "candidate": {
+                "count": 4,
+                "max": 678.0,
+                "median": 476.5,
+                "min": 401.6666666666667
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 138.53333333333333,
+              "status": "passed",
+              "unit": "verified operations per second"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.25,
+          "budget": 1.0,
+          "candidate": 1.0631132546150008,
+          "case": "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0",
+          "direction": "higher",
+          "fields": {
+            "bulk_bytes_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 43679744.0,
+                "median": 36552704.0,
+                "min": 32838997.333333332
+              },
+              "candidate": {
+                "count": 4,
+                "max": 43428522.666666664,
+                "median": 36148565.333333336,
+                "min": 27929258.666666668
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 26271197.866666667,
+              "status": "passed",
+              "unit": "bytes per second"
+            },
+            "verified_operations_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 175.0,
+                "median": 153.66666666666666,
+                "min": 137.33333333333334
+              },
+              "candidate": {
+                "count": 4,
+                "max": 198.83333333333334,
+                "median": 171.0,
+                "min": 136.16666666666666
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 109.86666666666667,
+              "status": "passed",
+              "unit": "verified operations per second"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.111111111111111,
+          "budget": 1.0,
+          "candidate": 1.1414208619797441,
+          "case": "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=25,warm=750,dur=6|client=0",
+          "direction": "higher",
+          "fields": {
+            "bulk_bytes_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 8820053.333333334,
+                "median": 8792746.666666666,
+                "min": 8208384.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 8634368.0,
+                "median": 8530602.666666666,
+                "min": 8432298.666666666
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 7387545.600000001,
+              "status": "passed",
+              "unit": "bytes per second"
+            },
+            "verified_operations_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 1588.3333333333333,
+                "median": 920.0,
+                "min": 153.16666666666666
+              },
+              "candidate": {
+                "count": 4,
+                "max": 1356.6666666666667,
+                "median": 1208.1666666666667,
+                "min": 1109.3333333333333
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 122.53333333333333,
+              "status": "passed",
+              "unit": "verified operations per second"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.25,
+          "budget": 1.0,
+          "candidate": 1.8413597733711047,
+          "case": "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=up,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0",
+          "direction": "higher",
+          "fields": {
+            "bulk_bytes_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 37563050.666666664,
+                "median": 36132181.333333336,
+                "min": 17350656.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 37448362.666666664,
+                "median": 37360981.333333336,
+                "min": 25559040.0
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 13880524.8,
+              "status": "passed",
+              "unit": "bytes per second"
+            },
+            "verified_operations_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 178.66666666666666,
+                "median": 159.5,
+                "min": 67.5
+              },
+              "candidate": {
+                "count": 4,
+                "max": 194.83333333333334,
+                "median": 193.33333333333334,
+                "min": 132.0
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 54.0,
+              "status": "passed",
+              "unit": "verified operations per second"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        }
+      ],
+      "direction": "higher",
+      "status": "passed",
+      "unit": "fraction of reviewed per-case limit"
+    },
+    "tail_latency": {
+      "baseline": 0.9090909090909091,
+      "basis_method": "Maximum baseline p99 plus three relative MAD rounded up to 5 percentage points and clamped to 10-25%.",
+      "budget": 1.0,
+      "candidate": 3.3281456953642383,
+      "comparisons": [
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 0.9443582562631939,
+          "case": "349/mesh-bench-call/h2/profile=58bb279434aefb5ff93da4bdfedd46d2a28dcc2a58b4c8ff216958a8d5884d39",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 4,
+                "max": 8399708.0,
+                "median": 2659750.0,
+                "min": 816458.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 9915417.0,
+                "median": 2397291.0,
+                "min": 829709.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 10499635.0,
+              "status": "passed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 0.8658127440862826,
+          "case": "349/mesh-bench-call/h3/profile=8f185328206769d6021c6e1ffc1f519b8fe67b31632a2f1ff2e8c783deedc57d",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 4,
+                "max": 12354750.0,
+                "median": 10807291.0,
+                "min": 1851042.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 13371125.0,
+                "median": 9593666.0,
+                "min": 3275583.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 15443437.5,
+              "status": "passed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 0.238614386699814,
+          "case": "349/redis-cache-get/match=redis-cache-get-seed741-c1-conn2-bytes4096-q128/script=direct_eval",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 3,
+                "max": 827417.0,
+                "median": 574834.0,
+                "min": 518875.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 246792.0,
+                "median": 208291.0,
+                "min": 199167.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 1034271.25,
+              "status": "passed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 0.24769417475728156,
+          "case": "349/redis-cache-get/match=redis-cache-get-seed741-c1-conn2-bytes4096-q128/script=prepared_evalsha",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 3,
+                "max": 824000.0,
+                "median": 458417.0,
+                "min": 220417.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 255125.0,
+                "median": 248458.0,
+                "min": 233875.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 1030000.0,
+              "status": "passed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 3.3281456953642383,
+          "case": "349/redis-cache-get/match=redis-cache-get-seed741-c2-conn2-bytes4096-q128/script=direct_eval",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 3,
+                "max": 302000.0,
+                "median": 264333.0,
+                "min": 246416.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 1256375.0,
+                "median": 817375.0,
+                "min": 255708.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 377500.0,
+              "status": "failed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8333333333333335,
+          "budget": 1.0,
+          "candidate": 2.3741798154725684,
+          "case": "349/redis-cache-get/match=redis-cache-get-seed741-c2-conn2-bytes4096-q128/script=prepared_evalsha",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 3,
+                "max": 251417.0,
+                "median": 238583.0,
+                "min": 184250.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 716291.0,
+                "median": 666666.0,
+                "min": 523500.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 301700.39999999997,
+              "status": "failed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 0.5274476289015347,
+          "case": "349/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c1-conn2-bytes4096-q128/script=direct_eval",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 3,
+                "max": 724875.0,
+                "median": 607334.0,
+                "min": 562000.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 477917.0,
+                "median": 411459.0,
+                "min": 336125.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 906093.75,
+              "status": "passed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.9090909090909091,
+          "budget": 1.0,
+          "candidate": 1.4342146174376698,
+          "case": "349/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c1-conn2-bytes4096-q128/script=prepared_evalsha",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 3,
+                "max": 1123041.0,
+                "median": 1101042.0,
+                "min": 918334.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 1771750.0,
+                "median": 810916.0,
+                "min": 493083.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 1235345.1,
+              "status": "failed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 2.752591871324076,
+          "case": "349/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c2-conn2-bytes4096-q128/script=direct_eval",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 3,
+                "max": 1096833.0,
+                "median": 937750.0,
+                "min": 773709.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 3773917.0,
+                "median": 2761000.0,
+                "min": 1783959.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 1371041.25,
+              "status": "failed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8695652173913044,
+          "budget": 1.0,
+          "candidate": 1.0301960888970108,
+          "case": "349/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c2-conn2-bytes4096-q128/script=prepared_evalsha",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 3,
+                "max": 2018541.0,
+                "median": 1448750.0,
+                "min": 1388458.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 2391417.0,
+                "median": 1978458.0,
+                "min": 1857833.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 2321322.15,
+              "status": "failed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 0.4093970888259786,
+          "case": "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 4,
+                "max": 20531167.0,
+                "median": 11563167.0,
+                "min": 4962625.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 10506750.0,
+                "median": 10253750.0,
+                "min": 4814167.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 25663958.75,
+              "status": "passed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 0.25414932188403455,
+          "case": "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=25,warm=750,dur=6|client=0",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 4,
+                "max": 158368709.0,
+                "median": 40180834.0,
+                "min": 29847958.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 50311625.0,
+                "median": 42450583.0,
+                "min": 29115209.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 197960886.25,
+              "status": "passed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 0.20862924778680958,
+          "case": "361/h2|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=up,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 4,
+                "max": 34523125.0,
+                "median": 11374625.0,
+                "min": 3757333.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 9003167.0,
+                "median": 7820000.0,
+                "min": 2225459.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 43153906.25,
+              "status": "passed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 0.6810728019780149,
+          "case": "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 4,
+                "max": 33792667.0,
+                "median": 25253583.0,
+                "min": 10753291.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 28769083.0,
+                "median": 25136041.0,
+                "min": 13759667.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 42240833.75,
+              "status": "passed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 0.3565443758324252,
+          "case": "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=down,k=8,bytes=32768,pause-ms=25,warm=750,dur=6|client=0",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 4,
+                "max": 8259000.0,
+                "median": 7542459.0,
+                "min": 1523584.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 3680875.0,
+                "median": 3534833.0,
+                "min": 2991166.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 10323750.0,
+              "status": "passed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 0.8,
+          "budget": 1.0,
+          "candidate": 0.23395829355246345,
+          "case": "361/h3|loopback|call,c=1,in=256,out=1024,warm=750,dur=6,min-samples=100+bulk,dir=up,k=8,bytes=32768,pause-ms=0,warm=750,dur=6|client=0",
+          "direction": "lower",
+          "fields": {
+            "p99_ns": {
+              "baseline": {
+                "count": 4,
+                "max": 88531875.0,
+                "median": 43461416.0,
+                "min": 15218042.0
+              },
+              "candidate": {
+                "count": 4,
+                "max": 25890958.0,
+                "median": 24259500.0,
+                "min": 11565042.0
+              },
+              "decision_sample": "maximum",
+              "direction": "lower",
+              "limit": 110664843.75,
+              "status": "passed",
+              "unit": "nanoseconds"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        }
+      ],
+      "direction": "lower",
+      "status": "failed",
+      "unit": "fraction of reviewed per-case limit"
+    },
+    "verified_throughput": {
+      "baseline": 1.0526315789473684,
+      "basis_method": "Minimum baseline rate per field less three relative MAD rounded up to 5 percentage points and clamped to 5-20%.",
+      "budget": 1.0,
+      "candidate": 0.627904133039863,
+      "comparisons": [
+        {
+          "baseline": 1.2499999999999998,
+          "budget": 1.0,
+          "candidate": 0.9541539204636933,
+          "case": "350/mesh-bench-call/h2/profile=58bb279434aefb5ff93da4bdfedd46d2a28dcc2a58b4c8ff216958a8d5884d39",
+          "direction": "higher",
+          "fields": {
+            "operations_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 2817.5,
+                "median": 2253.5,
+                "min": 1035.1666666666667
+              },
+              "candidate": {
+                "count": 4,
+                "max": 2656.8333333333335,
+                "median": 2581.3333333333335,
+                "min": 790.1666666666666
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 828.1333333333334,
+              "status": "failed",
+              "unit": "verified operations per second"
+            },
+            "useful_bytes_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 3606400.0,
+                "median": 2884480.0,
+                "min": 1325013.3333333333
+              },
+              "candidate": {
+                "count": 4,
+                "max": 3400746.6666666665,
+                "median": 3304106.6666666665,
+                "min": 1011413.3333333334
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 1060010.6666666667,
+              "status": "failed",
+              "unit": "bytes per second"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.25,
+          "budget": 1.0,
+          "candidate": 1.2236749736749737,
+          "case": "350/mesh-bench-call/h3/profile=8f185328206769d6021c6e1ffc1f519b8fe67b31632a2f1ff2e8c783deedc57d",
+          "direction": "higher",
+          "fields": {
+            "operations_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 1650.6666666666667,
+                "median": 674.1666666666666,
+                "min": 474.8333333333333
+              },
+              "candidate": {
+                "count": 4,
+                "max": 1378.0,
+                "median": 944.0,
+                "min": 464.8333333333333
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 379.8666666666667,
+              "status": "passed",
+              "unit": "verified operations per second"
+            },
+            "useful_bytes_per_second": {
+              "baseline": {
+                "count": 4,
+                "max": 2112853.3333333335,
+                "median": 862933.3333333334,
+                "min": 607786.6666666666
+              },
+              "candidate": {
+                "count": 4,
+                "max": 1763840.0,
+                "median": 1208320.0,
+                "min": 594986.6666666666
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 486229.3333333333,
+              "status": "passed",
+              "unit": "bytes per second"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.25,
+          "budget": 1.0,
+          "candidate": 2.1551368578927637,
+          "case": "350/redis-cache-get/match=redis-cache-get-seed741-c1-conn2-bytes4096-q128/script=direct_eval",
+          "direction": "higher",
+          "fields": {
+            "operations_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 12046.666666666666,
+                "median": 11393.333333333334,
+                "min": 8890.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 15761.333333333334,
+                "median": 15351.333333333334,
+                "min": 15327.333333333334
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 7112.0,
+              "status": "passed",
+              "unit": "verified operations per second"
+            },
+            "useful_bytes_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 49343146.666666664,
+                "median": 46667093.333333336,
+                "min": 36413440.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 64558421.333333336,
+                "median": 62879061.333333336,
+                "min": 62780757.333333336
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 29130752.0,
+              "status": "passed",
+              "unit": "bytes per second"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.25,
+          "budget": 1.0,
+          "candidate": 2.227403007393869,
+          "case": "350/redis-cache-get/match=redis-cache-get-seed741-c1-conn2-bytes4096-q128/script=prepared_evalsha",
+          "direction": "higher",
+          "fields": {
+            "operations_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 14548.0,
+                "median": 12246.0,
+                "min": 8024.666666666667
+              },
+              "candidate": {
+                "count": 3,
+                "max": 14330.0,
+                "median": 14323.333333333334,
+                "min": 14299.333333333334
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 6419.733333333334,
+              "status": "passed",
+              "unit": "verified operations per second"
+            },
+            "useful_bytes_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 59588608.0,
+                "median": 50159616.0,
+                "min": 32869034.666666668
+              },
+              "candidate": {
+                "count": 3,
+                "max": 58695680.0,
+                "median": 58668373.333333336,
+                "min": 58570069.333333336
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 26295227.733333334,
+              "status": "passed",
+              "unit": "bytes per second"
+            }
+          },
+          "status": "passed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.25,
+          "budget": 1.0,
+          "candidate": 0.6620450815715803,
+          "case": "350/redis-cache-get/match=redis-cache-get-seed741-c2-conn2-bytes4096-q128/script=direct_eval",
+          "direction": "higher",
+          "fields": {
+            "operations_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 31370.0,
+                "median": 29142.0,
+                "min": 27624.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 25549.333333333332,
+                "median": 17962.666666666668,
+                "min": 14630.666666666666
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 22099.2,
+              "status": "failed",
+              "unit": "verified operations per second"
+            },
+            "useful_bytes_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 128491520.0,
+                "median": 119365632.0,
+                "min": 113147904.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 104650069.33333333,
+                "median": 73575082.66666667,
+                "min": 59927210.666666664
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 90518323.2,
+              "status": "failed",
+              "unit": "bytes per second"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.1111111111111112,
+          "budget": 1.0,
+          "candidate": 0.6558511456250962,
+          "case": "350/redis-cache-get/match=redis-cache-get-seed741-c2-conn2-bytes4096-q128/script=prepared_evalsha",
+          "direction": "higher",
+          "fields": {
+            "operations_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 27695.333333333332,
+                "median": 27038.0,
+                "min": 26012.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 20198.0,
+                "median": 18359.333333333332,
+                "min": 15354.0
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 23410.8,
+              "status": "failed",
+              "unit": "verified operations per second"
+            },
+            "useful_bytes_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 113440085.33333333,
+                "median": 110747648.0,
+                "min": 106545152.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 82731008.0,
+                "median": 75199829.33333333,
+                "min": 62889984.0
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 95890636.8,
+              "status": "failed",
+              "unit": "bytes per second"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.0526315789473684,
+          "budget": 1.0,
+          "candidate": 0.98052334225394,
+          "case": "350/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c1-conn2-bytes4096-q128/script=direct_eval",
+          "direction": "higher",
+          "fields": {
+            "operations_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 5066.666666666667,
+                "median": 4777.333333333333,
+                "min": 4720.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 4694.666666666667,
+                "median": 4634.0,
+                "min": 4396.666666666667
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 4484.0,
+              "status": "failed",
+              "unit": "verified operations per second"
+            },
+            "useful_bytes_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 20753066.666666668,
+                "median": 19567957.333333332,
+                "min": 19333120.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 19229354.666666668,
+                "median": 18980864.0,
+                "min": 18008746.666666668
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 18366464.0,
+              "status": "failed",
+              "unit": "bytes per second"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.1111111111111112,
+          "budget": 1.0,
+          "candidate": 0.9233746353579991,
+          "case": "350/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c1-conn2-bytes4096-q128/script=prepared_evalsha",
+          "direction": "higher",
+          "fields": {
+            "operations_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 2744.6666666666665,
+                "median": 2632.0,
+                "min": 2564.6666666666665
+              },
+              "candidate": {
+                "count": 3,
+                "max": 2690.6666666666665,
+                "median": 2596.0,
+                "min": 2131.3333333333335
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 2308.2,
+              "status": "failed",
+              "unit": "verified operations per second"
+            },
+            "useful_bytes_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 11242154.666666666,
+                "median": 10780672.0,
+                "min": 10504874.666666666
+              },
+              "candidate": {
+                "count": 3,
+                "max": 11020970.666666666,
+                "median": 10633216.0,
+                "min": 8729941.333333334
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 9454387.2,
+              "status": "failed",
+              "unit": "bytes per second"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.1111111111111112,
+          "budget": 1.0,
+          "candidate": 0.627904133039863,
+          "case": "350/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c2-conn2-bytes4096-q128/script=direct_eval",
+          "direction": "higher",
+          "fields": {
+            "operations_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 8002.0,
+                "median": 7812.0,
+                "min": 7269.333333333333
+              },
+              "candidate": {
+                "count": 3,
+                "max": 5900.0,
+                "median": 4342.0,
+                "min": 4108.0
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 6542.4,
+              "status": "failed",
+              "unit": "verified operations per second"
+            },
+            "useful_bytes_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 32776192.0,
+                "median": 31997952.0,
+                "min": 29775189.333333332
+              },
+              "candidate": {
+                "count": 3,
+                "max": 24166400.0,
+                "median": 17784832.0,
+                "min": 16826368.0
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 26797670.4,
+              "status": "failed",
+              "unit": "bytes per second"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        },
+        {
+          "baseline": 1.0526315789473686,
+          "budget": 1.0,
+          "candidate": 0.8581235697940505,
+          "case": "350/redis-coordination-complete-read/match=redis-coordination-complete-read-seed741-c2-conn2-bytes4096-q128/script=prepared_evalsha",
+          "direction": "higher",
+          "fields": {
+            "operations_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 3486.6666666666665,
+                "median": 3451.3333333333335,
+                "min": 3312.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 2948.6666666666665,
+                "median": 2940.0,
+                "min": 2700.0
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 3146.3999999999996,
+              "status": "failed",
+              "unit": "verified operations per second"
+            },
+            "useful_bytes_per_second": {
+              "baseline": {
+                "count": 3,
+                "max": 14281386.666666666,
+                "median": 14136661.333333334,
+                "min": 13565952.0
+              },
+              "candidate": {
+                "count": 3,
+                "max": 12077738.666666666,
+                "median": 12042240.0,
+                "min": 11059200.0
+              },
+              "decision_sample": "minimum",
+              "direction": "higher",
+              "limit": 12887654.399999999,
+              "status": "failed",
+              "unit": "bytes per second"
+            }
+          },
+          "status": "failed",
+          "unit": "fraction of reviewed per-case limit"
+        }
+      ],
+      "direction": "higher",
+      "status": "failed",
+      "unit": "fraction of reviewed per-case limit"
+    }
+  },
+  "negative_controls": {
+    "deliberately_regressed": "rejected",
+    "incomparable": "rejected",
+    "missing_sample": "rejected",
+    "passing": "passed"
+  },
+  "portable_correctness": {
+    "failures": [],
+    "rules": [
+      "offered work reconciles with completed, verified, and failed counts",
+      "latency samples and CPU/allocation denominators use verified work",
+      "required fixtures and cleanup checks pass",
+      "candidate and baseline timeouts, refusals, and errors are reported separately",
+      "mixed RPCs and bulk transfers overlap on one dial with verified request and reply byte totals"
+    ],
+    "status": "passed"
+  },
+  "raw_results_sha256": "08eec1d6f689b5b8cfa35fd1df65e6106e301bd9ab6de94d97d4de339fbc92be",
+  "reviewed_budget_sha256": "168ba7820742681e6d7490ecf2db14b0594a5b1c405667e4f15b090c1115887c",
+  "schema": 1,
+  "source_artifact_sha256": {
+    "349": {
+      "baseline": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+      "candidate": "ef35b5b23ff3f75e5dfe0f9de5ac7a43ea1355423a90e2c8969a114f745a77cf"
+    },
+    "350": {
+      "baseline": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+      "candidate": "ef35b5b23ff3f75e5dfe0f9de5ac7a43ea1355423a90e2c8969a114f745a77cf"
+    },
+    "351": {
+      "baseline": "b1f68481c94f5be01892c943112a8350f6782e053729cc3227fab43086cbed54",
+      "candidate": "6d0763faa71a591992e20919c3f9f25ee2711393f7012bd1975a409f684ef991"
+    },
+    "352": {
+      "baseline": "f44c53c591676a8fdf2142cc02ad3119eb88ee7030b84b6bde1ddf19a7e38ea9",
+      "candidate": "7a9128a5c2cc8a347144744773e6a7d082754dd4a062500b6ce310975309066c"
+    },
+    "361": {
+      "baseline": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+      "candidate": "81561b4b7307e3454c5b2898bb188179703851b42b31d9ff0963ab33dd6b2f70"
+    }
+  },
+  "status": "failed"
+}

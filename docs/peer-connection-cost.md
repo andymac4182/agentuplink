@@ -7,6 +7,20 @@ reuse across links. The test checks the server connection count before and
 after idle and after the last response. Each link completes a warmup and
 then runs one request at a time, validating every byte of a 1 KiB echo.
 
+For the cost of decoding cluster records above HTTP/3, see the
+[allocation and timing trials](benchmarks/peer-receive-20261230/README.md).
+The raw peer echo test in this document bypasses the cluster decoder.
+
+The [pooled link probes](benchmarks/pool-20261230/README.md) measure
+checkout, retirement and idle eviction separately. Holding 20,000 leases
+saved 8.09 MiB of requested heap and removed 320,000 periodic checks over
+four simulated minutes. The final release wakes the eviction tasks, so
+dropping all leases at once took more time. In the separate
+[20,000-link Linux trial](benchmarks/pool-20261230/README.md#http3-traffic-at-20000-links),
+the updated build delivered at least 11,400 verified replies in every
+second. CPU per echo at 12,000 offers/s fell by 3.39% and active RSS by
+0.24% using median changes within each of six orders.
+
 ## Reproduce on macOS
 
 Build the same test fixture on both revisions. Keep the resulting executables
@@ -366,7 +380,12 @@ observes 12 idle seconds, warms up for five seconds and offers 12,000
 requests/s for 60 seconds. The setup time includes the initial echo
 on each link. Compare revisions within each order to limit time drift.
 
-The `certificates` comparison also passes
+Choose `headers` to compare the previous HTTP/3 decoder at `795c86c7c`,
+the smaller regular-header maps at `f61f48108` and the current decoder
+including the QPACK allocation changes. The requests and replies are
+the same in all three revisions.
+
+The `certificates`, `pool` and `headers` comparisons also pass
 `--saturation peer-saturation.jsonl` to the driver. After the capacity
 test passes, the driver reuses the three executables for all six orders
 of the uncapped `connection_cost` test. Each fresh process uses two
@@ -515,6 +534,104 @@ pair. The timings also include other changes between the listed commits.
 python3 -IB scripts/peer_cost_summary.py --revisions < docs/benchmarks/peer-optimized-20261230.jsonl
 ```
 
+#### Peer certificates and waiting for a stream, 30 December 2026 UTC
+
+The direct and rotating peer configurations now omit a certificate after
+the leaf if its own key verifies its signature. A matching issuer name
+alone is insufficient. Configuration still validates the input, and the
+trust store, peer role, pin checks and rollover rules are unchanged.
+This reduces the chain transmitted and retained at each end. Results
+depend on which issuers the configured chain includes.
+
+The [first Linux run](https://github.com/andymac4182/agentuplink/actions/runs/52715450285/job/163147804397)
+built three releases on one four-vCPU runner. `976316506` supplied the
+original chain. `b889d36aa` omitted the redundant roots. `10f00a415`
+also skipped registering stop listeners on an immediate shared stream
+grant. Blocked grants still observe HTTP/2 and HTTP/3 GOAWAY. Other
+changes between the last two builds include planned shutdown handling.
+
+The [20,000-link samples](benchmarks/peer-chain-linux-20261230.jsonl)
+cover all six build orders, with fresh processes, four Tokio workers,
+eight dials at a time, 12 idle seconds and five warmup seconds. Each
+60-second window offered 12,000 1 KiB echoes/s across 256 request slots.
+Memory and CPU cover both ends of a connection. Values are medians.
+The last column uses the median of the six matched changes, so it can
+differ from the change between column medians.
+
+| Per run or connection pair | Original | Shorter chain | `10f00a415` | Paired change vs original |
+| --- | ---: | ---: | ---: | ---: |
+| All links ready (s) | 10.193 | 9.502 | 9.471 | −7.24% |
+| Idle RSS (KiB/pair) | 143.66 | 120.22 | 120.35 | −16.22% |
+| Active RSS (KiB/pair) | 155.12 | 133.74 | 133.89 | −13.69% |
+| Idle CPU (µs/pair/s) | 14.11 | 12.90 | 13.04 | −5.75% |
+| Active CPU (µs/pair/s) | 46.86 | 47.20 | 46.93 | −0.10% |
+| CPU per verified reply (µs) | 78.10 | 78.67 | 78.22 | −0.10% |
+| Scheduled latency p50 (µs) | 1,030 | 1,037 | 1,029 | +0.83% |
+| Scheduled latency p99 (µs) | 2,173 | 2,529 | 2,439.5 | +13.18% |
+
+All 18 windows passed every second with zero errors. On `10f00a415`,
+4,319,928 echoes completed in the six windows. The slowest second
+delivered 11,968. The count excludes 51 unsent offers and 21 replies
+after the window. RSS fell in all six matched sets and p99 latency
+rose in all six. The worst p99 for that build was 2,695 µs.
+
+The [uncapped samples](benchmarks/peer-chain-saturation-20261230.jsonl)
+used the same three executable hashes and all six orders with two
+workers, 256 links, six idle seconds and 500 consecutive 1 KiB echoes
+per link. Each process verified 128,000 replies. The median rates
+were 78,154, 78,659 and 78,468/s respectively. The paired changes from
+the original to `10f00a415` were +0.12% in rate and −0.28% in CPU per
+reply. These rates describe a smaller, continuously busy population.
+
+The [independent Linux repeat](https://github.com/andymac4182/agentuplink/actions/runs/52721695983/job/163168840579)
+used a fresh runner, the same two controls and `d2d612322`, which
+includes fixes to local link retirement. The [20,000-link samples](benchmarks/peer-chain-repeat-20261230.jsonl)
+passed every second in all 18 windows. Rates and latency differed between
+runners even for the controls. Compare each build with its controls on
+the same runner.
+
+| Per run or connection pair | Original | Shorter chain | `d2d612322` | Paired change vs original |
+| --- | ---: | ---: | ---: | ---: |
+| All links ready (s) | 15.222 | 14.221 | 14.217 | −6.52% |
+| Idle RSS (KiB/pair) | 145.21 | 120.24 | 120.37 | −17.10% |
+| Active RSS (KiB/pair) | 155.15 | 133.73 | 133.87 | −13.70% |
+| Idle CPU (µs/pair/s) | 18.72 | 17.35 | 17.40 | −7.12% |
+| CPU per echo (µs) | 116.18 | 117.44 | 117.08 | +0.30% |
+| Scheduled latency p50 (µs) | 1,249.5 | 1,264.5 | 1,261 | +1.46% |
+| Scheduled latency p99 (µs) | 2,630 | 2,751.5 | 2,733.5 | +4.02% |
+
+The six windows on `d2d612322` completed 4,319,903 verified echoes
+inside the windows. The minimum was 11,724 in a single second with
+zero errors. Another 40 replies arrived late and 57 offers went unsent.
+The worst p99 for this build was 2,796 µs. Memory fell and p99 rose in
+all six orders relative to the original. The measurements include delays
+in scheduling work on the same host as the clients and server.
+
+The [matching uncapped trials](benchmarks/peer-chain-repeat-saturation-20261230.jsonl)
+delivered median rates of 57,891, 57,646 and 57,716/s respectively.
+Relative to the original, the final build's paired rate change was
+−0.25% and its CPU per echo rose 0.25%. The two runs disagree on the
+sign of this small rate difference. Neither provides evidence of a
+sustained throughput gain from shortening chains.
+
+On a busy Apple silicon development host the
+[earlier six pairs](benchmarks/peer-chain-macos-20261230.jsonl)
+compared only the first two builds. Each process used two workers and
+24,576 echoes. The sampler subtracted a one-link control from 256 links
+to estimate incremental physical footprint. It fell 17.51% idle and
+13.73% active. Throughput fell 20.57% and CPU per reply rose 8.53% in
+that run. The Linux saturation run did not reproduce a loss that large.
+The operating system, competing builds, sample sizes and memory
+counters differ. Compare builds within each run.
+
+```sh
+python3 -IB scripts/peer_cost_summary.py --revisions < docs/benchmarks/peer-chain-linux-20261230.jsonl
+python3 -IB scripts/peer_cost_summary.py --saturation < docs/benchmarks/peer-chain-saturation-20261230.jsonl
+python3 -IB scripts/peer_cost_summary.py --revisions < docs/benchmarks/peer-chain-repeat-20261230.jsonl
+python3 -IB scripts/peer_cost_summary.py --saturation < docs/benchmarks/peer-chain-repeat-saturation-20261230.jsonl
+python3 -IB scripts/peer_cost_summary.py < docs/benchmarks/peer-chain-macos-20261230.jsonl
+```
+
 ### Compare QUIC queue layouts
 
 With the `peer-fleet` suite, enable `compare_peer_events` to run four
@@ -528,6 +645,25 @@ order after both builds finish. Each holds 20,000 connections with the
 standard peer TLS and keepalive settings and offers 12,000 echoes/s.
 Each second still needs 10,000 verified replies. The JSON lines contain
 the order, executable hashes, counts, latency and process samples.
+
+The workflow then pins two workers to two CPUs and measures uncapped
+throughput on the same executables. For each of the four pairs it runs a
+one-link control with 50,000 echoes and 256 links with 500 echoes each.
+It uses six idle seconds and alternates the first layout. Compare the
+loaded rates and CPU per echo alongside the fixed-rate results. Run from
+the repository root on Linux with the pinned toolchain.
+
+```sh
+set -o pipefail
+dir=$(mktemp -d)
+python3 -IB scripts/peer_event_cost.py --event-throughput "$dir/uncapped.jsonl" \
+  | tee "$dir/windows.jsonl"
+python3 -IB scripts/peer_cost_summary.py --events < "$dir/windows.jsonl"
+python3 -IB scripts/peer_cost_summary.py < "$dir/uncapped.jsonl"
+```
+
+The event report requires the setup time recorded by the current sampler.
+The older results below predate that field.
 
 This experiment measures both ends of a private HTTP/3 connection. It
 leaves the release default unchanged. The [device relay
@@ -560,7 +696,15 @@ At 20,000 connections the difference in median RSS is about 124 MiB
 idle and 233 MiB active, including both endpoints. Memory fell in
 every pair. Idle CPU rose in three pairs. CPU per echo and p99 each
 favoured compact queues in two pairs. Keep the layout opt-in.
-This fixed load verifies the rate floor. Peak throughput remains unmeasured.
+This first experiment used a fixed load.
+
+[Two subsequent Linux trials](benchmarks/peer-events-20261230/README.md)
+measured sustained and uncapped traffic using the same binary digests
+on both hosts. At 20,000 links the compact layout saved 4.95% idle RSS
+in both trials and 8.90% and 8.94% active RSS. All 960 seconds exceeded
+10,000 verified replies. Uncapped throughput fell 2.24% and 0.90% on
+two pinned CPUs. Compare layouts within each host, since CPU time per
+request differed substantially between runners.
 
 ### HTTP/3 capacity on Linux, 29 December 2026 UTC
 

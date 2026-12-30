@@ -12,6 +12,8 @@ use std::{any::Any, str, sync::Arc};
 
 use bytes::BytesMut;
 
+pub use crate::packet::SpaceId;
+
 use crate::{
     ConnectError, Side, TransportError, shared::ConnectionId,
     transport_parameters::TransportParameters,
@@ -61,6 +63,18 @@ pub trait Session: Send + Sync + 'static {
     ///
     /// On success, returns `true` iff `self.handshake_data()` has been populated.
     fn read_handshake(&mut self, buf: &[u8]) -> Result<bool, TransportError>;
+
+    /// Read reassembled CRYPTO data from its original packet number space.
+    ///
+    /// Implementations that track handshake message boundaries should override
+    /// this method. Existing session implementations retain their read callback.
+    fn read_handshake_in_space(
+        &mut self,
+        buf: &[u8],
+        _space: SpaceId,
+    ) -> Result<bool, TransportError> {
+        self.read_handshake(buf)
+    }
 
     /// The peer's QUIC transport parameters
     ///

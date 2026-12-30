@@ -1,0 +1,370 @@
+{
+  "baseline_commit": "0d360c80f9fadf3382c4f9057b96b800fdd6723a",
+  "candidate_commit": "855c7bd2bec0e8aa837eb3be72c53a89bae8f669",
+  "gate": "mesh-performance-input",
+  "machine_profiles": {
+    "baseline": {
+      "arch": "aarch64",
+      "cpu_model": "Apple M1 Pro",
+      "id": "macos-arm64-m1-pro-10",
+      "logical_cores": 10,
+      "memory_bytes": 17179869184,
+      "os": "macos",
+      "os_version": "27.0"
+    },
+    "candidate": {
+      "arch": "aarch64",
+      "cpu_model": "Apple M1 Pro",
+      "id": "macos-arm64-m1-pro-10",
+      "logical_cores": 10,
+      "memory_bytes": 17179869184,
+      "os": "macos",
+      "os_version": "27.0"
+    }
+  },
+  "schema": 1,
+  "sources": {
+    "349": {
+      "baseline": {
+        "context": {
+          "connection_limits": {
+            "redis": 2,
+            "relay": {
+              "actual_dials": 1,
+              "bulk_slots": 7,
+              "connections_per_peer": 1,
+              "rpc_slots": 1,
+              "streams_per_connection": 8
+            }
+          },
+          "link": "unshaped loopback",
+          "queue_limits": {
+            "redis_per_connection": {
+              "bytes": 4194304,
+              "commands": 128
+            },
+            "relay": {
+              "connection_body_bytes": 8388608,
+              "queue_slots": 8192,
+              "stream_body_bytes": 262144
+            }
+          },
+          "recorded_from": "cache_coordination_load all and native rpc-only measurement from mesh-mixed-load.py, seed 741",
+          "topology": "Local cache and coordination over a dedicated Redis. Relay RPC to one loopback peer over H2 or H3.",
+          "workload_cases": {
+            "integrated_cache": [
+              "redis-cache-get",
+              "redis-coordination-complete-read"
+            ],
+            "integrated_relay": [
+              "mesh-bench-call"
+            ]
+          },
+          "workload_scope": [
+            "integrated_cache",
+            "integrated_relay"
+          ]
+        },
+        "exit_status": 0,
+        "path": "baseline-direct.jsonl",
+        "sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+        "source_clean": true
+      },
+      "candidate": {
+        "context": {
+          "connection_limits": {
+            "redis": 2,
+            "relay": {
+              "actual_dials": 1,
+              "bulk_slots": 7,
+              "connections_per_peer": 1,
+              "rpc_slots": 1,
+              "streams_per_connection": 8
+            }
+          },
+          "link": "unshaped loopback",
+          "queue_limits": {
+            "redis_per_connection": {
+              "bytes": 4194304,
+              "commands": 128
+            },
+            "relay": {
+              "connection_body_bytes": 8388608,
+              "queue_slots": 8192,
+              "stream_body_bytes": 262144
+            }
+          },
+          "recorded_from": "cache_coordination_load all and native rpc-only measurement from mesh-mixed-load.py, seed 741",
+          "topology": "Local cache and coordination over a dedicated Redis. Relay RPC to one loopback peer over H2 or H3.",
+          "workload_cases": {
+            "integrated_cache": [
+              "redis-cache-get",
+              "redis-coordination-complete-read"
+            ],
+            "integrated_relay": [
+              "mesh-bench-call"
+            ]
+          },
+          "workload_scope": [
+            "integrated_cache",
+            "integrated_relay"
+          ]
+        },
+        "exit_status": 0,
+        "path": "candidate-direct.jsonl",
+        "sha256": "ef35b5b23ff3f75e5dfe0f9de5ac7a43ea1355423a90e2c8969a114f745a77cf",
+        "source_clean": true
+      }
+    },
+    "350": {
+      "baseline": {
+        "context": {
+          "connection_limits": {
+            "redis": 2,
+            "relay": {
+              "actual_dials": 1,
+              "bulk_slots": 7,
+              "connections_per_peer": 1,
+              "rpc_slots": 1,
+              "streams_per_connection": 8
+            }
+          },
+          "link": "unshaped loopback",
+          "queue_limits": {
+            "redis_per_connection": {
+              "bytes": 4194304,
+              "commands": 128
+            },
+            "relay": {
+              "connection_body_bytes": 8388608,
+              "queue_slots": 8192,
+              "stream_body_bytes": 262144
+            }
+          },
+          "recorded_from": "cache_coordination_load all and native rpc-only measurement from mesh-mixed-load.py, seed 741",
+          "topology": "Local cache and coordination over a dedicated Redis. Relay RPC to one loopback peer over H2 or H3.",
+          "workload_cases": {
+            "integrated_cache": [
+              "redis-cache-get",
+              "redis-coordination-complete-read"
+            ],
+            "integrated_relay": [
+              "mesh-bench-call"
+            ]
+          },
+          "workload_scope": [
+            "integrated_cache",
+            "integrated_relay"
+          ]
+        },
+        "exit_status": 0,
+        "path": "baseline-direct.jsonl",
+        "sha256": "eb7eda7561703aa02747e6e2faea32c258021de7cf00afe87ae875814433ddd4",
+        "source_clean": true
+      },
+      "candidate": {
+        "context": {
+          "connection_limits": {
+            "redis": 2,
+            "relay": {
+              "actual_dials": 1,
+              "bulk_slots": 7,
+              "connections_per_peer": 1,
+              "rpc_slots": 1,
+              "streams_per_connection": 8
+            }
+          },
+          "link": "unshaped loopback",
+          "queue_limits": {
+            "redis_per_connection": {
+              "bytes": 4194304,
+              "commands": 128
+            },
+            "relay": {
+              "connection_body_bytes": 8388608,
+              "queue_slots": 8192,
+              "stream_body_bytes": 262144
+            }
+          },
+          "recorded_from": "cache_coordination_load all and native rpc-only measurement from mesh-mixed-load.py, seed 741",
+          "topology": "Local cache and coordination over a dedicated Redis. Relay RPC to one loopback peer over H2 or H3.",
+          "workload_cases": {
+            "integrated_cache": [
+              "redis-cache-get",
+              "redis-coordination-complete-read"
+            ],
+            "integrated_relay": [
+              "mesh-bench-call"
+            ]
+          },
+          "workload_scope": [
+            "integrated_cache",
+            "integrated_relay"
+          ]
+        },
+        "exit_status": 0,
+        "path": "candidate-direct.jsonl",
+        "sha256": "ef35b5b23ff3f75e5dfe0f9de5ac7a43ea1355423a90e2c8969a114f745a77cf",
+        "source_clean": true
+      }
+    },
+    "351": {
+      "baseline": {
+        "context": {
+          "connection_limits": "No network connections",
+          "link": "in-process",
+          "queue_limits": "One outstanding operation on synthetic fixtures",
+          "recorded_from": "mesh-shared-budgets release builds with separate cpu and peak-allocation features",
+          "topology": "One in-process shared API meter on macOS arm64",
+          "workload_scope": [
+            "shared_cache_api",
+            "shared_peer_api",
+            "coordination_api"
+          ]
+        },
+        "exit_status": 0,
+        "path": "baseline-peak-allocation.jsonl",
+        "sha256": "b1f68481c94f5be01892c943112a8350f6782e053729cc3227fab43086cbed54",
+        "source_clean": true
+      },
+      "candidate": {
+        "context": {
+          "connection_limits": "No network connections",
+          "link": "in-process",
+          "queue_limits": "One outstanding operation on synthetic fixtures",
+          "recorded_from": "mesh-shared-budgets release builds with separate cpu and peak-allocation features",
+          "topology": "One in-process shared API meter on macOS arm64",
+          "workload_scope": [
+            "shared_cache_api",
+            "shared_peer_api",
+            "coordination_api"
+          ]
+        },
+        "exit_status": 0,
+        "path": "candidate-peak-allocation.jsonl",
+        "sha256": "6d0763faa71a591992e20919c3f9f25ee2711393f7012bd1975a409f684ef991",
+        "source_clean": true
+      }
+    },
+    "352": {
+      "baseline": {
+        "context": {
+          "connection_limits": "No network connections",
+          "link": "in-process",
+          "queue_limits": "One outstanding operation on synthetic fixtures",
+          "recorded_from": "mesh-shared-budgets release builds with separate cpu and peak-allocation features",
+          "topology": "One in-process shared API meter on macOS arm64",
+          "workload_scope": [
+            "shared_cache_api",
+            "shared_peer_api",
+            "coordination_api"
+          ]
+        },
+        "exit_status": 0,
+        "path": "baseline-cpu.jsonl",
+        "sha256": "f44c53c591676a8fdf2142cc02ad3119eb88ee7030b84b6bde1ddf19a7e38ea9",
+        "source_clean": true
+      },
+      "candidate": {
+        "context": {
+          "connection_limits": "No network connections",
+          "link": "in-process",
+          "queue_limits": "One outstanding operation on synthetic fixtures",
+          "recorded_from": "mesh-shared-budgets release builds with separate cpu and peak-allocation features",
+          "topology": "One in-process shared API meter on macOS arm64",
+          "workload_scope": [
+            "shared_cache_api",
+            "shared_peer_api",
+            "coordination_api"
+          ]
+        },
+        "exit_status": 0,
+        "path": "candidate-cpu.jsonl",
+        "sha256": "7a9128a5c2cc8a347144744773e6a7d082754dd4a062500b6ce310975309066c",
+        "source_clean": true
+      }
+    },
+    "361": {
+      "baseline": {
+        "context": {
+          "bulk_payload_profile": {
+            "download": {
+              "bytes": 32768,
+              "sha256": "b78aabbda3b7179baac5a4c9cfda66a6d6a40697bacc1eedf5c1935ca2491893"
+            },
+            "envelope": {
+              "bytes": 1200,
+              "sha256": "4d21dde662555b99cb697061c3b5041108dedb8825a4bc5858737afbf640e492"
+            },
+            "upload": {
+              "bytes": 32768,
+              "sha256": "1234e2b34a2f7303e44a65c546423b14c2f7983aad3a0e9cd4a9a37b1f576324"
+            }
+          },
+          "connection_limits": {
+            "actual_dials": 1,
+            "bulk_slots": 7,
+            "connections_per_peer": 1,
+            "rpc_slots": 1,
+            "streams_per_connection": 8
+          },
+          "link": "unshaped loopback",
+          "queue_limits": {
+            "connection_body_bytes": 8388608,
+            "queue_slots": 8192,
+            "stream_body_bytes": 262144
+          },
+          "recorded_from": "Native mixed-up, mixed-down and mixed-down-paused windows from mesh-mixed-load.py with eight streams",
+          "topology": "One relay loopback connection per paired client and peer, two workers, H2 or H3",
+          "workload_scope": [
+            "integrated_relay_mixed"
+          ]
+        },
+        "exit_status": 0,
+        "path": "baseline-mixed.jsonl",
+        "sha256": "bb2eb8b52659e2e1fb1e14432581d498b058a94d814811dce27b40103a9e7c2b",
+        "source_clean": true
+      },
+      "candidate": {
+        "context": {
+          "bulk_payload_profile": {
+            "download": {
+              "bytes": 32768,
+              "sha256": "b78aabbda3b7179baac5a4c9cfda66a6d6a40697bacc1eedf5c1935ca2491893"
+            },
+            "envelope": {
+              "bytes": 1200,
+              "sha256": "4d21dde662555b99cb697061c3b5041108dedb8825a4bc5858737afbf640e492"
+            },
+            "upload": {
+              "bytes": 32768,
+              "sha256": "1234e2b34a2f7303e44a65c546423b14c2f7983aad3a0e9cd4a9a37b1f576324"
+            }
+          },
+          "connection_limits": {
+            "actual_dials": 1,
+            "bulk_slots": 7,
+            "connections_per_peer": 1,
+            "rpc_slots": 1,
+            "streams_per_connection": 8
+          },
+          "link": "unshaped loopback",
+          "queue_limits": {
+            "connection_body_bytes": 8388608,
+            "queue_slots": 8192,
+            "stream_body_bytes": 262144
+          },
+          "recorded_from": "Native mixed-up, mixed-down and mixed-down-paused windows from mesh-mixed-load.py with eight streams",
+          "topology": "One relay loopback connection per paired client and peer, two workers, H2 or H3",
+          "workload_scope": [
+            "integrated_relay_mixed"
+          ]
+        },
+        "exit_status": 0,
+        "path": "candidate-mixed.jsonl",
+        "sha256": "81561b4b7307e3454c5b2898bb188179703851b42b31d9ff0963ab33dd6b2f70",
+        "source_clean": true
+      }
+    }
+  }
+}

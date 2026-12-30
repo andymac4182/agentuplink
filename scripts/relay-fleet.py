@@ -81,7 +81,9 @@ def arguments():
                         help="with --target-rps, drop this many offered seconds from each end")
     parser.add_argument("--park-cycles", type=int, default=0,
                         help="repeat load and verify parked RSS on the same relay")
-    parser.add_argument("--park-seconds", type=int, default=120, help="idle park timer for --park-cycles")
+    parser.add_argument("--park-seconds", type=int, default=90, help="idle park timer in seconds (default 90)")
+    parser.add_argument("--park-check-after", type=int,
+                        help="fixed seconds from load completion to the first parked sample")
     parser.add_argument("--parked-limit-mib", type=int, default=900, help="maximum sampled parked RSS")
     parser.add_argument("--prime-rps", type=int, default=0,
                         help="before measuring, cycle through every exit to open lazy data carriers at this rate")
@@ -124,7 +126,13 @@ def arguments():
     parser.add_argument("--out", type=Path, help="also write the lines here")
     parser.add_argument("--log", type=Path, help="keep what the programs print here")
     options = parser.parse_args()
+    if options.park_check_after is not None and (
+            not options.park_cycles or not options.park_seconds <= options.park_check_after <= 86430):
+        parser.error("--park-check-after requires --park-cycles and a delay from --park-seconds to 86430")
     if options.park_cycles:
+        if options.park_check_after is None:
+            # Keep the launch check at 150 s. Other timers retain their 30 s allowance.
+            options.park_check_after = 150 if options.park_seconds == 90 else options.park_seconds + 30
         if (options.park_cycles < 1 or not 1 <= options.park_seconds <= 86400 or options.parked_limit_mib < 1
                 or options.idle < 1 or options.host_relays != 1 or options.steps != "1"
                 or not options.target_rps or not options.ws or options.h2 or options.h3 or options.t3
@@ -833,7 +841,7 @@ class Fleet:
 
     def check_parked(self, cycle, baseline):
         # Let the last call drain and the park handshake finish before sampling.
-        time.sleep(self.options.park_seconds + 30)
+        time.sleep(self.options.park_check_after)
         rss = []
         with self.observe() as samples:
             for _ in range(self.options.idle * 4):
