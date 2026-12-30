@@ -204,7 +204,7 @@ async fn abrupt_peer_process_crash_recovers_bounded_work() {
             partial_result,
             Ok(Err(VerifyError::Truncated | VerifyError::Io(_)))
         ),
-        "the killed peer's transfer must fail explicitly, got {partial_result:?}"
+        "the killed peer's transfer must fail with a truncated or interrupted read"
     );
     assert_eq!(stage_counts.discarded.load(Ordering::SeqCst), 1);
     assert_eq!(stage_counts.committed.load(Ordering::SeqCst), 0);
@@ -243,6 +243,10 @@ async fn abrupt_peer_process_crash_recovers_bounded_work() {
     let mut replacement = PeerProcess::spawn("replacement", redis.address())
         .await
         .expect("start replacement under a fresh process identity");
+    assert_ne!(
+        abandoned.pid, replacement.pid,
+        "replacement must be a fresh process"
+    );
     let new_holder = wait_for_holder(&backend, &key, CLEANUP_BUDGET)
         .await
         .expect("replacement must check out the expired fill lease");
@@ -365,12 +369,13 @@ async fn abrupt_peer_process_crash_recovers_bounded_work() {
     let recovery = killed_at.elapsed();
 
     let completed = replacement
-        .wait_for_marker("MESH_COMPLETE_UNKNOWN")
+        .read_marker("MESH_COMPLETE_UNKNOWN")
         .await
         .expect("replacement must report the uncertain completion");
-    assert!(
-        completed.contains("calls=1"),
-        "completion was replayed: {completed}"
+    assert_eq!(
+        completed.trim(),
+        format!("MESH_COMPLETE_UNKNOWN calls=1 pid={}", replacement.pid),
+        "completion must stay ambiguous after exactly one attempt"
     );
     let replacement_status = replacement
         .wait_for_exit(CALLER_BUDGET)
@@ -478,6 +483,7 @@ fn peer_process_child_entrypoint() {
         .expect("child Redis address")
         .parse()
         .expect("valid child Redis address");
+    assert!(address.ip().is_loopback() && address.port() != 0);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -492,7 +498,8 @@ async fn run_peer_process(mode: &str, redis_address: SocketAddr) -> Result<(), T
     let backend = redis_backend(redis_address).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    println!("MESH_PEER_READY {address} {}", std::process::id());
+    // Start a line after libtest's un-terminated test name.
+    println!("\nMESH_PEER_READY {address} {}", std::process::id());
     io::stdout().flush()?;
 
     let (lease_backend, lost_complete) = if mode == "held" {
@@ -550,7 +557,9 @@ async fn run_peer_process(mode: &str, redis_address: SocketAddr) -> Result<(), T
     let (advertisements, ad_lease, stop_renewal, renewal_task) = ad_ready_rx.await?;
     let _ = stop_renewal.send(());
     renewal_task.await?;
-    let _ = advertisements.withdraw(&ad_lease).await;
+    if advertisements.withdraw(&ad_lease).await? != MutationOutcome::Applied {
+        return Err(io::Error::other("replacement failed to withdraw its advertisement").into());
+    }
 
     let lost = lost_complete.expect("replacement has an uncertain-complete backend");
     let complete_calls = lost.complete_calls.load(Ordering::SeqCst);
@@ -654,7 +663,7 @@ async fn pool_checkout(
             .await
             .map_err(|_| PoolError::Timeout)?
             .map_err(|_| PoolError::LinkClosed)?;
-        Ok(Arc::new(ProcessPoolLink::new(dial, stream)))
+        Ok(ProcessPoolLink::new(dial, stream))
     })
     .await
 }
@@ -761,8 +770,9 @@ impl PoolLink for ProcessPoolLink {
         let mut ended = self.ended.clone();
         timeout_at(deadline, ended.wait_for(|is_ended| *is_ended))
             .await
+            .map_err(|_| PoolError::Timeout)?
             .map(|_| ())
-            .map_err(|_| PoolError::Timeout)
+            .map_err(|_| PoolError::LinkClosed)
     }
 
     fn epoch(&self) -> u64 {
@@ -855,7 +865,7 @@ async fn wait_for_publication(
     deadline: Instant,
     started: oneshot::Sender<()>,
 ) -> Result<mesh_coordination::PublishedValue, String> {
-    let mut signalled = false;
+    let mut started = Some(started);
     loop {
         if Instant::now() >= deadline {
             return Err("waiting caller deadline elapsed".to_owned());
@@ -867,9 +877,8 @@ async fn wait_for_publication(
         if let Some(published) = published.filter(|published| !published.expires_in.is_zero()) {
             return Ok(published);
         }
-        if !signalled {
+        if let Some(started) = started.take() {
             let _ = started.send(());
-            signalled = true;
         }
         sleep(Duration::from_millis(10)).await;
     }
@@ -1201,6 +1210,11 @@ impl PeerProcess {
             .ok_or_else(|| io::Error::other("peer child omitted its process id"))?
             .parse()
             .map_err(|error| io::Error::other(format!("invalid peer pid: {error}")))?;
+        if !peer.address.ip().is_loopback() || peer.address.port() == 0 {
+            return Err(io::Error::other(
+                "peer child omitted its bound loopback endpoint",
+            ));
+        }
         if reported_pid != pid {
             return Err(io::Error::other(
                 "peer child reported a different process id",
@@ -1214,10 +1228,13 @@ impl PeerProcess {
             .stdout
             .take()
             .ok_or_else(|| io::Error::other("peer stdout reader already moved"))?;
-        let (reader, line) =
-            tokio::task::spawn_blocking(move || read_marker_blocking(reader, marker))
-                .await
-                .map_err(|error| io::Error::other(format!("join marker read: {error}")))??;
+        // A failed handoff drops PeerProcess and closes its child's pipe. Do
+        // not leave the parent waiting for a marker after its deadline.
+        let read = tokio::task::spawn_blocking(move || read_marker_blocking(reader, marker));
+        let (reader, line) = timeout(CALLER_BUDGET, read)
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, format!("waiting for {marker}")))?
+            .map_err(|error| io::Error::other(format!("join marker read: {error}")))??;
         self.stdout = Some(reader);
         Ok(line)
     }
