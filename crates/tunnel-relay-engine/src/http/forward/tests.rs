@@ -1950,6 +1950,18 @@ fn fixed_proxy_mount_strips_once_and_refuses_ambiguous_or_overridden_paths() {
             .insert(name, http::HeaderValue::from_static("synthetic"));
         assert!(fixed_mount_path(&mount, &request).is_err(), "{name}");
     }
+    let mut addressed = request("/internal/services/safe");
+    addressed
+        .extensions_mut()
+        .insert(tunnel_http_bridge::Addressed {
+            device_id: Uuid::from_u128(3).to_string(),
+            service_id: Uuid::from_u128(4).to_string(),
+            bearer: Arc::from("synthetic-bearer"),
+            ended: tokio_util::sync::CancellationToken::new(),
+            held: None,
+            relays: None,
+        });
+    assert!(fixed_mount_path(&mount, &addressed).is_err());
     let mut connect = request("/internal/services/safe");
     *connect.method_mut() = http::Method::CONNECT;
     assert!(fixed_mount_path(&mount, &connect).is_err());

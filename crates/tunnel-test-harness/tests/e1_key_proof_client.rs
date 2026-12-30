@@ -62,6 +62,8 @@ use tunnel_relay::{
 };
 use tunnel_test_harness::{DeviceFixture, FixturePki, FixtureTopology, OidcFixture};
 
+#[path = "e1_key_proof_client/mounted_http.rs"]
+mod mounted_http;
 #[path = "e1_key_proof_client/viewer_mtls.rs"]
 mod viewer_mtls;
 #[path = "e1_key_proof_client/warm.rs"]
@@ -170,14 +172,30 @@ async fn deploy_configured_with_gateway(
     configure: impl FnOnce(&mut RelayOptions),
     gateway: Option<GatewayProxyState>,
 ) -> Deployment {
+    deploy_with_listener(hostnames, tap, hold, configure, gateway, |_, _| {
+        ListenerSocketOptions::default()
+    })
+    .await
+}
+
+async fn deploy_with_listener(
+    hostnames: &[&str],
+    tap: Option<mpsc::UnboundedSender<Seen>>,
+    hold: Option<ControlHold>,
+    configure: impl FnOnce(&mut RelayOptions),
+    gateway: Option<GatewayProxyState>,
+    listener: impl FnOnce(
+        &FixtureTopology,
+        &mut tunnel_catalog::CatalogFixture,
+    ) -> ListenerSocketOptions,
+) -> Deployment {
     let pki = FixturePki::new().expect("PKI");
     let topology = FixtureTopology::new(&pki).expect("topology");
     let oidc = OidcFixture::new("https://issuer.e1.test/", "agent-tunnel-e1").expect("OIDC");
     let catalog = Arc::new(MemoryCatalog::new());
-    catalog
-        .seed_fixture(&topology.catalog_fixture(&oidc).expect("catalog fixture"))
-        .await
-        .expect("seed catalog");
+    let mut fixture = topology.catalog_fixture(&oidc).expect("catalog fixture");
+    let listener_options = listener(&topology, &mut fixture);
+    catalog.seed_fixture(&fixture).await.expect("seed catalog");
     let verifier = Arc::new(
         OidcVerifier::new(
             OidcConfig::new(
@@ -201,7 +219,7 @@ async fn deploy_configured_with_gateway(
         options,
         catalog.clone(),
         None,
-        ListenerSocketOptions::default(),
+        listener_options,
         EmbeddedOptions {
             device_key_proof: DeviceKeyProofConfig::new(
                 pki.device_ca.certificate_pem.as_bytes(),

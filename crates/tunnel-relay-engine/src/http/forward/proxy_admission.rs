@@ -361,6 +361,7 @@ pub(crate) async fn http_proxy_mount_route(
 pub(super) fn fixed_mount_path(mount: &HttpProxyMount, request: &Request) -> Result<String, ()> {
     let headers = request.headers();
     if *request.method() == http::Method::CONNECT
+        || request.extensions().get::<Addressed>().is_some()
         || headers.contains_key(http::header::UPGRADE)
         || headers.contains_key("sec-websocket-key")
         || headers
@@ -886,7 +887,7 @@ pub(super) fn prepare_forward(
     } else {
         strip_public_credentials(&mut parts.headers, &export.profile.request.headers);
     }
-    if export.profile.request.headers.passes_through() {
+    if target.fixed_mount || export.profile.request.headers.passes_through() {
         strip_client_claims(&mut parts.headers);
         if addressed
             && let Some(origin) = parts
