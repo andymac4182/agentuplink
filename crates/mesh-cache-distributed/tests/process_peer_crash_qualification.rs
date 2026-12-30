@@ -109,9 +109,20 @@ async fn qualify_abrupt_crash() {
         .await
         .expect("start disposable lease owner");
     let old_address = abandoned.address;
+    let active = abandoned
+        .read_marker("MESH_OWNER_ACTIVE")
+        .await
+        .expect("old owner must publish its advertisement");
     let old_holder = wait_for_holder(&backend, &key, CLEANUP_BUDGET)
         .await
         .expect("old process must hold the fill lease");
+    assert_eq!(
+        active.trim(),
+        format!(
+            "MESH_OWNER_ACTIVE pid={} generation={}",
+            abandoned.pid, old_holder.generation
+        )
+    );
     let old_advertisement =
         wait_for_advertisement(&advertisements, &key, old_holder.token, CLEANUP_BUDGET)
             .await
@@ -192,6 +203,19 @@ async fn qualify_abrupt_crash() {
         .await
         .expect("the independent control must complete a request before the crash");
     let traffic_before_crash = healthy.successes();
+    let owner_at_crash = backend
+        .holder_advertisement(&key)
+        .await
+        .expect("read live lease")
+        .expect("lease must still be held at crash");
+    assert_eq!(owner_at_crash.token, old_holder.token);
+    let ad_at_crash = advertisements
+        .read(&key, old_holder.token)
+        .await
+        .expect("read live holder")
+        .expect("advertisement must still be live at crash");
+    assert_eq!(ad_at_crash.token, old_advertisement.token);
+    assert!(!waiting_caller.is_finished() && !transfer_task.is_finished());
     let killed_at = StdInstant::now();
     let (kill_elapsed, old_status) = abandoned
         .terminate_without_handshake()
@@ -275,6 +299,10 @@ async fn qualify_abrupt_crash() {
         abandoned.pid, replacement.pid,
         "replacement must be a fresh process"
     );
+    let active = replacement
+        .read_marker("MESH_OWNER_ACTIVE")
+        .await
+        .expect("replacement must publish its advertisement");
     let new_holder = wait_for_holder(&backend, &key, CLEANUP_BUDGET)
         .await
         .expect("replacement must check out the expired fill lease");
@@ -285,6 +313,13 @@ async fn qualify_abrupt_crash() {
     assert!(
         new_holder.generation > old_holder.generation,
         "replacement must advance the fencing generation"
+    );
+    assert_eq!(
+        active.trim(),
+        format!(
+            "MESH_OWNER_ACTIVE pid={} generation={}",
+            replacement.pid, new_holder.generation
+        )
     );
     let new_advertisement =
         wait_for_advertisement(&advertisements, &key, new_holder.token, CLEANUP_BUDGET)
@@ -601,7 +636,10 @@ async fn run_peer_process(mode: &str, redis_address: SocketAddr) -> Result<(), T
 
     let result = singleflight.run(key, origin).await;
     if mode == "held" {
-        return Err(io::Error::other("held process unexpectedly left its fill lease").into());
+        return match result {
+            Err(error) => Err(error.into()),
+            Ok(_) => Err(io::Error::other("held process unexpectedly completed its fill").into()),
+        };
     }
     let (advertisements, ad_lease, stop_renewal, renewal_task) = ad_ready_rx.await?;
     let _ = stop_renewal.send(());
@@ -1232,7 +1270,7 @@ impl PeerProcess {
             .env(REDIS_ADDRESS_ENV, redis.to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()?;
         let pid = child.id();
         let Some(stdout) = child.stdout.take() else {
