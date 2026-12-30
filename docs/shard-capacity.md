@@ -6,6 +6,42 @@ Every host must hold at least **20,000 live exit sessions** and complete at leas
 sessions and 3,000 verified calls per second across the [shard](shards.md).
 No faster host, later second or [single-relay trial](relay-capacity.md) can cover a miss.
 
+## Published ARM64 release with 90-second parking
+
+For the lazy WebSocket profile merge the [capacity settings](../deploy/aws/relay-capacity.toml)
+into the root of each relay configuration, replacing existing keys. The relay
+default stays opt-in. The demo uses this profile. Validate the configuration
+before restarting. Keep the first idle check at 150 seconds after the last
+measured second even with the shorter timer.
+
+On December 30, 2026 we verified the running executable hashes against
+[the published ARM64 release](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.52674826914.d7296f30bda3).
+With a 120-second timer, up to 233 extra data sockets remained at the first
+idle sample in one cycle. They closed within 22 more seconds. The timer
+starts when the session is eligible to park, which can be later than the
+last request. The samples do not identify which condition delayed parking.
+Reducing the timer to 90 seconds gives the handshake and any outstanding
+work 30 seconds more margin without changing the eligibility checks.
+
+Three c7g.2xlarge relays in us-east-1a, b and c held 20,000 exits each.
+One c7g.4xlarge worker per zone primed every exit at 800 requests/s for
+25 seconds. At 37 seconds from primer start, 384 callers per worker offered
+1,250 requests/s directly to the owner with 256 bytes each way. Five warmup
+seconds preceded each synchronized 60-second window. We repeated the extra
+60,000-request primer from the earlier trial 182 seconds before cycle 2's
+primer. All 971,250 calls verified, including warmup and all primers.
+
+| Cycle | Minimum verified requests/s on A, B, C | Worst primer p99 | Worst loaded p99 | Peak idle RSS |
+| --- | --- | --- | --- | --- |
+| 1 | 1,205 / 1,206 / 1,206 | 272 ms | 77 ms | 501.1 MiB |
+| 2 | 1,204 / 1,205 / 1,205 | 1,394 ms | 88 ms | 598.0 MiB |
+| 3 | 1,187 / 1,193 / 1,218 | 2,337 ms | 131 ms | 533.0 MiB |
+
+All 1,080 idle samples (30 seconds at 4 Hz per relay per cycle) showed
+20,000 sessions and exactly 20,000 sockets. No relay process changed.
+The throughput requirement applies to the measured windows. Cold wake
+latency remains significant. This run covers direct owner traffic only.
+
 ## December 29, 2026 AWS control and first full trial
 
 Attested release `8a1dcbc88d0a` ran on three `c7g.2xlarge` relay hosts in
@@ -325,7 +361,7 @@ as described in the fleet script and run the following on a suitable host.
 
 ```sh
 python3 scripts/relay-fleet.py --private --ws 20000 --rate 160 --idle 30 \
-  --settings 'device_quiet_tls = true' --park-cycles 3 --park-seconds 120 \
+  --settings 'device_quiet_tls = true' --park-cycles 3 --park-seconds 90 --park-check-after 150 \
   --parked-limit-mib 900 --prime-rps 800 --calls 1250x256/256 --callers 384 \
   --call-seconds 70 --trim-seconds 5 --target-rps 1000
 ```

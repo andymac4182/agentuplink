@@ -1,7 +1,7 @@
 [package]
 name = "mesh-transport"
 description = "Bounded peer HTTP transports, connection pools, listener policy, key snapshots and diagnostics"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -59,7 +59,7 @@ http = { version = "1.6.0", optional = true }
 mesh-cache = { path = "../mesh-cache", version = "0.1.0", default-features = false, optional = true }
 mesh-cache-distributed = { path = "../mesh-cache-distributed", version = "0.1.0", optional = true }
 mesh-coordination = { path = "../mesh-coordination", version = "0.1.0", optional = true }
-mesh-http = { path = "../mesh-http", version = "0.1.0" }
+mesh-http = { path = "../mesh-http", version = "0.2.0" }
 mesh-test-support = { path = "../mesh-test-support", version = "0.1.0", optional = true }
 quinn = { version = "0.11.12", default-features = false, optional = true }
 rustls = { version = "0.23.49", default-features = false, features = ["std"], optional = true }

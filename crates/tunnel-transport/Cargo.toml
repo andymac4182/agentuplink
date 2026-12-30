@@ -20,7 +20,7 @@ required-features = ["peer-compat-fixture"]
 
 [dependencies]
 arc-swap = "1.9"
-mesh-transport = { path = "../mesh-transport", version = "0.1.0", default-features = false, features = ["http2", "http3", "pinned-origin"] }
+mesh-transport = { path = "../mesh-transport", version = "0.2.0", default-features = false, features = ["http2", "http3", "pinned-origin"] }
 mesh-http = { path = "../mesh-http" }
 tunnel-identity = { path = "../tunnel-identity", features = ["peer-support"] }
 tunnel-rush = { path = "../tunnel-rush" }

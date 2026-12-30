@@ -236,10 +236,21 @@ class Capacity(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "failed to prime"):
                 fleet.prime(self.held)
 
+    def test_park_timer_and_sampling_deadline(self):
+        args = ("--ws", "20000", "--target-rps", "1000", "--calls", "1250x256/256", "--park-cycles", "3")
+        fragment = Path(__file__).resolve().parents[1] / "deploy/aws/relay-capacity.toml"
+        self.assertIn(f"idle_data_park_seconds = {options(*args).park_seconds}", fragment.read_text().splitlines())
+        self.assertEqual(options(*args, "--park-seconds", "5").park_check_after, 35)
+        self.assertEqual(options(*args, "--park-seconds", "90").park_check_after, 150)
+        self.assertEqual(options(*args, "--park-seconds", "90", "--park-check-after", "140").park_check_after, 140)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            options(*args, "--park-check-after", "89")
+
     def test_park_cycles_enforce_rss_sockets_and_lifetime(self):
         opts = options("--ws", "20000", "--target-rps", "1000", "--calls", "1250x256/256",
                        "--park-cycles", "3", "--idle", "1")
-        self.assertIn("idle_data_park_seconds = 120", opts.settings)
+        self.assertIn("idle_data_park_seconds = 90", opts.settings)
+        self.assertEqual(opts.park_check_after, 150)
         with tempfile.TemporaryDirectory() as directory, patch.object(time, "sleep"):
             fleet = Fleet(opts, Path(directory))
             fleet.relay = Mock()

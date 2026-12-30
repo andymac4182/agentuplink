@@ -77,8 +77,19 @@ added eight theorems, three harnesses and fifteen reached cover sites.
 The [hosted job at this commit](https://github.com/andymac4182/agentuplink/actions/runs/52722816948/job/163173151515)
 matched each of the 53 suite counts. It also passed the catalog comparison
 and positive Kani checks. Only the local run executed the 20 Kani mutations
-at this revision. The workflow now requests those controls too. Network
-scheduling, live shutdown and carrier fallback still need runtime tests.
+at this revision.
+
+## Hosted verification at `b396a5e26`
+
+The [Linux proof job](https://github.com/andymac4182/agentuplink/actions/runs/52726652586/job/163192309094)
+ran with the catalog Kani mutation checks enabled. All 53 ordinary suites
+matched the [earlier per-crate counts](../../docs/evidence/mesh/workspace-proofs-0b2935fe2.json).
+The catalog passed 16 Rust comparisons, 23 Lean theorems, 15 Kani harnesses
+and 43 cover sites. Lean detected all 11 mutations and Kani detected all
+20. The report checker passed 60 synthetic cases. This gives 327 named
+theorems, 160 harnesses and 578 reached cover sites across 54 crates.
+Network scheduling, live shutdown and carrier fallback still need runtime
+tests.
 
 ## Local verification at `ec4d8b1e0`
 
