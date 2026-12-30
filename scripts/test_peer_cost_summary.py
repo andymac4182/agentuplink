@@ -65,6 +65,25 @@ class PeerCostTests(unittest.TestCase):
         stat = "42 (echo (test)) S " + " ".join(map(str, range(4, 25)))
         self.assertEqual(sampler["linux_counters"](stat, 100, 4096), (96, 0.29, None, None, None))
 
+    def test_minimum_operations_keeps_paired_controls_and_alternating_order(self):
+        from unittest.mock import Mock, call, patch
+        main = runpy.run_path(str(Path(__file__).with_name("peer-connection-cost.py")))["main"]
+        recorder = Mock()
+        with patch.dict(main.__globals__, measure=recorder):
+            main(["old", "new", "--repeats", "2", "--idle", "3", "--minimum-operations", "50000"])
+            self.assertEqual(recorder.call_args_list, [
+                call(binary, links, rounds, 3)
+                for binary in ("old", "new", "new", "old")
+                for links, rounds in [(1, 50000), (128, 500)]
+            ])
+            recorder.reset_mock()
+            main(["old", "--repeats", "1", "--links", "3"])
+            self.assertEqual(recorder.call_args_list, [call("old", 1, 10000, 12), call("old", 3, 3334, 12)])
+            for args in (["0"], ["1", "--three-way"], ["1", "--capacity", "peer"]):
+                with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    main(["old", "--minimum-operations", *args])
+                self.assertEqual(error.exception.code, 2)
+
     def test_reject_truncated_or_repeated_order(self):
         for rows in [[], self.rows[:-1], self.rows * 2]:
             with self.assertRaises(ValueError):

@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T12:11:10+10:00
+Last updated: 2026-12-30T12:18:26+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6686,3 +6686,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T11:55:03+10:00 | PERF-HOST-19 | verified Linux fixture | SHA-256 of the three-file setup patch on 75ea9e812 was 92f2bbbeccdb3db51eb6c36304d5e1ad268aa6146c98831baa8e5bfdc65d7e2c. On the same c8g.16xlarge host, python3 -IB scripts/test_relay_fleet.py passed 26 tests and cargo test --release --locked -p tunnel-test-harness --features fleet --example relay_fleet passed 13. The original relay binary was unchanged. Four pairs kept 20,000 exits ready and sustained at least 11,917 replies/s in all 300 measured seconds. Local workspace checks are pending. |
 | 2026-12-30T12:01:43+10:00 | PERF-HOST-20 | interleaving fixture checked | The four-pair run with interleaved workers covered every one of 20,000 clients at a minimum of 11,920 replies/s, 12,000.43/s on average. Python runner tests passed 28 cases and the release example passed 14 cases on Linux arm64. The authenticated relay still has SHA-256 f72baba398a211561150e89790865fb1383185bbc1dfc606137c370e70baaac1. |
 | 2026-12-30T12:11:10+10:00 | PERF-HOST-14 | Recovery fixture follow-up | The full exit-core library test build caught E0507 in a_loss_during_an_abort_can_recover. Clone the expected candidate ID in the test just like the active ID. Recheck all four loss orderings and the complete test target. |
+| 2026-12-30T12:18:26+10:00 | PERF-HOST-16 | Longer one-link controls | The default 10,000-operation control finished before three Linux samples were available. Support a configurable operation floor for paired samples and preserve the original default and capacity workloads. |
