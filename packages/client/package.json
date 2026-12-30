@@ -95,6 +95,9 @@
     "@mastra/core": {
       "@modelcontextprotocol/server": "2.5.0"
     },
+    "bash-tool@1.3.19": {
+      "zod": "4.6.7"
+    },
     "just-bash": {
       "minimatch": "11.0.25"
     }

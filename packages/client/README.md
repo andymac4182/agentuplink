@@ -189,6 +189,15 @@ Peer tests exercise the server SDK's initialization, tools, concurrent
 principal isolation, wrong-audience refusal and HTTP body bound. The audience
 and body-bound tests fail against `2.0.0`.
 
+`bash-tool` 1.3.19 requests Zod 3.x, so a direct Zod 4.6.7 dependency
+alone still installs a second copy covered by
+[GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5).
+The scoped override below uses the existing Zod 4.6.7 pin for that
+version of `bash-tool`. This crosses the upstream major-version range.
+The peer suite checks the actual command schema with both valid and
+invalid inputs and exercises the Bash wrapper. Recheck the override
+when updating `bash-tool`.
+
 The current just-bash `3.6.4` graph no longer includes `minimatch`. The scoped
 override and explicit dev pin retain the advisory regression fixture at
 `11.0.25` without adding it to the runtime adapter graph. The fixture covers
@@ -212,13 +221,14 @@ coverage and policy resolution. Functional and advisory passes do not approve
 that license or an exception.
 
 **npm overrides apply only at an application's root.** A consuming application
-using either affected pin must carry its override in its own root manifest
-(or use a separately verified fixed framework release):
+using an affected pin must carry the corresponding override in its own
+root manifest, or use a separately verified fixed framework release.
 
 ```json
 {
   "overrides": {
     "@mastra/core": { "@modelcontextprotocol/server": "2.5.0" },
+    "bash-tool@1.3.19": { "zod": "4.6.7" },
     "just-bash": { "minimatch": "11.0.25" }
   }
 }
@@ -226,11 +236,12 @@ using either affected pin must carry its override in its own root manifest
 
 This private package's overrides do not propagate into a consuming
 application's dependency tree. `npm run test:consumer-overrides` packs this
-package and runs npm's real lockfile resolver for two isolated consumers:
-without the application override, just-bash still resolves minimatch 10.x;
-with it, the dependency resolves to 11.0.25. The gate uses the legacy
-just-bash graph only for this resolver comparison; supported consumers use
-3.6.4. This explicit CI gate needs registry access, executes no package scripts
+package and runs npm's lockfile resolver for two isolated consumers.
+Both pin Zod 4.6.7. Without application overrides, `bash-tool` still
+resolves Zod 3.x and the legacy just-bash fixture resolves minimatch
+10.x. With them, the corresponding versions are 4.6.7 and 11.0.25.
+Only this resolver comparison uses legacy just-bash. Supported consumers
+use 3.6.4. This CI gate needs registry access, executes no package scripts
 and installs no consumer node_modules.
 These checks do not certify the separately packaged `@mastra/mcp` server or
 every application configuration. Run `npm audit --audit-level=high` alongside

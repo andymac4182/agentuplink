@@ -43,6 +43,9 @@ try {
   const manifest = JSON.parse(readFileSync(join(source, 'package.json'), 'utf8'));
   assert.deepEqual(manifest.overrides['just-bash'], { minimatch: '11.0.25' });
   assert.equal(manifest.peerDependencies['just-bash'], '3.6.4');
+  assert.equal(manifest.peerDependencies['bash-tool'], '1.3.19');
+  assert.equal(manifest.peerDependencies.zod, '4.6.7');
+  assert.deepEqual(manifest.overrides['bash-tool@1.3.19'], { zod: '4.6.7' });
   const packed: { filename: string }[] = JSON.parse(command([
     'pack', '--ignore-scripts', '--json', '--pack-destination', work,
   ], source));
@@ -61,8 +64,13 @@ try {
       dependencies: {
         '@agent-tunnel/client': `file:${archive}`,
         'just-bash': legacyJustBash,
+        'bash-tool': manifest.peerDependencies['bash-tool'],
+        zod: manifest.peerDependencies.zod,
       },
-      ...(rootOverride ? { overrides: { 'just-bash': { minimatch: '11.0.25' } } } : {}),
+      ...(rootOverride ? { overrides: {
+        'just-bash': manifest.overrides['just-bash'],
+        'bash-tool@1.3.19': manifest.overrides['bash-tool@1.3.19'],
+      } } : {}),
     }, null, 2) + '\n');
     command([
       'install', '--package-lock-only', '--ignore-scripts', '--legacy-peer-deps', '--no-audit', '--no-fund',
@@ -75,8 +83,15 @@ try {
     assert.ok(matcher?.version);
     if (rootOverride) assert.equal(matcher.version, '11.0.25');
     else assert.match(matcher.version, /^10\./u, 'the packaged override must not masquerade as consumer protection');
+    assert.equal(lock.packages['node_modules/bash-tool']?.version, '1.3.19');
+    assert.equal(lock.packages['node_modules/zod']?.version, '4.6.7');
+    const schema = lock.packages['node_modules/bash-tool/node_modules/zod']
+      ?? lock.packages['node_modules/zod'];
+    assert.ok(schema?.version);
+    if (rootOverride) assert.equal(schema.version, '4.6.7');
+    else assert.match(schema.version, /^3\./u, 'a direct Zod pin alone must expose the nested 3.x control');
     observations.push({
-      rootOverride, matcher: matcher.version, lockSha256: digest(lockPath),
+      rootOverride, matcher: matcher.version, bashToolZod: schema.version, lockSha256: digest(lockPath),
     });
   }
   process.stdout.write(JSON.stringify({

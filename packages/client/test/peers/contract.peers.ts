@@ -36,6 +36,7 @@ import { Workspace } from '@mastra/core/workspace';
 import { Bash } from 'just-bash';
 import type { BashOptions, IFileSystem, SecurityViolationType } from 'just-bash';
 import { createBashTool } from 'bash-tool';
+import { z } from 'zod';
 import { generateText, stepCountIs, uploadFile } from 'ai';
 import { Agent } from '@mastra/core/agent';
 import type { FilesV4 } from '@ai-sdk/provider';
@@ -82,7 +83,7 @@ describe('the pinned packages are the pinned packages', () => {
     // `./package.json` through its `exports` map, and `files-sdk` has no CJS
     // main either, so `import()` and `require.resolve()` both refuse — worth
     // knowing when pinning them, and the reason this reads the installed tree.
-    const versions = ['files-sdk', '@mastra/core', 'just-bash', 'ai', '@ai-sdk/provider', 'bash-tool'].map(
+    const versions = ['files-sdk', '@mastra/core', 'just-bash', 'ai', '@ai-sdk/provider', 'bash-tool', 'zod'].map(
       (name) => {
         const manifest = JSON.parse(
           readFileSync(new URL(`../../node_modules/${name}/package.json`, import.meta.url), 'utf8'),
@@ -97,6 +98,7 @@ describe('the pinned packages are the pinned packages', () => {
       ai: '7.1.7',
       '@ai-sdk/provider': '4.0.41',
       'bash-tool': '1.3.19',
+      zod: '4.6.7',
     });
   });
 
@@ -662,6 +664,16 @@ describe('Files SDK AI tools: filtered factories over the granted adapter', () =
 });
 
 describe('bash-tool: the pinned bash wrapper drains structured failures', () => {
+  it('uses the patched Zod command schema and requires a string', async () => {
+    const { remote } = await remoteOver();
+    const wrapped = await createTunnelBashTool({ remote, Bash, createBashTool });
+    const schema = wrapped.bash.inputSchema;
+    assert.ok(schema instanceof z.ZodObject);
+    assert.deepEqual(schema.parse({ command: 'pwd' }), { command: 'pwd' });
+    assert.equal(schema.safeParse({}).success, false);
+    assert.equal(schema.safeParse({ command: ['pwd'] }).success, false);
+  });
+
   it('exposes only bash and includes an empty drain on a successful run', async () => {
     const { remote } = await remoteOver({ 'notes.txt': 'hello from the grant' });
     const wrapped = await createTunnelBashTool({ remote, Bash, createBashTool });
