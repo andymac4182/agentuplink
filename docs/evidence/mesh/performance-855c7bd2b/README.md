@@ -30,6 +30,20 @@ timeouts or errors. The mixed transfers also verified 6,037,372,928 and
 regression, incomparable inputs and missing samples were rejected. Replaying
 the candidate-release performance check refused the result.
 
+## Combined release decision
+
+The [integration summary](../integration-855c7bd2b.json) and
+[performance result](performance.json) have the same candidate commit.
+The compatibility peer was `33feac3dd`. The performance baseline was
+`0d360c80f`. The [release dry run](../../../mesh-candidate-release.md#failed-performance-check-at-855c7bd2b)
+accepted all 43 integration cases and stopped at the failed performance
+check. It produced no release bundle.
+
+The private integration records include process output. Their SHA-256
+digest is in the summary. The public measurements below reproduce the
+performance report and its paired sample digest. Only the original files
+can be used as prerequisites for the release command.
+
 ## Scope and interpretation
 
 - The [input manifest](comparison.json) pins `0d360c80f9fadf3382c4f9057b96b800fdd6723a`
