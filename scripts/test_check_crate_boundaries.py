@@ -19,6 +19,52 @@ GATE = runpy.run_path(str(SCRIPT))
 persistent_target = GATE["persistent_target"]
 
 
+class NormalTreeTests(unittest.TestCase):
+    def test_shared_subgraphs_stay_with_their_roots(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = (
+                f"0consumer v0.1.0 ({root})\n1peer v1.0\n2shared v1.0\n"
+                f"1cache v2.0 ({GATE['ROOT']}/crates/cache)\n2shared v1.0\n\n"
+                "0peer v1.0\n1shared v1.0\n"
+            )
+            graph, identities = GATE["parse_normal_trees"](output, {"peer", "consumer"}, root)
+        self.assertEqual(graph["consumer"].direct, {"peer", "cache"})
+        self.assertEqual(graph["peer"].names, {"peer", "shared"})
+        self.assertEqual(graph["peer"].direct, {"shared"})
+        self.assertEqual(graph["consumer"].lines.count("2shared v1.0"), 2)
+        self.assertEqual(graph["peer"].lines, ["0peer v1.0", "1shared v1.0"])
+        self.assertEqual(identities, ["cache v2.0 ($CHECKOUT/crates/cache)",
+                                     "consumer v0.1.0 ($CONSUMER)", "peer v1.0", "shared v1.0"])
+
+    def test_malformed_or_incomplete_roots_are_rejected(self):
+        for text in ("0consumer v0.1\n1peer v2.0", "0consumer v0.1\n0peer v2.0\n0peer v2.0",
+                     "1peer v2.0\n0consumer v0.1\n0peer v2.0", "0extra v0.2",
+                     "0consumer v0.1\nnot a tree\n0peer v2.0"):
+            with self.subTest(text=text), self.assertRaises(GATE["GateError"]):
+                GATE["parse_normal_trees"](text, {"consumer", "peer"}, Path.cwd())
+
+    def test_one_locked_normal_tree_command_per_consumer(self):
+        calls = []
+
+        def run(cargo, args, root, env):
+            calls.append((cargo, args, root, env))
+            return "0b v1.0\n0a v1.0\n"
+
+        trees = GATE["normal_trees"]
+        with patch.dict(trees.__globals__, run=run):
+            trees("cargo", Path("/one"), {"b", "a"}, "a-target", {"consumer": "one"})
+            trees("cargo", Path("/two"), {"a", "b"}, None, {"consumer": "two"})
+        self.assertEqual(len(calls), 2)
+        for index, name in enumerate(("one", "two")):
+            cargo, args, root, env = calls[index]
+            self.assertEqual((cargo, root, env), ("cargo", Path("/" + name), {"consumer": name}))
+            target = ["--target", "a-target"] if index == 0 else []
+            self.assertEqual(args, ["tree", "--locked", "--offline", "--edges", "normal",
+                                    "--prefix", "depth", "--no-dedupe", "--format", "{p}",
+                                    *target, "-p", "a", "-p", "b"])
+
+
 class BuildStateTests(unittest.TestCase):
     def test_dirty_is_separate_from_unit_counts_and_omits_raw_reasons(self):
         states = GATE["build_states"](

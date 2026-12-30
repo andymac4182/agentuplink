@@ -637,27 +637,60 @@ def activated_features(document: dict) -> dict[str, set[str]]:
     return result
 
 
-def tree(
-    cargo: str, root: Path, package: str, target: str | None, env: dict[str, str]
-) -> tuple[set[str], set[str], list[str]]:
-    args = ["tree", "--locked", "--offline"]
+@dataclass
+class NormalTree:
+    names: set[str] = field(default_factory=set)
+    direct: set[str] = field(default_factory=set)
+    lines: list[str] = field(default_factory=list)
+
+
+def normal_trees(
+    cargo: str, root: Path, packages: set[str], target: str | None, env: dict[str, str]
+) -> tuple[dict[str, NormalTree], list[str]]:
+    # Only batch roots within one resolved consumer. Separate consumers
+    # must resolve independently so one cannot enable another's features.
+    args = ["tree", "--locked", "--offline", "--edges", "normal",
+            "--prefix", "depth", "--no-dedupe", "--format", "{p}"]
     if target:
         args += ["--target", target]
-    args += ["--edges", "normal", "--prefix", "depth", "--no-dedupe", "--format", "{p}", "-p", package]
-    names: set[str] = set()
-    direct: set[str] = set()
-    rendered: list[str] = []
-    for line in run(cargo, args, root, env).splitlines():
+    for name in sorted(packages):
+        args += ["-p", name]
+    output = run(cargo, args, root, env)
+    return parse_normal_trees(output, packages, root)
+
+
+def parse_normal_trees(
+    output: str, packages: set[str], root: Path
+) -> tuple[dict[str, NormalTree], list[str]]:
+    # Cargo prints a complete tree per -p, even for a root also reached
+    # transitively. A missing/duplicate root must never borrow its edges
+    # from an earlier tree. Keep the full line order for graph hashes.
+    trees: dict[str, NormalTree] = {}
+    identities: set[str] = set()
+    current = None
+    checkout, consumer = str(ROOT), str(root)
+    for line in output.splitlines():
+        if not line.strip():
+            continue
         match = TREE_LINE.match(line)
-        if match:
-            depth, name = int(match[1]), match[2]
-            names.add(name)
-            if depth == 1:
-                direct.add(name)
-            rendered.append(line.replace(str(ROOT), "$CHECKOUT").replace(str(root), "$CONSUMER"))
-    if package not in names:
-        raise GateError(f"cargo tree omitted {package}")
-    return names, direct, rendered
+        if not match:
+            raise GateError(f"unrecognized cargo tree line: {line[:120]}")
+        depth, name = int(match[1]), match[2]
+        if depth == 0:
+            if name not in packages or name in trees:
+                raise GateError(f"unexpected or duplicate cargo tree root: {name}")
+            current = trees[name] = NormalTree()
+        elif current is None:
+            raise GateError(f"cargo tree entry without a root: {name}")
+        current.names.add(name)
+        if depth == 1:
+            current.direct.add(name)
+        rendered = line.replace(checkout, "$CHECKOUT").replace(consumer, "$CONSUMER")
+        current.lines.append(rendered)
+        identities.add(rendered[match.end(1) :])
+    if missing := packages - trees.keys():
+        raise GateError(f"cargo tree omitted {sorted(missing)}")
+    return trees, sorted(identities)
 
 
 def missing_profile_features(fixture: Fixture) -> list[str]:
@@ -814,31 +847,29 @@ def check_fixture(
                     f"{fixture.name}: {package} did not resolve requested features {sorted(missing)}"
                 )
 
-        graph = {
-            package: tree(cargo, root, package, target, env)
-            for package in (
-                {fixture.name}
-                | set(fixture.dependencies)
-                | set(fixture.direct)
-                | set(fixture.present)
-                | set(fixture.forbidden)
-                | set(fixture.forbidden_direct)
-            )
-        }
+        roots = (
+            {fixture.name}
+            | set(fixture.dependencies)
+            | set(fixture.direct)
+            | set(fixture.present)
+            | set(fixture.forbidden)
+            | set(fixture.forbidden_direct)
+        )
+        graph, normal_packages = normal_trees(cargo, root, roots, target, env)
         for package, required in fixture.direct.items():
-            names, direct, _ = graph[package]
-            if required - names or required - direct:
+            direct = graph[package].direct
+            if required - direct:
                 raise GateError(f"{fixture.name}: {package} lost direct edges {sorted(required - direct)}")
         for package, required in fixture.present.items():
-            missing = required - graph[package][0]
+            missing = required - graph[package].names
             if missing:
                 raise GateError(f"{fixture.name}: {package} lost transitive edges {sorted(missing)}")
         for package, forbidden in fixture.forbidden.items():
-            present = forbidden & graph[package][0]
+            present = forbidden & graph[package].names
             if present:
                 raise GateError(f"{fixture.name}: {package} reached forbidden dependencies {sorted(present)}")
         for package, forbidden in fixture.forbidden_direct.items():
-            present = forbidden & graph[package][1]
+            present = forbidden & graph[package].direct
             if present:
                 raise GateError(
                     f"{fixture.name}: {package} reached forbidden direct dependencies {sorted(present)}"
@@ -892,18 +923,7 @@ def check_fixture(
                     smoke_args.append("--quiet")
                 run(cargo, smoke_args, root, env, timing=smoke_timing)
 
-        tree_lines = {
-            package: graph[package][2]
-            for package in sorted(graph)
-        }
-        normal_packages = sorted(
-            {
-                line[TREE_LINE.match(line).end(1) :]
-                for lines in tree_lines.values()
-                for line in lines
-                if TREE_LINE.match(line)
-            }
-        )
+        tree_lines = {package: graph[package].lines for package in sorted(graph)}
         return {
             "name": fixture.name,
             "status": "passed",
@@ -1153,9 +1173,11 @@ def main(argv: list[str]) -> int:
     def run_selected(target_dir: Path) -> None:
         if not args.mesh_msrv:
             # The authority is a binary and cannot be an external dependency.
-            packages, direct, _ = tree(
-                args.cargo, ROOT, "tunnel-authority", args.target, root_environment(toolchain)
+            graph, _ = normal_trees(
+                args.cargo, ROOT, {"tunnel-authority"}, args.target, root_environment(toolchain)
             )
+            authority = graph["tunnel-authority"]
+            packages, direct = authority.names, authority.direct
             if "tunnel-identity" not in direct or packages & RELAY_STACK:
                 raise GateError(f"authority must use identity without relay transport: {sorted(packages & RELAY_STACK)}")
         for fixture in fixtures:
