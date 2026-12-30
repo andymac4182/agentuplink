@@ -111,6 +111,21 @@ class RevisionCostTests(unittest.TestCase):
         self.assertIn("setup_seconds,14.236,39.552,14.430,+1.18%,-63.44%", lines)
         self.assertIn("cpu_us_per_operation,107.234,112.068,110.572,+3.35%,-1.10%", lines)
 
+    def test_shared_stream_results_account_for_every_offer(self):
+        archive = Path(__file__).resolve().parents[1] / "docs/benchmarks/peer-optimized-20261230.jsonl"
+        rows = [json.loads(line) for line in archive.read_text().splitlines()]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            summary["report_revisions"](rows)
+        lines = output.getvalue().splitlines()
+        self.assertIn("cpu_us_per_operation,107.610,110.851,109.989,+2.05%,-0.15%", lines)
+        candidate = [r for r in rows if r["revision"].startswith("15a9b1ae7")]
+        self.assertEqual(len(candidate), 6)
+        self.assertEqual(min(min(r["completed_per_second"]) for r in candidate), 11_743)
+        self.assertEqual(sum(r["operations"] for r in candidate), 4_319_907)
+        self.assertEqual(sum(r["unsent"] for r in candidate), 19)
+        self.assertEqual(sum(r["answered_after_window"] for r in candidate), 74)
+
     def test_missing_failure_and_mixed_builds_produce_no_summary(self):
         for rows in (self.rows[:-1], self.rows[:4] + [None] + self.rows[5:],
                      self.rows[3:6] + self.rows[:3] + self.rows[6:]):

@@ -459,6 +459,46 @@ cargo test --release --locked -p mesh-transport --lib measure_admitted_stream_pa
   -- --ignored --nocapture --test-threads=1
 ```
 
+#### Waiting and stream ownership on Linux
+
+The [second comparison](https://github.com/andymac4182/agentuplink/actions/runs/52702950902/job/163106515742)
+used `peer_baseline=partitioned` and four workers. All
+[18 windows](benchmarks/peer-optimized-20261230.jsonl) passed. Each
+held 20,000 authenticated HTTP/3 links, with one TLS identity on each
+side. The counts exclude late replies. These are loopback 1 KiB echoes
+and measure both endpoints in the same process.
+
+| Revision | Verified in 360 s | Slowest second | Unsent | After cutoff | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original, `a2f0d530c` | 4,319,922 | 11,923 | 37 | 41 | 0 |
+| Partitioned, `a786da414` | 4,319,929 | 11,749 | 41 | 30 | 0 |
+| Lazy wait lists and shared stream lifetime, `15a9b1ae7` | 4,319,907 | 11,743 | 19 | 74 | 0 |
+
+The first three columns are medians of six measurements. The last two
+are medians of the percentage changes within each order. Each control
+was rebuilt and measured again on this runner.
+
+| Metric | Original | Partitioned | `15a9b1ae7` | vs original | vs partitioned |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All 20,000 links ready (s) | 13.902 | 14.219 | 13.896 | +0.38% | −1.14% |
+| Idle RSS per pair (KiB) | 144.17 | 144.85 | 144.65 | +0.36% | −0.08% |
+| Active RSS per pair (KiB) | 154.68 | 155.14 | 155.08 | +0.27% | −0.03% |
+| Idle CPU per pair per second (µs) | 17.12 | 16.68 | 17.30 | +0.32% | +3.52% |
+| Active CPU per pair per second (µs) | 64.57 | 66.51 | 65.99 | +2.05% | −0.14% |
+| CPU per verified reply (µs) | 107.61 | 110.85 | 109.99 | +2.05% | −0.15% |
+| Scheduled latency p50 (µs) | 1,203 | 1,211.5 | 1,228.5 | +1.92% | +1.25% |
+| Scheduled latency p99 (µs) | 2,508 | 2,527.5 | 2,559 | +2.25% | +1.17% |
+
+Idle RSS fell in all six pairs against the partitioned version. CPU
+per reply fell in three pairs and rose in three. The isolated savings
+above had little effect on end-to-end CPU at this rate. The original
+transport lacked shared admission limits and used less CPU in every
+pair. The timings also include other changes between the listed commits.
+
+```sh
+python3 -IB scripts/peer_cost_summary.py --revisions < docs/benchmarks/peer-optimized-20261230.jsonl
+```
+
 ### Compare QUIC queue layouts
 
 With the `peer-fleet` suite, enable `compare_peer_events` to run four
