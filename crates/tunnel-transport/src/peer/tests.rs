@@ -144,6 +144,36 @@ async fn shared_peer_directory_bounds_links_across_clients_and_preserves_global_
 }
 
 #[test]
+fn single_stream_default_refuses_the_sixty_fifth_waiter_without_leaking() {
+    use mesh_transport::admission::{AdmissionError, AdmissionResource, AdmissionScope};
+
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 1,
+        ..PeerTransportLimits::default()
+    };
+    let directory = limits.default_admission_directory().unwrap();
+    let budget = directory.budget_for("peer".to_owned()).unwrap();
+    let queue = AdmissionResource::QueuedWork;
+    let waiting: Vec<_> = (0..64)
+        .map(|_| budget.try_reserve(queue, 1).unwrap())
+        .collect();
+    assert!(matches!(
+        budget.try_reserve(queue, 1),
+        Err(AdmissionError::BudgetExceeded {
+            scope: AdmissionScope::Peer,
+            resource: AdmissionResource::QueuedWork,
+            maximum: 64,
+            ..
+        })
+    ));
+    assert_eq!(budget.usage().peer.queued_work.high_water, 64);
+    assert_eq!(budget.usage().global.queued_work.used, 64);
+    drop(waiting);
+    assert_eq!(budget.usage().peer.queued_work.used, 0);
+    assert_eq!(budget.usage().global.queued_work.used, 0);
+}
+
+#[test]
 fn default_admission_preserves_steady_and_spread_connection_ceilings() {
     use mesh_transport::admission::{AdmissionResource, AdmissionScope};
 
