@@ -4,6 +4,23 @@ Choose how the relay receives traffic, how it identifies callers and how
 each exit proves its device identity. These decisions are independent of
 the number of Redis primaries or relay peers.
 
+## Connect your identity services
+
+| Deployment need | Stock process | Embedded Rust host |
+| --- | --- | --- |
+| Verify a service bearer, delegated user context or staff credential | Implement the [local verifier protocol](caller-verification.md#implement-a-local-verifier) over a Unix socket | Implement [`CallerIdentityProvider::verify`](caller-auth.md#embedding-a-verifier) and pass the route policies to `RelayOptions::new_with_caller_auth` |
+| Authenticate the exit to a gateway on every socket | Have an external broker refresh an [owner-only file](gateway-credentials.md#owner-only-broker-file) | Implement [`GatewayCredentialProvider::issue`](gateway-credentials.md#host-callback) and register it on `ConnectOptions` or the reconnect supervisor |
+
+For example, a deployment using ASAP and User Context Tokens can keep its
+key discovery, replay decisions and delegation checks in its verifier. The
+relay checks the resulting identity and permissions against the current
+catalog. The exit broker only authorizes the gateway handshake.
+
+**Upgrading a relay cluster.** Move all peers together, including peers
+that use only OIDC. [Private request schema version 2](caller-auth.md#remote-owners-and-credential-handling)
+carries verified caller context to the owner. Peers running version 1
+cannot exchange these requests. Plan rollback for the entire peer group.
+
 ## Choose a listener
 
 | Where TLS ends | Start with | How an exit authenticates |
@@ -40,14 +57,18 @@ Run this offline check from the repository root. It creates a temporary
 profile without changing the examples or opening a listener.
 
 ```sh
-profile=$(mktemp "${TMPDIR:-/tmp}/uplink-origin.XXXXXXXX")
-{
-  sed '/^oidc_/d' examples/proxy-terminated-relay.toml
-  printf '\n'
-  sed -n '/^\[caller_verification\]$/,$p' examples/caller-relay.toml
-} > "$profile"
-cargo run --locked -p tunnel-relay --bin tunnel-relay -- \
-  check-serve-config --config "$profile"
+(
+  set -eu
+  profile=$(mktemp "${TMPDIR:-/tmp}/uplink-origin.XXXXXXXX")
+  trap 'rm -f "$profile"' EXIT
+  {
+    sed '/^oidc_/d' examples/proxy-terminated-relay.toml
+    printf '\n'
+    sed -n '/^\[caller_verification\]$/,$p' examples/caller-relay.toml
+  } > "$profile"
+  cargo run --locked -p tunnel-relay --bin tunnel-relay -- \
+    check-serve-config --config "$profile"
+)
 ```
 
 Keep `mode = "bearer"`. Replace the example verifier socket, process UID,
@@ -98,24 +119,30 @@ realm can serve traffic again. Peer membership is a separate choice.
 
 ## Exercise the combination locally
 
-Run from the repository root on Unix with a disposable loopback Redis
-instance. Substitute its port and database. The caller gate generates
-synthetic credentials and runs the stock binaries. Its `caller-origin ok`
-case combines the single origin, a real exit, a service call and a delegated
-upgrade. The device broker replaces its file while the delegated stream is
-open. The gateway requires the new value on the next data socket, consumes
-its own header and preserves the relay ticket. A second echo on the same
-stream confirms the rotation. The other cases exercise a pinned consumer
-gateway and disjoint OIDC routes.
+Run from the repository root on Unix. Start a dedicated disposable Redis
+instance bound only to loopback and substitute its port below. Keep database
+0 and omit Redis credentials for the local M7 authorization proxy. Use this
+setup only for the tests.
+
+The caller gate generates synthetic credentials and runs the stock binaries.
+Its `caller-origin ok` case combines the single origin, a real exit, a service
+call and a delegated upgrade. The device broker replaces its file while the
+delegated stream is open. The gateway requires the new value on the next
+data socket, consumes its own header and preserves the relay ticket. A second
+echo on the same stream confirms the rotation. The other cases exercise a
+pinned consumer gateway and disjoint OIDC routes.
 
 ```sh
-export TEST_REDIS_URL=redis://127.0.0.1:6379/15
+export TEST_REDIS_URL=redis://127.0.0.1:63790/0
+export TUNNEL_CATALOG_REDIS_URL="$TEST_REDIS_URL"
 sh scripts/verify-caller-auth.sh
 sh scripts/m7-proxy-terminated-verify.sh
 cargo test --locked -p tunnel-test-harness --test e1_key_proof_client gateway_
 cargo run --locked -p tunnel-test-harness -- verify-protected-proxy
 ```
 
+To run the full relay regression suite with these settings, use
+`sh scripts/m7-harness-verify.sh`. Its restart tests also require Docker.
 For the separate multi-primary gate, run
 `python3 -B scripts/verify-redis-cluster.py`. It creates its own TLS cluster.
 These fixtures use synthetic identities and exercise no private issuer,

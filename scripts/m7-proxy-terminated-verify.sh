@@ -20,6 +20,15 @@ echo "m7-proxy-terminated-verify: build stock relay and exit-node binaries" >&2
 cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins
 
 echo "m7-proxy-terminated-verify: run #403 process acceptance" >&2
-cargo test --locked -p tunnel-relay --test m6_provisioning_process \
-  m7_proxy_terminated_stock_process_provisions_echo_and_recovers -- \
-  --ignored --nocapture --test-threads=1
+test_name=proxy_terminated::m7_proxy_terminated_stock_process_provisions_echo_and_recovers
+# Cargo succeeds when no test matches. Require the live process marker.
+if ! output=$(cargo test --locked -p tunnel-relay --test m6_provisioning_process \
+  -- --exact "$test_name" --ignored --nocapture --test-threads=1); then
+  printf '%s\n' "$output" >&2
+  exit 1
+fi
+printf '%s\n' "$output"
+if ! printf '%s\n' "$output" | grep -Fq 'm7-proxy-terminated-process ok nonce='; then
+  echo "m7-proxy-terminated-verify: missing stock process result" >&2
+  exit 1
+fi

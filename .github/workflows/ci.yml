@@ -514,6 +514,10 @@ jobs:
       # service Redis is not used.
       - name: Verify a single relay keeps its namespace across Redis restarts
         run: sh scripts/m6-redis-restart-verify.sh
+      - name: Verify the stock relay behind a TLS-terminating proxy
+        run: sh scripts/m7-proxy-terminated-verify.sh
+      - name: Verify service, delegated, staff and OIDC routes and gateway renewal
+        run: sh scripts/verify-caller-auth.sh
 
   # M1-04: the M1 real-socket acceptance on the second advertised CI operating
   # system.  macOS runners have no service containers and no Docker, so Redis
@@ -555,6 +559,12 @@ jobs:
         run: cargo +1.100.1 test -p tunnel-catalog --test redis_catalog --locked -- --ignored
       - name: Verify production relay, client, authorization and transport failures
         run: cargo +1.100.1 run --locked -p tunnel-test-harness -- verify
+      # Use the native TLS-enabled Redis tools installed above. The fixture
+      # creates six separate nodes on ephemeral loopback ports.
+      - name: Verify catalog partitions, slot movement and primary failover
+        run: |
+          python3 -B scripts/test_verify_redis_cluster.py
+          python3 -B scripts/verify-redis-cluster.py
 
   m2-acceptance:
     name: M2 rotation and recovery (Redis)
@@ -595,6 +605,8 @@ jobs:
         run: cargo +1.100.1 build --locked -p tunnel-test-harness --features masque
       - name: Verify CloudFront viewer and origin mTLS on local device WebSockets
         run: target/debug/tunnel-test-harness verify-cloudfront
+      - name: Verify two-hop viewer mTLS, device key proof and gateway renewal
+        run: target/debug/tunnel-test-harness verify-protected-proxy
       - name: Route HTTP by client and service across two authenticated connections
         run: target/debug/tunnel-test-harness verify-http-proxy
       - name: Compress HTTP bodies between relays, exits and an origin
