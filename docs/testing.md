@@ -711,6 +711,9 @@ pending consumer-group ownership and acknowledgments, sorted sets,
 geospatial results and HyperLogLog merges through both client lanes.
 Optional commands run when their server version and the fixed command
 metadata checks support them. Each server runs in a fresh fixture.
+[The next matrix](evidence/mesh/resp2-semantics-7f4138c20.json) at `7f4138c20`
+passed the same 38 cases per server with list ordering, hash field/value
+pairs and set membership also checked on both lanes.
 
 The real server supplies the top-level and nested `COMMAND` inventory.
 The routing test classifies each entry alone and in a pipeline. For
