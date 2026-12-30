@@ -312,7 +312,18 @@ async fn serve_connection(
                 break;
             }
             pending = server.accept_until(Instant::now() + context.handshake_timeout) => {
-                pending.map_err(|error| format!("accept shared HTTP/3 request: {error}"))?
+                match pending {
+                    // The one-shot client can close with code 0 after reading
+                    // the reply while this loop is already awaiting another
+                    // request. Check Quinn's typed close reason, never text.
+                    Err(http3::Error::Transport(_))
+                        if !requests.is_empty() && matches!(
+                            connection.close_reason(),
+                            Some(quinn::ConnectionError::ApplicationClosed(close))
+                                if close.error_code == quinn::VarInt::from_u32(0)
+                        ) => break,
+                    result => result.map_err(|error| format!("accept shared HTTP/3 request: {error}"))?,
+                }
             }
         };
         let Some(pending) = pending else {
