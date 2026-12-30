@@ -93,7 +93,13 @@ To share global limits across clients, build one directory with explicit
 `with_admission_directory`. The directory bounds retained peer scopes by its
 `max_peers`; active connections, streams, queued operations and retained body
 buffers keep their scope alive. When no such work remains, the weak directory
-entry can be pruned for another peer.
+entry can be pruned for another peer. The index publishes one snapshot of
+the entry count and a set of shared hash maps. An insertion copies only the
+affected map and the list of map pointers. At the directory limit it can
+reclaim an expired entry from another map. Keys that hash together can
+still use the entire directory. Each live peer shares a single allocation
+for its counters and the link to the global counters, including all retained
+byte charges.
 
 The production relay builds a bidirectional directory from its configured
 `PeerTransportLimits`. Its global limits preserve the existing connection,

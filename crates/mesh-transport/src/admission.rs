@@ -2,14 +2,14 @@
 //!
 //! A caller owns one [`AdmissionBudgetDirectory`] for one trust domain. Each
 //! live peer gets a fixed set of counters; the directory only retains weak
-//! peer references and removes dead entries before admitting a new one. The
+//! peer references and reclaims dead entries before refusing a new one. The
 //! directory limit bounds that index. Reservations are RAII values, so a
 //! dropped setup future rolls back any partial reservation synchronously.
 
 use std::{
     collections::HashMap,
     fmt,
-    hash::Hash,
+    hash::{BuildHasher, Hash, RandomState},
     sync::{
         Arc, Weak,
         atomic::{AtomicUsize, Ordering},
@@ -258,7 +258,11 @@ impl Counter {
                 Ordering::Acquire,
             ) {
                 Ok(_) => {
-                    self.high_water.fetch_max(next, Ordering::AcqRel);
+                    // A peak only grows. A stale sample can cause an extra
+                    // fetch_max, but cannot hide a new peak.
+                    if next > self.high_water.load(Ordering::Relaxed) {
+                        self.high_water.fetch_max(next, Ordering::AcqRel);
+                    }
                     return Ok(());
                 }
                 Err(actual) => current = actual,
@@ -308,15 +312,83 @@ impl ScopeCounters {
     }
 }
 
+// Publish one immutable index so simultaneous first lookups agree on both
+// the winning weak reference and the directory-wide entry count. Only the
+// touched bucket copies keys. A bucket never has its own admission quota.
+type PeerBucket<K> = HashMap<K, Weak<PeerScope>>;
+
+#[derive(Clone)]
+struct PeerIndex<K> {
+    buckets: Box<[Arc<PeerBucket<K>>]>,
+    entries: usize,
+}
+
+impl<K: Clone + Eq + Hash> PeerIndex<K> {
+    fn new(max_peers: usize) -> Self {
+        // Small relay directories need no extra partitioning. Balance the
+        // root pointer copies against the keys in each bucket on larger
+        // hosts. An untrusted configuration cannot force a huge allocation.
+        let count = if max_peers <= 64 {
+            1
+        } else {
+            max_peers.isqrt().min(256)
+        };
+        // The empty buckets can share one map until the first write.
+        let empty = Arc::new(HashMap::new());
+        Self {
+            buckets: vec![empty; count].into_boxed_slice(),
+            entries: 0,
+        }
+    }
+
+    fn live(&self, bucket: usize, key: &K) -> Option<Arc<PeerScope>> {
+        self.buckets[bucket].get(key).and_then(Weak::upgrade)
+    }
+
+    fn prune(&mut self, bucket: usize) {
+        let entries = Arc::make_mut(&mut self.buckets[bucket]);
+        let old = entries.len();
+        entries.retain(|_, peer| peer.strong_count() != 0);
+        self.entries -= old - entries.len();
+    }
+
+    fn inserting(
+        &self,
+        bucket: usize,
+        key: &K,
+        peer: &Arc<PeerScope>,
+        maximum: usize,
+    ) -> Option<Self> {
+        let mut next = self.clone();
+        next.prune(bucket);
+        if next.entries == maximum {
+            // Reclaim an expired entry anywhere before declaring the
+            // directory full, even when the new key hashes elsewhere.
+            let expired = next
+                .buckets
+                .iter()
+                .position(|entries| entries.values().any(|peer| peer.strong_count() == 0))?;
+            next.prune(expired);
+        }
+        let old =
+            Arc::make_mut(&mut next.buckets[bucket]).insert(key.clone(), Arc::downgrade(peer));
+        debug_assert!(old.is_none());
+        next.entries += 1;
+        Some(next)
+    }
+}
+
 /// A bounded peer index and the global limits shared by its entries.
 ///
 /// Keep a directory per authorization/trust domain. Keys are caller-selected;
 /// the relay adapter uses the canonical peer ID when supplied by authenticated
 /// membership and its TLS server name for standalone destinations.
-/// Dead entries are pruned on insertion, while live connection, stream, queue
-/// and buffer reservations keep their peer scope alive.
+/// Insertion prunes the affected bucket and reclaims dead entries from
+/// other buckets as needed. Live connection, stream, queue and buffer
+/// reservations keep their peer scope alive.
 pub struct AdmissionBudgetDirectory<K> {
-    peers: ArcSwap<HashMap<K, Weak<ScopeCounters>>>,
+    peers: ArcSwap<PeerIndex<K>>,
+    hash: RandomState,
     peer_limits: AdmissionLimits,
     global: Arc<ScopeCounters>,
     max_peers: usize,
@@ -348,7 +420,8 @@ where
             return Err(AdmissionError::InvalidLimits);
         }
         Ok(Self {
-            peers: ArcSwap::from_pointee(HashMap::new()),
+            peers: ArcSwap::from_pointee(PeerIndex::new(max_peers)),
+            hash: RandomState::new(),
             peer_limits,
             global: Arc::new(ScopeCounters::new(global_limits)),
             max_peers,
@@ -359,36 +432,36 @@ where
     /// than `max_peers` live entries and does not hold a strong reference to an
     /// idle peer.
     pub fn budget_for(&self, key: K) -> Result<AdmissionBudget, AdmissionError> {
-        if let Some(peer) = self.peers.load().get(&key).and_then(Weak::upgrade) {
-            return Ok(AdmissionBudget {
-                peer,
-                global: Arc::clone(&self.global),
-            });
+        let index = self.peers.load();
+        // The number of buckets and the keyed hash stay fixed for this
+        // directory, including across RCU retries.
+        let bucket = self.hash.hash_one(&key) as usize % index.buckets.len();
+        if let Some(scope) = index.live(bucket, &key) {
+            return Ok(AdmissionBudget { scope });
         }
+        drop(index);
 
-        let candidate = Arc::new(ScopeCounters::new(self.peer_limits));
+        let candidate = Arc::new(PeerScope {
+            peer: ScopeCounters::new(self.peer_limits),
+            global: Arc::clone(&self.global),
+        });
         let maximum = self.max_peers;
         // Hold the winning scope across the RCU publication. Reloading its
         // weak entry afterwards can race the last other owner dropping it.
         let mut selected = None;
         self.peers.rcu(|current| {
-            selected = current.get(&key).and_then(Weak::upgrade);
+            selected = current.live(bucket, &key);
             if selected.is_some() {
                 return Arc::clone(current);
             }
-            let mut next = (**current).clone();
-            next.retain(|_, peer| peer.strong_count() != 0);
-            if next.len() < maximum {
-                next.insert(key.clone(), Arc::downgrade(&candidate));
-                selected = Some(Arc::clone(&candidate));
-            }
+            let Some(next) = current.inserting(bucket, &key, &candidate, maximum) else {
+                return Arc::clone(current);
+            };
+            selected = Some(Arc::clone(&candidate));
             Arc::new(next)
         });
-        let peer = selected.ok_or(AdmissionError::DirectoryFull { maximum })?;
-        Ok(AdmissionBudget {
-            peer,
-            global: Arc::clone(&self.global),
-        })
+        let scope = selected.ok_or(AdmissionError::DirectoryFull { maximum })?;
+        Ok(AdmissionBudget { scope })
     }
 
     /// Reserve a resource against the global scope before its peer key is
@@ -434,8 +507,8 @@ where
 
         loop {
             let notice = counter.changed.notified();
-            tokio::pin!(notice);
-            notice.as_mut().enable();
+            // release uses notify_waiters, so the creation of Notified
+            // captures the generation even before the first poll.
             match counter.reserve(amount, resource, AdmissionScope::Global) {
                 Ok(()) => {
                     if Instant::now() >= deadline {
@@ -463,7 +536,7 @@ where
                                 scope: AdmissionScope::Global,
                             });
                         }
-                        _ = &mut notice => {}
+                        _ = notice => {}
                     }
                 }
                 Err(error) => return Err(error),
@@ -490,45 +563,29 @@ where
     pub fn live_peer_count(&self) -> usize {
         self.peers
             .load()
-            .values()
+            .buckets
+            .iter()
+            .flat_map(|bucket| bucket.values())
             .filter(|peer| peer.strong_count() != 0)
             .count()
     }
 }
 
 /// Shared per-peer and global resource budgets.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct AdmissionBudget {
-    peer: Arc<ScopeCounters>,
+    scope: Arc<PeerScope>,
+}
+
+// Stream reservations and retained byte charges share this allocation.
+// Only the directory holds a weak reference. The scope keeps its exact
+// global counters alive even if the directory itself has been dropped.
+struct PeerScope {
+    peer: ScopeCounters,
     global: Arc<ScopeCounters>,
 }
 
-impl fmt::Debug for AdmissionBudget {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("AdmissionBudget")
-            .field("peer", &self.peer.usage())
-            .field("global", &self.global.usage())
-            .finish()
-    }
-}
-
-impl AdmissionBudget {
-    /// Reserve immediately at both scopes. A partial first-scope reservation
-    /// is rolled back before returning if the other scope refuses.
-    pub fn try_reserve(
-        &self,
-        resource: AdmissionResource,
-        amount: usize,
-    ) -> Result<AdmissionReservation, AdmissionError> {
-        self.reserve_pair(resource, amount)?;
-        Ok(AdmissionReservation {
-            budget: self.clone(),
-            resource,
-            amount,
-        })
-    }
-
+impl PeerScope {
     fn reserve_pair(
         &self,
         resource: AdmissionResource,
@@ -551,6 +608,33 @@ impl AdmissionBudget {
         self.peer.counter(resource).release(amount);
         self.global.counter(resource).release(amount);
     }
+}
+
+impl fmt::Debug for PeerScope {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PeerScope")
+            .field("peer", &self.peer.usage())
+            .field("global", &self.global.usage())
+            .finish()
+    }
+}
+
+impl AdmissionBudget {
+    /// Reserve immediately at both scopes. A partial first-scope reservation
+    /// is rolled back before returning if the other scope refuses.
+    pub fn try_reserve(
+        &self,
+        resource: AdmissionResource,
+        amount: usize,
+    ) -> Result<AdmissionReservation, AdmissionError> {
+        self.scope.reserve_pair(resource, amount)?;
+        Ok(AdmissionReservation {
+            budget: self.clone(),
+            resource,
+            amount,
+        })
+    }
 
     /// Bind a pre-authentication global reservation to this authenticated
     /// peer without releasing and reacquiring global capacity. If this peer
@@ -565,25 +649,21 @@ impl AdmissionBudget {
                 resource: reservation.resource,
             });
         };
-        if !Arc::ptr_eq(global, &self.global) {
+        if !Arc::ptr_eq(global, &self.scope.global) {
             return Err(AdmissionError::ReservationMismatch {
                 resource: reservation.resource,
             });
         }
-        self.peer.counter(reservation.resource).reserve(
+        self.scope.peer.counter(reservation.resource).reserve(
             reservation.amount,
             reservation.resource,
             AdmissionScope::Peer,
         )?;
-        let global = reservation
-            .global
-            .take()
-            .expect("checked global reservation remains armed");
+        // The peer scope owns this same global counter. Transfer the
+        // charge without decrementing it between handshake and binding.
+        reservation.global = None;
         Ok(AdmissionReservation {
-            budget: AdmissionBudget {
-                peer: Arc::clone(&self.peer),
-                global,
-            },
+            budget: self.clone(),
             resource: reservation.resource,
             amount: reservation.amount,
         })
@@ -604,8 +684,8 @@ impl AdmissionBudget {
             return Err(AdmissionError::DeadlinePassed { resource });
         }
         for (scope, counter) in [
-            (AdmissionScope::Peer, self.peer.counter(resource)),
-            (AdmissionScope::Global, self.global.counter(resource)),
+            (AdmissionScope::Peer, self.scope.peer.counter(resource)),
+            (AdmissionScope::Global, self.scope.global.counter(resource)),
         ] {
             if amount > counter.maximum {
                 return Err(counter.exceeded(resource, scope, amount));
@@ -613,12 +693,10 @@ impl AdmissionBudget {
         }
 
         loop {
-            let peer_notice = self.peer.counter(resource).changed.notified();
-            tokio::pin!(peer_notice);
-            peer_notice.as_mut().enable();
-            let global_notice = self.global.counter(resource).changed.notified();
-            tokio::pin!(global_notice);
-            global_notice.as_mut().enable();
+            // Both generations must be captured before trying either
+            // counter. Only a refused request needs to join a wait list.
+            let peer_notice = self.scope.peer.counter(resource).changed.notified();
+            let global_notice = self.scope.global.counter(resource).changed.notified();
 
             match self.try_reserve(resource, amount) {
                 Ok(reservation) => {
@@ -637,8 +715,8 @@ impl AdmissionBudget {
                         _ = sleep_until(deadline) => {
                             return Err(AdmissionError::Deadline { resource, scope });
                         }
-                        _ = &mut peer_notice, if scope == AdmissionScope::Peer => {}
-                        _ = &mut global_notice, if scope == AdmissionScope::Global => {}
+                        _ = peer_notice, if scope == AdmissionScope::Peer => {}
+                        _ = global_notice, if scope == AdmissionScope::Global => {}
                     }
                 }
                 Err(error) => return Err(error),
@@ -651,8 +729,8 @@ impl AdmissionBudget {
     #[must_use]
     pub fn usage(&self) -> AdmissionUsage {
         AdmissionUsage {
-            peer: self.peer.usage(),
-            global: self.global.usage(),
+            peer: self.scope.peer.usage(),
+            global: self.scope.global.usage(),
         }
     }
 
@@ -660,16 +738,13 @@ impl AdmissionBudget {
     /// Retained chunks keep the counters alive without retaining stream slots.
     #[must_use]
     pub fn shared_byte_budget(&self) -> SharedByteBudget {
-        SharedByteBudget::new(BodyAdmission(self.clone()))
+        SharedByteBudget::from_arc(self.scope.clone())
     }
 }
 
-#[derive(Debug)]
-struct BodyAdmission(AdmissionBudget);
-
-impl SharedByteLimit for BodyAdmission {
+impl SharedByteLimit for PeerScope {
     fn reserve(&self, bytes: usize) -> Result<(), LimitExceeded> {
-        match self.0.reserve_pair(AdmissionResource::ChargedBytes, bytes) {
+        match self.reserve_pair(AdmissionResource::ChargedBytes, bytes) {
             Ok(()) => Ok(()),
             Err(AdmissionError::BudgetExceeded {
                 observed, maximum, ..
@@ -679,7 +754,7 @@ impl SharedByteLimit for BodyAdmission {
     }
 
     fn release(&self, bytes: usize) {
-        self.0.release_pair(AdmissionResource::ChargedBytes, bytes);
+        self.release_pair(AdmissionResource::ChargedBytes, bytes);
     }
 }
 
@@ -774,7 +849,7 @@ impl fmt::Debug for AdmissionReservation {
 
 impl Drop for AdmissionReservation {
     fn drop(&mut self) {
-        self.budget.release_pair(self.resource, self.amount);
+        self.budget.scope.release_pair(self.resource, self.amount);
     }
 }
 
