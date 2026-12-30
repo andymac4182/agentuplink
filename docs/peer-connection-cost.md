@@ -359,6 +359,35 @@ This experiment measures both ends of a private HTTP/3 connection. It
 leaves the release default unchanged. The [device relay
 comparison](testing.md#compact-quic-events) measures a different workload.
 
+#### Results on 30 December 2026 UTC
+
+The [Linux run at a2f0d530c](https://github.com/andymac4182/agentuplink/actions/runs/52668772937/job/162994654965)
+used four Tokio workers, eight parallel dials, 12 idle seconds, five
+seconds of warmup and 256 outstanding calls at most. Both executables
+used the same ML-DSA-65 certificate profile, five-second keepalives and
+1 KiB echoes. Each fresh process completed a full 60 seconds with all
+20,000 links. Across [all eight windows](benchmarks/peer-events-20261230.jsonl),
+5,759,892 replies passed verification inside the window. Of 5,760,000
+scheduled offers, 61 were unsent at cutoff and 47 completed in drain.
+No request failed. The slowest second delivered 11,667 replies in the
+default runs and 11,951 with compact queues.
+
+| Metric | Default median | Compact median | Median paired change |
+| --- | ---: | ---: | ---: |
+| Idle RSS per pair | 143.10 KiB | 136.78 KiB | −4.4% |
+| Active RSS per pair | 154.61 KiB | 142.70 KiB | −7.7% |
+| Idle CPU per pair per second | 13.94 µs | 15.22 µs | +9.2% |
+| CPU per verified reply | 77.96 µs | 78.34 µs | −1.2% |
+| Scheduled offer to response, p99 | 2.137 ms | 2.147 ms | −0.6% |
+
+The last column takes the median of four within-pair percentage
+changes. It can differ from the change between column medians.
+At 20,000 connections the difference in median RSS is about 124 MiB
+idle and 233 MiB active, including both endpoints. Memory fell in
+every pair. Idle CPU rose in three pairs. CPU per echo and p99 each
+favoured compact queues in two pairs. Keep the layout opt-in.
+This fixed load verifies the rate floor. Peak throughput remains unmeasured.
+
 ### HTTP/3 capacity on Linux, 29 December 2026 UTC
 
 At `a20660cc`, the [peer-fleet run](https://github.com/andymac4182/agentuplink/actions/runs/52633370047/job/162877015067)
