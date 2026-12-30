@@ -403,6 +403,10 @@ impl tunnel_exit_core::ServiceRegistry for SessionServiceRegistry {
         // Only a handle taken before handoff could ever read the history.
         self.http.diagnostics.get().cloned()
     }
+
+    fn may_record_http_exchanges(&self) -> bool {
+        self.http.diagnostics.get().is_some()
+    }
 }
 
 #[cfg(test)]
@@ -420,16 +424,19 @@ mod proxy_registration_tests {
             streams: Default::default(),
         };
         let silent = registry(HttpHandlers::new());
+        assert!(!silent.may_record_http_exchanges());
         assert!(silent.exchange_diagnostics().is_none());
         assert!(silent.http.diagnostics.get().is_none());
 
         let handlers = HttpHandlers::new();
         let observer = handlers.diagnostics();
         let observed = registry(handlers);
+        assert!(observed.may_record_http_exchanges());
         assert!(observed.exchange_diagnostics().is_some());
         assert!(observer.snapshot().is_empty());
         // A directly used public registry keeps its historical behaviour.
         let public = HttpHandlers::new();
+        assert!(public.may_record_http_exchanges());
         assert!(public.exchange_diagnostics().is_some());
     }
 
