@@ -74,11 +74,15 @@ def stop(child):
         child.wait()
 
 
-def run_phase(item, certs, phase):
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserved:
+def run_local(item, certs, phase, *, mode, options=(), timeout=90):
+    """Run one fresh pair and return native counters and both process lifetimes."""
+    if mode not in ("h2", "h3"):
+        raise ValueError("loopback requires h2 or h3")
+    kind = socket.SOCK_STREAM if mode == "h2" else socket.SOCK_DGRAM
+    with socket.socket(socket.AF_INET, kind) as reserved:
         reserved.bind(("127.0.0.1", 0))
         address = "127.0.0.1:%d" % reserved.getsockname()[1]
-    common = ["--mode", "h3", "--adapter", item.adapter, "--certs", certs]
+    common = ["--mode", mode, "--adapter", item.adapter, "--certs", certs, *options]
     server_cmd = [item.binary, "server", "--listen", address, "--node", "1", *common]
     client_cmd = [item.binary, "client", "--peer", address, "--node", "0", *common,
                   "--phase", phase]
@@ -87,30 +91,38 @@ def run_phase(item, certs, phase):
             with selectors.DefaultSelector() as reader:
                 reader.register(server.stdout, selectors.EVENT_READ)
                 if not reader.select(15) or os.read(server.stdout.fileno(), 64) != b"ready\n":
-                    raise RuntimeError("the owned H3 server did not signal readiness")
+                    raise RuntimeError("the owned loopback server did not signal readiness")
             with tempfile.TemporaryFile() as output:
                 with subprocess.Popen(client_cmd, stdin=subprocess.DEVNULL, stdout=output) as client:
                     try:
-                        usage = reap(client, 90)
+                        usage = reap(client, timeout)
                     finally:
                         stop(client)
                     if client.returncode != 0:
                         raise RuntimeError(f"mesh_bench client exited with {client.returncode}")
                 output.seek(0)
-                rows = list(client_rows(output.read().decode(), "h3", item.adapter, [phase], 1))
+                rows = list(client_rows(output.read().decode(), mode, item.adapter, [phase], 1))
             if server.poll() is not None:
-                raise RuntimeError("H3 server exited before teardown")
+                raise RuntimeError("loopback server exited before teardown")
             os.kill(server.pid, signal.SIGTERM)
             server_usage = reap(server, 10)
             if server.returncode != -signal.SIGTERM:
-                raise RuntimeError(f"unexpected H3 server exit {server.returncode}")
+                raise RuntimeError(f"unexpected loopback server exit {server.returncode}")
         finally:
             stop(server)
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+    with socket.socket(socket.AF_INET, kind) as probe:
+        if kind == socket.SOCK_STREAM:
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         probe.bind(("127.0.0.1", int(address.rsplit(":", 1)[1])))
-    if len(rows) != 1 or "failed" in rows[0]:
-        raise RuntimeError(f"unverified {phase} for {item.adapter}")
-    row = rows[0]
+    if len(rows) != 1:
+        raise RuntimeError(f"expected one native row for {phase}, found {len(rows)}")
+    return rows[0], usage, server_usage
+
+
+def run_phase(item, certs, phase):
+    row, usage, server_usage = run_local(item, certs, phase, mode="h3")
+    if "failed" in row:
+        raise RuntimeError(f"unverified {phase} for {item.adapter}: {row['failed']}")
     return {
         "adapter": item.adapter, "revision": item.revision, "binary_sha256": item.digest,
         "client": usage, "server": server_usage, "limits": {k: row[k] for k in LIMITS},
