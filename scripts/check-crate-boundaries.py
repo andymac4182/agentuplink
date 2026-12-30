@@ -12,7 +12,8 @@ Nothing is written to the checkout unless a caller explicitly chooses a path
 inside it for evidence or ``--target-dir``. A persistent target is serialized
 between invocations and records the most recent compiler context. Use
 ``--report-build-states`` on matched cold and warm runs to record elapsed time
-and Cargo's Fresh, Checking, and Compiling units.
+and Cargo's Fresh, Checking, and Compiling units. Dirty diagnostics are
+reported separately using package names and reason categories only.
 """
 
 from __future__ import annotations
@@ -540,6 +541,44 @@ FIXTURES = (
 )
 
 
+def dirty_reason(message: str) -> str:
+    """Classify a Cargo diagnostic without copying its paths or environment values."""
+    if message.startswith("the dependency "):
+        return "dependency"
+    if message.startswith(("the file ", "the local file ")):
+        return "file"
+    if message.startswith(("the environment variable ", "the env variable ")):
+        return "environment"
+    if message.startswith(("the features ", "features changed", "the declared features ")):
+        return "features"
+    if message.startswith(("the compiler ", "rustc changed")):
+        return "compiler"
+    if message.startswith(("the profile ", "the rustflags ", "the compile kind ")):
+        return "settings"
+    if message.startswith(("couldn't read ", "missing ")):
+        return "unavailable-input"
+    return "other"
+
+
+def build_states(stderr: str) -> dict[str, list]:
+    """Keep diagnostics separate from actual units, including repeated packages."""
+    units = {"Fresh": [], "Checking": [], "Compiling": []}
+    dirty = []
+    for line in stderr.splitlines():
+        parts = line.strip().split(maxsplit=1)
+        if len(parts) != 2:
+            continue
+        status, detail = parts
+        if status in units:
+            units[status].append(detail)
+        elif status == "Dirty":
+            # The optional source location may contain a colon (drive or URL).
+            match = re.match(r"([A-Za-z0-9_-]+) v[^ :]+(?: \(.*?\))?: (.*)$", detail)
+            if match:
+                dirty.append({"package": match[1], "reason": dirty_reason(match[2])})
+    return {**{key.lower(): value for key, value in units.items()}, "dirty": dirty}
+
+
 def run(
     cargo: str,
     args: list[str],
@@ -556,23 +595,11 @@ def run(
         output = (result.stdout + result.stderr).strip().splitlines()
         raise GateError(f"Cargo failed ({result.returncode}): {' '.join(command)}\n" + "\n".join(output[-30:]))
     if timing is not None:
-        states = {"Fresh": [], "Checking": [], "Compiling": []}
-        # Cargo writes verbose artifact states to stderr. Ignore stdout so a
-        # smoke executable cannot be mistaken for a Cargo build event.
-        for line in result.stderr.splitlines():
-            parts = line.strip().split(maxsplit=1)
-            if len(parts) == 2 and parts[0] in states:
-                states[parts[0]].append(parts[1])
-        if not any(states.values()):
+        # Smoke executables can write to stdout. Inspect only Cargo's stderr.
+        states = build_states(result.stderr)
+        if not any(states[key] for key in ("fresh", "checking", "compiling")):
             raise GateError(f"Cargo --verbose reported no artifact states for {timing['fixture']}")
-        timing.update(
-            {
-                "elapsed_ms": elapsed_ms,
-                "fresh": states["Fresh"],
-                "checking": states["Checking"],
-                "compiling": states["Compiling"],
-            }
-        )
+        timing.update(elapsed_ms=elapsed_ms, **states)
         print(
             "CARGO_BUILD_TIMING "
             + json.dumps(timing, sort_keys=True, separators=(",", ":")),

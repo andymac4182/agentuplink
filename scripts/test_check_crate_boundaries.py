@@ -1,6 +1,8 @@
 """Controls for the persistent Cargo target used by crate boundary checks."""
 
+from contextlib import redirect_stdout
 from dataclasses import replace
+import io
 import json
 from pathlib import Path
 import runpy
@@ -9,11 +11,65 @@ import sys
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("check-crate-boundaries.py")
 GATE = runpy.run_path(str(SCRIPT))
 persistent_target = GATE["persistent_target"]
+
+
+class BuildStateTests(unittest.TestCase):
+    def test_dirty_is_separate_from_unit_counts_and_omits_raw_reasons(self):
+        states = GATE["build_states"](
+            " Fresh common v1.0.0\n"
+            " Dirty app v2.0.0 (C:/private/app): the dependency common was rebuilt\n"
+            " Checking app v2.0.0\n"
+            " Dirty app v2.0.0: the file `/private/source.rs` has changed\n"
+            " Checking app v2.0.0\n"
+            " Dirty other v0.1.0: the environment variable `DEMO` changed to private-value\n"
+            " Compiling other v0.1.0\n"
+            " Dirty generated v1.2.3 (https://example.invalid/source): unknown private text\n"
+        )
+        self.assertEqual(states["fresh"], ["common v1.0.0"])
+        self.assertEqual(states["checking"], ["app v2.0.0"] * 2)
+        self.assertEqual(states["compiling"], ["other v0.1.0"])
+        self.assertEqual(states["dirty"], [
+            {"package": "app", "reason": "dependency"},
+            {"package": "app", "reason": "file"},
+            {"package": "other", "reason": "environment"},
+            {"package": "generated", "reason": "other"},
+        ])
+        self.assertNotIn("private", json.dumps(states))
+
+    def test_diagnostic_classes_omit_file_and_setting_details(self):
+        for reason, sample in (
+            ("features", "the features `A` changed"),
+            ("compiler", "the compiler changed"),
+            ("settings", "the profile options changed"),
+            ("unavailable-input", "couldn't read /private/example"),
+            ("other", "unrecognized diagnostic with /private/example"),
+        ):
+            with self.subTest(reason=reason):
+                self.assertEqual(GATE["dirty_reason"](sample), reason)
+
+    def test_diagnostic_and_smoke_stdout_cannot_replace_real_artifact_states(self):
+        result = subprocess.CompletedProcess([], 0, "Fresh fixture v1.0.0", " Dirty app v1: missing input")
+        with patch.object(subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(GATE["GateError"], "no artifact states"):
+                GATE["run"]("cargo", ["run"], Path.cwd(), {}, timing={"fixture": "example"})
+
+    def test_only_cargo_stderr_contributes_to_timing(self):
+        result = subprocess.CompletedProcess(
+            [], 0, "Dirty pretend v1: ignored", "Fresh real v1.0.0\n"
+        )
+        out = io.StringIO()
+        with patch.object(subprocess, "run", return_value=result), redirect_stdout(out):
+            text = GATE["run"]("cargo", ["run"], Path.cwd(), {}, timing={"fixture": "example"})
+        self.assertEqual(text, result.stdout)
+        row = json.loads(out.getvalue().removeprefix("CARGO_BUILD_TIMING "))
+        self.assertEqual(row["dirty"], [])
+        self.assertEqual(row["fresh"], ["real v1.0.0"])
 
 
 class PersistentTargetTests(unittest.TestCase):

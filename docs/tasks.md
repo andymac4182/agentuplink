@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-31T00:41:00+10:00
+Last updated: 2026-12-31T00:45:46+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6951,3 +6951,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-31T00:37:44+10:00 | MESH-INTEGRATION-01 | re-verified local | [Local evidence](evidence/mesh/integration-855c7bd2b.json) for the performance candidate. The release reader accepted the integration report and its matching JSONL. |
 | 2026-12-31T00:41:00+10:00 | MESH-PERF-01 | verified local | The 65 integration, performance and candidate fixture tests passed. The public raw samples reproduced the exact failed report and paired sample digest. Passing, regressed, incomparable and missing inputs gave the required decisions. A successful integration run on the same commit did not override a failed performance result. |
 | 2026-12-31T00:41:00+10:00 | DIST-02 | local refusal verified | Supplied all prerequisite files to the dry run at `855c7bd2b` and confirmed exit 1 at #374 with no output bundle. Later prerequisites were not evaluated. |
+| 2026-12-31T00:45:46+10:00 | CRATE-BUILD-01 | instrumentation | [Cargo diagnostics](shared-mesh.md#reusing-standalone-consumer-build-artifacts) now separate invalidation categories from unit counts. Nine offline tests passed. Replaying the retained unit names and states from 60 earlier commands preserved all 5,266 entries. Those logs lacked the original invalidation messages. Capture fresh, unchanged and edited runs before assigning causes. |

@@ -287,6 +287,16 @@ gate writer at a time. It records the latest toolchain and build context.
 Cargo can retain compatible artifacts when the context changes. The
 `--report-build-states` option reports which units were fresh or rebuilt.
 
+The `dirty` array in each timing line records Cargo's invalidation
+diagnostics separately. Each entry gives a package name and a category.
+For example, `dependency` means Cargo named a dependency as the reason
+for another check. The array omits the diagnostic text, which can contain
+local paths and environment values. An unfamiliar reason is `other`.
+A missing diagnostic gives no information about why a unit ran. Count
+work using `fresh`, `checking` and `compiling` only. A single command may
+report multiple units for the same package. Timing and diagnostics stay
+outside the reproducible graph evidence.
+
 On macOS arm64 at `124910b0`, two Rust 1.95.0 builds checked all 14
 standalone profiles and ran the HTTP/2 smoke executable. The 15
 measured Cargo commands took a combined 11.62 s on the first invocation
