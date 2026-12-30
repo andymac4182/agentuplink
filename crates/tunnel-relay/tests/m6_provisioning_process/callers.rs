@@ -435,13 +435,15 @@ fn assert_redacted(f: &Provisioned, device: &Device, secrets: &[&str]) {
 async fn proxy_terminated_key_proof_and_verified_callers_share_one_stock_origin() {
     let dir = verifier_directory();
     let socket = dir.0.join("verify.sock");
+    let gateway = DeviceGateway::new();
     let mut f = provision_and_serve_with(
         "caller-origin",
-        None,
+        Some(FAST_ROTATION),
         ServiceKind::Echo,
         ProvisionOptions {
             caller: Some((socket.clone(), rustix::process::geteuid().as_raw())),
             proxy_terminated: true,
+            gateway: Some(gateway.clone()),
             skip_stage_cases: true,
             ..ProvisionOptions::default()
         },
@@ -451,6 +453,7 @@ async fn proxy_terminated_key_proof_and_verified_callers_share_one_stock_origin(
     let context = verifier.credential("user_context", "credential");
     let user = add_user(&f, PERSON, "user-1");
     grant(&f, user);
+    gateway.install(&f.client_config, f.consumer);
     let device = Device::start(&f);
     wait_for_device(&device).await;
     let service = verifier.token();
@@ -472,12 +475,37 @@ async fn proxy_terminated_key_proof_and_verified_callers_share_one_stock_origin(
         .await
         .expect("verified upgrade through the same proxy as the device");
     ws_echo(&mut stream).await;
+    // The same delegated stream must survive a real data replacement with
+    // a new broker value. The old value is no longer accepted at the proxy.
+    let (sessions, rotations) = connect_sessions_and_rotations(&device.log);
+    assert_eq!(sessions.len(), 1);
+    gateway.refresh(&f.client_config, f.consumer);
+    timeout(STEP_DEADLINE, async {
+        loop {
+            let (active, completed) = connect_sessions_and_rotations(&device.log);
+            assert_eq!(active, sessions, "gateway renewal caused a reconnect");
+            if gateway.accepted_replacement() && completed > rotations {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("a rotation completed with a refreshed gateway credential");
+    ws_echo(&mut stream).await;
     drop(stream);
     m6c65_stop_relay(&mut f.relay);
-    let secrets = [&*service, &*delegated, context, assertion];
+    let secrets = [
+        &*service,
+        &*delegated,
+        context,
+        assertion,
+        &gateway.initial,
+        &gateway.replacement,
+    ];
     assert_redacted(&f, &device, &secrets);
     verifier.check_log(&secrets);
-    println!("caller-origin ok");
+    println!("caller-origin ok gateway_pair=true gateway_renewal=true same_delegated_stream=true");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]

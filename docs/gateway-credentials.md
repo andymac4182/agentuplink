@@ -21,17 +21,19 @@ appropriate audience.
 The gateway must validate the credential and remove the header before handing
 the request to the relay. For a gateway-generated credential refusal, return
 `401` or `403` with
-`X-Agent-Uplink-Gateway-Credential-Denial: rejected`; do not add this marker to
+`X-Agent-Uplink-Gateway-Credential-Denial: rejected`. Do not add this marker to
 relay responses. Do not forward the request header to local exports or other
 origins. The `Authorization` header remains reserved for the relay's one-use
 data attachment ticket and is not changed by gateway credential support.
 Every device socket still carries its mTLS identity or completes the existing
 key-proof exchange.
 
-An explicit gateway `401` or `403` is terminal `CREDENTIAL_ERROR` only when
+During initial connection a gateway `401` or `403` is terminal `CREDENTIAL_ERROR` only when
 the response also has the gateway denial marker. This distinguishes a gateway
 refusal from a relay `401` or `403` for device authentication. The client does
-not retry a marked gateway refusal anonymously. A source outage or a value that expires before
+not retry a marked gateway refusal anonymously. During rotation, a refused
+candidate must leave the working data socket in place. A later candidate
+requests another credential. A source outage or a value that expires before
 the bounded handshake ends is a retryable transport failure. Cancellation
 drops an in-flight callback future. The provider, DNS/TLS connection and
 WebSocket upgrade share the existing 10-second handshake deadline.
@@ -45,17 +47,30 @@ not included in diagnostics or `Debug` output.
 ## Owner-only broker file
 
 The CLI accepts an absolute `gateway_credential_file` path in the profile.
-The profile stores only the path; it never stores the credential. The file is
+The profile stores only the path. The file is
 read afresh for each handshake. On Unix it must be a regular, non-symlink file
 owned by the running user, owner-readable, non-executable, and with no group,
 other or special permissions. Use a private parent directory and mode `0600`
 for the file. This file source is currently supported on Unix only.
 
-Example profile setting:
+Start with the [exit example](../examples/m1-client.toml). Put the file path
+at the top level before the first TOML table. For a
+[single proxy origin](proxy-terminated-deployment.md), use the following
+settings in the exit profile.
 
 ```toml
 gateway_credential_file = "/run/user/1000/agentuplink/gateway.json"
+
+[connection]
+transport = "websocket"
+device_auth = "key-proof"
 ```
+
+For a direct device TLS listener use `mtls`. For an edge and origin that
+require [both proofs](protected-proxy.md), use `mtls-and-key-proof`.
+Run `tunnel-exit-node config check --config client.toml --json` to check
+the profile offline. The first handshake checks the actual file, its
+permissions, the destination and the remaining credential lifetime.
 
 The broker file has exactly these fields. `origin` must equal the normalized
 WSS origin reported to the callback for the configured `relay_url`, including
@@ -151,5 +166,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-These commands are qualification steps, not evidence that they ran in this
-worktree.
+To see the broker operate alongside a service verifier, run the
+[combined stock process gate](deployment-extensions.md#exercise-the-combination-locally).
+It replaces the broker file while a delegated user's WebSocket stays open
+and checks both echoes on the same device session.

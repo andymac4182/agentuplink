@@ -60,6 +60,10 @@ const AUDIENCE: &str = "agent-tunnel";
 const CANARY: &str = "m1-device-a-synthetic";
 const STEP_DEADLINE: Duration = Duration::from_secs(20);
 
+#[path = "m6_provisioning_process/device_gateway.rs"]
+mod device_gateway;
+use device_gateway::DeviceGateway;
+
 #[cfg(unix)]
 #[path = "m6_provisioning_process/callers.rs"]
 mod callers;
@@ -279,21 +283,29 @@ async fn redis_tls_forwarder(
 }
 
 /// Synthetic HTTPS terminator used by the stock proxy-terminated process
-/// gate. It decrypts TLS and forwards the one HTTP/1.1 byte stream unchanged.
+/// gate. By default it forwards HTTP/1.1 unchanged. The optional gateway
+/// authenticates the device request and consumes its own header first.
 struct TestTlsTerminator {
     address: SocketAddr,
     upstream: SocketAddr,
     pki: ServerPki,
+    gateway: Option<Arc<DeviceGateway>>,
     stop: Option<tokio_util::sync::CancellationToken>,
     task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl TestTlsTerminator {
-    async fn start(address: SocketAddr, upstream: SocketAddr, pki: &ServerPki) -> Self {
+    async fn start(
+        address: SocketAddr,
+        upstream: SocketAddr,
+        pki: &ServerPki,
+        gateway: Option<Arc<DeviceGateway>>,
+    ) -> Self {
         let mut proxy = Self {
             address,
             upstream,
             pki: pki.clone(),
+            gateway,
             stop: None,
             task: None,
         };
@@ -327,6 +339,7 @@ impl TestTlsTerminator {
         self.address = listener.local_addr().expect("terminator address");
         let source = SocketAddr::new(self.address.ip(), 0);
         let upstream = self.upstream;
+        let gateway = self.gateway.clone();
         let stop = tokio_util::sync::CancellationToken::new();
         let serve_stop = stop.clone();
         self.task = Some(tokio::spawn(async move {
@@ -337,8 +350,17 @@ impl TestTlsTerminator {
                     accepted = listener.accept() => {
                         let Ok((socket, _)) = accepted else { break; };
                         let acceptor = acceptor.clone();
+                        let gateway = gateway.clone();
                         connections.spawn(async move {
                             let Ok(mut tls) = acceptor.accept(socket).await else { return; };
+                            let head = if let Some(gateway) = gateway {
+                                let Ok(Some(head)) = tokio::time::timeout(
+                                    STEP_DEADLINE, gateway.request_head(&mut tls),
+                                ).await else { return; };
+                                head
+                            } else {
+                                Vec::new()
+                            };
                             let socket = match tokio::net::TcpSocket::new_v4() {
                                 Ok(socket) => socket,
                                 Err(_) => return,
@@ -347,6 +369,9 @@ impl TestTlsTerminator {
                                 return;
                             }
                             let Ok(mut origin) = socket.connect(upstream).await else { return; };
+                            if tokio::io::AsyncWriteExt::write_all(&mut origin, &head).await.is_err() {
+                                return;
+                            }
                             let _ = tokio::io::copy_bidirectional(&mut tls, &mut origin).await;
                         });
                     }
@@ -1136,6 +1161,8 @@ struct ProvisionOptions {
     skip_stage_cases: bool,
     /// Run the stock relay behind a synthetic TLS-terminating proxy.
     proxy_terminated: bool,
+    /// Require the exit CLI to present a separate device gateway credential.
+    gateway: Option<Arc<DeviceGateway>>,
 }
 
 fn remove_top_level_keys(document: &str, keys: &[&str]) -> String {
@@ -1275,7 +1302,7 @@ async fn provision_and_serve_with(
     let device_listener = free_port();
     let proxy_origin = options.proxy_terminated.then(free_port);
     let proxy = if let Some(origin) = proxy_origin {
-        Some(TestTlsTerminator::start(consumer, origin, &pki).await)
+        Some(TestTlsTerminator::start(consumer, origin, &pki, options.gateway).await)
     } else {
         None
     };

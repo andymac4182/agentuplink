@@ -219,7 +219,7 @@ run identity, durable contents, or revocation history is uncertain:
 2. Fence the old primary/writer and verify the durable catalog and revocation
    inventory from an independent trusted source. If any old writer cannot be
    fenced, keep the realm unavailable.
-3. Run `recovery-observe` with the exact profile config and review its Redis
+3. Run [`recovery-observe`](recovery-cli.md#commands) with the exact profile config and review its Redis
    run identity and catalog digest. Obtain a fresh signed recovery approval
    that names this realm's deployment ID, namespace, new incarnation, observed
    run, digest, and operator declaration. Keep the local recovery approval
@@ -248,16 +248,22 @@ python3 -B scripts/test_verify_redis_cluster.py
 python3 -B scripts/verify-redis-cluster.py
 ```
 
-The second command builds the CLIs and tests, starts three loopback primaries
-and three replicas, and generates a temporary CA, client certificates and ACL
-password. It needs no cloud account. It provisions two partitions with the same
+The second command builds the CLIs and tests before creating a temporary CA,
+client certificates and ACL password. It runs the exact test executables
+reported by Cargo against three loopback primaries and three replicas. The
+build does not receive the fixture credentials. A slow build can use
+`--cargo-timeout 5400` to allow up to 90 minutes per command.
+The test needs no cloud account. It provisions two partitions with the same
 tenant, device and service identifiers. One relay process must serve the right
 exit on each listener, deny a caller from the other partition and shut down
-all listeners together. A separate partition uses the
+all listeners together. After shutdown the test initializes the recovery
+fence, observes one partition, rejects a signature for its sibling, consumes
+the correct approval and refuses replay. A separate partition uses the
 [one-origin caller configuration](deployment-extensions.md#select-the-caller-policy)
-with a TLS terminator, device key proof and the example service verifier.
-Its authenticated echo must succeed. Reusing the same proof or substituting
-an OIDC token must fail. The harness then performs authenticated device calls,
+with a TLS terminator, a private gateway broker file, device key proof and
+the example service verifier. The gateway checks the exit credential on both
+sockets. Its authenticated echo must succeed. Reusing the service credential
+or substituting an OIDC token must fail. The harness then makes device calls,
 moves a slot, promotes a replica, checks that revoked credentials and consumed
 tickets stay unusable, and tests partition-scoped signed recovery. A changed
 primary cannot authorize a fresh call until recovery. The fixture removes

@@ -957,6 +957,8 @@ struct RawRuntimeConfig {
     device_id: String,
     #[serde(default, alias = "endpoint", alias = "relay_endpoint")]
     relay_url: Option<String>,
+    /// Read an origin-bound credential from an owner-only broker file
+    /// before each device WebSocket handshake.
     #[serde(default)]
     gateway_credential_file: Option<PathBuf>,
     #[serde(default)]

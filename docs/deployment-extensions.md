@@ -102,13 +102,17 @@ Run from the repository root on Unix with a disposable loopback Redis
 instance. Substitute its port and database. The caller gate generates
 synthetic credentials and runs the stock binaries. Its `caller-origin ok`
 case combines the single origin, a real exit, a service call and a delegated
-upgrade. The other cases exercise a pinned consumer gateway and disjoint
-OIDC routes.
+upgrade. The device broker replaces its file while the delegated stream is
+open. The gateway requires the new value on the next data socket, consumes
+its own header and preserves the relay ticket. A second echo on the same
+stream confirms the rotation. The other cases exercise a pinned consumer
+gateway and disjoint OIDC routes.
 
 ```sh
 export TEST_REDIS_URL=redis://127.0.0.1:6379/15
 sh scripts/verify-caller-auth.sh
 sh scripts/m7-proxy-terminated-verify.sh
+cargo test --locked -p tunnel-test-harness --test e1_key_proof_client gateway_
 cargo run --locked -p tunnel-test-harness -- verify-protected-proxy
 ```
 

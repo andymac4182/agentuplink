@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 
 DRIVER_PATH = Path(__file__).with_name("verify-redis-cluster.py")
@@ -89,6 +92,99 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(suites, ["m6_provisioning_process", "redis_cluster_acceptance"])
         self.assertEqual(set(suites), {suite for suite, _ in driver.TESTS})
         self.assertEqual(len(driver.TESTS), len(set(driver.TESTS)))
+
+    def test_cargo_must_report_one_matching_executable(self) -> None:
+        binary = self.root / "custom-target" / "suite-build-id"
+        binary.parent.mkdir()
+        binary.touch(mode=0o700)
+
+        def message(path, kind="test", test=True):
+            return json.dumps({
+                "reason": "compiler-artifact",
+                "target": {"name": "suite", "kind": [kind]},
+                "profile": {"test": test},
+                "executable": path,
+            }).encode() + b"\n"
+
+        good = message(str(binary))
+        unrelated = (b'wrapper output\n{"reason":"build-finished"}\n'
+                     + message(str(binary), kind="bin") + message(str(binary), test=False))
+        self.assertEqual(driver.artifact(unrelated + good, "suite", "test"), str(binary))
+        for output in (unrelated, good + good, message(None), message(str(binary.parent)),
+                       message(binary.name), message(str(self.root / "absent"))):
+            with self.assertRaises(driver.FixtureError):
+                driver.artifact(output, "suite", "test")
+        binary.chmod(0o600)
+        with self.assertRaises(driver.FixtureError):
+            driver.artifact(good, "suite", "test")
+
+    def test_all_builds_resolve_cargo_paths_before_starting_the_cluster(self) -> None:
+        def reported(name, kind):
+            path = self.root / f"{name}-pinned"
+            path.touch(mode=0o700)
+            return json.dumps({
+                "reason": "compiler-artifact",
+                "target": {"name": name, "kind": [kind]},
+                "profile": {"test": kind == "test"},
+                "executable": str(path),
+            }).encode() + b"\n"
+
+        suites = set(suite for suite, _ in driver.TESTS)
+        builds = [
+            reported("tunnel-exit-node", "bin"),
+            reported("caller_verifier", "example"),
+            b"".join(reported(suite, "test") for suite in suites),
+        ]
+        results = [SimpleNamespace(stdout=output) for output in builds]
+        with patch.object(driver, "executable", return_value="cargo"), \
+                patch.object(driver, "command", side_effect=results) as run, patch("builtins.print"):
+            paths = driver.prepare_binaries(self.root, SimpleNamespace(cargo_timeout=12))
+        names = {"tunnel-exit-node", "caller_verifier", *suites}
+        self.assertEqual(paths, {name: str(self.root / f"{name}-pinned") for name in names})
+        self.assertEqual(run.call_count, 3)
+        for invocation in run.call_args_list:
+            argv = invocation.args[0]
+            self.assertIn("--locked", argv)
+            self.assertIn("--message-format=json-render-diagnostics", argv)
+            self.assertNotIn("env", invocation.kwargs)
+        self.assertIn("--no-run", run.call_args.args[0])
+
+    def test_build_error_excludes_artifacts_and_redacts_inherited_redis_url(self) -> None:
+        url = "rediss://default:synthetic@localhost:7001/0"
+        failed = SimpleNamespace(returncode=1, stdout=b"artifact" * 512,
+                                 stderr=f"compile error {url}".encode())
+        with patch.dict(os.environ, TUNNEL_CATALOG_REDIS_URL=url), \
+                patch.object(driver.subprocess, "run", return_value=failed), \
+                self.assertRaises(driver.FixtureError) as error:
+            driver.command(["cargo", "build", "--message-format=json-render-diagnostics"],
+                           label="build", timeout_seconds=12)
+        self.assertIn("compile error [redacted]", str(error.exception))
+        self.assertNotIn("artifact", str(error.exception))
+        self.assertNotIn("synthetic", str(error.exception))
+
+    def test_cluster_credentials_are_only_passed_to_exact_test_executables(self) -> None:
+        fixture = SimpleNamespace(
+            username="test", password="synthetic", ports=[driver.NodePorts(30000, 40000)],
+            certs=self.certs, redis_cli="redis-cli",
+        )
+        binaries = {name: str(self.root / name) for name in
+                    ["tunnel-exit-node", "caller_verifier", *(s for s, _ in driver.TESTS)]}
+        result = SimpleNamespace(stdout=b"test result: ok. 1 passed; 0 failed;")
+        with patch.dict(os.environ, TUNNEL_RELAY_BIN="/stale", M6C21_KEEP_WORKDIR="1"), \
+                patch.object(driver, "command", return_value=result) as run, patch("builtins.print"):
+            driver.run_tests(self.root, fixture, SimpleNamespace(cargo_timeout=12), binaries)
+        self.assertEqual(run.call_count, len(driver.TESTS))
+        for invocation, (suite, name) in zip(run.call_args_list, driver.TESTS):
+            self.assertEqual(invocation.args[0], [binaries[suite], "--ignored", "--exact", name])
+            env = invocation.kwargs["env"]
+            self.assertEqual(env["TUNNEL_EXIT_NODE_BIN"], binaries["tunnel-exit-node"])
+            self.assertEqual(env["TUNNEL_CALLER_VERIFIER_BIN"], binaries["caller_verifier"])
+            self.assertNotIn("TUNNEL_RELAY_BIN", env)
+            self.assertNotIn("M6C21_KEEP_WORKDIR", env)
+            self.assertEqual(env["TEST_REDIS_URL"], "rediss://test:synthetic@localhost:30000/0")
+            self.assertEqual(env["TUNNEL_CATALOG_REDIS_URL"], env["TEST_REDIS_URL"])
+            self.assertTrue(invocation.kwargs["own_process_group"])
+            self.assertEqual(invocation.kwargs["timeout_seconds"], 12)
 
 
 if __name__ == "__main__":

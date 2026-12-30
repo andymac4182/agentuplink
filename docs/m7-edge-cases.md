@@ -1030,3 +1030,7 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-30T13:56:32+10:00 — Tracked [CAT-409](tasks.md#redis-cluster-catalog-partitions) recovery after real M1 admission. Consumption leaves a spent replay record outside the live index. Exercise live, spent, malformed and independently expiring tickets. The protected proxy reconnect and direct CloudFront gates passed locally at `076ac9b50`.
 
 - 2026-12-30T14:08:51+10:00 — [CAT-409](tasks.md#redis-cluster-catalog-partitions) now checks ticket deadlines against the source primary's clock during recovery. Preserve the unspent index and retain short-lived spent hashes solely for replay refusal. Run the standalone and multi-primary gates.
+
+- 2026-12-30T15:14:58+10:00 — The [CAT-409](tasks.md#redis-cluster-catalog-partitions) application cases passed with prebuilt binaries at `5f43c3a8a` plus the new operator CLI assertions. Separate loopback TLS clusters on Redis 8.10.3 and Valkey 9.2.2 exercised slot movement, promotion, revoked credentials, consumed tickets, signed recovery and partition isolation. Integrated workspace and M7 checks remain open.
+
+- 2026-12-30T15:22:49+10:00 — Extend the [single-origin and gateway cases](tasks.md#deployment-identity-extensions) for EC-001, EC-007 and EC-008. A real exit CLI using a private broker file must refresh on data replacement while the same verified delegated user's stream remains usable. Verify the ticket still reaches the relay and exclude credentials from the catalog and diagnostics.

@@ -609,7 +609,27 @@ new request let through and its open streams ended with their permission.
 
 ## Atomic leases and device fencing
 
-Use a Redis key hash tag derived from the canonical tenant/device scope for every key participating in an ownership script. Planned keys are `at:{scope}:owner`, `at:{scope}:epoch`, and bounded ticket nonce records. Include deployment incarnation in these ephemeral coordination keys; durable catalog keys must not be incarnation-namespaced. The relay liveness beacon, `coord:beacon:{incarnation}:{node}`, is one more such ephemeral, incarnation-scoped key; it takes part in no ownership script and grants nothing. The node boot fence, `coord:fence:{incarnation}:{node}`, is another; every owner script reads it ("Node boot fence" below). Never trust a raw consumer-provided key fragment. The initial profile uses one authoritative Redis primary; Redis Cluster topology and automatic promotion are not supported authority paths. Redis hash tags are retained only for a future explicitly redesigned deployment. [Redis Cluster key placement](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags)
+Each ownership script reads records for the device, its credentials and
+the catalog authority. These keys must share one atomic boundary. The
+standalone profile uses one primary. The [Redis Cluster profile](redis-cluster.md)
+puts the entire configured realm in one slot using the
+[`{namespace:partition}` hash tag](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags).
+Independent realms can use different slots. Neither a request nor a device
+chooses the tag. A primary change requires the signed recovery procedure.
+
+Under the catalog prefix, `coord:epoch:<tenant>:<device>` is durable.
+`coord:owner:<incarnation>:<tenant>:<device>`, attachment tickets and their
+per-device index expire. The relay beacon and node boot fence also carry the
+incarnation and an expiry. The beacon reports liveness. Owner scripts check
+the boot fence before accepting writes from a relay process.
+
+The ticket index contains only outstanding digests and their deadlines.
+Issuing a shorter ticket keeps the index alive through the longest deadline.
+Consumption removes the digest and retains a spent record until its original
+expiry. Recovery checks each live digest against the matching ticket deadline
+and rejects an indexed spent record. Redis can expire an individual hash before
+the next issue prunes its index entry. Recovery accepts such a missing hash
+only when its recorded deadline has already passed on that primary.
 
 Acquire, renew, compare-release, and ticket consumption are small atomic Lua scripts or Redis Functions with bounded work. Never implement a check-then-set across client round trips. An acquire observes an absent owner, increments a retained epoch counter, and installs the complete owner token and expiry. A reconnect to an existing owner follows explicit session replacement authorization; another process cannot simply overwrite its lease.
 

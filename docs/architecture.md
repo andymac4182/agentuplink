@@ -174,7 +174,20 @@ Emit structured audit events with principal, tenant, device, service, operation 
 
 The private alpha requires multiple Linux relay nodes and one authoritative Redis deployment. Redis holds the durable tenant/device/grant catalog and the signed peer-key directory in separate durable namespaces, while presence, owner leases and one-use tickets live in separate incarnation-scoped ephemeral namespaces. Durable catalog records do not use lease TTLs and remain valid when a deployment incarnation changes; ephemeral records never substitute for catalog authorization. A one-node echo fixture is an implementation step using these same boundaries. Catalog mutations affecting authorization commit before acknowledgment; authorization snapshots expire within five seconds and failed refresh stops new admission. If the authoritative Redis endpoint is unavailable or its role or restore state is ambiguous, services fail closed and remain unready. Redis AOF/fsync and backups are durability choices, not consensus or permission to promote another writer. See [cluster.md](cluster.md) for the authoritative trust and revocation bounds.
 
-Public consumer traffic reaches Axum over HTTPS. The Rust device listener authenticates each control and data connection with mTLS. A load balancer must pass TCP through for WebSocket and HTTP/2. Pass UDP through to the same device port for MASQUE over HTTP/3. Where TLS must end before the relay — a relay embedded in a host web server behind a TLS-terminating load balancer — the device proves the same key in protocol instead ([protocol.md](protocol.md#key-proof-in-protocol)), every instance runs in cluster mode, and the relay opens no public listener ([embedding.md](embedding.md)). Private relay-to-relay HTTP/3 runs on QUIC/UDP with separate peer mTLS. Verified ingress identity and bounded bytes are forwarded directly to the device's owner; arbitrary worker placement cannot be solved by a shared database alone.
+On the direct listeners, Axum accepts consumer HTTPS and authenticates
+every device control and data connection with mTLS. Pass TCP through for
+WebSocket and HTTP/2 and UDP through to the same device port for MASQUE.
+Where a gateway terminates TLS, choose a [deployment profile](deployment-extensions.md)
+that preserves proof of the device key on every socket. A single stock relay
+can serve a private HTTP origin with [protocol key proof](protocol.md#key-proof-in-protocol).
+An [embedded relay](embedding.md) can use the same proof. A dedicated
+[protected device listener](protected-proxy.md) verifies the viewer certificate
+supplied by an authenticated, pinned final hop and can also require a matching
+key proof.
+
+Private relay-to-relay HTTP/3 runs on QUIC/UDP with separate peer mTLS.
+The ingress passes verified caller context and bounded bytes directly to the
+device's owner. The owner rechecks the originating policy and catalog grants.
 
 The single authoritative Redis deployment stores the durable catalog, signed approved-public-key records, presence, owner leases and one-use tickets in separate namespaces; it never stores private keys or payloads. Deployment issuers, operator-installed roots and signed membership checkpoints establish trust independently of Redis: a signed peer key or a Redis key's presence can never bootstrap root trust. The initial coordination profile has one Redis primary with no automatic promotion; restart, restore, rollback or ambiguous primary identity requires quiescence and an externally approved new deployment incarnation. If that recovery proof is missing, relays remain unready and reject new admission. Owner failure creates fresh sessions and reports interruptions/unknown effects; durable catalog data does not recover lost stream buffers or agent memory.
 

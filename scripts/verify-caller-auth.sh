@@ -27,6 +27,7 @@ if ! cargo test --locked -p tunnel-relay --test m6_provisioning_process -- \
   exit 1
 fi
 cat "$log"
-for marker in "caller-identity ok" "caller-mixed ok" "caller-proxy ok" "caller-origin ok"; do
+for marker in "caller-identity ok" "caller-mixed ok" "caller-proxy ok" \
+    "caller-origin ok gateway_pair=true gateway_renewal=true same_delegated_stream=true"; do
   grep -Fq "$marker" "$log" || { echo "Missing test result $marker" >&2; exit 1; }
 done

@@ -1,9 +1,8 @@
 # Recovery CLI wiring
 
-The reviewed recovery implementation lives in `crates/tunnel-relay/src/recovery.rs`, with the
-workflow input, redacted output, and typed error types re-exported from the
-relay library. The commands below are deliberately separate from ordinary
-`serve`, which never opens the recovery fence.
+The relay library re-exports the [recovery workflow](../crates/tunnel-cluster-runtime/src/recovery.rs)
+and its typed inputs, redacted outputs and errors. Ordinary `serve` never
+opens the recovery fence.
 
 ## Commands
 
@@ -30,13 +29,23 @@ create-only operation in the deployment owner directory.  `recover` calls
 or busy fence and never creates or resets one.  Ordinary `serve` uses the
 membership version state path and does not open the recovery fence.
 `recovery-observe` is read-only and does not open the fence or trust-key file.
-The fence identity is `(cluster.deployment_id,
-redis.namespace)`, so changing the candidate deployment incarnation does not
-reset the approval high-water mark.
+The fence binds a deployment ID and a recovery namespace. Changing the
+candidate incarnation preserves the highest approval version already used.
 
-`recovery-observe` is read-only.  It connects with
-`RedisCatalog::connect_for_recovery` or
-`connect_for_recovery_with_tls`, calls `observe_durable_catalog`, and prints
+| Relay topology | Deployment ID | Namespace for observation, fence and signed approval |
+| --- | --- | --- |
+| Relay peers with standalone Redis | `cluster.deployment_id` | `redis_namespace` |
+| Relay peers with a Redis Cluster partition | `cluster.deployment_id` | `redis_namespace:partition` |
+| Single relay with a Redis Cluster partition | `recovery.deployment_id` | `redis_namespace:partition` |
+
+For example, keep `redis_namespace = "acme"` and
+`[redis_cluster]` with `partition = "east"` in the connection profile.
+The external approval must name `acme:east`. Give each partition its own
+fence and use the exact opaque `redis_run_id` from that partition's
+observation. See [partition recovery](redis-cluster.md#slot-movement-failover-and-recovery).
+
+`recovery-observe` opens the configured authority for recovery, calls
+`observe_durable_catalog`, and prints
 only `redis_run_id`, `catalog_digest`, `catalog_generation`, `key_count`,
 `byte_count`, deployment identifiers, and `quiescence: "unproven"`.  It must
 not open the fence, read approval or trusted-key files, call an activation

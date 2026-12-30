@@ -18,6 +18,7 @@ primary and checks ticket and revocation fences after a real relay/exit echo.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import signal
 import shutil
@@ -107,16 +108,18 @@ def command(
     except subprocess.TimeoutExpired as error:
         raise FixtureError(f"{label} exceeded {timeout_seconds:g}s") from error
     if check and result.returncode != 0:
-        detail = failure_detail(result.stdout, result.stderr, env or {})
+        # Cargo's JSON artifact stream can displace the compiler diagnostic
+        # from the bounded excerpt. Rust test executables report panics on stdout.
+        output = b"" if "--message-format=json-render-diagnostics" in argv else result.stdout
+        detail = failure_detail(output, result.stderr, os.environ if env is None else env)
         raise FixtureError(f"{label} exited {result.returncode}: {detail}")
     return result
 
 
 def failure_detail(stdout: bytes, stderr: bytes, env: dict[str, str]) -> str:
-    # Cargo writes the failing test's panic to stdout. Redact before truncating
-    # so a partial URL can never survive at the start of the excerpt.
+    # Redact before truncating so a partial URL cannot survive at the start.
     text = (stderr + b"\n" + stdout).decode("utf-8", errors="replace").strip()
-    for name in ("TEST_REDIS_URL", "TUNNEL_TEST_REDIS_PASSWORD", "REDISCLI_AUTH"):
+    for name in ("TEST_REDIS_URL", "TUNNEL_CATALOG_REDIS_URL", "TUNNEL_TEST_REDIS_PASSWORD", "REDISCLI_AUTH"):
         if env.get(name):
             text = text.replace(env[name], "[redacted]")
     return text[-2600:]
@@ -471,25 +474,58 @@ def cargo_tests() -> list[str]:
     return argv
 
 
-def prepare_binaries(root: Path, args: argparse.Namespace) -> None:
-    # Compile before starting six database servers. Cargo is serialized for
-    # every invocation, including hosts that use a shared target directory.
-    for name, argv in [
-        ("build the real exit CLI", [executable("CARGO", "cargo"), "build", "--locked",
-                                    "-p", "tunnel-exit-node", "--bin", "tunnel-exit-node"]),
-        ("build the local caller verifier", [executable("CARGO", "cargo"), "build", "--locked",
-                                             "-p", "tunnel-relay", "--example", "caller_verifier"]),
-        ("build the relay and cluster tests", [*cargo_tests(), "--no-run"]),
-    ]:
-        print(name, flush=True)
-        command(argv, label=name, timeout_seconds=args.cargo_timeout,
-                cwd=root, own_process_group=True)
+def artifact(output: bytes, name: str, kind: str) -> str:
+    """Select an executable from this Cargo invocation, never a stale target glob."""
+    paths = []
+    for line in output.splitlines():
+        try:
+            item = json.loads(line)
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            continue
+        if not isinstance(item, dict) or item.get("reason") != "compiler-artifact":
+            continue
+        target = item.get("target")
+        profile = item.get("profile")
+        if not isinstance(target, dict) or not isinstance(profile, dict):
+            continue
+        path = item.get("executable")
+        if (target.get("name") == name and target.get("kind") == [kind]
+                and profile.get("test") is (kind == "test")
+                and isinstance(path, str)):
+            paths.append(path)
+    if (len(paths) != 1 or not os.path.isabs(paths[0]) or not os.path.isfile(paths[0])
+            or not os.access(paths[0], os.R_OK | os.X_OK)):
+        raise FixtureError(f"expected one executable Cargo {kind} artifact for {name}")
+    return paths[0]
 
 
-def cargo_gate(root: Path, fixture: LocalRedisCluster, args: argparse.Namespace) -> None:
-    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", root / "target"))
-    if not target_dir.is_absolute():
-        target_dir = root / target_dir
+def prepare_binaries(root: Path, args: argparse.Namespace) -> dict[str, str]:
+    # Keep builds serialized and finish all of them before generating the
+    # fixture password. Never invoke Cargo again under the cluster environment.
+    def build(label: str, argv: list[str]) -> bytes:
+        print(label, flush=True)
+        return command(
+            [*argv, "--message-format=json-render-diagnostics"], label=label,
+            timeout_seconds=args.cargo_timeout, cwd=root, own_process_group=True,
+        ).stdout
+
+    cargo = [executable("CARGO", "cargo"), "build", "--locked"]
+    exit_node = build("build the real exit CLI", [
+        *cargo, "-p", "tunnel-exit-node", "--bin", "tunnel-exit-node",
+    ])
+    verifier = build("build the local caller verifier", [
+        *cargo, "-p", "tunnel-relay", "--example", "caller_verifier",
+    ])
+    tests = build("build the relay and cluster tests", [*cargo_tests(), "--no-run"])
+    return {
+        "tunnel-exit-node": artifact(exit_node, "tunnel-exit-node", "bin"),
+        "caller_verifier": artifact(verifier, "caller_verifier", "example"),
+        **{suite: artifact(tests, suite, "test") for suite in dict.fromkeys(s for s, _ in TESTS)},
+    }
+
+
+def run_tests(root: Path, fixture: LocalRedisCluster, args: argparse.Namespace,
+              binaries: dict[str, str]) -> None:
     env = os.environ.copy()
     env.update(
         {
@@ -508,15 +544,14 @@ def cargo_gate(root: Path, fixture: LocalRedisCluster, args: argparse.Namespace)
             "TUNNEL_TEST_REDIS_NAMESPACE_PREFIX": "m1-fixture",
         }
     )
-    env["CARGO_TARGET_DIR"] = str(target_dir)
-    env["TUNNEL_EXIT_NODE_BIN"] = str(target_dir / "debug" / "tunnel-exit-node")
-    env["TUNNEL_CALLER_VERIFIER_BIN"] = str(target_dir / "debug" / "examples" / "caller_verifier")
+    env["TUNNEL_EXIT_NODE_BIN"] = binaries["tunnel-exit-node"]
+    env["TUNNEL_CALLER_VERIFIER_BIN"] = binaries["caller_verifier"]
     env.pop("TUNNEL_RELAY_BIN", None)
     env["TUNNEL_CATALOG_REDIS_URL"] = env["TEST_REDIS_URL"]
     env.pop("M6C21_KEEP_WORKDIR", None)
-    for _, name in TESTS:
+    for suite, name in TESTS:
         result = command(
-            [*cargo_tests(), "--", "--ignored", "--exact", name],
+            [binaries[suite], "--ignored", "--exact", name],
             label=name, timeout_seconds=args.cargo_timeout, env=env,
             cwd=root, own_process_group=True,
         )
@@ -528,7 +563,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--cargo-timeout", type=float, default=900,
-        help="maximum seconds for each cargo build/test command (default: 900)",
+        help="maximum seconds for each Cargo command and individual test (default: 900)",
     )
     parser.add_argument(
         "--skip-cargo", action="store_true",
@@ -557,16 +592,15 @@ def main() -> int:
     command([redis_cli, "--version"], label="inspect CLI version", timeout_seconds=5)
     command([openssl, "version"], label="inspect OpenSSL version", timeout_seconds=5)
 
-    if not args.skip_cargo:
-        prepare_binaries(ROOT, args)
+    binaries = None if args.skip_cargo else prepare_binaries(ROOT, args)
 
     temp_root = create_private_root()
     fixture_root = temp_root / "fixture"
     fixture = LocalRedisCluster(fixture_root, redis_server, redis_cli, openssl)
     try:
         fixture.start()
-        if not args.skip_cargo:
-            cargo_gate(ROOT, fixture, args)
+        if binaries is not None:
+            run_tests(ROOT, fixture, args, binaries)
     finally:
         fixture.close()
         temp_root.rmdir()

@@ -283,10 +283,114 @@ async fn two_partitions_one_stock_relay() {
         check_echo(&west, &east, &pki.ca_pem, &key)
     );
     m6c65_stop_relay(&mut relay);
+    drop(exits);
     for partition in [&east, &west] {
         assert!(TcpStream::connect(partition.consumer).await.is_err());
         assert!(TcpStream::connect(partition.device).await.is_err());
     }
+    check_recovery_cli(&east);
+}
+
+// Exercise the operator-facing path as well as the catalog's live slot
+// move test. Both writers have stopped and this fixture owns the cluster.
+fn check_recovery_cli(east: &Partition) {
+    use std::io::Write;
+    use tunnel_catalog::{RecoveryApproval, RecoveryApprovalIssuer};
+
+    const DEPLOYMENT: &str = "composition-east";
+    const NEXT: &str = "east-recovered";
+    const KEY: &str = "fixture-operator";
+    let root = east.relay.parent().unwrap();
+    let fence = root.join("approval-fence.json");
+    let trusted = root.join("operator-keys.json");
+    let profile = root.join("recover.toml");
+    let issuer = RecoveryApprovalIssuer::generate(KEY).unwrap().0;
+    let public_key: String = issuer
+        .public_key()
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let keys = serde_json::json!({
+        "schema_version": 1,
+        "keys": [{"key_id": KEY, "public_key": public_key}],
+    });
+    let write = |path: &Path, content: &[u8]| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(content)
+            .unwrap();
+    };
+    write(&trusted, &serde_json::to_vec(&keys).unwrap());
+    let settings = format!(
+        "{}\n[recovery]\ndeployment_id = \"{DEPLOYMENT}\"\ndeployment_incarnation = \"{NEXT}\"\nfence_path = {}\ntrusted_keys_path = {}\n",
+        fs::read_to_string(&east.relay).unwrap(),
+        toml_string(&fence),
+        toml_string(&trusted)
+    );
+    write(&profile, settings.as_bytes());
+    let cli = |action: &str| {
+        let mut command = Command::new(RELAY);
+        command.args([action, "--config"]).arg(&profile);
+        command
+    };
+    let initialized = step(
+        "bootstrap east recovery fence",
+        &mut cli("recovery-initialize"),
+    );
+    assert!(stdout(&initialized).contains("composition-acme:east"));
+    let output = step("observe east", &mut cli("recovery-observe"));
+    let observed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(observed["redis_namespace"], "composition-acme:east");
+    assert_eq!(observed["deployment_incarnation"], NEXT);
+    assert_eq!(observed["deployment_id"], DEPLOYMENT);
+    assert_eq!(observed["quiescence"], "unproven");
+    let signed_command = |partition: &str| {
+        let nonce = Uuid::new_v4().to_string();
+        let now = chrono::Utc::now();
+        let approval = RecoveryApproval {
+            schema_version: 1,
+            deployment_id: DEPLOYMENT.into(),
+            redis_namespace: format!("composition-acme:{partition}"),
+            redis_run_id: observed["redis_run_id"].as_str().unwrap().into(),
+            deployment_incarnation: NEXT.into(),
+            approval_version: 1,
+            nonce: nonce.clone(),
+            catalog_digest: observed["catalog_digest"].as_str().unwrap().into(),
+            issued_at: now - chrono::Duration::seconds(1),
+            not_before: now - chrono::Duration::seconds(1),
+            expires_at: now + chrono::Duration::seconds(30),
+        };
+        let path = root.join(format!("approval-{partition}.json"));
+        write(&path, &issuer.sign_approval_bytes(approval).unwrap());
+        let mut command = cli("recover");
+        command.arg("--approval").arg(path).args([
+            "--expected-nonce",
+            &nonce,
+            "--acknowledgement-id",
+            "local-quiesced",
+            "--old-primary-fenced",
+            "--old-relays-fenced",
+        ]);
+        command
+    };
+    // Even a valid signature over this exact digest and run must not be
+    // transferable between two profiles sharing the base namespace.
+    assert!(!signed_command("west").output().unwrap().status.success());
+    let mut command = signed_command("east");
+    let output = step("recover east", &mut command);
+    let outcome: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(outcome["deployment_incarnation"], NEXT);
+    assert_eq!(outcome["approval_version"], 1);
+    assert_eq!(outcome["quiescence_declared"], true);
+    assert!(
+        !command.output().unwrap().status.success(),
+        "approval replay"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -300,7 +404,14 @@ async fn verified_caller_through_one_origin_on_a_tls_partition() {
     let socket = verifier_dir.0.join("verify.sock");
     let verifier = callers::Example::launch(&verifier_dir.0, &socket, None).await;
     let origin = partition.consumer;
-    let mut proxy = TestTlsTerminator::start("127.0.0.1:0".parse().unwrap(), origin, &pki).await;
+    let gateway = DeviceGateway::new();
+    let mut proxy = TestTlsTerminator::start(
+        "127.0.0.1:0".parse().unwrap(),
+        origin,
+        &pki,
+        Some(gateway.clone()),
+    )
+    .await;
     partition.consumer = proxy.address;
 
     // Keep the cluster profile and the provisioned device CA. Only the
@@ -351,6 +462,7 @@ async fn verified_caller_through_one_origin_on_a_tls_partition() {
     )
     .unwrap();
 
+    gateway.install(&partition.client, proxy.address);
     provision(&partition);
     let (mut relay, log) = start_serve(Path::new(RELAY), &partition.relay);
     let _exit = Running(
@@ -381,8 +493,14 @@ async fn verified_caller_through_one_origin_on_a_tls_partition() {
     }
     m6c65_stop_relay(&mut relay);
     proxy.stop().await;
-    verifier.check_log(&[&redeemed, &substitution]);
+    let secrets = [
+        &redeemed,
+        &substitution,
+        &gateway.initial,
+        &gateway.replacement,
+    ];
+    verifier.check_log(&secrets.map(String::as_str));
     for line in log.try_iter() {
-        assert!(!line.contains(&redeemed) && !line.contains(&substitution));
+        assert!(secrets.iter().all(|value| !line.contains(value.as_str())));
     }
 }
