@@ -143,7 +143,10 @@ impl LinkUsage {
     /// between its checkout and its stream, so a link may seem full early and
     /// never late.
     pub(super) fn carried(&self) -> usize {
-        self.max_streams - self.streams.available_permits() + self.handles()
+        // The last handle can pass its work to a stream between reads.
+        // Count the handle first so that handoff can only overestimate.
+        let held = self.handles();
+        self.max_streams - self.streams.available_permits() + held
     }
 }
 
@@ -163,22 +166,17 @@ impl LinkLease {
     /// when idle eviction has already claimed the link: it is unusable and
     /// must be replaced.
     ///
-    /// The use is counted first. Once that has succeeded a pending claim can
-    /// no longer win its compare-and-swap, and the next claim needs a fresh
-    /// idle period, by which time the handle count is visible.
+    /// Reserve the handle before publishing the use. A sampler that sees
+    /// the new use must also see our hold or a later release. A claim
+    /// against the old use can still win, in which case drop the hold.
     pub(super) fn checkout(usage: &LinkUsage) -> Option<Self> {
-        usage.record_use().then(|| Self::hold(usage))
-    }
-
-    /// Take a lease on a link this caller has just dialed, which no idle
-    /// period can have elapsed on.
-    pub(super) fn dialed(usage: &LinkUsage) -> Self {
         let lease = Self::hold(usage);
-        let _ = usage.record_use();
-        lease
+        usage.record_use().then_some(lease)
     }
 
-    fn hold(usage: &LinkUsage) -> Self {
+    /// Reserve the prospective caller's handle. For a new link the pool
+    /// records the use at installation. Only hand it out after that succeeds.
+    pub(super) fn hold(usage: &LinkUsage) -> Self {
         usage.counters.handles.fetch_add(1, Ordering::AcqRel);
         Self {
             counters: Arc::clone(&usage.counters),
@@ -276,17 +274,20 @@ impl IdleEviction {
                 }
                 continue;
             }
+            let sample = self.idle_uses();
+            // A task paused during the sample cannot know when the last
+            // stream finished. Start the idle interval after observing it.
             let now = Instant::now();
-            if self.claim_if_idle(&mut mark, now) {
+            if self.claim_sample(&mut mark, sample, now) {
                 return;
             }
             tokio::time::sleep_until(self.next_sample(mark, now)).await;
         }
     }
 
-    /// How often a link without a checkout is sampled. A use is therefore noticed within one
-    /// interval, and eviction happens between one and one and a quarter idle
-    /// timeouts after the last use, never earlier.
+    /// Sample a link without a checkout every quarter timeout. A use is
+    /// noticed within one interval, so eviction happens between one and
+    /// one and a quarter idle timeouts after the last use, never earlier.
     fn sample_interval(&self) -> Duration {
         std::cmp::max(self.idle_timeout / 4, Duration::from_millis(1))
     }
@@ -308,6 +309,21 @@ impl IdleEviction {
         }
     }
 
+    /// A new use publishes the handle. Its final release in turn
+    /// publishes any stream permit it handed off. A use that starts
+    /// later will invalidate the claim's counter.
+    fn idle_uses(&self) -> Option<u64> {
+        let uses = self.usage.counters.uses.load(Ordering::Acquire);
+        (self.usage.handles() == 0
+            && self.usage.streams.available_permits() == self.usage.max_streams)
+            .then_some(uses)
+    }
+
+    #[cfg(test)]
+    fn claim_if_idle(&self, mark: &mut Option<IdleMark>, now: Instant) -> bool {
+        self.claim_sample(mark, self.idle_uses(), now)
+    }
+
     /// Sample the link. Returns `true` once it has been claimed.
     ///
     /// The claim is one compare-and-swap on the use counter against the value
@@ -317,17 +333,12 @@ impl IdleEviction {
     /// fails and the link stays) or finds the link claimed, and the pool
     /// dials a replacement. A handle that was handed out is counted until its
     /// last clone is dropped, so a link is never claimed under its holder.
-    fn claim_if_idle(&self, mark: &mut Option<IdleMark>, now: Instant) -> bool {
-        // A caller holding a handle may open on it at any moment, however
-        // long ago it was checked out: the link is in use.
-        if self.usage.streams.available_permits() != self.usage.max_streams
-            || self.usage.handles() != 0
-        {
+    fn claim_sample(&self, mark: &mut Option<IdleMark>, sample: Option<u64>, now: Instant) -> bool {
+        let Some(uses) = sample else {
             *mark = None;
             return false;
-        }
+        };
         let counter = &self.usage.counters.uses;
-        let uses = counter.load(Ordering::Acquire);
         match *mark {
             Some(seen) if seen.uses == uses => {
                 if now.saturating_duration_since(seen.since) < self.idle_timeout {
@@ -569,6 +580,42 @@ mod tests {
             LinkLease::checkout(&eviction.usage).is_none(),
             "a claimed connection was handed out"
         );
+        assert_eq!(eviction.usage.handles(), 0);
+    }
+
+    #[test]
+    fn a_sample_taken_before_checkout_cannot_claim_a_published_handle() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        let sample = eviction.idle_uses();
+        assert!(sample.is_some());
+        let lease = LinkLease::checkout(&eviction.usage).unwrap();
+        assert!(!eviction.claim_sample(&mut mark, sample, start + idle));
+        assert!(mark.is_none());
+        assert!(eviction.idle_uses().is_none());
+        drop(lease);
+        assert!(!eviction.claim_if_idle(&mut mark, start + idle * 2));
+        assert!(eviction.claim_if_idle(&mut mark, start + idle * 3));
+    }
+
+    #[test]
+    fn a_claim_between_handle_reservation_and_publication_refuses_the_use() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let start = Instant::now();
+        let mut mark = None;
+        assert!(!eviction.claim_if_idle(&mut mark, start));
+        let sample = eviction.idle_uses();
+        let pending = LinkLease::hold(&eviction.usage);
+        assert!(eviction.idle_uses().is_none());
+        assert!(eviction.claim_sample(&mut mark, sample, start + idle));
+        assert!(!eviction.usage.record_use());
+        drop(pending);
+        assert_eq!(eviction.usage.handles(), 0);
+        assert!(LinkLease::checkout(&eviction.usage).is_none());
         assert_eq!(eviction.usage.handles(), 0);
     }
 

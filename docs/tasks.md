@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T20:28:49+10:00
+Last updated: 2026-12-30T20:29:19+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2175,6 +2175,7 @@ cargo test --workspace --locked
 | PERF-HOST-51 | [ ] Distinguish completed local drains from cancelled stream checkouts. | in progress | Codex | A rolling carrier test returned Cancelled on a stable destination once in 50 trials. A drain can finish before a checked-out handle reaches stream admission. Reproduce this boundary directly and retain the distinction from external shutdown, revocation, peer GOAWAY and any error after dispatch. | — |
 | PERF-HOST-52 | [ ] Keep a single receive charge and decode whole cluster records without batch allocations. | in progress | Codex | Use the same owned receive interface as mount-rs. Preserve validation, admission deadlines, partial records and byte accounting across retries and cancellation. Compare allocations and run the mesh and relay suites. | — |
 | PERF-HOST-53 | [ ] Park idle eviction behind live handles and share retirement storage. | in progress | Codex | Without traffic, a held link is sampled four times per minute. Keep the 1 to 1.25 idle-timeout bound after release and preserve permit, cancellation and retirement ordering. Check both transports and repeat the full-population comparison. | — |
+| PERF-HOST-55 | [ ] Order checkout and stream handoff against idle eviction. | in progress | Codex | A paused caller can publish its use before it holds the link, or install a newly dialed link after an idle claim. Cover both claim orderings and fresh replacement paths with a paused clock. Repeat the pool and live transport suites. | — |
 
 ### Idle connections on the relay
 
@@ -6885,3 +6886,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T20:16:06+10:00 | PERF-HOST-53 | new scope | Park idle eviction behind live handles and share retirement storage. Without traffic, a held link is sampled four times per minute. Keep the 1 to 1.25 idle-timeout bound after release and preserve permit, cancellation and retirement ordering. Check both transports and repeat the full-population comparison. |
 | 2026-12-30T20:27:32+10:00 | PERF-HOST-53 | Share retirement state | Replace the per-link watch channel and separate retirement allocation with two permanent flags and a broadcast alongside the existing counters. Verify registration before retirement, late observers, cancellation and wake delivery. |
 | 2026-12-30T20:28:49+10:00 | PERF-HOST-53 | Park checked-out links | Set a waiting bit while handles are held. The last owner wakes waiters, which recheck both handles and permits. Include cancellation, reacquisition and a stream that outlives its last handle. |
+| 2026-12-30T20:29:19+10:00 | PERF-HOST-55 | new scope | Order checkout and stream handoff against idle eviction. A paused caller can publish its use before it holds the link, or install a newly dialed link after an idle claim. Cover both claim orderings and fresh replacement paths with a paused clock. Repeat the pool and live transport suites. |
