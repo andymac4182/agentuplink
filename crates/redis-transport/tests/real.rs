@@ -6,6 +6,8 @@
 mod disposable;
 #[path = "support/owned.rs"]
 mod owned;
+#[path = "support/resp2_inventory.rs"]
+mod resp2_inventory;
 #[path = "support/tls.rs"]
 mod tls;
 
@@ -753,6 +755,7 @@ async fn every_command_of_this_redis_has_a_place() {
     let mut rows: Vec<_> = commands.collect();
     let top_level = rows.len();
     let mut names = std::collections::BTreeSet::new();
+    let mut generic = Vec::new();
     while let Some(command) = rows.pop() {
         let Value::Array(mut parts) = command else {
             panic!("missing COMMAND row")
@@ -804,6 +807,9 @@ async fn every_command_of_this_redis_has_a_place() {
             expected,
             "pipeline with {name}"
         );
+        if matches!(expected, Place::Shared | Place::Leased) {
+            generic.push((name.clone(), expected));
+        }
         assert!(names.insert(name), "duplicate COMMAND entry");
     }
     assert!(top_level > 200, "{top_level}");
@@ -817,6 +823,10 @@ async fn every_command_of_this_redis_has_a_place() {
         };
         assert_eq!(names, advertised.map(text).collect());
     }
+    // Inventory names are only serialized against synthetic duplex peers.
+    // The real Redis connection above saw fixed semantic operations and the
+    // COMMAND / COMMAND LIST discovery requests only.
+    resp2_inventory::exercise(&generic).await;
     println!(
         "RESP2 COMMAND routing: {top_level} commands, {} subcommands, {} pipeline placements",
         names.len() - top_level,
