@@ -1,7 +1,8 @@
-"""Static staging checks using an isolated synthetic committed candidate."""
+"""Offline staging checks using a synthetic committed candidate and Rustdoc tree."""
 
 import hashlib
 import json
+from copy import deepcopy
 from pathlib import Path
 import subprocess
 import sys
@@ -9,27 +10,49 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().with_name("stage-mesh-docs.py")
-GUIDES = (
+SOURCE_LINKS = (
     "docs/shared-mesh.md",
     "docs/reusable-crates.md",
     "crates/mesh-cache/README.md",
     "crates/mesh-cache-distributed/README.md",
+    "crates/mesh-cache-distributed/examples/README.md",
     "crates/mesh-coordination/README.md",
+    "crates/mesh-cache-distributed/examples/minimal.rs",
     "crates/mesh-cache-distributed/examples/custom_store.rs",
+    "crates/mesh-cache-distributed/examples/disk_tier.rs",
     "crates/mesh-cache-distributed/examples/redis.rs",
+    "crates/mesh-cache-distributed/examples/redis_singleflight.rs",
+    "crates/mesh-cache-distributed/examples/cache_stack_qualification.rs",
+    "crates/mesh-transport/examples/README.md",
+    "crates/mesh-transport/examples/authenticated_http2.rs",
+    "crates/mesh-cache/Cargo.toml",
+    "crates/mesh-transport/Cargo.toml",
 )
-PROFILES = (
-    "mesh-cache-default-consumer",
-    "mesh-cache-minimal-consumer",
-    "mesh-transport-http2-consumer",
-    "mesh-transport-http3-consumer",
-    "mesh-transport-http2-http3-consumer",
-)
+PROFILE_CONFIGS = {
+    "mesh-cache-default-consumer": {
+        "features": [], "default_features": True, "dependencies": [], "target": "host",
+    },
+    "mesh-cache-minimal-consumer": {
+        "features": [], "default_features": False, "dependencies": [], "target": "host",
+    },
+    "mesh-transport-http2-consumer": {
+        "features": ["http2"], "default_features": False, "dependencies": [], "target": "host",
+    },
+    "mesh-transport-http3-consumer": {
+        "features": ["http3"], "default_features": False, "dependencies": [], "target": "host",
+    },
+    "mesh-transport-http2-http3-consumer": {
+        "features": ["http2", "http3"], "default_features": False, "dependencies": [], "target": "host",
+    },
+}
 
 
 class MeshDocsStageTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.repository), *args], text=True).strip()
+
+    def git_bytes(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repository), *args])
 
     def write(self, root, relative, value):
         path = root / relative
@@ -42,16 +65,59 @@ class MeshDocsStageTests(unittest.TestCase):
         self.git("commit", "-qm", message)
         return self.git("rev-parse", "HEAD")
 
-    def package(self, commit):
-        tree = self.git("rev-parse", f"{commit}:crates/mesh-cache")
+    def package_snapshot(self, commit):
         return {
-            "mesh-cache": {
+            name: {
                 "group": "libraries",
                 "version": "0.1.0",
                 "rust_version": "1.95",
-                "tree": tree,
+                "tree": self.git("rev-parse", f"{commit}:crates/{name}"),
             }
+            for name in ("mesh-cache", "mesh-transport")
         }
+
+    def patch_snapshot(self, commit):
+        return {
+            name: {
+                "path": f"vendor/{name}",
+                "version": "0.0.9",
+                "tree": self.git("rev-parse", f"{commit}:vendor/{name}"),
+            }
+            for name in ("h3", "h3-quinn", "quinn-proto")
+        }
+
+    def manifest_for(self, release, source, previous, previous_release):
+        notes = self.git_bytes("show", f"{source}:docs/mesh-release-notes.md")
+        workspace = self.git_bytes("show", f"{source}:Cargo.toml")
+        lock = self.git_bytes("show", f"{source}:Cargo.lock")
+        return {
+            "schema": 1,
+            "release": release,
+            "source_commit": source,
+            "packages": self.package_snapshot(source),
+            "protocol_patches": self.patch_snapshot(source),
+            "workspace_manifest_sha256": hashlib.sha256(workspace).hexdigest(),
+            "workspace_lock_sha256": hashlib.sha256(lock).hexdigest(),
+            "previous": {
+                "release": previous_release,
+                "source_commit": previous,
+                "packages": self.package_snapshot(previous),
+                "protocol_patches": self.patch_snapshot(previous),
+            },
+            "notes": {
+                "path": "docs/mesh-release-notes.md",
+                "sha256": hashlib.sha256(notes).hexdigest(),
+            },
+            "compatibility": {
+                "toolchain": "rustc 1.95.0",
+                "profiles": deepcopy(PROFILE_CONFIGS),
+            },
+            "benchmark": {"samples": 1},
+        }
+
+    def write_manifest(self, manifest):
+        self.manifest = manifest
+        self.write(self.root, "release.json", json.dumps(manifest, sort_keys=True, indent=2) + "\n")
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix="mesh-doc-stage-")
@@ -66,14 +132,21 @@ class MeshDocsStageTests(unittest.TestCase):
             self.repository,
             "Cargo.toml",
             '''[workspace]
-members = ["crates/mesh-cache"]
+members = ["crates/mesh-cache", "crates/mesh-transport"]
+
+[workspace.package]
+publish = false
+
 [workspace.metadata.mesh-libraries]
-libraries = ["mesh-cache"]
+libraries = ["mesh-cache", "mesh-transport"]
 compatibility = []
-fixtures = []
-protocol-patches = ["h3"]
+fixtures = ["ninep-wire", "redis-transport"]
+protocol-patches = ["h3", "h3-quinn", "quinn-proto"]
+
 [patch.crates-io]
 h3 = { path = "vendor/h3" }
+h3-quinn = { path = "vendor/h3-quinn" }
+quinn-proto = { path = "vendor/quinn-proto" }
 ''',
         )
         self.write(self.repository, "Cargo.lock", "version = 4\n")
@@ -84,72 +157,88 @@ h3 = { path = "vendor/h3" }
 name = "mesh-cache"
 version = "0.1.0"
 rust-version = "1.95"
+publish = false
+
+[features]
+default = ["store"]
+store = []
 ''',
         )
-        self.write(self.repository, "vendor/h3/Cargo.toml",
-                   '[package]\nname = "h3"\nversion = "0.0.9"\n')
-        for path in GUIDES:
-            self.write(self.repository, path, f"# {path}\n")
+        self.write(
+            self.repository,
+            "crates/mesh-transport/Cargo.toml",
+            '''[package]
+name = "mesh-transport"
+version = "0.1.0"
+rust-version = "1.95"
+publish.workspace = true
+
+[features]
+default = ["http3"]
+http2 = []
+http3 = []
+''',
+        )
+        for name in ("h3", "h3-quinn", "quinn-proto"):
+            self.write(
+                self.repository,
+                f"vendor/{name}/Cargo.toml",
+                f'[package]\nname = "{name}"\nversion = "0.0.9"\n',
+            )
+        for path in SOURCE_LINKS:
+            if path not in {"crates/mesh-cache/Cargo.toml", "crates/mesh-transport/Cargo.toml"}:
+                self.write(self.repository, path, f"# {path}\n")
+        self.write(self.repository, "crates/mesh-cache/src/lib.rs", "//! Initial cache API.\n")
+        self.write(self.repository, "crates/mesh-transport/src/lib.rs", "//! Initial transport API.\n")
         self.write(self.repository, "docs/mesh-release-notes.md", "# Ancestor notes\n")
         self.base = self.commit("older supported source")
-        self.write(self.repository, "docs/mesh-release-notes.md", "# Previous notes\n")
-        self.previous = self.commit("previous supported release")
-        self.write(self.repository, "crates/mesh-cache/src/lib.rs", "//! Candidate API.\n")
+        self.write(self.repository, "docs/mesh-release-notes.md", "# Predecessor notes\n")
+        self.previous = self.commit("manifest predecessor source")
+        self.write(self.repository, "crates/mesh-cache/src/lib.rs", "//! Candidate cache API.\n")
         self.write(self.repository, "docs/mesh-release-notes.md", "# Candidate notes\n")
         self.candidate = self.commit("candidate API")
-        previous_packages = self.package(self.previous)
-        candidate_packages = self.package(self.candidate)
-        notes = self.repository / "docs/mesh-release-notes.md"
-        self.manifest = {
-            "schema": 1,
-            "release": "0.1.1",
-            "source_commit": self.candidate,
-            "packages": candidate_packages,
-            "protocol_patches": {
-                "h3": {
-                    "path": "vendor/h3",
-                    "version": "0.0.9",
-                    "tree": self.git("rev-parse", f"{self.candidate}:vendor/h3"),
-                },
-            },
-            "workspace_manifest_sha256": hashlib.sha256((self.repository / "Cargo.toml").read_bytes()).hexdigest(),
-            "workspace_lock_sha256": hashlib.sha256((self.repository / "Cargo.lock").read_bytes()).hexdigest(),
-            "previous": {
-                "release": "0.1.0",
-                "source_commit": self.previous,
-                "packages": previous_packages,
-                "protocol_patches": {},
-            },
-            "notes": {
-                "path": "docs/mesh-release-notes.md",
-                "sha256": hashlib.sha256(notes.read_bytes()).hexdigest(),
-            },
-            "compatibility": {
-                "toolchain": "rustc 1.95.0",
-                "profiles": {name: {"features": [], "default_features": {}} for name in PROFILES},
-            },
-            "benchmark": {"samples": 1},
-        }
-        self.manifest_path = self.root / "release.json"
-        self.write(self.root, "release.json", json.dumps(self.manifest, sort_keys=True, indent=2) + "\n")
+
         self.rustdoc = self.root / "rustdoc"
-        self.write(self.rustdoc, "index.html", '<!doctype html><a href="mesh_cache/index.html">mesh-cache</a>')
-        self.write(self.rustdoc, "static.css", "body {}\n")
+        self.write(
+            self.rustdoc,
+            "index.html",
+            '<!doctype html><a href="mesh_cache/index.html#cache">cache</a>'
+            '<a href="mesh_transport/index.html#identity">transport</a>',
+        )
+        self.write(self.rustdoc, "static.files/rustdoc.css", "body {}\n")
         self.write(
             self.rustdoc,
             "mesh_cache/index.html",
-            '<!doctype html><link rel="stylesheet" href="../static.css"><h1 id="mesh-cache">mesh-cache</h1>',
+            '<!doctype html><link rel="stylesheet" href="../static.files/rustdoc.css">'
+            '<a href="../mesh_transport/index.html#identity">transport</a>'
+            '<a href="https://docs.rs/bytes/1.0.0/bytes/">bytes dependency</a>'
+            '<h1 id="cache">mesh-cache</h1>',
+        )
+        self.write(
+            self.rustdoc,
+            "mesh_transport/index.html",
+            '<!doctype html><link rel="stylesheet" href="../static.files/rustdoc.css">'
+            '<a href="../mesh_cache/index.html#cache">cache</a>'
+            '<h1 id="identity">mesh-transport</h1>',
         )
         self.output = self.root / "staging"
-        old = self.output / "versions" / "0.1.0"
-        old_manifest = {
-            "release": "0.1.0",
-            "source_commit": self.previous,
-            "packages": {"mesh-cache": {}},
-        }
-        self.write(old, "release-manifest.json", json.dumps(old_manifest))
-        self.write(old, "index.html", '<!doctype html><a href="api/mesh_cache/index.html">old API</a>')
-        self.write(old / "api" / "mesh_cache", "index.html", '<!doctype html><h1>old API</h1>')
+        self.manifest_path = self.root / "release.json"
+
+        self.git("checkout", "-q", self.previous)
+        self.write_manifest(self.manifest_for("0.1.0", self.previous, self.base, "0.0.9"))
+        staged_old = self.run_stage()
+        self.assertEqual(staged_old.returncode, 0, staged_old.stderr)
+        old_page = self.output / "versions" / "0.1.0" / "index.html"
+        older_source_link = (
+            f'<li><a href="https://github.com/andymac4182/agentuplink/blob/{self.previous}/'
+            'crates/mesh-transport/examples/authenticated_http2.rs">Authenticated HTTP/2 example</a></li>'
+        )
+        old_contents = old_page.read_text(encoding="utf-8")
+        self.assertIn(older_source_link, old_contents)
+        old_contents = old_contents.replace('<meta name="mesh-doc-stage-schema" content="2">\n', "")
+        old_page.write_text(old_contents.replace(older_source_link, ""), encoding="utf-8")
+        self.git("checkout", "-q", self.candidate)
+        self.write_manifest(self.manifest_for("0.1.1", self.candidate, self.previous, "0.1.0"))
 
     def run_stage(self, *extra):
         return subprocess.run(
@@ -176,18 +265,27 @@ rust-version = "1.95"
         staged = self.run_stage()
         self.assertEqual(staged.returncode, 0, staged.stderr)
         self.assertEqual(old_page.read_bytes(), old_before)
+
         candidate = self.output / "versions" / "0.1.1"
         self.assertTrue((candidate / "api" / "mesh_cache" / "index.html").is_file())
         page = (candidate / "index.html").read_text(encoding="utf-8")
         self.assertIn(self.candidate, page)
-        self.assertIn(f"/blob/{self.candidate}/docs/shared-mesh.md", page)
-        self.assertIn("../../staging.html", page)
+        self.assertIn("mesh-cache-minimal-consumer", page)
+        self.assertIn('Enabled defaults</th>', page)
+        self.assertIn('<td><code>[]</code></td><td><code>[&quot;http2&quot;]</code></td>', page)
+        self.assertIn("publish = false", page)
+        self.assertIn("not evidence of a published", page)
+        for path in SOURCE_LINKS:
+            self.assertIn(f"/blob/{self.candidate}/{path}", page)
+
         selector = (self.output / "staging.html").read_text(encoding="utf-8")
         self.assertIn("versions/0.1.0/index.html", selector)
-        self.assertIn("versions/0.1.1/index.html", selector)
-        self.assertIn("local release review", selector)
+        self.assertIn('value="versions/0.1.1/index.html" selected', selector)
+        self.assertIn('name="mesh-doc-selected-release" content="0.1.1"', selector)
+        self.assertEqual(selector.count(" selected>"), 1)
+        self.assertIn("local Git-source review", selector)
 
-    def test_check_verifies_version_links_and_selector(self):
+    def test_check_verifies_version_links_and_exactly_one_selected_version(self):
         staged = self.run_stage()
         self.assertEqual(staged.returncode, 0, staged.stderr)
         checked = subprocess.run(
@@ -196,8 +294,30 @@ rust-version = "1.95"
             text=True,
         )
         self.assertEqual(checked.returncode, 0, checked.stderr)
+
         selector = self.output / "staging.html"
-        selector.write_text('<select id="mesh-version-selector"><option value="versions/missing/index.html"></option></select>')
+        original_selector = selector.read_bytes()
+        selector.write_text(
+            '<select id="mesh-version-selector">'
+            '<option value="versions/0.1.0/index.html" selected></option>'
+            '<option value="versions/0.1.1/index.html" selected></option>'
+            "</select>",
+            encoding="utf-8",
+        )
+        rejected = subprocess.run(
+            [sys.executable, SCRIPT, "--repository", self.repository, "--output", self.output, "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("select exactly one staged version", rejected.stderr)
+
+        selector.write_text(
+            '<select id="mesh-version-selector">'
+            '<option value="versions/missing/index.html" selected></option>'
+            "</select>",
+            encoding="utf-8",
+        )
         rejected = subprocess.run(
             [sys.executable, SCRIPT, "--repository", self.repository, "--output", self.output, "--check"],
             capture_output=True,
@@ -205,6 +325,39 @@ rust-version = "1.95"
         )
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("version selector", rejected.stderr)
+
+        selector.write_text(
+            '<meta name="mesh-doc-selector-schema" content="2">'
+            '<meta name="mesh-doc-selected-release" content="0.1.1">'
+            '<select id="mesh-version-selector">'
+            '<option value="versions/0.1.0/index.html" selected></option>'
+            '<option value="versions/0.1.1/index.html"></option>'
+            "</select>",
+            encoding="utf-8",
+        )
+        rejected = subprocess.run(
+            [sys.executable, SCRIPT, "--repository", self.repository, "--output", self.output, "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("selected version differs", rejected.stderr)
+
+        selector.write_bytes(original_selector)
+        page = self.output / "versions" / "0.1.1" / "index.html"
+        page_text = page.read_text(encoding="utf-8")
+        page_text = page_text.replace(
+            f"/blob/{self.candidate}/docs/shared-mesh.md",
+            f"/blob/{self.previous}/docs/shared-mesh.md",
+        )
+        page.write_text(page_text, encoding="utf-8")
+        rejected = subprocess.run(
+            [sys.executable, SCRIPT, "--repository", self.repository, "--output", self.output, "--check"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("version source link is not bound", rejected.stderr)
 
     def test_staging_requires_clean_head_and_rejects_version_mutation(self):
         self.write(self.repository, "untracked.txt", "dirty\n")
@@ -216,37 +369,47 @@ rust-version = "1.95"
         first = self.run_stage()
         self.assertEqual(first.returncode, 0, first.stderr)
         self.manifest["benchmark"]["samples"] = 2
-        self.write(self.root, "release.json", json.dumps(self.manifest, sort_keys=True, indent=2) + "\n")
+        self.write_manifest(self.manifest)
         conflict = self.run_stage()
         self.assertNotEqual(conflict.returncode, 0)
         self.assertIn("different release identity", conflict.stderr)
 
-    def test_restage_remains_identical_after_another_version_is_added(self):
+    def test_restage_keeps_historical_pages_and_selects_the_requested_version(self):
         first = self.run_stage()
         self.assertEqual(first.returncode, 0, first.stderr)
         page = self.output / "versions" / "0.1.1" / "index.html"
         original = page.read_bytes()
-        manifest = self.manifest_path.read_text()
-        self.manifest["release"] = "0.1.2"
-        self.manifest_path.write_text(json.dumps(self.manifest))
+        original_manifest = json.loads(self.manifest_path.read_bytes())
+
+        newer = dict(original_manifest)
+        newer["release"] = "0.1.2"
+        self.write_manifest(newer)
         added = self.run_stage()
         self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertTrue((self.output / "versions" / "0.1.2").is_dir())
 
-        self.manifest_path.write_text(manifest)
+        self.write_manifest(original_manifest)
         repeat = self.run_stage()
         self.assertEqual(repeat.returncode, 0, repeat.stderr)
         self.assertEqual(page.read_bytes(), original)
-        self.assertTrue((self.output / "versions" / "0.1.2").is_dir())
+        selector = (self.output / "staging.html").read_text(encoding="utf-8")
+        self.assertIn('value="versions/0.1.1/index.html" selected', selector)
+        self.assertEqual(selector.count(" selected>"), 1)
 
-    def test_bad_local_link_leaves_the_existing_stage_intact(self):
+    def test_rustdoc_cross_crate_missing_link_rolls_back_the_selector(self):
         first = self.run_stage()
         self.assertEqual(first.returncode, 0, first.stderr)
         selector = self.output / "staging.html"
         original = selector.read_bytes()
-        self.manifest["release"] = "0.1.2"
-        self.manifest_path.write_text(json.dumps(self.manifest))
+        newer = dict(self.manifest)
+        newer["release"] = "0.1.2"
+        self.write_manifest(newer)
         page = self.rustdoc / "mesh_cache" / "index.html"
-        page.write_text(page.read_text() + '<a href="missing.html">Missing</a>')
+        page.write_text(
+            page.read_text(encoding="utf-8")
+            + '<a href="../mesh_transport/missing.html#identity">missing crate page</a>',
+            encoding="utf-8",
+        )
         rejected = self.run_stage()
 
         self.assertNotEqual(rejected.returncode, 0)
@@ -254,35 +417,36 @@ rust-version = "1.95"
         self.assertEqual(selector.read_bytes(), original)
         self.assertFalse((self.output / "versions" / "0.1.2").exists())
 
-    def test_manifest_rejects_a_different_protocol_patch_tree(self):
+    def test_manifest_rejects_a_different_current_protocol_patch_tree(self):
         self.manifest["protocol_patches"]["h3"]["tree"] = "0" * 40
-        self.manifest_path.write_text(json.dumps(self.manifest))
+        self.write_manifest(self.manifest)
         rejected = self.run_stage()
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("protocol patch differs for h3", rejected.stderr)
         self.assertFalse((self.output / "versions" / "0.1.1").exists())
 
-    def test_manifest_for_another_committed_revision_is_rejected(self):
-        wrong = dict(self.manifest)
-        wrong["source_commit"] = self.previous
-        wrong["packages"] = self.package(self.previous)
-        previous_notes = subprocess.check_output(
-            ["git", "-C", str(self.repository), "show", f"{self.previous}:docs/mesh-release-notes.md"]
-        )
-        wrong["notes"] = {
-            "path": "docs/mesh-release-notes.md",
-            "sha256": hashlib.sha256(previous_notes).hexdigest(),
-        }
-        wrong["previous"] = {
-            "release": "0.0.9",
-            "source_commit": self.base,
-            "packages": self.package(self.base),
-            "protocol_patches": {},
-        }
-        self.write(self.root, "release.json", json.dumps(wrong, sort_keys=True, indent=2) + "\n")
+    def test_manifest_rejects_profile_names_that_do_not_match_actual_features(self):
+        self.manifest["compatibility"]["profiles"]["mesh-transport-http2-consumer"]["features"] = ["http3"]
+        self.write_manifest(self.manifest)
+        rejected = self.run_stage()
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("Git-source consumer configuration", rejected.stderr)
+        self.assertFalse((self.output / "versions" / "0.1.1").exists())
+
+    def test_manifest_rejects_stale_candidate_and_unbound_predecessor_snapshot(self):
+        stale = self.manifest_for("0.1.1", self.previous, self.base, "0.0.9")
+        self.write_manifest(stale)
         rejected = self.run_stage()
         self.assertNotEqual(rejected.returncode, 0)
         self.assertIn("candidate identity must equal committed HEAD", rejected.stderr)
+
+        self.write_manifest(self.manifest_for("0.1.1", self.candidate, self.previous, "0.1.0"))
+        self.manifest["previous"]["packages"]["mesh-cache"]["version"] = "9.9.9"
+        self.write_manifest(self.manifest)
+        rejected = self.run_stage()
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("predecessor package snapshot differs", rejected.stderr)
+        self.assertFalse((self.output / "versions" / "0.1.1").exists())
 
 
 if __name__ == "__main__":
