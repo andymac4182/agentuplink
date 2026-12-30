@@ -311,7 +311,7 @@ async fn prepared_admission_runs_before_waiting_for_the_pool_link_permit() {
         deadline: Instant::now() + DIAL,
     };
     let (prepared_send, prepared_receive) = tokio::sync::oneshot::channel();
-    let (dial_send, dial_receive) = tokio::sync::oneshot::channel();
+    let (dial_send, mut dial_receive) = tokio::sync::oneshot::channel();
     let pool = net.pool.clone();
     let dial_net = net.clone();
     let checkout = tokio::spawn(async move {
@@ -330,7 +330,10 @@ async fn prepared_admission_runs_before_waiting_for_the_pool_link_permit() {
     });
 
     prepared_receive.await.unwrap();
-    assert!(dial_receive.try_recv().is_err());
+    assert_eq!(
+        dial_receive.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    );
     drop(held);
     dial_receive.await.unwrap();
     tokio::time::advance(Duration::from_secs(1)).await;

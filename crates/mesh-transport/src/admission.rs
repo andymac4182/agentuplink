@@ -229,7 +229,7 @@ impl Counter {
     ) -> AdmissionError {
         let _ = self
             .limit_hits
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
                 count.checked_add(1)
             });
         AdmissionError::BudgetExceeded {
