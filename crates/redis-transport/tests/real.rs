@@ -8,6 +8,8 @@ mod disposable;
 mod owned;
 #[path = "support/resp2_inventory.rs"]
 mod resp2_inventory;
+#[path = "support/semantics/mod.rs"]
+mod semantics;
 #[path = "support/tls.rs"]
 mod tls;
 
@@ -29,6 +31,8 @@ use tokio_rustls::rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     version::{TLS12, TLS13},
 };
+
+type LiveLease = redis_transport::Leased<redis_transport::Stream, String>;
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -834,6 +838,31 @@ async fn every_command_of_this_redis_has_a_place() {
     );
     drop(shared);
     server.close().unwrap();
+}
+
+/// Fixed stream and ranked operations through the same real RESP2 path on
+/// both the shared and leased client APIs. Newer command/context variants are
+/// checked against INFO and a fixed COMMAND INFO allowlist before use.
+#[tokio::test]
+#[ignore = "requires disposable redis-server or valkey-server"]
+async fn live_resp2_stream_and_ranked_semantics_on_shared_and_leased_lanes() {
+    let shared_server = Redis::launch(&[], None).await;
+    let factory = shared_server.factory(Login::default());
+    let connection = factory.connect(soon()).await.unwrap();
+    let (shared, _) = connection.share(SharedConfig::default());
+    semantics::shared(&shared).await;
+    drop((shared, factory));
+    shared_server.close().unwrap();
+
+    let leased_server = Redis::launch(&[], None).await;
+    let leases = Leases::new(
+        Arc::new(leased_server.factory(Login::default())),
+        LeaseConfig::default(),
+    );
+    let mut lease = leases.lease(soon()).await.unwrap();
+    semantics::leased(&mut lease).await;
+    drop((lease, leases));
+    leased_server.close().unwrap();
 }
 
 #[tokio::test]
