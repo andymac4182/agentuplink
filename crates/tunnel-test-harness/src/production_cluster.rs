@@ -6397,11 +6397,18 @@ async fn start_relay(
         )));
     }
     client_endpoint.set_default_client_config(peer_client);
+    // As in relay startup, the listener and dialer use the same directory.
+    let peer_admission = peer_limits
+        .default_bidirectional_admission_directory()
+        .map_err(|error| {
+            HarnessError::Process(format!("creating peer admission {}: {error}", node.node_id))
+        })?;
     let peer_client =
         PeerClient::new_with_pin_provider(client_endpoint, pins.clone(), peer_limits.clone())
             .map_err(|error| {
                 HarnessError::Process(format!("creating peer client {}: {error}", node.node_id))
             })?
+            .with_admission_directory(Arc::new(peer_admission))
             .with_local_identity(Arc::clone(&peer_identity))
             .with_carriers(
                 peer_transport,

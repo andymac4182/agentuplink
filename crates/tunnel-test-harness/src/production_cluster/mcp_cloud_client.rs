@@ -584,8 +584,10 @@ pub fn validate_mcp_cloud_client_evidence(evidence: &McpCloudClientEvidence) -> 
                         && client.wire.client_response_ids.len() == 1
                         && client.handler_request_ids == client.wire.server_request_ids
                         && client.wire.client_response_ids == client.wire.server_request_ids
-                        && client.wire.server_requests_on_standalone_streams == 1
-                        && client.wire.server_requests_on_request_streams == 0
+                        // The stdio bridge sends sampling on GET. The rmcp
+                        // HTTP backend associates it with the originating POST.
+                        && client.wire.server_requests_on_standalone_streams == u64::from(stdio)
+                        && client.wire.server_requests_on_request_streams == u64::from(!stdio)
                         && client.wire.post("tools/call:server_request") == 1
                         && client.wire.result("tools/call:server_request") == 1
                 })
@@ -2713,7 +2715,8 @@ mod tests {
                 }
             } else {
                 let wire = || WireCounts {
-                    server_requests_on_standalone_streams: 1,
+                    server_requests_on_standalone_streams: u64::from(stdio),
+                    server_requests_on_request_streams: u64::from(!stdio),
                     server_request_ids: vec!["0".to_owned()],
                     client_response_ids: vec!["0".to_owned()],
                     ..counts(
@@ -3035,6 +3038,16 @@ mod tests {
             ("2025 log on request", |e| {
                 e.combos[3].notifications.wire.logs_on_standalone_streams = 0;
                 e.combos[3].notifications.wire.logs_on_request_streams = LOG_COUNT;
+            }),
+            ("2025 stdio sampling on POST", |e| {
+                let wire = &mut e.combos[1].server_requests.clients[0].wire;
+                wire.server_requests_on_standalone_streams = 0;
+                wire.server_requests_on_request_streams = 1;
+            }),
+            ("2025 HTTP sampling on GET", |e| {
+                let wire = &mut e.combos[3].server_requests.clients[1].wire;
+                wire.server_requests_on_request_streams = 0;
+                wire.server_requests_on_standalone_streams = 1;
             }),
             ("2025 no standalone", |e| {
                 e.combos[3].notifications.wire.standalone_opened = 0;

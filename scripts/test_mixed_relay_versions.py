@@ -17,6 +17,7 @@ def stdout_for(phases, *, prior=2, candidate=1, teardown=True, redis=True):
         "candidate_relays": candidate,
         "relays": 3,
         "return_to_off_confirmed_for_every_relay": True,
+        "answered_per_traffic_exit": [9, 8, 14, 13, 18, 19],
         "admitted_receipts": 10,
         "denied_receipts": 0,
         "prior_relays_after_rollback": 3,
@@ -26,7 +27,7 @@ def stdout_for(phases, *, prior=2, candidate=1, teardown=True, redis=True):
                 "route": route,
                 "owner_relay": 0 if route == "prior_to_candidate" else 1,
                 "ingress_relay": 1 if route == "prior_to_candidate" else 0,
-                "exit": 3,
+                "exit": 6 if route == "prior_to_candidate" else 7,
                 "denied_status": 403,
             }
             for phase, route in phases
@@ -47,6 +48,23 @@ def stdout_for(phases, *, prior=2, candidate=1, teardown=True, redis=True):
 
 
 class MixedRelayVersions(unittest.TestCase):
+    def test_rollout_paces_departure_without_turning_off_traffic(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            pins = {"harness": "relay_groups", "authority": "tunnel-authority"}
+            for name in ("prior", "candidate", "authority"):
+                path = root / f"bin-{name}"
+                path.write_bytes(name.encode())
+                pins[name] = str(path) if name == "authority" else {"path": str(path)}
+            command = script["command_for"](pins, root)
+        self.assertEqual(command[command.index("--cluster-settings") + 1], "leave_seconds = 20")
+        self.assertEqual(command[command.index("--rps") + 1], "3")
+        self.assertEqual(command[command.index("--placement") + 1], "same")
+        self.assertEqual(command[command.index("--exits") + 1], "9")
+        self.assertEqual(command[command.index("--stop") + 1], "roll")
+        self.assertEqual(command[command.index("--mixed-version-acceptance") + 1], "true")
+
+
     def test_source_and_binary_pins_require_full_lengths(self):
         commit_pin = script["commit_pin"]
         sha256_pin = script["sha256_pin"]
@@ -95,14 +113,14 @@ class MixedRelayVersions(unittest.TestCase):
 
     def test_acceptance_requires_both_versions_all_lanes_and_teardown(self):
         phases = script["EXPECTED_LANES"]
-        evidence = script["validate_acceptance"](stdout_for(phases))
+        evidence, _ = script["acceptance_records"](stdout_for(phases))
         self.assertEqual(evidence["prior_relays"], 2)
         with self.assertRaisesRegex(ValueError, "lane order"):
-            script["validate_acceptance"](stdout_for(phases[:-1]))
+            script["acceptance_records"](stdout_for(phases[:-1]))
         with self.assertRaisesRegex(ValueError, "one shared disposable Redis"):
-            script["validate_acceptance"](stdout_for(phases, redis=False))
+            script["acceptance_records"](stdout_for(phases, redis=False))
         with self.assertRaisesRegex(ValueError, "teardown"):
-            script["validate_acceptance"](stdout_for(phases, teardown=False))
+            script["acceptance_records"](stdout_for(phases, teardown=False))
 
     def test_both_routes_and_exact_receipts_are_required(self):
         def duplicate(row):
@@ -113,6 +131,11 @@ class MixedRelayVersions(unittest.TestCase):
             lambda row: row["lanes"][1].update(ingress_relay=0),
             lambda row: row["lanes"][2].update(ingress_relay=2),
             lambda row: row["lanes"][2].update(exit=6),
+            lambda row: row["lanes"][1].update(exit=0),
+            lambda row: row.pop("answered_per_traffic_exit"),
+            lambda row: row.update(answered_per_traffic_exit=[1] * 5),
+            lambda row: row.update(answered_per_traffic_exit=[1] * 5 + [0]),
+            lambda row: row.update(answered_per_traffic_exit=[1] * 5 + [True]),
             lambda row: row["lanes"][1].update(route="candidate_to_prior"),
             lambda row: row.update(admitted_receipts=9),
             lambda row: row.update(denied_receipts=1),
@@ -124,13 +147,13 @@ class MixedRelayVersions(unittest.TestCase):
             data = json.loads(before)
             change(data["facts"])
             with self.assertRaises(ValueError):
-                script["validate_acceptance"](json.dumps(data) + "\n" + after)
+                script["acceptance_records"](json.dumps(data) + "\n" + after)
 
     def test_duplicated_or_reordered_events_fail_closed(self):
         first, second = stdout_for(script["EXPECTED_LANES"]).splitlines()
         for rows in ([first], [first, first, second], [first, second, second], [second, first]):
             with self.assertRaises(ValueError):
-                script["validate_acceptance"]("\n".join(rows))
+                script["acceptance_records"]("\n".join(rows))
 
     def test_acceptance_requires_denied_cross_relay_outcome(self):
         phases = script["EXPECTED_LANES"]
@@ -140,7 +163,7 @@ class MixedRelayVersions(unittest.TestCase):
             [json.dumps(output), *stdout_for(phases).splitlines()[1:]]
         )
         with self.assertRaisesRegex(ValueError, "deny"):
-            script["validate_acceptance"](stdout)
+            script["acceptance_records"](stdout)
 
 
 if __name__ == "__main__":

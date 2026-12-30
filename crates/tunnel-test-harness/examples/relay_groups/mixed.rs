@@ -12,7 +12,7 @@ use tokio::time::{sleep, timeout};
 use tunnel_catalog::Catalog;
 
 use super::{
-    Exit, Group, Outcome, Targets,
+    Exit, Group, Outcome, Sample, Targets,
     streams::{self, Front},
 };
 
@@ -21,6 +21,29 @@ pub(super) struct Fixture<'a> {
     pub exits: &'a [Arc<Exit>],
     pub tls: &'a Arc<rustls::ClientConfig>,
     pub candidate: &'a Path,
+}
+
+// The regular traffic ledger includes caller drain. Do not let a successful
+// probe stand in for an exit that was never exercised during the roll.
+pub(super) fn traffic_receipts(
+    samples: &[Sample],
+    stopped: u64,
+    exits: usize,
+) -> Outcome<Vec<usize>> {
+    let mut counts = vec![0; exits];
+    for call in samples.iter().filter(|call| call.offered_at >= stopped) {
+        if call.status != 200 {
+            return Err("background call failed during mixed roll".to_owned());
+        }
+        let count = counts
+            .get_mut(call.exit)
+            .ok_or("background traffic reached a fixed probe exit")?;
+        *count += 1;
+    }
+    if counts.is_empty() || counts.contains(&0) {
+        return Err("missing background traffic for a load-balanced exit".to_owned());
+    }
+    Ok(counts)
 }
 
 #[derive(Default)]
@@ -52,8 +75,9 @@ impl Route {
 impl Fixture<'_> {
     async fn route(&self, group: &Group, route: Route) -> Outcome<(usize, usize, usize)> {
         let candidate = |i: usize| group.relays[i].binaries == self.candidate;
+        let first_probe = self.exits.len() - group.relays.len();
         loop {
-            for (exit_index, exit) in self.exits.iter().enumerate() {
+            for (exit_index, exit) in self.exits.iter().enumerate().skip(first_probe) {
                 if !exit.ready.load(Relaxed) {
                     continue;
                 }
@@ -72,6 +96,9 @@ impl Fixture<'_> {
                 else {
                     continue;
                 };
+                if owner != exit_index - first_probe {
+                    return Err("fixed probe has an unexpected owner".into());
+                }
                 if candidate(owner) != matches!(route, Route::PriorToCandidate) {
                     continue;
                 }
@@ -193,9 +220,10 @@ impl Probes {
         Ok(())
     }
 
-    pub(super) fn evidence(&self, relays: usize, rolled: usize) -> Value {
+    pub(super) fn evidence(&self, relays: usize, rolled: usize, traffic: Vec<usize>) -> Value {
         json!({
             "same_disposable_redis": true,
+            "answered_per_traffic_exit": traffic,
             "prior_relays": relays - rolled, "candidate_relays": rolled, "relays": relays,
             "lanes": self.0.iter().map(|probe| &probe.record).collect::<Vec<_>>(),
             "admitted_receipts": self.0.len(), "denied_receipts": 0,
@@ -208,6 +236,28 @@ impl Probes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_coverage_excludes_warmup_and_counts_drain() {
+        let call = |exit, offered_at, status| Sample {
+            exit,
+            status,
+            offered_at,
+            at: offered_at + 10,
+            group: 0,
+            relay: 0,
+            micros: 0,
+            refusal: String::new(),
+            path: String::new(),
+        };
+        let mut calls = vec![call(1, 9, 200), call(0, 10, 200)];
+        assert!(traffic_receipts(&calls, 10, 2).is_err());
+        calls.push(call(1, 11, 200));
+        assert_eq!(traffic_receipts(&calls, 10, 2).unwrap(), [1, 1]);
+        assert!(traffic_receipts(&calls, 10, 1).is_err());
+        calls.push(call(0, 12, 503));
+        assert!(traffic_receipts(&calls, 10, 2).is_err());
+    }
 
     #[test]
     fn reconcile_only_exactly_once_probes_and_preserve_all_other_receipts() {

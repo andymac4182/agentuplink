@@ -101,6 +101,49 @@ events = runpy.run_path(str(Path(__file__).with_name('peer_event_cost.py')))
 
 
 class PeerEventCostTests(unittest.TestCase):
+    def test_revisions_run_in_all_six_orders_and_layout_pairs_still_alternate(self):
+        import itertools
+        binaries = {"original": "a", "admission": "b", "candidate": "c"}
+        schedule = list(events["revision_schedule"](binaries))
+        self.assertEqual(len(schedule), 18)
+        for n, expected in enumerate(itertools.permutations(binaries), 1):
+            group = schedule[3 * (n - 1):3 * n]
+            self.assertEqual(tuple(path for path, _ in group), expected)
+            for position, (path, tags) in enumerate(group, 1):
+                self.assertEqual(tags, dict(order=n, position=position, layout="default",
+                                            revision=binaries[path]))
+        with self.assertRaises(ValueError):
+            list(events["revision_schedule"]({"same": "a", "other": "b"}))
+        layouts = list(events["event_schedule"]("d", "c"))
+        self.assertEqual("".join(path for path, _ in layouts), "dccddccd")
+        for n, (path, tags) in enumerate(layouts):
+            self.assertEqual(tags, dict(pair=n // 2 + 1, layout="compact" if path == "c" else "default"))
+
+    def test_revision_workload_and_compiler_must_match(self):
+        import tempfile
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = [Path(tmp, name) for name in ("first", "second", "third")]
+            for root in roots:
+                for name in events["WORKLOAD"]:
+                    file = root / name
+                    file.parent.mkdir(exist_ok=True, parents=True)
+                    file.write_bytes(b"same")
+            with patch("subprocess.run") as run, patch("subprocess.check_output") as output:
+                check = events["checked_revisions"]
+                output.side_effect = ["a", "b", "c"]
+                self.assertEqual(check(roots), dict(zip("abc", roots)))
+                self.assertEqual([c.kwargs["cwd"] for c in run.call_args_list], roots)
+                output.side_effect = ["a", "a"]
+                with self.assertRaisesRegex(ValueError, "duplicate revision"):
+                    check(roots)
+                for name in events["WORKLOAD"]:
+                    output.side_effect = ["a", "b", "c"]
+                    (roots[-1] / name).write_bytes(b"different")
+                    with self.assertRaisesRegex(ValueError, "different peer workload"):
+                        check(roots)
+                    (roots[-1] / name).write_bytes(b"same")
+
     def test_compiled_feature_and_unique_binary_required(self):
         def artifact(target, features, binary=None):
             return dict(reason="compiler-artifact", package_id=target, target=dict(name=target),

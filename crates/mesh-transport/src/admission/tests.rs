@@ -467,3 +467,162 @@ fn concurrent_first_lookups_share_one_live_scope() {
     drop(admitted);
     assert_eq!(directory.live_peer_count(), 0);
 }
+
+#[test]
+fn filling_the_directory_shares_untouched_buckets_and_reclaims_across_buckets() {
+    const COUNT: usize = 4096;
+    let directory = directory(
+        limits(1, 1, 1, 8),
+        limits(COUNT, COUNT, COUNT, COUNT),
+        COUNT,
+    );
+    let mut held: Vec<_> = (0..COUNT - 1)
+        .map(|n| directory.budget_for(n.to_string()).unwrap())
+        .collect();
+    let before = directory.peers.load_full();
+    let last = directory.budget_for("last".to_owned()).unwrap();
+    let after = directory.peers.load_full();
+    assert_eq!(after.entries, COUNT);
+    assert_eq!(directory.live_peer_count(), COUNT);
+    assert!(after.buckets.len() > 1);
+    let changed = before
+        .buckets
+        .iter()
+        .zip(&after.buckets)
+        .filter(|(left, right)| !Arc::ptr_eq(left, right))
+        .count();
+    assert_eq!(changed, 1, "one admission must not copy unrelated buckets");
+    let key = "replacement".to_owned();
+    let bucket = directory.hash.hash_one(&key) as usize % after.buckets.len();
+    let victim: usize = after
+        .buckets
+        .iter()
+        .enumerate()
+        .filter(|(n, _)| *n != bucket)
+        .flat_map(|(_, entries)| entries.keys())
+        .find_map(|key| key.parse().ok())
+        .unwrap();
+    assert!(matches!(
+        directory.budget_for(key.clone()),
+        Err(AdmissionError::DirectoryFull { maximum: COUNT })
+    ));
+    drop(held.swap_remove(victim));
+    let replacement = directory.budget_for(key).unwrap();
+    assert_eq!(directory.live_peer_count(), COUNT);
+    assert_eq!(directory.peers.load().entries, COUNT);
+    drop((held, last, replacement));
+    assert_eq!(directory.live_peer_count(), 0);
+}
+
+#[test]
+fn collisions_do_not_create_smaller_peer_quotas() {
+    #[derive(Clone, PartialEq, Eq)]
+    struct Colliding(usize);
+    impl Hash for Colliding {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            0_u8.hash(state);
+        }
+    }
+    let caps = limits(1, 1, 1, 4);
+    let directory = AdmissionBudgetDirectory::new(caps, caps, 128).unwrap();
+    let mut held: Vec<_> = (0..128)
+        .map(|n| directory.budget_for(Colliding(n)).unwrap())
+        .collect();
+    assert!(matches!(
+        directory.budget_for(Colliding(128)),
+        Err(AdmissionError::DirectoryFull { maximum: 128 })
+    ));
+    drop(held.pop());
+    let new = directory.budget_for(Colliding(128)).unwrap();
+    assert!(Arc::ptr_eq(
+        &new.scope,
+        &directory.budget_for(Colliding(128)).unwrap().scope
+    ));
+    assert_eq!(directory.live_peer_count(), 128);
+}
+
+#[test]
+fn simultaneous_distinct_peers_cannot_exceed_the_directory_limit() {
+    let directory = directory(limits(1, 1, 1, 8), limits(66, 66, 66, 66), 66);
+    let held: Vec<_> = (0..64)
+        .map(|n| directory.budget_for(n.to_string()).unwrap())
+        .collect();
+    let ready = std::sync::Barrier::new(8);
+    let attempts = std::thread::scope(|workers| {
+        let jobs = (0..8)
+            .map(|n| {
+                let directory = &directory;
+                let ready = &ready;
+                workers.spawn(move || {
+                    ready.wait();
+                    directory.budget_for(format!("extra-{n}"))
+                })
+            })
+            .collect::<Vec<_>>();
+        jobs.into_iter()
+            .map(|job| job.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(attempts.iter().filter(|r| r.is_ok()).count(), 2);
+    assert_eq!(
+        attempts
+            .iter()
+            .filter(|r| matches!(r, Err(AdmissionError::DirectoryFull { maximum: 66 })))
+            .count(),
+        6
+    );
+    assert_eq!(directory.live_peer_count(), 66);
+    drop((attempts, held));
+    assert_eq!(directory.live_peer_count(), 0);
+}
+
+#[test]
+fn stream_byte_budgets_reuse_the_live_scope_allocation() {
+    let directory = directory(limits(1, 1, 1, 8), limits(1, 1, 1, 8), 1);
+    let peer = directory.budget_for("relay".into()).unwrap();
+    let first = peer.shared_byte_budget();
+    let second = peer.shared_byte_budget();
+    assert_eq!(Arc::strong_count(&peer.scope), 3);
+    drop((peer, first));
+    let again = directory.budget_for("relay".into()).unwrap();
+    assert_eq!(Arc::strong_count(&again.scope), 2);
+    drop((second, again));
+    assert_eq!(directory.live_peer_count(), 0);
+}
+
+#[test]
+#[ignore = "release-mode host-scale peer registration and reservation timings"]
+fn measure_twenty_thousand_live_peer_scopes() {
+    const COUNT: usize = 20_000;
+    let directory = directory(
+        limits(2, 8, 8, 4096),
+        limits(COUNT, COUNT, COUNT, COUNT),
+        COUNT,
+    );
+    let started = std::time::Instant::now();
+    let held: Vec<_> = (0..COUNT)
+        .map(|n| directory.budget_for(format!("p{n}.bench.test")).unwrap())
+        .collect();
+    let setup = started.elapsed();
+    assert_eq!(directory.live_peer_count(), COUNT);
+    let started = std::time::Instant::now();
+    for _ in 0..10 {
+        for scope in &held {
+            let stream = scope
+                .try_reserve(AdmissionResource::ActiveStreams, 1)
+                .unwrap();
+            std::hint::black_box(stream.shared_byte_budget());
+        }
+    }
+    let active = started.elapsed();
+    assert_eq!(directory.global_usage().active_streams.used, 0);
+    assert_eq!(directory.global_usage().active_streams.high_water, 1);
+    eprintln!(
+        "live_peers={COUNT} setup_us={} reservations={} stream_and_bytes_us={}",
+        setup.as_micros(),
+        10 * COUNT,
+        active.as_micros()
+    );
+    drop(held);
+    assert_eq!(directory.live_peer_count(), 0);
+}

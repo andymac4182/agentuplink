@@ -1,0 +1,1360 @@
+{
+  "candidate": "169b9c4bf7e7ed5b5d5d3e4cf11682e57eb437f9",
+  "checker_sha256": "5de0b3e5fb1a28487af6b31589ab859174cc0f1ef45b0b772db02d45260a80e1",
+  "debug": 0,
+  "incremental": false,
+  "jobs": 1,
+  "profile": "dev",
+  "runs": [
+    {
+      "commands": [
+        {
+          "checking": [
+            "bytes",
+            "pin-project-lite",
+            "tokio",
+            "arc-swap",
+            "mesh-cache",
+            "mesh-cache-distributed",
+            "mesh-cache-default-consumer"
+          ],
+          "command": "check",
+          "compiling": [
+            "proc-macro2",
+            "unicode-ident",
+            "quote",
+            "rustversion",
+            "syn",
+            "tokio-macros"
+          ],
+          "elapsed_ms": 18453.723,
+          "fixture": "mesh-cache-default-consumer",
+          "fresh": 0
+        },
+        {
+          "checking": [
+            "tokio",
+            "mesh-cache",
+            "mesh-cache-distributed",
+            "mesh-cache-minimal-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 8786.662,
+          "fixture": "mesh-cache-minimal-consumer",
+          "fresh": 9
+        },
+        {
+          "checking": [
+            "typenum",
+            "hybrid-array",
+            "block-buffer",
+            "crypto-common",
+            "const-oid",
+            "digest",
+            "errno",
+            "cfg-if",
+            "bitflags",
+            "sha2",
+            "mesh-cache",
+            "mesh-cache-distributed",
+            "mesh-cache-disk-consumer"
+          ],
+          "command": "check",
+          "compiling": [
+            "libc",
+            "cpufeatures",
+            "rustix"
+          ],
+          "elapsed_ms": 18039.042,
+          "fixture": "mesh-cache-disk-consumer",
+          "fresh": 10
+        },
+        {
+          "checking": [
+            "zeroize",
+            "rustls-pki-types",
+            "mio",
+            "socket2",
+            "untrusted",
+            "tokio",
+            "rustls-webpki",
+            "subtle",
+            "once_cell",
+            "crossbeam-queue",
+            "tokio-rustls",
+            "atomic-waker",
+            "redis-transport",
+            "mesh-cache",
+            "mesh-cache-distributed",
+            "mesh-cache-redis-consumer"
+          ],
+          "command": "check",
+          "compiling": [
+            "libc",
+            "crossbeam-utils",
+            "rustls"
+          ],
+          "elapsed_ms": 33318.473,
+          "fixture": "mesh-cache-redis-consumer",
+          "fresh": 9
+        },
+        {
+          "checking": [
+            "uuid",
+            "cpufeatures",
+            "sha2",
+            "mesh-coordination",
+            "mesh-cache-distributed",
+            "mesh-cache-coordination-consumer"
+          ],
+          "command": "check",
+          "compiling": [
+            "libc",
+            "getrandom"
+          ],
+          "elapsed_ms": 10151.761,
+          "fixture": "mesh-cache-coordination-consumer",
+          "fresh": 18
+        },
+        {
+          "checking": [
+            "getrandom",
+            "uuid",
+            "cpufeatures",
+            "sha2",
+            "mesh-coordination",
+            "mesh-cache-distributed",
+            "mesh-cache-redis-coordination-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 4205.643,
+          "fixture": "mesh-cache-redis-coordination-consumer",
+          "fresh": 33
+        },
+        {
+          "checking": [
+            "errno",
+            "rustix",
+            "mesh-cache",
+            "mesh-cache-distributed",
+            "mesh-cache-all-backends-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 5610.774,
+          "fixture": "mesh-cache-all-backends-consumer",
+          "fresh": 38
+        },
+        {
+          "checking": [
+            "itoa",
+            "tokio",
+            "http",
+            "futures-core",
+            "mesh-cache",
+            "futures-sink",
+            "tokio-util",
+            "mesh-http",
+            "mesh-transport",
+            "mesh-transport-core-consumer"
+          ],
+          "command": "check",
+          "compiling": [
+            "rustix",
+            "thiserror",
+            "thiserror-impl"
+          ],
+          "elapsed_ms": 11612.269,
+          "fixture": "mesh-transport-core-consumer",
+          "fresh": 12
+        },
+        {
+          "checking": [
+            "rand_core",
+            "tracing-core",
+            "slab",
+            "rustls-webpki",
+            "tracing",
+            "tokio",
+            "chacha20",
+            "futures-io",
+            "rand",
+            "rand_pcg",
+            "memchr",
+            "lru-slab",
+            "tinyvec",
+            "rustc-hash",
+            "futures-task",
+            "futures-util",
+            "quinn-proto",
+            "fastrand",
+            "tokio-util",
+            "h3",
+            "rustix",
+            "h3-quinn",
+            "mesh-transport",
+            "mesh-transport-default-consumer"
+          ],
+          "command": "check",
+          "compiling": [
+            "libc",
+            "jobserver",
+            "shlex",
+            "find-msvc-tools",
+            "cc",
+            "cmake",
+            "pkg-config",
+            "dunce",
+            "aws-lc-sys",
+            "aws-lc-rs",
+            "cfg_aliases",
+            "getrandom",
+            "rustls",
+            "quinn-udp",
+            "quinn"
+          ],
+          "elapsed_ms": 107315.833,
+          "fixture": "mesh-transport-default-consumer",
+          "fresh": 27
+        },
+        {
+          "checking": [
+            "socket2",
+            "quinn-proto",
+            "quinn-udp",
+            "mesh-transport",
+            "mesh-transport-quic-consumer"
+          ],
+          "command": "check",
+          "compiling": [
+            "quinn"
+          ],
+          "elapsed_ms": 9347.548,
+          "fixture": "mesh-transport-quic-consumer",
+          "fresh": 36
+        },
+        {
+          "checking": [
+            "deranged",
+            "num-conv",
+            "powerfmt",
+            "time-core",
+            "hashbrown",
+            "equivalent",
+            "tokio-util",
+            "indexmap",
+            "time",
+            "fnv",
+            "h2",
+            "tokio-rustls",
+            "yasna",
+            "rcgen",
+            "mesh-transport",
+            "mesh-transport-http2-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 17400.016,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 44
+        },
+        {
+          "checking": [],
+          "command": "run",
+          "compiling": [
+            "bytes",
+            "zeroize",
+            "aws-lc-sys",
+            "pin-project-lite",
+            "aws-lc-rs",
+            "rustls-pki-types",
+            "mio",
+            "socket2",
+            "tokio",
+            "itoa",
+            "untrusted",
+            "rustls-webpki",
+            "http",
+            "deranged",
+            "equivalent",
+            "num-conv",
+            "subtle",
+            "hashbrown",
+            "tracing-core",
+            "futures-core",
+            "once_cell",
+            "powerfmt",
+            "futures-sink",
+            "time-core",
+            "time",
+            "tokio-util",
+            "rustls",
+            "tracing",
+            "indexmap",
+            "errno",
+            "fnv",
+            "slab",
+            "atomic-waker",
+            "mesh-cache",
+            "bitflags",
+            "rustix",
+            "mesh-http",
+            "h2",
+            "thiserror",
+            "arc-swap",
+            "tokio-rustls",
+            "yasna",
+            "rcgen",
+            "mesh-transport",
+            "mesh-transport-http2-consumer"
+          ],
+          "elapsed_ms": 54955.648,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 15
+        },
+        {
+          "checking": [
+            "mesh-transport",
+            "mesh-transport-http3-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 1997.968,
+          "fixture": "mesh-transport-http3-consumer",
+          "fresh": 64
+        },
+        {
+          "checking": [
+            "h3",
+            "quinn",
+            "h3-quinn",
+            "mesh-transport",
+            "mesh-transport-http2-http3-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 4894.963,
+          "fixture": "mesh-transport-http2-http3-consumer",
+          "fresh": 68
+        },
+        {
+          "checking": [
+            "mesh-transport",
+            "mesh-transport-pinned-origin-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 2626.705,
+          "fixture": "mesh-transport-pinned-origin-consumer",
+          "fresh": 23
+        }
+      ],
+      "evidence_sha256": "f28b9c0ebf7abde1a9d0e9701ec6304a7d7ae7415824b3a6be30553736913892",
+      "measurement": "msrv-cold"
+    },
+    {
+      "commands": [
+        {
+          "checking": [
+            "mesh-cache-default-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 854.133,
+          "fixture": "mesh-cache-default-consumer",
+          "fresh": 12
+        },
+        {
+          "checking": [
+            "mesh-cache-minimal-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 422.522,
+          "fixture": "mesh-cache-minimal-consumer",
+          "fresh": 12
+        },
+        {
+          "checking": [
+            "mesh-cache-disk-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 2926.291,
+          "fixture": "mesh-cache-disk-consumer",
+          "fresh": 25
+        },
+        {
+          "checking": [
+            "mesh-cache-redis-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 1380.516,
+          "fixture": "mesh-cache-redis-consumer",
+          "fresh": 27
+        },
+        {
+          "checking": [
+            "mesh-cache-coordination-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 499.716,
+          "fixture": "mesh-cache-coordination-consumer",
+          "fresh": 25
+        },
+        {
+          "checking": [
+            "mesh-cache-redis-coordination-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 1111.3,
+          "fixture": "mesh-cache-redis-coordination-consumer",
+          "fresh": 39
+        },
+        {
+          "checking": [
+            "mesh-cache-all-backends-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 442.014,
+          "fixture": "mesh-cache-all-backends-consumer",
+          "fresh": 42
+        },
+        {
+          "checking": [
+            "mesh-transport-core-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 647.59,
+          "fixture": "mesh-transport-core-consumer",
+          "fresh": 24
+        },
+        {
+          "checking": [
+            "mesh-transport-default-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 406.716,
+          "fixture": "mesh-transport-default-consumer",
+          "fresh": 65
+        },
+        {
+          "checking": [
+            "mesh-transport-quic-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 296.941,
+          "fixture": "mesh-transport-quic-consumer",
+          "fresh": 41
+        },
+        {
+          "checking": [
+            "mesh-transport-http2-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 857.55,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 59
+        },
+        {
+          "checking": [],
+          "command": "run",
+          "compiling": [
+            "mesh-transport-http2-consumer"
+          ],
+          "elapsed_ms": 3418.833,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 59
+        },
+        {
+          "checking": [
+            "mesh-transport-http3-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 436.364,
+          "fixture": "mesh-transport-http3-consumer",
+          "fresh": 65
+        },
+        {
+          "checking": [
+            "mesh-transport-http2-http3-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 416.81,
+          "fixture": "mesh-transport-http2-http3-consumer",
+          "fresh": 72
+        },
+        {
+          "checking": [
+            "mesh-transport-pinned-origin-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 269.765,
+          "fixture": "mesh-transport-pinned-origin-consumer",
+          "fresh": 24
+        }
+      ],
+      "evidence_sha256": "f28b9c0ebf7abde1a9d0e9701ec6304a7d7ae7415824b3a6be30553736913892",
+      "measurement": "msrv-warm"
+    },
+    {
+      "commands": [
+        {
+          "checking": [
+            "mesh-cache-default-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 903.673,
+          "fixture": "mesh-cache-default-consumer",
+          "fresh": 12
+        },
+        {
+          "checking": [
+            "mesh-cache-minimal-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 262.749,
+          "fixture": "mesh-cache-minimal-consumer",
+          "fresh": 12
+        },
+        {
+          "checking": [
+            "mesh-cache-disk-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 703.398,
+          "fixture": "mesh-cache-disk-consumer",
+          "fresh": 25
+        },
+        {
+          "checking": [
+            "mesh-cache-redis-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 442.23,
+          "fixture": "mesh-cache-redis-consumer",
+          "fresh": 27
+        },
+        {
+          "checking": [
+            "mesh-cache-coordination-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 234.207,
+          "fixture": "mesh-cache-coordination-consumer",
+          "fresh": 25
+        },
+        {
+          "checking": [
+            "mesh-cache-redis-coordination-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 750.768,
+          "fixture": "mesh-cache-redis-coordination-consumer",
+          "fresh": 39
+        },
+        {
+          "checking": [
+            "mesh-cache-all-backends-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 287.771,
+          "fixture": "mesh-cache-all-backends-consumer",
+          "fresh": 42
+        },
+        {
+          "checking": [
+            "mesh-transport-core-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 332.246,
+          "fixture": "mesh-transport-core-consumer",
+          "fresh": 24
+        },
+        {
+          "checking": [
+            "rustls-webpki",
+            "quinn-proto",
+            "quinn",
+            "h3-quinn",
+            "mesh-transport",
+            "mesh-transport-default-consumer"
+          ],
+          "command": "check",
+          "compiling": [
+            "aws-lc-sys",
+            "aws-lc-rs",
+            "rustls"
+          ],
+          "elapsed_ms": 62210.418,
+          "fixture": "mesh-transport-default-consumer",
+          "fresh": 57
+        },
+        {
+          "checking": [
+            "mesh-transport-quic-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 346.643,
+          "fixture": "mesh-transport-quic-consumer",
+          "fresh": 41
+        },
+        {
+          "checking": [
+            "tokio-rustls",
+            "mesh-transport",
+            "rcgen",
+            "mesh-transport-http2-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 1641.938,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 56
+        },
+        {
+          "checking": [],
+          "command": "run",
+          "compiling": [
+            "aws-lc-sys",
+            "aws-lc-rs",
+            "rustls-webpki",
+            "rustls",
+            "tokio-rustls",
+            "mesh-transport",
+            "rcgen",
+            "mesh-transport-http2-consumer"
+          ],
+          "elapsed_ms": 29637.492,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 52
+        },
+        {
+          "checking": [
+            "mesh-transport",
+            "mesh-transport-http3-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 13343.361,
+          "fixture": "mesh-transport-http3-consumer",
+          "fresh": 64
+        },
+        {
+          "checking": [
+            "quinn",
+            "h3-quinn",
+            "mesh-transport",
+            "mesh-transport-http2-http3-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 4537.268,
+          "fixture": "mesh-transport-http2-http3-consumer",
+          "fresh": 69
+        },
+        {
+          "checking": [
+            "mesh-transport-pinned-origin-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 699.353,
+          "fixture": "mesh-transport-pinned-origin-consumer",
+          "fresh": 24
+        }
+      ],
+      "evidence_sha256": "f28b9c0ebf7abde1a9d0e9701ec6304a7d7ae7415824b3a6be30553736913892",
+      "measurement": "stable-initial"
+    },
+    {
+      "commands": [
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 207.333,
+          "fixture": "mesh-cache-default-consumer",
+          "fresh": 13
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 187.541,
+          "fixture": "mesh-cache-minimal-consumer",
+          "fresh": 13
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 185.191,
+          "fixture": "mesh-cache-disk-consumer",
+          "fresh": 26
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 214.601,
+          "fixture": "mesh-cache-redis-consumer",
+          "fresh": 28
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 199.171,
+          "fixture": "mesh-cache-coordination-consumer",
+          "fresh": 26
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 208.182,
+          "fixture": "mesh-cache-redis-coordination-consumer",
+          "fresh": 40
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 219.126,
+          "fixture": "mesh-cache-all-backends-consumer",
+          "fresh": 43
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 207.945,
+          "fixture": "mesh-transport-core-consumer",
+          "fresh": 25
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 313.372,
+          "fixture": "mesh-transport-default-consumer",
+          "fresh": 66
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 267.735,
+          "fixture": "mesh-transport-quic-consumer",
+          "fresh": 42
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 190.289,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 60
+        },
+        {
+          "checking": [],
+          "command": "run",
+          "compiling": [],
+          "elapsed_ms": 489.384,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 60
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 218.189,
+          "fixture": "mesh-transport-http3-consumer",
+          "fresh": 66
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 226.883,
+          "fixture": "mesh-transport-http2-http3-consumer",
+          "fresh": 73
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 178.669,
+          "fixture": "mesh-transport-pinned-origin-consumer",
+          "fresh": 25
+        }
+      ],
+      "evidence_sha256": "f28b9c0ebf7abde1a9d0e9701ec6304a7d7ae7415824b3a6be30553736913892",
+      "measurement": "stable-repeat"
+    },
+    {
+      "commands": [
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 190.129,
+          "fixture": "mesh-cache-default-consumer",
+          "fresh": 13
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 198.465,
+          "fixture": "mesh-cache-minimal-consumer",
+          "fresh": 13
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 255.179,
+          "fixture": "mesh-cache-disk-consumer",
+          "fresh": 26
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 273.839,
+          "fixture": "mesh-cache-redis-consumer",
+          "fresh": 28
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 238.767,
+          "fixture": "mesh-cache-coordination-consumer",
+          "fresh": 26
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 208.801,
+          "fixture": "mesh-cache-redis-coordination-consumer",
+          "fresh": 40
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 199.242,
+          "fixture": "mesh-cache-all-backends-consumer",
+          "fresh": 43
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 235.025,
+          "fixture": "mesh-transport-core-consumer",
+          "fresh": 25
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 335.068,
+          "fixture": "mesh-transport-default-consumer",
+          "fresh": 66
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 252.28,
+          "fixture": "mesh-transport-quic-consumer",
+          "fresh": 42
+        },
+        {
+          "checking": [
+            "mesh-transport-http2-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 1405.023,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 59
+        },
+        {
+          "checking": [],
+          "command": "run",
+          "compiling": [
+            "mesh-transport-http2-consumer"
+          ],
+          "elapsed_ms": 3232.23,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 59
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 271.997,
+          "fixture": "mesh-transport-http3-consumer",
+          "fresh": 66
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 270.116,
+          "fixture": "mesh-transport-http2-http3-consumer",
+          "fresh": 73
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 265.381,
+          "fixture": "mesh-transport-pinned-origin-consumer",
+          "fresh": 25
+        }
+      ],
+      "evidence_sha256": "f28b9c0ebf7abde1a9d0e9701ec6304a7d7ae7415824b3a6be30553736913892",
+      "measurement": "stable-edited"
+    },
+    {
+      "commands": [
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 160.641,
+          "fixture": "mesh-cache-default-consumer",
+          "fresh": 13
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 270.48,
+          "fixture": "mesh-cache-minimal-consumer",
+          "fresh": 13
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 226.823,
+          "fixture": "mesh-cache-disk-consumer",
+          "fresh": 26
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 288.662,
+          "fixture": "mesh-cache-redis-consumer",
+          "fresh": 28
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 257.717,
+          "fixture": "mesh-cache-coordination-consumer",
+          "fresh": 26
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 238.303,
+          "fixture": "mesh-cache-redis-coordination-consumer",
+          "fresh": 40
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 234.406,
+          "fixture": "mesh-cache-all-backends-consumer",
+          "fresh": 43
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 389.878,
+          "fixture": "mesh-transport-core-consumer",
+          "fresh": 25
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 661.604,
+          "fixture": "mesh-transport-default-consumer",
+          "fresh": 66
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 346.993,
+          "fixture": "mesh-transport-quic-consumer",
+          "fresh": 42
+        },
+        {
+          "checking": [
+            "mesh-transport-http2-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 8214.347,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 59
+        },
+        {
+          "checking": [],
+          "command": "run",
+          "compiling": [
+            "mesh-transport-http2-consumer"
+          ],
+          "elapsed_ms": 4105.357,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 59
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 293.369,
+          "fixture": "mesh-transport-http3-consumer",
+          "fresh": 66
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 325.091,
+          "fixture": "mesh-transport-http2-http3-consumer",
+          "fresh": 73
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 311.816,
+          "fixture": "mesh-transport-pinned-origin-consumer",
+          "fresh": 25
+        }
+      ],
+      "evidence_sha256": "f28b9c0ebf7abde1a9d0e9701ec6304a7d7ae7415824b3a6be30553736913892",
+      "measurement": "stable-clean"
+    },
+    {
+      "commands": [
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 180.412,
+          "fixture": "mesh-cache-default-consumer",
+          "fresh": 13
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 190.948,
+          "fixture": "mesh-cache-minimal-consumer",
+          "fresh": 13
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 255.837,
+          "fixture": "mesh-cache-disk-consumer",
+          "fresh": 26
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 216.55,
+          "fixture": "mesh-cache-redis-consumer",
+          "fresh": 28
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 242.453,
+          "fixture": "mesh-cache-coordination-consumer",
+          "fresh": 26
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 227.222,
+          "fixture": "mesh-cache-redis-coordination-consumer",
+          "fresh": 40
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 307.197,
+          "fixture": "mesh-cache-all-backends-consumer",
+          "fresh": 43
+        },
+        {
+          "checking": [
+            "mesh-http",
+            "mesh-transport",
+            "mesh-transport-core-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 3998.531,
+          "fixture": "mesh-transport-core-consumer",
+          "fresh": 22
+        },
+        {
+          "checking": [
+            "mesh-transport",
+            "mesh-transport-default-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 2611.349,
+          "fixture": "mesh-transport-default-consumer",
+          "fresh": 64
+        },
+        {
+          "checking": [
+            "mesh-transport",
+            "mesh-transport-quic-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 2070.554,
+          "fixture": "mesh-transport-quic-consumer",
+          "fresh": 40
+        },
+        {
+          "checking": [
+            "mesh-transport",
+            "mesh-transport-http2-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 4865.335,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 58
+        },
+        {
+          "checking": [],
+          "command": "run",
+          "compiling": [
+            "mesh-http",
+            "mesh-transport",
+            "mesh-transport-http2-consumer"
+          ],
+          "elapsed_ms": 7023.594,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 57
+        },
+        {
+          "checking": [
+            "mesh-transport",
+            "mesh-transport-http3-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 2930.095,
+          "fixture": "mesh-transport-http3-consumer",
+          "fresh": 64
+        },
+        {
+          "checking": [
+            "mesh-transport",
+            "mesh-transport-http2-http3-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 2670.186,
+          "fixture": "mesh-transport-http2-http3-consumer",
+          "fresh": 71
+        },
+        {
+          "checking": [
+            "mesh-transport",
+            "mesh-transport-pinned-origin-consumer"
+          ],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 1085.724,
+          "fixture": "mesh-transport-pinned-origin-consumer",
+          "fresh": 23
+        }
+      ],
+      "evidence_sha256": "f28b9c0ebf7abde1a9d0e9701ec6304a7d7ae7415824b3a6be30553736913892",
+      "measurement": "stable-affected"
+    },
+    {
+      "commands": [
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 173.351,
+          "fixture": "mesh-cache-default-consumer",
+          "fresh": 13
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 154.213,
+          "fixture": "mesh-cache-minimal-consumer",
+          "fresh": 13
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 191.515,
+          "fixture": "mesh-cache-disk-consumer",
+          "fresh": 26
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 201.478,
+          "fixture": "mesh-cache-redis-consumer",
+          "fresh": 28
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 158.042,
+          "fixture": "mesh-cache-coordination-consumer",
+          "fresh": 26
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 215.524,
+          "fixture": "mesh-cache-redis-coordination-consumer",
+          "fresh": 40
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 221.112,
+          "fixture": "mesh-cache-all-backends-consumer",
+          "fresh": 43
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 230.882,
+          "fixture": "mesh-transport-core-consumer",
+          "fresh": 25
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 251.35,
+          "fixture": "mesh-transport-default-consumer",
+          "fresh": 66
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 186.084,
+          "fixture": "mesh-transport-quic-consumer",
+          "fresh": 42
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 201.439,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 60
+        },
+        {
+          "checking": [],
+          "command": "run",
+          "compiling": [],
+          "elapsed_ms": 465.333,
+          "fixture": "mesh-transport-http2-consumer",
+          "fresh": 60
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 211.915,
+          "fixture": "mesh-transport-http3-consumer",
+          "fresh": 66
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 220.553,
+          "fixture": "mesh-transport-http2-http3-consumer",
+          "fresh": 73
+        },
+        {
+          "checking": [],
+          "command": "check",
+          "compiling": [],
+          "elapsed_ms": 165.573,
+          "fixture": "mesh-transport-pinned-origin-consumer",
+          "fresh": 25
+        }
+      ],
+      "evidence_sha256": "f28b9c0ebf7abde1a9d0e9701ec6304a7d7ae7415824b3a6be30553736913892",
+      "measurement": "stable-final"
+    }
+  ],
+  "schema": 1,
+  "target": "aarch64-apple-darwin",
+  "toolchain": "1.95.0"
+}

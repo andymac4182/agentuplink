@@ -1218,15 +1218,17 @@ mod c17_validator_tests {
                 e.lease_deadline_margin_ms = 10_000_000
             }),
             ("three-socket peak", |e| e.fanout_peak_open = 4),
-            ("one-way peer blocked no replies", |e| {
+            ("one-way owner-to-ingress cut suppressed no replies", |e| {
                 e.one_way_peer.blocked_replies = 0
             }),
-            ("one-way peer duplicate dispatch", |e| {
-                e.one_way_peer.owner_dispatch_delta = 2
-            }),
-            ("one-way peer recovery bound", |e| {
-                e.one_way_peer.recovery_elapsed_ms = 20_000
-            }),
+            (
+                "one-way owner-to-ingress cut dispatched 2 application requests, expected exactly one",
+                |e| e.one_way_peer.owner_dispatch_delta = 2,
+            ),
+            (
+                "one-way owner-to-ingress recovery exceeded its bound at 20000 ms",
+                |e| e.one_way_peer.recovery_elapsed_ms = 20_000,
+            ),
         ];
         for (expected, mutate) in bounds {
             let mut evidence = valid_evidence();
@@ -1236,15 +1238,15 @@ mod c17_validator_tests {
 
         let flags: [Mutate; 3] = [
             (
-                "one-way peer call pending before heal",
+                "one-way owner-to-ingress evidence was incomplete: call_pending_before_heal",
                 |e: &mut OwnerLeaseExpiryEvidence| e.one_way_peer.call_pending_before_heal = false,
             ),
             (
-                "one-way peer held reply recovered",
+                "one-way owner-to-ingress evidence was incomplete: held_reply_recovered",
                 |e: &mut OwnerLeaseExpiryEvidence| e.one_way_peer.held_reply_recovered = false,
             ),
             (
-                "one-way peer fresh echo after heal",
+                "one-way owner-to-ingress evidence was incomplete: fresh_echo_after_heal",
                 |e: &mut OwnerLeaseExpiryEvidence| e.one_way_peer.fresh_echo_after_heal = false,
             ),
         ];

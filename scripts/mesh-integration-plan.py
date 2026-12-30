@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Render the fixed, evidence-backed portion of the #373 mesh integration plan.
+"""Render the fixed #373 mesh integration plan.
 
 This command contains no user-supplied Cargo command surface. Cases are mapped
-to fixed, exact test selectors or fixed mesh-qualify scenario identities. A
-scope without a matching adapter is omitted and reported; the generated file
-is intentionally rejected by mesh-integration-gate.py until every fixed case
-has an authentic adapter.
+to exact test selectors or fixed mesh-qualify scenario identities. Generating
+this plan grants no credit until the gate verifies the actual candidate runs.
 """
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -34,7 +33,26 @@ CASE_IDS = (
 )
 
 
+def load_fixtures():
+    path = Path(__file__).with_name("mesh-integration-fixtures.py")
+    spec = importlib.util.spec_from_file_location("mesh_integration_fixtures", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load fixed mesh integration fixtures")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+FIXTURES = load_fixtures()
 SCENARIO_CASES = {
+    **{
+        case_id: {
+            "scenario": spec["scenario"],
+            "report": spec["report_filename"],
+            "scenario_features": spec["scenario_features"],
+        }
+        for case_id, spec in FIXTURES.CASE_SPECS.items()
+    },
     "issue-348-coordination": {
         "scenario": "coordination-model",
         "report": "coordination-model.jsonl",
@@ -59,19 +77,152 @@ SCENARIO_CASES = {
 }
 
 
+def live_relay(name):
+    return {
+        "manifest": "crates/tunnel-test-harness/Cargo.toml",
+        "test_target": "mesh_relay_qualification",
+        "test_name": name,
+        "ignored": True,
+    }
+
+
+def carrier(name):
+    return {
+        "manifest": "crates/tunnel-transport/Cargo.toml",
+        "test_target": "peer_carriers",
+        "test_name": name,
+        "ignored": False,
+    }
+
+
+def catalog(target, name):
+    return {
+        "manifest": "crates/tunnel-catalog/Cargo.toml",
+        "test_target": target,
+        "test_name": name,
+        "ignored": True,
+    }
+
+
 CARGO_CASES = {
+    "issue-359-fault": {
+        "cargo_features": [],
+        "tests": [
+            carrier("a_transport_that_stops_after_its_handshake_is_not_chosen"),
+            carrier("asymmetric_tcp_directions_hold_independently_and_heal"),
+            carrier("a_cut_after_dispatch_is_not_replayed_on_another_carrier"),
+            live_relay("one_way_recovery_and_owner_fencing"),
+        ],
+        "timeout_ms": 600_000,
+    },
+    "issue-371-relay-forwarding": {
+        "cargo_features": [],
+        "tests": [
+            live_relay("production_forwarding"),
+            live_relay("pin_withdrawal_during_rotation"),
+            live_relay("cancellation_under_pressure"),
+            carrier("a_list_reaches_each_relay_over_the_first_transport_that_works"),
+            carrier("quic_that_never_gets_to_http3_is_not_chosen"),
+            carrier("a_replaced_key_is_used_for_new_requests_while_old_ones_finish"),
+            carrier("withdrawing_a_key_ends_its_streams_at_once"),
+            carrier("a_write_that_is_dropped_part_way_ends_its_own_stream_alone"),
+        ],
+        "timeout_ms": 600_000,
+    },
+    "issue-372-opt-in-catalog": {
+        "cargo_features": [],
+        "mixed_version_report": "mixed-relay-versions.json",
+        "tests": [
+            catalog("redis_lane_reconnect", "default_and_opt_in_catalogs_share_the_authoritative_namespace"),
+            catalog("redis_lane_reconnect", "lanes_change_to_the_transport_and_back_and_no_caller_fails"),
+            catalog("redis_lane_reconnect", "m7_severed_redis_lanes_fail_once_then_reconnect_to_the_same_primary"),
+            catalog("redis_authority_lost_reply", "one_lost_group_reply_requires_readback_for_every_renewal_without_replay"),
+            catalog("redis_authority_lost_reply", "one_malformed_group_reply_cannot_confirm_or_reject_any_renewal"),
+            catalog("redis_authority_lost_reply", "a_batch_of_claims_with_lost_replies_is_unknown_to_every_caller"),
+            {
+                "manifest": "crates/tunnel-relay/Cargo.toml",
+                "test_target": "public",
+                "cargo_features": ["t3-connect"],
+                "test_name": "restart::redis_transport_switch_survives_restart_and_returns_to_default",
+                "ignored": True,
+            },
+        ],
+        "timeout_ms": 600_000,
+    },
+    "dispatch-certainty": {
+        "cargo_features": [],
+        "tests": [
+            live_relay("admission_before_dispatch"),
+            live_relay("owner_loss_after_effect"),
+        ],
+        "timeout_ms": 600_000,
+    },
+    "issue-353-fault": {
+        "cargo_features": ["coordination", "redis"],
+        "manifest": "crates/mesh-cache-distributed/Cargo.toml",
+        "test_target": "coordination",
+        "tests": [
+            {
+                "test_name": "origin_amplification_qualification_reports_memory_controls",
+                "ignored": False,
+            },
+            {
+                "test_name": "origin_amplification_qualification_reports_redis_controls",
+                "ignored": True,
+            },
+        ],
+        "timeout_ms": 300_000,
+    },
     "issue-355-fault": {
         "cargo_features": ["coordination"],
         "manifest": "crates/mesh-cache-distributed/Cargo.toml",
         "test_target": "redis_outage_qualification",
-        "test_name": "redis_owner_outage_qualification_reports_bounded_recovery",
+        "tests": [
+            {
+                "test_name": "redis_owner_outage_qualification_reports_bounded_recovery",
+                "ignored": False,
+            }
+        ],
+        "timeout_ms": 300_000,
+    },
+    "issue-357-fault": {
+        "cargo_features": ["coordination", "redis"],
+        "manifest": "crates/mesh-cache-distributed/Cargo.toml",
+        "test_target": "process_peer_crash_qualification",
+        "tests": [
+            {
+                "test_name": "abrupt_peer_process_crash_recovers_bounded_work",
+                "ignored": True,
+            }
+        ],
+        "timeout_ms": 300_000,
+    },
+    "issue-360-fault": {
+        "cargo_features": ["cache-cancellation-qualification"],
+        "manifest": "crates/mesh-transport/Cargo.toml",
+        "test_target": "cache_cancellation_qualification",
+        "tests": [
+            {
+                "test_name": "http2_cache_transfer_cancellation_qualification",
+                "ignored": False,
+            },
+            {
+                "test_name": "http3_cache_transfer_cancellation_qualification",
+                "ignored": False,
+            },
+        ],
         "timeout_ms": 300_000,
     },
     "issue-363-corrupt-cache": {
         "cargo_features": ["disk"],
         "manifest": "crates/mesh-cache-distributed/Cargo.toml",
         "test_target": "engine",
-        "test_name": "corruption::corruption_qualification_joins_faults_fallback_cleanup_and_restart",
+        "tests": [
+            {
+                "test_name": "corruption::corruption_qualification_joins_faults_fallback_cleanup_and_restart",
+                "ignored": False,
+            }
+        ],
         "timeout_ms": 300_000,
     },
     "issue-364-budget-pressure": {
@@ -80,82 +231,26 @@ CARGO_CASES = {
         "cargo_features": ["disk", "pending", "store", "tables", "turn"],
         "manifest": "crates/mesh-cache/Cargo.toml",
         "test_target": "pressure_qualification",
-        "test_name": "shared_memory_and_disk_pressure_emits_a_reproducible_report",
+        "tests": [
+            {
+                "test_name": "shared_memory_and_disk_pressure_emits_a_reproducible_report",
+                "ignored": False,
+            }
+        ],
         "timeout_ms": 300_000,
     },
     "payload-integrity": {
         "cargo_features": ["cache-cancellation-qualification"],
         "manifest": "crates/mesh-transport/Cargo.toml",
         "test_target": "cache_cancellation_qualification",
-        "test_name": "http3_large_reference_peer_disk_qualification",
+        "tests": [
+            {
+                "test_name": "http3_large_reference_peer_disk_qualification",
+                "ignored": False,
+            }
+        ],
         "timeout_ms": 300_000,
     },
-}
-
-
-BLOCKED_CASES = {
-    "issue-353-fault": (
-        "The required receipt combines the memory and ignored Redis cold-read cases. "
-        "The gate runs one exact test per case and no shared qualification adapter "
-        "aggregates both backends. Add a fixed adapter that verifies both 100-reader "
-        "runs, one origin fill per backend, zero remaining owners, and cleanup."
-    ),
-    "issue-354-fault": (
-        "The authentic hedge receipt is the custom mesh measurement output, which "
-        "the gate does not accept as a mesh-qualify record or exact Cargo test. Add "
-        "a fixed adapter that validates the paired first-byte and midstream cases, "
-        "verified operations, discarded bytes, cancellation, and cleanup."
-    ),
-    "issue-357-fault": (
-        "The real process-crash test is explicitly ignored. The current gate rejects "
-        "--ignored even with --exact, and no mesh-qualify adapter wraps that test. "
-        "Add a narrowly allow-listed exact ignored-test mode or a fixed qualification "
-        "adapter; do not select a non-crash cache test."
-    ),
-    "issue-358-fault": (
-        "The authentic two-carrier identity-rotation fixture is a standalone cargo "
-        "run with its own output format. Add a mesh-qualify adapter that binds the "
-        "candidate revision and feature profile, retains H2/H3 withdrawal and "
-        "resumption observations, and verifies teardown."
-    ),
-    "issue-359-fault": (
-        "The existing directional partition evidence is multi-run measurement output, "
-        "and its Redis-backed stale-owner fencing clause remains open. Add a fixed "
-        "qualification adapter covering both loss directions, healing, stale-owner "
-        "refusal, exact side-effect counts, and resource cleanup."
-    ),
-    "issue-360-fault": (
-        "The real cancellation qualification is split across separate H2 and H3 "
-        "exact tests. The gate accepts one test per case. Add a fixed adapter that "
-        "runs both carriers and preserves each cancellation, sibling-progress, "
-        "winner-only promotion, and resource-ledger result."
-    ),
-    "issue-371-relay-forwarding": (
-        "The production multi-relay forwarding test in the pinned tree is ignored, "
-        "and the current gate rejects that exact opt-in. The documented H3 witness "
-        "still has a synthetic owner callback and leaves owner dispatch and send "
-        "lifecycle scope open. Add a fixed real-relay scenario adapter with exact "
-        "request/response bytes, per-owner dispatch counts, refusal/no-replay cases, "
-        "and joined cleanup."
-    ),
-    "issue-372-opt-in-catalog": (
-        "The catalog task still lacks one integrated managed-Redis receipt covering "
-        "the relay lanes, a real restart, and two-version rollout plus rollback. Add "
-        "a fixed adapter that runs those paths and records lane, version, fencing, "
-        "side-effect, and cleanup evidence."
-    ),
-    "identity-isolation": (
-        "The production identity-rotation receipt uses the separate cargo-run "
-        "fixture. The available synthetic H3 membership test is not a substitute for "
-        "the H2/H3 certificate rotation case. Add the fixed mesh-qualify adapter "
-        "described for issue-358-fault."
-    ),
-    "dispatch-certainty": (
-        "The fixed dispatch scope requires the real relay owner path and side-effect "
-        "counts. Existing cache uncertainty tests and the boundary-only H3 witness "
-        "do not prove production relay dispatch. Add the fixed real-relay adapter "
-        "described for issue-371-relay-forwarding."
-    ),
 }
 
 
@@ -179,11 +274,10 @@ def profile_features(values):
     return sorted(values)
 
 
-def cargo_case(case_id, spec, features):
-    cargo_features = spec["cargo_features"]
+def cargo_test_argv(spec, test):
+    cargo_features = test.get("cargo_features", spec["cargo_features"])
     argv = [
         "cargo",
-        "+1.100.1",
         "test",
         "--locked",
         "--no-default-features",
@@ -193,23 +287,44 @@ def cargo_case(case_id, spec, features):
     argv.extend(
         [
             "--manifest-path",
-            spec["manifest"],
+            test.get("manifest") or spec["manifest"],
             "--test",
-            spec["test_target"],
+            test.get("test_target") or spec["test_target"],
             "--",
-            "--exact",
-            spec["test_name"],
+            # With one test thread, --nocapture can interleave a JSON
+            # observation with the harness's "test ... ok" status line.
+            "--show-output",
         ]
     )
+    if test["ignored"]:
+        argv.append("--ignored")
+    argv.extend(["--exact", test["test_name"]])
+    return argv
+
+
+def cargo_invocation(spec, test):
     return {
+        "argv": cargo_test_argv(spec, test),
+        "test_name": test["test_name"],
+        "timeout_ms": spec["timeout_ms"],
+    }
+
+
+def cargo_case(case_id, spec, features):
+    invocations = [cargo_invocation(spec, test) for test in spec["tests"]]
+    case = {
         "case_id": case_id,
         "kind": "cargo-test",
         "feature_set": features,
-        "cargo_features": cargo_features,
-        "argv": argv,
-        "test_name": spec["test_name"],
-        "timeout_ms": spec["timeout_ms"],
+        "cargo_features": spec["cargo_features"],
     }
+    if "mixed_version_report" in spec:
+        case["mixed_version_report"] = spec["mixed_version_report"]
+    if len(invocations) == 1:
+        case.update(invocations[0])
+    else:
+        case["test_invocations"] = invocations
+    return case
 
 
 def build_plan(features, report_dir, output_file):
@@ -234,7 +349,14 @@ def build_plan(features, report_dir, output_file):
                 }
             )
         elif case_id in CARGO_CASES:
-            cases.append(cargo_case(case_id, CARGO_CASES[case_id], features))
+            case = cargo_case(case_id, CARGO_CASES[case_id], features)
+            if "mixed_version_report" in case:
+                case["mixed_version_report"] = os.path.relpath(
+                    report_dir / case["mixed_version_report"], output_file.parent
+                )
+            cases.append(case)
+        else:
+            raise ValueError(f"{case_id} has no qualification adapter")
     return {"schema": 1, "cases": cases}
 
 
@@ -267,17 +389,6 @@ def main(argv=None):
         print(f"mesh integration plan failed: {error}", file=sys.stderr)
         return 2
 
-    mapped = {case["case_id"] for case in plan["cases"]}
-    blockers = [case_id for case_id in CASE_IDS if case_id not in mapped]
-    if blockers:
-        print(
-            f"wrote diagnostic plan with {len(mapped)} of {len(CASE_IDS)} fixed cases; "
-            "the gate will reject its missing scopes",
-            file=sys.stderr,
-        )
-        for case_id in blockers:
-            print(f"BLOCKED {case_id}: {BLOCKED_CASES[case_id]}", file=sys.stderr)
-        return 2
     print(f"wrote complete #373 plan to {output}")
     return 0
 

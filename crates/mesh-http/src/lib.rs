@@ -73,6 +73,11 @@ impl SharedByteBudget {
     pub fn new(limit: impl SharedByteLimit + 'static) -> Self {
         Self(Arc::new(limit))
     }
+
+    /// Reuse an existing transport-owned limit across stream budgets.
+    pub fn from_arc(limit: Arc<dyn SharedByteLimit>) -> Self {
+        Self(limit)
+    }
 }
 
 /// In-flight bytes on one stream and its shared connection.

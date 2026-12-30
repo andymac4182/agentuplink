@@ -174,10 +174,10 @@ and HTTP/3. The HTTP/3-only and combined profiles resolved 56 and 63 IDs
 respectively. With host normal, build and dev edges included, the HTTP/3-only
 test owner resolves 68 distinct packages on Rust 1.100.1. Running the
 same fixture from `tunnel-transport` would select its 163-package test
-graph. The matched resource and transfer comparison against the relay's
-HTTP/3 adapter now has a `mesh_bench` mode for both adapters and common
-request/reply verification. It has not been built or measured yet, so the
-resource and transfer comparison remains open.
+graph. The [HTTP/3 loopback comparison](relay-mesh-http.md#http3-loopback-comparison)
+covers verified transfers, latency, CPU and memory across the standalone
+adapter, relay facade and earlier relay revision. Its six counterbalanced
+rounds per comparison used the same peer and body limits.
 
 ## Peer connection pool
 
@@ -308,6 +308,43 @@ qualification, with 540 fresh units, 47 checks and four compiles. These
 are observations from two hosted runs.
 [Cache miss and save](https://github.com/andymac4182/agentuplink/actions/runs/52572521970/job/162668386833) ·
 [Cache restore](https://github.com/andymac4182/agentuplink/actions/runs/52577642057/job/162686220199).
+
+### Reusing consumer sources
+
+The checker now keeps one Rust source file per profile in the target.
+It compares the bytes before each build and replaces only changed files.
+Every invocation still creates independent temporary Cargo manifests and
+offline lockfiles, checks normal dependency edges and runs the authenticated
+HTTP/2 exchange. The checker tags a new target as a cache so Cargo can
+clean it. Existing directories keep their original cache policy.
+
+The [per-command results](evidence/mesh/consumer-builds-169b9c4bf.json)
+cover all 14 profiles and the extra HTTP/2 run on the sources at
+`169b9c4bf`. Each row sums 15 Cargo check and run commands on a shared
+macOS arm64 host with Rust 1.95.0, one build job, no debug info and
+incremental compilation disabled. The initial Rust 1.95 run used a target
+that had previously held builds from Rust 1.100.1. All successful runs
+produced byte-identical graph evidence. Timings exclude the separate
+dependency resolution and graph checks.
+
+| Input | Cargo seconds | Fresh | Checking | Compiling |
+| --- | ---: | ---: | ---: | ---: |
+| Original checker, first Rust 1.95 run | 308.72 | 406 | 122 | 78 |
+| Original checker, unchanged | 14.39 | 591 | 14 | 1 |
+| Stable sources, unchanged | 3.51 | 606 | 0 | 0 |
+| One HTTP/2 fixture edit | 7.83 | 604 | 1 | 1 |
+| Touch `mesh-http/src/lib.rs` | 28.88 | 588 | 15 | 3 |
+| Stable sources, final unchanged run | 3.25 | 606 | 0 | 0 |
+
+The single edit appended a comment to the HTTP/2 input. A separate
+`compile_error!` control failed in the edited fixture. After restoring
+the source, changing only the modification time of the HTTP library
+invalidated its checks, the transport variants and their consumers.
+Every cache profile stayed fresh. A separate contract test build between
+the original and revised measurements changed dependency fingerprints.
+The raw file includes the first run after that change and the run after
+restoring the fixture. Host load varied, so use the rebuilt units to
+identify the effect of the change.
 
 ## Reusing workspace binaries in acceptance
 
@@ -753,15 +790,15 @@ guidance. Rollback notes record the consumer's exact prior source revision and
 the manifest predecessor, then tell the consumer to revert and rerun its own
 lockfile verification.
 
-The branch and proposal key are deterministic per consumer and release. A
-retry reuses a matching existing local branch; a conflicting branch is refused.
-The workflow does not push or call a hosting service, so no pull request is
-created here. A consumer-side host adapter should look up the existing open
-proposal by that head branch before creating one. There is no auto-merge,
-deployment, or consumer adoption. The synthetic tests use temporary local Git
-repositories and a fake local host record only; they do not establish a first
-actual shared release, real consumer adoption, hosted permission, or downstream
-build results.
+The branch and proposal key are deterministic per consumer and release.
+A retry reuses a matching local branch. The staging command refuses
+conflicting branches and keeps all work local. To reconcile one hosted
+pull request, use the separately enabled [consumer proposal
+adapter](mesh-consumer-proposal.md) inside the enrolled consumer. It checks
+the remote base, exact commit, originating repository and release identity.
+The synthetic tests use disposable Git repositories and a simulated host.
+Release publication, hosted permissions, downstream builds and deployment
+remain separate checks.
 
 ```sh
 python3 -I -B scripts/mesh-consumer-update.py \

@@ -555,7 +555,10 @@ impl PeerRuntime {
             .peer_endpoint()
             .parse::<SocketAddr>()
             .map_err(|error| PeerRuntimeError::InvalidEndpoint(error.to_string()))?;
-        let destination = PeerDestination::new(address, target.server_name());
+        // Share the request pool and admission budget for this signed peer.
+        // Several distinct peers may have the same TLS server name.
+        let destination =
+            PeerDestination::new(address, target.server_name()).with_peer_id(target.node_id());
         let connection = timeout_at(expires_at, self.client.connect_past_silence(destination))
             .await
             .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??;
