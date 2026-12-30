@@ -1,3 +1,5 @@
+harness_timeout_seconds = 300
+
 theorems = [
   "MeshHttp.connection_refusal_rolls_back_stream",
   "MeshHttp.accepted_state_respects_both_limits",
