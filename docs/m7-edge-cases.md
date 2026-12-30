@@ -1061,3 +1061,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-30T19:33:45+10:00 — At `759818025` all 12 [M7-I11](m7-task-tests.md#m7-i11) synthetic H3 cases passed, including two EC-064 caller mismatches refused before worker admission. The configuration rejection and full M7 rerun are outstanding.
 
 - 2026-12-30T20:15:28+10:00 — M7-C17-INT adds [synthetic replay coverage](m7-task-tests.md#m7-c17-int) for IN-11 and OG-08 after a send raced an early refusal on `600f9b172`. A reset or timeout no longer qualifies as a replay refusal. The historical incident and chaos scopes are unchanged.
+
+- 2026-12-30T21:20:10+10:00 — [EC-008 and EC-064](tasks.md#deployment-identity-extensions) have fresh component evidence on `c61855798` from the independent owner and expiry gates and all 12 shared H3 RPC tests. A stale v1 diagnostic marker assertion has been replaced by identity and permission exclusion checks on the verified context. Full checks remain open.

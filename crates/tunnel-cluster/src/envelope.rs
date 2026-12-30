@@ -1304,12 +1304,41 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_caller_debug_redacts_subject() {
-        let caller =
-            ForwardedCallerContext::new(verified_caller(Utc::now(), "super-secret-token"), owner())
-                .expect("test caller context is valid");
-        let debug = format!("{caller:?}");
-        assert!(!debug.contains("super-secret-token"));
-        assert!(debug.contains("<redacted>"));
+    fn forwarded_caller_debug_omits_identity_and_scope_values() {
+        use tunnel_authority_core::{CallerKind, CallerPrincipal};
+
+        let direct = verified_caller(Utc::now(), "private-user");
+        let delegated = VerifiedCaller::new(
+            CallerPrincipal::new(
+                CallerKind::Service,
+                "https://service.example",
+                "private-service",
+            )
+            .expect("service identity"),
+            Some(direct.actor.clone()),
+            direct.effective_permissions.clone(),
+            direct.expires_at,
+        )
+        .expect("delegated caller");
+        for (caller, actor, user) in [
+            (direct, "actor: User", "delegated_user: None"),
+            (delegated, "actor: Service", "delegated_user: Some(User)"),
+        ] {
+            let context = ForwardedCallerContext::new(caller, owner()).expect("caller context");
+            let debug = format!("{context:?}");
+            assert!(debug.contains(actor));
+            assert!(debug.contains(user));
+            assert!(debug.contains("permission_count: 1"));
+            assert!(debug.contains("expires_at:"));
+            for private in [
+                "private-user",
+                "private-service",
+                "https://issuer.example",
+                "https://service.example",
+                "service:read",
+            ] {
+                assert!(!debug.contains(private));
+            }
+        }
     }
 }

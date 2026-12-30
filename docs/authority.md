@@ -195,6 +195,16 @@ directory. The checkpoint counters observed on different relays were
 Two fresh drills passed with the same limits. Keep storage latency
 in the investigation even if the tunnel and Redis both look healthy.
 
+The same recovery drill on `c61855798` showed why the public response
+alone cannot identify a storage problem. In one run the checkpoint rename
+took 1,167 ms. The non-owner request returned `PEER_UNAVAILABLE` with
+execution unknown. In a fresh run, creating and writing the temporary file
+took 2,214 ms. That request returned `CLUSTER_UNREADY` before dispatch.
+Both exceeded the one-second watchdog while the authority still had more
+than 42 seconds of confirmed membership left. A third run with the same
+three executables and new fixture state passed. No failed request was
+retried. Keep the original execution outcome when diagnosing each refusal.
+
 ## Change approval while stopped
 
 Stop the service, review a complete replacement inventory with revision exactly
