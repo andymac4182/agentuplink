@@ -366,3 +366,22 @@ endpoints on one Ubuntu runner and excludes kernel buffers. The endpoints
 use a shared test identity per side and distinct destinations. Device
 authorization, Redis and WebSocket forwarding are measured separately
 by the [relay workload](relay-capacity.md#single-host-20000-exit-and-10000-rps-test).
+
+### Paired Linux costs on Graviton, 30 December 2026 UTC
+
+The [mount-rs comparison](https://github.com/andymac4182/mount-rs/blob/0d33ad6c64ff5cc87f90b7b1209bf638dc250f92/docs/connection-cost.md#paired-linux-connection-costs-30-december-2026-utc)
+uses the Agent Uplink sampler with release binaries from mount-rs
+`3be227f4` and `65887acf`. Each process used two Graviton cores, 3 s
+idle and either one or 128 connections. The one-link control ran 50,000
+operations so even a fast control had enough RSS and CPU observations.
+Use `--minimum-operations 50000` to repeat that floor in paired mode.
+The default remains 10,000 operations. The sampler rounds up to a whole
+number of rounds and keeps the requested `--rounds` if already larger.
+
+In six 9P pairs incremental idle RSS fell from 18.14 to 8.06 KiB per
+connection and active RSS from 24.19 to 8.06 KiB. Median CPU per GETATTR
+fell from 14.76 to 11.83 µs. The four HTTP/3 comparisons split evenly
+on throughput and CPU. The data show no consistent per-echo speedup.
+Both processes in each comparison include the client and server. The
+Linux RSS measurements exclude kernel socket memory and are separate
+from the macOS physical footprint measurements.

@@ -138,6 +138,71 @@ class Capacity(unittest.TestCase):
             for a, b in [(None, last), (first, None), (last, first), (first, (0, 0, last[2]))]:
                 self.assertIsNone(cores(a, b, 2))
 
+    def test_recorded_host_windows_reconcile_with_live_acceptance(self):
+        from hashlib import sha256
+        from types import SimpleNamespace
+
+        directory = Path(__file__).resolve().parents[1] / "docs/benchmarks/relay-20261230"
+        manifest = json.loads((directory / "manifest.json").read_text())
+        outcomes = {}
+        for trial in manifest["trials"]:
+            filename, config = trial["file"], trial["parameters"]
+            with self.subTest(filename=filename):
+                self.assertEqual(Path(filename).name, filename)
+                self.assertNotIn(filename, outcomes)
+                raw = (directory / filename).read_bytes()
+                self.assertEqual(sha256(raw).hexdigest(), trial["sha256"])
+                rows = [json.loads(line) for line in raw.splitlines()]
+                phases = {row["step"]: row for row in rows}
+                self.assertEqual(len(rows), len(phases))
+                start, prime, calls = (phases[key] for key in ("start", "primed", "calls"))
+                clients, relays = config["links"], config["relays"]
+                self.assertEqual((start["ws"], start.get("host_relays", 1)), (clients, relays))
+                self.assertEqual((start["relay_workers"], start["exit_workers"]),
+                                 (config["relay_threads"], config["exit_threads"]))
+                self.assertTrue(start["private"] and start["embedded"] and prime["passed"])
+                # Priming rounds up to a whole second, even in the 1,000-exit pilot.
+                rate = config["prime"]
+                self.assertEqual(prime["targets"], clients)
+                self.assertEqual(prime["asked"], (clients + rate - 1) // rate * rate)
+                self.assertEqual(prime["answered"], prime["asked"])
+                self.assertEqual(prime["failures"], {})
+                self.assertEqual(config["calls"], f'{calls["rate"]}x{calls["up"]}/{calls["down"]}')
+                options = SimpleNamespace(call_seconds=config["seconds"], trim_seconds=config["trim"],
+                                          target_rps=config["minimum"], host_relays=relays,
+                                          per_process=config["group"], interleave_workers=config["interleave"])
+                for phase in (phases["idle"], calls):
+                    self.assertEqual(phase["lost"], 0)
+                    self.assertEqual(phase["exits"]["connects"], clients)
+                    metrics = phase["relay_samples"]
+                    parts = metrics.get("by_relay", [metrics])
+                    self.assertEqual(len(parts), relays)
+                    for part in parts:
+                        self.assertTrue(part["ready"])
+                        self.assertLessEqual(part["max_gap_seconds"], 1)
+                        self.assertEqual(part["max_sessions"], clients // relays)
+                        self.assertEqual(part["min_sessions"], clients // relays)
+                    for process in ("relay", "exits", "redis"):
+                        field = process + "_cores"
+                        total = sum(r[field] * r["sample_seconds"] for r in phase.get("by_relay", [phase]))
+                        self.assertAlmostEqual(total / phase["sample_seconds"], phase[field], delta=1e-6)
+                        if phase is calls:
+                            self.assertAlmostEqual(phase[field] * phase["sample_seconds"] * 1e6 / phase["answered"],
+                                                   phase[process + "_cpu_us_per_answer"], delta=0.001)
+                if filename in ("four-w2-long.jsonl", "eight-durable.jsonl"):
+                    self.assertEqual((clients, options.target_rps), (20000, 10000))
+                    self.assertEqual(options.call_seconds - 2 * options.trim_seconds, 300)
+                if trial["harness"] == "cgroup":
+                    self.assertGreater(calls["cgroup_cores"], 0)
+                verdict = script["capacity"](calls, {"ws": clients}, prime["exits"], calls["exits"],
+                                             calls["worker_min_ready"], calls["worker_samples_complete"],
+                                             calls["rate"], options)
+                self.assertEqual(verdict, calls["capacity"])
+                outcomes[filename] = verdict["passed"]
+        self.assertTrue(outcomes["four-w2-long.jsonl"])
+        self.assertTrue(outcomes["eight-durable.jsonl"])
+        self.assertFalse(outcomes["single-eight.jsonl"])
+
     def test_host_cpu_covers_one_interval_and_incomplete_totals_are_unknown(self):
         row = dict(sample_seconds=10, relay_mib=80, relay_footprint_mib=None, exits_footprint_mib=None,
                    relay_files=31, redis_mib=10, exits_mib=20, redis_script_us=888,
