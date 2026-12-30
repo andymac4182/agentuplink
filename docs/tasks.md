@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T12:18:26+10:00
+Last updated: 2026-12-30T12:22:02+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -407,11 +407,12 @@ partial contributions and identifies the additional integration evidence needed.
 | M7-I28 | [x] Return an actionable non-retryable owner-busy result to the actual CLI. | verified local | m7_fragmentation and m7_lifecycle (Luna), root validation | Current native1044 real three-relay CLI contention passes: one atomic winner, one exact non-retryable actionable OWNER_BUSY terminal diagnostic, exact conflict counter, no reconnect loop, preserved owner/sibling, higher successor epoch, stale cleanup refused and successor canary. Fixture elapsed17,487ms. Log `/tmp/agent-tunnel-continuation-native-1044-verify-m7-owner-contention.log`. Client55 tests and strict client Clippy pass. **Edge-case tests:** [FP-08, EC-004, EC-027, IN-08, IN-09, OG-05](m7-task-tests.md#m7-i28). | 2026-09-10T10:42:53+10:00 |
 | M7-I29 | [ ] Test the private operation-status route against the serving relay. | planned | — | M0-22 found that the [serving handler](../crates/tunnel-relay-engine/src/http.rs#L4012) returns an empty 200 after envelope validation. The [privileged RPC fixture](../crates/tunnel-test-harness/tests/m7_privileged_rpc.rs#L295) has its own handler. Define the response for unavailable outcomes and verify a missing or empty reply cannot confirm a mutation or cause a second dispatch. If lookup is supported, cover tenant, owner and operation isolation. See [EC-053/054](m7-edge-cases.md). | — |
 
-### Open issue #362 qualification slice
+### Peer wire compatibility and directional failures
 
 | ID | Task | Status | Owner | Acceptance or evidence | Completed at |
 |---|---|---|---|---|---|
-| MESH-COMPAT-01 | [ ] Qualify peer wire compatibility with independently built pinned peers. | partially verified local | Codex | [Mixed-build fixture and evidence](mesh-qualification.md#local-mixed-build-result). The separate Rust 1.100.1 fixture binaries passed 25 checks across all five carrier families, including both mixed directions on the common carriers, exact payloads and one-sided refusal before mutation. Replacement and rollback drained a held read and mutation. The old peer counted one mutation and its successors counted zero. Eight processes exited and their sockets and scratch were reclaimed. The portable Rust 1.95 target remains open. **Edge-case tests:** [EC-035 and OG-07](m7-edge-cases.md). | — |
+| MESH-COMPAT-01 | [x] Qualify peer wire compatibility with independently built pinned peers. | verified local | Codex | [#362 matrix, pins and raw reports](mesh-qualification.md#published-mixed-version-matrix) at `0f2324736`. Five Rust 1.100.1 relay runs passed 125 checks. Three Rust 1.95.0 shared HTTP/3 runs passed 51. Exact echoes, refusal before mutation, drain and rollback passed with 64 servers reaped. This is peer wire coverage only. [EC-035 and OG-07](m7-edge-cases.md) retain their broader rollout scope. | 2026-12-30T12:16:12+10:00 |
+| MESH-PARTITION-01 | [ ] Verify bidirectional healing and stale-owner fencing after one-way loss (#359). | in progress | Codex | [Directional peer evidence](mesh-qualification.md#directional-peer-partitions-359) at `0f2324736`. All 48 carrier tests passed, plus three paired fault repeats, 12 automated stall cases and two delay tests. Fixed premature TCP FIN waits, same-port replacement and an unobserved QUIC drop. Verify the ownership boundary on Redis-backed relays before closing. [EC-011, EC-023 and EC-026](m7-edge-cases.md). | — |
 
 ## M3 — MCP service adapter
 
@@ -6686,4 +6687,6 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T11:55:03+10:00 | PERF-HOST-19 | verified Linux fixture | SHA-256 of the three-file setup patch on 75ea9e812 was 92f2bbbeccdb3db51eb6c36304d5e1ad268aa6146c98831baa8e5bfdc65d7e2c. On the same c8g.16xlarge host, python3 -IB scripts/test_relay_fleet.py passed 26 tests and cargo test --release --locked -p tunnel-test-harness --features fleet --example relay_fleet passed 13. The original relay binary was unchanged. Four pairs kept 20,000 exits ready and sustained at least 11,917 replies/s in all 300 measured seconds. Local workspace checks are pending. |
 | 2026-12-30T12:01:43+10:00 | PERF-HOST-20 | interleaving fixture checked | The four-pair run with interleaved workers covered every one of 20,000 clients at a minimum of 11,920 replies/s, 12,000.43/s on average. Python runner tests passed 28 cases and the release example passed 14 cases on Linux arm64. The authenticated relay still has SHA-256 f72baba398a211561150e89790865fb1383185bbc1dfc606137c370e70baaac1. |
 | 2026-12-30T12:11:10+10:00 | PERF-HOST-14 | Recovery fixture follow-up | The full exit-core library test build caught E0507 in a_loss_during_an_abort_can_recover. Clone the expected candidate ID in the test just like the active ID. Recheck all four loss orderings and the complete test target. |
+| 2026-12-30T12:16:12+10:00 | MESH-PARTITION-01 | new scope | Track directional setup, in-flight data, unknown outcomes, retired identities, cleanup and stale-owner fencing separately from the mixed-version matrix. |
+| 2026-12-30T12:16:12+10:00 | MESH-COMPAT-01 | first completion | At `0f2324736` both independently built profiles passed all 176 checks, with five relay and three standalone runs. [Reproducible evidence](mesh-qualification.md#published-mixed-version-matrix). |
 | 2026-12-30T12:18:26+10:00 | PERF-HOST-16 | Longer one-link controls | The default 10,000-operation control finished before three Linux samples were available. Support a configurable operation floor for paired samples and preserve the original default and capacity workloads. |
