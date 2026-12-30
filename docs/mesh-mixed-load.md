@@ -1,12 +1,74 @@
 # Small RPCs beside bulk relay traffic
 
+## Six streams with FIFO handoff
+
+**This holdout missed 21 checks.** Twelve were RPC p99 limits and nine
+were throughput floors. All 535,554 operations returned the expected bytes
+(365,480 calls and 170,074 bulk segments). No holdout run reported an error,
+refusal or timeout. Each mixed run used one connection and showed both
+kinds of traffic in flight together. The minimum overlap was 472 operations.
+
+The same binary at `40f8da48b008c4d8ee2e28caefbf1e852d1e9d66` ran both
+settings on shared macOS arm64 with Rust 1.100.1. The baseline used a
+shared six-stream pool. The candidate reserved two slots for calls and four
+for bulk transfers. The offered load was two calls and four bulk segments.
+A call sent 256 bytes and received 1,024 bytes. A segment held 131,072 bytes.
+The paused reader waited 125 ms. Each loopback trial used two workers, a
+1.5 s warmup, a 14 s measurement window, seed 741 and at least 100 samples.
+Four counterbalanced repeats produced 56 pairs for calibration and 56
+fresh pairs for the holdout.
+
+The [frozen policy](evidence/mesh-mixed/fifo-six-calibration.limits.json)
+records the calibration medians and median absolute deviations. Three
+relative deviations rounded up to five percentage points set each budget,
+bounded to 10–25% for p99 growth and 5–20% for throughput loss. The
+pre-run policy SHA-256 was
+`bb440bb435bcc62a0c4afce60538564301b24262a18fe564f095317ba2440618`.
+The [report](evidence/mesh-mixed/fifo-six-report.json) and
+[224 trial records](evidence/mesh-mixed/fifo-six-trials.jsonl.gz) retain
+both campaigns, queue peaks, charged bytes, resident memory and the
+individual misses. The runner checkout changed between campaigns.
+Both used the same `scripts/mesh-mixed-load.py` Git blob
+`2d8e77f605f0d31b5b80c7098b33e2e25cef75d4` and executable SHA-256
+`21c0799811c1d64bfae3de2239713955260562f895aa61b487f2c651301db979`.
+
+Values show the median of four measurements for each setting, shared
+pool → partitioned. Every pair must satisfy its own limits.
+
+| Transport and profile | RPC p50 / p95 / p99 (ms) | Useful bulk MiB/s | Allowed p99 growth / minimum throughput ratio | p99 / throughput misses |
+| --- | --- | --- | --- | --- |
+| H2 `rpc-only` | 1.38 / 7.52 / 19.30 → 0.78 / 3.75 / 9.40 | — | +25% / — | 1 / 0 |
+| H2 `bulk-up` | — | 22.72 → 28.25 | — / 0.80 | 0 / 0 |
+| H2 `bulk-down` | — | 26.21 → 25.68 | — / 0.80 | 0 / 1 |
+| H2 `bulk-down-paused` | — | 3.42 → 3.54 | — / 0.85 | 0 / 0 |
+| H2 `mixed-up` | 6.04 / 25.35 / 60.34 → 7.29 / 35.78 / 78.22 | 21.39 → 15.70 | +25% / 0.80 | 2 / 3 |
+| H2 `mixed-down` | 4.05 / 16.70 / 38.68 → 4.26 / 14.19 / 24.53 | 33.26 → 32.93 | +25% / 0.80 | 1 / 1 |
+| H2 `mixed-down-paused` | 5.49 / 132.41 / 139.14 → 4.41 / 131.97 / 139.66 | 3.43 → 3.37 | +15% / 0.90 | 0 / 0 |
+| H3 `rpc-only` | 2.04 / 8.47 / 18.46 → 2.09 / 10.78 / 24.11 | — | +25% / — | 3 / 0 |
+| H3 `bulk-up` | — | 16.22 → 19.12 | — / 0.80 | 0 / 0 |
+| H3 `bulk-down` | — | 14.58 → 16.92 | — / 0.80 | 0 / 0 |
+| H3 `bulk-down-paused` | — | 3.76 → 3.71 | — / 0.95 | 0 / 1 |
+| H3 `mixed-up` | 20.11 / 66.69 / 105.70 → 19.83 / 62.58 / 107.53 | 14.00 → 15.33 | +25% / 0.80 | 2 / 1 |
+| H3 `mixed-down` | 16.57 / 51.19 / 96.76 → 17.99 / 67.05 / 110.34 | 19.85 → 15.46 | +25% / 0.80 | 1 / 2 |
+| H3 `mixed-down-paused` | 2.25 / 11.90 / 25.56 → 2.48 / 13.81 / 29.08 | 3.71 → 3.67 | +25% / 0.95 | 2 / 0 |
+
+HTTP/2 mixed downloads had a lower median p99 with the partition, but
+one repeat missed both limits. Four p99 misses occurred without any bulk
+traffic, and two throughput misses occurred without any calls. The host
+was shared with builds. These runs establish concurrent progress and
+correct responses, and leave the cause of the timing differences open.
+The earlier five-stream experiment used a different binary and slot
+count. It cannot isolate the effect of FIFO handoff. Keep isolation opt-in.
+
+## Five streams before FIFO handoff
+
 **The five-slot partition missed 27 performance checks.** Eight misses
 concerned RPC p99 latency and 19 concerned useful bulk throughput. The
 [RPC isolation and mixed-load trials](github-issue-acceptance.md#peer-transport)
 verified the response bytes and observed concurrent RPC and bulk work in
 every mixed holdout run. These local results leave performance acceptance open.
 
-## Experiment design
+## Five-stream experiment design
 
 The comparison uses two transports, seven profiles, four counterbalanced
 repeats and two runtime settings. Each campaign includes 56 pairs, or 112
