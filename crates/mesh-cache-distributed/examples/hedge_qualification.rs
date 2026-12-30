@@ -132,7 +132,6 @@ async fn run() -> Result<(), String> {
 
     let mut output = String::new();
     for scenario in SCENARIOS {
-        let match_id = format!("mesh-hedge-354-{}", scenario.name);
         let mut unhedged_records = Vec::with_capacity(args.rounds as usize);
         let mut hedged_records = Vec::with_capacity(args.rounds as usize);
         let mut unhedged_observations = Vec::with_capacity(args.rounds as usize);
@@ -145,11 +144,8 @@ async fn run() -> Result<(), String> {
                 [true, false]
             };
             for hedged in variants {
-                let variant = if hedged { "hedged" } else { "unhedged" };
-                let (record, observation) = run_variant(
-                    &args, &metadata, &fixtures, scenario, &match_id, variant, repeat, hedged,
-                )
-                .await?;
+                let (record, observation) =
+                    run_variant(&args, &metadata, &fixtures, scenario, repeat, hedged).await?;
                 if hedged {
                     hedged_records.push(record);
                     hedged_observations.push(observation);
@@ -225,8 +221,6 @@ async fn run_variant(
     metadata: &RunMetadata,
     fixtures: &[FixtureRecord],
     scenario: Scenario,
-    match_id: &str,
-    variant: &str,
     repeat: u32,
     hedged: bool,
 ) -> Result<(MeasurementRecord, HedgeRunObservation), String> {
@@ -274,18 +268,20 @@ async fn run_variant(
                 .map(|gates| Arc::clone(&gates[index])),
             peer_stage_timeout: PEER_DEADLINE,
         };
-        let mut engine_config = EngineConfig::default();
-        engine_config.read_timeout = READ_DEADLINE;
-        engine_config.peer_timeout = PEER_DEADLINE;
-        engine_config.replication_factor = 1;
-        engine_config.placement_seed = args.seed;
-        engine_config.scheduler = SchedulerConfig {
-            max_attempts: attempt_limit,
-            max_concurrency: concurrency_limit,
-            max_candidates: 2,
-            hedge_min: HEDGE_AFTER,
-            hedge_max: HEDGE_AFTER,
-            ..SchedulerConfig::default()
+        let engine_config = EngineConfig {
+            read_timeout: READ_DEADLINE,
+            peer_timeout: PEER_DEADLINE,
+            replication_factor: 1,
+            placement_seed: args.seed,
+            scheduler: SchedulerConfig {
+                max_attempts: attempt_limit,
+                max_concurrency: concurrency_limit,
+                max_candidates: 2,
+                hedge_min: HEDGE_AFTER,
+                hedge_max: HEDGE_AFTER,
+                ..SchedulerConfig::default()
+            },
+            ..EngineConfig::default()
         };
         let (engine, maintenance) = Engine::new(
             engine_config,
@@ -315,8 +311,6 @@ async fn run_variant(
     let plan = measurement_plan(
         args,
         scenario,
-        match_id,
-        variant,
         repeat,
         hedged,
         attempt_limit,
@@ -551,8 +545,8 @@ async fn run_variant(
     let observation = HedgeRunObservation {
         scenario: scenario.name.to_owned(),
         repeat,
-        variant: variant.to_owned(),
-        match_id: match_id.to_owned(),
+        variant: record.plan.variant.clone(),
+        match_id: record.plan.match_id.clone().expect("paired hedge plan"),
         seed: args.seed,
         p50_latency_ns: record.summary.latency.p50_ns,
         p95_latency_ns: record.summary.latency.p95_ns,
@@ -597,8 +591,6 @@ fn assert_slow_hedge_improves_latency(
 fn measurement_plan(
     args: &Args,
     scenario: Scenario,
-    match_id: &str,
-    variant: &str,
     repeat: u32,
     hedged: bool,
     attempt_limit: usize,
@@ -663,8 +655,8 @@ fn measurement_plan(
                 concurrency_limit.to_string(),
             ),
         ]),
-        match_id: Some(match_id.to_owned()),
-        variant: variant.to_owned(),
+        match_id: Some(format!("mesh-hedge-354-{}", scenario.name)),
+        variant: if hedged { "hedged" } else { "unhedged" }.to_owned(),
         repeat,
     }
 }
@@ -1103,10 +1095,13 @@ impl StartGate {
     }
 }
 
+type GateWorker = thread::JoinHandle<Result<(), String>>;
+type GateSequence = (Vec<Arc<StartGate>>, GateWorker);
+
 struct StartSchedule {
     primary_gates: Vec<Arc<StartGate>>,
     alternate_gates: Option<Vec<Arc<StartGate>>>,
-    workers: Vec<thread::JoinHandle<Result<(), String>>>,
+    workers: Vec<GateWorker>,
     controller: thread::JoinHandle<Result<FaultTrace, String>>,
     planned: FaultTrace,
 }
@@ -1195,7 +1190,7 @@ fn schedule_gate_sequence(
     run: &mut FaultScheduleRun,
     name: &'static str,
     operations: usize,
-) -> Result<(Vec<Arc<StartGate>>, thread::JoinHandle<Result<(), String>>), String> {
+) -> Result<GateSequence, String> {
     let participant = run
         .participant(name, SCHEDULE_TIMEOUT)
         .map_err(|error| error.to_string())?;
