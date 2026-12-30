@@ -418,6 +418,47 @@ cargo test --release --locked -p mesh-transport --lib measure_twenty_thousand_li
   -- --ignored --nocapture --test-threads=1
 ```
 
+#### Waiting and stream ownership on Apple silicon
+
+The counter now creates its wait list on the first blocked reservation.
+After registering for notifications it rechecks capacity with a zero
+add on the same atomic counter. That orders registration against a
+concurrent release. Once a resource has had a waiter it retains the list
+and broadcasts on subsequent releases. Inline peer state fell from 296
+to 200 bytes before any of the four resources needed a wait list.
+This size excludes heap allocations.
+
+The stream's two body directions already agree on which finishes last.
+That direction now returns the peer and global active-stream charge and
+the local slot. The sender and receiver no longer need a separate
+`Arc<AdmissionReservation>`. A retained chunk still holds its byte
+charge after the stream ends. Each lease remains 24 bytes here.
+
+The [raw pairs](benchmarks/peer-admission-20261230.csv) used release
+builds with Rust 1.100.1 on macOS arm64. Each process cycled ten times
+over 20,000 live peer scopes. The table gives median milliseconds for
+200,000 operations, excluding setup. Order alternated in successive
+pairs. The change is the median within-pair percentage difference.
+
+| Operation | Before (ms) | After (ms) | Change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Stream reservation and shared byte handle | 9.079 | 4.087 | −54.32% | 16/16 |
+| Charge and release 1 KiB | 8.058 | 3.613 | −55.34% | 16/16 |
+| Open and drop both stream directions | 25.156 | 20.292 | −19.40% | 23/24 |
+| Same with one 1 KiB received chunk | 47.784 | 40.536 | −15.26% | 23/24 |
+
+The `charges` rows compare `26a04a978` (with an explicit drop of the
+benchmark token) to `cfb031f56`. The `lease` rows compare `3b154464d` to
+the implementation in `9da616f05`. In each pair, `old_us` and `new_us`
+time the first operation, and the body columns time the second.
+The SHA-256 columns identify the local test executables. These
+measurements exclude sockets, TLS, the relay and the catalog.
+
+```sh
+cargo test --release --locked -p mesh-transport --lib measure_admitted_stream_pairs \
+  -- --ignored --nocapture --test-threads=1
+```
+
 ### Compare QUIC queue layouts
 
 With the `peer-fleet` suite, enable `compare_peer_events` to run four
