@@ -364,6 +364,10 @@ def consumer_for_token(args, token_file: str) -> Consumer:
     return Consumer(other)
 
 
+def valid_lease_id(value) -> bool:
+    return type(value) is int and 0 < value < 2**64
+
+
 def cmd_lease_revocation(args) -> int:
     if re.fullmatch(r"[0-9a-f]{12}", args.run_id) is None:
         raise ValueError("M5-C05 run id must be 12 lowercase hexadecimal characters")
@@ -387,7 +391,7 @@ def cmd_lease_revocation(args) -> int:
         lease_id = held_result.get("lease")
         target = held_result.get("target")
         if (held.get("outcome") != "answered_locally" or held_result.get("held") is not True
-                or not isinstance(lease_id, str) or not lease_id
+                or not valid_lease_id(lease_id)
                 or not isinstance(target, str) or not target):
             raise ValueError("fresh M5-C05 holder did not acquire the desktop lease")
 
@@ -404,7 +408,7 @@ def cmd_lease_revocation(args) -> int:
         if not competitor_refused:
             raise ValueError("authorized M5-C05 competitor was not refused by the live lease")
 
-        lease_hash = hashlib.sha256(lease_id.encode()).hexdigest()
+        lease_hash = hashlib.sha256(str(lease_id).encode()).hexdigest()
         target_hash = hashlib.sha256(target.encode()).hexdigest()
         write_json_new(request_path, {
             "schema": "agentuplink.m5-cua-cluster-lease-revocation-request.v1",
@@ -433,14 +437,14 @@ def cmd_lease_revocation(args) -> int:
 
         holder_after_revoke = holder.call("acquire_input_lease")
         operation_order.append("holder.acquire_input_lease")
-        holder_error = holder_after_revoke.get("error") or {}
+        holder_refusal_code = holder_after_revoke.get("code")
         holder_refused = (
             holder.log[-1].get("http_version") == "2"
             and holder.log[-1].get("http_status") in ("403", "404")
             and holder_after_revoke.get("execution") == "not_dispatched"
-            and ((holder.log[-1].get("http_status") == "403" and holder_error.get("code") == "FORBIDDEN")
+            and ((holder.log[-1].get("http_status") == "403" and holder_refusal_code == "FORBIDDEN")
                  or (holder.log[-1].get("http_status") == "404"
-                     and holder_error.get("code") in ("DEVICE_NOT_FOUND", "SERVICE_NOT_FOUND")))
+                     and holder_refusal_code in ("DEVICE_NOT_FOUND", "SERVICE_NOT_FOUND")))
             and "result" not in holder_after_revoke
         )
         if not holder_refused:
@@ -453,16 +457,16 @@ def cmd_lease_revocation(args) -> int:
         replacement_target = replacement_result.get("target")
         competitor_lease_acquired = competitor.lease_held
         replacement_answered = (
-            replacement.log[-1].get("http_status") == "200"
-            and replacement.log[-1].get("http_version") == "2"
+            competitor.log[-1].get("http_status") == "200"
+            and competitor.log[-1].get("http_version") == "2"
             and replacement.get("outcome") == "answered_locally"
             and replacement_result.get("held") is True
-            and isinstance(replacement_lease, str) and bool(replacement_lease)
+            and valid_lease_id(replacement_lease)
             and isinstance(replacement_target, str) and bool(replacement_target)
         )
         if not replacement_answered:
             raise ValueError("authorized M5-C05 competitor could not acquire after principal end")
-        replacement_lease_hash = hashlib.sha256(replacement_lease.encode()).hexdigest()
+        replacement_lease_hash = hashlib.sha256(str(replacement_lease).encode()).hexdigest()
         replacement_target_hash = hashlib.sha256(replacement_target.encode()).hexdigest()
         same_target = replacement_target_hash == target_hash
         distinct_lease = replacement_lease_hash != lease_hash
@@ -473,8 +477,8 @@ def cmd_lease_revocation(args) -> int:
         operation_order.append("competitor.release_input_lease")
         released_result = released.get("result") or {}
         competitor_released = (
-            released.log[-1].get("http_status") == "200"
-            and released.log[-1].get("http_version") == "2"
+            competitor.log[-1].get("http_status") == "200"
+            and competitor.log[-1].get("http_version") == "2"
             and released.get("outcome") == "answered_locally"
             and released_result.get("held") is False
             and hashlib.sha256(str(released_result.get("target", "")).encode()).hexdigest() == target_hash
@@ -499,7 +503,7 @@ def cmd_lease_revocation(args) -> int:
             "competitor_refused_before_revoke": True,
             "former_holder_refused_by_relay": True,
             "holder_refusal_status": holder.log[-1].get("http_status"),
-            "holder_refusal_code": holder_error.get("code"),
+            "holder_refusal_code": holder_refusal_code,
             "holder_refusal_execution": holder_after_revoke.get("execution"),
             "holder_release_attempted": any(
                 call.get("operation") == "release_input_lease" for call in holder.log

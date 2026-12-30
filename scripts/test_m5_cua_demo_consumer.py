@@ -90,6 +90,79 @@ class FakeRecoveryConsumer:
         return answer({"outcome": "ok", "result": {}})
 
 
+class LeaseRevocationControls(unittest.TestCase):
+    def run_fixture(self, holder_lease=41, replacement_lease=42):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            holder = root / "holder"
+            competitor = root / "competitor"
+            for token in (holder, competitor):
+                token.write_text(token.name)
+            args = SimpleNamespace(
+                run_id="0123456789ab", request_path=root / "request.json",
+                signal_path=root / "signal.json", out=root / "proof.json",
+                holder_token_file=holder, competitor_token_file=competitor,
+                device="device", service="service", consumer_port=8443, ca="unused",
+                signal_timeout=1, max_elapsed_ms=30_000, lease_idle_expiry_ms=300_000,
+            )
+            target = "fixture-desktop"
+            answers = iter([
+                ("holder", "acquire_input_lease", "200", {
+                    "outcome": "answered_locally",
+                    "result": {"held": True, "lease": holder_lease, "target": target},
+                }),
+                ("competitor", "acquire_input_lease", "200", {
+                    "outcome": "not_dispatched", "error": {"code": "lease_held_by_another_session"},
+                }),
+                ("holder", "acquire_input_lease", "404", {
+                    "execution": "not_dispatched", "code": "DEVICE_NOT_FOUND",
+                }),
+                ("competitor", "acquire_input_lease", "200", {
+                    "outcome": "answered_locally",
+                    "result": {"held": True, "lease": replacement_lease, "target": target},
+                }),
+                ("competitor", "release_input_lease", "200", {
+                    "outcome": "answered_locally", "result": {"held": False, "target": target},
+                }),
+            ])
+
+            def reply(command, **options):
+                principal, operation, status, body = next(answers)
+                header = Path(command[command.index("-H") + 1].removeprefix("@"))
+                self.assertEqual(header.read_text().strip(), f"authorization: Bearer {principal}")
+                self.assertEqual(json.loads(options["input"])["operation"], operation)
+                return subprocess.CompletedProcess(command, 0, json.dumps(body) + f"\n{status} 2", "")
+
+            write_json_new = demo.write_json_new
+
+            def write_with_signal(path, payload):
+                write_json_new(path, payload)
+                if path == args.request_path:
+                    write_json_new(args.signal_path, {
+                        "schema": "agentuplink.m5-cua-cluster-lease-revocation-signal.v1",
+                        **{key: payload[key] for key in ("run_id", "holder_lease_sha256", "target_sha256")},
+                    })
+
+            with patch.object(demo, "supervised", side_effect=reply), patch.object(
+                demo, "write_json_new", side_effect=write_with_signal
+            ):
+                self.assertEqual(demo.cmd_lease_revocation(args), 0)
+            self.assertIsNone(next(answers, None))
+            return json.loads(args.out.read_text())
+
+    def test_revocation_carries_numeric_wire_lease_ids(self):
+        proof = self.run_fixture()
+        self.assertTrue(proof["distinct_lease"])
+        self.assertTrue(proof["same_target"])
+        self.assertEqual(proof["desktop_action_count"], 0)
+
+    def test_revocation_rejects_non_integer_and_out_of_range_lease_ids(self):
+        for value in ("41", True, 41.0, 0, 2**64):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, "holder did not acquire"):
+                    self.run_fixture(holder_lease=value)
+
+
 class ControllerControls(unittest.TestCase):
     """Exercise the actual consumer and temporary headers with no network."""
 
