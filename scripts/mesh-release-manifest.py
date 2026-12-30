@@ -177,8 +177,10 @@ class RepositoryReader:
         trees = self.tree_ids(commit, tree_paths)
 
         packages = {}
+        package_manifests = {}
         for name, path in package_paths.items():
-            package = toml(committed[f"{path}/Cargo.toml"])["package"]
+            package_manifests[name] = toml(committed[f"{path}/Cargo.toml"])
+            package = package_manifests[name]["package"]
             if package.get("name") != name:
                 raise ValueError(f"package identity does not match {path}")
             publish = package.get("publish")
@@ -210,10 +212,6 @@ class RepositoryReader:
                 raise ValueError(f"protocol patch {name} does not match {path}")
             patches[name] = {"path": path, "version": package["version"], "tree": trees[path]}
 
-        package_manifests = {
-            name: toml(committed[f"{path}/Cargo.toml"])
-            for name, path in package_paths.items()
-        }
         snapshot = {
             "packages": packages,
             "patches": patches,
@@ -303,6 +301,45 @@ def breaking_version_increment(previous, current):
     if new < old:
         raise ValueError("a shared crate version moved backwards")
     return new[0] > old[0] or (old[0] == 0 and new[1] > old[1])
+
+
+def checked_profile_defaults(profiles, package_manifests):
+    """Bind the supported consumer profiles to the committed feature tables."""
+    if (
+        not isinstance(profiles, dict)
+        or not REQUIRED_PROFILE_NAMES.issubset(profiles)
+        or not all(isinstance(profile, dict) for profile in profiles.values())
+    ):
+        raise ValueError("release manifest lacks the required Rust 1.95 consumer profiles")
+
+    default_features = {}
+    for package_name in {spec[0] for spec in REQUIRED_PROFILE_SPECS.values()}:
+        package_manifest = package_manifests[package_name]
+        feature_table = package_manifest.get("features", {})
+        if not isinstance(feature_table, dict):
+            raise ValueError(f"{package_name} has an invalid committed feature table")
+        defaults = feature_table.get("default", [])
+        if not isinstance(defaults, list) or any(not isinstance(item, str) for item in defaults):
+            raise ValueError(f"{package_name} has an invalid committed default feature list")
+        if any(item not in feature_table for item in defaults):
+            raise ValueError(f"{package_name} default features do not name declared features")
+        default_features[package_name] = defaults
+
+    for name, (package_name, explicit_features, uses_defaults) in REQUIRED_PROFILE_SPECS.items():
+        profile = profiles[name]
+        package_manifest = package_manifests[package_name]
+        feature_table = package_manifest.get("features", {})
+        if any(feature not in feature_table for feature in explicit_features):
+            raise ValueError(f"required profile {name} names a feature absent from the candidate manifest")
+        if (
+            profile.get("features") != list(explicit_features)
+            or type(profile.get("default_features")) is not bool
+            or profile["default_features"] is not uses_defaults
+            or profile.get("dependencies") != []
+            or profile.get("target") != "host"
+        ):
+            raise ValueError(f"required profile {name} differs from its Git-source consumer configuration")
+    return default_features
 
 
 def compatibility_profile_mode(name, package):
@@ -463,11 +500,11 @@ def checked_compatibility(
     if expected_breaks:
         if not isinstance(notes, dict):
             raise ValueError("a breaking compatibility change needs migration notes")
-        checked_notes = local_notes(repository, commit, notes.get("path", ""))
+        checked_notes = local_notes(repository, commit, notes.get("path", ""), reader)
         if checked_notes["sha256"] != notes.get("sha256"):
             raise ValueError("compatibility evidence references different migration notes")
     elif notes is not None:
-        checked_notes = local_notes(repository, commit, notes.get("path", ""))
+        checked_notes = local_notes(repository, commit, notes.get("path", ""), reader)
         if checked_notes["sha256"] != notes.get("sha256"):
             raise ValueError("compatibility evidence references different migration notes")
     else:
@@ -530,6 +567,7 @@ def manifest_for(args):
         compatibility_data, args.repository, candidate, previous, root_digest, lock_digest,
         previous_packages, packages, patches, reader,
     )
+    checked_profile_defaults(compatibility["profiles"], candidate_source["package_manifests"])
     samples = checked_benchmark(benchmark_data, candidate)
     return {
         "schema": 1,

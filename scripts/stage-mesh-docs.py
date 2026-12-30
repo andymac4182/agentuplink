@@ -14,7 +14,6 @@ import re
 import shutil
 import subprocess
 import tempfile
-import tomllib
 from urllib.parse import unquote, urlsplit
 
 
@@ -50,7 +49,6 @@ SOURCE_LINKS = (
     ("mesh-cache feature manifest", "crates/mesh-cache/Cargo.toml"),
     ("mesh-transport feature manifest", "crates/mesh-transport/Cargo.toml"),
 )
-REQUIRED_PROFILES = MANIFEST_MODULE.REQUIRED_PROFILE_NAMES
 
 
 class StageError(ValueError):
@@ -87,53 +85,6 @@ def committed_file(repository, commit, path, reader=None):
 def committed_source_identities(repository, commit, reader=None):
     snapshot = MANIFEST_MODULE.source_snapshot(repository, commit, reader)
     return snapshot["packages"], snapshot["patches"], snapshot["manifest"], snapshot["root"]
-
-
-def validate_profiles(repository, candidate, profiles, package_manifests=None, reader=None):
-    if (
-        not isinstance(profiles, dict)
-        or not REQUIRED_PROFILES.issubset(profiles)
-        or not all(isinstance(profile, dict) for profile in profiles.values())
-    ):
-        raise StageError("release manifest lacks the required Rust 1.95 consumer profiles")
-
-    if package_manifests is None:
-        names = {spec[0] for spec in REQUIRED_PROFILE_SPECS.values()}
-        source_reader = reader or MANIFEST_MODULE.RepositoryReader(repository)
-        paths = {name: f"crates/{name}/Cargo.toml" for name in names}
-        committed = source_reader.committed_files(candidate, tuple(paths.values()))
-        package_manifests = {
-            name: tomllib.loads(committed[path].decode("utf-8")) for name, path in paths.items()
-        }
-
-    default_features = {}
-    for package_name in {spec[0] for spec in REQUIRED_PROFILE_SPECS.values()}:
-        package_manifest = package_manifests[package_name]
-        feature_table = package_manifest.get("features", {})
-        if not isinstance(feature_table, dict):
-            raise StageError(f"{package_name} has an invalid committed feature table")
-        defaults = feature_table.get("default", [])
-        if not isinstance(defaults, list) or any(not isinstance(item, str) for item in defaults):
-            raise StageError(f"{package_name} has an invalid committed default feature list")
-        if any(item not in feature_table for item in defaults):
-            raise StageError(f"{package_name} default features do not name declared features")
-        default_features[package_name] = defaults
-
-    for name, (package_name, explicit_features, uses_defaults) in REQUIRED_PROFILE_SPECS.items():
-        profile = profiles[name]
-        package_manifest = package_manifests[package_name]
-        feature_table = package_manifest.get("features", {})
-        if any(feature not in feature_table for feature in explicit_features):
-            raise StageError(f"required profile {name} names a feature absent from the candidate manifest")
-        if (
-            profile.get("features") != list(explicit_features)
-            or type(profile.get("default_features")) is not bool
-            or profile["default_features"] is not uses_defaults
-            or profile.get("dependencies") != []
-            or profile.get("target") != "host"
-        ):
-            raise StageError(f"required profile {name} differs from its Git-source consumer configuration")
-    return default_features
 
 
 def validate_manifest(repository, data, require_current_sources=True, reader=None):
@@ -213,9 +164,7 @@ def validate_manifest(repository, data, require_current_sources=True, reader=Non
         or not str(compatibility.get("toolchain", "")).startswith("rustc 1.95.0")
     ):
         raise StageError("release manifest lacks the required Rust 1.95 consumer profiles")
-    defaults = validate_profiles(
-        repository, candidate, profiles, candidate_source["package_manifests"], reader
-    )
+    defaults = MANIFEST_MODULE.checked_profile_defaults(profiles, candidate_source["package_manifests"])
     benchmark = manifest.get("benchmark")
     if (
         not isinstance(benchmark, dict)

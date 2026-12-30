@@ -52,6 +52,10 @@ class MeshReleaseManifestTests(unittest.TestCase):
             "[patch.crates-io]",
             *[f'{name} = {{ path = "vendor/{name}" }}' for name in patches],
         ]))
+        features = {
+            "mesh-cache": '[features]\ndefault = ["store"]\nstore = []\n',
+            "mesh-transport": '[features]\ndefault = ["http3"]\nhttp2 = []\nhttp3 = []\n',
+        }
         for group, names in [("crates", packages), ("vendor", patches)]:
             for name in names:
                 self.write(self.source, f"{group}/{name}/Cargo.toml", f'''[package]
@@ -59,7 +63,7 @@ name = "{name}"
 version = "0.1.0"
 rust-version = "1.95"
 publish = false
-''')
+''' + features.get(name, ''))
         lock = self.write(self.source, "Cargo.lock", "version = 4\n")
         self.previous = self.commit()
         self.write(self.source, "vendor/quinn-proto/src/lib.rs", "// Patched candidate\n")
@@ -231,6 +235,22 @@ publish = false
         result = self.run_manifest()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("invalid or incomplete compatibility profile mesh-transport-http2-consumer", result.stderr)
+
+    def test_claimed_http2_must_be_declared_in_the_tested_source(self):
+        path = "crates/mesh-transport"
+        cargo = self.source / path / "Cargo.toml"
+        cargo.write_text(cargo.read_text().replace("http2 = []\n", ""), encoding="utf-8")
+        commit = self.commit()
+        candidate = self.report["candidate"]
+        candidate["commit"] = commit
+        candidate["source_sha256"][path] = MANIFEST.source_digest(self.source, commit, path)
+        self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
+        self.benchmark.write_text(json.dumps({
+            "source_commit": commit, "source_clean": True, "variant": "http3",
+        }), encoding="utf-8")
+        result = self.run_manifest(repository=self.source, candidate=commit)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mesh-transport-http2-consumer names a feature absent", result.stderr)
 
     def test_dirty_compatibility_source_and_benchmark_are_rejected(self):
         self.benchmark.write_text(json.dumps({
