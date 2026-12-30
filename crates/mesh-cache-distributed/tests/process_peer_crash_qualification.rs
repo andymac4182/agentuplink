@@ -87,6 +87,12 @@ type TestError = Box<dyn Error + Send + Sync>;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "opt-in process qualification; requires redis-server on PATH"]
 async fn abrupt_peer_process_crash_recovers_bounded_work() {
+    timeout(Duration::from_secs(30), qualify_abrupt_crash())
+        .await
+        .expect("abrupt peer scenario exceeded the overall deadline");
+}
+
+async fn qualify_abrupt_crash() {
     let mut redis = RedisProcess::start_ephemeral().expect("start private loopback Redis");
     let backend = redis_backend(redis.address())
         .await
@@ -182,6 +188,9 @@ async fn abrupt_peer_process_crash_recovers_bounded_work() {
         "a held or partial fill must not be published"
     );
 
+    wait_for_counter(&healthy.successes, before_traffic + 1, CALLER_BUDGET)
+        .await
+        .expect("the independent control must complete a request before the crash");
     let traffic_before_crash = healthy.successes();
     let killed_at = StdInstant::now();
     let (kill_elapsed, old_status) = abandoned
@@ -199,6 +208,19 @@ async fn abrupt_peer_process_crash_recovers_bounded_work() {
         .await
         .expect("pool link must observe the abrupt process exit");
     let detection = killed_at.elapsed();
+    assert_eq!(
+        old_link.usage().streams().available_permits(),
+        pool_limits().max_streams_per_link
+    );
+    // Test actual checkout before changing the route or waiting for the
+    // Redis lease to expire. Inspecting the link flag alone misses stale reuse.
+    let rejected = pool_checkout(&pool, Arc::clone(&route)).await;
+    assert!(
+        matches!(rejected, Err(PoolError::LinkClosed)),
+        "dead link was eligible for checkout"
+    );
+    let removal_from_checkout = killed_at.elapsed();
+    assert!(removal_from_checkout < CALLER_BUDGET);
     assert!(
         matches!(
             partial_result,
@@ -231,6 +253,12 @@ async fn abrupt_peer_process_crash_recovers_bounded_work() {
     .await
     .expect("dead owner and its advertisement must expire");
     let removal = killed_at.elapsed();
+    let healthy_during_expiry = healthy.successes().saturating_sub(traffic_before_crash);
+    // Exclude the one explicit probe after the crash.
+    assert!(
+        healthy_during_expiry > 1,
+        "background control traffic did not advance"
+    );
     assert!(
         backend
             .read_published(&key)
@@ -383,6 +411,19 @@ async fn abrupt_peer_process_crash_recovers_bounded_work() {
         .expect("replacement child must exit and be reaped");
     assert!(replacement_status.success(), "replacement fixture failed");
 
+    for token in [old_holder.token, new_holder.token] {
+        assert!(
+            advertisements
+                .read(&key, token)
+                .await
+                .expect("recheck withdrawn advertisements")
+                .is_none()
+        );
+    }
+    assert_eq!(
+        new_link.usage().streams().available_permits(),
+        pool_limits().max_streams_per_link
+    );
     let cached = cache
         .get(OBJECT_NAME.as_bytes())
         .await
@@ -392,6 +433,15 @@ async fn abrupt_peer_process_crash_recovers_bounded_work() {
     assert_eq!(stage_counts.committed.load(Ordering::SeqCst), 1);
     assert_eq!(stage_counts.discarded.load(Ordering::SeqCst), 1);
 
+    wait_for_counter(
+        &healthy.successes,
+        before_recovery_traffic + 2,
+        CALLER_BUDGET,
+    )
+    .await
+    .expect("the independent control must advance after recovery");
+    let _ = stop_traffic.send(());
+    traffic.await.expect("healthy traffic task must join");
     let traffic_after_recovery = healthy.successes();
     assert!(traffic_before_crash > before_traffic);
     assert!(traffic_after_recovery > before_recovery_traffic);
@@ -416,8 +466,6 @@ async fn abrupt_peer_process_crash_recovers_bounded_work() {
         "replacement listener must release its port"
     );
 
-    let _ = stop_traffic.send(());
-    traffic.await.expect("healthy traffic task must join");
     healthy
         .shutdown()
         .await
@@ -447,7 +495,7 @@ async fn abrupt_peer_process_crash_recovers_bounded_work() {
             "MESH_PROCESS_CRASH_QUALIFICATION ",
             "{{\"old_pid\":{},\"new_pid\":{},\"old_generation\":{},",
             "\"new_generation\":{},\"kill_reap_ms\":{},\"detection_ms\":{},",
-            "\"lease_and_ad_removal_ms\":{},\"replacement_checkout_ms\":{},",
+            "\"checkout_refusal_ms\":{},\"lease_and_ad_removal_ms\":{},\"replacement_checkout_ms\":{},",
             "\"recovery_ms\":{},\"staged_partial_bytes\":{},",
             "\"stages_discarded\":{},\"stages_committed\":{},",
             "\"uncertain_complete_calls\":1,\"caller_origin_calls\":0,",
@@ -463,6 +511,7 @@ async fn abrupt_peer_process_crash_recovers_bounded_work() {
         new_holder.generation,
         kill_elapsed.as_millis(),
         detection.as_millis(),
+        removal_from_checkout.as_millis(),
         removal.as_millis(),
         replacement_checkout.as_millis(),
         recovery.as_millis(),
@@ -672,13 +721,13 @@ async fn wait_for_link_closed(
     link: &ProcessPoolLink,
     budget: Duration,
 ) -> Result<(), &'static str> {
-    timeout(budget, async {
-        while !link.is_closed() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .map_err(|_| "peer pool did not detect remote process closure")
+    timeout(budget, link.cancelled().cancelled())
+        .await
+        .map_err(|_| "peer pool did not detect remote process closure")?;
+    if !link.is_closed() {
+        return Err("peer closed without retiring the link");
+    }
+    Ok(())
 }
 
 struct ProcessPoolAdapter;
