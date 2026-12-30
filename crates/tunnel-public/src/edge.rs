@@ -340,23 +340,24 @@ impl Edge {
     ) -> Response {
         let upgrade = upgrade_protocol(request.headers());
         sanitize(request.headers_mut());
-        let headers = request.headers_mut();
-        if let Ok(address) = HeaderValue::try_from(client.to_canonical().to_string()) {
-            headers.insert("x-forwarded-for", address);
-        }
-        headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
-        // The name that was routed, not what the client wrote beside it: a
-        // service may check what a client signed against this.
+        // Only the routing table and the edge's transport supply metadata.
+        // Keep it separate from request headers for a proxy hop.
         if let Ok(host) = HeaderValue::try_from(public_host) {
-            headers.insert("x-forwarded-host", host.clone());
-            headers.insert(header::HOST, host);
+            let origin = tunnel_http_bridge::ForwardedOrigin {
+                client,
+                host: host.clone(),
+            };
+            request.headers_mut().insert(header::HOST, host);
+            origin.write_headers(request.headers_mut());
+            request.extensions_mut().insert(origin);
         }
-        mark_request(headers, trace_id);
+        mark_request(request.headers_mut(), trace_id);
         if let Some(target) = self.tunnels.http_proxy(tunnel_id).await {
             return self.forward_to_proxy(target, request, upgrade, held).await;
         }
         // From here on it is a byte stream: whoever asked again could be told
         // the proxy, which has no use for the upgrade that is taken here.
+        let headers = request.headers_mut();
         let downstream = match upgrade {
             Some(protocol) => {
                 headers.insert(header::CONNECTION, HeaderValue::from_static("upgrade"));

@@ -38,7 +38,6 @@
 //!   the ingress in the peer RESET record, so the ingress gateway status and
 //!   execution knowledge match the device's authoritative record.
 
-use std::borrow::Cow;
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
@@ -244,42 +243,7 @@ fn strip_public_credentials(
 fn strip_client_claims(headers: &mut http::HeaderMap) {
     let claims: Vec<http::HeaderName> = headers
         .keys()
-        .filter(|name| {
-            let name = name.as_str();
-            name.starts_with("x-forwarded-")
-                || name.starts_with("agent-uplink-")
-                || matches!(
-                    name,
-                    "forwarded"
-                        | "x-real-ip"
-                        | "x-client-ip"
-                        | "true-client-ip"
-                        | "cf-connecting-ip"
-                        | "cf-connecting-ipv6"
-                        | "x-auth-request-user"
-                        | "x-auth-request-email"
-                        | "x-auth-request-groups"
-                        | "x-remote-user"
-                        | "remote-user"
-                        | "remote-groups"
-                        | "x-authenticated-user"
-                        | "x-authenticated-groups"
-                        | "x-auth-user"
-                        | "x-user"
-                        | "x-groups"
-                        | "x-roles"
-                        | "x-proxy-user"
-                        | "x-proxy-groups"
-                        | "x-ms-client-principal"
-                )
-                || name.starts_with("x-auth-request-")
-                || name.starts_with("x-authenticated-")
-                || name.starts_with("x-identity-")
-                || name.starts_with("x-amzn-oidc-")
-                || name.starts_with("x-goog-authenticated-user-")
-                || name.starts_with("x-ms-client-principal-")
-                || name.starts_with("x-ms-token-aad-")
-        })
+        .filter(|name| tunnel_http_forward::validate::is_forwarded_identity_header(name.as_str()))
         .cloned()
         .collect();
     for name in claims {
@@ -589,6 +553,42 @@ pub(crate) fn principal_binding(
 /// Which relay owns the exit. `None` on a relay without peers.
 type ForwardRoute = Option<(Arc<PeerRuntime>, OwnerRoute)>;
 
+/// A trusted in-process host supplies the relay bearer for an addressed
+/// service. Any public Authorization then belongs to the application. It
+/// cannot select a caller policy or supplement that internal bearer.
+fn forward_credentials<'a>(
+    headers: &'a HeaderMap,
+    addressed_bearer: Option<&'a str>,
+) -> Result<CallerCredentials<'a>, CallerAuthError> {
+    let Some(bearer) = addressed_bearer else {
+        return caller_credentials(headers);
+    };
+    for name in [
+        "authorization",
+        tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION,
+    ] {
+        let value = singleton_proxy_header(headers, name)
+            .map_err(|_| CallerAuthError::AmbiguousCredential)?;
+        if value.is_some_and(|value| credential_value(value) == credential_value(bearer)) {
+            return Err(CallerAuthError::AmbiguousCredential);
+        }
+    }
+    if headers.get_all("user-context").iter().nth(1).is_some() {
+        return Err(CallerAuthError::AmbiguousCredential);
+    }
+    Ok(CallerCredentials {
+        authorization: Some(bearer),
+        user_context: None,
+    })
+}
+
+fn credential_value(value: &str) -> &str {
+    let value = value.trim();
+    value
+        .split_once(' ')
+        .map_or(value, |(_, token)| token.trim())
+}
+
 fn request_is_upgrade(headers: &HeaderMap) -> bool {
     headers.contains_key(header::SEC_WEBSOCKET_KEY)
         || headers
@@ -633,17 +633,8 @@ impl WaitingCaller<'_> {
             return Err(CallerAuthError::Expired);
         }
         if !state.caller_auth.policy_for(route).single_use_credentials() {
-            let public = caller_credentials(headers)?;
-            if addressed.is_some() && public.authorization.is_some() {
-                return Err(tunnel_catalog::CallerAuthError::AmbiguousCredential);
-            }
-            let authorization = addressed
-                .map(|addressed| Cow::Owned(format!("Bearer {}", addressed.bearer)))
-                .or_else(|| public.authorization.map(Cow::Borrowed));
-            let credentials = CallerCredentials {
-                authorization: authorization.as_deref(),
-                user_context: public.user_context,
-            };
+            let bearer = addressed.map(|target| format!("Bearer {}", target.bearer));
+            let credentials = forward_credentials(headers, bearer.as_deref())?;
             let extensions = caller_request_extensions(extensions);
             let fresh = state
                 .caller_auth
@@ -818,8 +809,17 @@ async fn forward_once(
     let connects = request.method() == http::Method::CONNECT
         && (addressed.is_some() || request.extensions().get::<connect::Opening>().is_some());
     let headers = request.headers();
-    let caller_route = caller_route_for(&target, headers);
-    let public_credentials = match caller_credentials(headers) {
+    // A selector on an ordinary request chooses its policy even if it
+    // is malformed. An addressed request's service is already fixed.
+    let caller_route = if addressed.is_some() {
+        CallerRoute::HttpForward
+    } else {
+        caller_route_for(&target, headers)
+    };
+    let bearer = addressed
+        .as_ref()
+        .map(|target| format!("Bearer {}", target.bearer));
+    let credentials = match forward_credentials(headers, bearer.as_deref()) {
         Ok(credentials) => credentials,
         Err(error) => {
             return refused_credential(
@@ -831,28 +831,6 @@ async fn forward_once(
                 request.uri(),
             );
         }
-    };
-    if addressed.is_some() && public_credentials.authorization.is_some() {
-        let error = tunnel_catalog::CallerAuthError::AmbiguousCredential;
-        return refused_credential(
-            &error,
-            &exports,
-            &state.caller_auth,
-            caller_route,
-            headers,
-            request.uri(),
-        );
-    }
-    let authorization = addressed
-        .as_ref()
-        .map(|addressed| Cow::Owned(format!("Bearer {}", addressed.bearer)))
-        .or_else(|| public_credentials.authorization.map(Cow::Borrowed));
-    // A group selector chooses a distinct authorization route even when it
-    // is malformed. Target parsing still happens after caller verification,
-    // preserving the public credential challenge order.
-    let credentials = CallerCredentials {
-        authorization: authorization.as_deref(),
-        user_context: public_credentials.user_context,
     };
     let extensions = caller_request_extensions(request.extensions());
     let context = CallerRequestContext {
@@ -993,25 +971,6 @@ async fn forward_known_call(
     };
     let proxy_only = is_http_proxy_only(&exports);
     let headers = request.headers();
-    let public_credentials = match caller_credentials(headers) {
-        Ok(credentials) => credentials,
-        Err(error) => {
-            return refused_credential(
-                &error,
-                &exports,
-                &state.caller_auth,
-                caller_route,
-                headers,
-                request.uri(),
-            );
-        }
-    };
-    let caller_authorization = addressed
-        .as_ref()
-        .map(|addressed| format!("Bearer {}", addressed.bearer));
-    let caller_authorization = caller_authorization
-        .as_deref()
-        .or(public_credentials.authorization);
     // Parse the selector once. Keep malformed-target errors behind the
     // bearer challenge. Only a scoped and verified request can combine the
     // identity and selection reads.
@@ -1024,7 +983,7 @@ async fn forward_known_call(
             .ok()
             .map(|target| (target, Ask::Connect))
     } else if proxy_only {
-        validate_proxy_credentials(headers, caller_authorization)
+        validate_proxy_credentials(headers)
             .ok()
             .and_then(|workload| {
                 parse_http_proxy_target(request.method(), request.version(), request.uri(), headers)

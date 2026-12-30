@@ -92,24 +92,18 @@ pub(super) fn singleton_proxy_header<'a>(
 /// Reject a second copy of the caller's own token, even under another scheme.
 pub(super) fn validate_proxy_credentials(
     headers: &http::HeaderMap,
-    caller_authorization: Option<&str>,
 ) -> Result<bool, HttpProxyTargetError> {
     use tunnel_http_forward::proxy::{WORKLOAD_AUTHORIZATION, valid_workload_authorization};
-    singleton_proxy_header(headers, "authorization")?;
+    let caller = singleton_proxy_header(headers, "authorization")?;
+    let delegated = singleton_proxy_header(headers, "user-context")?;
     let Some(value) = singleton_proxy_header(headers, WORKLOAD_AUTHORIZATION)? else {
         return Ok(false);
     };
-    let caller_token = caller_authorization
-        .and_then(|authorization| {
-            authorization
-                .strip_prefix("Bearer ")
-                .or_else(|| authorization.strip_prefix("bearer "))
-        })
-        .unwrap_or_default();
     if !valid_workload_authorization(value)
-        || value
-            .split_once(' ')
-            .is_some_and(|(_, token)| token == caller_token)
+        || [caller, delegated]
+            .into_iter()
+            .flatten()
+            .any(|proof| credential_value(value) == credential_value(proof))
     {
         return Err(HttpProxyTargetError::MalformedHeader);
     }
@@ -728,6 +722,13 @@ pub(super) fn prepare_forward(
     }
     if export.profile.request.headers.passes_through() {
         strip_client_claims(&mut parts.headers);
+        if addressed
+            && let Some(origin) = parts
+                .extensions
+                .get::<tunnel_http_bridge::ForwardedOrigin>()
+        {
+            origin.write_headers(&mut parts.headers);
+        }
     }
     if is_http_proxy && !addressed {
         strip_proxy_selectors(&mut parts.headers);

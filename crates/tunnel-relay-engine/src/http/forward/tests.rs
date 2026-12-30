@@ -1870,6 +1870,15 @@ fn proxy_credentials_are_distinct_singletons() {
         headers.insert(WORKLOAD_AUTHORIZATION, invalid.parse().unwrap());
         assert!(validate_proxy_credentials(&headers).is_err());
     }
+    headers.insert("user-context", "delegation.test".parse().unwrap());
+    headers.insert(
+        WORKLOAD_AUTHORIZATION,
+        "Basic delegation.test".parse().unwrap(),
+    );
+    assert!(validate_proxy_credentials(&headers).is_err());
+    headers.insert("authorization", "bEaReR   caller.test".parse().unwrap());
+    headers.insert(WORKLOAD_AUTHORIZATION, "Basic caller.test".parse().unwrap());
+    assert!(validate_proxy_credentials(&headers).is_err());
     let workload = http::HeaderValue::from_static("Bearer workload.test");
     headers.insert(WORKLOAD_AUTHORIZATION, workload.clone());
     assert_eq!(validate_proxy_credentials(&headers), Ok(true));
@@ -1881,6 +1890,21 @@ fn proxy_credentials_are_distinct_singletons() {
     strip_public_credentials(&mut headers, &tunnel_http_forward::HeaderPolicy::new());
     assert!(has_http_proxy_headers(&headers));
     assert!(headers.get("authorization").is_none());
+}
+
+#[test]
+fn addressed_proofs_and_service_authorization_are_independent() {
+    let mut headers = HeaderMap::new();
+    headers.insert("authorization", "DPoP application".parse().unwrap());
+    headers.insert("user-context", "untrusted".parse().unwrap());
+    let proof = forward_credentials(&headers, Some("Bearer host")).unwrap();
+    assert_eq!(proof.authorization, Some("Bearer host"));
+    assert!(proof.user_context.is_none());
+    assert_eq!(headers["authorization"], "DPoP application");
+    headers.insert("authorization", "Basic host".parse().unwrap());
+    assert!(forward_credentials(&headers, Some("Bearer host")).is_err());
+    headers.append("authorization", "Bearer other".parse().unwrap());
+    assert!(forward_credentials(&headers, Some("Bearer host")).is_err());
 }
 
 #[test]
@@ -1931,7 +1955,21 @@ fn proxy_identity_assertions_are_removed_but_workload_authorization_is_preserved
         http::HeaderValue::from_static("Bearer app"),
     );
 
+    let private = [
+        "client-cert",
+        "client-cert-chain",
+        "user-context",
+        "agent-uplink-actor",
+        "x-agent-uplink-gateway-credential",
+    ];
+    for name in private {
+        headers.append(name, http::HeaderValue::from_static("first"));
+        headers.append(name, http::HeaderValue::from_static("second"));
+    }
     strip_client_claims(&mut headers);
+    for name in private {
+        assert!(!headers.contains_key(name), "{name}");
+    }
     assert!(!headers.contains_key("x-auth-request-user"));
     assert!(!headers.contains_key("x-amzn-oidc-data"));
     assert!(!headers.contains_key("x-ms-client-principal"));
