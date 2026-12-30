@@ -2529,15 +2529,19 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     datagrams.set_blocked(Direction::IngressToOwner, false);
     timeout(PATIENCE, async {
         while in_use(&client).await != PeerCarrier::Http3 {
-            assert_eq!(exchange(&client, wire.address, "/echo", b"x").await?, b"x");
+            // Checkout drives the probe. A new POST on that handle could
+            // race its retirement. Keep sending on the admitted stream.
+            drop(client.connect(destination.clone()).await?);
+            echoes(&mut first, b"x").await?;
             sleep(Duration::from_millis(10)).await;
         }
-        Ok::<_, PeerTransportError>(())
+        TestResult::Ok(())
     })
     .await??;
-    let mut second = client.open(destination, post("/echo")).await?;
+    let mut second = client.open(destination, post("/count")).await?;
     timeout(PATIENCE, second.recv_response()).await??;
     echoes(&mut second, b"over HTTP/3").await?;
+    assert_eq!(server.counted.load(Ordering::SeqCst), 1);
     echoes(&mut first, b"still over HTTP/2").await?;
     // Longer than a drain may take after a key change.
     sleep(Duration::from_secs(1)).await;
@@ -2923,6 +2927,9 @@ async fn asymmetric_tcp_directions_hold_independently_and_heal() -> TestResult {
 /// A preferred replacement retires retained handles while admitted streams drain.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_preferred_replacement_drains_admitted_streams_and_refuses_fresh_opens() -> TestResult {
+    use mesh_transport::admission::AdmissionResource;
+    use tunnel_transport::{PeerOpenProgress, PeerTransportOpenStage};
+
     let pki = Pki::new();
     let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
     for (most, returns) in [(1, false), (2, false), (3, true), (16, true)] {
@@ -2944,20 +2951,72 @@ async fn a_preferred_replacement_drains_admitted_streams_and_refuses_fresh_opens
         let mut admitted = held.open(post("/echo")).await?;
         timeout(PATIENCE, admitted.recv_response()).await??;
 
+        // In the largest pool a second open wins its local permit before
+        // replacement but has to wait for shared stream capacity.
+        let budget = client
+            .admission_directory()
+            .budget_for(wire.address.to_string())?;
+        let waiting = held.open(post("/count"));
+        tokio::pin!(waiting);
+        let occupied = if most == 16 {
+            let active = budget.usage().peer.active_streams;
+            assert_eq!(active.used, 1);
+            let reservation = budget.try_reserve(
+                AdmissionResource::ActiveStreams,
+                active.maximum - active.used,
+            )?;
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            assert_eq!(
+                budget.usage().peer.active_streams.limit_hits,
+                active.limit_hits + 1
+            );
+            Some(reservation)
+        } else {
+            None
+        };
         let _datagrams = Datagrams::on(wire.address, server.udp).await?;
         let until = Instant::now() + Duration::from_secs(if returns { 5 } else { 1 });
         while in_use(&client).await != PeerCarrier::Http3 && Instant::now() < until {
-            assert_eq!(exchange(&client, wire.address, "/echo", b"x").await?, b"x");
+            if returns {
+                drop(client.connect(destination.clone()).await?);
+                echoes(&mut admitted, b"x").await?;
+            } else {
+                assert_eq!(exchange(&client, wire.address, "/echo", b"x").await?, b"x");
+            }
             sleep(Duration::from_millis(5)).await;
         }
         let used = in_use(&client).await;
         assert_eq!(used == PeerCarrier::Http3, returns, "{most}: {used}");
 
         if returns {
+            let progress = PeerOpenProgress::new();
             assert!(matches!(
-                held.open(post("/echo")).await,
+                held.open_with_progress(post("/count"), &progress).await,
                 Err(PeerTransportError::GoAway)
             ));
+            assert_eq!(
+                progress.stage(),
+                PeerTransportOpenStage::StreamPermitCheckout
+            );
+            assert_eq!(server.counted.load(Ordering::SeqCst), 0);
+            if let Some(occupied) = occupied {
+                // Pool retirement cannot reclaim an admitted open. Only
+                // shared credit lets that exact POST reach the old link.
+                assert!(futures_util::poll!(&mut waiting).is_pending());
+                drop(occupied);
+                let mut draining = timeout(PATIENCE, waiting).await??;
+                timeout(PATIENCE, draining.recv_response()).await??;
+                echoes(&mut draining, b"draining").await?;
+                assert_eq!(server.counted.load(Ordering::SeqCst), 1);
+            }
+            assert_eq!(
+                exchange(&client, wire.address, "/count", b"fresh").await?,
+                b"fresh"
+            );
+            assert_eq!(
+                server.counted.load(Ordering::SeqCst),
+                if most == 16 { 2 } else { 1 }
+            );
         }
         echoes(&mut admitted, b"still over HTTP/2").await?;
         if returns {
