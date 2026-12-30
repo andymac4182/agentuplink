@@ -78,8 +78,9 @@ Cluster ownership is part of the first usable core. Both device sockets route to
 
 The relay setting `idle_data_park_seconds` is `0` by default. A positive
 value selects `idle-data-park-v1` only for an exit that advertised that
-feature in `HELLO`. An older exit keeps two sockets. While the data socket
-is attached, scheduled 300-second rotation is unchanged.
+feature in `HELLO`. An older exit keeps two sockets. Each successfully attached wake socket starts a fresh
+300-second rotation interval. Time parked does not age a new carrier.
+Issuing a wake ticket or failing an attachment does not reset the timer.
 
 When `idle_data_park_seconds > 0` and an M2 `HELLO` advertises both
 `idle-data-park-v1` and `idle-data-park-lazy-v1`, `WELCOME` lists both
