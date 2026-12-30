@@ -430,9 +430,12 @@ async fn the_drain_set_is_bounded_and_a_full_set_keeps_the_predecessor_serving()
     let (release_tx, release) = watch::channel(false);
     let mut servers = Vec::new();
     for index in 0..=MAX_ROTATION_DRAINING_CONNECTIONS {
-        let leaf = pki.peer(&format!("relay-owner-{index}"));
+        let owner = format!("relay-owner-{index}");
+        let leaf = pki.peer(&owner);
         let identity = RotatingPeerIdentity::new(pki.staged(&leaf));
-        let server = Server::start(&pki, &identity, &[first.spki, second.spki], release.clone());
+        let mut server = Server::start(&pki, &identity, &[first.spki, second.spki], release.clone());
+        // These owners share a TLS name but have independent admission budgets.
+        server.destination = server.destination.with_peer_id(owner);
         servers.push((server, leaf.spki));
     }
     let local = RotatingPeerIdentity::new(pki.staged(&first));
