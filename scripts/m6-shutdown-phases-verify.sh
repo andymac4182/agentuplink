@@ -4,7 +4,7 @@
 #
 #   TEST_REDIS_URL=redis://127.0.0.1:63790/ scripts/m6-shutdown-phases-verify.sh
 #
-# 1. Builds the ordinary relay and a separate m606-shutdown-client using
+# 1. Builds a separate m606-shutdown-client using
 #    the exit node CLI entry point with test-hooks. Cargo reports the exact
 #    binary path, including any configured target triple. The instrumented
 #    client never replaces the ordinary tunnel-exit-node executable.
@@ -32,8 +32,9 @@ export TEST_REDIS_URL
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/m6-shutdown-phases-verify.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
-echo "m6-shutdown-phases-verify: build tunnel-relay" >&2
-cargo build --locked -p tunnel-relay --bins
+# The integration test already builds the relay and obtains its path from
+# CARGO_BIN_EXE_tunnel-relay. Do not let a stale override select another one.
+unset TUNNEL_RELAY_BIN
 echo "m6-shutdown-phases-verify: build separate rotation test client" >&2
 TUNNEL_EXIT_NODE_BIN=$(python3 -I -B "$(dirname -- "$0")/build-test-harness.py" --shutdown-client)
 export TUNNEL_EXIT_NODE_BIN
