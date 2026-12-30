@@ -810,8 +810,11 @@ async fn every_carrier_charges_owned_data_once_and_returns_credit() -> TestResul
                 let (mut send, mut recv) = link.open(post("/owned")).await?.split();
                 send.send_chunked(&payload).await?;
                 send.finish().await?;
-                assert_eq!(link.body_bytes_charged(), 0, "{carrier}");
+                // HTTP/2 can still hold DATA after accepting END_STREAM.
+                // /owned reads the entire body before sending this head.
+                assert!(link.body_bytes_charged() <= SIZE, "{carrier}");
                 assert_eq!(recv.recv_response().await?.status(), StatusCode::OK);
+                assert_eq!(link.body_bytes_charged(), 0, "{carrier}");
                 let deadline = Instant::now() + PATIENCE;
                 let mut held = Vec::new();
                 let mut total = 0;

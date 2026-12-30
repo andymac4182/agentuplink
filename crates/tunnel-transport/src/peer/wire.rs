@@ -74,6 +74,9 @@ pub(super) fn map_shared_h2_error(error: shared_h2::Error) -> PeerTransportError
         shared_h2::Error::ChunkTooLarge { observed, maximum } => {
             PeerTransportError::ChunkTooLarge { observed, maximum }
         }
+        shared_h2::Error::BodyTooLarge { observed, maximum } => {
+            PeerTransportError::BodyTooLarge { observed, maximum }
+        }
         shared_h2::Error::InvalidLimits => PeerTransportError::InvalidLimits,
         shared_h2::Error::Transport(reason) => PeerTransportError::H3(reason),
     }
@@ -176,23 +179,6 @@ pub(super) trait BodySender {
     }
 }
 
-// H2 may retain split DATA after send_data returns. Let the last owner
-// release the reservation, even if a later frame times out.
-fn charge_h2(
-    budget: &Arc<BodyBudget>,
-    chunk: Bytes,
-    reset: impl FnOnce(),
-) -> Result<Bytes, PeerTransportError> {
-    budget
-        .reserve_bytes(chunk)
-        .inspect_err(|error| {
-            if matches!(error, LimitExceeded::Chunk { .. }) {
-                reset();
-            }
-        })
-        .map_err(Into::into)
-}
-
 impl BodySender for ClientTx {
     async fn send_chunk_until(
         &mut self,
@@ -210,13 +196,10 @@ impl BodySender for ClientTx {
             )
             .await
             .map_err(client_body_error),
-            Self::H2(stream) => {
-                let bytes = charge_h2(budget, chunk, || stream.cancel())?;
-                stream
-                    .send_chunk_until(bytes, deadline)
-                    .await
-                    .map_err(map_shared_h2_error)
-            }
+            Self::H2(stream) => stream
+                .send_budgeted_chunk_until(chunk, deadline, budget)
+                .await
+                .map_err(map_shared_h2_error),
         }
     }
 }
@@ -325,14 +308,11 @@ impl BodySender for ServerTx {
             )
             .await
             .map_err(server_body_error),
-            Self::H2(stream) => {
-                let bytes = charge_h2(budget, chunk, || stream.cancel())?;
-                stream
-                    .send_chunk_until(bytes, deadline)
-                    .await
-                    .map_err(map_shared_h2_error)
-                    .map_err(server_h2_error)
-            }
+            Self::H2(stream) => stream
+                .send_budgeted_chunk_until(chunk, deadline, budget)
+                .await
+                .map_err(map_shared_h2_error)
+                .map_err(server_h2_error),
         }
     }
 }
