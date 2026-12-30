@@ -550,7 +550,7 @@ class CaseIsolation(unittest.TestCase):
             run.assert_not_called()
 
     def test_doctest_names_and_listing_totals(self):
-        name = "crates/redis-twin/src/lib.rs - (line 11)"
+        name = "src/lib.rs - (line 11)"
         listing = name + ": test\n\n1 test, 0 benchmarks\n"
         with patch.object(audit, "checked_command", return_value=listing):
             self.assertEqual(audit.listed(["docs"]), {name})
@@ -559,8 +559,23 @@ class CaseIsolation(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 audit.listed(["docs"])
 
+    def test_merged_rustdoc_timing_is_only_valid_at_the_end_of_doc_listings(self):
+        names = "src/lib.rs - (line 17): test\nsrc/lib.rs - (line 33): test\n"
+        timing = "all doctests ran in 0.40s; merged doctests compilation took 0.39s\n"
+        with patch.object(audit, "checked_command", return_value=names + timing):
+            self.assertEqual(audit.listed(["cargo", "test", "--doc"]),
+                             {"src/lib.rs - (line 17)", "src/lib.rs - (line 33)"})
+            with self.assertRaisesRegex(ValueError, "ambiguous libtest listing"):
+                audit.listed(["cargo", "test", "--lib"])
+        for listing in (timing + names, names + timing * 2, names + timing + "unexpected\n",
+                        names + timing.replace("0.39s", "unknown"), names + "3 tests, 0 benchmarks\n" + timing):
+            with self.subTest(listing=listing), \
+                    patch.object(audit, "checked_command", return_value=listing), \
+                    self.assertRaises(ValueError):
+                audit.listed(["cargo", "test", "--doc"])
+
     def test_twin_doctests_use_unique_filters_and_keep_full_names(self):
-        names = [f"crates/redis-twin/src/lib.rs - (line {n})" for n in (11, 27)]
+        names = [f"src/lib.rs - (line {n})" for n in (11, 27)]
 
         def rustdoc(command, **kwargs):
             if "--list" in command:
@@ -583,17 +598,28 @@ class CaseIsolation(unittest.TestCase):
                                       for token in ("11)", "27)")]])
 
     def test_twin_doctests_reject_ambiguous_inventory_before_dispatch(self):
-        for entries in [(), ("11",), ("11", "27", "33"), ("11", "111"), ("11", "11"), ("11", "x")]:
-            listing = "".join(f"file-{i}.rs - (line {n}): test\n" for i, n in enumerate(entries))
+        for entries in [(), ("11",), ("11", "27", "33"), ("11", "111"), ("11", "x"), ("11", "0")]:
+            listing = "".join(f"src/lib.rs - (line {n}): test\n" for n in entries)
             with self.subTest(entries=entries), \
                     patch.object(audit, "checked_command", side_effect=[listing]) as run, \
                     self.assertRaisesRegex(ValueError, "doctest"):
                 trial.twin_doctests()
             run.assert_called_once()
 
+    def test_twin_doctests_require_standalone_source_and_distinct_names(self):
+        for second, message in [("src/lib.rs - (line 11)", "ambiguous libtest listing"),
+                                ("other.rs - (line 27)", "doctest"),
+                                ("crates/redis-twin/src/lib.rs - (line 27)", "doctest")]:
+            listing = f"src/lib.rs - (line 11): test\n{second}: test\n"
+            with self.subTest(second=second), \
+                    patch.object(audit, "checked_command", side_effect=[listing]) as run, \
+                    self.assertRaisesRegex(ValueError, message):
+                trial.twin_doctests()
+            run.assert_called_once()
+
     def test_doctest_filter_never_relaxes_result_or_cleanup_checks(self):
-        a, b = ("crates/redis-twin/src/lib.rs - (line 11)",
-                "crates/redis-twin/src/lib.rs - (line 27)")
+        a, b = ("src/lib.rs - (line 11)",
+                "src/lib.rs - (line 27)")
         listing = f"{a}: test\n{b}: test\n"
         for output in ["test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out;\n",
                        self.ok("11)"), self.ok("other.rs - (line 11)"), self.ok(b),

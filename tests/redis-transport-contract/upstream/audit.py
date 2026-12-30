@@ -346,6 +346,12 @@ def test_output(command, *args, **kwargs):
 def listed(command, *flags):
     output = test_output(command, "--list", "--format=terse", *flags, timeout=30, echo=False)
     lines = [line for line in output.splitlines() if line]
+    # Rustdoc 1.100.1 appends one timing line for merged examples.
+    # Accept only that footer, and only for doctest listings.
+    if (lines and not isinstance(command, Executable) and "--doc" in command
+            and re.fullmatch(r"all doctests ran in [0-9]+\.[0-9]+s; "
+                             r"merged doctests compilation took [0-9]+\.[0-9]+s", lines[-1])):
+        lines.pop()
     if lines and (summary := re.fullmatch(r"(\d+) tests?, 0 benchmarks", lines[-1])):
         lines.pop()
         require(len(lines) == int(summary[1]), "incomplete libtest listing")

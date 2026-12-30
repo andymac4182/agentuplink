@@ -403,7 +403,9 @@ fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" doctests
 ```
 
 Rust 1.100.1 can select zero doctests with a spaced name and `--exact`.
-The runner derives a whitespace-free line suffix from each listing,
+The standalone Twin manifest lists examples relative to its own
+`src/lib.rs`. The runner accepts the final merged-doctest timing line
+only for a `--doc` listing. It derives a whitespace-free line suffix,
 requires it to match only that example and checks the full reported
 name. Expect two separate one-pass summaries. Stop on any mismatch.
 The [offline stage](#offline-fixture-checks) includes this check.

@@ -92,7 +92,7 @@ def twin_doctests():
     # both line suffixes against the complete listing before running either.
     filters = {}
     for name in sorted(examples):
-        match = re.fullmatch(r"crates/redis-twin/src/lib\.rs - \(line ([1-9][0-9]*)\)", name)
+        match = re.fullmatch(r"src/lib\.rs - \(line ([1-9][0-9]*)\)", name)
         require(match and sum(match[1] in other for other in examples) == 1,
                 f"missing or ambiguous Twin doctest filter for {name}")
         filters[name] = f"{match[1]})"

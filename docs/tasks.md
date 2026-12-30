@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-31T02:55:32+10:00
+Last updated: 2026-12-31T02:56:14+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6970,3 +6970,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-31T02:39:13+10:00 | CRATE-22 | new scope | Require Lean and Kani suites for standalone packages alongside the root workspace. The [inventory](../formal/workspace/README.md) now discovers 54 workspace members and [nine standalone packages](../formal/standalone/README.md). Twelve discovery controls and four report tests passed. Rerun all solvers on the assembled source, the separate catalog suite and the affected package tests. |
 | 2026-12-31T02:39:13+10:00 | REDIS-RS-10 | new scope | Run the two-client contract and source audits with an independently locked Redis Twin fixture. The [combined Linux procedure](testing.md#redis-contract-fixture-review) selects the standalone Twin manifest explicitly. The old root package selection no longer identifies a build target. All 44 Python fixture and inventory tests passed. Verify actual executables, doctests, ignored selections, repeated faults and both source pins. |
 | 2026-12-31T02:55:32+10:00 | M5-C37 | new scope and first verification | A fresh Cargo home could not resolve atomic-waker from the checked archive. Four isolated Linux resolutions on the same lock failed twice without the public registry descriptor and passed twice with it, independent of extraction timestamps. The generated descriptor also worked in the cold offline Rust 1.100.1 doctest build. The six Python checks include host config exclusion, local packages and checksum failures. |
+| 2026-12-31T02:56:14+10:00 | REDIS-RS-10 | fresh Linux runner corrected, two-client run pending | Rustdoc 1.100.1 on the independent Twin manifest reported src/lib.rs relative to its own workspace and emitted a final timing line for merged doctests. Three fixture failures reproduced the old path and listing assumptions. All 46 Python tests passed after correcting the selector, checking the precise timing footer on doc listings only and retaining the full-name and per-case checks. Repeat the two-client run on this source. |
