@@ -308,6 +308,7 @@ impl Cause {
             | ClientError::RetryAfter { .. } => Self::TransportError,
             ClientError::OwnerBusy => Self::OwnerBusy,
             ClientError::TlsRefused(_) => Self::CredentialError,
+            ClientError::GatewayCredentialDenied => Self::CredentialError,
             ClientError::RelayUntrusted(_) => Self::RelayUntrusted,
             ClientError::TlsVersionUnsupported => Self::TlsVersionUnsupported,
             ClientError::HandshakeTimeout => Self::DeadlineExceeded,
@@ -1756,6 +1757,7 @@ async fn run_one_session<S: StopSource, O: Observer>(
     let options = ConnectOptions {
         config: config.clone(),
         cancellation: cancellation.clone(),
+        gateway_credential_provider: None,
     };
     let hello_sent = AtomicBool::new(false);
     let connect = crate::connect_and_note_hello(options, handlers, &hello_sent);

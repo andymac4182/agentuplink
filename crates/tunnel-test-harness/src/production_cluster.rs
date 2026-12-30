@@ -2969,6 +2969,7 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
+                gateway_credential_provider: None,
             }),
         )
         .await
@@ -3091,6 +3092,7 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile_b.config.clone(),
                 cancellation: CancellationToken::new(),
+                gateway_credential_provider: None,
             }),
         )
         .await
@@ -4232,6 +4234,7 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
+                gateway_credential_provider: None,
             }),
         )
         .await
@@ -4447,6 +4450,7 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: profile.config.clone(),
                 cancellation: CancellationToken::new(),
+                gateway_credential_provider: None,
             }),
         )
         .await
@@ -5052,6 +5056,7 @@ impl ProductionCluster {
             tunnel_exit_node::connect(ConnectOptions {
                 config: probe.recovery_config.clone(),
                 cancellation: CancellationToken::new(),
+                gateway_credential_provider: None,
             }),
         )
         .await

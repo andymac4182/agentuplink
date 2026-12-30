@@ -159,6 +159,35 @@ Each side waits 10 s for the other's half. Messages are UTF-8 JSON text of at mo
 
 What the transcript rules out: replay on another socket (the nonce), on the other socket role, against another deployment (the hostname), across a protocol major, and a data proof reused with another ticket. **Known limit:** the proof is not bound to the TLS channel between the device and the terminator. A party that can read the plaintext behind the terminator can observe a session but could do that under any TLS-terminating design; it cannot mint a proof, because every proof needs a fresh signature over a relay-chosen nonce.
 
+### Gateway credential layer
+
+An exit may separately add one short-lived gateway credential to the HTTPS
+upgrade request in `X-Agent-Uplink-Gateway-Credential`. This is an opt-in
+client feature for a trusted TLS-terminating gateway; it is not a relay
+credential, device identity, or data attachment ticket. The gateway validates
+the value and removes this header before forwarding the upgrade to the relay.
+It must not forward the header to a local export or another origin.
+
+The exit obtains a fresh value for every control and data handshake, including
+data rotation, retained recovery and reconnect. It sends the value only to the
+exact configured WSS origin and control/data paths, with no query or fragment.
+A callback receives that origin, path and socket role; the CLI file source
+rereads an owner-only file for every request. The value must remain valid
+through the existing bounded handshake deadline. No provider or gateway
+failure falls back to an anonymous upgrade. Provider cancellation drops the
+pending future. A gateway-generated `401` or `403` is terminal credential
+denial only with
+`X-Agent-Uplink-Gateway-Credential-Denial: rejected`; the marker distinguishes
+gateway authentication from a relay refusal of the device identity. A failed
+data candidate leaves the current carrier to the existing rotation-abort path.
+
+This layer does not alter the proof rule above: each device socket still
+presents its mTLS certificate at TLS or proves the same device key in
+protocol. A data socket still carries its relay attachment ticket in
+`Authorization: Bearer`; the gateway value uses its separate fixed header.
+The public broker contract and CLI/API setup are in
+[gateway-credentials.md](gateway-credentials.md).
+
 ## Control messages
 
 Control messages use bounded UTF-8 JSON WebSocket messages for initial inspectability. Every message has `type`, a unique `message_id`, and, after bootstrap, `session_id` and `epoch`. Request/reply pairs use `reply_to`. Unknown required fields or unsupported message kinds yield a structured protocol error; optional extension fields can be ignored only as negotiated by version policy.

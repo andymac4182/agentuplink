@@ -21,10 +21,14 @@
 //! MASQUE is a separate, opt-in carrier. It always uses device mTLS and a
 //! direct UDP path; key proof and HTTP proxies are rejected by configuration.
 
-use std::sync::{Arc, OnceLock};
+use std::{
+    sync::{Arc, OnceLock},
+    time::SystemTime,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use rustls::pki_types::CertificateDer;
+use tokio::time::{Instant, timeout_at};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -46,6 +50,10 @@ use url::Url;
 use crate::{
     CONTROL_SUBPROTOCOL, ClientError, ClientWebSocket, DATA_SUBPROTOCOL, PROTOCOL_MAJOR,
     config::{ConnectionTransport, DeviceAuth, SessionConfig, SessionConfigError},
+    gateway_credential::{
+        GatewayCredential, GatewayCredentialError, GatewayCredentialProvider,
+        GatewayHandshakeRequest, GatewaySocketRole,
+    },
     sanitize_error,
 };
 
@@ -85,6 +93,8 @@ pub struct DeviceTransport {
     pub(crate) follow_network: bool,
     /// Wraps each TCP socket to the relay, whichever carrier runs on it.
     pub(crate) tcp_start: TcpStart,
+    gateway_credential_provider: Option<Arc<dyn GatewayCredentialProvider>>,
+    gateway_credential_scope: Option<GatewayCredentialScope>,
     #[cfg(feature = "masque")]
     pub(crate) masque_windows: tunnel_masque::WindowProfile,
     #[cfg(feature = "masque")]
@@ -98,6 +108,10 @@ impl std::fmt::Debug for DeviceTransport {
             .field("transport", &self.transport)
             .field("has_key_proof", &self.key_proof.is_some())
             .field("has_proxy", &self.proxy.is_some())
+            .field(
+                "has_gateway_credential_provider",
+                &self.gateway_credential_provider.is_some(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -110,6 +124,46 @@ struct KeyProofIdentity {
     /// The device key, loaded once: neither its PEM nor its DER is kept
     /// here or re-parsed for a proof.
     signer: tunnel_identity::KeyProofSigner,
+}
+
+#[derive(Clone)]
+struct GatewayCredentialScope {
+    origin: String,
+    control_path: String,
+    data_path: String,
+}
+
+impl GatewayCredentialScope {
+    fn request(
+        &self,
+        url: &Url,
+        base_subprotocol: &str,
+    ) -> Result<GatewayHandshakeRequest, ClientError> {
+        if url.origin().ascii_serialization() != self.origin
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return Err(ClientError::Invalid(
+                "gateway credential target is outside its configured origin",
+            ));
+        }
+        let (path, role) = match (base_subprotocol, url.path()) {
+            (CONTROL_SUBPROTOCOL, path) if path == self.control_path => {
+                (path, GatewaySocketRole::Control)
+            }
+            (DATA_SUBPROTOCOL, path) if path == self.data_path => (path, GatewaySocketRole::Data),
+            _ => {
+                return Err(ClientError::Invalid(
+                    "gateway credential target is outside its configured device paths",
+                ));
+            }
+        };
+        Ok(GatewayHandshakeRequest::new(
+            self.origin.clone(),
+            path.to_owned(),
+            role,
+        ))
+    }
 }
 
 /// The mTLS profile over a direct connection.
@@ -129,6 +183,8 @@ impl From<Arc<rustls::ClientConfig>> for DeviceTransport {
             #[cfg(feature = "masque")]
             follow_network: false,
             tcp_start: TcpStart::default(),
+            gateway_credential_provider: None,
+            gateway_credential_scope: None,
         }
     }
 }
@@ -181,6 +237,8 @@ impl DeviceTransport {
                 #[cfg(feature = "masque")]
                 follow_network: config.connection.follow_network,
                 tcp_start: config.connection.tcp_start(),
+                gateway_credential_provider: None,
+                gateway_credential_scope: None,
             }),
             DeviceAuth::KeyProof => {
                 let material = key_proof.ok_or(ClientError::Invalid(
@@ -222,9 +280,89 @@ impl DeviceTransport {
                     #[cfg(feature = "masque")]
                     follow_network: config.connection.follow_network,
                     tcp_start: config.connection.tcp_start(),
+                    gateway_credential_provider: None,
+                    gateway_credential_scope: None,
                 })
             }
         }
+    }
+
+    /// Add an opt-in source used for each control, data, wake and replacement
+    /// WebSocket handshake. The source is bound to this configuration's exact
+    /// WSS origin and derived `/control` and `/data` paths.
+    pub fn with_gateway_credential_provider(
+        mut self,
+        config: &SessionConfig,
+        provider: Arc<dyn GatewayCredentialProvider>,
+    ) -> Result<Self, ClientError> {
+        if self.transport != ConnectionTransport::WebSocket {
+            return Err(ClientError::Config(SessionConfigError::Invalid(
+                "gateway credentials require WebSocket transport",
+            )));
+        }
+        let control = Url::parse(&config.relay_url)
+            .map_err(|_| ClientError::Invalid("relay_url is not a valid URL"))?;
+        let data = crate::data_url_for(&control);
+        self.gateway_credential_scope = Some(GatewayCredentialScope {
+            origin: control.origin().ascii_serialization(),
+            control_path: control.path().to_owned(),
+            data_path: data.path().to_owned(),
+        });
+        self.gateway_credential_provider = Some(provider);
+        Ok(self)
+    }
+
+    pub(crate) fn has_gateway_credential_provider(&self) -> bool {
+        self.gateway_credential_provider.is_some()
+    }
+
+    pub(crate) async fn gateway_credential(
+        &self,
+        url: &Url,
+        base_subprotocol: &str,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<GatewayCredential>, ClientError> {
+        let Some(provider) = &self.gateway_credential_provider else {
+            return Ok(None);
+        };
+        let scope = self
+            .gateway_credential_scope
+            .as_ref()
+            .ok_or(ClientError::Invalid(
+                "gateway credential provider has no configured scope",
+            ))?;
+        let request = scope.request(url, base_subprotocol)?;
+        let issued = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(ClientError::Cancelled),
+            result = timeout_at(deadline, provider.issue(request)) => {
+                result.map_err(|_| ClientError::HandshakeTimeout)?
+            }
+        };
+        let credential = issued.map_err(|error| match error {
+            GatewayCredentialError::Unavailable => ClientError::Transport {
+                scope: "gateway credential source",
+                detail: "provider unavailable".to_owned(),
+            },
+            GatewayCredentialError::Invalid => {
+                ClientError::Invalid("gateway credential provider returned an invalid value")
+            }
+        })?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let valid_through =
+            SystemTime::now()
+                .checked_add(remaining)
+                .ok_or(ClientError::Invalid(
+                    "gateway credential expiry is out of range",
+                ))?;
+        if !credential.is_valid_through(valid_through) {
+            return Err(ClientError::Transport {
+                scope: "gateway credential source",
+                detail: "provider returned an expired credential".to_owned(),
+            });
+        }
+        Ok(Some(credential))
     }
 
     pub(crate) fn tls(&self) -> Arc<rustls::ClientConfig> {
@@ -416,6 +554,68 @@ impl DeviceTransport {
             result = tokio::time::timeout(DEVICE_PROOF_TIMEOUT * 2, exchange) => {
                 result.map_err(|_| ClientError::HandshakeTimeout)?
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod gateway_credential_scope_tests {
+    use super::*;
+
+    #[test]
+    fn credential_scope_accepts_only_exact_configured_wss_origin_and_paths() {
+        let scope = GatewayCredentialScope {
+            origin: "wss://relay.example.test:8443".to_owned(),
+            control_path: "/tenant/tunnel/control".to_owned(),
+            data_path: "/tenant/tunnel/data".to_owned(),
+        };
+        let control = Url::parse("wss://relay.example.test:8443/tenant/tunnel/control")
+            .expect("configured control URL");
+        let data = Url::parse("wss://relay.example.test:8443/tenant/tunnel/data")
+            .expect("configured data URL");
+        assert_eq!(
+            scope
+                .request(&control, CONTROL_SUBPROTOCOL)
+                .expect("control scope")
+                .role(),
+            GatewaySocketRole::Control
+        );
+        assert_eq!(
+            scope
+                .request(&data, DATA_SUBPROTOCOL)
+                .expect("data scope")
+                .role(),
+            GatewaySocketRole::Data
+        );
+
+        for (url, subprotocol) in [
+            (
+                "wss://other.example.test:8443/tenant/tunnel/control",
+                CONTROL_SUBPROTOCOL,
+            ),
+            (
+                "wss://relay.example.test/tenant/tunnel/control",
+                CONTROL_SUBPROTOCOL,
+            ),
+            (
+                "wss://relay.example.test:8443/tenant/tunnel/export",
+                CONTROL_SUBPROTOCOL,
+            ),
+            (
+                "wss://relay.example.test:8443/tenant/tunnel/data?credential=synthetic",
+                DATA_SUBPROTOCOL,
+            ),
+            (
+                "wss://relay.example.test:8443/tenant/tunnel/data",
+                CONTROL_SUBPROTOCOL,
+            ),
+        ] {
+            assert!(
+                scope
+                    .request(&Url::parse(url).expect("test URL"), subprotocol)
+                    .is_err(),
+                "credential scope accepted {url} as {subprotocol}"
+            );
         }
     }
 }

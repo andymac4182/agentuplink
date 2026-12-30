@@ -45,6 +45,11 @@ pub struct RuntimeConfig {
     pub device_id: String,
     /// Relay device WebSocket endpoint.  Only `wss://` URLs are accepted.
     pub relay_url: String,
+    /// Optional owner-only JSON file refreshed by an external gateway
+    /// credential broker. Only this path is stored in a profile; the value
+    /// is read separately for each device WebSocket handshake.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_credential_file: Option<PathBuf>,
     /// Local client certificate and private key plus the relay trust bundle.
     pub credentials: CredentialConfig,
     /// Local exports by service identifier.
@@ -207,6 +212,31 @@ impl RuntimeConfig {
             #[cfg(not(feature = "masque"))]
             return Err(RuntimeConfigError::Invalid(
                 "connection.transport requires the non-default masque feature",
+            ));
+        }
+
+        if let Some(path) = &self.gateway_credential_file {
+            if !path.is_absolute() {
+                return Err(RuntimeConfigError::Invalid(
+                    "gateway_credential_file must be an absolute path",
+                ));
+            }
+            if self.connection.transport != ConnectionTransport::WebSocket {
+                return Err(RuntimeConfigError::Invalid(
+                    "gateway_credential_file requires connection.transport = \"websocket\"",
+                ));
+            }
+            if path == &self.credentials.client_certificate
+                || path == &self.credentials.client_key
+                || path == &self.credentials.server_ca
+            {
+                return Err(RuntimeConfigError::Invalid(
+                    "gateway_credential_file must be separate from device credential files",
+                ));
+            }
+            #[cfg(not(unix))]
+            return Err(RuntimeConfigError::Invalid(
+                "owner-only gateway credential files are supported only on Unix",
             ));
         }
         self.limits.validate()?;
@@ -527,6 +557,7 @@ impl Default for RuntimeConfig {
         Self {
             device_id: "my-device".to_owned(),
             relay_url: "wss://relay.example.invalid/v1/tunnel/control".to_owned(),
+            gateway_credential_file: None,
             credentials: CredentialConfig::default(),
             exports,
             limits: LimitsConfig::default(),
@@ -927,6 +958,8 @@ struct RawRuntimeConfig {
     #[serde(default, alias = "endpoint", alias = "relay_endpoint")]
     relay_url: Option<String>,
     #[serde(default)]
+    gateway_credential_file: Option<PathBuf>,
+    #[serde(default)]
     credentials: Option<RawCredentialConfig>,
     #[serde(
         default,
@@ -1016,6 +1049,7 @@ impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
         Ok(Self {
             device_id: raw.device_id,
             relay_url,
+            gateway_credential_file: raw.gateway_credential_file,
             credentials,
             exports,
             limits: raw.limits,
@@ -1205,6 +1239,38 @@ device_canary = "fixture-one"
             config.exports["echo"].device_canary.as_deref(),
             Some("fixture-one")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gateway_broker_profile_keeps_only_an_absolute_file_reference() {
+        let config = RuntimeConfig::parse(&format!(
+            "gateway_credential_file = \"/run/user/1000/agentuplink/gateway.json\"\n{}",
+            valid_toml()
+        ))
+        .expect("valid owner-only broker path");
+        assert_eq!(
+            config.gateway_credential_file.as_deref(),
+            Some(Path::new("/run/user/1000/agentuplink/gateway.json"))
+        );
+        let serialized = toml::to_string(&config).expect("serialize profile");
+        assert!(serialized.contains("/run/user/1000/agentuplink/gateway.json"));
+        assert!(!serialized.contains("synthetic-gateway-value"));
+
+        let inline_value = RuntimeConfig::parse(&format!(
+            "gateway_credential = \"synthetic-gateway-value\"\n{}",
+            valid_toml()
+        ));
+        assert!(
+            inline_value.is_err(),
+            "profiles cannot store credential values"
+        );
+
+        let relative = RuntimeConfig::parse(&format!(
+            "gateway_credential_file = \"gateway.json\"\n{}",
+            valid_toml()
+        ));
+        assert!(relative.is_err(), "a relative broker path must be refused");
     }
 
     #[test]

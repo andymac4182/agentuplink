@@ -253,6 +253,7 @@ pub(crate) async fn run_connected_flow(
         tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: cancellation.clone(),
+            gateway_credential_provider: None,
         }),
     )
     .await
@@ -1349,6 +1350,7 @@ pub(crate) fn write_client_profile_with_certificate(
     let config = tunnel_exit_node::ConnectConfig {
         device_id: device_id.to_string(),
         relay_url: format!("wss://localhost:{}/v1/tunnel/control", proxy_addr.port()),
+        gateway_credential_file: None,
         credentials: tunnel_exit_node::CredentialConfig {
             client_certificate: certificate_path.clone(),
             client_key: key_path.clone(),

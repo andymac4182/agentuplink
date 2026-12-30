@@ -205,6 +205,8 @@ fn key_proof_transport() -> super::DeviceTransport {
         #[cfg(feature = "masque")]
         follow_network: false,
         tcp_start: Default::default(),
+        gateway_credential_provider: None,
+        gateway_credential_scope: None,
     }
 }
 

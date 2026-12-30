@@ -17,6 +17,12 @@ Two native addons, built with napi-rs, carry the existing Rust code into a host 
 | `relay-napi` | `crates/relay-napi` | A cluster relay with no public listener, served by your Node web server |
 | `client-napi` | `crates/client-napi` | The supervised client (reconnect, backoff, rotation), dialling out by itself |
 
+Rust exit owners that need a short-lived gateway or staff credential can use
+the opt-in callback or owner-only broker file described in
+[gateway-credentials.md](gateway-credentials.md). The gateway credential is
+scoped to the device WSS routes and is independent of the device mTLS or
+key-proof identity and the relay's data attachment ticket.
+
 ## The deployment this is for
 
 - Your Node server owns the public HTTP server and its routes. The relay opens **no** public listener; Node forwards tunnel traffic into it.

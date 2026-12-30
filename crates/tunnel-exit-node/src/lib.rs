@@ -25,6 +25,7 @@ pub mod credentials;
 pub mod cua_export;
 /// The device half of the filesystem endpoint (M4 gate 4).
 pub mod fs_export;
+mod gateway_credential;
 pub mod http_forward;
 mod http_proxy;
 pub mod renewal;
@@ -47,7 +48,12 @@ use credentials::{
     pinned_or_read,
 };
 pub use http_proxy::HttpProxyConfig;
-use std::{error::Error, fmt, sync::atomic::AtomicBool, time::Duration};
+use std::{
+    error::Error,
+    fmt,
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -66,26 +72,47 @@ pub use tunnel_exit_core::{
     AUTHORIZATION_EXPIRED_MESSAGE, CandidateWarmCounts, ConnectionStatus, ControlQueueCounts,
     DEFAULT_CONNECTION_LIMIT_RETRY_AFTER_MS, DEVICE_CERTIFICATE_NOT_CURRENT_SCOPE,
     DEVICE_KEY_PROOF_UNEXPECTED_SCOPE, DEVICE_SOCKET_RECEIVE_TIMEOUT, DEVICE_SOCKET_SILENT_SCOPE,
-    HOST_SLEPT, HttpBodyZstdCounts, HttpWindow, MAX_HONOURED_RETRY_AFTER_MS,
-    MAX_PROTOCOL_MESSAGE_CHARS, NETWORK_CHANGED, OPEN_JOURNAL_STREAM_IDS_REPORTED,
-    OpenRefusalCounts, RELAY_CERTIFICATE_NOT_CURRENT_SCOPE, RELAY_LET_GO_SCOPE,
-    RELAY_STOPPING_SCOPE, Readiness, STREAM_FORGET_PROOF_EXPIRED, STREAM_FORGET_PROOF_SCOPE,
-    SessionInfo, StreamAuthCounters, StreamExportCounters as FsCounters, TRANSPORT_FAILURE_POLICY,
-    TcpStartCounts, max_candidate_dials,
+    GATEWAY_CREDENTIAL_DENIAL_HEADER, GATEWAY_CREDENTIAL_DENIAL_VALUE, GATEWAY_CREDENTIAL_HEADER,
+    GatewayCredential, GatewayCredentialError, GatewayCredentialFuture, GatewayCredentialProvider,
+    GatewayHandshakeRequest, GatewaySocketRole, HOST_SLEPT, HttpBodyZstdCounts, HttpWindow,
+    MAX_HONOURED_RETRY_AFTER_MS, MAX_PROTOCOL_MESSAGE_CHARS, NETWORK_CHANGED,
+    OPEN_JOURNAL_STREAM_IDS_REPORTED, OpenRefusalCounts, RELAY_CERTIFICATE_NOT_CURRENT_SCOPE,
+    RELAY_LET_GO_SCOPE, RELAY_STOPPING_SCOPE, Readiness, STREAM_FORGET_PROOF_EXPIRED,
+    STREAM_FORGET_PROOF_SCOPE, SessionInfo, StreamAuthCounters, StreamExportCounters as FsCounters,
+    TRANSPORT_FAILURE_POLICY, TcpStartCounts, max_candidate_dials,
 };
+
+pub use gateway_credential::FileGatewayCredentialProvider;
 
 /// Every process exit status `tunnel-exit-node` can produce to report a
 /// failure, as a closed set.
 pub const CLI_DIAGNOSTIC_EXIT_CODES: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 130];
 
 /// Options for establishing one connector session.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ConnectOptions {
     /// Validated runtime configuration.
     pub config: RuntimeConfig,
     /// Cancellation owned by the caller. Cancelling before or during
     /// admission closes both sockets and joins all connector tasks.
     pub cancellation: CancellationToken,
+    /// Optional host-owned gateway credential callback. It is consulted for
+    /// each configured control/data WebSocket handshake.
+    pub gateway_credential_provider: Option<Arc<dyn GatewayCredentialProvider>>,
+}
+
+impl fmt::Debug for ConnectOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ConnectOptions")
+            .field("config", &self.config)
+            .field("cancellation", &self.cancellation)
+            .field(
+                "has_gateway_credential_provider",
+                &self.gateway_credential_provider.is_some(),
+            )
+            .finish()
+    }
 }
 
 impl ConnectOptions {
@@ -94,7 +121,19 @@ impl ConnectOptions {
         Self {
             config,
             cancellation: CancellationToken::new(),
+            gateway_credential_provider: None,
         }
+    }
+
+    /// Use a host callback for short-lived gateway credentials. The profile
+    /// must not also name `gateway_credential_file`.
+    #[must_use]
+    pub fn with_gateway_credential_provider(
+        mut self,
+        provider: Arc<dyn GatewayCredentialProvider>,
+    ) -> Self {
+        self.gateway_credential_provider = Some(provider);
+        self
     }
 }
 
@@ -212,7 +251,24 @@ pub(crate) async fn connect_and_note_hello(
         return Err(ClientError::Cancelled);
     }
     let session_config = options.config.to_session_config();
-    let transport = build_device_transport(&options.config, &session_config)?;
+    let mut transport = build_device_transport(&options.config, &session_config)?;
+    let credential_provider: Option<Arc<dyn GatewayCredentialProvider>> = match (
+        options.config.gateway_credential_file.as_ref(),
+        options.gateway_credential_provider,
+    ) {
+        (Some(_), Some(_)) => {
+            return Err(ClientError::Config(RuntimeConfigError::Invalid(
+                "configure one gateway credential source: callback or gateway_credential_file",
+            )));
+        }
+        (Some(path), None) => Some(Arc::new(FileGatewayCredentialProvider::new(path.clone()))),
+        (None, provider) => provider,
+    };
+    if let Some(provider) = credential_provider {
+        transport = transport
+            .with_gateway_credential_provider(&session_config, provider)
+            .map_err(ClientError::from)?;
+    }
     let registry = http_forward::SessionServiceRegistry::from_config(&options.config, handlers);
     let core_options = tunnel_exit_core::SessionConnectOptions {
         config: session_config,
@@ -270,6 +326,8 @@ pub enum ClientError {
     /// Under the key-proof profile, which offers TLS 1.3 only: the endpoint
     /// answered that it has no TLS version in common.
     TlsVersionUnsupported,
+    /// The configured gateway explicitly refused its credential with 401/403.
+    GatewayCredentialDenied,
     /// The relay's listener was at its connection limit and refused the
     /// upgrade `503 CONNECTION_LIMIT`.
     ConnectionLimit {
@@ -318,6 +376,7 @@ impl From<tunnel_exit_core::CoreError> for ClientError {
             tunnel_exit_core::CoreError::TlsRefused(reason) => Self::TlsRefused(reason),
             tunnel_exit_core::CoreError::RelayUntrusted(reason) => Self::RelayUntrusted(reason),
             tunnel_exit_core::CoreError::TlsVersionUnsupported => Self::TlsVersionUnsupported,
+            tunnel_exit_core::CoreError::GatewayCredentialDenied => Self::GatewayCredentialDenied,
             tunnel_exit_core::CoreError::ConnectionLimit { retry_after_ms } => {
                 Self::ConnectionLimit { retry_after_ms }
             }
@@ -353,6 +412,7 @@ impl ClientError {
             Self::TlsRefused(_) => "CREDENTIAL_ERROR",
             Self::RelayUntrusted(_) => "RELAY_UNTRUSTED",
             Self::TlsVersionUnsupported => "TLS_VERSION_UNSUPPORTED",
+            Self::GatewayCredentialDenied => "CREDENTIAL_ERROR",
             Self::HandshakeTimeout => "DEADLINE_EXCEEDED",
             Self::AuthorizationExpired => "AUTHORIZATION_STALE",
             Self::QueueLimit | Self::OpenRetentionFull => "RESOURCE_EXHAUSTED",
@@ -425,6 +485,9 @@ impl ClientError {
             }
             Self::TlsRefused(reason) | Self::RelayUntrusted(reason) => (*reason).to_owned(),
             Self::TlsVersionUnsupported => KEY_PROOF_REQUIRES_TLS_1_3.to_owned(),
+            Self::GatewayCredentialDenied => {
+                "the configured gateway rejected its credential (HTTP 401 or 403)".to_owned()
+            }
             Self::ConnectionLimit { retry_after_ms } => {
                 format!("relay listener connection limit reached; retry after {retry_after_ms} ms")
             }

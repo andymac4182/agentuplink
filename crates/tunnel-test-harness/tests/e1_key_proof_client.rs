@@ -19,11 +19,15 @@
 #![cfg(unix)]
 
 use std::{
+    future::pending,
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::{
@@ -33,7 +37,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
     net::{TcpListener, TcpStream},
     sync::mpsc,
     time::timeout,
@@ -47,7 +51,8 @@ use tower::ServiceExt;
 use tunnel_catalog::{ApprovedJwk, Catalog, MemoryCatalog, OidcConfig, OidcVerifier};
 use tunnel_exit_node::{
     ClientError, ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth,
-    LocalExport, LocalExportKind,
+    GatewayCredential, GatewayCredentialError, GatewayCredentialFuture, GatewayCredentialProvider,
+    GatewayHandshakeRequest, GatewaySocketRole, LocalExport, LocalExportKind,
     credentials::{CredentialError, PinnedCredentials},
 };
 use tunnel_protocol::frame::{Frame, FrameKind};
@@ -73,6 +78,29 @@ struct Deployment {
     pki: FixturePki,
     topology: FixtureTopology,
     oidc: OidcFixture,
+}
+
+#[derive(Clone)]
+struct GatewayProxyState {
+    requests: mpsc::UnboundedSender<GatewayRequest>,
+    denied: Arc<AtomicBool>,
+}
+
+#[derive(Debug)]
+struct GatewayRequest {
+    path: String,
+    credential_count: usize,
+    credential_serial: Option<u64>,
+    authorized: bool,
+    has_attachment_authorization: bool,
+    keyproof_subprotocol: bool,
+}
+
+struct GatewayDeployment {
+    deployment: Deployment,
+    requests: mpsc::UnboundedReceiver<GatewayRequest>,
+    denied: Arc<AtomicBool>,
+    upstream: mpsc::UnboundedReceiver<Seen>,
 }
 
 /// Start an embedded relay that accepts key proofs bound to `hostnames`,
@@ -103,6 +131,37 @@ async fn deploy_configured(
     tap: Option<mpsc::UnboundedSender<Seen>>,
     hold: Option<ControlHold>,
     configure: impl FnOnce(&mut RelayOptions),
+) -> Deployment {
+    deploy_configured_with_gateway(hostnames, tap, hold, configure, None).await
+}
+
+async fn deploy_gateway(
+    hostnames: &[&str],
+    configure: impl FnOnce(&mut RelayOptions),
+) -> GatewayDeployment {
+    let (request_sender, requests) = mpsc::unbounded_channel();
+    let (tap, upstream) = mpsc::unbounded_channel();
+    let denied = Arc::new(AtomicBool::new(false));
+    let gateway = GatewayProxyState {
+        requests: request_sender,
+        denied: Arc::clone(&denied),
+    };
+    let deployment =
+        deploy_configured_with_gateway(hostnames, Some(tap), None, configure, Some(gateway)).await;
+    GatewayDeployment {
+        deployment,
+        requests,
+        denied,
+        upstream,
+    }
+}
+
+async fn deploy_configured_with_gateway(
+    hostnames: &[&str],
+    tap: Option<mpsc::UnboundedSender<Seen>>,
+    hold: Option<ControlHold>,
+    configure: impl FnOnce(&mut RelayOptions),
+    gateway: Option<GatewayProxyState>,
 ) -> Deployment {
     let pki = FixturePki::new().expect("PKI");
     let topology = FixtureTopology::new(&pki).expect("topology");
@@ -172,12 +231,17 @@ async fn deploy_configured(
             let ingress = handed.clone();
             let tap = tap.clone();
             let hold = hold.clone();
+            let gateway = gateway.clone();
             tokio::spawn(async move {
                 if let Ok(stream) = acceptor.accept(stream).await {
                     assert!(
                         stream.get_ref().1.peer_certificates().is_none(),
                         "the terminator must not have received a client certificate"
                     );
+                    if let Some(gateway) = gateway {
+                        serve_gateway_proxy(stream, ingress, connection, tap, gateway).await;
+                        return;
+                    }
                     let _ = match (tap, hold) {
                         (Some(seen), Some(hold)) => {
                             ingress
@@ -205,6 +269,507 @@ async fn deploy_configured(
         topology,
         oidc,
     }
+}
+
+/// Synthetic TLS-terminating gateway for credential acceptance tests. It
+/// validates the custom header, strips it, then hands the request to the
+/// real embedded relay. Only redacted facts about the credential are kept.
+async fn serve_gateway_proxy(
+    mut client: tokio_rustls::server::TlsStream<TcpStream>,
+    ingress: EmbeddedIngress,
+    connection: usize,
+    tap: Option<mpsc::UnboundedSender<Seen>>,
+    gateway: GatewayProxyState,
+) {
+    let head = timeout(BUDGET, read_gateway_head(&mut client))
+        .await
+        .ok()
+        .and_then(Result::ok);
+    let Some(head) = head.and_then(|head| String::from_utf8(head).ok()) else {
+        return;
+    };
+    let Some((request, forwarded)) = inspect_and_strip_gateway_header(&head) else {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await;
+        return;
+    };
+    let authorized = request.authorized;
+    let denied = gateway.denied.load(Ordering::Acquire);
+    let _ = gateway.requests.send(request);
+    if denied || !authorized {
+        let _ = client
+            .write_all(
+                b"HTTP/1.1 403 Forbidden\r\nx-agent-uplink-gateway-credential-denial: rejected\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await;
+        return;
+    }
+
+    let (mut upstream, relay_side) = duplex(64 * 1024);
+    let relay_tap = tap.map(|seen| Tapped::new(relay_side, connection, seen));
+    tokio::spawn(async move {
+        match relay_tap {
+            Some(tapped) => {
+                let _ = ingress.serve_io(tapped).await;
+            }
+            None => {
+                let _ = ingress.serve_io(relay_side).await;
+            }
+        }
+    });
+    if upstream.write_all(forwarded.as_bytes()).await.is_err() {
+        return;
+    }
+    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+}
+
+async fn read_gateway_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
+    const MAX_HEAD_BYTES: usize = 16 * 1024;
+    let mut head = Vec::with_capacity(1024);
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() >= MAX_HEAD_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "synthetic gateway request head exceeded its bound",
+            ));
+        }
+        head.push(stream.read_u8().await?);
+    }
+    Ok(head)
+}
+
+fn inspect_and_strip_gateway_header(head: &str) -> Option<(GatewayRequest, String)> {
+    let mut lines = head.trim_end_matches("\r\n").split("\r\n");
+    let request_line = lines.next()?;
+    let path = request_line.split_whitespace().nth(1)?.to_owned();
+    let mut forwarded = vec![request_line];
+    let mut gateway_values = Vec::new();
+    let mut has_attachment_authorization = false;
+    let mut keyproof_subprotocol = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            forwarded.push(line);
+            continue;
+        };
+        if name.eq_ignore_ascii_case("x-agent-uplink-gateway-credential") {
+            gateway_values.push(value.trim());
+            continue;
+        }
+        if name.eq_ignore_ascii_case("authorization") {
+            has_attachment_authorization = true;
+        }
+        if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            keyproof_subprotocol = value.contains("+keyproof");
+        }
+        forwarded.push(line);
+    }
+    let credential_count = gateway_values.len();
+    let credential_serial = gateway_values.first().and_then(|value| {
+        value
+            .strip_prefix("Bearer synthetic-gateway-")
+            .and_then(|suffix| suffix.parse::<u64>().ok())
+    });
+    let authorized = credential_count == 1 && credential_serial.is_some();
+    let request = GatewayRequest {
+        path,
+        credential_count,
+        credential_serial,
+        authorized,
+        has_attachment_authorization,
+        keyproof_subprotocol,
+    };
+    let mut forwarded = forwarded.join("\r\n");
+    forwarded.push_str("\r\n\r\n");
+    Some((request, forwarded))
+}
+
+#[derive(Debug)]
+struct IssuedHandshake {
+    origin: String,
+    path: String,
+    role: GatewaySocketRole,
+}
+
+struct SyntheticGatewayProvider {
+    calls: AtomicUsize,
+    requests: mpsc::UnboundedSender<IssuedHandshake>,
+    fail_at: Option<usize>,
+    expired: bool,
+    stall: bool,
+}
+
+impl SyntheticGatewayProvider {
+    fn new(
+        fail_at: Option<usize>,
+        expired: bool,
+        stall: bool,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<IssuedHandshake>) {
+        let (requests, receiver) = mpsc::unbounded_channel();
+        (
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                requests,
+                fail_at,
+                expired,
+                stall,
+            }),
+            receiver,
+        )
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::Acquire)
+    }
+}
+
+impl GatewayCredentialProvider for SyntheticGatewayProvider {
+    fn issue(&self, request: GatewayHandshakeRequest) -> GatewayCredentialFuture<'_> {
+        let call = self.calls.fetch_add(1, Ordering::AcqRel);
+        let _ = self.requests.send(IssuedHandshake {
+            origin: request.origin().to_owned(),
+            path: request.path().to_owned(),
+            role: request.role(),
+        });
+        let fail = self.fail_at == Some(call);
+        let expired = self.expired;
+        let stall = self.stall;
+        Box::pin(async move {
+            if stall {
+                return pending::<Result<GatewayCredential, GatewayCredentialError>>().await;
+            }
+            if fail {
+                return Err(GatewayCredentialError::Unavailable);
+            }
+            let expires_at = if expired {
+                SystemTime::now()
+                    .checked_sub(Duration::from_secs(30))
+                    .expect("test clock is after the Unix epoch")
+            } else {
+                SystemTime::now() + Duration::from_secs(60)
+            };
+            GatewayCredential::new(format!("Bearer synthetic-gateway-{call}"), expires_at)
+        })
+    }
+}
+
+async fn wait_for_gateway_calls(provider: &SyntheticGatewayProvider, minimum: usize) {
+    timeout(BUDGET, async {
+        while provider.calls() < minimum {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("credential provider call in time");
+}
+
+async fn assert_gateway_and_forwarded_heads(
+    gateway: &mut GatewayDeployment,
+    count: usize,
+) -> Vec<GatewayRequest> {
+    let mut proxy_requests = Vec::with_capacity(count);
+    while proxy_requests.len() < count {
+        proxy_requests.push(
+            timeout(BUDGET, gateway.requests.recv())
+                .await
+                .expect("gateway proxy request in time")
+                .expect("gateway proxy remains open"),
+        );
+    }
+    assert!(proxy_requests.iter().all(|request| {
+        request.credential_count == 1
+            && request.credential_serial.is_some()
+            && request.authorized
+            && request.keyproof_subprotocol
+            && request.path.starts_with("/tunnel/v1/tunnel/")
+            && request.has_attachment_authorization == request.path.ends_with("/data")
+    }));
+
+    let mut forwarded = 0;
+    while forwarded < count {
+        let seen = timeout(BUDGET, gateway.upstream.recv())
+            .await
+            .expect("forwarded proxy head in time")
+            .expect("upstream tap remains open");
+        if let Wire::Head {
+            request_line,
+            gateway_header_count,
+        } = seen.wire
+            && seen.from_device
+            && request_line.starts_with("GET /tunnel/v1/tunnel/")
+        {
+            assert_eq!(
+                gateway_header_count, 0,
+                "the gateway header is stripped upstream"
+            );
+            forwarded += 1;
+        }
+    }
+    proxy_requests
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn origin_scoped_gateway_credentials_cover_pair_rotation_and_reconnect() {
+    let mut gateway = deploy_gateway(&["localhost"], |options| {
+        options.rotation.interval_seconds = 6;
+        options.rotation.handshake_timeout_seconds = 4;
+        options.rotation.overlap_seconds = 5;
+    })
+    .await;
+    let (provider, mut issued) = SyntheticGatewayProvider::new(None, false, false);
+    let config = gateway.deployment.client(key_proof());
+    let mut handle = timeout(
+        BUDGET,
+        tunnel_exit_node::connect(
+            ConnectOptions::new(config.clone())
+                .with_gateway_credential_provider(Arc::clone(&provider)),
+        ),
+    )
+    .await
+    .expect("first connection in time")
+    .expect("gateway and key-proof authentication succeeds");
+    timeout(BUDGET, handle.wait_ready())
+        .await
+        .expect("first session becomes ready")
+        .expect("ready");
+
+    let (status, body) = gateway
+        .deployment
+        .echo(b"synthetic gateway credential stays out of exports")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        expected_echo(b"synthetic gateway credential stays out of exports")
+    );
+    assert!(!String::from_utf8_lossy(&body).contains("synthetic-gateway-"));
+
+    timeout(BUDGET, async {
+        while handle.status_snapshot().rotations_completed == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("replacement data socket is rotated in");
+    wait_for_gateway_calls(&provider, 3).await;
+    for _ in 0..3 {
+        let target = timeout(BUDGET, issued.recv())
+            .await
+            .expect("credential context in time")
+            .expect("credential context remains open");
+        assert_eq!(
+            target.origin,
+            format!("wss://localhost:{}", gateway.deployment.terminator.port())
+        );
+        assert!(target.path.ends_with("/control") || target.path.ends_with("/data"));
+        assert_eq!(
+            target.role,
+            if target.path.ends_with("/control") {
+                GatewaySocketRole::Control
+            } else {
+                GatewaySocketRole::Data
+            }
+        );
+    }
+    let mut proxy_requests = assert_gateway_and_forwarded_heads(&mut gateway, 3).await;
+
+    handle.shutdown().await.expect("first client shutdown");
+    let mut reconnected = timeout(
+        BUDGET,
+        tunnel_exit_node::connect(
+            ConnectOptions::new(config).with_gateway_credential_provider(Arc::clone(&provider)),
+        ),
+    )
+    .await
+    .expect("reconnect in time")
+    .expect("reconnect obtains new credentials");
+    timeout(BUDGET, reconnected.wait_ready())
+        .await
+        .expect("reconnected session becomes ready")
+        .expect("ready");
+    wait_for_gateway_calls(&provider, 5).await;
+    proxy_requests.extend(assert_gateway_and_forwarded_heads(&mut gateway, 2).await);
+    let mut credential_serials: Vec<u64> = proxy_requests
+        .iter()
+        .filter_map(|request| request.credential_serial)
+        .collect();
+    credential_serials.sort_unstable();
+    assert_eq!(credential_serials.len(), 5);
+    assert!(credential_serials.windows(2).all(|pair| pair[0] != pair[1]));
+    reconnected.shutdown().await.expect("reconnected shutdown");
+    gateway
+        .deployment
+        .running
+        .shutdown()
+        .await
+        .expect("relay shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_provider_outage_aborts_replacement_and_keeps_echo_working() {
+    let mut gateway = deploy_gateway(&["localhost"], |options| {
+        options.rotation.interval_seconds = 6;
+        options.rotation.handshake_timeout_seconds = 4;
+        options.rotation.overlap_seconds = 5;
+    })
+    .await;
+    let (provider, _issued) = SyntheticGatewayProvider::new(Some(2), false, false);
+    let mut handle = timeout(
+        BUDGET,
+        tunnel_exit_node::connect(
+            ConnectOptions::new(gateway.deployment.client(key_proof()))
+                .with_gateway_credential_provider(Arc::clone(&provider)),
+        ),
+    )
+    .await
+    .expect("connect in time")
+    .expect("initial control/data sockets authenticate");
+    timeout(BUDGET, handle.wait_ready())
+        .await
+        .expect("ready in time")
+        .expect("ready");
+
+    wait_for_gateway_calls(&provider, 3).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        handle.status_snapshot().rotations_completed,
+        0,
+        "the unavailable candidate must not commit"
+    );
+    let (status, body) = gateway.deployment.echo(b"old carrier remains live").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, expected_echo(b"old carrier remains live"));
+
+    timeout(BUDGET, async {
+        while handle.status_snapshot().rotations_completed == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a later fresh credential permits a rotation");
+    assert!(provider.calls() >= 4);
+    handle.shutdown().await.expect("client shutdown");
+    gateway
+        .deployment
+        .running
+        .shutdown()
+        .await
+        .expect("relay shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_provider_expiry_outage_cancellation_and_denial_are_bounded() {
+    let mut gateway = deploy_gateway(&["localhost"], |_| {}).await;
+
+    let (expired, _expired_requests) = SyntheticGatewayProvider::new(None, true, false);
+    let expired_error = timeout(
+        BUDGET,
+        tunnel_exit_node::connect(
+            ConnectOptions::new(gateway.deployment.client(key_proof()))
+                .with_gateway_credential_provider(expired),
+        ),
+    )
+    .await
+    .expect("expired credential rejected in time")
+    .expect_err("expired credential cannot open a socket");
+    assert!(matches!(&expired_error, ClientError::Transport { .. }));
+    assert!(
+        expired_error
+            .to_string()
+            .contains("gateway credential source failed")
+    );
+
+    let (unavailable, _unavailable_requests) = SyntheticGatewayProvider::new(Some(0), false, false);
+    let unavailable_error = timeout(
+        BUDGET,
+        tunnel_exit_node::connect(
+            ConnectOptions::new(gateway.deployment.client(key_proof()))
+                .with_gateway_credential_provider(unavailable),
+        ),
+    )
+    .await
+    .expect("provider outage rejected in time")
+    .expect_err("provider outage cannot fall back to anonymous access");
+    assert!(matches!(&unavailable_error, ClientError::Transport { .. }));
+    assert!(
+        unavailable_error
+            .to_string()
+            .contains("gateway credential source failed")
+    );
+
+    let (stalled, _stalled_requests) = SyntheticGatewayProvider::new(None, false, true);
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let mut options = ConnectOptions::new(gateway.deployment.client(key_proof()))
+        .with_gateway_credential_provider(Arc::clone(&stalled));
+    options.cancellation = cancellation.clone();
+    let connect = tokio::spawn(tunnel_exit_node::connect(options));
+    wait_for_gateway_calls(&stalled, 1).await;
+    cancellation.cancel();
+    let cancelled = timeout(BUDGET, connect)
+        .await
+        .expect("cancelled provider call joins in time")
+        .expect("connect task did not panic")
+        .expect_err("cancellation ends provider issuance");
+    assert!(matches!(cancelled, ClientError::Cancelled));
+
+    gateway.denied.store(true, Ordering::Release);
+    let (denied, _denied_requests) = SyntheticGatewayProvider::new(None, false, false);
+    let denial = timeout(
+        BUDGET,
+        tunnel_exit_node::connect(
+            ConnectOptions::new(gateway.deployment.client(key_proof()))
+                .with_gateway_credential_provider(denied),
+        ),
+    )
+    .await
+    .expect("gateway denial in time")
+    .expect_err("explicit gateway denial is terminal");
+    assert!(matches!(&denial, ClientError::GatewayCredentialDenied));
+    assert_eq!(denial.code(), "CREDENTIAL_ERROR");
+    assert!(!denial.retryable());
+    assert!(!denial.to_string().contains("synthetic-gateway-"));
+    assert!(!format!("{denial:?}").contains("synthetic-gateway-"));
+
+    gateway
+        .deployment
+        .running
+        .shutdown()
+        .await
+        .expect("relay shutdown");
+}
+
+#[tokio::test]
+async fn gateway_credential_does_not_replace_device_mtls_or_key_proof() {
+    let mut gateway = deploy_gateway(&["localhost"], |_| {}).await;
+    let (provider, _issued) = SyntheticGatewayProvider::new(None, false, false);
+    let error = timeout(
+        BUDGET,
+        tunnel_exit_node::connect(
+            ConnectOptions::new(gateway.deployment.client(ConnectionConfig::default()))
+                .with_gateway_credential_provider(provider),
+        ),
+    )
+    .await
+    .expect("device authentication rejection in time")
+    .expect_err("gateway credential alone cannot authenticate the device");
+    assert!(!matches!(error, ClientError::GatewayCredentialDenied));
+    let request = timeout(BUDGET, gateway.requests.recv())
+        .await
+        .expect("gateway saw the device handshake")
+        .expect("gateway fixture is live");
+    assert_eq!(request.credential_count, 1);
+    assert!(request.authorized);
+    assert!(!request.keyproof_subprotocol);
+    let (status, _) = gateway.deployment.echo(b"must not attach").await;
+    assert_ne!(status, StatusCode::OK);
+    gateway
+        .deployment
+        .running
+        .shutdown()
+        .await
+        .expect("relay shutdown");
 }
 
 impl Deployment {
@@ -379,8 +944,11 @@ struct Seen {
 
 #[derive(Debug)]
 enum Wire {
-    /// The first line of the upgrade request or of its response.
-    Head(String),
+    /// Redacted facts about the upgrade request or response head.
+    Head {
+        request_line: String,
+        gateway_header_count: usize,
+    },
     Ping,
     Pong,
     Binary(Vec<u8>),
@@ -407,8 +975,17 @@ impl WireParser {
                 return seen;
             };
             let head: Vec<u8> = self.buffer.drain(..end + 4).collect();
-            let line = head.split(|b| *b == b'\r').next().unwrap_or_default();
-            seen.push(Wire::Head(String::from_utf8_lossy(line).into_owned()));
+            let head_text = String::from_utf8_lossy(&head);
+            let mut lines = head_text.split("\r\n");
+            let request_line = lines.next().unwrap_or_default().to_owned();
+            let gateway_header_count = lines
+                .filter_map(|line| line.split_once(':').map(|(name, _)| name))
+                .filter(|name| name.eq_ignore_ascii_case("x-agent-uplink-gateway-credential"))
+                .count();
+            seen.push(Wire::Head {
+                request_line,
+                gateway_header_count,
+            });
             self.head_done = true;
         }
         loop {
@@ -637,8 +1214,8 @@ where
                     // what happens to it.
                     let frames = parser.push(&chunk);
                     for wire in &frames {
-                        if let Wire::Head(line) = wire {
-                            control = line.contains("/v1/tunnel/control");
+                        if let Wire::Head { request_line, .. } = wire {
+                            control = request_line.contains("/v1/tunnel/control");
                         }
                     }
                     let holding = control && !released && *hold.held.borrow();
@@ -705,8 +1282,8 @@ impl DataSocketLog {
     }
 
     fn record(&mut self, seen: Seen) {
-        if let Wire::Head(line) = &seen.wire {
-            if seen.from_device && line.contains("/v1/tunnel/data") {
+        if let Wire::Head { request_line, .. } = &seen.wire {
+            if seen.from_device && request_line.contains("/v1/tunnel/data") {
                 self.connection = Some(seen.connection);
                 self.attachments += 1;
             }
@@ -720,7 +1297,7 @@ impl DataSocketLog {
             Wire::Pong => DataWire::Pong,
             Wire::Binary(bytes) => DataWire::Frame(Frame::decode(&bytes).expect("a tunnel frame")),
             // The key proof's text messages and the closing handshake.
-            Wire::Head(_) | Wire::Text(_) | Wire::Other => return,
+            Wire::Head { .. } | Wire::Text(_) | Wire::Other => return,
         };
         self.log.push((seen.from_device, wire));
     }

@@ -20,6 +20,7 @@ pub mod device_liveness;
 pub mod device_transport;
 #[cfg(feature = "fleet-loopback")]
 pub mod fleet_loopback;
+pub mod gateway_credential;
 pub mod http_forward;
 mod m2_runtime;
 mod reach;
@@ -51,7 +52,7 @@ use tokio_tungstenite::{
     tungstenite::{
         Message,
         client::IntoClientRequest,
-        http::HeaderValue,
+        http::{HeaderMap, HeaderValue},
         protocol::frame::{CloseFrame, coding::CloseCode},
     },
 };
@@ -78,6 +79,11 @@ pub use config::{
 };
 pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
 pub use device_transport::{DeviceTransport, KeyProofMaterial};
+pub use gateway_credential::{
+    GATEWAY_CREDENTIAL_DENIAL_HEADER, GATEWAY_CREDENTIAL_DENIAL_VALUE, GATEWAY_CREDENTIAL_HEADER,
+    GatewayCredential, GatewayCredentialError, GatewayCredentialFuture, GatewayCredentialProvider,
+    GatewayHandshakeRequest, GatewaySocketRole,
+};
 pub use http_forward::{
     DefaultStatusProjection, DeviceHttpDiagnostics, DeviceHttpExchangeRecord, HttpBody, HttpExport,
     HttpHandler, HttpHandlerError, HttpHandlerFuture, MAX_DEVICE_HTTP_RECORDS,
@@ -1071,11 +1077,12 @@ async fn open_socket_noting_refusal(
     let transport = transport.into();
     let auto_deadline = (transport.transport() == ConnectionTransport::Auto)
         .then(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
+    let handshake_deadline =
+        auto_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
     if !matches!(transport.transport(), ConnectionTransport::WebSocket) {
         #[cfg(feature = "masque")]
         {
-            let deadline =
-                auto_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
+            let deadline = handshake_deadline;
             let attempt = try_open_masque_socket(
                 url,
                 &transport,
@@ -1102,6 +1109,9 @@ async fn open_socket_noting_refusal(
     }
     let subprotocol = transport.subprotocol(base_subprotocol);
     let key_proof = subprotocol != base_subprotocol;
+    let gateway_credential = transport
+        .gateway_credential(url, base_subprotocol, handshake_deadline, cancellation)
+        .await?;
     let mut request = url
         .as_str()
         .into_client_request()
@@ -1116,6 +1126,9 @@ async fn open_socket_noting_refusal(
         })?;
         request.headers_mut().insert("authorization", header);
     }
+    if let Some(credential) = gateway_credential {
+        insert_gateway_credential(request.headers_mut(), &credential)?;
+    }
     let subprotocol_header = HeaderValue::from_static(subprotocol);
     request
         .headers_mut()
@@ -1127,8 +1140,6 @@ async fn open_socket_noting_refusal(
     config.max_message_size = Some(max_message_size);
     config.max_frame_size = Some(max_message_size + 16);
     config.accept_unmasked_frames = false;
-    let handshake_deadline =
-        auto_deadline.unwrap_or_else(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
     let handshake = tokio::time::timeout_at(handshake_deadline, async {
         let stream = match reach::reach(url, &transport, dial).await? {
             Ok(stream) => stream,
@@ -1146,6 +1157,11 @@ async fn open_socket_noting_refusal(
             .or_else(|| upgrade_refusal(error).map(Into::into));
     }
     let (socket, response) = outcome.map_err(|error| match tls_refusal(&error) {
+        None if transport.has_gateway_credential_provider()
+            && gateway_credential_denied(&error) =>
+        {
+            CoreError::GatewayCredentialDenied
+        }
         None if connection_limit_retry_after_ms(&error).is_some() => CoreError::ConnectionLimit {
             retry_after_ms: connection_limit_retry_after_ms(&error)
                 .unwrap_or(DEFAULT_CONNECTION_LIMIT_RETRY_AFTER_MS),
@@ -1155,6 +1171,12 @@ async fn open_socket_noting_refusal(
             CoreError::RetryAfter {
                 status,
                 retry_after_ms,
+            }
+        }
+        None if matches!(error, tokio_tungstenite::tungstenite::Error::Http(_)) => {
+            CoreError::Transport {
+                scope: "websocket handshake",
+                detail: "HTTP upgrade rejected".to_owned(),
             }
         }
         Some(TlsFailure::Refused(reason)) => CoreError::TlsRefused(reason),
@@ -1188,6 +1210,31 @@ async fn open_socket_noting_refusal(
     #[cfg(feature = "masque")]
     transport.pin_auto_transport(ConnectionTransport::WebSocket);
     Ok(socket)
+}
+
+fn insert_gateway_credential(
+    headers: &mut HeaderMap,
+    credential: &GatewayCredential,
+) -> Result<(), CoreError> {
+    if headers.contains_key(GATEWAY_CREDENTIAL_HEADER) {
+        return Err(CoreError::Invalid(
+            "gateway credential would replace a reserved handshake header",
+        ));
+    }
+    headers.insert(GATEWAY_CREDENTIAL_HEADER, credential.header_value());
+    Ok(())
+}
+
+fn gateway_credential_denied(error: &tokio_tungstenite::tungstenite::Error) -> bool {
+    matches!(
+        error,
+        tokio_tungstenite::tungstenite::Error::Http(response)
+            if matches!(
+                response.status(),
+                http::StatusCode::UNAUTHORIZED | http::StatusCode::FORBIDDEN
+            ) && response.headers().get(GATEWAY_CREDENTIAL_DENIAL_HEADER)
+                .is_some_and(|value| value.as_bytes() == GATEWAY_CREDENTIAL_DENIAL_VALUE.as_bytes())
+    )
 }
 
 type TcpPath = (std::net::SocketAddr, std::net::IpAddr);
@@ -1453,7 +1500,7 @@ async fn receive_data_ready(
     }
 }
 
-fn data_url_for(control: &Url) -> Url {
+pub(crate) fn data_url_for(control: &Url) -> Url {
     let mut url = control.clone();
     let path = control.path();
     let replacement = if let Some(prefix) = path.strip_suffix("/control") {
@@ -2270,13 +2317,23 @@ pub enum CoreError {
     Invalid(&'static str),
     Protocol(String),
     ProtocolUnsupported(String),
-    Transport { scope: &'static str, detail: String },
+    Transport {
+        scope: &'static str,
+        detail: String,
+    },
     OwnerBusy,
     TlsRefused(&'static str),
     RelayUntrusted(&'static str),
     TlsVersionUnsupported,
-    ConnectionLimit { retry_after_ms: u64 },
-    RetryAfter { status: u16, retry_after_ms: u64 },
+    /// A configured gateway explicitly rejected its credential with 401/403.
+    GatewayCredentialDenied,
+    ConnectionLimit {
+        retry_after_ms: u64,
+    },
+    RetryAfter {
+        status: u16,
+        retry_after_ms: u64,
+    },
     HandshakeTimeout,
     AuthorizationExpired,
     QueueLimit,
@@ -2293,7 +2350,8 @@ impl CoreError {
             Self::RelayRefusedIdentity
             | Self::RelayRefusedKeyProof
             | Self::KeyProofSigning(_)
-            | Self::TlsRefused(_) => "CREDENTIAL_ERROR",
+            | Self::TlsRefused(_)
+            | Self::GatewayCredentialDenied => "CREDENTIAL_ERROR",
             Self::Invalid(_) => "INVALID_INVOCATION",
             Self::Protocol(_) | Self::ProtocolUnsupported(_) => "PROTOCOL_ERROR",
             Self::Transport { .. } | Self::ConnectionLimit { .. } | Self::RetryAfter { .. } => {
@@ -2376,6 +2434,9 @@ impl CoreError {
             }
             Self::TlsRefused(reason) | Self::RelayUntrusted(reason) => (*reason).to_owned(),
             Self::TlsVersionUnsupported => KEY_PROOF_REQUIRES_TLS_1_3.to_owned(),
+            Self::GatewayCredentialDenied => {
+                "the configured gateway rejected its credential (HTTP 401 or 403)".to_owned()
+            }
             Self::ConnectionLimit { retry_after_ms } => {
                 format!("relay listener connection limit reached; retry after {retry_after_ms} ms")
             }
@@ -3019,6 +3080,76 @@ mod tests {
             data_url_for(&control).as_str(),
             "wss://relay.test/v1/device/data"
         );
+    }
+
+    #[test]
+    fn gateway_credential_uses_one_reserved_header_and_preserves_data_ticket() {
+        let credential = GatewayCredential::new(
+            "Bearer synthetic-gateway-value",
+            SystemTime::now() + Duration::from_secs(30),
+        )
+        .expect("safe synthetic credential");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            HeaderValue::from_static("Bearer synthetic-attachment-ticket"),
+        );
+        insert_gateway_credential(&mut headers, &credential).expect("distinct header");
+        assert_eq!(
+            headers
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer synthetic-attachment-ticket")
+        );
+        assert_eq!(headers.get_all(GATEWAY_CREDENTIAL_HEADER).iter().count(), 1);
+        assert!(!format!("{headers:?}").contains("synthetic-gateway-value"));
+
+        assert!(matches!(
+            insert_gateway_credential(&mut headers, &credential),
+            Err(CoreError::Invalid(_))
+        ));
+        headers.append(
+            GATEWAY_CREDENTIAL_HEADER,
+            HeaderValue::from_static("ambiguous-second-value"),
+        );
+        assert_eq!(headers.get_all(GATEWAY_CREDENTIAL_HEADER).iter().count(), 2);
+        assert!(matches!(
+            insert_gateway_credential(&mut headers, &credential),
+            Err(CoreError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn explicit_gateway_denial_is_terminal_and_redacted() {
+        let error = CoreError::GatewayCredentialDenied;
+        assert_eq!(error.code(), "CREDENTIAL_ERROR");
+        assert!(!error.retryable());
+        assert_eq!(
+            error.to_string(),
+            "the configured gateway rejected its credential (HTTP 401 or 403)"
+        );
+    }
+
+    #[test]
+    fn gateway_denial_requires_the_gateway_marker_not_only_http_status() {
+        fn response(status: u16, marked: bool) -> tokio_tungstenite::tungstenite::Error {
+            let mut builder = http::Response::builder().status(status);
+            if marked {
+                builder = builder.header(
+                    GATEWAY_CREDENTIAL_DENIAL_HEADER,
+                    GATEWAY_CREDENTIAL_DENIAL_VALUE,
+                );
+            }
+            tokio_tungstenite::tungstenite::Error::Http(Box::new(
+                builder.body(None::<Vec<u8>>).expect("HTTP response"),
+            ))
+        }
+
+        assert!(gateway_credential_denied(&response(401, true)));
+        assert!(gateway_credential_denied(&response(403, true)));
+        assert!(!gateway_credential_denied(&response(401, false)));
+        assert!(!gateway_credential_denied(&response(403, false)));
+        assert!(!gateway_credential_denied(&response(503, true)));
     }
 
     #[test]

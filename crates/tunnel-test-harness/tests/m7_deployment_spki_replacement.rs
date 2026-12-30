@@ -2557,6 +2557,7 @@ fn write_client_config(
     let config = ConnectConfig {
         device_id: device_id.to_string(),
         relay_url: format!("wss://localhost:{}/v1/tunnel/control", device_bind.port()),
+        gateway_credential_file: None,
         credentials: CredentialConfig {
             client_certificate: certificate_path,
             client_key: key_path,

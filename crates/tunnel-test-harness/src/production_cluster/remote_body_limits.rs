@@ -669,6 +669,7 @@ async fn run_inner(
         tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: tokio_util::sync::CancellationToken::new(),
+            gateway_credential_provider: None,
         }),
     )
     .await
