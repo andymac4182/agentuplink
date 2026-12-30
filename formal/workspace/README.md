@@ -91,6 +91,12 @@ theorems, 160 harnesses and 578 reached cover sites across 54 crates.
 Network scheduling, live shutdown and carrier fallback still need runtime
 tests.
 
+The [Linux rerun at `855c7bd2b`](https://github.com/andymac4182/agentuplink/actions/runs/52732439168/job/163208944515)
+checked the versioned consumer candidate. Each of the 53 ordinary suites
+matched the same per-crate counts. The catalog repeated all positive
+checks, caught all 31 deliberate mutations and passed all 60 report
+controls. The separate general CI run was cancelled.
+
 ## Local verification at `ec4d8b1e0`
 
 The [per-crate counts](../../docs/evidence/mesh/workspace-proofs-ec4d8b1e0.json)
