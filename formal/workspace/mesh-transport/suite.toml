@@ -15,6 +15,14 @@ theorems = [
     "PeerSilence.idle_connection_stays_answering",
     "PeerSilence.no_followup_cannot_close",
     "PeerSilence.followup_must_outlast_both_answer_bounds",
+    "H2SenderWindow.saturating_double_is_bounded",
+    "H2SenderWindow.saturating_double_is_exact_when_it_fits",
+    "H2SenderWindow.saturating_double_uses_word_limit_when_it_overflows",
+    "H2SenderWindow.validated_capacity_fits_representable_permits",
+    "H2SenderWindow.positive_nonempty_request_gets_positive_permits",
+    "H2SenderWindow.unpressured_admissible_request_is_exact",
+    "H2SenderWindow.low_credit_three_writes_leave_half_headroom",
+    "H2SenderWindow.oversized_low_credit_write_uses_full_queue",
 ]
 
 [harnesses]
@@ -25,3 +33,6 @@ closure_requires_an_unanswered_followup_and_progress_resets_the_clock = 3
 admission_capacity_arithmetic_never_exceeds_the_limit = 4
 lane_acquisition_and_release_are_bounded_inverses = 3
 valid_lane_partitions_are_nonzero_and_fit_shared_streams = 4
+sender_plan_is_positive_bounded_and_exact_when_unpressured = 3
+sender_double_saturates_without_wrapping = 2
+low_credit_three_writes_leave_reply_headroom = 2

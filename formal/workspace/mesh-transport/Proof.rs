@@ -205,3 +205,94 @@ fn valid_lane_partitions_are_nonzero_and_fit_shared_streams() {
     kani::cover!(!accepted && rpc.checked_add(bulk).is_none());
     kani::cover!(!accepted && rpc == 0 && bulk == shared);
 }
+
+#[path = "../../../crates/mesh-transport/src/http2/sender_window.rs"]
+mod sender_window;
+
+#[kani::proof]
+fn sender_plan_is_positive_bounded_and_exact_when_unpressured() {
+    let data_bytes: usize = kani::any();
+    let capacity: usize = kani::any();
+    let low_credit: bool = kani::any();
+    kani::assume(data_bytes > 0);
+    kani::assume(capacity > 0);
+    kani::assume(u32::try_from(capacity).is_ok());
+
+    let weight = sender_window::weight(data_bytes, low_credit);
+    let plan = sender_window::plan(data_bytes, capacity, low_credit);
+    assert_eq!(plan.data_bytes, data_bytes);
+    assert!(weight >= data_bytes);
+    assert!(u32::try_from(weight.min(capacity)).is_ok());
+    let permits = plan.permits.expect("validated capacity fits u32");
+    assert_eq!(plan.permits, u32::try_from(weight.min(capacity)).ok());
+    let permits_usize = usize::try_from(permits).unwrap();
+    assert!(permits_usize > 0);
+    assert!(permits_usize <= capacity);
+
+    if !low_credit && data_bytes <= capacity {
+        assert_eq!(permits_usize, data_bytes);
+    }
+
+    kani::cover!(!low_credit && data_bytes == 1 && capacity == 1 && permits == 1);
+    kani::cover!(low_credit && data_bytes == 1 && capacity == 2 && permits == 2);
+    kani::cover!(low_credit && data_bytes == 3 && capacity == 1 && permits == 1);
+}
+
+#[kani::proof]
+fn sender_double_saturates_without_wrapping() {
+    let data_bytes: usize = kani::any();
+    let capacity: usize = kani::any();
+    let weight = sender_window::weight(data_bytes, true);
+    let plan = sender_window::plan(data_bytes, capacity, true);
+
+    assert_eq!(weight, data_bytes.saturating_mul(2));
+    assert!(weight >= data_bytes);
+    if data_bytes <= usize::MAX / 2 {
+        assert_eq!(weight, data_bytes * 2);
+    } else {
+        assert_eq!(weight, usize::MAX);
+    }
+    if let Some(permits) = plan.permits {
+        assert!(usize::try_from(permits).unwrap() <= capacity);
+    }
+
+    kani::cover!(data_bytes == usize::MAX / 2 && capacity == 1 && weight == data_bytes * 2);
+    kani::cover!(data_bytes == usize::MAX && capacity == 1 && weight == usize::MAX);
+}
+
+#[kani::proof]
+fn low_credit_three_writes_leave_reply_headroom() {
+    let capacity: usize = kani::any();
+    let first: usize = kani::any();
+    let second: usize = kani::any();
+    let third: usize = kani::any();
+    kani::assume(capacity > 0);
+    kani::assume(u32::try_from(capacity).is_ok());
+    kani::assume(first > 0 && first <= capacity / 2);
+    kani::assume(second > 0 && second <= capacity / 2);
+    kani::assume(third > 0 && third <= capacity / 2);
+
+    let first_plan = sender_window::plan(first, capacity, true);
+    let second_plan = sender_window::plan(second, capacity, true);
+    let third_plan = sender_window::plan(third, capacity, true);
+    let first_permits = first_plan.permits.expect("validated capacity fits u32");
+    let second_permits = second_plan.permits.expect("validated capacity fits u32");
+    let third_permits = third_plan.permits.expect("validated capacity fits u32");
+    let held_permits =
+        u128::from(first_permits) + u128::from(second_permits) + u128::from(third_permits);
+    let total_bytes = (first) as u128 + (second) as u128 + (third) as u128;
+
+    if held_permits <= (capacity) as u128 {
+        assert!(total_bytes <= (capacity / 2) as u128);
+    }
+
+    kani::cover!(
+        capacity == 12
+            && first == 2
+            && second == 2
+            && third == 2
+            && held_permits == 12
+            && total_bytes == 6
+    );
+    kani::cover!(capacity == 8 && first == 4 && second == 4 && third == 1 && held_permits == 18);
+}

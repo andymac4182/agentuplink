@@ -14,6 +14,9 @@ use tokio::{
 
 use super::Error;
 
+#[path = "sender_window.rs"]
+mod sender_window;
+
 #[derive(Default)]
 pub(super) struct SendQueue(Option<Arc<Semaphore>>);
 
@@ -37,21 +40,19 @@ impl SendQueue {
         let queue = self
             .0
             .get_or_insert_with(|| Arc::new(Semaphore::new(capacity)));
-        // Match the body splitter when the connection has room for
-        // only one more full chunk. Otherwise two half-chunks can fill
-        // the queue together and leave no room for the reply. This weight
-        // only schedules our own queue. Charge the exact DATA length below.
-        let weight = if budget.outbound_chunk_bytes() < budget.max_chunk_bytes() {
-            bytes.len().saturating_mul(2)
-        } else {
-            bytes.len()
-        };
-        let units = u32::try_from(weight.min(capacity)).map_err(|_| Error::InvalidLimits)?;
+        // When the splitter leaves room for a reply, prevent two queued
+        // half-chunks from consuming that space. Charge actual DATA bytes.
+        let plan = sender_window::plan(
+            bytes.len(),
+            capacity,
+            budget.outbound_chunk_bytes() < budget.max_chunk_bytes(),
+        );
+        let units = plan.permits.ok_or(Error::InvalidLimits)?;
         let permit = timeout_at(deadline, queue.clone().acquire_many_owned(units))
             .await
             .map_err(|_| Error::Timeout)?
             .map_err(|_| Error::StreamEnded)?;
-        let charge = budget.reserve(bytes.len()).map_err(|err| match err {
+        let charge = budget.reserve(plan.data_bytes).map_err(|err| match err {
             LimitExceeded::Chunk { observed, maximum } => {
                 Error::ChunkTooLarge { observed, maximum }
             }
