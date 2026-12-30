@@ -104,3 +104,41 @@ fn session_retention_never_expires_live_or_ambiguous_input() {
     kani::cover!(expired && idle == Some(300_000_000_000));
     kani::cover!(held && ambiguous && idle == Some(u64::MAX) && !expired);
 }
+
+#[path = "../../../crates/tunnel-exit-node/src/cua_export/monitor.rs"]
+mod monitor;
+
+#[kani::proof]
+fn confirmed_retirement_is_irreversible_until_renegotiation() {
+    use monitor::{Monitor, Observation, observe};
+    let before = match kani::any::<u8>() {
+        0 => Monitor::Ready,
+        1 => Monitor::Confirming,
+        _ => Monitor::Draining,
+    };
+    let event = match kani::any::<u8>() {
+        0 => Observation::Working,
+        1 => Observation::ProbeFailed,
+        _ => Observation::Exited,
+    };
+    let next = observe(before, event);
+    assert_eq!(
+        next == Monitor::Ready,
+        before != Monitor::Draining && event == Observation::Working
+    );
+    assert_eq!(
+        next == Monitor::Confirming,
+        before == Monitor::Ready && event == Observation::ProbeFailed
+    );
+    assert_eq!(
+        next == Monitor::Draining,
+        before == Monitor::Draining
+            || event == Observation::Exited
+            || (before == Monitor::Confirming && event == Observation::ProbeFailed)
+    );
+    kani::cover!(next == Monitor::Confirming);
+    kani::cover!(before == Monitor::Confirming && next == Monitor::Ready);
+    kani::cover!(before == Monitor::Confirming && event == Observation::ProbeFailed);
+    kani::cover!(before == Monitor::Ready && event == Observation::Exited);
+    kani::cover!(before == Monitor::Draining && event == Observation::Working);
+}

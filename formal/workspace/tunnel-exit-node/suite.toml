@@ -4,9 +4,13 @@ theorems = [
     "SessionRetention.active_is_protected",
     "SessionRetention.eviction_preserves_idle_time",
     "SessionRetention.release_requires_completed_idle",
+    "BackendMonitor.admission_needs_health",
+    "BackendMonitor.confirm_one_missed_read",
+    "BackendMonitor.draining_is_final",
 ]
 
 [harnesses]
 shutdown_preserves_attempt_and_clears_live_state = 3
 terminal_phase_rejects_all_events = 3
 session_retention_never_expires_live_or_ambiguous_input = 6
+confirmed_retirement_is_irreversible_until_renegotiation = 5

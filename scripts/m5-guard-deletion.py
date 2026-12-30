@@ -2111,6 +2111,7 @@ CASES_C9: list[tuple[str, list[Edit], bool]] = [
 #: `WITNESSES`.
 CLIENT_CRATE = REPO / "crates" / "tunnel-exit-node"
 CLIENT_CUA_EXPORT = CLIENT_CRATE / "src" / "cua_export.rs"
+CLIENT_CUA_SESSIONS = CLIENT_CRATE / "src" / "cua_export" / "sessions.rs"
 CLIENT_HTTP_FORWARD = CLIENT_CRATE / "src" / "http_forward.rs"
 
 CASES_C20: list[tuple[str, list[Edit], bool]] = [
@@ -2293,11 +2294,11 @@ CASES_C20_CLIENT: list[tuple[str, list[Edit], bool]] = [
         "M5-C20: each principal binding is its own device-side session",
         [
             (
-                CLIENT_CUA_EXPORT,
-                """        if let Some(entry) = sessions.by_binding.get(binding) {""",
+                CLIENT_CUA_SESSIONS,
+                """        if let Some(entry) = self.by_binding.get(&binding) {""",
                 """        let _ = binding;
-        let binding = "shared";
-        if let Some(entry) = sessions.by_binding.get(binding) {""",
+        let binding = String::from("shared");
+        if let Some(entry) = self.by_binding.get(&binding) {""",
             )
         ],
         False,

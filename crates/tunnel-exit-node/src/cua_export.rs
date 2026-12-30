@@ -40,16 +40,19 @@
 //! exact equality on Linux, where X11 has no scale; a whole multiple
 //! elsewhere. A refused or missing declaration refuses every coordinate.
 //!
-//! **Not done here, and not claimed:** no restart on a failed health probe
-//! (the supervisor can restart; nothing drives it on a timer yet), no grant
-//! revision delivery (M5-C05), and no per-operation grant from the relay
-//! (the catalog grants `http:invoke`, so the caller-grant term is every
-//! operation and the local configuration is what narrows).
+//! The owner periodically checks backend health with a read-only probe.
+//! A confirmed failure retires the backend after current exchanges finish.
+//! A replacement gets a new negotiation and no prior lease or capture.
+//!
+//! Grant revision delivery (M5-C05) and per-operation grants remain open.
+//! The catalog grants `http:invoke`, so local configuration narrows the
+//! operations available to an authorized caller.
 
+mod backend;
+mod monitor;
 mod retention;
 mod sessions;
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -62,18 +65,16 @@ use tokio::sync::{mpsc, oneshot};
 use tunnel_http_bridge::body::collect_limited;
 use tunnel_http_bridge::{ChannelBody, Profile};
 
-use tunnel_cua::capability::{
-    CallerGrant, CaptureAuthority, LocalConfiguration, UpstreamSupport, negotiate,
-};
+use tunnel_cua::capability::LocalConfiguration;
 use tunnel_cua::capture::PointSpace;
-use tunnel_cua::endpoint::BackendEndpoint;
-use tunnel_cua::lease::{LeaseGrant, SessionId, TargetSession};
+use tunnel_cua::lease::{LeaseGrant, TargetSession};
 use tunnel_cua::outcome::{Completion, Dispatch, FailureCode, InputRefusal, NotDispatched};
-use tunnel_cua::schema::{Response as CuaResponse, validate_request};
+use tunnel_cua::schema::Response as CuaResponse;
 use tunnel_cua::{CuaLimits, CuaProfile, Operation};
-use tunnel_cua_device::{DeviceState, Dispatcher, SessionFacade, read_commands, request_body};
-use tunnel_cua_export::{BackendProcess, Health, Supervisor};
+use tunnel_cua_device::DeviceState;
+use tunnel_cua_export::BackendProcess;
 
+use self::backend::Ready;
 use self::sessions::{SessionUse, Sessions};
 use crate::config::{CUA_PROFILE_ID, CuaExportSettings};
 use crate::http_forward::HttpBody;
@@ -86,8 +87,6 @@ pub const LEASE_RELEASE: &str = "release_input_lease";
 pub const MAX_SESSIONS: usize = 64;
 /// The default target name when the configuration names none.
 pub const DEFAULT_TARGET: &str = "primary";
-/// How often the startup probe is retried while the backend comes up.
-const PROBE_RETRY: Duration = Duration::from_millis(500);
 
 /// Why a CUA export could not be registered.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,6 +105,9 @@ impl std::error::Error for CuaConfigError {}
 pub struct CuaDiagnostics {
     pub requests: u64,
     pub backend_starts: u64,
+    pub health_probes: u64,
+    pub backend_restarts: u64,
+    pub backend_restart_failures: u64,
     pub backend_start_failures: u64,
     pub dispatched: u64,
     pub not_dispatched: u64,
@@ -123,6 +125,9 @@ pub struct CuaDiagnostics {
 struct Counters {
     requests: AtomicU64,
     backend_starts: AtomicU64,
+    health_probes: AtomicU64,
+    backend_restarts: AtomicU64,
+    backend_restart_failures: AtomicU64,
     backend_start_failures: AtomicU64,
     dispatched: AtomicU64,
     not_dispatched: AtomicU64,
@@ -213,12 +218,6 @@ struct Owner {
 }
 
 const OWNER_STOPPED: &str = "the cua export's backend owner is not running";
-
-struct Ready {
-    supervisor: Supervisor,
-    endpoint: BackendEndpoint,
-    permitted: BTreeSet<Operation>,
-}
 
 impl CuaExport {
     /// Build an export from a validated configuration table. Starts nothing:
@@ -316,6 +315,9 @@ impl CuaExport {
         CuaDiagnostics {
             requests: counters.requests.load(Ordering::Relaxed),
             backend_starts: counters.backend_starts.load(Ordering::Relaxed),
+            health_probes: counters.health_probes.load(Ordering::Relaxed),
+            backend_restarts: counters.backend_restarts.load(Ordering::Relaxed),
+            backend_restart_failures: counters.backend_restart_failures.load(Ordering::Relaxed),
             backend_start_failures: counters.backend_start_failures.load(Ordering::Relaxed),
             dispatched: counters.dispatched.load(Ordering::Relaxed),
             not_dispatched: counters.not_dispatched.load(Ordering::Relaxed),
@@ -509,7 +511,20 @@ impl CuaExport {
 
 impl Owner {
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
-        while let Some(command) = commands.recv().await {
+        loop {
+            let command = if let Some(ready) = &self.backend {
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(ready.next_check) => {
+                        self.maintain().await;
+                        continue;
+                    }
+                    command = commands.recv() => command,
+                }
+            } else {
+                commands.recv().await
+            };
+            let Some(command) = command else { break };
             match command {
                 Command::Session {
                     binding,
@@ -535,8 +550,8 @@ impl Owner {
                     let _ = reply.send(outcome);
                 }
                 Command::Shutdown(reply) => {
-                    if let Some(mut ready) = self.backend.take() {
-                        let _ = ready.supervisor.stop(self.shared.state.as_ref()).await;
+                    if let Some(ready) = self.backend.take() {
+                        ready.stop(&self.shared).await;
                         self.sessions.invalidate(&self.shared);
                     }
                     let _ = reply.send(());
@@ -546,12 +561,12 @@ impl Owner {
     }
 
     async fn admit(&mut self, binding: String, operation: &str) -> OwnerReply<SessionUse> {
-        let ready = match &self.backend {
+        let ready = match &mut self.backend {
             Some(ready) => ready,
             None => {
                 let counters = &self.shared.counters;
                 counters.backend_starts.fetch_add(1, Ordering::Relaxed);
-                let started = self.start().await.map_err(|reason| {
+                let started = Ready::start(&self.shared).await.map_err(|reason| {
                     counters
                         .backend_start_failures
                         .fetch_add(1, Ordering::Relaxed);
@@ -565,79 +580,45 @@ impl Owner {
                 self.backend.insert(started)
             }
         };
+        if !ready.can_admit() {
+            return Err(Box::new(CuaResponse::not_dispatched_retryable(
+                operation,
+                "backend_unavailable",
+                "the cua backend is recovering",
+                true,
+            )));
+        }
         self.sessions
             .admit(binding, operation, ready, &self.shared)
             .await
     }
 
-    async fn start(&self) -> Result<Ready, &'static str> {
-        let mut supervisor = Supervisor::new(self.shared.process.clone());
-        let endpoint = supervisor
-            .start()
-            .await
-            .map_err(|_| "the cua backend did not start or published no loopback address")?;
-
-        // Health: a dispatched, succeeded, read-only, OS-gated probe --
-        // `screen_info`, never a click. Retried while the backend comes up.
-        let probe_body = request_body("screen_info", json!({}));
-        let probe_request = validate_request(&probe_body, self.shared.limits.request_body())
-            .map_err(|_| "the startup probe is not a valid computer.v1 request")?;
-        let prober = SessionFacade::new(
-            Arc::clone(&self.shared.state),
-            Dispatcher::new(endpoint, BTreeSet::from([Operation::ScreenInfo])),
-            SessionId::new(0),
-            self.shared.target.clone(),
-        );
-        let deadline = tokio::time::Instant::now() + self.shared.process.startup;
-        let (probe, evidence) = loop {
-            let dispatch = prober
-                .handle(&probe_body, self.shared.limits.request_body())
-                .await;
-            if let Health::Working(evidence) = supervisor.assess(&probe_request, &dispatch) {
-                break (dispatch, evidence);
-            }
-            if tokio::time::Instant::now() >= deadline {
-                let _ = supervisor.stop(self.shared.state.as_ref()).await;
-                return Err("the cua backend never answered its read-only health probe");
-            }
-            tokio::time::sleep(PROBE_RETRY).await;
+    async fn maintain(&mut self) {
+        let Some(mut ready) = self.backend.take() else {
+            return;
         };
-
-        let commands = match read_commands(endpoint).await {
-            Ok(commands) => commands,
+        // While draining, new requests are refused by can_admit. Do not
+        // allow an earlier capture to land in the replacement's registry.
+        if !ready.needs_restart(&self.shared).await || self.sessions.in_use() {
+            self.backend = Some(ready);
+            return;
+        }
+        let replacement = ready.restart(&self.shared).await;
+        // Supervisor::restart has invalidated the registries even when
+        // replacement startup fails. The next admission may start afresh.
+        self.sessions.invalidate(&self.shared);
+        let counters = &self.shared.counters;
+        match replacement {
+            Ok(next) => {
+                self.backend = Some(next);
+                counters.backend_restarts.fetch_add(1, Ordering::Relaxed);
+            }
             Err(_) => {
-                let _ = supervisor.stop(self.shared.state.as_ref()).await;
-                return Err("the cua backend's command listing could not be read");
+                counters
+                    .backend_restart_failures
+                    .fetch_add(1, Ordering::Relaxed);
             }
-        };
-        let authority = CaptureAuthority::from_version_reading(
-            &Dispatcher::new(endpoint, BTreeSet::new())
-                .read_version()
-                .await,
-        );
-        let upstream = UpstreamSupport::new(&commands, evidence, authority);
-        let grant = Operation::ALL
-            .into_iter()
-            .fold(CallerGrant::none(), CallerGrant::with);
-        let permitted = negotiate(&self.shared.local, &upstream, &grant);
-
-        // M5-C19 option (b): declare the point space only if the backend's
-        // own screen-size reading agrees with it.
-        let declared = self
-            .shared
-            .point_space
-            .filter(|space| point_space_agrees(space, &probe));
-        self.shared.counters.point_space_refused.store(
-            self.shared.point_space.is_some() && declared.is_none(),
-            Ordering::Relaxed,
-        );
-        self.shared.state.declare_point_space(declared);
-
-        Ok(Ready {
-            supervisor,
-            endpoint,
-            permitted,
-        })
+        }
     }
 }
 

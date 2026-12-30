@@ -1,8 +1,8 @@
 # Demo: computer use (CUA) through a local relay
 
-Status: written for task rows M5-C20 to M5-C28 on 2026-09-26, on branch
-`feat-cua-demo`. It covers a Linux guest only; macOS and Windows guests are
-not built yet (see [What is not covered](#what-is-not-covered)).
+This demo runs on a disposable Linux guest (M5-C20 through M5-C28).
+The [macOS guest procedure](cua-macos-vm.md) covers separate permission
+and display probes. See [What is not covered](#what-is-not-covered).
 
 ## Reuse an already prepared synthetic guest
 
@@ -306,19 +306,21 @@ status.**
 
 ## What is not covered
 
-- **macOS and Windows guests** (M5-03): not built. The macOS path needs a
-  golden image with Screen Recording and Accessibility granted to the
-  server's Python *inside the guest*, and a permission-denied variant.
-  Windows needs an interactive (not Session 0) desktop.
-- **A non-identity display scale** (M5-C19): the Linux guest runs at 1x, so
-  the point-space derivation is proven at 2x only against the Lane A
-  fixture.
+- **macOS and Windows through the relay** (M5-03). The separate macOS
+  probes measured permission-denied guests. Testing granted access still
+  requires a person to approve Screen Recording and Accessibility inside
+  a disposable guest (M5-C31). Windows needs an interactive desktop.
+- **A non-identity display scale through the relay** (M5-C19). The Linux
+  guest runs at 1x. The 2x evidence comes from the synthetic fixture and
+  dimension measurements on a macOS guest without permissions (M5-C33).
 - **Session eviction in a guest** (M5-C29). The synthetic fixture exercises
   a full table, the [five-minute idle rule](../integrations.md), active
   input and lost replies. This single-principal VM run does not exercise
   competing leases.
-- **Restart on a failed health probe** (M5-C23), **grant revision delivery**
-  (M5-C05) and **per-operation grants** (M5-C28).
+- **Backend replacement through the relay** (M5-C23). The export checks
+  [backend health](../integrations.md#supervising-the-backend). Killing
+  and replacing a guest backend mid-session requires a separate run.
+- **Grant revision delivery** (M5-C05) and **per-operation grants** (M5-C28).
 - **Real desktops in CI**. The hosted Linux job runs the opt-in
   `--features cua` library tests against synthetic fixtures (M5-C24).
   This demo requires a disposable guest.

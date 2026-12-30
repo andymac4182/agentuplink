@@ -431,6 +431,23 @@ configured endpoint: it starts it, stops it, restarts it, and probes whether it
 can act. `crates/tunnel-cua-export` is that supervisor, and the three things it
 does are separated on purpose.
 
+**Recovery.** After startup the export owner sends a read-only
+`screen_info` probe every 30 seconds. It checks the supervised process as
+well as the response. A failed probe suspends admission with retryable
+`backend_unavailable`. A successful confirmation 500 ms later restores the
+same generation. A second failure or a known child exit retires it.
+The owner waits until outstanding requests finish, then calls
+`Supervisor::restart`. The device invalidates all leases and captures even
+if the replacement fails to start. The owner re-reads the endpoint, command
+list, version and display size before admitting new sessions. A failed
+restart leaves the backend stopped until another request arrives.
+
+Reacquire the lease and capture the replacement desktop before sending
+coordinates. A restart cannot establish whether an operation with an
+unknown outcome took effect. The export never replays it. Counters report
+periodic probes, successful restarts and failed restarts without request
+contents.
+
 **Lifecycle.** The backend is started in its own process group. On every end of
 its life that the device lives to see, the device signals that whole group with
 `SIGKILL`, so a wrapper (`uvx`, a shell script, a Python launcher) cannot leave

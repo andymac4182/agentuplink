@@ -11,7 +11,7 @@ use tunnel_cua::Operation;
 use tunnel_cua::lease::{LeaseGrant, LeaseRefusal, SessionId};
 use tunnel_cua::outcome::{Completion, Dispatch};
 use tunnel_cua::schema::Response as CuaResponse;
-use tunnel_cua_device::{Dispatcher, SessionFacade};
+use tunnel_cua_device::SessionFacade;
 
 use super::retention::{Retention, retention};
 use super::{LeaseOutcome, MAX_SESSIONS, OwnerReply, Ready, Shared};
@@ -89,6 +89,12 @@ impl Drop for SessionUse {
 }
 
 impl Sessions {
+    pub(super) fn in_use(&mut self) -> bool {
+        self.by_binding
+            .values_mut()
+            .any(|entry| Arc::get_mut(entry).is_none())
+    }
+
     /// An acknowledged supervisor stop has cleared the backend registries.
     /// Keep the ID counter monotonic across backend generations.
     pub(super) fn invalidate(&mut self, shared: &Shared) {
@@ -167,13 +173,7 @@ impl Sessions {
         }
         self.next = next;
         let session = Arc::new(Session {
-            facade: SessionFacade::new(
-                Arc::clone(&shared.state),
-                Dispatcher::new(ready.endpoint, ready.permitted.clone())
-                    .watching(ready.supervisor.lifecycle_epoch()),
-                SessionId::new(next),
-                shared.target.clone(),
-            ),
+            facade: ready.session(shared, SessionId::new(next)),
             born: now,
             last_finish_ns: AtomicU64::new(0),
             ambiguous_input: AtomicBool::new(false),

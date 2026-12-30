@@ -87,3 +87,33 @@ theorem release_requires_completed_idle (idle : Option Nat) (held ambiguous : Bo
   cases idle <;> cases held <;> cases ambiguous <;> simp [decideRetention]
 
 end SessionRetention
+
+namespace BackendMonitor
+
+inductive State where
+  | ready | confirming | draining
+
+inductive Observation where
+  | working | probeFailed | exited
+
+def step : State → Observation → State
+  | .draining, _ | _, .exited => .draining
+  | _, .working => .ready
+  | .ready, .probeFailed => .confirming
+  | .confirming, .probeFailed => .draining
+
+theorem admission_needs_health (s : State) (o : Observation) :
+    step s o = .ready ↔ s ≠ .draining ∧ o = .working := by
+  cases s <;> cases o <;> simp [step]
+
+theorem confirm_one_missed_read (s : State) (o : Observation) :
+    step s o = .confirming ↔ s = .ready ∧ o = .probeFailed := by
+  cases s <;> cases o <;> simp [step]
+
+theorem draining_is_final (events : List Observation) :
+    events.foldl step .draining = .draining := by
+  induction events with
+  | nil => rfl
+  | cons e _ ih => cases e <;> exact ih
+
+end BackendMonitor

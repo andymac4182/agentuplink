@@ -477,6 +477,17 @@ async fn a_dropped_acquire_never_strands_a_lease() {
     backend.stop();
 }
 
+/// A paused Tokio clock jumps to the next timer when the runtime is idle.
+/// Keep it runnable during loopback health reads so that only explicit
+/// advances count toward the lease deadline, down to the last nanosecond.
+fn hold_clock() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async {
+        loop {
+            tokio::task::yield_now().await;
+        }
+    })
+}
+
 async fn borrow_session(export: &CuaExport, binding: &str) -> SessionUse {
     export
         .session(binding.to_owned(), "describe")
@@ -520,7 +531,11 @@ async fn capacity_protects_active_and_leased_bindings_then_evicts_oldest_idle() 
     assert_eq!(export.diagnostics().sessions, MAX_SESSIONS as u64);
     let still_held = call(&export, "newcomer", LEASE_ACQUIRE, json!({})).await;
     assert_eq!(still_held["error"]["code"], "lease_held_by_another_session");
-    assert_eq!(backend.ledger().len(), before);
+    assert!(
+        backend.ledger().entries()[before..]
+            .iter()
+            .all(|e| e.command == "get_screen_size")
+    );
     drop((newcomer, loans));
     tokio::time::resume();
     export.shutdown().await;
@@ -536,6 +551,7 @@ async fn idle_limit_starts_when_the_last_exchange_finishes() {
     assert_eq!(outcome(&first), "answered_locally");
     let before = backend.ledger().len();
     tokio::time::pause();
+    let clock = hold_clock();
     let earlier = borrow_session(&export, "a").await;
     let later = borrow_session(&export, "a").await;
     drop(later);
@@ -556,7 +572,12 @@ async fn idle_limit_starts_when_the_last_exchange_finishes() {
     let denied = call(&export, "a", "type_text", json!({"text":"x"})).await;
     assert_eq!(outcome(&denied), "not_dispatched");
     assert_eq!(export.diagnostics().idle_lease_releases, 1);
-    assert_eq!(backend.ledger().len(), before);
+    assert!(
+        backend.ledger().entries()[before..]
+            .iter()
+            .all(|e| e.command == "get_screen_size")
+    );
+    clock.abort();
     tokio::time::resume();
     let typed = call(&export, "b", "type_text", json!({"text":"y"})).await;
     assert_eq!(outcome(&typed), "ok", "{typed}");
@@ -577,6 +598,7 @@ async fn ambiguous_or_cancelled_input_requires_explicit_release_without_replay()
         let before = backend.ledger().typed_characters();
         backend.faults().set("type_text", fault);
         let mut input = Box::pin(call(&export, "a", "type_text", json!({"text":"x"})));
+        let clock = hold_clock();
         if matches!(fault, Fault::HangAfterLedger) {
             let landed = async {
                 while backend.ledger().typed_characters() == before {
@@ -610,6 +632,7 @@ async fn ambiguous_or_cancelled_input_requires_explicit_release_without_replay()
         assert_eq!(backend.ledger().typed_characters(), before + 1);
         let released = call(&export, "b", LEASE_RELEASE, json!({})).await;
         assert_eq!(outcome(&released), "answered_locally");
+        clock.abort();
         tokio::time::resume();
     }
     export.shutdown().await;
@@ -637,6 +660,209 @@ async fn malformed_leases_do_not_consume_sessions_and_stop_discards_old_grants()
     let acquired = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
     assert_eq!(outcome(&acquired), "answered_locally");
     assert_eq!(export.diagnostics().backend_starts, 2);
+    assert_eq!(backend.ledger().typed_characters(), 0);
+    assert_eq!(backend.ledger().pointer_clicks(), 0);
+    export.shutdown().await;
+    backend.stop();
+}
+
+/// Advance the scheduled check, then let actual loopback and process I/O
+/// run on the real clock. The owner prioritizes a due check over admission.
+async fn advance_check(seconds: u64) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(seconds)).await;
+    tokio::time::resume();
+    tokio::task::yield_now().await;
+}
+
+#[tokio::test]
+async fn one_failed_health_read_holds_admission_then_resumes_the_same_grant() {
+    use tunnel_cua_fixture::Fault;
+    let backend = FixtureBackend::start().await.unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let export = CuaExport::from_settings(&settings(workspace.path(), &backend, None)).unwrap();
+    let lease = call(&export, "a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&lease), "answered_locally");
+    let before = backend.ledger().count("get_screen_size");
+    backend.faults().set("get_screen_size", Fault::SuccessFalse);
+    advance_check(31).await;
+    let held = call(&export, "a", "type_text", json!({"text":"synthetic"})).await;
+    assert_eq!(held["error"]["code"], "backend_unavailable", "{held}");
+    assert_eq!(backend.ledger().typed_characters(), 0);
+    backend.faults().set("get_screen_size", Fault::None);
+    advance_check(1).await;
+    let renewed = call(&export, "a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(lease["result"]["lease"], renewed["result"]["lease"]);
+    assert_eq!(backend.ledger().count("get_screen_size"), before + 2);
+    assert_eq!(export.diagnostics().backend_restarts, 0);
+    assert_eq!(export.diagnostics().health_probes, 2);
+    assert_eq!(backend.ledger().typed_characters(), 0);
+    export.shutdown().await;
+    backend.stop();
+}
+
+/// The next wrapper start publishes a separately selected fixture endpoint.
+/// This never invokes a desktop service or uses host input.
+fn switchable_export(workspace: &Path, first: &FixtureBackend) -> (CuaExport, PathBuf) {
+    let mut config = settings(
+        workspace,
+        first,
+        Some((u32::from(SCREEN_WIDTH), u32::from(SCREEN_HEIGHT))),
+    );
+    let selection = workspace.join("next.address");
+    std::fs::write(&selection, first.address().to_string()).unwrap();
+    config.backend.args[1] =
+        r#"cat "$2" > "$1.tmp" && mv "$1.tmp" "$1" && exec cat >/dev/null"#.to_owned();
+    config.backend.args.push(selection.display().to_string());
+    (CuaExport::from_settings(&config).unwrap(), selection)
+}
+
+#[tokio::test]
+async fn confirmed_failure_drains_then_replaces_the_endpoint_and_invalidates_authority() {
+    use tunnel_cua_fixture::Fault;
+    let first = FixtureBackend::start().await.unwrap();
+    let second = FixtureBackend::start().await.unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (export, selection) = switchable_export(workspace.path(), &first);
+    let lease = call(&export, "a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&lease), "answered_locally");
+    let capture = call(&export, "a", "capture", json!({})).await;
+    let old_capture = capture["result"]["capture"].as_u64().unwrap();
+    let active = borrow_session(&export, "a").await;
+    let old_session = active.id();
+    std::fs::write(selection, second.address().to_string()).unwrap();
+    first
+        .faults()
+        .set("get_screen_size", Fault::DropAfterLedger);
+    advance_check(31).await;
+    let confirming = call(&export, "a", "describe", json!({})).await;
+    assert_eq!(confirming["error"]["code"], "backend_unavailable");
+    advance_check(1).await;
+    let draining = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(draining["error"]["code"], "backend_unavailable");
+    assert_eq!(export.diagnostics().health_probes, 2);
+    assert_eq!(export.diagnostics().backend_restarts, 0);
+    assert!(second.ledger().is_empty());
+    drop(active);
+    advance_check(1).await;
+    let denied = call(&export, "a", "type_text", json!({"text":"synthetic"})).await;
+    assert_eq!(denied["error"]["code"], "lease_not_held", "{denied}");
+    assert_eq!(export.diagnostics().backend_restarts, 1);
+    assert_ne!(borrow_session(&export, "a").await.id(), old_session);
+    assert_eq!(export.inner.shared.state.capture_count().await, 0);
+    let lease = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&lease), "answered_locally");
+    let stale = call(
+        &export,
+        "b",
+        "click",
+        json!({"x":1,"y":1,"capture":old_capture}),
+    )
+    .await;
+    assert_eq!(outcome(&stale), "not_dispatched");
+    assert_eq!(second.ledger().pointer_clicks(), 0);
+    let fresh = call(&export, "b", "capture", json!({})).await;
+    let fresh_id = fresh["result"]["capture"].as_u64().unwrap();
+    let clicked = call(
+        &export,
+        "b",
+        "click",
+        json!({"x":2,"y":3,"capture":fresh_id}),
+    )
+    .await;
+    assert_eq!(outcome(&clicked), "ok", "{clicked}");
+    assert_eq!(second.ledger().pointer_clicks(), 1);
+    assert_eq!(first.ledger().pointer_clicks(), 0);
+    assert_eq!(
+        first.ledger().typed_characters() + second.ledger().typed_characters(),
+        0
+    );
+    export.shutdown().await;
+    first.stop();
+    second.stop();
+}
+
+#[tokio::test]
+async fn failed_replacement_clears_authority_before_another_start() {
+    use tunnel_cua_fixture::Fault;
+    let backend = FixtureBackend::start().await.unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (export, selection) = switchable_export(workspace.path(), &backend);
+    let lease = call(&export, "a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&lease), "answered_locally");
+    let capture = call(&export, "a", "capture", json!({})).await;
+    assert_eq!(outcome(&capture), "ok");
+    assert_eq!(export.inner.shared.state.capture_count().await, 1);
+
+    // A malformed publication is rejected before any network connection.
+    std::fs::write(&selection, "invalid-endpoint").unwrap();
+    backend
+        .faults()
+        .set("get_screen_size", Fault::DropAfterLedger);
+    advance_check(31).await;
+    let waiting = call(&export, "a", "describe", json!({})).await;
+    assert_eq!(waiting["error"]["code"], "backend_unavailable");
+    advance_check(1).await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while export.diagnostics().backend_restart_failures == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("replacement should fail");
+    assert_eq!(export.diagnostics().sessions, 0);
+    assert_eq!(export.diagnostics().backend_restarts, 0);
+    assert_eq!(export.inner.shared.state.capture_count().await, 0);
+
+    backend.faults().set("get_screen_size", Fault::None);
+    std::fs::write(&selection, backend.address().to_string()).unwrap();
+    let denied = call(&export, "a", "type_text", json!({"text":"synthetic"})).await;
+    assert_eq!(denied["error"]["code"], "lease_not_held", "{denied}");
+    let allowed = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&allowed), "answered_locally");
+    assert_eq!(export.diagnostics().backend_starts, 2);
+    assert_eq!(backend.ledger().typed_characters(), 0);
+    export.shutdown().await;
+    backend.stop();
+}
+
+#[tokio::test]
+async fn child_exit_retires_the_generation_even_if_the_fixture_still_responds() {
+    let backend = FixtureBackend::start().await.unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let mut config = settings(workspace.path(), &backend, None);
+    let finish = workspace.path().join("finish-first-wrapper");
+    // Only our synthetic wrapper exits. Its loopback fixture stays up, so
+    // an implementation relying on a health response alone would pass it.
+    config.backend.args[1] = r#"
+        printf %s "$0" > "$1.tmp" && mv "$1.tmp" "$1" || exit 1
+        if [ -e "$2" ]; then exec cat >/dev/null; fi
+        while [ ! -e "$2" ]; do sleep 0.02; done
+    "#
+    .to_owned();
+    config.backend.args.push(finish.display().to_string());
+    let export = CuaExport::from_settings(&config).unwrap();
+    let lease = call(&export, "a", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&lease), "answered_locally");
+    let prior = borrow_session(&export, "a").await.id();
+    std::fs::write(finish, b"").unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while export.diagnostics().backend_restarts == 0 {
+            let result = call(&export, "a", "describe", json!({})).await;
+            assert!(matches!(
+                outcome(&result),
+                "answered_locally" | "not_dispatched"
+            ));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("wrapper exit must schedule recovery");
+    assert_eq!(export.diagnostics().health_probes, 0);
+    assert_eq!(export.diagnostics().backend_restarts, 1);
+    assert_ne!(borrow_session(&export, "a").await.id(), prior);
+    let freely_acquired = call(&export, "b", LEASE_ACQUIRE, json!({})).await;
+    assert_eq!(outcome(&freely_acquired), "answered_locally");
     assert_eq!(backend.ledger().typed_characters(), 0);
     assert_eq!(backend.ledger().pointer_clicks(), 0);
     export.shutdown().await;
