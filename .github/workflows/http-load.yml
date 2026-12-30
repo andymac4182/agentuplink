@@ -176,10 +176,11 @@ jobs:
           fi
           cargo test --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
           cargo build --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
+          # Round-robin across exit processes so each one shares the handshake load.
           if [[ "$SUITE" == wake-fleet ]]; then
             python3 -IB scripts/relay-fleet.py --relay target/release/tunnel-relay \
               --program target/release/examples/relay_fleet --private --loopback-ports \
-              --relay-workers 3 --exit-workers 1 --ws 20000 --per-process 2500 --rate 160 \
+              --relay-workers 3 --exit-workers 1 --ws 20000 --per-process 2500 --interleave-workers --rate 160 \
               --idle 30 --prime-rps 800 --calls 1250x256/256 --callers 384 \
               --call-seconds 70 --trim-seconds 5 --target-rps 1000 --park-cycles 3 \
               --park-seconds 90 --park-check-after 150 --parked-limit-mib 900 \
