@@ -776,7 +776,7 @@ async fn probe_exact_canary(
     expected_canary: &str,
 ) -> Result<bool> {
     let ingress = consumer_addr_other_than(cluster, owner_node)?;
-    let mut stream = wait_for_consumer_stream(
+    let mut stream = match wait_for_consumer_stream(
         ingress,
         &harness.pki.server_ca.certificate_der,
         token,
@@ -785,11 +785,22 @@ async fn probe_exact_canary(
         STARTUP_TIMEOUT,
     )
     .await
-    .map_err(|error| {
-        HarnessError::Process(format!(
-            "tenant race {phase} admission to owner {owner_node} failed: {error}"
-        ))
-    })?;
+    {
+        Ok(stream) => stream,
+        Err(error) => {
+            // Preserve the original refusal even if a shutting-down relay no
+            // longer provides a snapshot. These are cumulative, bounded
+            // stage/cause counters, not evidence of dispatch for this probe.
+            let faults = cluster
+                .peer_fault_stages()
+                .await
+                .map(|stages| super::format_peer_fault_stages(&stages))
+                .unwrap_or_else(|_| "snapshot unavailable".into());
+            return Err(HarnessError::Process(format!(
+                "tenant race {phase} admission to owner {owner_node} failed: {error}; cumulative peer faults: {faults}"
+            )));
+        }
+    };
     let record = format!("tenant-race-{phase}");
     let matched = stream
         .round_trip(record.as_bytes(), expected_canary.as_bytes())
