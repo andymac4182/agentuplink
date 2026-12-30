@@ -2338,6 +2338,70 @@ async fn quic_that_never_gets_to_http3_is_not_chosen() -> TestResult {
     server.stop().await
 }
 
+/// A single configured carrier keeps the existing setup contract: QUIC and
+/// local H3 construction are enough to return a pooled connection. A later
+/// request owns any wait for the peer's initial SETTINGS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_http3_carrier_does_not_wait_for_peer_settings_to_connect() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let quic = pki
+        .identity(&b)
+        .quinn_server_config(pki.ca.pem().as_bytes())?;
+    let endpoint = quic_endpoint(quic, udp)?;
+    let destination = fixture_peer(endpoint.local_addr()?);
+    let peer = tokio::spawn(async move {
+        let incoming = endpoint.accept().await.ok_or("no connection")?;
+        let connection = incoming.await?;
+        let _ = connection.closed().await;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let (client, _) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http3)?;
+    let handle = timeout(PATIENCE, client.connect(destination)).await??;
+    assert_eq!(in_use(&client).await, PeerCarrier::Http3);
+    drop(handle);
+    client.shutdown().await?;
+    timeout(PATIENCE, peer).await???;
+    Ok(())
+}
+
+/// The production server keeps accepting after H3 construction without a
+/// separate peer-SETTINGS gate. This preserves its established handshake
+/// behavior for clients that complete QUIC before sending HTTP/3 control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_http3_server_does_not_gate_on_peer_settings() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        handshake_timeout: Duration::from_millis(250),
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start(&pki, &b, pins(&[&a]), limits, &[PeerCarrier::Http3]).await?;
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(
+        pki.identity(&a)
+            .quinn_client_config(pki.ca.pem().as_bytes())?,
+    );
+    let connection = timeout(PATIENCE, endpoint.connect(server.udp, SERVER_NAME)?).await??;
+
+    // This raw QUIC peer never creates an H3 connection and therefore sends
+    // no SETTINGS. The production server must not close it at the handshake
+    // deadline while request acceptance waits for H3 control progress.
+    sleep(Duration::from_millis(500)).await;
+    assert!(
+        connection.close_reason().is_none(),
+        "production server unexpectedly gated on peer SETTINGS"
+    );
+
+    connection.close(0_u32.into(), b"settings compatibility test done");
+    endpoint.close(0_u32.into(), b"settings compatibility test done");
+    server.stop().await?;
+    Ok(())
+}
+
 /// HTTP/3 may send a stream of padding when it has room for one. A peer that
 /// gives none for it is still heard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -10,6 +10,7 @@ mod server;
 
 use std::{
     fmt,
+    future::Future,
     net::SocketAddr,
     sync::{Arc, atomic::AtomicUsize},
 };
@@ -141,6 +142,41 @@ pub enum Error {
     /// The configured application limits are inconsistent or out of range.
     #[error("invalid HTTP/3 peer limits")]
     InvalidLimits,
+}
+
+/// Failure while waiting for the peer's initial HTTP/3 SETTINGS frame.
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    /// The caller's absolute setup deadline elapsed.
+    #[error("HTTP/3 peer SETTINGS deadline elapsed")]
+    Timeout,
+    /// The HTTP/3 connection failed before peer SETTINGS arrived.
+    #[error("HTTP/3 peer SETTINGS failed: {0}")]
+    Connection(h3::error::ConnectionError),
+}
+
+/// Wait for initial peer SETTINGS without extending the caller's setup budget.
+///
+/// The future must be the connection's `wait_for_peer_settings` operation.
+/// This helper deliberately has no skip or optional mode: callers that retain
+/// a compatibility path where SETTINGS are consumed by later request handling
+/// can keep that path explicit at the call site.
+pub async fn wait_for_peer_settings_until<F>(
+    deadline: Instant,
+    wait: F,
+) -> Result<(), SettingsError>
+where
+    F: Future<Output = Result<(), h3::error::ConnectionError>>,
+{
+    if Instant::now() >= deadline {
+        return Err(SettingsError::Timeout);
+    }
+
+    match timeout_at(deadline, wait).await {
+        Ok(Ok(())) if Instant::now() < deadline => Ok(()),
+        Ok(Ok(())) | Err(_) => Err(SettingsError::Timeout),
+        Ok(Err(error)) => Err(SettingsError::Connection(error)),
+    }
 }
 
 /// Caller-owned client TLS policy constrained to this HTTP/3 protocol.
@@ -361,10 +397,9 @@ impl PeerClient {
                     .map_err(|_| Error::Timeout)?
                     .map_err(|error| Error::Transport(error.to_string()))?;
             ensure_before(setup_deadline)?;
-            timeout_at(setup_deadline, driver.wait_for_peer_settings())
+            wait_for_peer_settings_until(setup_deadline, driver.wait_for_peer_settings())
                 .await
-                .map_err(|_| Error::Timeout)?
-                .map_err(|error| Error::Transport(error.to_string()))?;
+                .map_err(map_settings_error)?;
             ensure_before(setup_deadline)?;
             Ok::<_, Error>((driver, sender, peer_identity))
         }
@@ -824,6 +859,13 @@ fn classify_connection_error(error: h3::error::ConnectionError) -> Error {
         Error::Interrupted
     } else {
         Error::Transport(error.to_string())
+    }
+}
+
+fn map_settings_error(error: SettingsError) -> Error {
+    match error {
+        SettingsError::Timeout => Error::Timeout,
+        SettingsError::Connection(error) => classify_connection_error(error),
     }
 }
 

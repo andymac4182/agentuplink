@@ -63,10 +63,9 @@ impl ServerConnection {
                 .build::<_, Bytes>(h3_quinn::Connection::new(connection.clone()))
                 .await
                 .map_err(classify_connection_error)?;
-            timeout_at(setup_deadline, http.wait_for_peer_settings())
+            super::wait_for_peer_settings_until(setup_deadline, http.wait_for_peer_settings())
                 .await
-                .map_err(|_| Error::Timeout)?
-                .map_err(classify_connection_error)?;
+                .map_err(super::map_settings_error)?;
             ensure_before(setup_deadline)?;
             Ok::<_, Error>((peer_identity, http))
         };

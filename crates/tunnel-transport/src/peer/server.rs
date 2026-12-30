@@ -569,6 +569,10 @@ where
     // authenticated node scope; it remains held through connection drain.
     let _connection_admission = peer_admission.bind_global_reservation(global_connection)?;
 
+    // Preserve the production listener's setup contract: build the H3
+    // connection, then let request acceptance drive peer control-frame
+    // progress. The standalone shared adapter has a stricter SETTINGS-ready
+    // constructor and is not used for this compatibility path.
     let quic = h3_quinn::Connection::new(connection.clone());
     let mut builder = h3::server::builder();
     builder.max_field_section_size(limits.max_header_bytes as u64);

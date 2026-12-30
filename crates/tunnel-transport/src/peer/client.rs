@@ -18,6 +18,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use mesh_transport::admission::{AdmissionBudget, AdmissionReservation, AdmissionResource};
+use mesh_transport::http3::{SettingsError, wait_for_peer_settings_until};
 use mesh_transport::pool::{self, IdleEviction, LinkUsage, Pool};
 
 use super::{
@@ -41,6 +42,13 @@ pub(super) struct Dialed {
     pub(super) identity: TlsIdentity,
     pub(super) sender: RequestSender,
     pub(super) driver_task: JoinHandle<Result<(), PeerTransportError>>,
+}
+
+fn map_settings_error(error: SettingsError) -> PeerTransportError {
+    match error {
+        SettingsError::Timeout => PeerTransportError::Timeout,
+        SettingsError::Connection(error) => PeerTransportError::H3(error.to_string()),
+    }
 }
 
 /// An on-demand authenticated peer client with one pooled connection and one
@@ -627,9 +635,13 @@ impl PeerClient {
         if self.dialers.len() > 1 {
             // QUIC alone proves the key. Another carrier may work where this
             // peer never gets to HTTP/3 ([`tcp::start_client`]).
-            with_checkout_deadline(&self.cancel, deadline, driver.wait_for_peer_settings())
-                .await?
-                .map_err(|error| PeerTransportError::H3(error.to_string()))?;
+            with_checkout_deadline(
+                &self.cancel,
+                deadline,
+                wait_for_peer_settings_until(deadline, driver.wait_for_peer_settings()),
+            )
+            .await?
+            .map_err(map_settings_error)?;
         }
         let driver_cancel = connection_cancel.clone();
         let driver_phase = phase.clone();
