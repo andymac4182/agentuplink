@@ -35,6 +35,9 @@ mod heap {
         PEAK.store(live, Ordering::Relaxed);
     }
 
+    #[cfg(not(feature = "peak-allocation"))]
+    fn observe_peak(_: u64) {}
+
     #[cfg(feature = "peak-allocation")]
     fn observe_peak(live: u64) {
         let mut peak = PEAK.load(Ordering::Relaxed);
@@ -51,7 +54,6 @@ mod heap {
             ALLOC.fetch_add(1, Ordering::Relaxed);
             REQUESTED.fetch_add(size as u64, Ordering::Relaxed);
             let live = LIVE.fetch_add(size as u64, Ordering::Relaxed) + size as u64;
-            #[cfg(feature = "peak-allocation")]
             observe_peak(live);
         }
         ptr
@@ -86,7 +88,6 @@ mod heap {
                     LIVE.fetch_sub((old.size() - size) as u64, Ordering::Relaxed)
                         - (old.size() - size) as u64
                 };
-                #[cfg(feature = "peak-allocation")]
                 observe_peak(new_live);
             }
             p
@@ -197,6 +198,12 @@ impl Sample {
         self.values[2]
     }
 
+    // Grouped CSV windows sum positive growth. A later free in a different
+    // window must not cancel an earlier retained allocation.
+    fn positive_live_bytes(&self) -> u64 {
+        self.values[3]
+    }
+
     pub fn net_live_bytes(&self) -> i128 {
         self.net_live
     }
@@ -226,9 +233,9 @@ impl Sample {
             for (v, delta) in total.values.iter_mut().zip(sample.values) {
                 *v += delta;
             }
-            total.net_live += sample.net_live;
-            total.peak_extra_live = total.peak_extra_live.max(sample.peak_extra_live);
-            total.ns += sample.ns;
+            total.net_live += sample.net_live_bytes();
+            total.peak_extra_live = total.peak_extra_live.max(sample.peak_extra_live_bytes());
+            total.ns += sample.elapsed_ns();
         }
         total
     }
@@ -262,7 +269,6 @@ pub struct Report {
 }
 
 pub const CPU: bool = cfg!(feature = "cpu");
-pub const PEAK: bool = cfg!(feature = "peak-allocation");
 pub const REPEATS: usize = if CPU { 5 } else { 3 };
 
 impl Report {
@@ -317,20 +323,19 @@ impl Report {
         };
         let mut fields: [String; 5] = std::array::from_fn(|_| String::new());
         let mut verdict = if limit.is_some() { "pass" } else { "reference" };
-        for (j, name) in [
-            "alloc_op",
-            "realloc_op",
-            "bytes_op",
-            "live_bytes_op",
-            "instructions_op",
-        ]
-        .iter()
-        .enumerate()
-        {
+        type Column = (&'static str, fn(&Sample) -> u64);
+        const COLUMNS: [Column; 5] = [
+            ("alloc_op", Sample::allocations),
+            ("realloc_op", Sample::reallocations),
+            ("bytes_op", Sample::requested_bytes),
+            ("live_bytes_op", Sample::positive_live_bytes),
+            ("instructions_op", Sample::instructions),
+        ];
+        for (j, (name, read)) in COLUMNS.into_iter().enumerate() {
             if CPU != (j == 4) {
                 continue;
             }
-            let mut totals = samples.each_ref().map(|s| s.values[j]);
+            let mut totals = samples.each_ref().map(read);
             totals.sort_unstable();
             if let Some(Limit(a, r, b, l, i)) = limit {
                 let budget = [a, r, b, l, i][j];
@@ -343,7 +348,7 @@ impl Report {
                     let detail = if decision.strict_zero {
                         let repeat = samples
                             .iter()
-                            .position(|s| s.values[j] == decision.checked_total)
+                            .position(|s| read(s) == decision.checked_total)
                             .unwrap()
                             + 1;
                         format!(
@@ -365,7 +370,7 @@ impl Report {
             }
         }
         let mode = if CPU { "cpu" } else { "alloc" };
-        let ns = median(|s| s.ns) as f64 / count as f64;
+        let ns = median(Sample::elapsed_ns) as f64 / count as f64;
         println!(
             "{driver},{mode},{case},{size},{unit},{count},{N},{},{ns:.3},{verdict}",
             fields.join(",")

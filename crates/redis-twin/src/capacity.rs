@@ -2,12 +2,11 @@
 //! travels with its queued request and survives driver lookahead. The consumer
 //! returns it only after staging or dropping that request. No other code can
 //! publish into this lane's channel.
+#[cfg(test)]
+use crate::capacity_word::{BYTES, COUNT, SLOTS};
 use crate::{
     Error,
-    capacity_word::{
-        self, BYTES, CLOSED, COUNT, Decision, INLINE, ITEM, QUEUE_WAIT, SLOT, SLOT_WAIT, SLOTS,
-        WAITING,
-    },
+    capacity_word::{self, CLOSED, Decision, INLINE, ITEM, QUEUE_WAIT, SLOT, SLOT_WAIT, WAITING},
 };
 use atomic_waker::AtomicWaker;
 use std::sync::{

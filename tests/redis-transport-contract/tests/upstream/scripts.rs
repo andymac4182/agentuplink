@@ -200,7 +200,10 @@ async fn lua_debug_yes_sync_and_no_use_bounded_owned_sessions() {
             )
             .await
             .unwrap();
-        assert!(matches!(session.next(end()).await.unwrap(), ScriptDebugEvent::Logs(_)));
+        assert!(matches!(
+            session.next(end()).await.unwrap(),
+            ScriptDebugEvent::Logs(_)
+        ));
         session
             .command(Request::new("continue"), end())
             .await
@@ -214,7 +217,10 @@ async fn lua_debug_yes_sync_and_no_use_bounded_owned_sessions() {
             panic!("Lua debugger did not return its final EVAL reply");
         };
         assert_eq!(finished_mode, mode);
-        assert!(matches!(terminal.messages().last(), Some(Resp::Status(b"<endsession>"))));
+        assert!(matches!(
+            terminal.messages().last(),
+            Some(Resp::Status(b"<endsession>"))
+        ));
         assert!(matches!(reply.value(), Resp::Integer(3)));
         drop(session);
         assert_eq!(
@@ -222,14 +228,21 @@ async fn lua_debug_yes_sync_and_no_use_bounded_owned_sessions() {
             transport::ScriptDebugStatus::Complete(mode)
         );
         assert_eq!(
-            connection.script_debug(ScriptDebugMode::No, end()).await.unwrap_err().sent(),
+            connection
+                .script_debug(ScriptDebugMode::No, end())
+                .await
+                .unwrap_err()
+                .sent(),
             transport::Sent::No
         );
     }
     let factory = server.factory(transport::Login::default());
     let mut connection = factory.connect_exclusive(end()).await.unwrap();
     let script = connection
-        .run(Request::new("SCRIPT").arg("LOAD").arg("return 1 + 2"), end())
+        .run(
+            Request::new("SCRIPT").arg("LOAD").arg("return 1 + 2"),
+            end(),
+        )
         .await
         .unwrap();
     let Resp::Bulk(digest) = script.value() else {
@@ -238,20 +251,28 @@ async fn lua_debug_yes_sync_and_no_use_bounded_owned_sessions() {
     for command in ["EVALSHA", "EVALSHA_RO"] {
         let mode = ScriptDebugMode::Yes;
         connection.script_debug(mode, end()).await.unwrap();
-        let mut session = connection.eval_debug(
-            Request::new(command).arg(digest).arg("0"),
-            ScriptDebugConfig::default(),
-            end(),
-        ).await.unwrap();
-        let ScriptDebugEvent::Rejected { mode: rejected_mode, reply } =
-            session.next(end()).await.unwrap()
+        let mut session = connection
+            .eval_debug(
+                Request::new(command).arg(digest).arg("0"),
+                ScriptDebugConfig::default(),
+                end(),
+            )
+            .await
+            .unwrap();
+        let ScriptDebugEvent::Rejected {
+            mode: rejected_mode,
+            reply,
+        } = session.next(end()).await.unwrap()
         else {
             panic!("debugging a digest should return one Redis error");
         };
         assert_eq!(rejected_mode, mode);
         assert!(matches!(reply.value(), Resp::Error(_)));
         drop(session);
-        connection.script_debug(ScriptDebugMode::No, end()).await.unwrap();
+        connection
+            .script_debug(ScriptDebugMode::No, end())
+            .await
+            .unwrap();
         assert!(matches!(
             connection
                 .run(Request::new(command).arg(digest).arg("0"), end())

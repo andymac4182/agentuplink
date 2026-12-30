@@ -36,6 +36,7 @@ use tokio::runtime::{Builder, Runtime};
 const WARMUP: usize = 256;
 const COUNT: usize = 16_384;
 const REPEATS: usize = meter::REPEATS;
+const PEAK: bool = cfg!(feature = "peak-allocation");
 const BYTE: u8 = 0x57;
 const CACHE_KEY: &[u8] = b"measure\0warm";
 const RETAINED_AGE: Duration = Duration::from_secs(3600);
@@ -702,10 +703,10 @@ fn metadata() -> Result<RunMetadata, String> {
 }
 
 fn run() -> Result<ExitCode, String> {
-    if meter::CPU && meter::PEAK {
+    if meter::CPU && PEAK {
         return Err("choose either --features cpu or --features peak-allocation".to_owned());
     }
-    if !meter::CPU && !meter::PEAK {
+    if !meter::CPU && !PEAK {
         return Err("the shared allocation report requires --features peak-allocation".to_owned());
     }
     let args = env::args().skip(1).collect::<Vec<_>>();
