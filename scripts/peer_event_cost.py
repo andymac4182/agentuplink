@@ -104,11 +104,31 @@ def event_schedule(control, compact):
             yield binary, dict(pair=pair, layout="compact" if binary == compact else "default")
 
 
+def saturation_rows(binaries, hashes):
+    """Run the same images without the offered-rate cap, in all six orders."""
+    links, rounds = 256, 500
+    output = subprocess.check_output(
+        [sys.executable, "-IB", SAMPLER, "--three-way", "--links", str(links),
+         "--rounds", str(rounds), "--idle", "6", *binaries], text=True,
+    )
+    for line, (binary, tags) in zip(output.splitlines(), revision_schedule(binaries), strict=True):
+        row = json.loads(line)
+        if (row["binary"] != str(binary) or row["links"] != links
+                or row["operations"] != links * rounds):
+            raise ValueError("inconsistent saturation workload or binary order")
+        row.update(binary=binary.name, sha256=hashes[binary], test="connection_cost", **tags)
+        yield row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revisions", type=Path, nargs=2, metavar=("BEFORE", "ADMISSION"),
                         help="compare two clean checkouts and the current one in all six orders")
+    parser.add_argument("--saturation", type=Path, metavar="JSONL",
+                        help="also measure uncapped throughput on the same three revision builds")
     args = parser.parse_args()
+    if args.saturation and not args.revisions:
+        parser.error("--saturation requires --revisions")
     if args.revisions:
         roots = [root.resolve() for root in args.revisions] + [Path.cwd()]
         versions = checked_revisions(roots)
@@ -125,6 +145,9 @@ def main():
     if len(set(hashes.values())) != (3 if args.revisions else 2):
         raise SystemExit("expected different executable images")
     run_schedule(schedule, hashes)
+    if args.saturation:
+        rows = list(saturation_rows(binaries, hashes))
+        args.saturation.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
 def run_schedule(schedule, hashes):

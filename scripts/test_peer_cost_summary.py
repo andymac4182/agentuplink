@@ -150,6 +150,32 @@ events = runpy.run_path(str(Path(__file__).with_name('peer_event_cost.py')))
 
 
 class PeerEventCostTests(unittest.TestCase):
+    def test_saturation_binds_same_named_images_to_revision_and_position(self):
+        from unittest.mock import patch
+
+        versions = {Path(s, "peer_stalls"): s for s in ("original", "certificates", "candidate")}
+        hashes = {path: "hash-" + rev for path, rev in versions.items()}
+        schedule = list(events["revision_schedule"](versions))
+        samples = [dict(binary=str(path), links=256, operations=128000) for path, _ in schedule]
+
+        def read(rows):
+            log = "".join(json.dumps(row) + "\n" for row in rows)
+            with patch("subprocess.check_output", return_value=log) as run:
+                result = list(events["saturation_rows"](versions, hashes))
+                self.assertEqual(run.call_args.args[0][-3:], list(versions))
+                return result
+
+        rows = read(samples)
+        self.assertEqual(len(rows), 18)
+        for row, (path, tags) in zip(rows, schedule, strict=True):
+            self.assertEqual(row, dict(binary=path.name, links=256, operations=128000,
+                                       sha256=hashes[path], test="connection_cost", **tags))
+        for bad in (samples[:-1], samples + samples[:1], samples[::-1],
+                    [dict(samples[0], operations=127999)] + samples[1:],
+                    [dict(samples[0], links=128)] + samples[1:]):
+            with self.assertRaises(ValueError):
+                read(bad)
+
     def test_incomplete_setup_keeps_its_position_and_fails_after_all_windows(self):
         import subprocess
         from unittest.mock import patch

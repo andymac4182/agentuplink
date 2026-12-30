@@ -343,10 +343,14 @@ The threshold remains 10,000 verified responses in every full second.
 
 ### Compare peer admission at 20,000 links
 
-Select `peer-revisions` in the **HTTP load test** workflow. It builds
-the original transport (`a2f0d530c`), an admission baseline and the
-selected commit before starting any measurements. The `peer_baseline`
-input selects `initial` (`2a40311b3`) or `partitioned` (`a786da414`).
+Select `peer-revisions` in the **HTTP load test** workflow. It builds two
+baselines and the selected commit before starting any measurements.
+With `peer_baseline=initial` or `partitioned`, the first build is the
+original transport (`a2f0d530c`). The second is the initial admission
+implementation (`2a40311b3`) or the partitioned version (`a786da414`).
+With `peer_baseline=certificates`, the first two builds are the transport
+before (`976316506`) and after (`b889d36aa`) shortening the certificate
+chain sent by each peer.
 To run locally, pass the first two clean checkout paths from the third
 checkout on a Linux host with enough RAM for both endpoints.
 
@@ -361,6 +365,15 @@ Each process dials eight connections at a time, checks every link,
 observes 12 idle seconds, warms up for five seconds and offers 12,000
 requests/s for 60 seconds. The setup time includes the initial echo
 on each link. Compare revisions within each order to limit time drift.
+
+The `certificates` comparison also passes
+`--saturation peer-saturation.jsonl` to the driver. After the capacity
+test passes, the driver reuses the three executables for all six orders
+of the uncapped `connection_cost` test. Each fresh process uses two
+workers, 256 links, six idle seconds and 500 echoes per link. The
+separate file records the revision, executable hash, position, memory
+and CPU costs, and uncapped rate. This measures throughput changes that
+the fixed offer can hide. Only the 20,000-link runs qualify a host.
 
 A setup timeout can leave no request samples. The driver records an
 `incomplete` row with its position, revision, sampler exit code and last
