@@ -60,6 +60,17 @@ other obligations and retain integration tests for scheduling, network I/O,
 persistence, and external APIs. [The task tracker](../../docs/tasks.md#crate-factoring)
 records the rollout.
 
+## Hosted verification at `74f6d5d49`
+
+The [hosted proof run](https://github.com/andymac4182/agentuplink/actions/runs/52805009178/job/163451893289)
+passed for all 54 workspace members and all nine standalone packages.
+The log counts matched each of the 62 common-runner suite declarations
+at that revision. Their 359 Lean theorems, 167 Kani harnesses and 622
+reached covers combine with the catalog's 23, 15 and 43 respectively
+to reproduce the local totals below. The separate catalog checks passed
+16 Rust comparisons and 60 report tests and detected all 11 Lean and
+20 Kani mutations. These counts describe this commit only.
+
 ## Workspace and standalone verification at `a03646789`
 
 All 63 first-party packages have a Lean suite and Kani harnesses.

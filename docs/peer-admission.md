@@ -184,6 +184,48 @@ limits still affect when a stream finishes.
 deadlines, cancellation and queue delay. No route or payload determines
 the class.
 
+### Classified opens on a live link
+
+Call `PeerConnectionHandle::configure_isolation` with the class limits once
+per link. Every handle for that link shares the policy. Repeating those
+limits is safe. A different partition, a zero class limit or a sum above
+the link, peer or global limit is rejected. The caller chooses a class on
+each protected open. Ordinary opens still use the same peer and global
+counters and can use slots that an application leaves unclassified.
+
+The order of acquisition matters. An ordinary open can own a local permit
+while waiting for shared capacity. When a classified open has a shared
+active slot but no local permit, it takes one bounded queue entry and
+returns the active slot before parking. It keeps its class turn. Once the
+local permit arrives, it reclaims shared capacity under the original
+deadline and releases the queue entry on dispatch or exit. Otherwise
+two opens could each hold the last permit needed by the other.
+
+Split streams share the class permit and one first-response record.
+A typed refusal observed on the first response head can clarify a later
+generic write failure on that stream. A successful head or an untyped
+failure closes that opportunity. A locally cancelled write never uses
+this shortcut. A lost response after owner dispatch still leaves the
+application outcome ambiguous.
+
+The [carrier tests](../crates/tunnel-transport/tests/peer_admission/main.rs)
+at `4ea7dca73` passed ten consecutive runs of all five cases over live
+HTTP/2 and HTTP/3. They check saturation, deadline rollback, retirement,
+ordinary and classified traffic sharing one directory, and first-head
+refusals. The two regressions first failed on the old behavior. The
+[formal suite](../formal/workspace/tunnel-transport/README.md) covers
+the one-stream evidence rule. Queue scheduling and live carrier behavior
+are exercised by the Rust tests.
+
+The [benchmark](../crates/tunnel-transport/examples/mesh_bench/peer_measure.rs)
+has an opt-in `--peer-measure 1` client mode. Both sides retain one warmed
+connection. The baseline calls the ordinary open method. The candidate
+opens by class on the same type of connection. Each run reports actual
+admission peaks, leftovers and refusal counters. Peer open latency includes
+opening the request on the carrier. The per-class queue delay only counts
+time spent in the class admission path. Keep these metrics separate from
+the earlier [application-side experiments](mesh-mixed-load.md).
+
 ## Verification boundary
 
 Source tests exercise peer isolation, same-name distinct relays, alternate

@@ -494,7 +494,28 @@ Rust 1.100.1 and strict peer transport and cluster-runtime Clippy. Five
 transport unit runs passed 119 tests each. The carrier, stalled-stream and
 GOAWAY suites passed 75 tests, with three opt-in cases ignored.
 
-Residual integration gates: only the H3 DATA receive step is shared so far. H3 writes still use `tunnel-transport`'s custom `H3Tx` lifecycle and reset state; the shared body writer resets the underlying request stream directly, so replacing the writer requires a seam that also preserves the wrapper's `ended`/drop-reset ownership. SETTINGS setup also differs: the shared adapter requires peer SETTINGS under its absolute setup deadline on both sides, while the production dialer waits only when multiple carriers are configured and the production server begins request acceptance after H3 build. Keep these lifecycle and readiness semantics while composing or removing duplicate adapter ownership. Also preserve startup-owned mTLS identity and pin snapshots, established limits, certainty and GOAWAY behavior, production policy/liveness, and the existing envelope. Drive the real public/remote forwarding and owner dispatch path, with no dispatch or retry after a possible side effect. Run the multi-relay membership rotation/withdrawal-under-load, cancellation/resource-release, blackhole, and no-fallback/no-replay scenarios. The issue's linked gates #358 (peer identity isolation), #360 (cancellation resource release), and #362 (mixed-version rolling upgrade and rollback) remain required, followed by the full M7 acceptance.
+**Subsequent production changes.** The relay dialer now calls the shared
+bounded SETTINGS helper (`2c2801f97`) when it has multiple carriers.
+The relay server still starts accepting after H3 construction. The
+standalone adapter requires peer SETTINGS on both sides. Both relay
+DATA writers now use the [guarded shared operation](../crates/tunnel-transport/src/peer/wire.rs)
+with reset notification (`567d327ea`). The relay retains the `H3Tx`
+completion flag so a dropped send half cannot turn a partial transfer
+into a successful FIN.
+
+The [forwarding tests](../crates/tunnel-cluster-runtime/src/peer_runtime/shared_forwarding_tests.rs)
+at `9eaeebf45` cover a normal exchange, retirement before dispatch and
+loss of the response after the synthetic owner receives the request.
+The final case checks ambiguous completion and a single owner delivery.
+All three passed in the 230-test cluster-runtime run.
+
+**Remaining #371 checks.** Keep startup-owned mTLS identities, membership
+and pin snapshots, limits, GOAWAY, liveness and wire envelopes intact.
+Run public ingress through a real remote owner. Exercise rotation and
+withdrawal under load, cancellation with charge return, peer blackholes,
+fallback before dispatch and no replay after possible dispatch. Run
+#358, #360 and #362 and the complete [M7 matrix](m7-edge-cases.md).
+The synthetic owner cannot establish these properties by itself.
 
 Matched comparison requirement: compare current `origin/main` with the composed candidate on the same dedicated VM and topology, changing only the adapter boundary. Hold relay binaries/configuration, private identity and pin snapshots, payload sizes, concurrency, request count, run duration, fault/rotation schedule, and resource caps constant. Pair and interleave baseline/candidate runs; retain byte-exact response checks and per-owner dispatch/replay counters. Report throughput, p50/p95/p99 end-to-end latency, CPU/RSS, and connection/stream high-water for each matching case. A loopback pass or unmatched benchmark cannot satisfy these integration gates.
 
@@ -509,6 +530,9 @@ Matched comparison requirement: compare current `origin/main` with the composed 
   loopback assertions that exercise them, and the remaining H3 writer/lifecycle
   differences. No runtime test or matrix status changed.
 
+
+- 2026-12-31T04:19:19+10:00 records the shared SETTINGS and guarded DATA writers and the
+  three M7-I30 forwarding witnesses. The existing M7 completion dates stand.
 
 ### M7-C27
 

@@ -1,0 +1,90 @@
+{
+  "source_revision": "daf0985f7f7e35d013472881d4592799841d58c1",
+  "lockfile_sha256": "65e21b0a1d5b0f21cae6cacea41a83b5f86daa900898c4a92401383fc4cc8691",
+  "rust": "1.100.1",
+  "linux_arch": "aarch64",
+  "test_binary_sha256": "d52361b92b7d6f954c4b66abd5d927b8ddac4bc7f9f450d78319169cae208cc8",
+  "started": "2026-12-30T18:09:05Z",
+  "finished": "2026-12-30T18:10:51Z",
+  "scope": "Each server supplies its COMMAND inventory. Generic names and binary arguments are checked against exact RESP2 frames and ordered replies on in-memory peers. Real server execution is limited to the selected test cases.",
+  "linux": [
+    {
+      "server": "Redis 7.2.17",
+      "server_image_sha256": "6a8e28edea75d4d5e9c98447447cc6c69f5ddb451f79177b10d76e877a6bdee5",
+      "passed": 37,
+      "failed": 0,
+      "ignored": 0,
+      "fixture_cleanup": true,
+      "commands": 241,
+      "subcommands": 129,
+      "pipeline_placements": 370,
+      "synthetic_shared": 327,
+      "synthetic_leased": 15,
+      "setup_or_refused": 28
+    },
+    {
+      "server": "Redis 8.4.0",
+      "server_image_sha256": "6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798",
+      "passed": 37,
+      "failed": 0,
+      "ignored": 0,
+      "fixture_cleanup": true,
+      "commands": 272,
+      "subcommands": 132,
+      "pipeline_placements": 404,
+      "synthetic_shared": 361,
+      "synthetic_leased": 15,
+      "setup_or_refused": 28
+    },
+    {
+      "server": "Redis 8.10.3",
+      "server_image_sha256": "c68595dba5e802f8fbbbf5c4e96188c614be2773f0edb70df140e34fad84f5ff",
+      "passed": 37,
+      "failed": 0,
+      "ignored": 0,
+      "fixture_cleanup": true,
+      "commands": 301,
+      "subcommands": 148,
+      "pipeline_placements": 449,
+      "synthetic_shared": 405,
+      "synthetic_leased": 16,
+      "setup_or_refused": 28
+    },
+    {
+      "server": "Valkey 8.1.13",
+      "server_image_sha256": "77155c89fcd7fd7a2c129f308630ca0807dc152b913897c7b03e5cfc29197dc0",
+      "passed": 37,
+      "failed": 0,
+      "ignored": 0,
+      "fixture_cleanup": true,
+      "commands": 242,
+      "subcommands": 137,
+      "pipeline_placements": 379,
+      "synthetic_shared": 334,
+      "synthetic_leased": 15,
+      "setup_or_refused": 30
+    },
+    {
+      "server": "Valkey 9.2.2",
+      "server_image_sha256": "4f4df4329a2987d49cc51196136f523cbba2f8bd331cca23a7d85ca058e2d28d",
+      "passed": 37,
+      "failed": 0,
+      "ignored": 0,
+      "fixture_cleanup": true,
+      "commands": 274,
+      "subcommands": 151,
+      "pipeline_placements": 425,
+      "synthetic_shared": 380,
+      "synthetic_leased": 15,
+      "setup_or_refused": 30
+    }
+  ],
+  "macos": {
+    "arch": "aarch64",
+    "server": "Redis 8.10.3",
+    "suite": "redis-transport --include-ignored",
+    "passed": 383,
+    "failed": 0,
+    "ignored": 0
+  }
+}

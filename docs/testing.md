@@ -698,20 +698,31 @@ redis-server --version
 cargo test --locked -p redis-transport --test real -- --include-ignored --test-threads=1 --show-output
 ```
 
-The routing test checks every name advertised by `COMMAND` both on its
-own and in a pipeline. The counts include explicit refusals for
-socket-scoped commands. This exercise classifies requests without
-executing arbitrary commands from the server inventory. The other tests
-exercise selected operations over real sockets. Each run includes fixture
-controls, so the result count does not represent distinct commands.
+At `daf0985f7`, the [same 37 cases](evidence/mesh/resp2-framing-daf0985f7.json)
+passed again on each of the five servers. The report records the test
+binary, lockfile and server image digests. All five runs used a single
+Linux arm64 executable, disabled external networking, a writable temporary
+filesystem and disposable servers. The Mac run with Redis 8.10.3
+passed all 383 crate tests including the opt-in cases.
 
-| Server | Commands | Subcommands | Pipeline placements | Server image SHA-256 |
-| --- | ---: | ---: | ---: | --- |
-| Redis 7.2.17 | 241 | 129 | 370 | `6a8e28edea75d4d5e9c98447447cc6c69f5ddb451f79177b10d76e877a6bdee5` |
-| Redis 8.4.0 | 272 | 132 | 404 | `6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798` |
-| Redis 8.10.3 | 301 | 148 | 449 | `c68595dba5e802f8fbbbf5c4e96188c614be2773f0edb70df140e34fad84f5ff` |
-| Valkey 8.1.13 | 242 | 137 | 379 | `77155c89fcd7fd7a2c129f308630ca0807dc152b913897c7b03e5cfc29197dc0` |
-| Valkey 9.2.2 | 274 | 151 | 425 | `4f4df4329a2987d49cc51196136f523cbba2f8bd331cca23a7d85ca058e2d28d` |
+The real server supplies the top-level and nested `COMMAND` inventory.
+The routing test classifies each entry alone and in a pipeline. For
+every shared and leased entry the [framing fixture](../crates/redis-transport/tests/support/resp2_inventory.rs)
+also drives the production client against an in-memory peer. It builds an
+independent byte stream with a binary argument, checks the entire request
+and pairs the ordered replies with their positions. The controls reject
+connection-specific operations before any write. The table counts
+inventory entries per server, including names shared across releases.
+Only selected operations run against a real server. An exact frame does
+not establish the semantics of every command or argument combination.
+
+| Server | Commands | Subcommands | Placements | Shared | Leased | Setup or refused |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Redis 7.2.17 | 241 | 129 | 370 | 327 | 15 | 28 |
+| Redis 8.4.0 | 272 | 132 | 404 | 361 | 15 | 28 |
+| Redis 8.10.3 | 301 | 148 | 449 | 405 | 16 | 28 |
+| Valkey 8.1.13 | 242 | 137 | 379 | 334 | 15 | 30 |
+| Valkey 9.2.2 | 274 | 151 | 425 | 380 | 15 | 30 |
 
 The Redis images came from `public.ecr.aws/docker/library/redis` and
 Valkey from `docker.io/valkey/valkey`. Alpine's shorter bind error
