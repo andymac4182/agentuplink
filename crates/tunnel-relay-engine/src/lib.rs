@@ -108,6 +108,8 @@ pub use http::forward::{
     HttpRelayHoldPoint, HttpRelayInterposer, MAX_PROFILE_ID_LEN, PEER_HOP_WINDOW_BYTES,
     PEER_HOP_WINDOW_RECORDS,
 };
+#[cfg(feature = "test-hooks")]
+pub use http::fs::FS_PUMP_LOG_TARGET;
 pub use http::{
     ConsumerUpgradeBarrier, ControlAttachBarrier, DeviceKeyProofConfig, DeviceKeyProofConfigError,
     MAX_KEY_PROOF_HOSTNAMES, MAX_PENDING_DEVICE_PROOFS, PeerAdmissionBarrier, PeerAdmissionScope,

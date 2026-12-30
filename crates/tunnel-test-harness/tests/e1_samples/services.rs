@@ -64,6 +64,12 @@ fn expiry_requires_a_matching_timer_or_authorization_reset() {
         }})
         .to_string()
     };
+    let valid = entry("grant_expired", None, true, 1008);
+    assert!(!verified_fs_expiry(b"", 1008));
+    assert!(!verified_fs_expiry(valid.as_bytes(), 1011));
+    let mut other: Value = serde_json::from_str(&valid).unwrap();
+    other["fields"]["forwarded"] = json!(3);
+    assert!(!verified_fs_expiry(other.to_string().as_bytes(), 1008));
     for (arm, reason, expired, code, accepted) in [
         ("grant_expired", None, true, 1008, true),
         (

@@ -929,6 +929,9 @@ impl OwnerSession {
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The installed sample selects this target to verify the owner's close decision.
+pub const FS_PUMP_LOG_TARGET: &str = module_path!();
+
 /// Move bytes between a local or forwarded consumer and the owner's logical stream.
 async fn pump<S, R, E>(
     mut sink: S,
@@ -1199,6 +1202,7 @@ async fn pump<S, R, E>(
     // pump, whether a cause was readable when it did, and what code the
     // consumer is about to be given. Identifiers, phases and counters only.
     tracing::debug!(
+        target: FS_PUMP_LOG_TARGET,
         device_id = %key.device_id,
         session_id = %key.session_id,
         epoch = key.epoch,
