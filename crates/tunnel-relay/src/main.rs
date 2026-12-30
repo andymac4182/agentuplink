@@ -1063,7 +1063,7 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
                 tokio::select! {
                     signal = stop.recv() => signal?,
                     result = &mut proxy_ingress.task => {
-                        if let Some(continuity) = &continuity {
+                        if let Some(continuity) = continuity {
                             continuity.stop();
                         }
                         let _ = running.shutdown().await;

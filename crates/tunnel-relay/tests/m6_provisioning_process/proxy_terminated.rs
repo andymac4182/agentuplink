@@ -123,7 +123,7 @@ async fn m7_proxy_terminated_stock_process_provisions_echo_and_recovers() {
     let token = access_token(&fixture.issuer_key, &fixture.subject);
     let client_log = fixture.work.join("proxy-device-connect.log");
     let client_stderr = fixture.work.join("proxy-device-connect.stderr.log");
-    let mut device = Running(
+    let device = Running(
         Command::new(&fixture.client_bin)
             .args(["connect", "--config"])
             .arg(&fixture.client_config)
