@@ -850,6 +850,61 @@ tree IDs, and a SHA-256 digest for each declared consumer lockfile. After
 verification, the staged state records the candidate pins and refreshed
 consumer lockfile digests.
 
+### Mount-rs pin and lock checks
+
+[The mount-rs adapter](../scripts/mesh-mount-pins.py) reads a committed
+consumer revision and writes its result to stdout. It leaves the checkout
+and branches alone. Run it with Python 3.11 or later and the pinned `tomli`
+parser for TOML 1.1. The commands below use the script's inline dependencies.
+
+```sh
+base=b74ff395c7ec03119942165b4bacd29878e861bf
+mount_pins() {
+  uv run --script scripts/mesh-mount-pins.py \
+    --consumer-repository "$MOUNT_RS" --consumer-commit "$base" "$@"
+}
+mount_pins
+mount_pins --candidate "$AGENT_UPLINK_COMMIT"
+mount_pins --bundle "$CHECKED_BUNDLE" --resolved-diff >"$PROPOSAL"
+mount_pins --bundle "$CHECKED_BUNDLE" --check-commit "$UPDATED_MOUNT_COMMIT"
+```
+
+Inventory finds literal Git dependencies, aliases, target-specific and
+workspace declarations, inherited features, protocol patches and resolutions
+in standalone locks. The historical transport fork stays unchanged.
+A preliminary `--candidate` checks source inputs only. For an upgrade,
+`--bundle` verifies the release and its exact predecessor. The starting pin
+must belong to that pair. Enrollment of an older consumer remains a separate
+review. Check the release's withdrawal status before adopting any proposal
+and run the [consumer staging checks](#opt-in-consumer-staging).
+
+Use `--diff` to inspect only the manifest edits. For a complete proposal,
+prime the consumer's Cargo cache with the approved sources first.
+`--resolved-diff` exports the committed tree to a temporary directory,
+changes only literal Git revisions, then runs offline Cargo metadata for
+each affected workspace. A second pass requires `--locked`. It emits one
+patch only after checking every resolution. Treat nonzero exit as a failure,
+even if a redirected output file exists. A successful repeat on the updated
+commit must produce an empty patch. An incompatible local `quinn-proto`
+version or tree requires separate qualification before this step.
+
+Use `--check-commit` with the original base and the proposed committed
+result. It rejects changes to the reference set, features, fork base, patch
+or affected lock set, missing resolutions and incorrect release versions.
+For rollback, start from the upgraded commit, add `--rollback` to both
+proposal and verification commands, and use the same checked bundle. Rerun
+the downstream cache, cluster, vendored transport, remote-client and 9P
+checks after each direction. Follow the [recovery plan](mesh-release-recovery.md)
+for state compatibility and withdrawal handling.
+
+At the example mount-rs revision the inventory found 17 direct references
+in nine manifests and seven affected locks. The active pin was `befa58556`
+and the historical fork was `626ba9365`. Checking Agent Uplink `80b49c1d0`
+stopped at the local `quinn-proto` 0.11.18 patch, which differs from the
+candidate's 0.11.19 tree. The offline tests use local synthetic Git sources
+and exercise Cargo lock regeneration, repeated updates and a checked
+predecessor. A real downstream release and rollback remain unqualified.
+
 ### Standalone peer identity rotation qualification
 
 Issue [#358](https://github.com/andymac4182/agentuplink/issues/358) adds an
