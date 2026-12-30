@@ -189,7 +189,7 @@ and body-bound tests fail against `2.0.0`.
 
 The current just-bash `3.6.4` graph no longer includes `minimatch`. The scoped
 override and explicit dev pin retain the advisory regression fixture at
-`11.0.13` without adding it to the runtime adapter graph. The fixture covers
+`11.0.25` without adding it to the runtime adapter graph. The fixture covers
 its pattern amplification at `optimizationLevel >= 2`, while the actual Bash
 matcher normally uses the default level. Peer tests cover the over-bound split,
 large-set behavior, ordinary match semantics, native Bash globs and the remote
@@ -197,14 +197,14 @@ filesystem view. The consumer-root gate uses legacy just-bash `3.4.2` only in
 an isolated resolver test to prove that an application must carry its own
 override; supported consumers use `3.6.4`.
 
-The scoped just-bash override resolves its `minimatch` dependency to `11.0.13`
-for GHSA-g3hv-75wg-m249, and to at least `11.0.8` for GHSA-cf2h-pxjq-68xw and
-GHSA-c859-jr93-m5j4 (it was `11.0.1` until 2026-12-06). These controls do not
-claim a reproduced exploit through the remote adapter's default configuration.
+The development pin and consuming-root example use `11.0.25` for
+GHSA-p9q2-3w37-w9wr. This also retains the updates for GHSA-g3hv-75wg-m249,
+GHSA-cf2h-pxjq-68xw and GHSA-c859-jr93-m5j4.
 
-The standalone advisory fixture locks `minimatch` 11.0.13 and the transitive
-entries selected by that release. Those packages declare `BlueOak-1.0.0`.
-That license is outside the current `deny.toml` allowlist; the MCP lockfile
+The fixture locks `minimatch` 11.0.25 and
+`@isaacs/nonrecursive-glob-match` 1.1.14 under `BlueOak-1.0.0`.
+The lockfile lists `brace-expansion` 5.1.6 under MIT.
+`BlueOak-1.0.0` is outside the current `deny.toml` allowlist. The MCP lockfile
 license check does not cover the client peer graph. M6-C253 tracks the missing
 coverage and policy resolution. Functional and advisory passes do not approve
 that license or an exception.
@@ -217,7 +217,7 @@ using either affected pin must carry its override in its own root manifest
 {
   "overrides": {
     "@mastra/core": { "@modelcontextprotocol/server": "2.5.0" },
-    "just-bash": { "minimatch": "11.0.13" }
+    "just-bash": { "minimatch": "11.0.25" }
   }
 }
 ```
@@ -226,7 +226,7 @@ This private package's overrides do not propagate into a consuming
 application's dependency tree. `npm run test:consumer-overrides` packs this
 package and runs npm's real lockfile resolver for two isolated consumers:
 without the application override, just-bash still resolves minimatch 10.x;
-with it, the dependency resolves to 11.0.13. The gate uses the legacy
+with it, the dependency resolves to 11.0.25. The gate uses the legacy
 just-bash graph only for this resolver comparison; supported consumers use
 3.6.4. This explicit CI gate needs registry access, executes no package scripts
 and installs no consumer node_modules.
