@@ -9,7 +9,7 @@ use tunnel_catalog::{
     VerifiedCaller,
 };
 
-const ROUTES: [(&str, CallerRoute); 7] = [
+pub(super) const ROUTES: [(&str, CallerRoute); 7] = [
     ("discovery", CallerRoute::Discovery),
     ("unary", CallerRoute::Unary),
     ("streaming", CallerRoute::Streaming),
@@ -33,7 +33,7 @@ fn add_route(
 ) -> Result<CallerAuth, StartupError> {
     let route = route(name).ok_or("unknown caller route")?;
     let upgrade = match route {
-        CallerRoute::WebSocketUpgrade => UpgradeRequirement::Required,
+        CallerRoute::Streaming | CallerRoute::WebSocketUpgrade => UpgradeRequirement::Required,
         CallerRoute::Discovery | CallerRoute::Unary => UpgradeRequirement::Forbidden,
         _ => UpgradeRequirement::Any,
     };
@@ -85,6 +85,7 @@ pub async fn caller_auth(config: &ServeConfig) -> Result<Arc<CallerAuth>, Startu
         principal_namespaces.extend(p.principal_namespaces());
         allowed_scopes.extend(p.scopes.iter().cloned());
         let mut policy = CallerAuthPolicy::provider(verifier.clone())
+            .with_single_use_credentials()
             .with_actor_kinds(BTreeSet::from([actor]))
             .with_actor_issuer_namespaces(p.actor_namespaces())
             .with_principal_issuer_namespaces(p.principal_namespaces())
@@ -204,7 +205,7 @@ impl CallerIdentityProvider for Verifier {
             // Stable actor key for audit correlation across calls by different
             // delegated users. No raw actor, user or credential in diagnostics.
             tracing::debug!(
-                actor_key = %format_args!("{:032x}", u128::from_be_bytes(caller.admission_key())),
+                actor_key = %format_args!("{:032x}", u128::from_be_bytes(caller.actor_key())),
                 actor_kind = ?caller.actor.kind,
                 delegated = caller.delegated_user.is_some(),
                 route,

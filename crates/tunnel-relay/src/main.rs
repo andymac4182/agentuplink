@@ -1313,7 +1313,7 @@ async fn start_when_redis_can_be_used(
     path: &Path,
     file: &ServeFile,
     public: &tunnel_public::ServiceConfig,
-    oidc: Option<Oidc>,
+    caller_auth: Option<CallerAuth>,
 ) -> Result<Serving, Box<dyn Error>> {
     let mut waiting: Option<tunnel_public::health::Waiting> = None;
     let mut said = None;
@@ -1324,7 +1324,7 @@ async fn start_when_redis_can_be_used(
                 if let Some(waiting) = waiting.take() {
                     waiting.end().await;
                 }
-                match start_with(path, file, oidc.clone(), authority).await {
+                match start_with(path, file, caller_auth.clone(), authority).await {
                     Ok(serving) => {
                         if said.is_some() {
                             eprintln!("tunnel-relay: Redis can be used; serving");
@@ -1532,25 +1532,25 @@ async fn start_serving_file(path: &Path, file: &ServeFile) -> Result<Serving, Bo
         eprintln!("{warning}");
     }
     // A relay for public addresses alone has no consumers of its own to verify.
-    let oidc = if config.has_own_listeners() {
-        Some(startup::oidc_verifier(config).await.map_err(boxed)?)
+    let caller_auth = if config.has_own_listeners() {
+        Some(startup::caller_auth(config).await.map_err(boxed)?)
     } else {
         None
     };
     #[cfg(feature = "public")]
     if let Some(public) = &config.public {
-        return start_when_redis_can_be_used(path, file, public, oidc).await;
+        return start_when_redis_can_be_used(path, file, public, caller_auth).await;
     }
     let authority = open_authority(config).await?;
-    start_with(path, file, oidc, authority).await
+    start_with(path, file, caller_auth, authority).await
 }
 
-type Oidc = std::sync::Arc<tunnel_catalog::OidcVerifier>;
+type CallerAuth = std::sync::Arc<tunnel_catalog::CallerAuth>;
 
 async fn start_with(
     path: &Path,
     file: &ServeFile,
-    oidc: Option<Oidc>,
+    caller_auth: Option<CallerAuth>,
     authority: Authority,
 ) -> Result<Serving, Box<dyn Error>> {
     let config = &file.config;
@@ -1559,7 +1559,7 @@ async fn start_with(
         let line = redis_transport::use_configured(&authority.0, which).await;
         eprintln!("{line}");
     }
-    let serving = start_listeners(file, oidc, authority).await?;
+    let serving = start_listeners(file, caller_auth, authority).await?;
     if let Some(transport) = transport {
         tokio::spawn(transport.follow());
     }
@@ -1629,17 +1629,17 @@ impl TransportSetting {
 
 async fn start_listeners(
     file: &ServeFile,
-    oidc: Option<Oidc>,
+    caller_auth: Option<CallerAuth>,
     (catalog, continuity): Authority,
 ) -> Result<Serving, Box<dyn Error>> {
     let config = &file.config;
     let redis_catalog = Arc::new(catalog);
     let catalog: SharedCatalog = redis_catalog.clone();
-    let Some(oidc) = oidc else {
+    let Some(caller_auth) = caller_auth else {
         return start_public_alone(config, redis_catalog, continuity).await;
     };
     #[cfg_attr(not(feature = "public"), allow(unused_mut))]
-    let mut options = RelayOptions::new(oidc);
+    let mut options = RelayOptions::new_with_caller_auth(caller_auth);
     #[cfg(feature = "public")]
     if config.cluster.is_some() && config.public.is_some() {
         options.public_edge = Some(tunnel_relay::public::public_edge(config).map_err(boxed)?);

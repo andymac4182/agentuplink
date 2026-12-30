@@ -586,7 +586,7 @@ async fn delegated_http_service_upgrade_and_explicit_oidc_have_no_fallback() {
         .unwrap();
     let policies = settings.get_mut("policy").unwrap().as_array_mut().unwrap();
     assert_eq!(policies.len(), 3);
-    policies[0]["routes"] = toml::Value::try_from(["websocket_upgrade"]).unwrap();
+    policies[0]["routes"] = toml::Value::try_from(["streaming"]).unwrap();
     policies[1]["routes"] = toml::Value::try_from(["unary"]).unwrap();
     policies.pop();
     settings.insert(

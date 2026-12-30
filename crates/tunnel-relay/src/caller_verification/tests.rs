@@ -292,6 +292,151 @@ impl Drop for Endpoint {
 }
 
 #[tokio::test]
+async fn stock_policy_preserves_the_actor_and_rechecks_the_originating_route_on_a_peer() {
+    use tunnel_catalog::{
+        CallerCredentials, CallerKind, CallerRequestContext, CallerRoute, TrustedCallerContext,
+    };
+
+    let mut file =
+        crate::ServeFile::parse(include_str!("../../../../examples/caller-relay.toml")).unwrap();
+    let cfg = config();
+    let endpoint = Endpoint::bind(&cfg);
+    file.config.caller_verification = Some(cfg);
+    let auth = caller_auth(&file.config).await.unwrap();
+    let context = CallerRequestContext {
+        route: CallerRoute::Streaming,
+        operation: ECHO,
+        is_upgrade: true,
+        transport_identity: None,
+    };
+    let credentials = CallerCredentials {
+        authorization: Some("Bearer redeemed-once"),
+        user_context: Some("context"),
+    };
+    assert!(auth.policy_for(context.route).single_use_credentials());
+    let now = Utc::now().timestamp();
+    let serve = async {
+        let (mut socket, bytes) = endpoint.receive().await;
+        let request: Request<'_> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request.route, "streaming");
+        assert!(request.is_upgrade);
+        assert_eq!(request.credential, "redeemed-once");
+        let answer = serde_json::to_vec(&reply(&request, now)).unwrap();
+        socket.write_u32(answer.len() as u32).await.unwrap();
+        socket.write_all(&answer).await.unwrap();
+    };
+    let (verified, ()) = tokio::join!(auth.verify(credentials, context, None), serve);
+    let caller = verified.unwrap();
+    assert_eq!(caller.actor.kind, CallerKind::Service);
+    assert_eq!(caller.actor.subject, SERVICE);
+    assert_eq!(caller.catalog_principal().unwrap().subject, "user-1");
+    assert_eq!(caller.effective_permissions, BTreeSet::from([ECHO.into()]));
+    assert_eq!(caller.expires_at.timestamp(), now + 30);
+    let mut other = caller.clone();
+    other.delegated_user.as_mut().unwrap().subject = "user-2".into();
+    assert_eq!(caller.actor_key(), other.actor_key());
+    assert_ne!(caller.admission_key(), other.admission_key());
+
+    let peer = CallerRequestContext {
+        route: CallerRoute::PeerForwarded,
+        ..context
+    };
+    let trusted = TrustedCallerContext::new(caller.clone()).unwrap();
+    assert!(
+        auth.verify(credentials, peer, Some(&trusted))
+            .await
+            .is_err()
+    );
+    let owner = auth
+        .verify(
+            CallerCredentials {
+                authorization: None,
+                user_context: None,
+            },
+            peer,
+            Some(&trusted),
+        )
+        .await
+        .unwrap();
+    auth.validate_forwarded_context(&owner, context.route, ECHO, true)
+        .unwrap();
+    for (route, operation, upgrade) in [
+        (CallerRoute::Unary, ECHO, false),
+        (CallerRoute::Discovery, ECHO, false),
+        (CallerRoute::Files, ECHO, false),
+        (CallerRoute::Streaming, "http:invoke", true),
+        (CallerRoute::Streaming, ECHO, false),
+    ] {
+        assert!(
+            auth.validate_forwarded_context(&owner, route, operation, upgrade)
+                .is_err()
+        );
+    }
+    let mut staff = owner;
+    staff.actor.kind = CallerKind::Staff;
+    staff.actor.issuer_namespace = namespace(Kind::Staff, "staff", STAFF);
+    assert!(
+        auth.validate_forwarded_context(&staff, context.route, ECHO, true)
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn proxy_proof_requires_the_pinned_live_transport_and_is_capped_by_its_expiry() {
+    let mut cfg = config();
+    cfg.mode = Mode::Proxy;
+    let pin = [37; 32];
+    let digest = SpkiSha256::from_bytes(pin).to_hex();
+    cfg.proxy_spki_sha256 = vec![digest.clone()];
+    cfg.validate(OIDC, true).unwrap();
+    let endpoint = Endpoint::bind(&cfg);
+    let verifier = Verifier::new(cfg);
+    let now = Utc::now();
+    let peer = VerifiedTransportIdentity {
+        spki_sha256: pin,
+        certificate_not_before: now - chrono::Duration::seconds(10),
+        certificate_expires_at: now + chrono::Duration::seconds(12),
+    };
+    for bad in [
+        VerifiedTransportIdentity {
+            spki_sha256: [38; 32],
+            ..peer
+        },
+        VerifiedTransportIdentity {
+            certificate_not_before: now + chrono::Duration::seconds(8),
+            ..peer
+        },
+        VerifiedTransportIdentity {
+            certificate_expires_at: now,
+            ..peer
+        },
+    ] {
+        assert!(matches!(
+            verifier
+                .verify("unary", ECHO, false, "ref", None, Some(&bad))
+                .await,
+            Err(Refusal::UntrustedProxy)
+        ));
+    }
+    let serve = async {
+        let (mut socket, bytes) = endpoint.receive().await;
+        let request: Request<'_> = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request.proxy_spki_sha256, Some(digest.as_str()));
+        let answer = serde_json::to_vec(&reply(&request, now.timestamp())).unwrap();
+        socket.write_u32(answer.len() as u32).await.unwrap();
+        socket.write_all(&answer).await.unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        verifier.verify("unary", ECHO, false, "ref", None, Some(&peer)),
+        serve
+    );
+    assert_eq!(
+        result.unwrap().expires_at.timestamp(),
+        peer.certificate_expires_at.timestamp()
+    );
+}
+
+#[tokio::test]
 async fn no_network_for_missing_extra_ambiguous_or_unbound_input() {
     let verifier = Verifier::new(config());
     for (route, token, context) in [
@@ -306,7 +451,11 @@ async fn no_network_for_missing_extra_ambiguous_or_unbound_input() {
         ("streaming", "x", Some("a,b")),
         ("streaming", "x", Some("a\r\nb")),
         ("streaming", "x", Some("a b")),
-        ("streaming", "x", Some("x".repeat(16385).as_str())),
+        (
+            "streaming",
+            "x",
+            Some("x".repeat(MAX_CALLER_CREDENTIAL_BYTES + 1).as_str()),
+        ),
     ] {
         assert!(matches!(
             verifier

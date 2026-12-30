@@ -79,7 +79,7 @@ context, a provider error or an invalid signature never select another policy.
 | `unary`, `http_forward` | Service bearer from `workload.example` | The service issuer itself |
 | `streaming` (echo WebSocket) | Service bearer plus one `User-Context` | The user verified by `people.example`, with the service recorded separately |
 | `discovery` | Direct staff bearer | An employee ID from `staff.example` |
-| `files`, `exit_group` | No policy in this example | Denied |
+| `files`, `websocket_upgrade` (file sessions), `exit_group` | No policy in this example | Denied |
 
 Change the lists to match the deployment. To allow OIDC on particular routes
 alongside the verifier, add e.g. `oidc_routes = ["files"]` under
@@ -95,6 +95,15 @@ still apply. A caller never gets a union of those permissions. The effective
 expiry is the earliest applicable service, user, proxy certificate and grant
 expiry. Keep clocks synchronized. A long-lived connection does not extend
 the credentials that authorized it.
+
+The external adapter redeems a proof once per request. A readiness or
+capacity wait retains the verified result only for that request. Before
+dispatch the relay checks its expiry and current catalog access again.
+The verifier must refuse a second request that reuses a one-time reference.
+For a reusable credential such as the default OIDC bearer, the relay also
+repeats provider verification after a wait to detect key withdrawal.
+Embedded providers can select this behavior per route using
+[`CallerAuthPolicy::with_single_use_credentials`](caller-auth.md).
 
 ## Provision identities
 
@@ -177,7 +186,8 @@ processes out of both accounts.
    seconds with an exclusive expiry and actor windows of at most one hour.
    Omit all credential material. Close the connection.
 
-The relay accepts at most 8 KiB per credential field, including the bearer scheme. The default exchange deadline
+The relay accepts at most 8 KiB per credential field, including the bearer
+scheme. The default exchange deadline
 is 500 ms and the default in-flight cap is 32. Set `timeout_ms` in 1–5000
 and `max_in_flight` in 1–256. Excess work is refused immediately. The relay
 does not retry, cache successful decisions or follow token-supplied URLs.

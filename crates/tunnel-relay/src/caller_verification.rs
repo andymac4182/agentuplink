@@ -6,6 +6,8 @@
 //! tenant, device, owner or grant.
 
 pub mod protocol;
+mod provider;
+pub use provider::caller_auth;
 #[cfg(unix)]
 mod socket;
 
@@ -19,7 +21,11 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Semaphore;
-use tunnel_transport::{SpkiSha256, VerifiedConsumerProxy};
+use tunnel_catalog::{
+    MAX_CALLER_CREDENTIAL_BYTES, MAX_CALLER_ISSUER_NAMESPACES, MAX_CALLER_PERMISSION_BYTES,
+    MAX_CALLER_PERMISSIONS, VerifiedTransportIdentity,
+};
+use tunnel_transport::SpkiSha256;
 use uuid::Uuid;
 
 /// Explicit, opt-in local verifier. Each route has exactly one policy.
@@ -73,16 +79,7 @@ struct Policy {
 }
 
 fn valid_route(name: &str) -> bool {
-    matches!(
-        name,
-        "discovery"
-            | "unary"
-            | "streaming"
-            | "websocket_upgrade"
-            | "files"
-            | "http_forward"
-            | "exit_group"
-    )
+    provider::route(name).is_some()
 }
 
 fn identity(value: &str) -> bool {
@@ -98,8 +95,8 @@ fn distinct(values: &[String], max: usize, valid: impl Fn(&str) -> bool) -> bool
 }
 
 fn scopes(values: &[String]) -> bool {
-    distinct(values, 32, |scope| {
-        scope.len() <= 64
+    distinct(values, MAX_CALLER_PERMISSIONS, |scope| {
+        scope.len() <= MAX_CALLER_PERMISSION_BYTES
             && !scope.is_empty()
             && scope
                 .bytes()
@@ -167,10 +164,10 @@ impl VerifierConfig {
             }
             _ => {}
         }
-        if !(1..=7).contains(&self.policy.len()) {
+        if !(1..=provider::ROUTES.len()).contains(&self.policy.len()) {
             return Err("caller_verification requires explicit route policies");
         }
-        if self.uses_oidc() && !distinct(&self.oidc_routes, 7, valid_route) {
+        if self.uses_oidc() && !distinct(&self.oidc_routes, provider::ROUTES.len(), valid_route) {
             return Err("caller_verification needs distinct, known OIDC routes");
         }
         let mut routes: BTreeSet<_> = self.oidc_routes.iter().collect();
@@ -184,7 +181,9 @@ impl VerifierConfig {
                     .is_none_or(|known| known == role)
         };
         for p in &self.policy {
-            if !distinct(&p.routes, 7, valid_route) || !p.routes.iter().all(|r| routes.insert(r)) {
+            if !distinct(&p.routes, provider::ROUTES.len(), valid_route)
+                || !p.routes.iter().all(|r| routes.insert(r))
+            {
                 return Err("caller_verification needs distinct, known routes");
             }
             if !(1..=64).contains(&p.mechanism.len())
@@ -192,7 +191,7 @@ impl VerifierConfig {
                     .mechanism
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-                || !distinct(&p.issuers, 16, identity)
+                || !distinct(&p.issuers, MAX_CALLER_ISSUER_NAMESPACES, identity)
                 || !scopes(&p.scopes)
                 || p.user_issuer.is_some() != (p.kind == Kind::Delegated)
             {
@@ -232,7 +231,10 @@ impl VerifierConfig {
             .iter()
             .flat_map(|p| &p.scopes)
             .collect::<BTreeSet<_>>();
-        if actors.len() + oidc > 16 || principals.len() + oidc > 16 || permissions.len() > 32 {
+        if actors.len() + oidc > MAX_CALLER_ISSUER_NAMESPACES
+            || principals.len() + oidc > MAX_CALLER_ISSUER_NAMESPACES
+            || permissions.len() > MAX_CALLER_PERMISSIONS
+        {
             return Err("caller_verification exceeds the combined owner policy limits");
         }
         Ok(())
@@ -314,7 +316,7 @@ impl Verifier {
         is_upgrade: bool,
         credential: &str,
         user_context: Option<&str>,
-        transport: Option<&VerifiedConsumerProxy>,
+        transport: Option<&VerifiedTransportIdentity>,
     ) -> Result<Verified, Refusal> {
         let config = &self.config;
         let policy = config
@@ -333,14 +335,16 @@ impl Verifier {
         }
         let proxy = if config.mode == Mode::Proxy {
             let peer = transport.ok_or(Refusal::UntrustedProxy)?;
-            let pin = peer.spki_sha256().to_hex();
+            let pin = SpkiSha256::from_bytes(peer.spki_sha256).to_hex();
             let now = Utc::now().timestamp();
             if !config.proxy_spki_sha256.contains(&pin)
-                || !(peer.certificate_not_before()..peer.certificate_expires_at()).contains(&now)
+                || !(peer.certificate_not_before.timestamp()
+                    ..peer.certificate_expires_at.timestamp())
+                    .contains(&now)
             {
                 return Err(Refusal::UntrustedProxy);
             }
-            Some((pin, peer.certificate_expires_at()))
+            Some((pin, peer.certificate_expires_at.timestamp()))
         } else {
             None
         };
@@ -387,7 +391,7 @@ async fn exchange(config: &VerifierConfig, request: &Request<'_>) -> Result<Repl
 }
 
 fn opaque(value: &str) -> bool {
-    (1..=16 * 1024).contains(&value.len())
+    (1..=MAX_CALLER_CREDENTIAL_BYTES).contains(&value.len())
         && value
             .bytes()
             .all(|b| b.is_ascii_graphic() && !matches!(b, b',' | b'"' | b'\\'))

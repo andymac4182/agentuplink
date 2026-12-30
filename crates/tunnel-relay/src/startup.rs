@@ -283,6 +283,7 @@ fn peer_endpoint(
 
 mod jwks;
 mod jwks_http;
+pub use crate::caller_verification::caller_auth;
 pub use jwks::{oidc_verifier, parse_jwks};
 
 /// Connect the Redis catalog and refuse a namespace that was activated but
@@ -473,7 +474,7 @@ pub async fn start_embedded_with_credentials(
     if config.embedded.is_none() {
         return Err("an embedded start requires the [embedded] table".into());
     }
-    let oidc = oidc_verifier(config).await?;
+    let caller_auth = caller_auth(config).await?;
     let catalog = Arc::new(open_catalog(config).await?);
     // An embedded relay reads it at the start only.
     if let Some(which) = config.redis_transport {
@@ -483,7 +484,7 @@ pub async fn start_embedded_with_credentials(
     let credentials_catalog = Arc::downgrade(&catalog);
     let mut relay = start_cluster(
         config,
-        RelayOptions::new(oidc),
+        RelayOptions::new_with_caller_auth(caller_auth),
         catalog,
         ClusterListeners::Embedded {
             device_ca_pem: device_ca_pem.clone(),
