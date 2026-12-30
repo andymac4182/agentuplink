@@ -29,11 +29,13 @@ use crate::{
     Harness, HarnessError, HarnessOptions, ManagedProcess, OidcTokenOptions, ProxyConfig,
     ProxyHandle, Result, TcpProxy,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
-use tunnel_catalog::{Catalog, OwnerClaim, RedisCatalog};
+use tunnel_catalog::{
+    Catalog, CatalogError, OwnerClaim, OwnerClaimRequest, OwnerToken, RedisCatalog,
+};
 
 /// Poll interval for the direct (unproxied) lease observer.
 const OBSERVER_POLL: Duration = Duration::from_millis(250);
@@ -55,10 +57,34 @@ const SUCCESSOR_TIMEOUT: Duration = Duration::from_secs(30);
 const PREDECESSOR_CLEAR_TIMEOUT: Duration = Duration::from_secs(45);
 /// Bounded process join budget.
 const PROCESS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-/// Whole-scenario bound, generous enough for one natural 30-second lease.
-const SCENARIO_TIMEOUT: Duration = Duration::from_secs(180);
+/// Bounded budget for observing the one-way peer response fault.
+const PEER_DROP_OBSERVATION_TIMEOUT: Duration = Duration::from_secs(5);
+/// The dropped call must remain pending for this observation after its reply
+/// has been observed at the proxy.
+const PEER_BLOCK_OBSERVATION: Duration = Duration::from_millis(100);
+/// Bounded time for the held reply and a fresh echo to complete after healing.
+const PEER_RECOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+/// Whole-scenario bound for one natural lease, peer healing and successor admission.
+const SCENARIO_TIMEOUT: Duration = Duration::from_secs(220);
 /// The documented floor for a retained epoch seed above `2^53`.
 const HIGH_EPOCH_FLOOR: u64 = 1_u64 << 53;
+
+/// Payload-free evidence for the one-way owner-to-ingress peer response cut.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OneWayPeerEvidence {
+    /// Opaque reply datagrams or TCP chunks observed blocked at the proxy.
+    pub blocked_replies: usize,
+    /// Application dispatches while the response direction was blocked.
+    pub owner_dispatch_delta: u64,
+    /// The public echo remained pending after the proxy observed a blocked reply.
+    pub call_pending_before_heal: bool,
+    /// The already-dispatched call completed after the path was healed.
+    pub held_reply_recovered: bool,
+    /// A new public call succeeded after the held reply recovered.
+    pub fresh_echo_after_heal: bool,
+    /// Milliseconds from healing through both successful calls.
+    pub recovery_elapsed_ms: u64,
+}
 
 /// Payload-free evidence from the real owner-lease expiry gate.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -112,12 +138,24 @@ pub struct OwnerLeaseExpiryEvidence {
     pub stale_release_refused_after_successor: bool,
     /// The successor's complete owner token was unchanged by that refusal.
     pub successor_token_unchanged: bool,
+    /// The predecessor's exact renewal was refused once its lease had expired.
+    pub stale_renewal_refused_after_expiry: bool,
+    /// The predecessor's exact renewal was refused while the successor held
+    /// the same device scope.
+    pub stale_renewal_refused_after_successor: bool,
+    /// A claim by the predecessor's node, boot and session was busy while the
+    /// successor held the live lease.
+    pub stale_reclaim_refused_after_successor: bool,
+    /// The owner-to-ingress response cut was observed and recovered.
+    pub one_way_peer: OneWayPeerEvidence,
     /// The successor returned its canary through a public consumer route.
     pub successor_echo: bool,
     /// Maximum simultaneously open device fanout sockets observed.
     pub fanout_peak_open: usize,
     /// Wall-clock milliseconds spent in the bounded scenario.
     pub elapsed_ms: u64,
+    /// Relay, Redis namespace and proxy cleanup all completed successfully.
+    pub cleanup_completed: bool,
 }
 
 /// Validate the bounded owner-lease expiry contract.
@@ -164,7 +202,20 @@ pub fn validate_owner_lease_expiry_evidence(evidence: &OwnerLeaseExpiryEvidence)
             "successor_token_unchanged",
             evidence.successor_token_unchanged,
         ),
+        (
+            "stale_renewal_refused_after_expiry",
+            evidence.stale_renewal_refused_after_expiry,
+        ),
+        (
+            "stale_renewal_refused_after_successor",
+            evidence.stale_renewal_refused_after_successor,
+        ),
+        (
+            "stale_reclaim_refused_after_successor",
+            evidence.stale_reclaim_refused_after_successor,
+        ),
         ("successor_echo", evidence.successor_echo),
+        ("cleanup_completed", evidence.cleanup_completed),
     ];
     for (field, satisfied) in required {
         if !satisfied {
@@ -195,6 +246,45 @@ pub fn validate_owner_lease_expiry_evidence(evidence: &OwnerLeaseExpiryEvidence)
         return Err(HarnessError::Process(
             "owner-lease expiry paused no Redis connections".into(),
         ));
+    }
+    if evidence.one_way_peer.blocked_replies == 0 {
+        return Err(HarnessError::Process(
+            "one-way owner-to-ingress cut suppressed no replies".into(),
+        ));
+    }
+    if evidence.one_way_peer.owner_dispatch_delta != 1 {
+        return Err(HarnessError::Process(format!(
+            "one-way owner-to-ingress cut dispatched {} application requests, expected exactly one",
+            evidence.one_way_peer.owner_dispatch_delta
+        )));
+    }
+    for (field, satisfied) in [
+        (
+            "call_pending_before_heal",
+            evidence.one_way_peer.call_pending_before_heal,
+        ),
+        (
+            "held_reply_recovered",
+            evidence.one_way_peer.held_reply_recovered,
+        ),
+        (
+            "fresh_echo_after_heal",
+            evidence.one_way_peer.fresh_echo_after_heal,
+        ),
+    ] {
+        if !satisfied {
+            return Err(HarnessError::Process(format!(
+                "one-way owner-to-ingress evidence was incomplete: {field}"
+            )));
+        }
+    }
+    if evidence.one_way_peer.recovery_elapsed_ms
+        > u64::try_from(PEER_RECOVERY_TIMEOUT.as_millis()).unwrap_or(u64::MAX)
+    {
+        return Err(HarnessError::Process(format!(
+            "one-way owner-to-ingress recovery exceeded its bound at {} ms",
+            evidence.one_way_peer.recovery_elapsed_ms
+        )));
     }
     if evidence.lease_expiry_elapsed_ms
         < u64::try_from(MISSED_RENEWAL_FLOOR.as_millis()).unwrap_or(u64::MAX)
@@ -290,6 +380,8 @@ pub async fn verify() -> Result<OwnerLeaseExpiryEvidence> {
     let proxy_cleanup = redis_proxy.shutdown().await;
     match (scenario, cluster_cleanup, harness_cleanup, proxy_cleanup) {
         (Ok(evidence), Ok(()), Ok(()), Ok(())) => {
+            let mut evidence = evidence;
+            evidence.cleanup_completed = true;
             validate_owner_lease_expiry_evidence(&evidence)?;
             Ok(evidence)
         }
@@ -342,6 +434,7 @@ async fn run(
         })?;
     let canary = format!("m7-owner-lease-expiry:{}", device.id);
     let ingress_addr = cluster.relay("relay-b")?.consumer_addr()?;
+    let owner_device_addr = super::ownership::device_addr(cluster, "relay-a")?;
 
     // Seed the retained epoch above 2^53 before any claim so the successor
     // must resume from a retained high value rather than restarting at one.
@@ -355,7 +448,7 @@ async fn run(
         device.id,
         service_id,
         &canary,
-        cluster.device_fanout.local_addr(),
+        owner_device_addr,
         &device.certificate.certificate_pem,
         &device.certificate.private_key_pem,
         &harness.pki.server_ca.certificate_pem,
@@ -374,7 +467,7 @@ async fn run(
     )?;
     let (mut cli_process, mut cli_stream) = start_cli_smoke(
         harness,
-        cluster.device_fanout.local_addr(),
+        owner_device_addr,
         ingress_addr,
         &profile,
         &token,
@@ -383,10 +476,8 @@ async fn run(
     )
     .await?;
 
-    // The direct observer deliberately bypasses the proxy.  It is the only
-    // authority reader that still works while the relays are partitioned, and
-    // it never writes anything except the predecessor's exact
-    // compare-and-release attempt.
+    // The direct observer deliberately bypasses the proxy. It remains
+    // available during the Redis cut for exact stale-owner fencing probes.
     let observer = match RedisCatalog::connect_with_deployment_incarnation(
         upstream_url,
         harness.redis.namespace(),
@@ -448,11 +539,28 @@ async fn run(
         .await?;
     wait_for_fanout_drained(&cluster.device_fanout, "expired-lease predecessor").await?;
 
+    let successor_profile_directory = tempdir().map_err(HarnessError::Io)?;
+    let successor_device_addr = super::ownership::device_addr(cluster, "relay-c")?;
+    let mut successor_profile = write_device_profile(
+        successor_profile_directory.path(),
+        device.id,
+        service_id,
+        &canary,
+        successor_device_addr,
+        &device.certificate.certificate_pem,
+        &device.certificate.private_key_pem,
+        &harness.pki.server_ca.certificate_pem,
+    )?;
+    successor_profile.config.rotation = super::ROTATION;
+    successor_profile.config.validate().map_err(|error| {
+        HarnessError::InvalidInput(format!("owner-lease expiry successor config: {error}"))
+    })?;
+
     let (successor_process, mut successor_stream) = start_cli_smoke(
         harness,
-        cluster.device_fanout.local_addr(),
+        successor_device_addr,
         ingress_addr,
-        &profile,
+        &successor_profile,
         &token,
         device.id,
         service_id,
@@ -469,10 +577,8 @@ async fn run(
         };
     let successor_scope_matched = successor.token.tenant_id == device.tenant_id
         && successor.token.device_id == device.id
-        && cluster
-            .relays
-            .iter()
-            .any(|relay| relay.node_id == successor.token.node_id);
+        && successor.token.node_id == "relay-c"
+        && phase.owner_before.token.node_id == "relay-a";
     let successor_fresh_session = successor.token.session_id != phase.owner_before.token.session_id;
 
     // The predecessor's exact complete token must still be refused once a
@@ -487,6 +593,29 @@ async fn run(
                 return Err(HarnessError::Redis(format!(
                     "stale release after successor admission: {error}"
                 )));
+            }
+        };
+    let stale_renewal_refused_after_successor = match renew_stale_owner_refused(
+        &observer,
+        &phase.owner_before.token,
+        "successor admission",
+    )
+    .await
+    {
+        Ok(refused) => refused,
+        Err(error) => {
+            let _ = successor_stream.close().await;
+            let _ = successor_process.shutdown(PROCESS_SHUTDOWN_TIMEOUT).await;
+            return Err(error);
+        }
+    };
+    let stale_reclaim_refused_after_successor =
+        match stale_reclaim_is_busy(&observer, &phase.owner_before.token).await {
+            Ok(refused) => refused,
+            Err(error) => {
+                let _ = successor_stream.close().await;
+                let _ = successor_process.shutdown(PROCESS_SHUTDOWN_TIMEOUT).await;
+                return Err(error);
             }
         };
     let successor_after_release = match observer
@@ -537,9 +666,14 @@ async fn run(
         successor_fresh_session,
         stale_release_refused_after_successor,
         successor_token_unchanged,
+        stale_renewal_refused_after_expiry: phase.stale_renewal_refused_after_expiry,
+        stale_renewal_refused_after_successor,
+        stale_reclaim_refused_after_successor,
+        one_way_peer: phase.one_way_peer,
         successor_echo,
         fanout_peak_open: fanout.peak_open,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        cleanup_completed: false,
     })
 }
 
@@ -555,6 +689,8 @@ struct PartitionedPhase {
     lease_deadline_margin_ms: u64,
     expired_owner_dispatch_unchanged: bool,
     stale_release_refused_after_expiry: bool,
+    stale_renewal_refused_after_expiry: bool,
+    one_way_peer: OneWayPeerEvidence,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -592,19 +728,27 @@ async fn run_partitioned_phase(
         })?;
     if owner_before.token.tenant_id != tenant_id
         || owner_before.token.device_id != device_id
-        || !cluster
-            .relays
-            .iter()
-            .any(|relay| relay.node_id == owner_before.token.node_id)
+        || owner_before.token.node_id != "relay-a"
     {
         return Err(HarnessError::Process(
-            "owner-lease expiry predecessor did not match the fixture scope".into(),
+            "owner-lease expiry predecessor did not use the expected relay-a fixture scope".into(),
         ));
     }
     let owner_relay = cluster.relay(&owner_before.token.node_id)?;
-    let baseline_snapshot = owner_relay.snapshot().await?;
-    let device_dispatch_before = device_dispatch_counter(&baseline_snapshot, device_id);
-    let lifetime_dispatch_before = baseline_snapshot.lifetime_application_dispatches;
+
+    let one_way_peer = run_one_way_peer_phase(
+        cluster,
+        &owner_before.token.node_id,
+        "relay-b",
+        owner_relay,
+        cli_stream,
+        device_id,
+        canary,
+    )
+    .await?;
+    let partition_snapshot = owner_relay.snapshot().await?;
+    let device_dispatch_before = device_dispatch_counter(&partition_snapshot, device_id);
+    let lifetime_dispatch_before = partition_snapshot.lifetime_application_dispatches;
     if device_dispatch_before == 0 || lifetime_dispatch_before == 0 {
         return Err(HarnessError::Process(
             "owner-lease expiry baseline echo did not advance the owner dispatch counter".into(),
@@ -679,8 +823,9 @@ async fn run_partitioned_phase(
     let still_paused = redis_proxy.diagnostics().active_connections.len();
     let owner_expired_while_partitioned = still_paused > 0;
 
-    // The predecessor's exact compare-and-release must be refused: the hash it
-    // names no longer exists, and a scope-only delete would be unfenced.
+    // The predecessor's exact compare-and-release and renewal must both be
+    // refused after its lease expires. The observer uses the live Redis
+    // catalog while every relay socket is still paused.
     let stale_release_refused_after_expiry = match timeout(
         OBSERVER_TIMEOUT,
         observer.release_owner(&owner_before.token),
@@ -699,6 +844,8 @@ async fn run_partitioned_phase(
             ));
         }
     };
+    let stale_renewal_refused_after_expiry =
+        renew_stale_owner_refused(observer, &owner_before.token, "lease expiry").await?;
 
     // The relay's lifetime application-dispatch counter is monotonic and
     // survives session teardown, so it is the authoritative no-forward
@@ -732,7 +879,182 @@ async fn run_partitioned_phase(
         lease_deadline_margin_ms,
         expired_owner_dispatch_unchanged,
         stale_release_refused_after_expiry,
+        stale_renewal_refused_after_expiry,
+        one_way_peer,
     })
+}
+
+async fn run_one_way_peer_phase(
+    cluster: &ProductionCluster,
+    owner_node: &str,
+    ingress_node: &str,
+    owner_relay: &super::ProductionRelay,
+    stream: &mut ConsumerStream,
+    device_id: uuid::Uuid,
+    canary: &str,
+) -> Result<OneWayPeerEvidence> {
+    let scenario = run_one_way_peer_phase_inner(
+        cluster,
+        owner_node,
+        ingress_node,
+        owner_relay,
+        stream,
+        device_id,
+        canary,
+    )
+    .await;
+    let healed = cluster.set_peer_reply_suppression_from(owner_node, ingress_node, false);
+    match (scenario, healed) {
+        (Ok(evidence), Ok(_)) => Ok(evidence),
+        (Err(error), Ok(_)) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(primary), Err(cleanup)) => Err(HarnessError::Process(format!(
+            "{primary}; healing one-way peer response cut: {cleanup}"
+        ))),
+    }
+}
+
+async fn run_one_way_peer_phase_inner(
+    cluster: &ProductionCluster,
+    owner_node: &str,
+    ingress_node: &str,
+    owner_relay: &super::ProductionRelay,
+    stream: &mut ConsumerStream,
+    device_id: uuid::Uuid,
+    canary: &str,
+) -> Result<OneWayPeerEvidence> {
+    let before = owner_relay.snapshot().await?;
+    let device_dispatch_before = device_dispatch_counter(&before, device_id);
+    let lifetime_dispatch_before = before.lifetime_application_dispatches;
+    if device_dispatch_before == 0 || lifetime_dispatch_before == 0 {
+        return Err(HarnessError::Process(
+            "one-way peer phase started without a real baseline owner dispatch".into(),
+        ));
+    }
+
+    // The owner-to-ingress direction is suppressed at the owner's peer
+    // endpoint. Ingress requests continue to arrive at the owner.
+    let suppressed_before =
+        cluster.set_peer_reply_suppression_from(owner_node, ingress_node, true)?;
+    let mut call =
+        Box::pin(stream.round_trip(b"owner-lease-expiry-one-way-response", canary.as_bytes()));
+    let observe_deadline = Instant::now() + PEER_DROP_OBSERVATION_TIMEOUT;
+    let blocked_replies = loop {
+        let blocked = cluster.set_peer_reply_suppression_from(owner_node, ingress_node, true)?;
+        if blocked > suppressed_before {
+            break blocked - suppressed_before;
+        }
+        tokio::select! {
+            result = &mut call => {
+                return Err(HarnessError::Process(format!(
+                    "one-way peer response completed before a blocked reply was observed: {result:?}"
+                )));
+            }
+            _ = sleep(OBSERVER_POLL) => {}
+        }
+        if Instant::now() >= observe_deadline {
+            return Err(HarnessError::Timeout(
+                "one-way peer response fault observed no blocked reply".into(),
+            ));
+        }
+    };
+
+    let blocked_snapshot = owner_relay.snapshot().await?;
+    let owner_dispatch_delta = blocked_snapshot
+        .lifetime_application_dispatches
+        .saturating_sub(lifetime_dispatch_before);
+    let device_dispatch_delta = device_dispatch_counter(&blocked_snapshot, device_id)
+        .saturating_sub(device_dispatch_before);
+    if owner_dispatch_delta != 1 || device_dispatch_delta != 1 {
+        return Err(HarnessError::Process(format!(
+            "one-way peer response fault did not hold one dispatched call: lifetime delta={owner_dispatch_delta}, device delta={device_dispatch_delta}"
+        )));
+    }
+    let call_pending_before_heal = timeout(PEER_BLOCK_OBSERVATION, &mut call).await.is_err();
+    if !call_pending_before_heal {
+        return Err(HarnessError::Process(
+            "one-way peer response call completed before the path was healed".into(),
+        ));
+    }
+
+    let recovery_started = Instant::now();
+    cluster.set_peer_reply_suppression_from(owner_node, ingress_node, false)?;
+    let recovered = timeout(PEER_RECOVERY_TIMEOUT, &mut call)
+        .await
+        .map_err(|_| {
+            HarnessError::Timeout("held one-way peer response did not recover after healing".into())
+        })?;
+    let held_reply_recovered = recovered.is_ok();
+    recovered?;
+    drop(call);
+    timeout(
+        PEER_RECOVERY_TIMEOUT.saturating_sub(recovery_started.elapsed()),
+        stream.round_trip(b"owner-lease-expiry-one-way-fresh", canary.as_bytes()),
+    )
+    .await
+    .map_err(|_| HarnessError::Timeout("fresh echo did not recover after peer healing".into()))??;
+    let recovery_elapsed_ms =
+        u64::try_from(recovery_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let recovered_snapshot = owner_relay.snapshot().await?;
+    let total_dispatch_delta = recovered_snapshot
+        .lifetime_application_dispatches
+        .saturating_sub(lifetime_dispatch_before);
+    let total_device_dispatch_delta = device_dispatch_counter(&recovered_snapshot, device_id)
+        .saturating_sub(device_dispatch_before);
+    if total_dispatch_delta != 2 || total_device_dispatch_delta != 2 {
+        return Err(HarnessError::Process(format!(
+            "one-way peer recovery dispatched {total_dispatch_delta} lifetime and {total_device_dispatch_delta} device calls, expected two total"
+        )));
+    }
+
+    Ok(OneWayPeerEvidence {
+        blocked_replies,
+        owner_dispatch_delta,
+        call_pending_before_heal,
+        held_reply_recovered,
+        fresh_echo_after_heal: true,
+        recovery_elapsed_ms,
+    })
+}
+
+async fn renew_stale_owner_refused(
+    observer: &RedisCatalog,
+    token: &OwnerToken,
+    phase: &str,
+) -> Result<bool> {
+    let lease_expires_at = Utc::now() + ChronoDuration::seconds(15);
+    let renewed = timeout(
+        OBSERVER_TIMEOUT,
+        observer.renew_owner(token, lease_expires_at),
+    )
+    .await
+    .map_err(|_| HarnessError::Timeout(format!("stale owner renewal after {phase} timed out")))?
+    .map_err(|error| HarnessError::Redis(format!("stale owner renewal after {phase}: {error}")))?;
+    Ok(!renewed)
+}
+
+async fn stale_reclaim_is_busy(observer: &RedisCatalog, token: &OwnerToken) -> Result<bool> {
+    let request = OwnerClaimRequest {
+        deployment_incarnation: token.deployment_incarnation.clone(),
+        tenant_id: token.tenant_id,
+        device_id: token.device_id,
+        node_id: token.node_id.clone(),
+        boot_id: token.boot_id.clone(),
+        session_id: token.session_id.clone(),
+        lease_expires_at: Utc::now() + ChronoDuration::seconds(15),
+    };
+    match timeout(OBSERVER_TIMEOUT, observer.claim_owner(&request)).await {
+        Ok(Err(CatalogError::OwnerBusy)) => Ok(true),
+        Ok(Ok(_)) => Err(HarnessError::Process(
+            "predecessor claim resurrected ownership while the successor held the lease".into(),
+        )),
+        Ok(Err(error)) => Err(HarnessError::Redis(format!(
+            "stale owner reclaim while successor was live: {error}"
+        ))),
+        Err(_) => Err(HarnessError::Timeout(
+            "stale owner reclaim while successor was live timed out".into(),
+        )),
+    }
 }
 
 async fn wait_for_owner(
@@ -768,7 +1090,10 @@ async fn wait_for_owner(
 
 #[cfg(test)]
 mod c17_validator_tests {
-    use super::{HIGH_EPOCH_FLOOR, OwnerLeaseExpiryEvidence, validate_owner_lease_expiry_evidence};
+    use super::{
+        HIGH_EPOCH_FLOOR, OneWayPeerEvidence, OwnerLeaseExpiryEvidence,
+        validate_owner_lease_expiry_evidence,
+    };
     use crate::acceptance_test_support::assert_rejected;
 
     fn valid_evidence() -> OwnerLeaseExpiryEvidence {
@@ -791,9 +1116,21 @@ mod c17_validator_tests {
             successor_fresh_session: true,
             stale_release_refused_after_successor: true,
             successor_token_unchanged: true,
+            stale_renewal_refused_after_expiry: true,
+            stale_renewal_refused_after_successor: true,
+            stale_reclaim_refused_after_successor: true,
+            one_way_peer: OneWayPeerEvidence {
+                blocked_replies: 2,
+                owner_dispatch_delta: 1,
+                call_pending_before_heal: true,
+                held_reply_recovered: true,
+                fresh_echo_after_heal: true,
+                recovery_elapsed_ms: 100,
+            },
             successor_echo: true,
             fanout_peak_open: 2,
             elapsed_ms: 90_000,
+            cleanup_completed: true,
         }
     }
 
@@ -806,7 +1143,7 @@ mod c17_validator_tests {
     #[test]
     fn every_owner_lease_expiry_flag_and_bound_reaches_the_shared_exit_path() {
         type Disable = (&'static str, fn(&mut OwnerLeaseExpiryEvidence));
-        let flags: [Disable; 12] = [
+        let flags: [Disable; 16] = [
             ("catalog_generation_preserved", |e| {
                 e.catalog_generation_preserved = false
             }),
@@ -838,7 +1175,17 @@ mod c17_validator_tests {
             ("successor_token_unchanged", |e| {
                 e.successor_token_unchanged = false
             }),
+            ("stale_renewal_refused_after_expiry", |e| {
+                e.stale_renewal_refused_after_expiry = false
+            }),
+            ("stale_renewal_refused_after_successor", |e| {
+                e.stale_renewal_refused_after_successor = false
+            }),
+            ("stale_reclaim_refused_after_successor", |e| {
+                e.stale_reclaim_refused_after_successor = false
+            }),
             ("successor_echo", |e| e.successor_echo = false),
+            ("cleanup_completed", |e| e.cleanup_completed = false),
         ];
         for (name, disable) in flags {
             let mut evidence = valid_evidence();
@@ -847,7 +1194,7 @@ mod c17_validator_tests {
         }
 
         type Mutate = (&'static str, fn(&mut OwnerLeaseExpiryEvidence));
-        let bounds: [Mutate; 9] = [
+        let bounds: [Mutate; 12] = [
             ("three relays", |e: &mut OwnerLeaseExpiryEvidence| {
                 e.relay_count = 2
             }),
@@ -871,11 +1218,40 @@ mod c17_validator_tests {
                 e.lease_deadline_margin_ms = 10_000_000
             }),
             ("three-socket peak", |e| e.fanout_peak_open = 4),
+            ("one-way peer blocked no replies", |e| {
+                e.one_way_peer.blocked_replies = 0
+            }),
+            ("one-way peer duplicate dispatch", |e| {
+                e.one_way_peer.owner_dispatch_delta = 2
+            }),
+            ("one-way peer recovery bound", |e| {
+                e.one_way_peer.recovery_elapsed_ms = 20_000
+            }),
         ];
         for (expected, mutate) in bounds {
             let mut evidence = valid_evidence();
             mutate(&mut evidence);
             assert_rejected(validate_owner_lease_expiry_evidence(&evidence), expected);
+        }
+
+        let flags: [Mutate; 3] = [
+            (
+                "one-way peer call pending before heal",
+                |e: &mut OwnerLeaseExpiryEvidence| e.one_way_peer.call_pending_before_heal = false,
+            ),
+            (
+                "one-way peer held reply recovered",
+                |e: &mut OwnerLeaseExpiryEvidence| e.one_way_peer.held_reply_recovered = false,
+            ),
+            (
+                "one-way peer fresh echo after heal",
+                |e: &mut OwnerLeaseExpiryEvidence| e.one_way_peer.fresh_echo_after_heal = false,
+            ),
+        ];
+        for (name, mutate) in flags {
+            let mut evidence = valid_evidence();
+            mutate(&mut evidence);
+            assert_rejected(validate_owner_lease_expiry_evidence(&evidence), name);
         }
     }
 }
