@@ -2,7 +2,18 @@ theorems = [
     "RefusalWindow.fresh_window",
     "RefusalWindow.existing_window",
     "RefusalWindow.admitted_count_stays_bounded",
+    "PeerDrain.no_early_deadline",
+    "PeerDrain.admission_stays_closed",
+    "PeerDrain.deadline_is_published_once",
+    "PeerDrain.planned_join_iff",
+    "PeerDrain.planned_order",
+    "PeerDrain.interrupted_never_counts_as_planned",
+    "PeerDrain.watcher_loss_preserves_route",
+    "PeerDrain.no_new_work_after_watcher_loss",
 ]
 
 [harnesses]
 refusal_log_window_preserves_time_and_burst = 4
+listener_closes_admission_before_publishing_one_deadline = 3
+connection_drain_accepts_only_ordered_events = 6
+planned_drain_reports_only_observed_work_and_join_failures = 6
