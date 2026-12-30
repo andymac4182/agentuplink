@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -20,6 +21,29 @@ pub enum LimitExceeded {
 }
 // END SOURCE: limit_exceeded
 
+// BEGIN SOURCE: shared_limit
+pub trait SharedByteLimit: fmt::Debug + Send + Sync {
+    /// Admit a positive byte count, rolling back any partial reservation.
+    fn reserve(&self, bytes: usize) -> Result<(), LimitExceeded>;
+    /// Release a previously admitted count and notify waiting operations.
+    fn release(&self, bytes: usize);
+}
+// END SOURCE: shared_limit
+
+#[derive(Clone, Debug)]
+// BEGIN SOURCE: shared_budget
+pub struct SharedByteBudget(Arc<dyn SharedByteLimit>);
+// END SOURCE: shared_budget
+
+// BEGIN SOURCE: shared_constructor
+impl SharedByteBudget {
+    /// Attach a transport-owned limit without exposing its counters.
+    pub fn new(limit: impl SharedByteLimit + 'static) -> Self {
+        Self(Arc::new(limit))
+    }
+}
+// END SOURCE: shared_constructor
+
 // BEGIN SOURCE: body_budget
 pub struct BodyBudget {
     direction_closed: AtomicBool,
@@ -28,10 +52,31 @@ pub struct BodyBudget {
     max_stream: usize,
     max_connection: usize,
     max_chunk: usize,
+    shared: Option<SharedByteBudget>,
 }
 // END SOURCE: body_budget
 
 impl BodyBudget {
+    // BEGIN SOURCE: budget_constructor
+    pub fn new_with_shared_bytes(
+        connection: Arc<AtomicUsize>,
+        max_stream: usize,
+        max_connection: usize,
+        max_chunk: usize,
+        shared: Option<SharedByteBudget>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            direction_closed: AtomicBool::new(false),
+            stream: AtomicUsize::new(0),
+            connection,
+            max_stream,
+            max_connection,
+            max_chunk,
+            shared,
+        })
+    }
+    // END SOURCE: budget_constructor
+
     // BEGIN SOURCE: reserve
     pub fn reserve(self: &Arc<Self>, length: usize) -> Result<BodyCharge, LimitExceeded> {
         if length > self.max_chunk {
@@ -42,6 +87,14 @@ impl BodyBudget {
         }
         reserve_counter(&self.stream, length, self.max_stream)?;
         if let Err(error) = reserve_counter(&self.connection, length, self.max_connection) {
+            self.stream.fetch_sub(length, Ordering::AcqRel);
+            return Err(error);
+        }
+        if length != 0
+            && let Some(shared) = &self.shared
+            && let Err(error) = shared.0.reserve(length)
+        {
+            self.connection.fetch_sub(length, Ordering::AcqRel);
             self.stream.fetch_sub(length, Ordering::AcqRel);
             return Err(error);
         }
@@ -67,6 +120,11 @@ impl Drop for BodyCharge {
         self.budget
             .connection
             .fetch_sub(self.length, Ordering::AcqRel);
+        if self.length != 0
+            && let Some(shared) = &self.budget.shared
+        {
+            shared.0.release(self.length);
+        }
     }
 }
 // END SOURCE: body_charge_drop
@@ -103,6 +161,7 @@ fn body_reservation_bounds_both_counters_and_rolls_back_refusal() {
         max_stream,
         max_connection,
         max_chunk,
+        shared: None,
     });
     let result = budget.reserve(length);
     let stream_fits = stream_used + length <= max_stream;
@@ -140,4 +199,70 @@ fn body_reservation_bounds_both_counters_and_rolls_back_refusal() {
     kani::cover!(chunk_fits && !stream_fits);
     kani::cover!(chunk_fits && stream_fits && !connection_fits);
     kani::cover!(chunk_fits && stream_fits && connection_fits);
+}
+
+// A synchronous shared owner with checked counter semantics and observable
+// callback counts. The implementation is a fixture, the calling code is pinned.
+#[derive(Debug)]
+struct CheckedLimit {
+    used: Arc<AtomicUsize>,
+    releases: Arc<AtomicUsize>,
+    maximum: usize,
+}
+
+impl SharedByteLimit for CheckedLimit {
+    fn reserve(&self, bytes: usize) -> Result<(), LimitExceeded> {
+        assert!(bytes > 0);
+        reserve_counter(&self.used, bytes, self.maximum)
+    }
+
+    fn release(&self, bytes: usize) {
+        assert!(bytes > 0);
+        assert!(self.used.fetch_sub(bytes, Ordering::AcqRel) >= bytes);
+        assert_eq!(self.releases.fetch_add(1, Ordering::AcqRel), 0);
+    }
+}
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn shared_refusal_or_final_release_restores_every_counter() {
+    let length = usize::from(kani::any::<u8>() % 8);
+    let previous = usize::from(kani::any::<u8>() % 8);
+    let maximum = usize::from(kani::any::<u8>() % 8);
+    kani::assume(previous <= maximum);
+    let used = Arc::new(AtomicUsize::new(previous));
+    let releases = Arc::new(AtomicUsize::new(0));
+    let limit = SharedByteBudget::new(CheckedLimit {
+        used: used.clone(),
+        releases: releases.clone(),
+        maximum,
+    });
+    let connection = Arc::new(AtomicUsize::new(3));
+    let budget = BodyBudget::new_with_shared_bytes(connection.clone(), 9, 10, 7, Some(limit));
+    budget.stream.store(2, Ordering::Release);
+    let result = budget.reserve(length);
+    if previous + length > maximum {
+        assert!(matches!(result,
+            Err(LimitExceeded::Body { observed, maximum: limit })
+                if observed == previous + length && limit == maximum
+        ));
+        assert_eq!(releases.load(Ordering::Acquire), 0);
+    } else {
+        let charge = Arc::new(result.unwrap());
+        let retained = charge.clone();
+        drop(charge);
+        assert_eq!(used.load(Ordering::Acquire), previous + length);
+        assert_eq!(budget.stream.load(Ordering::Acquire), 2 + length);
+        assert_eq!(connection.load(Ordering::Acquire), 3 + length);
+        assert_eq!(releases.load(Ordering::Acquire), 0);
+        drop(retained);
+        assert_eq!(releases.load(Ordering::Acquire), usize::from(length > 0));
+    }
+    assert_eq!(used.load(Ordering::Acquire), previous);
+    assert_eq!(budget.stream.load(Ordering::Acquire), 2);
+    assert_eq!(connection.load(Ordering::Acquire), 3);
+    kani::cover!(previous + length > maximum);
+    kani::cover!(length != 0 && previous + length == maximum);
+    kani::cover!(length != 0 && previous + length < maximum);
+    kani::cover!(length == 0 && previous == maximum);
 }

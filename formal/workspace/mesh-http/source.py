@@ -8,20 +8,28 @@ ROOT = Path(__file__).resolve().parents[3]
 PROOF = Path(__file__).with_name("Proof.rs")
 EXPECTED = {
     "limit_exceeded": "7e5726f123496497a023657589b7f938a5aaba1cbae2968f5e319585bb552cef",
-    "body_budget": "e07a05c7f79b6259ca644707bb35a3c0a5b60790d8641f8483903aa8bbd2c69e",
-    "reserve": "caabd5e0ee428dc073621fccbdcb945ec5c29b839494ffd47eded0b026a93edf",
+    "shared_limit": "947a94d35886aee3d90d6bc62ae11960316a6075fd5831ba0226da19a0dbb25c",
+    "shared_budget": "3b182a9136963e1466d71d20c541ec6451be1b1303608fc88a0aac443301c19a",
+    "shared_constructor": "ca07027e2031df482c8b8979539e0f3b55e6880a4a34815ddbfdb25b7555db5a",
+    "body_budget": "1810b743c2c4132a3e9f0163cc145f96124345ea2f1e443c7ae8550ecffbc8bf",
+    "budget_constructor": "2e87a0f6569acefc9ba1b626b2208b545a1b74df7ebfd2d31e41b3898207cb5f",
+    "reserve": "577d39a680e1f19d6936002592150da88e6ecfca88eb52cddda57d63b07f8f36",
     "body_charge": "7d5f93771885a147f047d4d96b2a916d88efd5bd8383e32e483b659b55c5a774",
-    "body_charge_drop": "be02d3d1b85853036812b94b51cd08ce770d99b6fc4c4800b26b15864b46f563",
-    "reserve_counter": "a17bf511332badecfe4855a7080e30bee7439a7cfdbf8e6671ac21d4271d15dc"
+    "body_charge_drop": "6b4daf8ccf649be1932be9de192dcafa64de9a0a5bd9e0a5c3f93ed167c1277d",
+    "reserve_counter": "a17bf511332badecfe4855a7080e30bee7439a7cfdbf8e6671ac21d4271d15dc",
 }
 
-ITEMS = ("limit_exceeded", "body_budget", "reserve", "body_charge", "body_charge_drop", "reserve_counter")
+ITEMS = tuple(EXPECTED)
 
 def source_text():
     lib = (ROOT / "crates/mesh-http/src/lib.rs").read_text()
     return {
         "limit_exceeded": block(lib, "pub enum LimitExceeded"),
+        "shared_limit": block(lib, "pub trait SharedByteLimit:"),
+        "shared_budget": line(lib, "pub struct SharedByteBudget("),
+        "shared_constructor": block(lib, "impl SharedByteBudget {"),
         "body_budget": block(lib, "pub struct BodyBudget"),
+        "budget_constructor": block(lib, "pub fn new_with_shared_bytes("),
         "reserve": block(lib, "pub fn reserve(self: &Arc<Self>, length: usize) -> Result<BodyCharge, LimitExceeded>"),
         "body_charge": block(lib, "pub struct BodyCharge"),
         "body_charge_drop": block(lib, "impl Drop for BodyCharge"),
@@ -32,8 +40,8 @@ def source_text():
 
 def block(text, marker):
     position = text.find(marker)
-    if position < 0:
-        raise ValueError(f"missing source item marker: {marker}")
+    if text.count(marker) != 1:
+        raise ValueError(f"expected one source item marker: {marker}")
     start = text.rfind("\n", 0, position) + 1
     opening = text.find("{", position)
     if opening < 0:
@@ -51,8 +59,8 @@ def block(text, marker):
 
 def line(text, marker):
     position = text.find(marker)
-    if position < 0:
-        raise ValueError(f"missing source line: {marker}")
+    if text.count(marker) != 1:
+        raise ValueError(f"expected one source line: {marker}")
     start = text.rfind("\n", 0, position) + 1
     end = text.find("\n", position)
     return text[start:] if end < 0 else text[start:end]
@@ -96,13 +104,13 @@ def main():
         return
     verify(items, sections)
     if "--self-test" in sys.argv:
-        name = next(iter(items))
-        changed_source = dict(items)
-        changed_source[name] += " "
-        expect_rejected(changed_source, sections, "changed source")
-        changed_projection = dict(sections)
-        changed_projection[name] += " "
-        expect_rejected(items, changed_projection, "changed projection")
+        for name in items:
+            changed_source = dict(items)
+            changed_source[name] += " "
+            expect_rejected(changed_source, sections, "changed source")
+            changed_projection = dict(sections)
+            changed_projection[name] += " "
+            expect_rejected(items, changed_projection, "changed projection")
         print("source and projection negative controls rejected")
     else:
         print("source projections match pinned production items")
