@@ -695,6 +695,24 @@ shared-mesh distribution release remains pending.
 | `ninep-wire` | ninep-wire-default |
 | `redis-transport` | redis-transport-default |
 
+#### Candidate check at `855c7bd2b`
+
+All 21 profiles passed against `33feac3dd` under the pre-1.0 version
+policy. The [consumer results](evidence/mesh/consumer-checks-855c7bd2b.json)
+separate that verdict from a second comparison. A 0.1 to 0.2 change lets
+`cargo-semver-checks` skip incompatibility checks. For the eight affected
+profiles we also ran `--release-type minor` to force all 208 checks per
+profile. That comparison reported the unwind safety changes to five HTTP
+body types and `StreamLease`, the HTTP/2 body limit error and the Redis
+replication stages on the newly non-exhaustive `Stage` enum. See the
+[migration notes](mesh-release-notes.md) before updating a consumer.
+
+At this commit both standalone Rust 1.95 runs covered 14 profiles and a
+smoke test using the same target. The first reused 584 of 606 Cargo units.
+The repeat reused all 606, with byte-identical evidence. The gateway and
+peer identity checks also used this candidate. Released-version testing
+still requires a supported distribution and its predecessor.
+
 ### Versioned API documentation
 
 See the [local staging guide](mesh-api-docs.md) for the Rustdoc build,
