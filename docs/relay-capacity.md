@@ -538,3 +538,23 @@ Redis and the exit workers have separate counters. The private metrics samples
 also include actor utilization and queue depth. This gate measures
 owner-local calls on one host. The [three-host shard test](shard-capacity.md)
 has separate routing, placement and evidence requirements.
+
+### First measured relay run
+
+The [four-vCPU run at 5fa05858](https://github.com/andymac4182/agentuplink/actions/runs/52636669421/job/162888029077)
+**missed the rate target**. All 20,000 exits stayed ready with no reconnects.
+The middle minute contained 143,803 verified responses, an average of
+2,396.72/s and a minimum of 1,884/s. All 840,000 offered POSTs eventually
+succeeded, but 672,037 of them completed after the 70-second schedule.
+The calls took 379.25 seconds including the backlog. Scheduled-to-completion
+p50 was 144.48 seconds and p99 was 306.44 seconds.
+
+| Phase | Relay RSS per exit | Relay CPU | Exit worker CPU | Redis CPU | Whole host CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Idle, one control socket per exit | 18.17 KiB | 0.171 cores | 0.101 cores | 0.051 cores | 0.63 cores |
+| POST, including drain and rotation | 45.70 KiB | 1.877 cores | 1.164 cores | 0.492 cores | 3.82 cores |
+
+For each completed call the relay used 850 µs of CPU, the exit workers
+527 µs and Redis 223 µs. The relay actor was busy for 40% of the sample.
+These totals include background work and the cost of running both sides
+on the runner. They describe this saturated workload only.

@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T09:26:21+10:00
+Last updated: 2026-12-30T10:10:13+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2112,6 +2112,9 @@ cargo test --workspace --locked
 | PERF-HOST-07 | [ ] Avoid copying the complete Redis authorization command for each live read. | in progress | Codex | Measure query construction and queue costs. Preserve command bytes, authorization replies, generation checks, NOSCRIPT fallback, typed errors and cancellation. Run the Redis and workspace suites. | — |
 | PERF-HOST-08 | [ ] Separate caller targets from device credentials in the fleet fixture. | in progress | Codex | Read only destinations during calls. Reject duplicate or missing devices and verify manifest compatibility and full round-robin coverage. | — |
 | PERF-HOST-09 | [ ] Reuse relay notification waiters across HTTP commands. | in progress | Codex | Retain cleanup priority, batch fairness, ownership release and shutdown wakeups. Exercise consecutive idle and busy wakeups and the locked workspace suite. | — |
+| PERF-HOST-10 | [ ] Avoid unnecessary HTTP SDK actor round trips. | in progress | Codex | Register the first reader when the actor accepts an exchange. Preserve read credits, watcher delivery, errors, resets and actor retirement. Test real exchanges and cancellation. | — |
+| PERF-HOST-11 | [ ] Reduce relay ACK work and allocation on the uncontended path. | in progress | Codex | Keep ordered handling of owed credit, resets and queue limits. Verify writer barriers, flushes, cancellation and rotation. | — |
+| PERF-HOST-12 | [ ] Separate Redis execution time from network and scheduling costs. | in progress | Codex | Record EVAL and EVALSHA elapsed microseconds without double-counting nested Redis commands. Check malformed or reset counters. | — |
 
 ### Idle connections on the relay
 
@@ -6629,3 +6632,9 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T09:08:15+10:00 | PERF-HOST-08 | new scope | Separate caller targets from device credentials in the fleet fixture. Read only destinations during calls. Reject duplicate or missing devices and verify manifest compatibility and full round-robin coverage. |
 | 2026-12-30T09:15:25+10:00 | PERF-HOST-09 | new scope | Reuse relay notification waiters across HTTP commands. Retain cleanup priority, batch fairness, ownership release and shutdown wakeups. Exercise consecutive idle and busy wakeups and the locked workspace suite. |
 | 2026-12-30T09:26:21+10:00 | PERF-HOST-03 | hosted capacity | At `a20660cc` the manual [HTTP load test](https://github.com/andymac4182/agentuplink/actions/runs/52633370047), suite `peer-fleet`, verified 719,991 whole 1 KiB responses on 20,000 original HTTP/3 links. The slowest second delivered 11,978. See [connection costs and all 60 counts](peer-connection-cost.md#http3-capacity-on-linux-29-december-2026-utc). The transport suite still needs to finish. |
+| 2026-12-30T09:58:02+10:00 | PERF-HOST-10 | new scope | Avoid unnecessary HTTP SDK actor round trips. Register the first reader when the actor accepts an exchange. Preserve read credits, watcher delivery, errors, resets and actor retirement. Test real exchanges and cancellation. |
+| 2026-12-30T09:58:03+10:00 | PERF-HOST-11 | new scope | Reduce relay ACK work and allocation on the uncontended path. Keep ordered handling of owed credit, resets and queue limits. Verify writer barriers, flushes, cancellation and rotation. |
+| 2026-12-30T09:58:03+10:00 | PERF-HOST-12 | new scope | Separate Redis execution time from network and scheduling costs. Record EVAL and EVALSHA elapsed microseconds without double-counting nested Redis commands. Check malformed or reset counters. |
+| 2026-12-30T10:10:13+10:00 | PERF-HOST-01 | hosted relay baseline | At `5fa05858`, the [four-core relay run](https://github.com/andymac4182/agentuplink/actions/runs/52636669421/job/162888029077) kept all 20,000 SDK exits and eventually answered all 840,000 calls. The middle minute fell to 1,884/s with 2,397/s on average. The [process costs and backlog](relay-capacity.md#first-measured-relay-run) require further work. |
+| 2026-12-30T10:10:13+10:00 | PERF-HOST-07 | batch proof input | The catalog audit rejected the new source digest. Reviewed the owned adapter against the previous pin and compared all 9,249 extracted bytes, identical. Updated the full source pin while keeping the historical checks. The local audit checked 60 synthetic reports, 15 harnesses, 43 coverage sites and 20 mutations. Hosted proof execution and real Redis acceptance are pending. |
+| 2026-12-30T10:10:13+10:00 | PERF-HOST-05 | lint | The macOS Rust job reported unnecessary parentheses on the combined final-write pattern. Removed the parentheses and checked the file with Rust 1.100.1 rustfmt. Workspace Clippy still required. |

@@ -3,16 +3,24 @@
 [AU-CATALOG-PROOF-01](../../../docs/tasks.md#switchyard-connection-and-adapter-checks)
 covers the `Carrier::Batches` path in
 [batch.rs](../../../crates/tunnel-catalog/src/redis/batch.rs)
-at `629b89f40f49675ed06aeb7ce0b0b6be63740af7`. The default verifier checks
+at `8855727c`. The default verifier checks
 the whole file in the checkout. Historical comparisons use two earlier
 snapshots from Git. See [local evidence](#local-evidence) for the scope
 of each run.
 
 | Source | Check reply counts before delivery | Candidates examined per gather |
 | --- | --- | --- |
-| Default, `629b89f4` | Yes | At most 256, including the first |
+| Default, `8855727c` | Yes | At most 256, including the first |
 | `--source 356dab14` | Yes | No bound under replenishment |
 | `--source d7223d51` | No | No bound under replenishment |
+
+The current pin adds an owned single-command entry point for Redis scripts.
+Its call to `Batches::ask` uses the handle deadline and the same `Work::One`
+variant. The Rust bodies extracted by the verifier are byte-for-byte
+identical to those at `629b89f4`. The extracted adapter proof covers
+the borrowed `ConnectionLike` methods. Production unit tests cover the
+[new adapter](../../../crates/tunnel-catalog/src/redis/batch.rs#L150),
+including queue cancellation, buffer ownership and nested Redis errors.
 
 Dispatch means winning the `SENT` ticket and selecting work for a batch.
 A lost answer after that point is ambiguous for an outcome-sensitive write.
@@ -22,15 +30,15 @@ A lost answer after that point is ambiguous for an outcome-sensitive write.
 | Boundary | What the wrapper establishes |
 | --- | --- |
 | [Ticket](../../../crates/tunnel-catalog/src/redis/batch.rs#L73) | At most one strong compare-exchange from `WAITING` wins per ticket. Only `SENT` and `GIVEN_UP` compete. Neither can be overwritten. Any number of subsequent attempts adds zero dispatches. |
-| [Caller](../../../crates/tunnel-catalog/src/redis/batch.rs#L192) | `has_sent()` tries to give up. A false result precludes any subsequent dispatch on that ticket. A true result means the driver won. The later acquire load after a failed compare-exchange sees a terminal word. |
-| [Adapter](../../../crates/tunnel-catalog/src/redis/batch.rs#L257) | Both request methods pass the handle deadline to `ask`. They clone the command or pipeline. The pipeline keeps its offset and count. A successful single returns the last value of its own group. |
-| [Selection](../../../crates/tunnel-catalog/src/redis/batch.rs#L394) | A receiver observed closed or an item sampled at or after its deadline skips the driver's claim. A previously cancelled ticket also fails. The item is removed and a timeout is attempted. Skipping the claim alone leaves a fresh word waiting. |
-| [FIFO](../../../crates/tunnel-catalog/src/redis/batch.rs#L381) | In receive order, the selected prefix followed by the eligible portion of the unprocessed suffix equals the eligible input. A nonfitting head is deferred **before** its eligibility check, then reconsidered first. Pipelines stand alone. Rejection costs one scan step. Up to 64 commands can win, and the 16 KiB test uses estimated sizes. A large first single can go alone. |
-| [Replies](../../../crates/tunnel-catalog/src/redis/batch.rs#L457) | For ordered, exact-sized successful results, accepted single `i` owns `[i, i+1)` within its call, starting at zero. A lone pipeline forwards its own `offset` and `count` and owns the entire returned group for `[offset, offset+count)`. Splitting work and senders keeps their order. Reversing the senders and popping answers preserves the pairing. A failed send still consumes that sender's group. |
+| [Caller](../../../crates/tunnel-catalog/src/redis/batch.rs#L207) | `has_sent()` tries to give up. A false result precludes any subsequent dispatch on that ticket. A true result means the driver won. The later acquire load after a failed compare-exchange sees a terminal word. |
+| [Adapter](../../../crates/tunnel-catalog/src/redis/batch.rs#L272) | Both request methods pass the handle deadline to `ask`. They clone the command or pipeline. The pipeline keeps its offset and count. A successful single returns the last value of its own group. |
+| [Selection](../../../crates/tunnel-catalog/src/redis/batch.rs#L409) | A receiver observed closed or an item sampled at or after its deadline skips the driver's claim. A previously cancelled ticket also fails. The item is removed and a timeout is attempted. Skipping the claim alone leaves a fresh word waiting. |
+| [FIFO](../../../crates/tunnel-catalog/src/redis/batch.rs#L396) | In receive order, the selected prefix followed by the eligible portion of the unprocessed suffix equals the eligible input. A nonfitting head is deferred **before** its eligibility check, then reconsidered first. Pipelines stand alone. Rejection costs one scan step. Up to 64 commands can win, and the 16 KiB test uses estimated sizes. A large first single can go alone. |
+| [Replies](../../../crates/tunnel-catalog/src/redis/batch.rs#L472) | For ordered, exact-sized successful results, accepted single `i` owns `[i, i+1)` within its call, starting at zero. A lone pipeline forwards its own `offset` and `count` and owns the entire returned group for `[offset, offset+count)`. Splitting work and senders keeps their order. Reversing the senders and popping answers preserves the pairing. A failed send still consumes that sender's group. |
 
-The [lane](../../../crates/tunnel-catalog/src/redis/lane.rs#L1557) sets
+The [lane](../../../crates/tunnel-catalog/src/redis/lane.rs#L1576) sets
 `send_before` before running an operation. This resets a stale ticket even
-if the future never runs. [Batches::ask](../../../crates/tunnel-catalog/src/redis/batch.rs#L231)
+if the future never runs. [Batches::ask](../../../crates/tunnel-catalog/src/redis/batch.rs#L246)
 installs a fresh ticket on **first poll**, before reserving queue space.
 It shares that ticket with the queued item. Classify on the same handle
 after the **last poll** and completion or cancellation of that ask, before
@@ -52,7 +60,7 @@ These schedules describe the wrapper with a synthetic clock and sink.
    `send` poll hands A to the sink at 2. There is no recheck before that
    poll. The strict cutoff applies at the per-item sample. A wall-clock
    cutoff at the CAS, first poll, write or execution is stronger.
-2. **First poll can precede acceptance.** [run](../../../crates/tunnel-catalog/src/redis/batch.rs#L357)
+2. **First poll can precede acceptance.** [run](../../../crates/tunnel-catalog/src/redis/batch.rs#L372)
    polls the send future once before spawning a pending continuation.
    In `first_poll_order_does_not_force_sink_acceptance_order` A is marked
    sent. At tick 1 the sink returns pending without accepting A. It
@@ -80,7 +88,7 @@ These schedules describe the wrapper with a synthetic clock and sink.
    The selected count stayed at one while the driver kept scanning. At
    `629b89f4` a claimed head can have at most 255 followers examined before
    handoff. An empty scan with more queued work calls `yield_now`. The
-   [production tests](../../../crates/tunnel-catalog/src/redis/batch.rs#L601)
+   [production tests](../../../crates/tunnel-catalog/src/redis/batch.rs#L696)
    exercise refill and the empty turn. The proof fixture covers selection
    only. Tokio can wait for a concurrent sender inside `try_recv`, and the
    clock can advance between any two samples.

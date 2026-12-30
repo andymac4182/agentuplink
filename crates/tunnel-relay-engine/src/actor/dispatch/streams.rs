@@ -330,7 +330,7 @@ impl RelayActor {
             && stream.pending_records.is_empty()
             && data_tx.is_none_or(|tx| !tx.is_closed())
             && http_stream::waits(&queue_budget, body.len())
-            && let (StreamWriteReply::Http(reply) | StreamWriteReply::HttpLast(reply)) = response
+            && let StreamWriteReply::Http(reply) | StreamWriteReply::HttpLast(reply) = response
         {
             let _ = reply.send(HttpWrite::wait(
                 key,
