@@ -492,10 +492,69 @@ mutation. Both successors reported zero. All eight process launches were
 reaped, both loopback protocols released their ports, and the fixture
 directory was removed.
 
-The Python supervisor is reusable independently of the relay. This pair
-exercises application `tunnel-transport` pinned to Rust 1.100.1. A Rust 1.95
-standalone peer fixture and the deployed ownership scenarios remain separate
-qualification targets.
+This pair exercises the application `tunnel-transport` adapter pinned to Rust
+1.100.1. It does not qualify the shared adapter directly. Use the profile below
+for that boundary; the deployed ownership scenarios remain a separate gate.
+
+### Shared HTTP/3 adapter mixed-version witness
+
+`mesh-compat-qualify.py --adapter mesh-transport-http3` runs the same
+process-supervised matrix against `mesh-transport::http3::PeerClient` and
+`ServerConnection`. The fixture is an example in the `mesh-transport` package,
+so its two executables can be built independently at different source
+revisions with Rust 1.95.0. It uses the same generated mTLS CA and peer leaves,
+checks the authenticated leaf against the expected certificate, binds only
+loopback UDP for HTTP/3, and holds a TCP socket on the same port for the
+supervisor's port-reuse check.
+
+Build once in each pinned source tree and retain both executables. Use one
+target directory per worktree; do not copy target contents between pins:
+
+```sh
+MESH_COMPAT_BUILD_REVISION="$(git rev-parse HEAD)" \
+MESH_COMPAT_BUILD_TOOLCHAIN="$(rustc +1.95.0 --version)" \
+cargo +1.95.0 build --locked \
+  --manifest-path crates/mesh-transport/Cargo.toml \
+  --no-default-features --features http3,peer-compat-fixture \
+  --example peer_compat_fixture --target-dir target/mesh-compat
+```
+
+Run that command in the baseline and candidate source trees, with each
+`MESH_COMPAT_BUILD_REVISION` set to the exact checked-out source revision.
+Compute each executable SHA-256 and keep the files in place:
+
+```sh
+shasum -a 256 /absolute/path/baseline/target/mesh-compat/debug/examples/peer_compat_fixture
+shasum -a 256 /absolute/path/candidate/target/mesh-compat/debug/examples/peer_compat_fixture
+python3 -I -B scripts/mesh-compat-qualify.py \
+  --adapter mesh-transport-http3 \
+  --baseline-bin /absolute/path/baseline/target/mesh-compat/debug/examples/peer_compat_fixture \
+  --baseline-revision BASELINE_COMMIT --baseline-sha256 BASELINE_BINARY_SHA256 \
+  --candidate-bin /absolute/path/candidate/target/mesh-compat/debug/examples/peer_compat_fixture \
+  --candidate-revision CANDIDATE_COMMIT --candidate-sha256 CANDIDATE_BINARY_SHA256 \
+  --seed 741 --output /tmp/mesh-shared-http3-compatibility.jsonl
+```
+
+The baseline must be at or after `69665599` (`Add standalone HTTP/3 server
+admission`), which introduced the `ServerConnection` and `PendingRequest`
+surface used by the fixture. It must be an older, distinct production source
+revision than the candidate. If the chosen baseline predates this fixture
+example, apply only the fixture example, its `peer-compat-fixture` feature,
+optional `serde_json` dependency and corresponding lockfile entry from the
+qualification change. Do not copy `mesh-transport/src` from the candidate into
+the baseline. The candidate source revision must include this qualification
+fixture and be `4b56bab5` or newer.
+
+The profile verifies an exact 96 KiB echo in both mixed directions, same-build
+H3 controls for both pins, different configured chunk and timeout limits, a
+planned drain with one admitted read and one admitted mutation, replacement
+and rollback on the reused port, and zero duplicate mutation dispatch. It also
+records an unsupported HTTP/2 request rejected by the fixture capability
+preflight before a network attempt; this profile does not claim an HTTP/2 wire
+refusal. The original `tunnel-transport` profile continues to exercise all
+five carriers and its real one-sided carrier refusal. These profiles share one
+supervisor and report schema; the H3-only profile deliberately omits HTTP/1
+and HTTP/2 pairs because the shared adapter does not expose those carriers.
 
 ## Cache cancellation qualification (#360)
 
