@@ -171,6 +171,91 @@ events = runpy.run_path(str(Path(__file__).with_name('peer_event_cost.py')))
 
 
 class PeerEventCostTests(unittest.TestCase):
+    def event_rows(self):
+        archive = Path(__file__).resolve().parents[1] / "docs/benchmarks/peer-events-20261230.jsonl"
+        # This archive predates setup timing. Its synthetic setup values make
+        # the paired change differ from the change between medians.
+        setup = (10, 11, 8, 10, 20, 10, 42, 40)
+        return [dict(json.loads(line), setup_seconds=seconds)
+                for line, seconds in zip(archive.read_text().splitlines(), setup, strict=True)]
+
+    def test_events_cli_pairs_changes_and_handles_zero_readings(self):
+        import sys
+        from unittest.mock import patch
+
+        rows = self.event_rows()
+        rows[0].update(idle_cpu_cores=0, idle_cpu_us_per_pair_second=0)
+        data = io.StringIO("".join(json.dumps(row) + "\n" for row in rows))
+        script = str(Path(__file__).with_name("peer_cost_summary.py"))
+        with patch.object(sys, "argv", [script, "--events"]), patch.object(sys, "stdin", data), \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+            runpy.run_path(script, run_name="__main__")
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines[0], "metric,default median,compact median,median paired change,lower,equal,higher")
+        self.assertIn("setup_seconds,15.000,10.500,-7.50%,2,0,2", lines)
+        self.assertTrue(any(line.startswith("idle_rss_kib_per_pair,") and line.endswith(",4,0,0")
+                            for line in lines))
+        idle, = [line for line in lines if line.startswith("idle_cpu_us_per_pair_second,")]
+        self.assertEqual(idle.split(",")[3], "n/a")
+
+    def test_events_reject_mixed_or_incomplete_pairs_before_printing(self):
+        rows = self.event_rows()
+        last = rows[-1]
+        bad = [rows[:-1], rows + rows[:1], rows[:2] + rows[2:4][::-1] + rows[4:],
+               [dict(r, sha256=rows[0]["sha256"]) for r in rows],
+               [dict(rows[0], sha256="x" * 64)] + rows[1:],
+               [dict(rows[0], pair=True)] + rows[1:]]
+        for change in (dict(pair=3), dict(layout="compact"), dict(layout="DEFAULT"),
+                       dict(sha256="0" * 64), dict(passed=False), dict(incomplete=True),
+                       dict(links=19999), dict(offered_rps=10000), dict(unique_links=19999),
+                       dict(seconds=59), dict(completed_per_second=[9999] * 60),
+                       dict(active_samples=2), dict(errors=1), dict(minimum_rps=0),
+                       dict(cpu_us_per_operation=1), dict(setup_seconds=float("nan")),
+                       dict(latency_us=dict(last["latency_us"], p99=0))):
+            bad.append(rows[:-1] + [dict(last, **change)])
+        for i, invalid in enumerate(bad):
+            with self.subTest(i=i), redirect_stdout(io.StringIO()) as output, self.assertRaises(ValueError):
+                summary["report_events"](invalid)
+            self.assertEqual(output.getvalue(), "")
+        with self.assertRaises(ValueError):
+            summary["revision_metrics"](rows[1])
+
+    def test_uncapped_events_bind_each_one_link_control_and_two_cpu_sample(self):
+        from unittest.mock import patch
+
+        binaries = [Path("bin/default"), Path("bin/compact")]
+        digests = {binary: digit * 64 for binary, digit in zip(binaries, "ab")}
+        schedule = list(events["event_schedule"](*binaries))
+        samples = [dict(binary=str(binary), links=links, operations=ops, passed=True,
+                        idle_seconds=6, tokio_worker_threads_env="2", memory_metric="rss")
+                   for binary, _ in schedule
+                   for links, ops in [(1, 50_000), (256, 128_000)]]
+
+        def read(lines, cpus=(7, 1, 3)):
+            log = "\n".join(map(json.dumps, lines))
+            with patch("os.sched_getaffinity", create=True, return_value=set(cpus)), \
+                    patch("subprocess.check_output", return_value=log) as run:
+                rows = list(events["event_throughput_rows"](binaries, digests))
+                self.assertEqual(run.call_args.args[0][:3], ["taskset", "-c", "1,3"])
+                self.assertEqual(run.call_args.args[0][-2:], binaries)
+                self.assertEqual(run.call_args.kwargs["env"]["TOKIO_WORKER_THREADS"], "2")
+                return rows
+
+        rows = read(samples)
+        self.assertEqual(len(rows), 16)
+        for i, row in enumerate(rows):
+            binary, tags = schedule[i // 2]
+            self.assertEqual(row, dict(samples[i], binary=binary.name, sha256=digests[binary],
+                                       cpus=[1, 3], **tags))
+        with self.assertRaisesRegex(ValueError, "two CPUs"):
+            read(samples, (7,))
+        for bad in (samples[:-1], samples + samples[:1], samples[2:] + samples[:2],
+                    [dict(samples[0], passed=False)] + samples[1:],
+                    [dict(samples[0], operations=50001)] + samples[1:],
+                    [dict(samples[0], tokio_worker_threads_env="4")] + samples[1:]):
+            with self.assertRaises(ValueError):
+                read(bad)
+
     def test_saturation_binds_same_named_images_to_revision_and_position(self):
         from unittest.mock import patch
 
@@ -226,6 +311,12 @@ class PeerEventCostTests(unittest.TestCase):
                                        binary="admission", sha256="admission"))
         self.assertEqual(rows[2]["setup_seconds"], 10.5)
         self.assertIn("Error: Timeout", errors.getvalue())
+        control, compact = list(versions)[:2]
+        with patch.object(subprocess, "run", return_value=good), \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()):
+            events["run_schedule"](events["event_schedule"](control, compact), versions)
+        self.assertEqual([json.loads(row)["setup_seconds"] for row in output.getvalue().splitlines()],
+                         [10.5] * 8)
 
     def test_revisions_run_in_all_six_orders_and_layout_pairs_still_alternate(self):
         import itertools
@@ -284,6 +375,21 @@ class PeerEventCostTests(unittest.TestCase):
         for invalid in ([base, peer], [peer], [compact], [compact, peer, peer], [compact, base, peer]):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 build(invalid, True)
+        feature = [events["FEATURE"]]
+        for forward in (("tunnel_masque",), ("tunnel_transport", "peer_stalls")):
+            targets = ("tunnel_masque", "tunnel_transport", "peer_stalls")
+            plain = [artifact(t, [], "test" if t == "peer_stalls" else None) for t in targets]
+            variant = [dict(a, features=feature if a["package_id"] in forward else []) for a in plain]
+            reference = build([base, *plain], False, forwarding_targets=forward)
+            self.assertEqual(reference, build([compact, *variant], True, forwarding_targets=forward))
+            for i, target in enumerate(targets):
+                altered = variant.copy()
+                altered[i] = dict(variant[i], features=feature + ["extra"] if target in forward else feature)
+                self.assertNotEqual(reference, build([compact, *altered], True, forwarding_targets=forward))
+            with self.assertRaises(ValueError):
+                build([compact, *plain], True, forwarding_targets=forward)
+        with self.assertRaises(ValueError):
+            build([compact, peer], True, forwarding_targets=("unrelated",))
 
     def test_no_credit_for_late_replies_or_missing_seconds(self):
         stats = ("peer issued=719999 unsent=1 errors=0 answered_after_window=3 unique_links=20000 "

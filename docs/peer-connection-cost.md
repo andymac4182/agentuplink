@@ -637,6 +637,25 @@ standard peer TLS and keepalive settings and offers 12,000 echoes/s.
 Each second still needs 10,000 verified replies. The JSON lines contain
 the order, executable hashes, counts, latency and process samples.
 
+The workflow then pins two workers to two CPUs and measures uncapped
+throughput on the same executables. For each of the four pairs it runs a
+one-link control with 50,000 echoes and 256 links with 500 echoes each.
+It uses six idle seconds and alternates the first layout. Compare the
+loaded rates and CPU per echo alongside the fixed-rate results. Run from
+the repository root on Linux with the pinned toolchain.
+
+```sh
+set -o pipefail
+dir=$(mktemp -d)
+python3 -IB scripts/peer_event_cost.py --event-throughput "$dir/uncapped.jsonl" \
+  | tee "$dir/windows.jsonl"
+python3 -IB scripts/peer_cost_summary.py --events < "$dir/windows.jsonl"
+python3 -IB scripts/peer_cost_summary.py < "$dir/uncapped.jsonl"
+```
+
+The event report requires the setup time recorded by the current sampler.
+The older results below predate that field.
+
 This experiment measures both ends of a private HTTP/3 connection. It
 leaves the release default unchanged. The [device relay
 comparison](testing.md#compact-quic-events) measures a different workload.

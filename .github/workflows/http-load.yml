@@ -139,7 +139,11 @@ jobs:
             exit 0
           fi
           if [[ "$COMPARE_PEER_EVENTS" == true ]]; then
-            python3 -IB scripts/peer_event_cost.py | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+            python3 -IB scripts/peer_event_cost.py --event-throughput "$RUNNER_TEMP/http-load/peer-uncapped.jsonl" \
+              | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+            python3 -IB scripts/peer_cost_summary.py --events < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+            cat "$RUNNER_TEMP/http-load/peer-uncapped.jsonl"
+            python3 -IB scripts/peer_cost_summary.py < "$RUNNER_TEMP/http-load/peer-uncapped.jsonl"
             exit 0
           fi
           cargo test --release --locked -p tunnel-transport --test peer_stalls --no-run \

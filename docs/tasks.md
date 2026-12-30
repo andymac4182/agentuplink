@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T20:43:39+10:00
+Last updated: 2026-12-30T20:50:47+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2179,6 +2179,7 @@ cargo test --workspace --locked
 | PERF-HOST-53 | [ ] Park idle eviction behind live handles and share retirement storage. | in progress | Codex | Without traffic, a held link is sampled four times per minute. Keep the 1 to 1.25 idle-timeout bound after release and preserve permit, cancellation and retirement ordering. Check both transports and repeat the full-population comparison. | — |
 | PERF-HOST-55 | [ ] Order checkout and stream handoff against idle eviction. | in progress | Codex | A paused caller can publish its use before it holds the link, or install a newly dialed link after an idle claim. Cover both claim orderings and fresh replacement paths with a paused clock. Repeat the pool and live transport suites. | — |
 | PERF-HOST-54 | [ ] Port the mount-rs Rustls packet number space handling and refresh WebSocket size defaults. | in progress | Codex | Exercise both Quinn event representations and fragmentation. Keep the configured AWS-LC provider and explicit limits. | — |
+| PERF-HOST-56 | [ ] Share a strict event-queue comparison between the two peer adapters. | in progress | Codex | Compare four alternating pairs under the same 20,000-link gate, verify the actual compiled feature graphs, reject missing or mismatched windows and preserve the revision and uncapped checks. | — |
 
 ### Idle connections on the relay
 
@@ -6900,3 +6901,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T20:34:05+10:00 | PERF-HOST-54 | new scope | Port the mount-rs Rustls packet number space handling and refresh WebSocket size defaults. Exercise both Quinn event representations and fragmentation. Keep the configured AWS-LC provider and explicit limits. |
 | 2026-12-30T20:37:07+10:00 | PERF-HOST-54 | Port and test both local patches | On macOS arm64 Rust 1.100.1, locked Quinn tests passed in both queue layouts (349 unit and three doc tests each), including packet-space boundaries. Both allocation checks, 47 Tungstenite 0.29.0 tests, 23 release controls and the crypto provider check passed. Repeat workspace tests and live carriers. |
 | 2026-12-30T20:43:39+10:00 | PERF-HOST-55 | Ordering regression | Before 7481d107f the deterministic fresh dial, prefer and replace_silent checks failed. With use admission at installation, all 59 pool tests and strict Clippy passed, followed by 144 mesh transport tests and 63 peer and carrier tests on c7da0e2de. Repeat locked checks on the shared 0.2.0 manifests. |
+| 2026-12-30T20:45:35+10:00 | PERF-HOST-56 | new scope | Share a strict event-queue comparison between the two peer adapters. Compare four alternating pairs under the same 20,000-link gate, verify the actual compiled feature graphs, reject missing or mismatched windows and preserve the revision and uncapped checks. |
+| 2026-12-30T20:50:47+10:00 | PERF-HOST-56 | Validate event comparison and uncapped controls | Twenty sampler tests passed on Python 3.11 and 3.14 with malformed windows, workload order, feature changes and two-CPU controls. Both archived sets of 18 revision and 18 saturation rows passed unchanged. Run the new comparison with each peer adapter. |
