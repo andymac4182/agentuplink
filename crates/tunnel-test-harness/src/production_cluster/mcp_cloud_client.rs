@@ -61,7 +61,7 @@ use tunnel_core::RotationConfig;
 use tunnel_exit_node::ConnectOptions;
 use tunnel_exit_node::http_forward::{DeviceHttpDiagnostics, HttpHandlers, McpExportDiagnostics};
 use tunnel_mcp_export::ExportDiagnostics;
-use tunnel_relay::http_forward_diagnostics::HttpRotationObservation;
+use tunnel_relay::http_forward_diagnostics::{HttpOwnerStreamRecord, HttpRotationObservation};
 use tunnel_relay::{RelaySessionSnapshot, RelaySnapshot};
 
 pub use self::wire::WireCounts;
@@ -892,6 +892,45 @@ fn call_result(response: rmcp::model::ServerResult) -> Option<CallToolResult> {
     }
 }
 
+// Stream numbers can be reused after a reconnect. Never attribute a previous
+// operation's release to the call currently held at the fixture gate.
+fn released_stream<'a>(
+    records: &'a [HttpOwnerStreamRecord],
+    stream_id: u64,
+    operation_id: &str,
+) -> Option<&'a HttpOwnerStreamRecord> {
+    if operation_id.is_empty() {
+        return None;
+    }
+    records
+        .iter()
+        .find(|record| record.stream_id == stream_id && record.operation_id == operation_id)
+}
+
+fn release_summary(snapshot: &RelaySnapshot, stream: &HttpOwnerStreamRecord) -> String {
+    let peer_fault = stream
+        .request_id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .and_then(|id| {
+            snapshot
+                .peer_fault_diagnostics
+                .recent
+                .iter()
+                .rev()
+                .find(|fault| fault.request_id.as_deref() == Some(id))
+                .map(|fault| (&fault.stage, &fault.cause))
+        });
+    format!(
+        "release={} reset={:?} request_ends={} response_ends={} delivered_bytes={} peer_fault={peer_fault:?}",
+        stream.release,
+        stream.reset_reason,
+        stream.request.ends,
+        stream.response.ends,
+        stream.delivered_bytes,
+    )
+}
+
 /// The payload-free records of one exchange.
 #[derive(Debug, Default)]
 struct StreamRecords {
@@ -1446,6 +1485,19 @@ impl Gate<'_> {
             {
                 return Ok((*observation).clone());
             }
+            // The fixture cannot finish the call until we release it. Once
+            // the owner has closed this exact stream, waiting for further
+            // rotations would only observe the replacement SSE connections.
+            if let Some(stream) = released_stream(
+                &snapshot.http_forward.owner_streams,
+                stream_id,
+                operation_id,
+            ) {
+                return Err(HarnessError::Process(format!(
+                    "{label}: owner released stream {stream_id} before the required observation after rotation {after}: {} polls={polls}",
+                    release_summary(&snapshot, stream),
+                )));
+            }
             if observations.len() as u64 >= MAX_ROTATIONS_PER_WAIT || Instant::now() >= deadline {
                 let session = self.session(&snapshot).ok();
                 // M3-22 forensics, payload-free: how much the owner's bounded
@@ -1526,9 +1578,7 @@ impl Gate<'_> {
                 break;
             };
             if let Some(stream) =
-                owner.http_forward.owner_streams.iter().find(|record| {
-                    record.stream_id == stream_id && record.operation_id == operation_id
-                })
+                released_stream(&owner.http_forward.owner_streams, stream_id, operation_id)
             {
                 request_id = Some(stream.request_id.clone());
                 records.owner_release = stream.release.to_owned();
@@ -2172,6 +2222,15 @@ impl Gate<'_> {
             Ok::<_, HarnessError>(())
         }
         .await;
+        if outcome.is_err() {
+            let counts = ledger.counts();
+            eprintln!(
+                "MCP cloud-client {label}: completed_gates={} progress_events={} resume_attempts={}",
+                evidence.observations.len(),
+                counts.progress_values.len(),
+                counts.resume_attempts,
+            );
+        }
         Self::close(client, &ledger).await;
         outcome?;
         evidence.children_spawned = self.export(combo).children_spawned - spawned_before;
@@ -2603,6 +2662,25 @@ fn last_combo(evidence: &mut McpCloudClientEvidence) -> Result<&mut McpComboEvid
 mod tests {
     use super::*;
     use tunnel_relay::http_forward_diagnostics::HttpRecordPosition;
+
+    #[test]
+    fn only_the_held_operation_on_its_original_stream_can_end_the_wait() {
+        let released = |stream_id, operation_id: &str| HttpOwnerStreamRecord {
+            stream_id,
+            operation_id: operation_id.to_owned(),
+            release: "reset",
+            ..HttpOwnerStreamRecord::default()
+        };
+        let records = [
+            released(60, "prior-session"),
+            released(61, "held"),
+            released(60, ""),
+            released(60, "held"),
+        ];
+        assert!(released_stream(&records[..3], 60, "held").is_none());
+        assert!(released_stream(&records, 60, "").is_none());
+        assert_eq!(released_stream(&records, 60, "held"), Some(&records[3]));
+    }
 
     fn observation(stream_id: u64, rotation: u64) -> HttpRotationObservation {
         HttpRotationObservation {
