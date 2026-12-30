@@ -102,11 +102,16 @@ impl PeerClient {
     /// the same caller-selected trust domain. Destinations with a canonical
     /// peer ID use it as their key; standalone destinations use their TLS
     /// server name. Its peer entries, global limits and lifetime are owned by
-    /// the caller. Install it before the first connection is opened; existing
-    /// connections keep the directory they were admitted through.
+    /// the caller. A different directory starts a new pool policy. Existing
+    /// clients and their connections keep their original resource charges.
     #[must_use]
     pub fn with_admission_directory(mut self, admission: Arc<PeerAdmissionDirectory>) -> Self {
-        self.admission = admission;
+        if !Arc::ptr_eq(&self.admission, &admission) {
+            // A clone must never dispatch through a link charged to the old
+            // directory. The pool and its outer connection limit stay shared.
+            self.policy = PeerPolicyId::unique();
+            self.admission = admission;
+        }
         self
     }
 

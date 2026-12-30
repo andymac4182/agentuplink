@@ -2139,6 +2139,59 @@ async fn clients_of_different_carriers_do_not_share_connections() -> TestResult 
     server.stop().await
 }
 
+#[tokio::test]
+async fn changing_admission_on_a_clone_keeps_the_two_stream_budgets_separate() -> TestResult {
+    use mesh_transport::admission::{AdmissionLimits, AdmissionResource};
+
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let (client, _) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http2)?;
+    let target = fixture_peer(server.tcp);
+    let first = client.connect(target.clone()).await?;
+    let same = client
+        .clone()
+        .with_admission_directory(client.admission_directory());
+    assert_eq!(
+        same.connect(target.clone()).await?.incarnation(),
+        first.incarnation()
+    );
+
+    let limits = AdmissionLimits::new(1, 1, 2, 4096);
+    let directory = Arc::new(tunnel_transport::PeerAdmissionDirectory::new(
+        limits, limits, 1,
+    )?);
+    let budget = directory.budget_for(server.tcp.to_string())?;
+    let occupied = budget.try_reserve(AdmissionResource::ActiveStreams, 1)?;
+    let limited = client.clone().with_admission_directory(directory);
+    let second = limited.connect(target.clone()).await?;
+    assert_ne!(second.incarnation(), first.incarnation());
+    assert_eq!(budget.usage().peer.connections.used, 1);
+    let deadline = Instant::now() + Duration::from_millis(50);
+    assert!(matches!(
+        second.open_until(post("/count"), deadline).await,
+        Err(PeerTransportError::Capacity)
+    ));
+    assert_eq!(server.counted.load(Ordering::SeqCst), 0);
+    assert_eq!(budget.usage().peer.queued_work.used, 0);
+    assert_eq!(
+        exchange(&client, server.tcp, "/echo", b"original").await?,
+        b"original"
+    );
+    drop(occupied);
+    assert_eq!(
+        exchange(&limited, server.tcp, "/echo", b"new").await?,
+        b"new"
+    );
+    assert_eq!(budget.usage().peer.active_streams.used, 0);
+    assert_eq!(budget.usage().peer.charged_bytes.used, 0);
+    drop((first, second));
+    client.shutdown().await?;
+    assert_eq!(budget.usage().peer.connections.used, 0);
+    server.stop().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_reaches_each_relay_over_the_first_transport_that_works() -> TestResult {
     use PeerCarrier::{Http1, Http1Plain, Http2, Http2Plain};
