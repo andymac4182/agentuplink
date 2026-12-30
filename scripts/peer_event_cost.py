@@ -1,6 +1,8 @@
-"""Compare two QUIC queue layouts in fresh HTTP/3 peer processes on the same host."""
+"""Compare QUIC queue layouts or three revisions in fresh HTTP/3 peer processes on the same host."""
 
+import argparse
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -34,13 +36,17 @@ def build_info(messages, compact):
     return binaries[0], graph
 
 
-def build(compact):
+def build(compact, root=None):
     command = ["cargo", "test", "--locked", "--release", "--no-run",
                "-p", "tunnel-transport", "-p", "tunnel-masque", "--test", "peer_stalls",
                "--message-format=json-render-diagnostics"]
     if compact:
         command += ["--features", f"tunnel-masque/{FEATURE}"]
-    lines = subprocess.check_output(command, text=True).splitlines()
+    env = os.environ.copy()
+    if root is not None and root != Path.cwd():
+        # Keep the caller's target override exclusive to its own checkout.
+        env["CARGO_TARGET_DIR"] = str(root / "target")
+    lines = subprocess.check_output(command, text=True, cwd=root, env=env).splitlines()
     return build_info(map(json.loads, lines), compact)
 
 
@@ -63,31 +69,79 @@ def append_counts(row, log):
         row[name] = fields[name]
 
 
+WORKLOAD = ("rust-toolchain.toml", "crates/mesh-test-support/src/capacity.rs",
+            "crates/tunnel-transport/tests/peer_stalls.rs")
+
+
+def checked_revisions(roots):
+    """Only compare clean, distinct checkouts with the same traffic generator."""
+    revisions = {}
+    for root in roots:
+        subprocess.run(["git", "diff", "--quiet", "HEAD", "--"], cwd=root, check=True)
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+        if revision in revisions:
+            raise ValueError(f"duplicate revision: {revision}")
+        for name in WORKLOAD:
+            if (root / name).read_bytes() != (roots[0] / name).read_bytes():
+                raise ValueError(f"different peer workload or compiler: {name}")
+        revisions[revision] = root
+    return revisions
+
+
+def revision_schedule(binaries):
+    """Each revision runs twice in each position, after all three builds."""
+    if len(binaries) != 3:
+        raise ValueError("expected three distinct peer binaries")
+    for order, permutation in enumerate(itertools.permutations(binaries), 1):
+        for position, binary in enumerate(permutation, 1):
+            yield binary, dict(order=order, position=position, layout="default",
+                               revision=binaries[binary])
+
+
+def event_schedule(control, compact):
+    for pair in range(1, 5):
+        for binary in ((control, compact) if pair % 2 else (compact, control)):
+            yield binary, dict(pair=pair, layout="compact" if binary == compact else "default")
+
+
 def main():
-    control, base = build(False)
-    compact, experiment = build(True)
-    if base != experiment:
-        raise SystemExit(f"dependency or feature mismatch: {base ^ experiment}")
-    hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in [control, compact]}
-    if len(set(hashes.values())) != 2:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revisions", type=Path, nargs=2, metavar=("BEFORE", "ADMISSION"),
+                        help="compare two clean checkouts and the current one in all six orders")
+    args = parser.parse_args()
+    if args.revisions:
+        roots = [root.resolve() for root in args.revisions] + [Path.cwd()]
+        versions = checked_revisions(roots)
+        binaries = {build(False, root)[0]: revision for revision, root in versions.items()}
+        schedule = revision_schedule(binaries)
+    else:
+        control, base = build(False)
+        compact, experiment = build(True)
+        if base != experiment:
+            raise SystemExit(f"dependency or feature mismatch: {base ^ experiment}")
+        binaries = [control, compact]
+        schedule = event_schedule(control, compact)
+    hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in binaries}
+    if len(set(hashes.values())) != (3 if args.revisions else 2):
         raise SystemExit("expected different executable images")
     env = dict(os.environ, TOKIO_WORKER_THREADS="4", PEER_DIALS="8", PEER_RPS=str(RATE),
                PEER_MIN_RPS=str(FLOOR), PEER_WARMUP_SECONDS="5", PEER_IN_FLIGHT="256")
     passed = True
-    for pair in range(1, 5):
-        for binary in ((control, compact) if pair % 2 else (compact, control)):
-            sample = subprocess.run(
-                [sys.executable, "-IB", SAMPLER, "--capacity", "peer", "--links", str(LINKS),
-                 "--seconds", str(SECONDS), "--idle", "12", binary],
-                env=env, capture_output=True, text=True,
-            )
-            print(sample.stderr, end="", file=sys.stderr, flush=True)
-            row = json.loads(sample.stdout)
-            append_counts(row, sample.stderr)
-            row.update(binary=binary.name, sha256=hashes[binary], pair=pair,
-                       layout="compact" if binary == compact else "default")
-            print(json.dumps(row), flush=True)
-            passed &= sample.returncode == 0 and row["passed"]
+    for binary, tags in schedule:
+        sample = subprocess.run(
+            [sys.executable, "-IB", SAMPLER, "--capacity", "peer", "--links", str(LINKS),
+             "--seconds", str(SECONDS), "--idle", "12", binary],
+            env=env, capture_output=True, text=True,
+        )
+        print(sample.stderr, end="", file=sys.stderr, flush=True)
+        row = json.loads(sample.stdout)
+        append_counts(row, sample.stderr)
+        if args.revisions:
+            setup, = re.findall(r"^cost idle links=20000 setup_s=(\d+(?:\.\d+)?)$", sample.stderr, re.M)
+            row["setup_seconds"] = float(setup)
+        row.update(binary=binary.name, sha256=hashes[binary], **tags)
+        print(json.dumps(row), flush=True)
+        passed &= sample.returncode == 0 and row["passed"]
     if not passed:
         raise SystemExit("at least one peer capacity window failed")
 

@@ -15,6 +15,7 @@ on:
           - path
           - capacity
           - peer-fleet
+          - peer-revisions
           - relay-fleet
           - caller
           - http-windows
@@ -84,8 +85,22 @@ jobs:
             node --version
             printf '```\n\n'
           } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check out the pre-admission HTTP/3 control
+        if: inputs.suite == 'peer-revisions'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: a2f0d530cf1a8f1ee0090abd8156ad8fc2108e57
+          path: peer-before
+          persist-credentials: false
+      - name: Check out the initial admission implementation
+        if: inputs.suite == 'peer-revisions'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: 2a40311b3a19e618478e17183bde8bcd6bc95543
+          path: peer-admission
+          persist-credentials: false
       - name: Verify one host with 20,000 HTTP/3 peers
-        if: inputs.suite == 'peer-fleet'
+        if: inputs.suite == 'peer-fleet' || inputs.suite == 'peer-revisions'
         shell: bash
         env:
           TOKIO_WORKER_THREADS: '4'
@@ -96,6 +111,11 @@ jobs:
           export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           ulimit -Sn "$(ulimit -Hn)"
           mkdir -p "$RUNNER_TEMP/http-load"
+          if [[ "$SUITE" == peer-revisions ]]; then
+            python3 -IB scripts/peer_event_cost.py --revisions peer-before peer-admission \
+              | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+            exit 0
+          fi
           if [[ "$COMPARE_PEER_EVENTS" == true ]]; then
             python3 -IB scripts/peer_event_cost.py | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
             exit 0
@@ -137,7 +157,7 @@ jobs:
             --call-seconds 70 --trim-seconds 5 --target-rps 10000 --settings "$settings" \
             --out "$RUNNER_TEMP/http-load/relay-fleet.jsonl"
       - name: Build the locked release binaries
-        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'relay-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
+        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'peer-revisions' && inputs.suite != 'relay-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -196,7 +216,7 @@ jobs:
           cp "$RUNNER_TEMP/round-trips.md" "$reports/comparison.md"
           cat "$reports/comparison.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure validated requests and reconcile origin receipts
-        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'relay-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' && inputs.suite != 'http-windows' && inputs.suite != 'concurrency' && inputs.suite != 'transports' }}
+        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'peer-revisions' && inputs.suite != 'relay-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' && inputs.suite != 'http-windows' && inputs.suite != 'concurrency' && inputs.suite != 'transports' }}
         shell: bash
         run: |
           set -euo pipefail
