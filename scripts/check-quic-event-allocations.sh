@@ -11,7 +11,9 @@ for features in "${modes[@]}"; do
     cargo +1.100.1 test "${quinn[@]}" --features "$features" -- \
         --test-threads=1 --nocapture packet::queue_tests::
 done
-meter=$(mktemp -d "$CARGO_TARGET_DIR/quic-meter.XXXXXXXX")/libqueue_heap.rlib
+meter_dir=$(mktemp -d "$CARGO_TARGET_DIR/quic-meter.XXXXXXXX")
+meter="$(cd "$meter_dir" && pwd -P)/libqueue_heap.rlib"
+trap 'rm -f "$meter"; rmdir "$meter_dir"' EXIT
 
 # Reuse the existing System allocator counters without instrumenting Quinn
 # in normal builds, the workspace, or any of the measured dependencies.
@@ -25,7 +27,12 @@ pub fn snapshot() -> [u64; 4] {
     [allocs, reallocs, requested, live]
 }
 RS
-} | rustc +1.100.1 --edition 2024 --crate-type rlib --crate-name queue_heap - -o "$meter"
+} | (
+    # rustc resolves modules in a stdin crate relative to its working directory.
+    # Keep budget_policy.rs and any further siblings next to the shared meter.
+    cd crates/redis-twin/measure/src
+    rustc +1.100.1 --edition 2024 --crate-type rlib --crate-name queue_heap - -o "$meter"
+)
 
 case_name=packet::queue_tests::allocation_counts
 for features in "${modes[@]}"; do

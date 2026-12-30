@@ -186,7 +186,7 @@ impl PeerClient {
     }
 
     /// The number of connections still draining under a superseded local
-    /// peer identity.  Bounded by [`MAX_ROTATION_DRAINING_CONNECTIONS`].
+    /// peer identity.  Bounded by [`MAX_ROTATION_DRAINING_CONNECTIONS`](crate::MAX_ROTATION_DRAINING_CONNECTIONS).
     #[must_use]
     pub fn draining_connection_count(&self) -> usize {
         self.pool.get().map_or(0, Pool::draining)
@@ -457,6 +457,7 @@ impl PeerClient {
             carrier,
             runs_over: self.dialers[carrier].carrier(),
             _connection_permit: connection_permit,
+            isolation: OnceLock::new(),
         });
         Ok(pooled)
     }

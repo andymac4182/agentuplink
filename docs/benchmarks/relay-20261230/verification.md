@@ -1,0 +1,163 @@
+# Checking the relay after the host trial
+
+The [20,000-exit measurements](../../relay-capacity.md#five-minutes-at-40000-offers-per-second)
+used relay revision `75ea9e812` and the harnesses listed in the
+[trial manifest](manifest.json). The following checks exercise later code
+on macOS arm64 with Rust 1.100.1. They cover correctness and individual
+costs. The host measurements still apply to the recorded binaries.
+
+## Authorization command cost
+
+The Redis catalog builds a device challenge from nine keys and ten
+arguments. Its bounded queue can take ownership of the command buffer.
+The earlier path grew the command during construction and cloned it at
+handoff. The test checks equality of the encoded bytes before measuring
+either path. It includes construction and the handoff copy, excluding
+queue waits, Redis execution and network time.
+
+At `bb8ab9f74`, each pair used 100,000 constructions per version, with
+alternating order. The median paired time reduction was **79.9%**. The
+machine was running other builds, so treat the absolute times as noisy.
+
+| Round | First path | Previous ns/call | Owned ns/call |
+| ---: | --- | ---: | ---: |
+| 1 | Previous | 835 | 224 |
+| 2 | Owned | 1,892 | 568 |
+| 3 | Previous | 2,706 | 464 |
+| 4 | Owned | 2,292 | 193 |
+| 5 | Previous | 1,873 | 430 |
+| 6 | Owned | 2,143 | 259 |
+
+The repeat on `d2d612322` had a **75.7%** median paired reduction.
+
+| Round | First path | Previous ns/call | Owned ns/call |
+| ---: | --- | ---: | ---: |
+| 1 | Previous | 885 | 221 |
+| 2 | Owned | 875 | 208 |
+| 3 | Previous | 765 | 190 |
+| 4 | Owned | 812 | 188 |
+| 5 | Previous | 893 | 190 |
+| 6 | Owned | 868 | 301 |
+
+```sh
+cargo test --release --locked -p tunnel-catalog --lib measure_owned_script_command \
+  -- --ignored --nocapture --test-threads=1
+```
+
+The [batch tests](../../../crates/tunnel-catalog/src/redis/batch.rs)
+also check that the same allocation reaches the queue when a slot
+becomes free and that dropping the caller cancels pending work.
+The [Rust checks and negative controls](../../../formal/redis/catalog/README.md)
+passed for the same batch implementation. In particular, the extracted
+verification model stayed byte-for-byte identical.
+
+## Local regression checks
+
+At `6e9e2f6dc` the locked workspace passed 6,829 tests across 302
+suites. Cargo marked 447 tests ignored. The separate all-targets run
+passed 6,869 across 265 suites and marked 447 ignored. The two runs
+overlap. Formatting, strict Clippy and the workspace build passed.
+The Rust catalog gate checked 60 synthetic reports, audited 15 harnesses
+and rejected all 16 negative cases. The separate HTTP/3 package passed
+277 library tests with its default features, 278 with the backend
+feature, and nine doctests in each configuration.
+
+For the Redis checks the harness selected the 321 tests with an applicable
+Redis prerequisite from the ignored set. It ran them serially by exact
+name and checked for missing, extra or duplicated results. All 321
+passed with the private fixture. Other ignored tests have their own
+prerequisites.
+
+The acceptance checks covered the authenticated M1 exchange, accelerated
+M2 replay and faults, three actual 300-second rotations, MCP cloud
+streams, file admission, M7 peer routing and fragmentation, proxy
+requests and compressed bodies. The relay sent and received 113,087
+records through those rotations with no replayed frames. In the
+separate fault run, four sessions recovered and three ended as expected.
+
+For the two-process relay check,
+64 exits connected to two private relays. All 1,800 scheduled POSTs
+returned verified replies with no reconnects. Over the inner seven
+seconds the minimum was 200 replies/s at 200 offers/s.
+This small run exercises process startup, routing and receipts.
+
+The [cluster receive measurements](../peer-receive-20261230/README.md)
+cover the subsequent `a83c342d4` change. A complete 256-byte record
+needed two allocations and 520 requested bytes, down from six and 736.
+The tests also check cancellation while the next record waits for
+memory. This path handles traffic between relays. Owner-local calls in
+the single-host relay trial do not exercise it.
+
+```sh
+cargo fmt --all -- --check
+cargo build --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked --no-fail-fast
+cargo test --workspace --all-targets --locked --no-fail-fast
+cargo test --locked -p tunnel-test-harness --features fleet --example relay_fleet
+cargo test --locked -p tunnel-exit-core --features fleet-loopback --lib
+cargo test --locked -p tunnel-exit-core --lib actor_event_queue_item_size -- --nocapture
+cargo test --locked --manifest-path vendor/quinn-proto/Cargo.toml
+cargo test --locked --manifest-path vendor/quinn-proto/Cargo.toml --features compact-quic-events
+bash scripts/check-quic-event-allocations.sh
+python3 -IB scripts/test_relay_fleet.py
+```
+
+The allocation script requires a private `CARGO_TARGET_DIR`. The fleet caller passed
+14 tests, and the exit core passed 584 with the loopback feature. The
+size probe at `6e9e2f6dc` measured a 32-byte actor event on this
+platform. A failure payload alone would take 152 bytes inline.
+
+The two Quinn runs each passed 349 library tests and three doctests.
+The allocation test ran in a separate process per layout. Neither layout
+allocated queue metadata for a short packet. With compact events an
+individual long header requested 80 bytes, and a coalesced packet
+requested 112. The [20,000-peer comparison](../../peer-connection-cost.md)
+measures the impact on process memory and CPU.
+
+## Connection lifetime and failure handling
+
+These checks use local sockets and private Redis instances. Repeated runs
+below are additional checks of the named scenario, separate from the
+workspace totals.
+
+| Scenario | What was checked | Result |
+| --- | --- | --- |
+| Refused QUIC handshake | A late split Initial must not take a newly freed connection slot. The endpoint remembers at most 64 refusal keys for three seconds. | Both Quinn layouts passed repeat, expiry, unrelated connection and packet fragmentation tests. |
+| HTTP/3 departure | Wait for closure of the actual peer pool. Retain simultaneous opens, all five marker and beacon combinations and the routing assertions. | 24/24 MPATH-07 runs passed after `8c16ff47e`. |
+| Retired handle | Install a successor before the stale request reaches dispatch. Retain the authenticated route and leave the caller responsible for any fresh request. | 50/50 repetitions of both the retirement test and the real forwarding control passed. The stale POST produced no side effects and the independent POST produced exactly one. |
+| Rolling changes | Verify bidirectional echoes on every generation before moving the next relay. Test admission after a completed local drain separately from external cancellation and peer GOAWAY. | 100/100 runs with all five moves passed after `9813acb05`. The targeted transport run passed 205 tests. |
+| Crowded machine | Bound connection setup concurrency, require a busy 503 with a one-second retry interval, then check ticket isolation and live clients. | 24/24 Redis-backed repetitions passed after `394fab83c`. |
+
+A [hosted embedded restart](https://github.com/andymac4182/agentuplink/actions/runs/52709280675/job/163132687340)
+timed out after all three hosts lost contact with the authority. The
+fixture now checks that child directly and reports an allowlisted reason
+before cleanup. The [hosted replay](https://github.com/andymac4182/agentuplink/actions/runs/52724619373/job/163179653910)
+passed. The original transport failure remains unexplained.
+
+A separate local MCP run lost the first 2025 HTTP request stream before
+rotation. Three consecutive runs after `85efac8b3` passed with the original
+48-event contract. They now identify the specific call if its owner closes
+it early. The earlier failure did not reproduce with that diagnostic.
+The 2025 HTTP backend samples on the POST stream and the stdio backend on
+the GET stream. Both wrong-stream cases remain negative controls.
+
+## When to share a receive charge
+
+A local prototype moved the per-frame reservation into a cloneable value
+and created a shared handle only on its first clone. It used the real
+`mesh_http::BodyBudget::reserve` on a detached byte copy. Dropping the
+original and intermediate clone left the reservation held until the last
+clone went away. Every timed loop returned both budget counters to zero.
+
+On this platform the value grew from 40 to 72 bytes. With no clone, that
+consumed the entire 32-byte saving per retained frame. For 1 KiB inputs,
+the median time per iteration fell by 24.74% with no clones but rose by
+22.57% with one clone and 18.68% with four. Each comparison used 32
+alternating pairs of 12,500 iterations. These are local model measurements
+with a shared machine and exclude network and queue delays.
+
+The cloneable public chunk keeps its existing representation. Code with
+one consumer can already use `receive_owned` and move its reservation inline.
+The [cluster measurements](../peer-receive-20261230/README.md) cover that
+production path.

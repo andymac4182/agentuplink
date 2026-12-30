@@ -354,3 +354,38 @@ fn planned_drain_reports_only_observed_work_and_join_failures() {
         route == Route::Planned && report.planned_goaway_sent && !report.drain_join_incomplete
     );
 }
+
+#[path = "../../../crates/tunnel-transport/src/peer/refusal.rs"]
+mod refusal;
+
+fn arbitrary_head() -> Option<refusal::Refusal> {
+    match kani::any::<u8>() {
+        0 => Some(refusal::Refusal::Capacity),
+        1 => Some(refusal::Refusal::GoAway),
+        _ => None,
+    }
+}
+
+#[kani::proof]
+fn write_failure_uses_only_the_first_head_on_this_stream() {
+    use refusal::{Refusal, RefusalEvidence};
+    let request = RefusalEvidence::default();
+    let sibling = RefusalEvidence::default();
+    let first = arbitrary_head();
+    let later = arbitrary_head();
+    let other = arbitrary_head();
+    let cancelled: bool = kani::any();
+    sibling.observe(other);
+    assert_eq!(request.after_failed_write(false), None);
+    request.observe(first);
+    assert_eq!(request.after_failed_write(false), first);
+    request.observe(later);
+    let result = request.after_failed_write(cancelled);
+    assert_eq!(result, if cancelled { None } else { first });
+    assert_eq!(sibling.after_failed_write(false), other);
+    kani::cover!(result == Some(Refusal::Capacity));
+    kani::cover!(result == Some(Refusal::GoAway));
+    kani::cover!(first.is_none() && later.is_some() && !cancelled && result.is_none());
+    kani::cover!(first.is_some() && cancelled && result.is_none());
+    kani::cover!(other.is_some() && first.is_none() && result.is_none());
+}

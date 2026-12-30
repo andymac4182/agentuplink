@@ -16,6 +16,9 @@ use arc_swap::ArcSwapOption;
 use http::Request;
 use mesh_transport::admission::{AdmissionReservation, AdmissionResource};
 use mesh_transport::http2 as shared_h2;
+use mesh_transport::isolation::{
+    IsolationBudget, IsolationLimits, IsolationPermit, IsolationUsage, WorkClass,
+};
 use mesh_transport::pool::{Handle, IdleEviction, LinkLease, LinkUsage};
 use tokio::{
     sync::OwnedSemaphorePermit,
@@ -200,6 +203,13 @@ pub(super) struct ClientConnection {
     pub(super) _connection_permit: OwnedSemaphorePermit,
     /// Counts this link from before its handshake through drain and teardown.
     pub(super) connection_admission: AdmissionReservation,
+    /// One opt-in RPC/bulk partition shared by every handle to this link.
+    pub(super) isolation: OnceLock<ConnectionIsolation>,
+}
+
+pub(super) struct ConnectionIsolation {
+    limits: IsolationLimits,
+    budget: IsolationBudget,
 }
 
 /// How a client connection opens a request stream.
@@ -548,6 +558,36 @@ enum StreamStop {
 }
 
 impl ClientConnection {
+    pub(super) fn configure_isolation(
+        &self,
+        limits: IsolationLimits,
+    ) -> Result<(), PeerTransportError> {
+        let Some(connection_slots) = limits.rpc_slots.checked_add(limits.bulk_slots) else {
+            return Err(PeerTransportError::InvalidLimits);
+        };
+        if connection_slots > self.limits.max_streams_per_connection {
+            return Err(PeerTransportError::InvalidLimits);
+        }
+        if let Some(isolation) = self.isolation.get() {
+            return if isolation.limits == limits {
+                Ok(())
+            } else {
+                Err(PeerTransportError::InvalidLimits)
+            };
+        }
+
+        let budget = IsolationBudget::new(self.connection_admission.budget().clone(), limits)
+            .map_err(|_| PeerTransportError::InvalidLimits)?;
+        match self.isolation.set(ConnectionIsolation { limits, budget }) {
+            Ok(()) => Ok(()),
+            Err(_) => self
+                .isolation
+                .get()
+                .filter(|isolation| isolation.limits == limits)
+                .map_or(Err(PeerTransportError::InvalidLimits), |_| Ok(())),
+        }
+    }
+
     pub(super) fn phase(&self) -> ClientConnectionPhase {
         self.phase.current()
     }
@@ -712,6 +752,33 @@ impl ClientConnection {
         )
     }
 
+    async fn reserve_isolated_stream_until(
+        &self,
+        isolation: &IsolationBudget,
+        class: WorkClass,
+        deadline: Instant,
+    ) -> Result<Option<(AdmissionReservation, IsolationPermit)>, PeerTransportError> {
+        let mut reservation = pin!(isolation.reserve_until(class, deadline));
+        // Keep the same admission future while parked so a wake or deadline
+        // is observed once and every partial class/shared charge rolls back.
+        let result = match futures_util::poll!(reservation.as_mut()) {
+            Poll::Ready(result) => result,
+            Poll::Pending => tokio::select! {
+                biased;
+                error = self.stream_wait_interrupted() => return Err(error),
+                () = self.usage.wait_retired() => return self.locally_retired(),
+                result = reservation => result,
+            },
+        };
+        let isolated = after_stream_wait(
+            self.phase(),
+            &self.cancel,
+            || self.connection.is_closed(),
+            result.map_err(|_| PeerTransportError::Capacity),
+        )?;
+        Ok(Some(isolated.into_parts()))
+    }
+
     // A peer GOAWAY can coincide with local retirement. Preserve the
     // peer's signal. Only a purely local refusal says nothing about it.
     fn locally_retired<T>(&self) -> Result<Option<T>, PeerTransportError> {
@@ -749,9 +816,23 @@ impl ClientConnection {
 
     // The driver can end while an admitted stream still owns its permit.
     // Observe that end directly. Closing the semaphore also wakes drains.
+    #[cfg(test)]
     pub(super) async fn acquire_stream_permit_until(
         &self,
         deadline: Instant,
+    ) -> Result<Option<OwnedSemaphorePermit>, PeerTransportError> {
+        let mut charge = self
+            .connection_admission
+            .budget()
+            .try_reserve(AdmissionResource::QueuedWork, 1)?;
+        self.acquire_stream_permit_for_open(deadline, &mut charge)
+            .await
+    }
+
+    async fn acquire_stream_permit_for_open(
+        &self,
+        deadline: Instant,
+        charge: &mut AdmissionReservation,
     ) -> Result<Option<OwnedSemaphorePermit>, PeerTransportError> {
         if self.cancel.is_cancelled() {
             return self.before_admission_error(PeerTransportError::Cancelled);
@@ -768,7 +849,22 @@ impl ClientConnection {
                 // Retirement interrupts only this local wait. An admitted
                 // permit already participates in the drain. Recheck cancel
                 // and peer GOAWAY below if they race local retirement.
-                async {
+                async move {
+                    // Ordinary opens can hold a local permit while waiting
+                    // for shared stream capacity. A classified open must
+                    // return its shared stream before parking for a local
+                    // permit, or the two can wait on each other. Keep only
+                    // its class place and one bounded queue reservation.
+                    if charge.resource() == AdmissionResource::ActiveStreams {
+                        *charge = match self
+                            .connection_admission
+                            .budget()
+                            .try_reserve(AdmissionResource::QueuedWork, 1)
+                        {
+                            Ok(queued) => queued,
+                            Err(error) => return StreamStop::Transport(error.into()),
+                        };
+                    }
                     tokio::select! {
                         biased;
                         () = self.usage.wait_retired() => StreamStop::Retired,
@@ -847,12 +943,48 @@ impl ClientConnection {
             .ok_or(PeerTransportError::GoAway)
     }
 
+    pub(super) async fn open_with_class_until(
+        self: &Arc<Self>,
+        request: Request<()>,
+        class: WorkClass,
+        deadline: Instant,
+    ) -> Result<PeerClientStream, PeerTransportError> {
+        self.open_with_class_if_current(request, class, deadline, None)
+            .await?
+            .ok_or(PeerTransportError::GoAway)
+    }
+
+    pub(super) async fn open_with_class_if_current(
+        self: &Arc<Self>,
+        request: Request<()>,
+        class: WorkClass,
+        deadline: Instant,
+        progress: Option<&PeerOpenProgress>,
+    ) -> Result<Option<PeerClientStream>, PeerTransportError> {
+        self.open_if_current_with_class(request, deadline, progress, Some(class))
+            .await
+    }
+
     async fn open_if_current(
         self: &Arc<Self>,
         request: Request<()>,
         deadline: Instant,
         progress: Option<&PeerOpenProgress>,
     ) -> Result<Option<PeerClientStream>, PeerTransportError> {
+        self.open_if_current_with_class(request, deadline, progress, None)
+            .await
+    }
+
+    async fn open_if_current_with_class(
+        self: &Arc<Self>,
+        request: Request<()>,
+        deadline: Instant,
+        progress: Option<&PeerOpenProgress>,
+        class: Option<WorkClass>,
+    ) -> Result<Option<PeerClientStream>, PeerTransportError> {
+        if class.is_some() && self.isolation.get().is_none() {
+            return Err(PeerTransportError::InvalidLimits);
+        }
         self.pin_provider
             .snapshot()
             .verify(&self.identity)
@@ -875,15 +1007,40 @@ impl ClientConnection {
             return Err(PeerTransportError::GoAway);
         }
         let budget = self.connection_admission.budget();
-        let queued = budget.try_reserve(AdmissionResource::QueuedWork, 1)?;
         let permit_deadline = std::cmp::min(deadline, Instant::now() + self.limits.stream_timeout);
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::StreamPermitCheckout);
         }
-        let Some(permit) = self.acquire_stream_permit_until(permit_deadline).await? else {
+        let (mut charge, class_permit) = if let Some(class) = class {
+            let isolation = &self
+                .isolation
+                .get()
+                .expect("classified opens checked the installed policy")
+                .budget;
+            let Some((admission, permit)) = self
+                .reserve_isolated_stream_until(isolation, class, permit_deadline)
+                .await?
+            else {
+                return Ok(None);
+            };
+            (admission, Some(permit))
+        } else {
+            (budget.try_reserve(AdmissionResource::QueuedWork, 1)?, None)
+        };
+        let Some(permit) = self
+            .acquire_stream_permit_for_open(permit_deadline, &mut charge)
+            .await?
+        else {
             return Ok(None);
         };
-        let stream_admission = self.reserve_active_stream_until(permit_deadline).await?;
+        let (stream_admission, queued) = if charge.resource() == AdmissionResource::ActiveStreams {
+            (charge, None)
+        } else {
+            (
+                self.reserve_active_stream_until(permit_deadline).await?,
+                Some(charge),
+            )
+        };
         // Waiting for a stream place must not carry the old pin into dispatch.
         self.pin_provider
             .snapshot()
@@ -923,7 +1080,7 @@ impl ClientConnection {
             recv,
             budgets,
             self.clone(),
-            self.limits.idle_timeout,
+            class_permit,
         )))
     }
 
@@ -1120,6 +1277,27 @@ impl From<Handle<ClientConnection>> for PeerConnectionHandle {
 }
 
 impl PeerConnectionHandle {
+    /// Enable one bounded RPC/bulk partition on this existing connection.
+    ///
+    /// The partition subdivides this connection's existing peer/global
+    /// active-stream budget. It does not dial, add capacity or change the
+    /// default open methods. The class caps must also fit the connection's
+    /// configured concurrent-stream limit. Cloned handles share the same
+    /// policy; repeating the same limits is idempotent, while a different
+    /// policy is refused.
+    pub fn configure_isolation(&self, limits: IsolationLimits) -> Result<(), PeerTransportError> {
+        self.inner.configure_isolation(limits)
+    }
+
+    /// Return the fixed-cardinality class counters when isolation is enabled.
+    #[must_use]
+    pub fn isolation_usage(&self) -> Option<IsolationUsage> {
+        self.inner
+            .isolation
+            .get()
+            .map(|isolation| isolation.budget.usage())
+    }
+
     /// Return the destination selected by the caller's membership snapshot.
     #[must_use]
     pub fn destination(&self) -> &PeerDestination {
@@ -1167,6 +1345,51 @@ impl PeerConnectionHandle {
         self.inner.open_until(request, deadline).await
     }
 
+    /// Open one request using the explicitly selected RPC or bulk class.
+    ///
+    /// Call [`Self::configure_isolation`] first. Capacity, cancellation,
+    /// deadline, GOAWAY and local-retirement outcomes match the ordinary
+    /// connection open path; the class slot and peer/global stream charge are
+    /// acquired as one admission.
+    pub async fn open_with_class(
+        &self,
+        request: Request<()>,
+        class: WorkClass,
+    ) -> Result<PeerClientStream, PeerTransportError> {
+        self.open_with_class_until(
+            request,
+            class,
+            Instant::now() + self.inner.limits.stream_timeout,
+        )
+        .await
+    }
+
+    /// Open one classified request before the caller's absolute deadline.
+    pub async fn open_with_class_until(
+        &self,
+        request: Request<()>,
+        class: WorkClass,
+        deadline: Instant,
+    ) -> Result<PeerClientStream, PeerTransportError> {
+        self.inner
+            .open_with_class_until(request, class, deadline)
+            .await
+    }
+
+    /// Open one classified request while preserving local pool retirement as
+    /// `Ok(None)` and accepting an optional bounded progress observer.
+    pub async fn open_with_class_if_current(
+        &self,
+        request: Request<()>,
+        class: WorkClass,
+        deadline: Instant,
+        progress: Option<&PeerOpenProgress>,
+    ) -> Result<Option<PeerClientStream>, PeerTransportError> {
+        self.inner
+            .open_with_class_if_current(request, class, deadline, progress)
+            .await
+    }
+
     /// Open a request while distinguishing local pool retirement.
     ///
     /// `Ok(None)` means the pool retired this link before stream
@@ -1205,7 +1428,7 @@ impl PeerConnectionHandle {
     /// Authorize and open a request using a caller-owned membership snapshot.
     ///
     /// This check is local to the caller and is deliberately repeated by a
-    /// receiving [`PeerServer`] before it admits the request body.
+    /// receiving [`PeerServer`](crate::PeerServer) before it admits the request body.
     pub async fn open_with_policy<P>(
         &self,
         request: Request<()>,

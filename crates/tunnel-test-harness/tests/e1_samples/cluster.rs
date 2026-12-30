@@ -81,6 +81,26 @@ const CONSUMER_TOKEN_TTL: Duration = Duration::from_secs(60);
 const CONSUMER_EXPIRY_BOUND: Duration = Duration::from_secs(75);
 const ECHO_STREAM_SUBPROTOCOL: &str = "agent-tunnel.echo.v1";
 
+fn host_log_filter(base: &str) -> String {
+    format!("{base},{}=debug", tunnel_relay::FS_PUMP_LOG_TARGET)
+}
+
+#[test]
+fn sample_hosts_capture_the_owner_close_without_enabling_all_debug_logs() {
+    let filter = tracing_subscriber::EnvFilter::try_new(host_log_filter("info")).unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(filter)
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        assert!(tracing::enabled!(target: tunnel_relay::FS_PUMP_LOG_TARGET, tracing::Level::DEBUG));
+        assert!(
+            !tracing::enabled!(target: tunnel_relay::FS_PUMP_LOG_TARGET, tracing::Level::TRACE)
+        );
+        assert!(!tracing::enabled!(target: "tunnel_relay_engine::actor", tracing::Level::DEBUG));
+    });
+}
+
 /// A built executable in Cargo's active profile directory.
 pub(super) fn built(name: &str) -> Gate<PathBuf> {
     common::built_binary_path(name).map_err(|error| error.to_string())
@@ -479,10 +499,7 @@ async fn deploy(
             .env("RELAY_LOGS", "1")
             .env(
                 "RUST_LOG",
-                format!(
-                    "{},tunnel_relay::http::fs=debug",
-                    env::var("E1_HOST_LOG").unwrap_or_else(|_| "info".to_owned())
-                ),
+                host_log_filter(&env::var("E1_HOST_LOG").unwrap_or_else(|_| "info".to_owned())),
             );
         servers.push((INSTANCES[index], port, metrics_port, h2_port, spec));
     }

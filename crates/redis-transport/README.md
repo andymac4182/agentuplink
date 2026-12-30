@@ -139,11 +139,13 @@ Check server state through an independent supervisor. Only an exact `+OK` to
 `ABORT` yields `Aborted`. A complete Redis error remains answered, and a
 timeout before dispatch remains unsent. No outcome triggers a replay.
 
-The owned `every_command_of_this_redis_has_a_place` test reads `COMMAND`
-and checks both individual and pipelined placement for each top-level verb
-and its nested subcommands. On servers advertising `COMMAND LIST` it requires
-the two inventories to match. This checks routing without executing arbitrary
-administrative commands. Separate cases exercise the actual protocol modes.
+The `every_command_of_this_redis_has_a_place` test reads `COMMAND` and
+checks individual and pipelined placement for every verb and nested
+subcommand. Where available, `COMMAND LIST` must agree. The
+[framing test](tests/support/resp2_inventory.rs) checks exact binary
+requests and reply ordering for shared and leased entries against
+in-memory peers. The disposable servers exercise selected operations and
+protocol modes. See the [five-server results](../../docs/testing.md#resp2-server-matrix).
 
 ## Caller-owned Lua debugging
 

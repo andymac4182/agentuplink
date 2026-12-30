@@ -14,7 +14,7 @@ use tokio::{
 
 use super::{
     Bodies, CallRecorder, Client, Error, MAX_MEASURED_CALL_TIMEOUT, Outcome, ReplyMismatch, Window,
-    admitted, call_with_pause, number,
+    admitted, exchange_body, number,
 };
 
 pub(super) struct Measured {
@@ -27,6 +27,7 @@ pub(super) struct Measured {
     pause: Duration,
     path: String,
     admission: Option<Arc<admitted::Phase>>,
+    peer_classified: bool,
     recorder: Arc<CallRecorder>,
 }
 
@@ -55,6 +56,7 @@ impl Measured {
             output,
             pause,
             admission,
+            peer_classified: false,
             recorder,
             charge: admitted::charge(input, output)?,
             wait: number(values, "wait", 1) == 1,
@@ -62,48 +64,81 @@ impl Measured {
         })
     }
 
+    pub(super) fn peer(
+        class: WorkClass,
+        route: &str,
+        values: &HashMap<String, String>,
+        pause: Duration,
+        recorder: Arc<CallRecorder>,
+    ) -> Result<Self, Error> {
+        let mut measured = Self::new(class, route, values, pause, None, recorder)?;
+        measured.peer_classified = true;
+        Ok(measured)
+    }
+
     async fn perform(&self, client: &Client, bodies: &Bodies, submitted: Instant) -> Attempt {
         let deadline = submitted + MAX_MEASURED_CALL_TIMEOUT;
-        let permit = match admitted::admit(
-            self.admission.as_deref(),
-            self.class,
-            self.charge,
-            submitted,
-            deadline,
-        )
-        .await
-        {
-            Ok(permit) => permit,
-            Err(error) => {
-                return Attempt {
-                    outcome: admitted::refusal(&error),
-                    result: Err(error.into()),
-                    queue_delay: Some(submitted.elapsed()),
-                    attempts: 0,
-                };
+        let permit = if self.peer_classified {
+            None
+        } else {
+            match admitted::admit(
+                self.admission.as_deref(),
+                self.class,
+                self.charge,
+                submitted,
+                deadline,
+            )
+            .await
+            {
+                Ok(permit) => Some(permit),
+                Err(error) => {
+                    return Attempt {
+                        outcome: admitted::refusal(&error),
+                        result: Err(error.into()),
+                        queue_delay: Some(submitted.elapsed()),
+                        attempts: 0,
+                    };
+                }
             }
         };
-        let queue_delay = permit.queued;
-        let response = timeout_at(
-            deadline,
-            call_with_pause::<true>(
-                client,
+        let mut queue_delay = permit.as_ref().and_then(|permit| permit.queued);
+        let response = timeout_at(deadline, async {
+            let exchange = if self.peer_classified {
+                let opened = client.open_classified(&self.path, self.class).await;
+                queue_delay = Some(submitted.elapsed());
+                opened?
+            } else {
+                client.open(&self.path).await?
+            };
+            exchange_body::<true>(
+                exchange,
                 bodies,
-                &self.path,
                 self.input,
                 self.output,
                 self.wait,
                 self.pause,
-            ),
-        )
+            )
+            .await
+        })
         .await;
         drop(permit);
+        let queue_delay = queue_delay.or_else(|| self.peer_classified.then(|| submitted.elapsed()));
         let (result, outcome) = match response {
             Ok(Ok(bytes)) => (Ok(bytes), OperationOutcome::Verified),
             Ok(Err(error)) if error.as_ref().downcast_ref::<ReplyMismatch>().is_some() => {
                 (Err(error), OperationOutcome::CorruptResponse)
             }
-            Ok(Err(error)) => (Err(error), OperationOutcome::Error),
+            Ok(Err(error)) => {
+                let outcome = if self.peer_classified {
+                    error
+                        .as_ref()
+                        .downcast_ref::<tunnel_transport::PeerTransportError>()
+                        .map_or(OperationOutcome::Error, peer_error_outcome)
+                } else {
+                    OperationOutcome::Error
+                };
+                (Err(error), outcome)
+            }
             Err(_) => (
                 Err("measured operation exceeded its deadline".into()),
                 OperationOutcome::TimedOut,
@@ -119,6 +154,9 @@ impl Measured {
 
     async fn worker(&self, client: &Client, bodies: &Bodies, window: Window) -> Outcome {
         let mut outcome = Outcome::default();
+        if self.peer_classified && Instant::now() < window.start {
+            tokio::time::sleep_until(window.start).await;
+        }
         loop {
             let submitted_at = Instant::now();
             if submitted_at >= window.end {
@@ -195,6 +233,18 @@ impl Measured {
         }
         outcome.peak_in_flight = self.recorder.peak_in_flight.load(Ordering::Relaxed);
         outcome
+    }
+}
+
+fn peer_error_outcome(error: &tunnel_transport::PeerTransportError) -> OperationOutcome {
+    use tunnel_transport::PeerTransportError;
+    match error {
+        PeerTransportError::Capacity
+        | PeerTransportError::PolicyRejected
+        | PeerTransportError::PinsUnavailable
+        | PeerTransportError::GoAway => OperationOutcome::Rejected,
+        PeerTransportError::Timeout => OperationOutcome::TimedOut,
+        _ => OperationOutcome::Error,
     }
 }
 

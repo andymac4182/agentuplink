@@ -142,3 +142,49 @@ theorem no_new_work_after_watcher_loss (planned : Bool) (event : Event) :
   cases event <;> rfl
 
 end PeerDrain
+
+namespace StreamRefusal
+
+inductive Reason where
+  | capacity
+  | goAway
+  deriving DecidableEq
+
+inductive Head where
+  | unseen
+  | settled (reason : Option Reason)
+
+def observe (state : Head) (next : Option Reason) : Head :=
+  match state with
+  | .unseen => .settled next
+  | .settled _ => state
+
+def evidence (state : Head) (cancelled : Bool) : Option Reason :=
+  match state, cancelled with
+  | .settled reason, false => reason
+  | _, _ => none
+
+def history (state : Head) (events : List (Option Reason)) : Head :=
+  events.foldl observe state
+
+theorem first_head_is_final (first : Option Reason) (rest : List (Option Reason)) :
+    history (.settled first) rest = .settled first := by
+  induction rest with
+  | nil => rfl
+  | cons event rest ih => exact ih
+
+theorem refusal_requires_first_head (first : Option Reason) (rest : List (Option Reason)) :
+    evidence (history .unseen (first :: rest)) false = first := by
+  change evidence (history (.settled first) rest) false = first
+  rw [first_head_is_final]
+  rfl
+
+theorem cancelled_write_keeps_its_error (state : Head) :
+    evidence state true = none := by
+  cases state <;> rfl
+
+theorem no_read_no_evidence (cancelled : Bool) :
+    evidence .unseen cancelled = none := by
+  cases cancelled <;> rfl
+
+end StreamRefusal

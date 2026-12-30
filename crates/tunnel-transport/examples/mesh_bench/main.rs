@@ -9,9 +9,15 @@
 //! mesh_bench client --mode h2 --peer 10.77.0.2:9443 --certs DIR --node 0 \
 //!     --phase "call,c=32,dur=5" --phase "bulk,dir=down,k=1,dur=5"
 //! ```
+//!
+//! The opt-in `--peer-measure 1` path uses a single real
+//! `PeerConnectionHandle` for paired unisolated and isolated measurements on
+//! `--mode http2` or `--mode h3`. It requires explicit bounded limits and one
+//! matched phase per process; see `peer_measure.rs` for the exact inputs.
 
 mod carrier;
 mod load;
+mod peer_measure;
 
 use std::{collections::HashMap, net::SocketAddr, path::Path};
 
@@ -93,9 +99,15 @@ fn main() -> Result<(), Error> {
         let value = arguments.next().ok_or("option without a value")?;
         if key == "phase" {
             phases.push(value);
-        } else {
-            options.0.insert(key.to_owned(), value);
+        } else if options.0.insert(key.to_owned(), value).is_some() {
+            return Err(format!("duplicate --{key}").into());
         }
+    }
+    // Validate the workload first: even a rejected trial must not spawn
+    // an unbounded number of worker threads or open a peer connection.
+    let peer_measure = peer_measure::Settings::from_options(&options, &phases)?;
+    if peer_measure.is_some() && command != "client" {
+        return Err("--peer-measure is for the client only".into());
     }
     let _ = tunnel_transport::install_process_crypto_provider();
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -108,7 +120,7 @@ fn main() -> Result<(), Error> {
                 let listen: SocketAddr = options.text("listen", "").parse()?;
                 carrier::serve(&options, listen).await
             }
-            "client" => load::run(&options, &phases).await,
+            "client" => load::run(&options, &phases, peer_measure).await,
             _ => Err("gen, server or client".into()),
         }
     })
