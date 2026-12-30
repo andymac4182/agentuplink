@@ -1,4 +1,3 @@
-
 use super::*;
 
 fn settings(isolated: bool) -> Options {

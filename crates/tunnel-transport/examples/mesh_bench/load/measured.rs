@@ -138,8 +138,9 @@ impl Measured {
                 Ok(bytes) => {
                     if window.holds(completed_at) {
                         outcome.verified_call(self.input, self.output);
+                        outcome.call_completions += 1;
+                        outcome.bytes += *bytes;
                     }
-                    outcome.call_finished(window, submitted_at, completed_at, *bytes);
                     *bytes
                 }
                 Err(error) => {
@@ -191,5 +192,60 @@ impl Measured {
         }
         outcome.peak_in_flight = self.recorder.peak_in_flight.load(Ordering::Relaxed);
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Options,
+        load::{call_measurement, finish_call_measurement, parse},
+    };
+
+    #[test]
+    fn headline_percentiles_follow_nearest_rank_and_the_sample_threshold() {
+        // A single 2.979s tail out of 66 must be the nearest-rank p99.
+        let start = Instant::now() - Duration::from_secs(5);
+        let window = Window {
+            start,
+            end: start + Duration::from_secs(4),
+        };
+        for (minimum, expected) in [(5, "2979.000000"), (100, "null")] {
+            let controls = parse(&format!("c=2,in=1,out=1,min-samples={minimum}"));
+            let measurement = call_measurement(
+                &Options::default(),
+                &controls,
+                "h3",
+                1,
+                start,
+                Duration::ZERO,
+                Duration::from_secs(4),
+            )
+            .unwrap();
+            let operations = (0..66)
+                .map(|id| {
+                    let submitted = start.into_std() + Duration::from_millis(id * 10);
+                    let latency = Duration::from_millis(if id == 65 { 2979 } else { 3 });
+                    LogicalOperation {
+                        id,
+                        submitted_at: submitted,
+                        completed_at: submitted + latency,
+                        queue_delay: Some(Duration::ZERO),
+                        outcome: OperationOutcome::Verified,
+                        attempts: 1,
+                        retries: 0,
+                        duplicate_attempts: 0,
+                        corrupt_responses: 0,
+                        attempted_wire_bytes: None,
+                        useful_bytes: 2,
+                    }
+                })
+                .collect();
+            let record = finish_call_measurement(measurement, operations, 1).unwrap();
+            let json = Outcome::default().json("call", window, Some(&record));
+            assert!(json.contains("\"latency_samples\":66,"));
+            assert!(json.contains(&format!("\"p99_ms\":{expected},")));
+        }
     }
 }

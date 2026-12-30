@@ -322,29 +322,54 @@ impl Outcome {
         self.verified_request_bytes += input_bytes as u64;
     }
 
-    fn json(mut self, name: &str, window: Window, measurement: Option<String>) -> String {
+    fn json(
+        mut self,
+        name: &str,
+        window: Window,
+        measurement: Option<&MeasurementRecord>,
+    ) -> String {
         let done = if name == "call" || self.admission_json.is_some() {
             self.call_completions
         } else {
             self.delays.len() as u64
         };
-        self.delays.sort_unstable();
-        let at = |part: f64| {
+        // Measured records have one source of truth, including the minimum
+        // sample rule. Keep the historical estimator for unmeasured loads.
+        let (samples, percentiles) = if let Some(record) = measurement {
+            let latency = &record.summary.latency;
+            let summary = [
+                latency.p50_ns,
+                latency.p95_ns,
+                latency.p99_ns,
+                latency.worst_ns,
+            ];
+            (
+                latency.sample_count,
+                summary.map(|ns| {
+                    ns.map_or_else(
+                        || "null".to_owned(),
+                        |value| format!("{:.6}", value as f64 / 1e6),
+                    )
+                }),
+            )
+        } else {
+            self.delays.sort_unstable();
             let last = self.delays.len().saturating_sub(1);
-            self.delays
-                .get(((last as f64) * part).round() as usize)
-                .map_or(0.0, |micros| f64::from(*micros) / 1_000.0)
+            let values = [0.50, 0.95, 0.99, 1.0].map(|part| {
+                let micros = self
+                    .delays
+                    .get(((last as f64) * part).round() as usize)
+                    .copied()
+                    .unwrap_or(0);
+                format!("{:.3}", f64::from(micros) / 1_000.0)
+            });
+            (self.delays.len() as u64, values)
         };
+        let [p50, p95, p99, maximum] = percentiles;
         let mut text = format!(
-            "{{\"load\":\"{name}\",\"done\":{},\"latency_samples\":{},\"per_second\":{:.2},\"p50_ms\":{:.3},\
-             \"p95_ms\":{:.3},\"p99_ms\":{:.3},\"max_ms\":{:.3},\"mb_per_second\":{:.3},\"errors\":{}",
-            done,
-            self.delays.len(),
+            "{{\"load\":\"{name}\",\"done\":{done},\"latency_samples\":{samples},\"per_second\":{:.2},\"p50_ms\":{p50},\
+             \"p95_ms\":{p95},\"p99_ms\":{p99},\"max_ms\":{maximum},\"mb_per_second\":{:.3},\"errors\":{}",
             done as f64 / window.seconds(),
-            at(0.50),
-            at(0.95),
-            at(0.99),
-            at(1.0),
             self.bytes as f64 / 1e6 / window.seconds(),
             self.errors,
         );
@@ -366,7 +391,8 @@ impl Outcome {
             text.push_str(&fields);
         }
         if let Some(measurement) = measurement {
-            let _ = write!(text, ",\"measurement\":{measurement}");
+            text.push_str(",\"measurement\":");
+            text.push_str(&measurement.to_json_line());
         }
         text.push('}');
         text
@@ -1279,14 +1305,15 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             } else {
                 None
             };
-            let measurement_json = measurement.map(|record| {
-                let json = record.to_json_line();
-                if record.plan.match_id.is_some() {
-                    matched_records.push(record);
-                }
-                json
-            });
-            load_json.push(outcome.json(&name, measured_window, measurement_json));
+            load_json.push(outcome.json(&name, measured_window, measurement.as_ref()));
+            // An isolation trial runs a single variant in a fresh process.
+            // The paired runner joins both native records after teardown.
+            if admission.is_none()
+                && let Some(record) = measurement
+                && record.plan.match_id.is_some()
+            {
+                matched_records.push(record);
+            }
         }
         let loads = load_json.join(",");
         let peer_defaults = tunnel_transport::PeerTransportLimits::default();
