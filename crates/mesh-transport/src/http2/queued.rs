@@ -37,7 +37,16 @@ impl SendQueue {
         let queue = self
             .0
             .get_or_insert_with(|| Arc::new(Semaphore::new(capacity)));
-        let units = u32::try_from(bytes.len().min(capacity)).map_err(|_| Error::InvalidLimits)?;
+        // Match the body splitter when the connection has room for
+        // only one more full chunk. Otherwise two half-chunks can fill
+        // the queue together and leave no room for the reply. This weight
+        // only schedules our own queue. Charge the exact DATA length below.
+        let weight = if budget.outbound_chunk_bytes() < budget.max_chunk_bytes() {
+            bytes.len().saturating_mul(2)
+        } else {
+            bytes.len()
+        };
+        let units = u32::try_from(weight.min(capacity)).map_err(|_| Error::InvalidLimits)?;
         let permit = timeout_at(deadline, queue.clone().acquire_many_owned(units))
             .await
             .map_err(|_| Error::Timeout)?
@@ -136,6 +145,35 @@ mod tests {
         assert_eq!(budget.stream_bytes(), 4);
         drop((first, last));
         assert_eq!((budget.stream_bytes(), budget.connection_bytes()), (0, 0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_duplex_stream_sharing_the_last_chunk_keeps_reply_credit() {
+        let connection = Arc::new(AtomicUsize::new(0));
+        let other = BodyBudget::new(connection.clone(), 4, 8, 4);
+        let budget = BodyBudget::new(connection, 4, 8, 4);
+        let _stalled = other.reserve(4).unwrap();
+        let mut queue = SendQueue::default();
+        assert_eq!(budget.outbound_chunk_bytes(), 2);
+        let first = queue
+            .charge(Bytes::from_static(b"ab"), deadline(), &budget, 4)
+            .await
+            .unwrap();
+        let second = queue.charge(Bytes::from_static(b"cd"), deadline(), &budget, 4);
+        tokio::pin!(second);
+        tokio::select! {
+            biased;
+            result = &mut second => panic!("second half consumed reply credit: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(budget.connection_bytes(), 6);
+        let reply = budget.receive(Bytes::from_static(b"ab")).unwrap();
+        assert_eq!(budget.connection_bytes(), 8);
+        drop(first);
+        let last = second.await.unwrap();
+        assert_eq!(budget.connection_bytes(), 8);
+        drop((last, reply));
+        assert_eq!(budget.connection_bytes(), 4);
     }
 
     #[tokio::test(start_paused = true)]

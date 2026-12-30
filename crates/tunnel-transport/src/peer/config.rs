@@ -132,8 +132,8 @@ pub use mesh_transport::pins::MAX_DYNAMIC_PEER_PINS;
 /// `max_stream_body_bytes` and `max_connection_body_bytes` bound bytes that
 /// are currently in flight through the transport in either direction.  A
 /// returned receive chunk carries its reservation until the caller drops it;
-/// a send reservation lasts until the write completes, is cancelled, or
-/// fails.  An application forwarding queue must apply its own charged
+/// queued DATA keeps its send reservation until the last transport
+/// buffer drops. An application forwarding queue must apply its own charged
 /// reservation before retaining a copy.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PeerTransportLimits {
