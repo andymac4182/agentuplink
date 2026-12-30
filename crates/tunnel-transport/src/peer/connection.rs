@@ -722,8 +722,28 @@ impl ClientConnection {
         }
         if self.phase().remote_goaway() {
             Err(PeerTransportError::GoAway)
+        } else if self.cancel.is_cancelled() && !self.usage.drained_by_pool() {
+            Err(PeerTransportError::Cancelled)
         } else {
             Ok(None)
+        }
+    }
+
+    // The last admitted stream can release its permit and let the pool
+    // close this link between any two live checks. Never reinterpret an
+    // error from shared admission, send or receive after try_admit_open.
+    fn before_admission_error<T>(
+        &self,
+        error: PeerTransportError,
+    ) -> Result<Option<T>, PeerTransportError> {
+        if matches!(
+            error,
+            PeerTransportError::Cancelled | PeerTransportError::Quic(_)
+        ) && self.usage.drained_by_pool()
+        {
+            self.locally_retired()
+        } else {
+            Err(error)
         }
     }
 
@@ -734,7 +754,7 @@ impl ClientConnection {
         deadline: Instant,
     ) -> Result<Option<OwnedSemaphorePermit>, PeerTransportError> {
         if self.cancel.is_cancelled() {
-            return Err(PeerTransportError::Cancelled);
+            return self.before_admission_error(PeerTransportError::Cancelled);
         }
         if self.usage.is_retired() {
             return self.locally_retired();
@@ -760,22 +780,23 @@ impl ClientConnection {
         )
         .await;
         let result = match result {
-            Err(StreamStop::Retired) if self.cancel.is_cancelled() => {
-                return Err(PeerTransportError::Cancelled);
-            }
             Err(StreamStop::Retired) => return self.locally_retired(),
             Err(StreamStop::Transport(error)) => Err(error),
             Ok(permit) => Ok(permit),
         };
-        let permit = if queued {
+        let result = if queued {
             after_stream_wait(
                 self.phase(),
                 &self.cancel,
                 || self.connection.is_closed(),
                 result,
-            )?
+            )
         } else {
-            result?
+            result
+        };
+        let permit = match result {
+            Ok(permit) => permit,
+            Err(error) => return self.before_admission_error(error),
         };
         // This RMW is the admission point against pool retirement. A permit
         // that arrived after retirement is returned before any sender is
@@ -843,7 +864,7 @@ impl ClientConnection {
         // connection only if no open has been counted since it was last
         // seen unused.
         if !self.usage.record_use() || self.connection.is_closed() {
-            return Err(PeerTransportError::Quic(
+            return self.before_admission_error(PeerTransportError::Quic(
                 "peer connection is closed".to_owned(),
             ));
         }

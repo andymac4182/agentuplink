@@ -1018,13 +1018,19 @@ impl<A: PoolAdapter> PoolTask<A> {
                     None => std::future::pending().await,
                 }
             };
-            tokio::select! {
-                () = cancel.cancelled() => {}
-                () = ended.cancelled() => {}
-                () = budget => {}
-                _ = streams.acquire_many_owned(all_streams) => {}
-            }
+            let drained = tokio::select! {
+                biased;
+                () = cancel.cancelled() => false,
+                () = ended.cancelled() => false,
+                () = budget => false,
+                permits = streams.acquire_many_owned(all_streams) => permits.is_ok(),
+            };
             if let Some(link) = weak.upgrade() {
+                // A checkout may be between its live check and stream
+                // admission. Publish the reason before shutdown cancels it.
+                if drained && !cancel.is_cancelled() && !has_ended(&*link) {
+                    link.usage().mark_drained();
+                }
                 let _ = link.shutdown(Instant::now() + Duration::from_secs(1)).await;
             }
         });

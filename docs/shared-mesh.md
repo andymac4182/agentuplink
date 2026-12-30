@@ -220,6 +220,15 @@ immediately. Implementations that open streams through a retained handle use
 `LinkUsage::try_admit_open` after acquiring a stream permit and wait on
 `LinkUsage::wait_retired` while queued.
 
+The pool sets `LinkUsage::drained_by_pool` before closing a retired link
+only when it reclaimed all the stream permits. An open can observe this
+close between checkout and admission. `PeerConnectionHandle::open_if_current`
+returns `Ok(None)` for that local refusal. A peer GOAWAY remains an error.
+Never infer the dispatch outcome from a connection closing **after**
+admission. The relay refuses the stale application request without replay
+and keeps the successor's route evidence. An unsent health probe can
+select a new link once, checking the same signed route and deadline.
+
 Membership, owner routing and authorization stay with the caller.
 
 ## Peer silence detection

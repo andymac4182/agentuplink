@@ -29,6 +29,7 @@ struct Counters {
 #[derive(Debug)]
 struct Retirement {
     retired: AtomicBool,
+    drained: AtomicBool,
     changed: watch::Sender<bool>,
 }
 
@@ -37,6 +38,7 @@ impl Retirement {
         let (changed, _) = watch::channel(false);
         Self {
             retired: AtomicBool::new(false),
+            drained: AtomicBool::new(false),
             changed,
         }
     }
@@ -86,6 +88,18 @@ impl LinkUsage {
     #[must_use]
     pub fn is_retired(&self) -> bool {
         self.retirement.retired.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_drained(&self) {
+        self.retirement.drained.store(true, Ordering::Release);
+    }
+
+    /// The pool reclaimed every stream permit and is closing this retired
+    /// link. A timeout, revocation or shutdown does not prove a clean drain.
+    /// Only an open that has not won admission may use this distinction.
+    #[must_use]
+    pub fn drained_by_pool(&self) -> bool {
+        self.retirement.drained.load(Ordering::Acquire)
     }
 
     /// Linearize admission after a stream permit has been acquired.
