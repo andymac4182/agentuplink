@@ -521,7 +521,12 @@ if [ "${CLUSTER_MODE}" = 1 ]; then
     kill -0 "${CLUSTER_PID}" 2>/dev/null || die "M5 cluster harness exited before rotation proof: $(tail -8 "${WORK}/cluster.log")"
     sleep 0.2
   done
-  [ -s "${CLUSTER_ROTATION_PATH}" ] || die "M5 cluster fixture did not observe a committed rotation"
+  if [ ! -s "${CLUSTER_ROTATION_PATH}" ]; then
+    # Keep only the fixed-format counters from the fixture. The full log
+    # remains in the private working directory and is removed on cleanup.
+    grep -E '^m5-cluster-progress generation=[0-9]+ rotations=[0-9]+ rotating=(true|false) deferred=(true|false) ingress=[0-9]+ owner=[0-9]+ matched=[0-9]+$' "${WORK}/cluster.log" | tail -3 >&2 || true
+    die "M5 cluster fixture did not prove forwarding followed by a committed rotation"
+  fi
   python3 "${ROOT}/scripts/m5-cua-cluster.py" validate-rotation "${CLUSTER_ROTATION_PATH}" \
     --run-id "${NONCE}" --run-start-ms "${RUN_STARTED_MS}" >"${OUT}/cluster-rotation-validation.json"
 

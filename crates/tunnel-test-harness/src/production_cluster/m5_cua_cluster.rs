@@ -499,6 +499,7 @@ async fn run_live_cluster(
     let mut rotation_proof: Option<RotationProof> = None;
     let mut lease_revocation_signal: Option<Value> = None;
     let mut pre_rotation_request_ids = BTreeSet::new();
+    let mut last_progress = None;
     loop {
         if paths.stop_path.exists() {
             break;
@@ -555,6 +556,24 @@ async fn run_live_cluster(
         }
 
         let correlated = correlated_remote_request_ids(&ingress_snapshot, &owner_snapshot);
+        // Changes only. Never copy user data, bearer tokens, request IDs or
+        // session IDs to the progress trace.
+        let progress = (
+            session.active_generation,
+            session.rotations_completed,
+            session.rotation_started_at_ms.is_some(),
+            session.scheduled_rotation_deferred_ms.is_some(),
+            ingress_snapshot.http_forward.exchanges.len(),
+            owner_snapshot.http_forward.exchanges.len(),
+            correlated.len(),
+        );
+        if last_progress != Some(progress) {
+            last_progress = Some(progress);
+            let (generation, rotations, rotating, deferred, ingress, owner, matched) = progress;
+            eprintln!(
+                "m5-cluster-progress generation={generation} rotations={rotations} rotating={rotating} deferred={deferred} ingress={ingress} owner={owner} matched={matched}"
+            );
+        }
         if rotation_proof.is_none() {
             if session.rotations_completed == 0 {
                 generation_before_rotation.get_or_insert(session.active_generation);
