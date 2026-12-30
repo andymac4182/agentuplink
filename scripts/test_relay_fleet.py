@@ -1,11 +1,13 @@
 """Portable counters and strict whole-fleet throughput accounting."""
 
 import contextlib
+import errno
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import socket
 import ssl
 import sys
 import tempfile
@@ -313,6 +315,24 @@ class Runner(unittest.TestCase):
                      ("--target-rps", "1", "--calls", "100x8/8", "--ws", "1", "--spread", "few")):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(*args)
+
+    def test_metrics_port_is_held_during_provisioning_and_released_for_startup(self):
+        opts = options("--private", "--embedded", "--ws", "2", "--calls", "100x8/8", "--target-rps", "1")
+        fleet = Fleet(opts, self.path)
+
+        def provision(settings):
+            self.assertIn(f'metrics_bind = "127.0.0.1:{fleet.metrics_port}"', settings)
+            with self.assertRaises(OSError) as busy:
+                socket.create_server(("127.0.0.1", fleet.metrics_port)).close()
+            self.assertEqual(busy.exception.errno, errno.EADDRINUSE)
+
+        def start():
+            with socket.create_server(("127.0.0.1", fleet.metrics_port)):
+                pass
+
+        with patch.object(ssl, "HAS_TLSv1_3", True), patch.object(fleet, "provision", provision), \
+                patch.object(fleet, "start_relay", start):
+            fleet.prepare()
 
     def test_private_configuration_and_embedded_workers(self):
         opts = options("--private", "--embedded", "--loopback-ports", "--ws", "2", "--per-process", "1",

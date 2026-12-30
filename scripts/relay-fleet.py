@@ -522,12 +522,19 @@ class Fleet:
         if not ssl.HAS_TLSv1_3:
             raise SystemExit("Redis requires TLS 1.3. Use Python linked with a TLS 1.3 capable library such as OpenSSL.")
         settings = self.options.settings + "\n"
-        if self.options.target_rps is not None:
-            if "metrics_bind" in settings:
-                raise SystemExit("--target-rps manages its own loopback metrics_bind")
-            with socket.create_server(("127.0.0.1", 0)) as listener:
+        # Hold the metrics port while the fixture chooses its own ports and
+        # connects to Redis. Release it only when the relay can take it over.
+        with contextlib.ExitStack() as reservations:
+            if self.options.target_rps is not None:
+                if "metrics_bind" in settings:
+                    raise SystemExit("--target-rps manages its own loopback metrics_bind")
+                listener = reservations.enter_context(socket.create_server(("127.0.0.1", 0)))
                 self.metrics_port = listener.getsockname()[1]
                 settings += f'metrics_bind = "127.0.0.1:{self.metrics_port}"\n'
+            self.provision(settings)
+        self.start_relay()
+
+    def provision(self, settings):
         self.run("prepare", "--step", "files", "--settings", settings,
                  "--device-host", self.options.device_host)
         if self.options.private:
@@ -564,7 +571,6 @@ class Fleet:
             config.write_text(text.replace(f"localhost:{near}/", f"localhost:{port}/"))
             self.far_command = [sys.executable, __file__, "--far-away", port, near, self.options.redis_ms / 1000]
             self.reach_redis()
-        self.start_relay()
 
     def reach_redis(self):
         """Start what stands between the relay and Redis, and wait until it listens."""
