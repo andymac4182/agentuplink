@@ -13,6 +13,12 @@ from the encoder handles short symbols, falling back to the original bit
 decoder for longer ones and padding. The test build exposes the same
 state trait as the optional backend to run both feature configurations.
 
+The stateless decoder now keeps a single valid field in a one-element
+vector and reserves up to eight entries when the first field is
+`:method`. The hint is capped by the remaining encoded bytes. The first
+field must pass the decoded limit before either optimization, and the
+decoder checks the full section at every split in the new tests.
+
 The client exposes `wait_for_remote_goaway` for the private peer driver.
 It waits for a validated GOAWAY without opening a new stream. Client and
 server connections expose `wait_for_peer_settings` to wait for the peer's
