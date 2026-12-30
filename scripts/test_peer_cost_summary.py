@@ -1,4 +1,5 @@
 import io
+import json
 import runpy
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -97,12 +98,44 @@ class PeerCostTests(unittest.TestCase):
                 compare(self.rows[:-1] + [dict(self.rows[-1], **override)])
 
 
+class RevisionCostTests(unittest.TestCase):
+    def setUp(self):
+        archive = Path(__file__).resolve().parents[1] / "docs/benchmarks/peer-revisions-20261230.jsonl"
+        self.rows = [json.loads(line) for line in archive.read_text().splitlines()]
+
+    def test_changes_pair_within_each_order_before_taking_medians(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            summary["report_revisions"](self.rows)
+        lines = output.getvalue().splitlines()
+        self.assertIn("setup_seconds,14.236,39.552,14.430,+1.18%,-63.44%", lines)
+        self.assertIn("cpu_us_per_operation,107.234,112.068,110.572,+3.35%,-1.10%", lines)
+
+    def test_missing_failure_and_mixed_builds_produce_no_summary(self):
+        for rows in (self.rows[:-1], self.rows[:4] + [None] + self.rows[5:],
+                     self.rows[3:6] + self.rows[:3] + self.rows[6:]):
+            with self.assertRaises(ValueError), redirect_stdout(io.StringIO()):
+                summary["report_revisions"](rows)
+        last = self.rows[-1]
+        for field, bad in (
+            ("sha256", "0" * 64), ("position", 2), ("incomplete", True), ("passed", False),
+            ("unique_links", 19_999), ("errors", 1), ("issued", last["issued"] + 1),
+            ("answered_after_window", last["answered_after_window"] + 1),
+            ("completed_per_second", last["completed_per_second"][:-1]),
+            ("idle_samples", 1), ("active_rss_kib_per_pair", 1), ("setup_seconds", float("nan")),
+            ("latency_us", dict(last["latency_us"], p99=0)),
+        ):
+            output = io.StringIO()
+            with self.subTest(field=field), redirect_stdout(output), self.assertRaises(ValueError):
+                summary["report_revisions"](self.rows[:-1] + [dict(last, **{field: bad})])
+            self.assertEqual(output.getvalue(), "")
+
+
 events = runpy.run_path(str(Path(__file__).with_name('peer_event_cost.py')))
 
 
 class PeerEventCostTests(unittest.TestCase):
     def test_incomplete_setup_keeps_its_position_and_fails_after_all_windows(self):
-        import json
         import subprocess
         from unittest.mock import patch
 
