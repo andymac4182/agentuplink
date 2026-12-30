@@ -1139,12 +1139,12 @@ async fn a_goaway_between_stop_and_grant_returns_only_the_queued_permit() {
     ));
     assert_eq!(permits.available_permits(), 1);
     assert!(matches!(
-        after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
+        after_stream_wait::<()>(phase, &local, || true, Err(PeerTransportError::Capacity)),
         Err(PeerTransportError::GoAway)
     ));
     local.cancel();
     assert!(matches!(
-        after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
+        after_stream_wait::<()>(phase, &local, || true, Err(PeerTransportError::Capacity)),
         Err(PeerTransportError::Cancelled)
     ));
     drop(held);
@@ -1192,7 +1192,7 @@ async fn queued_cancellation_racing_a_grant_wins_with_or_without_goaway() {
         ));
         assert_eq!(permits.available_permits(), 1);
         assert!(matches!(
-            after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
+            after_stream_wait::<()>(phase, &local, || true, Err(PeerTransportError::Capacity)),
             Err(PeerTransportError::Cancelled)
         ));
         drop(held);
@@ -1210,7 +1210,7 @@ fn published_close_beats_a_queued_deadline_before_token_cancellation() {
                 remote_goaway,
             };
             assert!(matches!(
-                after_stream_wait(phase, &local, || true, Err(PeerTransportError::Capacity)),
+                after_stream_wait::<()>(phase, &local, || true, Err(PeerTransportError::Capacity)),
                 Err(PeerTransportError::Cancelled)
             ));
         }

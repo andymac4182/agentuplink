@@ -1554,16 +1554,28 @@ async fn a_peer_that_stops_at_once_is_not_a_failure_of_the_network() -> TestResu
 /// place from a stream its caller still owns. Stop from another task so the
 /// stop itself cannot cause the parked open to be polled again.
 async fn queued_checkout_on_stop(carrier: PeerCarrier, planned: bool) -> TestResult {
-    // One bound for setup, every waiter, the held stream and shutdown.
-    timeout(
-        Duration::from_secs(4),
-        check_queued_checkout(carrier, planned),
-    )
-    .await
-    .map_err(|_| format!("{carrier} planned={planned} checkout did not complete"))?
+    // With 66 local places every parked open has its own permit and is
+    // waiting solely for shared admission. With one, it waits on the link.
+    for local_places in [1, 66] {
+        timeout(
+            Duration::from_secs(4),
+            check_queued_checkout(carrier, planned, local_places),
+        )
+        .await
+        .map_err(|_| {
+            format!(
+                "{carrier} planned={planned} local_places={local_places} checkout did not complete"
+            )
+        })??;
+    }
+    Ok(())
 }
 
-async fn check_queued_checkout(carrier: PeerCarrier, planned: bool) -> TestResult {
+async fn check_queued_checkout(
+    carrier: PeerCarrier,
+    planned: bool,
+    local_places: usize,
+) -> TestResult {
     use std::task::{Context, Wake, Waker};
     use tunnel_transport::{PeerOpenProgress, PeerTransportOpenStage};
 
@@ -1578,7 +1590,7 @@ async fn check_queued_checkout(carrier: PeerCarrier, planned: bool) -> TestResul
     let pki = Pki::new();
     let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
     let limits = PeerTransportLimits {
-        max_streams_per_connection: 1,
+        max_streams_per_connection: local_places,
         stream_timeout: PATIENCE * 6,
         drain_timeout: PATIENCE * 6,
         ..PeerTransportLimits::default()
@@ -1589,11 +1601,12 @@ async fn check_queued_checkout(carrier: PeerCarrier, planned: bool) -> TestResul
     // than the default 64-entry peer queue for a single-stream link.
     let per_peer = mesh_transport::admission::AdmissionLimits::new(
         2,
-        2,
+        if local_places == 1 { 2 } else { 1 },
         65,
         2 * limits.max_connection_body_bytes,
     );
     let directory = tunnel_transport::PeerAdmissionDirectory::new(per_peer, per_peer, 1)?;
+    let budget = directory.budget_for(server.address(carrier).to_string())?;
     let client = client.with_admission_directory(Arc::new(directory));
     let destination = fixture_peer(server.address(carrier));
     let handle = timeout(PATIENCE, client.connect(destination.clone())).await??;
@@ -1660,6 +1673,15 @@ async fn check_queued_checkout(carrier: PeerCarrier, planned: bool) -> TestResul
     }
 
     // No checkout may bypass the queue just because the link is live.
+    let parked = budget.usage().peer;
+    assert_eq!(parked.queued_work.used, 65);
+    assert_eq!(parked.active_streams.used, 1);
+    // The pending reservation must survive the transition into the stop
+    // select. Restarting it would count each refusal a second time.
+    assert_eq!(
+        parked.active_streams.limit_hits,
+        if local_places == 1 { 0 } else { 130 }
+    );
     assert!(matches!(
         handle.open(post("/count")).await,
         Err(PeerTransportError::Capacity)
@@ -1686,7 +1708,17 @@ async fn check_queued_checkout(carrier: PeerCarrier, planned: bool) -> TestResul
     assert_eq!(counted.load(Ordering::SeqCst), 0);
     let stats = client.pool_stats_for(&destination).await.expect("link");
     assert_eq!(stats.closed, !planned);
-    assert_eq!(stats.available_stream_permits, 0);
+    assert_eq!(budget.usage().peer.queued_work.used, 0);
+    let check_held = |available| {
+        // The H3 GOAWAY drain can already be acquiring spare places.
+        if planned && carrier == PeerCarrier::Http3 {
+            assert!(available < local_places);
+        } else {
+            assert_eq!(available, local_places - 1);
+        }
+        assert_eq!(budget.usage().peer.active_streams.used, 1);
+    };
+    check_held(stats.available_stream_permits);
     if planned {
         // The connection must still be alive. A checkout arriving after
         // the announcement cannot use its last stream place either.
@@ -1705,15 +1737,16 @@ async fn check_queued_checkout(carrier: PeerCarrier, planned: bool) -> TestResul
     }
     let (send, recv) = held.split();
     drop(send);
-    assert_eq!(
+    check_held(
         client
             .pool_stats_for(&destination)
             .await
             .expect("link")
             .available_stream_permits,
-        0
     );
     drop(recv);
+    assert_eq!(budget.usage().peer.active_streams.used, 0);
+    assert_eq!(budget.usage().global.active_streams.used, 0);
     // During H3 drain the driver can take all returned permits for its
     // GOAWAY acknowledgement before the next stats query.
     if !planned || carrier != PeerCarrier::Http3 {
@@ -1723,7 +1756,7 @@ async fn check_queued_checkout(carrier: PeerCarrier, planned: bool) -> TestResul
                 .await
                 .expect("link")
                 .available_stream_permits,
-            1
+            local_places
         );
     }
     drop(handle);
