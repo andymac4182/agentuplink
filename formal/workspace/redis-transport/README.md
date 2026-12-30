@@ -80,10 +80,13 @@ cancellation or uncertainty. The supervised one-node Redis 8.10.3 Cluster case p
 commands. The combined suite checked 27 Lean theorems and verified 18 Kani
 harnesses with 66 reached covers.
 
-The typed `CLIENT NO-EVICT` and `CLIENT NO-TOUCH` slice also imports the
-production mode contract into Kani. Its exact harness inventory is one harness
-with four covers, one for each setting and ON/OFF pair; the matching Lean
-theorem states that same four-way mapping. At the verified local revision, the
+The typed `CLIENT` harness imports the production mode encoder. Seven
+covers exercise the six ON/OFF combinations of NO-EVICT, NO-TOUCH and
+IMPORT-SOURCE plus the single CAPA redirect request. The Lean theorem
+states the same argument pairs. The type excludes a CAPA toggle. The
+tests on disposable servers check replies and socket scope separately.
+
+The earlier four-case proof covered NO-EVICT and NO-TOUCH. At the verified local revision, the
 combined suite checked 47 named Lean theorems and 30 Kani harnesses with 108
 reached covers. Its focused Rust, strict Clippy, owned Redis 8.10.3 and audit
 results are recorded in the RESP2 tracker.

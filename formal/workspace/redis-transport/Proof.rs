@@ -581,38 +581,38 @@ fn asking_target_requires_the_ack_and_cannot_be_started_twice() {
     kani::cover!(in_flight == Some(AskingPhase::TargetInFlight));
 }
 
-fn arbitrary_client_setting() -> ClientSetting {
-    match kani::any::<u8>() % 2 {
-        0 => ClientSetting::NoEvict,
-        _ => ClientSetting::NoTouch,
-    }
-}
-
-fn arbitrary_client_mode() -> ClientMode {
-    match kani::any::<u8>() % 2 {
-        0 => ClientMode::On,
-        _ => ClientMode::Off,
-    }
-}
-
 #[kani::proof]
-fn client_setting_command_is_exactly_one_typed_no_evict_or_no_touch_pair() {
-    let setting = arbitrary_client_setting();
-    let mode = arbitrary_client_mode();
-    let [subcommand, state] = client_command(setting, mode);
-    assert!(match setting {
-        ClientSetting::NoEvict => matches!(subcommand.as_bytes(), b"NO-EVICT"),
-        ClientSetting::NoTouch => matches!(subcommand.as_bytes(), b"NO-TOUCH"),
-    });
-    assert!(match mode {
-        ClientMode::On => matches!(state.as_bytes(), b"ON"),
-        ClientMode::Off => matches!(state.as_bytes(), b"OFF"),
-    });
+fn client_setting_command_is_exactly_one_typed_pair() {
+    use ClientMode::{Off, On};
+    use ClientSetting::{CapaRedirect, ImportSource, NoEvict, NoTouch};
 
-    kani::cover!(setting == ClientSetting::NoEvict && mode == ClientMode::On);
-    kani::cover!(setting == ClientSetting::NoEvict && mode == ClientMode::Off);
-    kani::cover!(setting == ClientSetting::NoTouch && mode == ClientMode::On);
-    kani::cover!(setting == ClientSetting::NoTouch && mode == ClientMode::Off);
+    let setting = match kani::any::<u8>() % 7 {
+        0 => NoEvict(On),
+        1 => NoEvict(Off),
+        2 => NoTouch(On),
+        3 => NoTouch(Off),
+        4 => ImportSource(On),
+        5 => ImportSource(Off),
+        _ => CapaRedirect,
+    };
+    let [subcommand, argument] = client_command(setting);
+    let pair = (subcommand.as_bytes(), argument.as_bytes());
+    assert!(match setting {
+        NoEvict(On) => matches!(pair, (b"NO-EVICT", b"ON")),
+        NoEvict(Off) => matches!(pair, (b"NO-EVICT", b"OFF")),
+        NoTouch(On) => matches!(pair, (b"NO-TOUCH", b"ON")),
+        NoTouch(Off) => matches!(pair, (b"NO-TOUCH", b"OFF")),
+        ImportSource(On) => matches!(pair, (b"IMPORT-SOURCE", b"ON")),
+        ImportSource(Off) => matches!(pair, (b"IMPORT-SOURCE", b"OFF")),
+        CapaRedirect => matches!(pair, (b"CAPA", b"redirect")),
+    });
+    kani::cover!(setting == NoEvict(On));
+    kani::cover!(setting == NoEvict(Off));
+    kani::cover!(setting == NoTouch(On));
+    kani::cover!(setting == NoTouch(Off));
+    kani::cover!(setting == ImportSource(On));
+    kani::cover!(setting == ImportSource(Off));
+    kani::cover!(setting == CapaRedirect);
 }
 
 #[path = "../../../crates/redis-transport/src/replication/ack.rs"]

@@ -232,7 +232,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Exclusive<S, I> {
         mode: ClientMode,
         deadline: Instant,
     ) -> Result<Reply, Error> {
-        self.set_client_setting(ClientSetting::NoEvict, mode, deadline)
+        self.set_client_setting(ClientSetting::NoEvict(mode), deadline)
             .await
     }
 
@@ -248,17 +248,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Exclusive<S, I> {
         mode: ClientMode,
         deadline: Instant,
     ) -> Result<Reply, Error> {
-        self.set_client_setting(ClientSetting::NoTouch, mode, deadline)
+        self.set_client_setting(ClientSetting::NoTouch(mode), deadline)
+            .await
+    }
+
+    /// Advertises support for Valkey redirects on this dedicated connection.
+    ///
+    /// A later REDIRECT is an answered server error. The caller decides how to
+    /// handle it. This client never follows the redirect or replays the command.
+    /// Drop the connection to discard its capabilities.
+    pub async fn client_capa_redirect(&mut self, deadline: Instant) -> Result<Reply, Error> {
+        self.set_client_setting(ClientSetting::CapaRedirect, deadline)
+            .await
+    }
+
+    /// Marks this connection as a Valkey import source or clears that flag.
+    ///
+    /// Enabling requires a server already configured for import. This method
+    /// never changes server configuration. Only an exact `+OK` confirms the
+    /// setting. An answered server error leaves the connection usable, while
+    /// cancellation, a lost reply or an unexpected acknowledgement retires it.
+    pub async fn client_import_source(
+        &mut self,
+        mode: ClientMode,
+        deadline: Instant,
+    ) -> Result<Reply, Error> {
+        self.set_client_setting(ClientSetting::ImportSource(mode), deadline)
             .await
     }
 
     async fn set_client_setting(
         &mut self,
         setting: ClientSetting,
-        mode: ClientMode,
         deadline: Instant,
     ) -> Result<Reply, Error> {
-        let [subcommand, state] = client_command(setting, mode);
+        let [subcommand, state] = client_command(setting);
         let request = Request::new("CLIENT").arg(subcommand).arg(state);
         self.set_mode(request, deadline).await
     }

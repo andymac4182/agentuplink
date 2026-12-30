@@ -17,15 +17,19 @@ pub enum ClientMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClientSetting {
-    NoEvict,
-    NoTouch,
+    NoEvict(ClientMode),
+    NoTouch(ClientMode),
+    ImportSource(ClientMode),
+    CapaRedirect,
 }
 
-/// Returns the subcommand and ON/OFF arguments for a typed CLIENT setting.
-pub(crate) const fn client_command(setting: ClientSetting, mode: ClientMode) -> [&'static str; 2] {
-    let subcommand = match setting {
-        ClientSetting::NoEvict => "NO-EVICT",
-        ClientSetting::NoTouch => "NO-TOUCH",
+/// Exact arguments following CLIENT. CAPA takes a capability, never a toggle.
+pub(crate) const fn client_command(setting: ClientSetting) -> [&'static str; 2] {
+    let (subcommand, mode) = match setting {
+        ClientSetting::NoEvict(mode) => ("NO-EVICT", mode),
+        ClientSetting::NoTouch(mode) => ("NO-TOUCH", mode),
+        ClientSetting::ImportSource(mode) => ("IMPORT-SOURCE", mode),
+        ClientSetting::CapaRedirect => return ["CAPA", "redirect"],
     };
     let state = match mode {
         ClientMode::On => "ON",
