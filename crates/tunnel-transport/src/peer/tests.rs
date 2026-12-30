@@ -303,58 +303,59 @@ fn inbound_streams_saturate_per_peer_before_global_capacity_and_never_exceed_hig
     };
 
     let directory = AdmissionBudgetDirectory::new(
-        AdmissionLimits::new(2, 1, 2, 8),
-        AdmissionLimits::new(2, 2, 4, 16),
-        2,
+        AdmissionLimits::new(2, 1, 1, 8),
+        AdmissionLimits::new(2, 2, 2, 16),
+        3,
     )
     .unwrap();
     let a = directory.budget_for("relay-a".to_owned()).unwrap();
     let b = directory.budget_for("relay-b".to_owned()).unwrap();
-    let a_stream = a.try_reserve(AdmissionResource::ActiveStreams, 1).unwrap();
-    assert!(matches!(
-        a.try_reserve(AdmissionResource::ActiveStreams, 1),
-        Err(AdmissionError::BudgetExceeded {
-            resource: AdmissionResource::ActiveStreams,
-            scope: AdmissionScope::Peer,
-            ..
-        })
-    ));
-    let b_stream = b.try_reserve(AdmissionResource::ActiveStreams, 1).unwrap();
-    assert!(matches!(
-        b.try_reserve(AdmissionResource::ActiveStreams, 1),
-        Err(AdmissionError::BudgetExceeded {
-            resource: AdmissionResource::ActiveStreams,
-            scope: AdmissionScope::Global,
-            ..
-        })
-    ));
-    for usage in [a.usage(), b.usage()] {
-        assert!(usage.peer.active_streams.high_water <= usage.peer.active_streams.maximum);
-        assert!(usage.global.active_streams.high_water <= usage.global.active_streams.maximum);
+    // The global refusal needs a peer with spare capacity. Reusing a or b
+    // here would only test the first (peer) check twice.
+    let c = directory.budget_for("relay-c".to_owned()).unwrap();
+    for resource in [
+        AdmissionResource::ActiveStreams,
+        AdmissionResource::QueuedWork,
+    ] {
+        let first = a.try_reserve(resource, 1).unwrap();
+        assert_eq!(
+            a.try_reserve(resource, 1).err(),
+            Some(AdmissionError::BudgetExceeded {
+                resource,
+                scope: AdmissionScope::Peer,
+                observed: 2,
+                maximum: 1,
+            })
+        );
+        let second = b.try_reserve(resource, 1).unwrap();
+        assert_eq!(
+            c.try_reserve(resource, 1).err(),
+            Some(AdmissionError::BudgetExceeded {
+                resource,
+                scope: AdmissionScope::Global,
+                observed: 3,
+                maximum: 2,
+            })
+        );
+        let sample = |scope: mesh_transport::admission::ScopeUsage| match resource {
+            AdmissionResource::ActiveStreams => scope.active_streams,
+            AdmissionResource::QueuedWork => scope.queued_work,
+            _ => unreachable!(),
+        };
+        assert_eq!(sample(a.usage().peer).limit_hits, 1);
+        assert_eq!(sample(c.usage().peer).used, 0);
+        assert_eq!(sample(c.usage().peer).limit_hits, 0);
+        assert_eq!(sample(directory.global_usage()).limit_hits, 1);
+        assert_eq!(sample(directory.global_usage()).used, 2);
+        drop(first);
+        let replacement = c.try_reserve(resource, 1).unwrap();
+        for budget in [&a, &b, &c] {
+            assert_eq!(sample(budget.usage().peer).high_water, 1);
+        }
+        assert_eq!(sample(directory.global_usage()).high_water, 2);
+        drop((second, replacement));
+        assert_eq!(sample(directory.global_usage()).used, 0);
     }
-    drop((a_stream, b_stream));
-    assert_eq!(directory.global_usage().active_streams.used, 0);
-
-    let a_queued = a.try_reserve(AdmissionResource::QueuedWork, 1).unwrap();
-    assert!(matches!(
-        a.try_reserve(AdmissionResource::QueuedWork, 1),
-        Err(AdmissionError::BudgetExceeded {
-            resource: AdmissionResource::QueuedWork,
-            scope: AdmissionScope::Peer,
-            ..
-        })
-    ));
-    let b_queued = b.try_reserve(AdmissionResource::QueuedWork, 1).unwrap();
-    assert!(matches!(
-        b.try_reserve(AdmissionResource::QueuedWork, 1),
-        Err(AdmissionError::BudgetExceeded {
-            resource: AdmissionResource::QueuedWork,
-            scope: AdmissionScope::Global,
-            ..
-        })
-    ));
-    drop((a_queued, b_queued));
-    assert_eq!(directory.global_usage().queued_work.used, 0);
 }
 
 #[test]
