@@ -120,6 +120,13 @@ const WAITER_QUEUE: usize = 64;
 
 /// Run the synthetic agent on stdin/stdout until stdin closes.
 pub async fn run_agent() {
+    run_agent_with_session_options(false).await;
+}
+
+/// Run the fixture with an optional `sessionCapabilities.options` capability.
+/// The bridge integration tests use this to exercise both agent declarations
+/// through the real initialization and session setup calls.
+pub async fn run_agent_with_session_options(session_options: bool) {
     let (out, mut outbox) = mpsc::channel::<String>(64);
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -166,12 +173,22 @@ pub async fn run_agent() {
         match method {
             Some("initialize") => {
                 if let Some(id) = id {
+                    let session_capabilities = if session_options {
+                        json!({"options": {}})
+                    } else {
+                        json!({})
+                    };
                     let _ = out
                         .send(
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
-                                "result": {"protocolVersion": 1, "agentCapabilities": {}},
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": {
+                                        "sessionCapabilities": session_capabilities
+                                    },
+                                },
                             })
                             .to_string(),
                         )

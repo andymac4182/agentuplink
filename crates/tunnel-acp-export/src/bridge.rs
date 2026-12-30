@@ -47,7 +47,7 @@
 //! Binding to a real authenticated principal, the cluster, rotation and
 //! cross-tenant isolation are chunks 4 and 5.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -573,6 +573,10 @@ struct Connection {
     /// in-process bridge.
     principal: Option<String>,
     workspace: String,
+    /// Whether this connection's agent advertised
+    /// `sessionCapabilities.options` in its own `initialize` result.  This is
+    /// connection-scoped because the child and initialization handshake are.
+    session_options_supported: bool,
     limits: AcpLimits,
     /// The connection GET's window and a session GET's window, bounded
     /// separately (task row M8-C12).
@@ -1145,6 +1149,7 @@ impl AcpExport {
             supervisor.drain().await;
             return Ok(self.refuse(&rejected));
         }
+        let session_options_supported = advertises_session_options(&result);
 
         let stream = Target::new();
         let (commands, inbox) = mpsc::channel(CONNECTION_COMMAND_QUEUE);
@@ -1153,6 +1158,7 @@ impl AcpExport {
             supervisor,
             principal: binding,
             workspace: validated.workspace.to_string_lossy().into_owned(),
+            session_options_supported,
             limits: validated.limits,
             connection_subscribe_deadline: validated.connection_subscribe_deadline,
             session_subscribe_deadline: validated.session_subscribe_deadline,
@@ -1260,6 +1266,14 @@ impl AcpExport {
             return json_response(
                 StatusCode::BAD_REQUEST,
                 Bytes::from_static(b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"cwd must be the configured workspace and mcpServers must be empty\"},\"id\":null}"),
+            );
+        }
+        if params.as_object().is_none_or(|params| {
+            !valid_session_config_options(params, connection.session_options_supported)
+        }) {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                Bytes::from_static(b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"configOptions require the advertised session options capability and valid entries\"},\"id\":null}"),
             );
         }
         let host_id = message.id.clone().unwrap_or(Value::Null);
@@ -2008,6 +2022,50 @@ fn check_result_version(result: &Value) -> Result<(), AcpRejection> {
     tunnel_acp::message::negotiate_protocol_version(version).map(|_| ())
 }
 
+/// Whether the agent advertised `sessionCapabilities.options` in the
+/// `initialize` result.  In schema 1.26.1, presence of an object (including
+/// `{}`) advertises support; omission, `null`, or a malformed shape does not.
+fn advertises_session_options(result: &Value) -> bool {
+    result
+        .pointer("/agentCapabilities/sessionCapabilities/options")
+        .is_some_and(Value::is_object)
+}
+
+/// Validate the session setup field before `session/new` reaches the child.
+/// Schema 1.26.1 says clients must omit `configOptions` unless the agent
+/// advertised `sessionCapabilities.options`, and an included value must be an
+/// array.  Each initial option needs a string `configId` and either a string
+/// value (select-style) or a boolean `type` and boolean value. Duplicate IDs
+/// are invalid session setup too.
+fn valid_session_config_options(params: &serde_json::Map<String, Value>, supported: bool) -> bool {
+    let Some(options) = params.get("configOptions") else {
+        return true;
+    };
+    if !supported {
+        return false;
+    }
+    let Some(options) = options.as_array() else {
+        return false;
+    };
+    let mut config_ids = HashSet::with_capacity(options.len());
+    options.iter().all(|option| {
+        let Some(option) = option.as_object() else {
+            return false;
+        };
+        let Some(config_id) = option.get("configId").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(value) = option.get("value") else {
+            return false;
+        };
+        let valid_value = match option.get("type").and_then(Value::as_str) {
+            Some("boolean") => value.is_boolean(),
+            _ => value.is_string(),
+        };
+        valid_value && config_ids.insert(config_id)
+    })
+}
+
 #[cfg(test)]
 mod capacity_tests {
     use super::{MAX_CONNECTIONS_PER_BINDING, MAX_TRACKED_CONNECTIONS, admits};
@@ -2078,6 +2136,81 @@ mod capacity_tests {
     }
 }
 
+#[cfg(test)]
+mod session_options_tests {
+    use super::{advertises_session_options, valid_session_config_options};
+    use serde_json::json;
+
+    #[test]
+    fn an_empty_options_object_advertises_support_but_malformed_shapes_do_not() {
+        assert!(advertises_session_options(&json!({
+            "agentCapabilities": {"sessionCapabilities": {"options": {}}}
+        })));
+        for result in [
+            json!({"agentCapabilities": {"sessionCapabilities": {}}}),
+            json!({"agentCapabilities": {"sessionCapabilities": {"options": null}}}),
+            json!({"agentCapabilities": {"sessionCapabilities": {"options": true}}}),
+            json!({"agentCapabilities": {"sessionCapabilities": {"options": []}}}),
+            json!({"agentCapabilities": {"sessionCapabilities": "options"}}),
+        ] {
+            assert!(
+                !advertises_session_options(&result),
+                "malformed or absent advertisement must not grant support: {result}"
+            );
+        }
+    }
+
+    #[test]
+    fn session_setup_options_are_scoped_to_the_advertisement_and_validated() {
+        let omitted = json!({"cwd": "/workspace", "mcpServers": []});
+        let empty = json!({"configOptions": []});
+        let valid = json!({
+            "configOptions": [
+                {"configId": "model", "value": "fast"},
+                {"configId": "safe-mode", "type": "boolean", "value": false}
+            ]
+        });
+
+        assert!(valid_session_config_options(
+            omitted.as_object().expect("object"),
+            false
+        ));
+        assert!(!valid_session_config_options(
+            empty.as_object().expect("object"),
+            false
+        ));
+        assert!(valid_session_config_options(
+            empty.as_object().expect("object"),
+            true
+        ));
+        assert!(valid_session_config_options(
+            valid.as_object().expect("object"),
+            true
+        ));
+
+        for malformed in [
+            json!({"configOptions": null}),
+            json!({"configOptions": {}}),
+            json!({"configOptions": "model=fast"}),
+            json!({"configOptions": ["model"]}),
+            json!({"configOptions": [{"value": "fast"}]}),
+            json!({"configOptions": [{"configId": "model"}]}),
+            json!({"configOptions": [{"configId": "model", "type": "boolean", "value": "true"}]}),
+            json!({
+                "configOptions": [
+                    {"configId": "model", "value": "fast"},
+                    {"configId": "model", "value": "slow"}
+                ]
+            }),
+        ] {
+            assert!(
+                !valid_session_config_options(malformed.as_object().expect("object"), true),
+                "malformed session setup must be refused: {malformed}"
+            );
+        }
+    }
+}
+
 /// How a connection's ending is counted: once, by the path that ended it.
 ///
 /// These build real connections around a real child, `/bin/cat`, which reads
@@ -2135,6 +2268,7 @@ mod ending_tests {
             supervisor,
             principal: None,
             workspace: workspace.to_string_lossy().into_owned(),
+            session_options_supported: false,
             limits: export.inner.validated.limits,
             connection_subscribe_deadline: export.inner.validated.connection_subscribe_deadline,
             session_subscribe_deadline: export.inner.validated.session_subscribe_deadline,

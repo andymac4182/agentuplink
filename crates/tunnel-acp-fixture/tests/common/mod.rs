@@ -53,12 +53,27 @@ pub fn acp_export(workspace: &Path) -> AcpExport {
     acp_export_with(workspace, "")
 }
 
+/// An ACP export whose synthetic child runs with one additional fixture flag.
+#[must_use]
+pub fn acp_export_with_agent_args(workspace: &Path, args: &[&str]) -> AcpExport {
+    acp_export_with_agent_args_and_extra(workspace, args, "")
+}
+
 /// An ACP export with extra top-level configuration lines (deadline
 /// overrides, limits).
 #[must_use]
 pub fn acp_export_with(workspace: &Path, extra: &str) -> AcpExport {
+    acp_export_with_agent_args_and_extra(workspace, &["agent"], extra)
+}
+
+fn acp_export_with_agent_args_and_extra(workspace: &Path, args: &[&str], extra: &str) -> AcpExport {
+    let args = args
+        .iter()
+        .map(|arg| format!("{arg:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     let text = format!(
-        "profile = \"acp-http-v1\"\n{extra}[agent]\ncommand = \"{}\"\nargs = [\"agent\"]\nworkspace = \"{}\"\n",
+        "profile = \"acp-http-v1\"\n{extra}[agent]\ncommand = \"{}\"\nargs = [{args}]\nworkspace = \"{}\"\n",
         fixture_binary().display(),
         workspace.display(),
     );
