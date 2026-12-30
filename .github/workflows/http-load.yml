@@ -355,6 +355,7 @@ jobs:
             ${{ runner.temp }}/http-load/round-trips/serial-*/report.json
             ${{ runner.temp }}/http-load/round-trips/serial-*/report.html
             ${{ runner.temp }}/http-load/peer-fleet.jsonl
+            ${{ runner.temp }}/http-load/peer-uncapped.jsonl
             ${{ runner.temp }}/http-load/peer-saturation.jsonl
             ${{ runner.temp }}/http-load/relay-fleet.jsonl
             ${{ runner.temp }}/http-load/caller/direct.jsonl
