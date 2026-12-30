@@ -3739,6 +3739,115 @@ fn silently_drop_rejected_initials() {
 }
 
 #[test]
+fn refused_initial_cannot_claim_a_released_slot() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.begin_connect(client_config());
+    pair.drive_client();
+    let (now, ecn, data) = pair.server.inbound.pop_front().unwrap();
+    let remote = pair.client.addr;
+    let mut response = Vec::new();
+    let Some(DatagramEvent::NewConnection(incoming)) =
+        pair.server
+            .handle(now, remote, None, ecn, data.clone(), &mut response)
+    else {
+        panic!("expected the first Initial to reach admission");
+    };
+    let refusal = pair.server.refuse(incoming, &mut response);
+    assert_eq!(refusal.destination, remote);
+    response.clear();
+
+    // Admission has reopened, but the rest of the refused flight must not
+    // create a new Incoming and hold a slot until the handshake timeout.
+    assert!(matches!(
+        pair.server
+            .handle(now, remote, None, ecn, data.clone(), &mut response),
+        Some(DatagramEvent::Response(_))
+    ));
+    assert_eq!(pair.server.open_connections(), 0);
+    response.clear();
+
+    // Check the actual remainder of a split ClientHello as well.
+    for (received, ecn, part) in mem::take(&mut pair.server.inbound) {
+        assert!(matches!(
+            pair.server
+                .handle(received, remote, None, ecn, part, &mut response),
+            Some(DatagramEvent::Response(_))
+        ));
+        response.clear();
+    }
+
+    // A fresh attempt from the same socket must still be admitted immediately.
+    pair.begin_connect(client_config());
+    pair.drive_client();
+    let (_, ecn2, next) = pair.server.inbound.pop_front().unwrap();
+    let Some(DatagramEvent::NewConnection(fresh)) =
+        pair.server
+            .handle(now, remote, None, ecn2, next, &mut response)
+    else {
+        panic!("refusal leaked to a different connection");
+    };
+    pair.server.ignore(fresh);
+
+    // Repeat partway through the window to check the deadline is fixed.
+    assert!(matches!(
+        pair.server.handle(
+            now + Duration::from_secs(2),
+            remote,
+            None,
+            ecn,
+            data.clone(),
+            &mut response
+        ),
+        Some(DatagramEvent::Response(_))
+    ));
+    response.clear();
+
+    // Repeated packets do not renew the refusal indefinitely.
+    let later = now + Duration::from_secs(4);
+    let Some(DatagramEvent::NewConnection(expired)) =
+        pair.server
+            .handle(later, remote, None, ecn, data, &mut response)
+    else {
+        panic!("refusal did not expire");
+    };
+    pair.server.ignore(expired);
+}
+
+#[test]
+fn refusal_history_is_address_scoped_and_bounded() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.begin_connect(client_config());
+    pair.drive_client();
+    let (now, ecn, data) = pair.server.inbound.pop_front().unwrap();
+    let mut response = Vec::new();
+
+    // Reuse the same connection IDs at distinct peers. The first entry
+    // must be evicted when the 65th refusal arrives.
+    for port in 1..=65 {
+        let remote = SocketAddr::new(pair.client.addr.ip(), port);
+        let Some(DatagramEvent::NewConnection(incoming)) =
+            pair.server
+                .handle(now, remote, None, ecn, data.clone(), &mut response)
+        else {
+            panic!("refusal leaked across addresses");
+        };
+        let refusal = pair.server.refuse(incoming, &mut response);
+        assert_eq!(refusal.destination, remote);
+        response.clear();
+    }
+    let remote = SocketAddr::new(pair.client.addr.ip(), 1);
+    let Some(DatagramEvent::NewConnection(incoming)) =
+        pair.server
+            .handle(now, remote, None, ecn, data, &mut response)
+    else {
+        panic!("the oldest refusal was not evicted");
+    };
+    pair.server.ignore(incoming);
+}
+
+#[test]
 fn reject_manually() {
     let _guard = subscribe();
     let mut pair = Pair::default();

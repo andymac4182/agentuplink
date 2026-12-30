@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, hash_map},
+    collections::{HashMap, VecDeque, hash_map},
     convert::TryFrom,
     fmt, mem,
     net::{IpAddr, SocketAddr},
@@ -56,6 +56,8 @@ pub struct Endpoint {
     /// Buffered Initial and 0-RTT messages for pending incoming connections
     incoming_buffers: Slab<IncomingBuffer>,
     all_incoming_buffers_total_bytes: u64,
+    /// Only populated after explicit application refusals.
+    refusals: VecDeque<RefusedInitial>,
 }
 
 impl Endpoint {
@@ -90,6 +92,7 @@ impl Endpoint {
             last_stateless_reset: None,
             incoming_buffers: Slab::new(),
             all_incoming_buffers_total_bytes: 0,
+            refusals: VecDeque::new(),
         }
     }
 
@@ -522,6 +525,37 @@ impl Endpoint {
             }
         };
 
+        // A single ClientHello may span several Initial datagrams. If the
+        // application refused the first, the client may already be gone.
+        // Letting a later fragment through would occupy a newly available
+        // connection slot for the entire handshake timeout.
+        if !self.refusals.is_empty() {
+            let now = event.now;
+            while self
+                .refusals
+                .front()
+                .is_some_and(|entry| entry.expired(now))
+            {
+                self.refusals.pop_front();
+            }
+            if self.refusals.iter().rev().any(|entry| {
+                entry.dst == header.dst_cid
+                    && entry.src == header.src_cid
+                    && entry.addresses == addresses
+                    && entry.version == header.version
+                    && !entry.expired(now)
+            }) {
+                return Some(DatagramEvent::Response(self.initial_close(
+                    header.version,
+                    addresses,
+                    &crypto,
+                    &header.src_cid,
+                    TransportError::CONNECTION_REFUSED(""),
+                    buf,
+                )));
+            }
+        }
+
         let incoming_idx = self.incoming_buffers.insert(IncomingBuffer {
             server_config,
             datagrams: Vec::new(),
@@ -733,6 +767,16 @@ impl Endpoint {
         self.clean_up_incoming(&incoming);
         incoming.improper_drop_warner.dismiss();
 
+        if self.refusals.len() == RefusedInitial::LIMIT {
+            self.refusals.pop_front();
+        }
+        self.refusals.push_back(RefusedInitial {
+            received_at: incoming.received_at,
+            addresses: incoming.addresses,
+            version: incoming.packet.header.version,
+            dst: incoming.packet.header.dst_cid,
+            src: incoming.packet.header.src_cid,
+        });
         self.initial_close(
             incoming.packet.header.version,
             incoming.addresses,
@@ -1352,6 +1396,24 @@ impl ResetTokenTable {
     fn get(&self, remote: SocketAddr, token: &[u8]) -> Option<&ConnectionHandle> {
         let token = ResetToken::from(<[u8; RESET_TOKEN_SIZE]>::try_from(token).ok()?);
         self.0.get(&remote)?.get(&token)
+    }
+}
+
+/// Remember only a short flight of recently rejected attempts. Do not
+/// retain packet data, credentials, keys or a pending Incoming.
+struct RefusedInitial {
+    received_at: Instant,
+    addresses: FourTuple,
+    version: u32,
+    dst: ConnectionId,
+    src: ConnectionId,
+}
+
+impl RefusedInitial {
+    const LIMIT: usize = 64;
+
+    fn expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.received_at) >= Duration::from_secs(3)
     }
 }
 
