@@ -1,5 +1,3 @@
-import Std
-
 namespace RedisReplyAllowance
 
 def declaredItemsFit (bytes count size overhead : Nat) : Prop :=
