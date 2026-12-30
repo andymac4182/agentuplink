@@ -528,8 +528,7 @@ impl<'a> Bench<'a> {
                 &harness.topology.consumers_a[0].name,
                 OidcTokenOptions {
                     expires_in: PHASE_TIMEOUT + Duration::from_secs(60),
-                    scope: Some("echo:invoke http:invoke".to_owned()),
-                    ..OidcTokenOptions::default()
+                    ..OidcTokenOptions::http_forward()
                 },
             )?,
             origin,

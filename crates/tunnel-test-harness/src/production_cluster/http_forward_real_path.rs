@@ -1204,10 +1204,7 @@ async fn exercise(
     let ca = harness.pki.server_ca.certificate_der.clone();
     let token = harness.oidc.issue_with(
         &harness.topology.consumers_a[0].name,
-        OidcTokenOptions {
-            scope: Some("echo:invoke http:invoke".to_owned()),
-            ..OidcTokenOptions::default()
-        },
+        OidcTokenOptions::http_forward(),
     )?;
     let base = format!("/v1/devices/{device_id}/services/{service_id}/http");
     let mut private_addresses = BTreeSet::new();

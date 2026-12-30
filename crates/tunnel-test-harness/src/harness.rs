@@ -1044,7 +1044,7 @@ impl RunningHarness {
         .map_err(|error| {
             HarnessError::InvalidInput(format!("building OIDC verifier config: {error}"))
         })?
-        .with_required_scopes(["echo:invoke".to_owned()])
+        .with_required_scopes([tunnel_relay::ECHO_OPERATION.to_owned()])
         .map_err(|error| HarnessError::InvalidInput(format!("setting OIDC scope: {error}")))?;
         Ok(Arc::new(OidcVerifier::new(config).map_err(|error| {
             HarnessError::InvalidInput(format!("building OIDC verifier: {error}"))

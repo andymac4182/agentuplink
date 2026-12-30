@@ -1840,8 +1840,7 @@ async fn request_once(
         subject,
         OidcTokenOptions {
             expires_in: SCENARIO_TIMEOUT + Duration::from_secs(30),
-            scope: Some("echo:invoke http:invoke".to_owned()),
-            ..OidcTokenOptions::default()
+            ..OidcTokenOptions::http_forward()
         },
     )?;
     let authorization = format!("Bearer {token}");

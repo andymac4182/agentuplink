@@ -2444,10 +2444,7 @@ async fn run(
     let owner_before = cluster.relay("relay-a")?.snapshot().await?.http_forward;
     let token = harness.oidc.issue_with(
         &harness.topology.consumers_a[0].name,
-        OidcTokenOptions {
-            scope: Some("echo:invoke http:invoke".to_owned()),
-            ..OidcTokenOptions::default()
-        },
+        OidcTokenOptions::http_forward(),
     )?;
     let ca = harness.pki.server_ca.certificate_der.clone();
     let sidecar = Sidecar::start(ingress_addr, &ca)?;

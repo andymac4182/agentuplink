@@ -1852,10 +1852,7 @@ async fn run(
     let ca = harness.pki.server_ca.certificate_der.clone();
     let token = harness.oidc.issue_with(
         &harness.topology.consumers_a[0].name,
-        crate::OidcTokenOptions {
-            scope: Some("echo:invoke http:invoke".to_owned()),
-            ..crate::OidcTokenOptions::default()
-        },
+        crate::OidcTokenOptions::http_forward(),
     )?;
     let base_uri = format!(
         "https://localhost:{}/v1/devices/{}/services/{acp_service}/http/acp",

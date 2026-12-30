@@ -4313,10 +4313,7 @@ async fn run(
     let ca = harness.pki.server_ca.certificate_der.clone();
     let token = harness.oidc.issue_with(
         &harness.topology.consumers_a[0].name,
-        crate::OidcTokenOptions {
-            scope: Some("echo:invoke http:invoke".to_owned()),
-            ..crate::OidcTokenOptions::default()
-        },
+        crate::OidcTokenOptions::http_forward(),
     )?;
     let base_uri = format!(
         "https://localhost:{}/v1/devices/{}/services/{acp_service}/http/acp",
@@ -4379,10 +4376,7 @@ async fn run(
     config_b
         .validate()
         .map_err(|error| HarnessError::InvalidInput(format!("tenant-B device config: {error}")))?;
-    let scope = crate::OidcTokenOptions {
-        scope: Some("echo:invoke http:invoke".to_owned()),
-        ..crate::OidcTokenOptions::default()
-    };
+    let scope = crate::OidcTokenOptions::http_forward();
     let sibling_token = harness
         .oidc
         .issue_with(&harness.topology.consumers_a[1].name, scope.clone())?;

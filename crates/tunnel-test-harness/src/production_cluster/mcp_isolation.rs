@@ -3058,10 +3058,7 @@ async fn run(
 
     let ingress = cluster.relay("relay-c")?.consumer_addr()?;
     let ca = harness.pki.server_ca.certificate_der.clone();
-    let scope = OidcTokenOptions {
-        scope: Some("echo:invoke http:invoke".to_owned()),
-        ..OidcTokenOptions::default()
-    };
+    let scope = OidcTokenOptions::http_forward();
     let principal = |index: usize| -> Result<&crate::fixture::ConsumerFixture> {
         harness
             .topology

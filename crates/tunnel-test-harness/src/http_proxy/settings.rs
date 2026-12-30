@@ -395,8 +395,7 @@ impl Consumer<'_> {
             &self.harness.topology.consumers_a[0].name,
             OidcTokenOptions {
                 expires_in: SCENARIO_TIMEOUT,
-                scope: Some("echo:invoke http:invoke".to_owned()),
-                ..OidcTokenOptions::default()
+                ..OidcTokenOptions::http_forward()
             },
         )
     }

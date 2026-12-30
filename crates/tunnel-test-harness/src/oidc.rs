@@ -44,8 +44,23 @@ impl Default for OidcTokenOptions {
             audience: None,
             expires_in: Duration::from_secs(300),
             not_before: None,
-            scope: Some("echo:invoke".to_owned()),
+            scope: Some(tunnel_relay::ECHO_OPERATION.to_owned()),
             tenant_id: None,
+        }
+    }
+}
+
+impl OidcTokenOptions {
+    /// The harness verifier requires echo on every route. HTTP forwarding
+    /// also checks its own operation and the principal's catalog grant.
+    pub(crate) fn http_forward() -> Self {
+        Self {
+            scope: Some(format!(
+                "{} {}",
+                tunnel_relay::ECHO_OPERATION,
+                tunnel_relay::HTTP_FORWARD_OPERATION,
+            )),
+            ..Self::default()
         }
     }
 }
@@ -269,6 +284,25 @@ mod tests {
             Ok(claims) => panic!("token was accepted: {claims:?}"),
             Err(error) => error,
         }
+    }
+
+    #[test]
+    fn http_fixture_preserves_the_required_scope_as_well_as_the_route_scope() {
+        let fixture = OidcFixture::new("https://issuer.test", "agent-tunnel").expect("fixture");
+        let verifier = production_verifier(&fixture, &fixture.key_id);
+        let mut options = OidcTokenOptions::http_forward();
+        let token = fixture
+            .issue_with("consumer-a", options.clone())
+            .expect("token");
+        let claims = verifier.validate_token(&token).expect("harness scope");
+        assert!(claims.scopes.contains(tunnel_relay::HTTP_FORWARD_OPERATION));
+        assert_eq!(claims.scopes.len(), 2);
+        options.scope = Some(tunnel_relay::HTTP_FORWARD_OPERATION.to_owned());
+        let route_only = fixture.issue_with("consumer-a", options).expect("token");
+        assert!(matches!(
+            verifier.validate_token(&route_only),
+            Err(OidcError::InsufficientScope)
+        ));
     }
 
     #[test]

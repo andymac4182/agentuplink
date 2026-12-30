@@ -2307,10 +2307,7 @@ async fn run(
         evidence.non_owner_ingress = owner.token.node_id == "relay-a";
         let token = harness.oidc.issue_with(
             &harness.topology.consumers_a[0].name,
-            OidcTokenOptions {
-                scope: Some("echo:invoke http:invoke".to_owned()),
-                ..OidcTokenOptions::default()
-            },
+            OidcTokenOptions::http_forward(),
         )?;
         let mut gate = Gate {
             cluster,

@@ -17,7 +17,6 @@ use std::io::Write;
 use std::net::SocketAddr;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::{sleep, timeout};
 use tunnel_catalog::{
@@ -25,9 +24,7 @@ use tunnel_catalog::{
     PermissionSet, PrincipalIdentity, ServiceSpec, UserRecord,
 };
 use tunnel_core::RotationConfig;
-use tunnel_http_bridge::{BridgeConfig, Profile};
-use tunnel_http_forward::{HttpVersion, Method, Occurrence, RequestPolicy, ResponsePolicy};
-use tunnel_relay::{HttpForwardExport, HttpForwardExports, RelaySnapshot};
+use tunnel_relay::{HttpForwardExports, HttpForwardServeConfig, RelaySnapshot};
 use uuid::Uuid;
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(600);
@@ -42,8 +39,6 @@ const M5_CUA_ROTATION: RotationConfig = RotationConfig {
     overlap_seconds: 2,
 };
 const DEVICE_SERVICE_PROFILE: &str = "computer-v1";
-const REQUEST_BODY_LIMIT: u64 = 64 * 1024;
-const RESPONSE_BODY_LIMIT: u64 = 32 << 20;
 
 #[derive(Clone)]
 struct FixturePaths {
@@ -236,9 +231,8 @@ async fn run_fixture(harness: &mut RunningHarness, paths: &FixturePaths) -> Resu
     }
     let token_options = |tenant_id| crate::OidcTokenOptions {
         expires_in: Duration::from_secs(900),
-        scope: Some("http:invoke".to_owned()),
         tenant_id: Some(tenant_id),
-        ..crate::OidcTokenOptions::default()
+        ..crate::OidcTokenOptions::http_forward()
     };
     let mut token_paths = [
         ("primary_token_file", primary.name.as_str()),
@@ -406,10 +400,10 @@ async fn register_guest_device(
             tenant_id,
             device_id,
             service_id,
-            service_type: "http-forward".into(),
+            service_type: tunnel_relay::HTTP_FORWARD_SERVICE_TYPE.into(),
             display_name: "M5 computer-v1 fixture".into(),
             capabilities: json!({
-                "operations": ["http:invoke"],
+                "operations": [tunnel_relay::HTTP_FORWARD_OPERATION],
                 (tunnel_relay::HTTP_FORWARD_PROFILE_CAPABILITY): DEVICE_SERVICE_PROFILE,
             }),
             version: 1,
@@ -432,7 +426,9 @@ async fn register_guest_device(
                 device_id,
                 service_id,
                 permissions: PermissionSet {
-                    operations: ["http:invoke".to_owned()].into_iter().collect(),
+                    operations: [tunnel_relay::HTTP_FORWARD_OPERATION.to_owned()]
+                        .into_iter()
+                        .collect(),
                 },
                 constraints: json!({}),
                 expires_at: None,
@@ -454,35 +450,17 @@ async fn register_guest_device(
 }
 
 fn computer_exports() -> Result<HttpForwardExports> {
-    let map_policy = |error| {
-        HarnessError::InvalidInput(format!("building computer-v1 bridge policy: {error:?}"))
-    };
-    let mut request = RequestPolicy::new(REQUEST_BODY_LIMIT).map_err(map_policy)?;
-    request
-        .allow_route(Method::Post, "/computer")
-        .map_err(map_policy)?;
-    request.allow_http_version(HttpVersion::Http2);
-    request
-        .headers
-        .allow("content-type", Occurrence::Singleton)
-        .map_err(map_policy)?;
-    request
-        .headers
-        .allow("tunnel-principal-binding", Occurrence::Singleton)
-        .map_err(map_policy)?;
-    let mut response = ResponsePolicy::new(RESPONSE_BODY_LIMIT).map_err(map_policy)?;
-    response
-        .headers
-        .allow("content-type", Occurrence::Singleton)
-        .map_err(map_policy)?;
-    let profile = Arc::new(Profile { request, response });
-    let bridge = BridgeConfig::default();
-    HttpForwardExports::new()
-        .with_profile(
-            DEVICE_SERVICE_PROFILE,
-            HttpForwardExport::new(profile, bridge),
-        )
-        .map_err(|error| HarnessError::InvalidInput(error.to_owned()))
+    // Use the shipped relay's routes, header policy and limits. A local copy
+    // would let the cluster test succeed under a different HTTP contract.
+    HttpForwardServeConfig {
+        profiles: vec![DEVICE_SERVICE_PROFILE.to_owned()],
+        request_body_bytes: None,
+        response_body_bytes: None,
+        deadline_seconds: None,
+        public_url: None,
+    }
+    .exports()
+    .map_err(|error| HarnessError::InvalidInput(format!("building computer-v1 exports: {error}")))
 }
 
 async fn run_live_cluster(
