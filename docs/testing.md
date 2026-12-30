@@ -626,9 +626,12 @@ fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live
 ```
 
 Use the maintained Transport-only selection for a current root workspace
-trial after clearance. It runs 13 Transport contracts, 21 Transport
+trial after clearance. It runs 13 Transport contracts, 22 Transport
 `real` tests, two TLS tests and one Cluster connection-mode test. These
-37 selections span two crates and differ from the per-server matrix below.
+38 selections span two crates and differ from the per-server matrix below.
+The [cancelled INCR case](../crates/redis-transport/tests/real.rs) waits
+for publication to the owner while holding its only reply slot. A second
+verified connection checks the value before release and after shutdown.
 
 ```sh
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live-transport

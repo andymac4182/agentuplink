@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T18:50:49+10:00
+Last updated: 2026-12-30T18:51:47+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6852,3 +6852,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T18:42:56+10:00 | REDIS-RESP2-01 | new scope | The supervised offline selection missed monitor, connection owner and the #390–402 regressions. Require the live INCR case to remain ignored and check the scripted binary list against the crate. The historical two-client planner also read an undefined variable. The three new tests reproduced both omissions and the dispatch risk with synthetic listings. Rerun both current Transport trials and check fixture cleanup. |
 | 2026-12-30T18:48:58+10:00 | PERF-HOST-46 | uncapped reporting | The saturation report checks all six orders, accepts only Linux RSS for the 256 x 500 uncapped workload, verifies unique build digests and recomputes throughput and CPU. All 17 tests in python3 -IB -m unittest discover -s scripts -p test_peer_cost_summary.py and actionlint .github/workflows/http-load.yml passed. |
 | 2026-12-30T18:49:54+10:00 | PERF-HOST-48 | injected authority exit | An exiting child that writes a final timeout diagnostic and a private field now fails host readiness immediately. The test checks its status, confirmed publication count and watchdog timing and rejects private detail. cargo test --locked --workspace --test e1_embedded_node passed all six local cases. The live three-host Envoy scenario is hosted. Existing E1 output cannot establish which authority, process or transport condition occurred. |
+| 2026-12-30T18:51:47+10:00 | REDIS-RESP2-01 | new scope | At `a4ae9045b` the supervised Redis 8.10.3 trials passed 413 offline executions, 78 probe rows, 37 live selections and cleanup. The separate #390 live INCR regression deleted an existing PID-named directory before startup. Move it into the same supervised child fixture, wait on owner admission and verify no effect on a separate connection. Rerun both trials and all crate tests including ignored cases. |

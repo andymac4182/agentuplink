@@ -2188,3 +2188,69 @@ async fn callers_that_leave_or_are_late_mix_no_answers_up() {
     drop(shared);
     server.close().unwrap();
 }
+
+/// A held reply occupies the only retained slot. Cancel a write after it
+/// reaches the owner and before shared admission. Check both sockets so a
+/// stale queued write cannot hide behind a locally cancelled future.
+#[tokio::test]
+#[ignore = "requires redis-server"]
+async fn issue_390_cancelled_incr_does_not_change_real_redis() {
+    use redis_transport::{Owner as ConnectionOwner, OwnerConfig};
+
+    let server = Redis::launch(&[], None).await;
+    let factory = Arc::new(server.factory(Login::default()));
+    let owner = ConnectionOwner::new(
+        factory.clone(),
+        OwnerConfig {
+            shared: SharedConfig {
+                retained_replies: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (observer, _) = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .share(SharedConfig::default());
+    let read = || Request::new("GET").arg("cancelled-counter");
+    let held = owner.run(read(), soon()).await.unwrap();
+    assert!(matches!(held.value(), Value::Null));
+    let diagnostics = owner.diagnostics();
+    let before = diagnostics.snapshot();
+    assert_eq!(before.retained_reply_slots.current, 1);
+
+    let writer = owner.clone();
+    let job = tokio::spawn(async move {
+        writer
+            .run(Request::new("INCR").arg("cancelled-counter"), soon())
+            .await
+    });
+    // Admission timing is recorded immediately after publishing to the
+    // owner's mailbox. A task that never polled the write is insufficient.
+    tokio::time::timeout_at(soon(), async {
+        while diagnostics.snapshot().admission_wait.count == before.admission_wait.count {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("write did not reach the owner");
+    job.abort();
+    assert!(job.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        diagnostics.snapshot().reasons.cancellation,
+        before.reasons.cancellation + 1
+    );
+    let still_absent = observer.run(read(), soon()).await.unwrap();
+    assert!(matches!(still_absent.value(), Value::Null));
+
+    // On the single lane, the next read is a barrier behind the cancelled write.
+    drop(held);
+    let after = owner.run(read(), soon()).await.unwrap();
+    assert!(matches!(after.value(), Value::Null));
+    drop(after);
+    owner.shutdown(soon()).await.unwrap();
+    let final_read = observer.run(read(), soon()).await.unwrap();
+    assert!(matches!(final_read.value(), Value::Null));
+}

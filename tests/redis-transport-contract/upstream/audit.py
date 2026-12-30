@@ -381,9 +381,6 @@ def roster(target, program):
         check_fixture(ignored, target, module, LIVE_FIXTURE)
     if target == "upstream":
         check_client(names, ignored, program.features)
-    if target == "wave_3c_regressions":
-        require(ignored == {"issue_390_cancelled_incr_does_not_change_real_redis"},
-                "wave_3c_regressions: unexpected live test selection")
     return names, ignored
 
 
