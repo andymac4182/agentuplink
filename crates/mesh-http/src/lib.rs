@@ -71,7 +71,7 @@ pub struct SharedByteBudget(Arc<dyn SharedByteLimit>);
 impl SharedByteBudget {
     /// Attach a transport-owned limit without exposing its counters.
     pub fn new(limit: impl SharedByteLimit + 'static) -> Self {
-        Self(Arc::new(limit))
+        Self::from_arc(Arc::new(limit))
     }
 
     /// Reuse an existing transport-owned limit across stream budgets.
@@ -668,6 +668,28 @@ mod tests {
             assert!(bytes > 0);
             assert!(self.0.fetch_sub(bytes, Ordering::AcqRel) >= bytes);
         }
+    }
+
+    #[test]
+    fn an_existing_limit_keeps_its_allocation_and_counter_across_budgets() {
+        let used = Arc::new(AtomicUsize::new(0));
+        let limit: Arc<dyn SharedByteLimit> = Arc::new(TestLimit(used.clone()));
+        let first = SharedByteBudget::from_arc(limit.clone());
+        let second = SharedByteBudget::from_arc(limit.clone());
+        assert!(Arc::ptr_eq(&first.0, &limit));
+        assert!(Arc::ptr_eq(&second.0, &limit));
+        let stream =
+            |limit| BodyBudget::new_with_shared_bytes(Arc::default(), 8, 8, 8, Some(limit));
+        let first = stream(first);
+        let second = stream(second);
+        let held = first.reserve(4).unwrap();
+        assert!(second.reserve(1).is_err());
+        assert_eq!(second.stream_bytes(), 0);
+        assert_eq!(second.connection_bytes(), 0);
+        assert_eq!(used.load(Ordering::Acquire), 4);
+        drop(held);
+        drop(second.reserve(4).unwrap());
+        assert_eq!(used.load(Ordering::Acquire), 0);
     }
 
     #[test]

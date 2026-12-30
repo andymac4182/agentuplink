@@ -341,6 +341,124 @@ suite. It offers 12,000 requests/s with four Tokio workers. Check the
 per-second completion log and the `peer-fleet.jsonl` artifact together.
 The threshold remains 10,000 verified responses in every full second.
 
+### Compare peer admission at 20,000 links
+
+Select `peer-revisions` in the **HTTP load test** workflow. It builds
+the original transport (`a2f0d530c`), an admission baseline and the
+selected commit before starting any measurements. The `peer_baseline`
+input selects `initial` (`2a40311b3`) or `partitioned` (`a786da414`).
+To run locally, pass the first two clean checkout paths from the third
+checkout on a Linux host with enough RAM for both endpoints.
+
+```sh
+python3 -IB scripts/peer_event_cost.py --revisions "$BEFORE" "$ADMISSION" > peer.jsonl
+python3 -IB scripts/peer_cost_summary.py --revisions < peer.jsonl
+```
+
+The driver checks that all three use the same compiler pin and load
+generator. Each of the six possible orders gets three fresh processes.
+Each process dials eight connections at a time, checks every link,
+observes 12 idle seconds, warms up for five seconds and offers 12,000
+requests/s for 60 seconds. The setup time includes the initial echo
+on each link. Compare revisions within each order to limit time drift.
+
+A setup timeout can leave no request samples. The driver records an
+`incomplete` row with its position, revision, sampler exit code and last
+reported connection count if available. It finishes the remaining
+positions and exits unsuccessfully. A complete comparison requires 18
+passing rows, all 20,000 links answering in each window and at least
+10,000 replies in every second. Keep all failed attempts in the record.
+
+#### Admission results on 30 December 2026 UTC
+
+The [first attempt](https://github.com/andymac4182/agentuplink/actions/runs/52692887677/job/163073644700)
+completed the original control. Setup of the first admission version
+then timed out after the 15,000-link progress marker. The candidate
+had not run. The [fresh comparison](https://github.com/andymac4182/agentuplink/actions/runs/52692887677/job/163078671988)
+completed every order on one Linux runner with four Tokio workers.
+[All 18 samples](benchmarks/peer-revisions-20261230.jsonl) include the
+executable hashes and one-second reply counts.
+
+| Revision | Verified in 360 s | Slowest second | Unsent | After cutoff | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original, `a2f0d530c` | 4,319,940 | 11,699 | 51 | 9 | 0 |
+| Initial admission, `2a40311b3` | 4,319,908 | 11,977 | 59 | 33 | 0 |
+| Partitioned directory, `a786da414` | 4,319,921 | 11,972 | 22 | 57 | 0 |
+
+The first three columns show medians across six runs. The last two
+show the median of the six percentage changes between the partitioned
+directory and each control in the same group. CPU and RSS cover
+both endpoints in one process. Each endpoint uses one test identity.
+
+| Metric | Original | Initial | Partitioned | vs original | vs initial |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All 20,000 links ready (s) | 14.236 | 39.552 | 14.430 | +1.18% | −63.44% |
+| Idle RSS per pair (KiB) | 144.45 | 153.45 | 145.07 | +0.44% | −5.47% |
+| Active RSS per pair (KiB) | 154.67 | 155.39 | 155.20 | +0.35% | −0.13% |
+| Idle CPU per pair per second (µs) | 17.76 | 15.10 | 18.03 | +1.63% | +19.42% |
+| Active CPU per pair per second (µs) | 64.34 | 67.24 | 66.34 | +3.35% | −1.09% |
+| CPU per verified reply (µs) | 107.23 | 112.07 | 110.57 | +3.35% | −1.10% |
+| Scheduled latency p50 (µs) | 1,203.5 | 1,242 | 1,219.5 | +1.59% | −1.14% |
+| Scheduled latency p99 (µs) | 2,552.5 | 2,629.5 | 2,589 | +3.10% | −1.01% |
+
+The initial directory copied every key at each insertion. The new
+index copies one bucket and shares the others while enforcing one
+limit across all keys. Setup improved in all six groups. Idle CPU rose
+in all six versus initial admission. The short idle sample follows a
+different elapsed setup time for each revision. It does not establish
+a steady-state change in keepalive cost. The first [separate candidate
+run](https://github.com/andymac4182/agentuplink/actions/runs/52694431309/job/163078730117)
+also met the floor with a minimum of 11,975 replies/s.
+
+To check the archive or isolate registration from network setup, run
+
+```sh
+python3 -IB scripts/peer_cost_summary.py --revisions < docs/benchmarks/peer-revisions-20261230.jsonl
+cargo test --release --locked -p mesh-transport --lib measure_twenty_thousand_live_peer_scopes \
+  -- --ignored --nocapture --test-threads=1
+```
+
+#### Waiting and stream ownership on Apple silicon
+
+The counter now creates its wait list on the first blocked reservation.
+After registering for notifications it rechecks capacity with a zero
+add on the same atomic counter. That orders registration against a
+concurrent release. Once a resource has had a waiter it retains the list
+and broadcasts on subsequent releases. Inline peer state fell from 296
+to 200 bytes before any of the four resources needed a wait list.
+This size excludes heap allocations.
+
+The stream's two body directions already agree on which finishes last.
+That direction now returns the peer and global active-stream charge and
+the local slot. The sender and receiver no longer need a separate
+`Arc<AdmissionReservation>`. A retained chunk still holds its byte
+charge after the stream ends. Each lease remains 24 bytes here.
+
+The [raw pairs](benchmarks/peer-admission-20261230.csv) used release
+builds with Rust 1.100.1 on macOS arm64. Each process cycled ten times
+over 20,000 live peer scopes. The table gives median milliseconds for
+200,000 operations, excluding setup. Order alternated in successive
+pairs. The change is the median within-pair percentage difference.
+
+| Operation | Before (ms) | After (ms) | Change | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Stream reservation and shared byte handle | 9.079 | 4.087 | −54.32% | 16/16 |
+| Charge and release 1 KiB | 8.058 | 3.613 | −55.34% | 16/16 |
+| Open and drop both stream directions | 25.156 | 20.292 | −19.40% | 23/24 |
+| Same with one 1 KiB received chunk | 47.784 | 40.536 | −15.26% | 23/24 |
+
+The `charges` rows compare `26a04a978` (with an explicit drop of the
+benchmark token) to `cfb031f56`. The `lease` rows compare `3b154464d` to
+the implementation in `9da616f05`. In each pair, `old_us` and `new_us`
+time the first operation, and the body columns time the second.
+The SHA-256 columns identify the local test executables. These
+measurements exclude sockets, TLS, the relay and the catalog.
+
+```sh
+cargo test --release --locked -p mesh-transport --lib measure_admitted_stream_pairs \
+  -- --ignored --nocapture --test-threads=1
+```
+
 ### Compare QUIC queue layouts
 
 With the `peer-fleet` suite, enable `compare_peer_events` to run four

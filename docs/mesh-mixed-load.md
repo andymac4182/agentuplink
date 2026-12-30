@@ -1,12 +1,130 @@
 # Small RPCs beside bulk relay traffic
 
+## Six streams with FIFO handoff
+
+**This holdout missed 21 checks.** Twelve were RPC p99 limits and nine
+were throughput floors. All 535,554 operations returned the expected bytes
+(365,480 calls and 170,074 bulk segments). No holdout run reported an error,
+refusal or timeout. Each mixed run used one connection and showed both
+kinds of traffic in flight together. The minimum overlap was 472 operations.
+
+The same binary at `40f8da48b008c4d8ee2e28caefbf1e852d1e9d66` ran both
+settings on shared macOS arm64 with Rust 1.100.1. The baseline used a
+shared six-stream pool. The candidate reserved two slots for calls and four
+for bulk transfers. The offered load was two calls and four bulk segments.
+A call sent 256 bytes and received 1,024 bytes. A segment held 131,072 bytes.
+The paused reader waited 125 ms. Each loopback trial used two workers, a
+1.5 s warmup, a 14 s measurement window, seed 741 and at least 100 samples.
+Four counterbalanced repeats produced 56 pairs for calibration and 56
+fresh pairs for the holdout.
+
+The [frozen policy](evidence/mesh-mixed/fifo-six-calibration.limits.json)
+records the calibration medians and median absolute deviations. Three
+relative deviations rounded up to five percentage points set each budget,
+bounded to 10–25% for p99 growth and 5–20% for throughput loss. The
+pre-run policy SHA-256 was
+`bb440bb435bcc62a0c4afce60538564301b24262a18fe564f095317ba2440618`.
+The [report](evidence/mesh-mixed/fifo-six-report.json) and
+[224 trial records](evidence/mesh-mixed/fifo-six-trials.jsonl.gz) retain
+both campaigns, queue peaks, charged bytes, resident memory and the
+individual misses. The runner checkout changed between campaigns.
+Both used the same `scripts/mesh-mixed-load.py` Git blob
+`2d8e77f605f0d31b5b80c7098b33e2e25cef75d4` and executable SHA-256
+`21c0799811c1d64bfae3de2239713955260562f895aa61b487f2c651301db979`.
+
+Values show the median of four measurements for each setting, shared
+pool → partitioned. Every pair must satisfy its own limits.
+
+| Transport and profile | RPC p50 / p95 / p99 (ms) | Useful bulk MiB/s | Allowed p99 growth / minimum throughput ratio | p99 / throughput misses |
+| --- | --- | --- | --- | --- |
+| H2 `rpc-only` | 1.38 / 7.52 / 19.30 → 0.78 / 3.75 / 9.40 | — | +25% / — | 1 / 0 |
+| H2 `bulk-up` | — | 22.72 → 28.25 | — / 0.80 | 0 / 0 |
+| H2 `bulk-down` | — | 26.21 → 25.68 | — / 0.80 | 0 / 1 |
+| H2 `bulk-down-paused` | — | 3.42 → 3.54 | — / 0.85 | 0 / 0 |
+| H2 `mixed-up` | 6.04 / 25.35 / 60.34 → 7.29 / 35.78 / 78.22 | 21.39 → 15.70 | +25% / 0.80 | 2 / 3 |
+| H2 `mixed-down` | 4.05 / 16.70 / 38.68 → 4.26 / 14.19 / 24.53 | 33.26 → 32.93 | +25% / 0.80 | 1 / 1 |
+| H2 `mixed-down-paused` | 5.49 / 132.41 / 139.14 → 4.41 / 131.97 / 139.66 | 3.43 → 3.37 | +15% / 0.90 | 0 / 0 |
+| H3 `rpc-only` | 2.04 / 8.47 / 18.46 → 2.09 / 10.78 / 24.11 | — | +25% / — | 3 / 0 |
+| H3 `bulk-up` | — | 16.22 → 19.12 | — / 0.80 | 0 / 0 |
+| H3 `bulk-down` | — | 14.58 → 16.92 | — / 0.80 | 0 / 0 |
+| H3 `bulk-down-paused` | — | 3.76 → 3.71 | — / 0.95 | 0 / 1 |
+| H3 `mixed-up` | 20.11 / 66.69 / 105.70 → 19.83 / 62.58 / 107.53 | 14.00 → 15.33 | +25% / 0.80 | 2 / 1 |
+| H3 `mixed-down` | 16.57 / 51.19 / 96.76 → 17.99 / 67.05 / 110.34 | 19.85 → 15.46 | +25% / 0.80 | 1 / 2 |
+| H3 `mixed-down-paused` | 2.25 / 11.90 / 25.56 → 2.48 / 13.81 / 29.08 | 3.71 → 3.67 | +25% / 0.95 | 2 / 0 |
+
+HTTP/2 mixed downloads had a lower median p99 with the partition, but
+one repeat missed both limits. Four p99 misses occurred without any bulk
+traffic, and two throughput misses occurred without any calls. The host
+was shared with builds. These runs establish concurrent progress and
+correct responses, and leave the cause of the timing differences open.
+The earlier five-stream experiment used a different binary and slot
+count. It cannot isolate the effect of FIFO handoff. Keep isolation opt-in.
+
+### Reproduce the six-stream run
+
+Use a clean checkout of the executable revision above. Run the scripts from
+a clean checkout containing the calibration helper. Keep both output
+directories outside the checkout. The runner binds the configuration to
+the actual executable digests and host. A local rebuild may require a new
+calibration even at the same revision.
+
+```sh
+# In the executable checkout
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+rev=40f8da48b008c4d8ee2e28caefbf1e852d1e9d66
+test "$(git rev-parse HEAD)" = "$rev" || exit 1
+cargo +1.100.1 build --locked -p tunnel-transport --example mesh_bench || exit 1
+binary="$(cd "${CARGO_TARGET_DIR:-target}/debug/examples" && pwd)/mesh_bench"
+
+# In the scripts checkout, in the same shell
+out="$(mktemp -d)"
+run_six_streams() {
+  stage="$1"
+  shift
+  mkdir "$out/$stage" || return 1
+  printf '%s\n' "$out/$stage" > "$out/$stage.outpath"
+  python3.14 -I -B scripts/mesh-mixed-load.py --link loopback \
+    --baseline-revision "$rev" --candidate-revision "$rev" \
+    --baseline-binary "$binary" --candidate-binary "$binary" \
+    --baseline-out "$out/$stage/baseline.jsonl" \
+    --candidate-out "$out/$stage/candidate.jsonl" \
+    --toolchain rustc-1.100.1 --streams 6 --rpc-slots 2 --bulk-slots 4 \
+    --call-c 2 --bulk-k 4 --pause-ms 125 --bulk-bytes 131072 \
+    --rounds 4 --warm-ms 1500 --duration-s 14 --min-samples 100 \
+    "$@" > "$out/$stage.log"
+}
+run_six_streams calibration --calibration-only || exit 1
+python3.14 -I -B scripts/mesh-mixed-calibration.py \
+  --calibration "$out/calibration.outpath" --draft "$out/draft.json"
+```
+
+The draft uses only baseline samples and has no approval. Check each
+median, deviation and limit. Save the approved copy as `$out/reviewed.json`
+with `status` set to `reviewed`, a named `reviewed_by` and an ISO 8601
+`reviewed_at` timestamp with offset. Freeze its digest before running
+fresh pairs. A missed limit returns a nonzero status. Keep the log and
+generate the report even when that happens.
+
+```sh
+digest="$(shasum -a 256 "$out/reviewed.json" | cut -d' ' -f1)"
+status=0
+run_six_streams holdout --threshold-policy "$out/reviewed.json" || status=$?
+python3.14 -I -B scripts/mesh-mixed-report.py \
+  --calibration "$out/calibration.outpath" --holdout "$out/holdout.outpath" \
+  --policy "$out/reviewed.json" --expected-policy-sha256 "$digest" \
+  --report-json "$out/report.json" --sanitized-evidence "$out/trials.jsonl.gz" || exit 1
+test "$status" -eq 0
+```
+
+## Five streams before FIFO handoff
+
 **The five-slot partition missed 27 performance checks.** Eight misses
 concerned RPC p99 latency and 19 concerned useful bulk throughput. The
 [RPC isolation and mixed-load trials](github-issue-acceptance.md#peer-transport)
 verified the response bytes and observed concurrent RPC and bulk work in
 every mixed holdout run. These local results leave performance acceptance open.
 
-## Experiment design
+## Five-stream experiment design
 
 The comparison uses two transports, seven profiles, four counterbalanced
 repeats and two runtime settings. Each campaign includes 56 pairs, or 112

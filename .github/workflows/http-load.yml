@@ -28,6 +28,11 @@ on:
         description: In peer-fleet, run four alternating comparisons of the default and compact Quinn queues
         type: boolean
         default: false
+      peer_baseline:
+        description: In peer-revisions, compare against the original transport and this admission implementation
+        type: choice
+        options: [initial, partitioned]
+        default: initial
       generator_workers:
         description: HTTP/2 generator threads for the capacity suite, sharing one concurrency limit
         type: choice
@@ -92,11 +97,11 @@ jobs:
           ref: a2f0d530cf1a8f1ee0090abd8156ad8fc2108e57
           path: peer-before
           persist-credentials: false
-      - name: Check out the initial admission implementation
+      - name: Check out the selected admission implementation
         if: inputs.suite == 'peer-revisions'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: 2a40311b3a19e618478e17183bde8bcd6bc95543
+          ref: ${{ inputs.peer_baseline == 'partitioned' && 'a786da4146ffb380c093b9b2693cbfa4de35c9e9' || '2a40311b3a19e618478e17183bde8bcd6bc95543' }}
           path: peer-admission
           persist-credentials: false
       - name: Verify one host with 20,000 HTTP/3 peers
@@ -114,6 +119,7 @@ jobs:
           if [[ "$SUITE" == peer-revisions ]]; then
             python3 -IB scripts/peer_event_cost.py --revisions peer-before peer-admission \
               | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+            python3 -IB scripts/peer_cost_summary.py --revisions < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
             exit 0
           fi
           if [[ "$COMPARE_PEER_EVENTS" == true ]]; then

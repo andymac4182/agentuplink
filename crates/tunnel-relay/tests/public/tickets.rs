@@ -105,7 +105,11 @@ async fn crowd(scene: &Scene) -> Vec<Client> {
         .buffered(4)
         .collect()
         .await;
-    assert_eq!(scene.newcomer().await, StatusCode::SERVICE_UNAVAILABLE);
+    let home = scene.deployment.tenant("home");
+    let refused = home.at("app", Request::get("/")).await;
+    assert_eq!(refused.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(refused.headers["agent-uplink-error"], "busy");
+    assert_eq!(refused.headers["retry-after"], "1");
     crowd
 }
 
@@ -193,20 +197,37 @@ async fn a_ticket_that_is_not_the_machines_is_worth_nothing() {
     let changed = format!("{}{last}", &own[..own.len() - 1]);
     let cases = [&*of_another, &*changed, "", "x", &own[1..], &own.repeat(9)];
     for (index, bad) in cases.into_iter().enumerate() {
+        let started = Instant::now();
         let error = open(&scene, &app.key, None, Some(bad))
             .await
             .expect_err("a request without a valid ticket took a place");
         if !app::no_place_left(&error) {
             // Never include a ticket or response headers in a test failure.
-            let status = match error.get_ref().and_then(|e| e.downcast_ref()) {
+            let detail = match error.get_ref().and_then(|e| e.downcast_ref()) {
                 Some(tokio_tungstenite::tungstenite::Error::Http(response)) => {
-                    Some(response.status().as_u16())
+                    let headers = response.headers();
+                    let marker = ["agent-uplink-error", "x-t3-relay-error"]
+                        .into_iter()
+                        .find_map(|name| headers.get(name));
+                    let reason = match marker {
+                        Some(value) if value == "device_offline" => "offline",
+                        Some(_) => "other",
+                        None => "absent",
+                    };
+                    Some((
+                        response.status().as_u16(),
+                        reason,
+                        headers.contains_key("retry-after"),
+                    ))
                 }
                 _ => None,
             };
             panic!(
-                "expected busy for case {index}, got {:?}, HTTP {status:?}",
-                error.kind()
+                "expected busy for case {index}, got {:?}, HTTP (status, marker, retry) {detail:?}, proxied {}, connected {}, elapsed {:?}",
+                error.kind(),
+                scene.deployment.edge.is_some(),
+                scene.running.is_connected(),
+                started.elapsed()
             );
         }
     }

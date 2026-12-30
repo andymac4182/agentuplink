@@ -10,7 +10,10 @@ rollback on refusal and release when the last owner drops a charge.
 [source.py](source.py) pins the extracted source items from
 [mesh-http](../../../crates/mesh-http/src/lib.rs) by SHA-256. It checks the
 projection before verification. The only adaptations specialize the
-`SharedByteBudget` field and constructor to the fixture's `CheckedLimit`.
+`SharedByteBudget` field and both constructors to the fixture's `CheckedLimit`.
+The shared harness enters through `new`, which calls `from_arc`. A native
+test also checks that two independent streams keep the same limiter
+allocation and roll back a refusal against the shared counter.
 The reserve, error and drop paths retain their production source. Run
 `python3 -I -B formal/workspace/mesh-http/source.py --self-test` to check
 that changes to the source or projection are detected.

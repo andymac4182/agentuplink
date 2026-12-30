@@ -31,6 +31,13 @@ pub(super) const fn transition(state: LaneState, event: LaneEvent) -> Option<Lan
     }
 }
 
+/// Bound concurrent attempts by the semaphore capacity and the u32 count
+/// accepted by acquire_many. The configured stream cap stays a usize.
+#[inline]
+pub(super) fn turn_width(maximum: usize, semaphore_limit: usize) -> u32 {
+    u32::try_from(maximum.min(semaphore_limit)).unwrap_or(u32::MAX)
+}
+
 /// Check that two non-empty class caps partition a shared stream ceiling.
 #[inline]
 pub(super) const fn partition_fits(rpc: usize, bulk: usize, shared: usize) -> bool {

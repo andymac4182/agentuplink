@@ -11,13 +11,13 @@ use std::{
     fmt,
     hash::{BuildHasher, Hash, RandomState},
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
 };
 
 use arc_swap::ArcSwap;
-use mesh_http::{LimitExceeded, SharedByteBudget, SharedByteLimit};
+use mesh_http::{BodyBudget, BodyDirection, LimitExceeded, SharedByteBudget, SharedByteLimit};
 use thiserror::Error;
 use tokio::{
     sync::Notify,
@@ -207,7 +207,9 @@ struct Counter {
     high_water: AtomicUsize,
     limit_hits: AtomicUsize,
     maximum: usize,
-    changed: Notify,
+    // Most peers never block. Allocate the wait list only on contention,
+    // then retain it until this scope is dropped.
+    changed: OnceLock<Box<Notify>>,
 }
 
 impl Counter {
@@ -217,7 +219,7 @@ impl Counter {
             high_water: AtomicUsize::new(0),
             limit_hits: AtomicUsize::new(0),
             maximum,
-            changed: Notify::new(),
+            changed: OnceLock::new(),
         }
     }
 
@@ -272,7 +274,36 @@ impl Counter {
 
     fn release(&self, amount: usize) {
         self.used.fetch_sub(amount, Ordering::AcqRel);
-        self.changed.notify_waiters();
+        if let Some(changed) = self.changed.get() {
+            changed.notify_waiters();
+        }
+    }
+
+    async fn wait_for_capacity(
+        &self,
+        amount: usize,
+        resource: AdmissionResource,
+        scope: AdmissionScope,
+        deadline: Instant,
+    ) -> Result<(), AdmissionError> {
+        if Instant::now() >= deadline {
+            return Err(AdmissionError::Deadline { resource, scope });
+        }
+        // Take the broadcast generation before rechecking capacity. The
+        // zero-add is a synchronization point, not a charge: every write
+        // to used is an AcqRel RMW. An earlier release is reflected in
+        // this read. A later release acquires publication of the wait list
+        // and notifies us even if we have not yet polled the future.
+        let notice = self.changed.get_or_init(Box::default).notified();
+        let used = self.used.fetch_add(0, Ordering::AcqRel);
+        if next_used(used, amount, self.maximum).is_some() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = sleep_until(deadline) => Err(AdmissionError::Deadline { resource, scope }),
+            _ = notice => Ok(()),
+        }
     }
 
     fn usage(&self) -> ResourceUsage {
@@ -506,9 +537,6 @@ where
         }
 
         loop {
-            let notice = counter.changed.notified();
-            // release uses notify_waiters, so the creation of Notified
-            // captures the generation even before the first poll.
             match counter.reserve(amount, resource, AdmissionScope::Global) {
                 Ok(()) => {
                     if Instant::now() >= deadline {
@@ -522,22 +550,9 @@ where
                     });
                 }
                 Err(AdmissionError::BudgetExceeded { .. }) => {
-                    if Instant::now() >= deadline {
-                        return Err(AdmissionError::Deadline {
-                            resource,
-                            scope: AdmissionScope::Global,
-                        });
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = sleep_until(deadline) => {
-                            return Err(AdmissionError::Deadline {
-                                resource,
-                                scope: AdmissionScope::Global,
-                            });
-                        }
-                        _ = notice => {}
-                    }
+                    counter
+                        .wait_for_capacity(amount, resource, AdmissionScope::Global, deadline)
+                        .await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -630,7 +645,7 @@ impl AdmissionBudget {
     ) -> Result<AdmissionReservation, AdmissionError> {
         self.scope.reserve_pair(resource, amount)?;
         Ok(AdmissionReservation {
-            budget: self.clone(),
+            budget: Some(self.clone()),
             resource,
             amount,
         })
@@ -663,7 +678,7 @@ impl AdmissionBudget {
         // charge without decrementing it between handshake and binding.
         reservation.global = None;
         Ok(AdmissionReservation {
-            budget: self.clone(),
+            budget: Some(self.clone()),
             resource: reservation.resource,
             amount: reservation.amount,
         })
@@ -693,11 +708,6 @@ impl AdmissionBudget {
         }
 
         loop {
-            // Both generations must be captured before trying either
-            // counter. Only a refused request needs to join a wait list.
-            let peer_notice = self.scope.peer.counter(resource).changed.notified();
-            let global_notice = self.scope.global.counter(resource).changed.notified();
-
             match self.try_reserve(resource, amount) {
                 Ok(reservation) => {
                     if Instant::now() >= deadline {
@@ -707,17 +717,13 @@ impl AdmissionBudget {
                     return Ok(reservation);
                 }
                 Err(AdmissionError::BudgetExceeded { scope, .. }) => {
-                    if Instant::now() >= deadline {
-                        return Err(AdmissionError::Deadline { resource, scope });
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = sleep_until(deadline) => {
-                            return Err(AdmissionError::Deadline { resource, scope });
-                        }
-                        _ = peer_notice, if scope == AdmissionScope::Peer => {}
-                        _ = global_notice, if scope == AdmissionScope::Global => {}
-                    }
+                    let counter = match scope {
+                        AdmissionScope::Peer => self.scope.peer.counter(resource),
+                        AdmissionScope::Global => self.scope.global.counter(resource),
+                    };
+                    counter
+                        .wait_for_capacity(amount, resource, scope, deadline)
+                        .await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -762,7 +768,8 @@ impl SharedByteLimit for PeerScope {
 /// capacity exactly once.
 #[must_use]
 pub struct AdmissionReservation {
-    budget: AdmissionBudget,
+    // Only empty during transfer into the two non-cloneable directions.
+    budget: Option<AdmissionBudget>,
     resource: AdmissionResource,
     amount: usize,
 }
@@ -817,11 +824,11 @@ impl AdmissionReservation {
     /// sub-resources so a stream cannot drift to a different peer budget.
     #[must_use]
     pub const fn budget(&self) -> &AdmissionBudget {
-        &self.budget
+        self.budget.as_ref().expect("live admission reservation")
     }
 
     pub(crate) fn shared_byte_budget(&self) -> SharedByteBudget {
-        self.budget.shared_byte_budget()
+        self.budget().shared_byte_budget()
     }
 
     /// Resource represented by this reservation.
@@ -849,7 +856,71 @@ impl fmt::Debug for AdmissionReservation {
 
 impl Drop for AdmissionReservation {
     fn drop(&mut self) {
-        self.budget.scope.release_pair(self.resource, self.amount);
+        if let Some(budget) = &self.budget {
+            budget.scope.release_pair(self.resource, self.amount);
+        }
+    }
+}
+
+/// Only the second body direction to finish returns the active stream
+/// charge. Retained body bytes have their own independent charge.
+#[must_use]
+pub(crate) struct StreamDirection {
+    body: BodyDirection,
+    stream: Option<AdmissionBudget>,
+}
+
+impl StreamDirection {
+    pub(crate) fn pair(
+        connection: Arc<AtomicUsize>,
+        max_stream: usize,
+        max_connection: usize,
+        max_chunk: usize,
+        mut admission: Option<AdmissionReservation>,
+    ) -> (Self, Self) {
+        if let Some(reservation) = &admission {
+            assert_eq!(reservation.resource, AdmissionResource::ActiveStreams);
+            assert_eq!(reservation.amount, 1);
+        }
+        let (send, recv) = BodyDirection::pair_with_shared_bytes(
+            connection,
+            max_stream,
+            max_connection,
+            max_chunk,
+            admission
+                .as_ref()
+                .map(AdmissionReservation::shared_byte_budget),
+        );
+        // Complete all fallible work before taking over the charge. Only
+        // these two directions can consume this body's shared finish flag.
+        let first = admission.as_ref().map(|r| r.budget().clone());
+        let second = admission.as_mut().and_then(|r| r.budget.take());
+        (
+            Self {
+                body: send,
+                stream: first,
+            },
+            Self {
+                body: recv,
+                stream: second,
+            },
+        )
+    }
+
+    pub(crate) fn budget(&self) -> &Arc<BodyBudget> {
+        self.body.budget()
+    }
+
+    pub(crate) fn finish(self) -> bool {
+        if !self.body.finish() {
+            return false;
+        }
+        if let Some(stream) = self.stream {
+            stream
+                .scope
+                .release_pair(AdmissionResource::ActiveStreams, 1);
+        }
+        true
     }
 }
 

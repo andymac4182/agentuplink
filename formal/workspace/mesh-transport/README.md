@@ -52,8 +52,13 @@ bulk saturation leaves the configured RPC capacity available. These are
 capacity properties. Demonstrating progress under load requires the
 HTTP/2 and HTTP/3 mixed-load runs.
 
-The suite contains 14 named Lean theorems and seven Kani harnesses with
-20 cover sites. [suite.toml](suite.toml) lists the individual checks.
+Lean and Kani also check that the number of simultaneous admission
+attempts fits the class, semaphore and 32-bit acquisition limits. At
+least two attempts fit when both capacities allow them. The [Rust
+tests](../../../crates/mesh-transport/src/isolation/tests.rs) exercise
+FIFO handoff, cancellation, deadlines and simultaneous probes. Solver
+checks cover the arithmetic only. [suite.toml](suite.toml) lists each
+property and required cover count.
 
 ## HTTP/2 sender window
 

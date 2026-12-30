@@ -1,10 +1,10 @@
 //! Peer stream admission, and aggregate QUIC credit with the `quic` feature.
 
-use mesh_http::{BodyBudget, BodyDirection};
+use mesh_http::BodyBudget;
 use std::sync::{Arc, atomic::AtomicUsize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::admission::{AdmissionReservation, AdmissionResource};
+use crate::admission::{AdmissionReservation, StreamDirection};
 
 /// The default maximum body bytes counted for one request direction.
 pub const DEFAULT_PEER_STREAM_BODY_BYTES: usize = 256 * 1024;
@@ -182,9 +182,8 @@ where
 /// Each half keeps its byte budget. Retaining a received body chunk keeps
 /// only byte credit, so a stalled consumer cannot hold a stream place.
 pub struct StreamLease {
-    direction: Option<BodyDirection>,
+    direction: Option<StreamDirection>,
     permits: Arc<Semaphore>,
-    admission: Option<Arc<AdmissionReservation>>,
 }
 
 impl StreamLease {
@@ -227,15 +226,13 @@ impl StreamLease {
         max_chunk: usize,
         admission: AdmissionReservation,
     ) -> (Self, Self) {
-        assert_eq!(admission.resource(), AdmissionResource::ActiveStreams);
-        assert_eq!(admission.amount(), 1);
         Self::pair_with_budget(
             permit,
             connection,
             max_stream,
             max_connection,
             max_chunk,
-            Some(Arc::new(admission)),
+            Some(admission),
         )
     }
 
@@ -245,32 +242,23 @@ impl StreamLease {
         max_stream: usize,
         max_connection: usize,
         max_chunk: usize,
-        admission: Option<Arc<AdmissionReservation>>,
+        admission: Option<AdmissionReservation>,
     ) -> (Self, Self) {
         assert_eq!(permit.num_permits(), 1);
-        let (send, recv) = BodyDirection::pair_with_shared_bytes(
-            connection,
-            max_stream,
-            max_connection,
-            max_chunk,
-            admission
-                .as_deref()
-                .map(AdmissionReservation::shared_byte_budget),
-        );
         let permits = permit.semaphore().clone();
         let other = permits.clone();
+        let (send, recv) =
+            StreamDirection::pair(connection, max_stream, max_connection, max_chunk, admission);
         // Prepare both owners first. Only infallible moves follow the transfer.
         permit.forget();
         (
             Self {
                 direction: Some(send),
                 permits,
-                admission: admission.clone(),
             },
             Self {
                 direction: Some(recv),
                 permits: other,
-                admission,
             },
         )
     }
@@ -278,8 +266,7 @@ impl StreamLease {
     /// Finish this stream direction and return its slot once both directions
     /// have ended. Retained body charges remain independent of the slot.
     pub(crate) fn finish(&mut self) {
-        self.admission.take();
-        if self.direction.take().is_some_and(BodyDirection::finish) {
+        if self.direction.take().is_some_and(StreamDirection::finish) {
             self.permits.add_permits(1);
         }
     }
@@ -306,6 +293,9 @@ impl Drop for StreamLease {
 #[cfg(test)]
 mod lease_tests {
     use super::*;
+    use crate::admission::{
+        AdmissionBudget, AdmissionBudgetDirectory, AdmissionLimits, AdmissionResource,
+    };
     use std::sync::atomic::Ordering;
 
     fn pair(places: &Arc<Semaphore>, bytes: &Arc<AtomicUsize>) -> (StreamLease, StreamLease) {
@@ -453,47 +443,189 @@ mod lease_tests {
     }
 
     #[test]
-    fn peer_stream_capacity_returns_before_retained_peer_bytes() {
-        use crate::admission::{AdmissionBudgetDirectory, AdmissionLimits, AdmissionResource};
+    #[ignore = "release-mode stream pairing with 20,000 live peer scopes"]
+    fn measure_admitted_stream_pairs() {
+        const COUNT: usize = 20_000;
+        const ROUNDS: usize = 10;
+        let limits = AdmissionLimits::new(1, 1, 1, 1024);
+        let directory = AdmissionBudgetDirectory::new(limits, limits, COUNT).unwrap();
+        let peers: Vec<_> = (0..COUNT)
+            .map(|n| {
+                (
+                    directory.budget_for(n).unwrap(),
+                    Arc::new(Semaphore::new(1)),
+                    Arc::new(AtomicUsize::new(0)),
+                )
+            })
+            .collect();
+        for with_body in [false, true] {
+            let start = std::time::Instant::now();
+            for _ in 0..ROUNDS {
+                for (budget, places, bytes) in &peers {
+                    let reservation = budget
+                        .try_reserve(AdmissionResource::ActiveStreams, 1)
+                        .unwrap();
+                    let (send, recv) = StreamLease::pair_with_admission(
+                        places.clone().try_acquire_owned().unwrap(),
+                        bytes.clone(),
+                        1024,
+                        1024,
+                        1024,
+                        reservation,
+                    );
+                    if with_body {
+                        let body = recv
+                            .receive(bytes::Bytes::from_static(&[0x5a; 1024]))
+                            .unwrap();
+                        drop(std::hint::black_box(body));
+                    }
+                    drop(std::hint::black_box((send, recv)));
+                }
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(directory.global_usage().active_streams.used, 0);
+            assert_eq!(directory.global_usage().charged_bytes.used, 0);
+            assert!(
+                peers
+                    .iter()
+                    .all(|(_, places, bytes)| places.available_permits() == 1
+                        && bytes.load(Ordering::Acquire) == 0)
+            );
+            eprintln!(
+                "peers={COUNT} admitted_pairs={} payload_bytes={} pair_us={} lease_bytes={}",
+                COUNT * ROUNDS,
+                usize::from(with_body) * 1024,
+                elapsed.as_micros(),
+                std::mem::size_of::<StreamLease>(),
+            );
+        }
+    }
 
-        let directory = AdmissionBudgetDirectory::new(
-            AdmissionLimits::new(1, 1, 2, 8),
-            AdmissionLimits::new(2, 2, 4, 16),
-            2,
-        )
-        .unwrap();
-        let budget = directory.budget_for("peer-a".to_owned()).unwrap();
-        let places = Arc::new(Semaphore::new(1));
+    fn admitted(places: &Arc<Semaphore>, budget: &AdmissionBudget) -> (StreamLease, StreamLease) {
         let stream = budget
             .try_reserve(AdmissionResource::ActiveStreams, 1)
             .unwrap();
-        let (mut send, mut recv) = StreamLease::pair_with_admission(
+        StreamLease::pair_with_admission(
             places.clone().try_acquire_owned().unwrap(),
             Arc::default(),
             8,
             8,
             8,
             stream,
-        );
-        let chunk = recv.receive(bytes::Bytes::from_static(b"held")).unwrap();
-        let retained = chunk.clone();
-        drop(chunk);
-        send.finish();
-        assert_eq!(budget.usage().peer.active_streams.used, 1);
-        recv.finish();
+        )
+    }
+
+    #[test]
+    fn peer_stream_capacity_returns_before_retained_peer_bytes() {
+        for send_first in [true, false] {
+            let limits = AdmissionLimits::new(1, 1, 2, 8);
+            let directory = AdmissionBudgetDirectory::new(limits, limits, 1).unwrap();
+            let budget = directory.budget_for("peer-a").unwrap();
+            let places = Arc::new(Semaphore::new(1));
+            let (send, recv) = admitted(&places, &budget);
+            let chunk = recv.receive(bytes::Bytes::from_static(b"held")).unwrap();
+            let retained = chunk.clone();
+            drop(chunk);
+            let (mut first, mut last) = if send_first {
+                (send, recv)
+            } else {
+                (recv, send)
+            };
+            first.finish();
+            assert_eq!(budget.usage().peer.active_streams.used, 1);
+            assert_eq!(budget.usage().global.active_streams.used, 1);
+            assert_eq!(places.available_permits(), 0);
+            last.finish();
+            assert_eq!(places.available_permits(), 1);
+            assert_eq!(budget.usage().peer.active_streams.used, 0);
+            assert_eq!(budget.usage().global.active_streams.used, 0);
+            assert_eq!(budget.usage().peer.charged_bytes.used, 4);
+            assert_eq!(budget.usage().global.charged_bytes.used, 4);
+            let replacement = admitted(&places, &budget);
+            first.finish();
+            last.finish();
+            drop((first, last));
+            assert_eq!(places.available_permits(), 0);
+            assert_eq!(budget.usage().peer.active_streams.used, 1);
+            assert_eq!(budget.usage().global.active_streams.used, 1);
+            assert!(
+                replacement
+                    .1
+                    .receive(bytes::Bytes::from_static(b"12345"))
+                    .is_err()
+            );
+            drop(replacement);
+            assert_eq!(places.available_permits(), 1);
+            if send_first {
+                drop(retained);
+                assert_eq!(budget.usage().peer.charged_bytes.used, 0);
+                drop(budget);
+            } else {
+                drop(budget);
+                assert_eq!(directory.live_peer_count(), 1);
+                drop(retained);
+            }
+            assert_eq!(directory.global_usage().charged_bytes.used, 0);
+            assert_eq!(directory.live_peer_count(), 0);
+        }
+    }
+
+    #[test]
+    fn simultaneous_admitted_drops_release_both_scopes_once() {
+        let limits = AdmissionLimits::new(1, 1, 1, 8);
+        let directory = AdmissionBudgetDirectory::new(limits, limits, 1).unwrap();
+        let budget = directory.budget_for("peer").unwrap();
+        let places = Arc::new(Semaphore::new(1));
+        let (send, recv) = admitted(&places, &budget);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                barrier.wait();
+                drop(send);
+            });
+            barrier.wait();
+            drop(recv);
+        });
         assert_eq!(places.available_permits(), 1);
         assert_eq!(budget.usage().peer.active_streams.used, 0);
         assert_eq!(budget.usage().global.active_streams.used, 0);
-        assert_eq!(budget.usage().peer.charged_bytes.used, 4);
-        assert_eq!(budget.usage().global.charged_bytes.used, 4);
-        let next_stream = budget
-            .try_reserve(AdmissionResource::ActiveStreams, 1)
-            .unwrap();
-        drop(next_stream);
+    }
 
-        drop(retained);
-        assert_eq!(budget.usage().peer.charged_bytes.used, 0);
-        assert_eq!(budget.usage().global.charged_bytes.used, 0);
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn invalid_admission_and_handler_unwind_restore_local_and_shared_capacity() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let limits = AdmissionLimits::new(1, 2, 1, 8);
+        let directory = AdmissionBudgetDirectory::new(limits, limits, 1).unwrap();
+        let budget = directory.budget_for("peer").unwrap();
+        let places = Arc::new(Semaphore::new(2));
+        for (resource, amount, local) in [
+            (AdmissionResource::ActiveStreams, 1, 2),
+            (AdmissionResource::ActiveStreams, 2, 1),
+            (AdmissionResource::ChargedBytes, 1, 1),
+        ] {
+            let permit = places.clone().try_acquire_many_owned(local).unwrap();
+            let charge = budget.try_reserve(resource, amount).unwrap();
+            let invalid = catch_unwind(AssertUnwindSafe(|| {
+                StreamLease::pair_with_admission(permit, Arc::default(), 8, 8, 8, charge)
+            }));
+            assert!(invalid.is_err());
+            assert_eq!(places.available_permits(), 2);
+            for usage in [budget.usage().peer, budget.usage().global] {
+                assert_eq!(usage.active_streams.used, 0);
+                assert_eq!(usage.charged_bytes.used, 0);
+            }
+        }
+        let (send, recv) = admitted(&places, &budget);
+        let cancelled = catch_unwind(AssertUnwindSafe(move || {
+            let _live = recv;
+            drop(send);
+            panic!("handler cancelled");
+        }));
+        assert!(cancelled.is_err());
+        assert_eq!(places.available_permits(), 2);
+        assert_eq!(budget.usage().peer.active_streams.used, 0);
+        assert_eq!(budget.usage().global.active_streams.used, 0);
     }
 
     #[test]

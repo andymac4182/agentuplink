@@ -44,6 +44,58 @@ fn limits_reject_empty_or_overcommitted_class_partitions() {
 }
 
 #[test]
+fn simultaneous_immediate_probes_do_not_report_a_full_class() {
+    let (budget, isolation) = isolated(5, 1, 3, 2);
+    for class in [WorkClass::Rpc, WorkClass::Bulk] {
+        let lane = isolation.lane(class);
+        // Stop one immediate probe between taking its turn and updating held.
+        let _probe = lane.turn.try_acquire().expect("first probe can enter");
+        let slot = isolation
+            .try_reserve(class)
+            .expect("an unused slot is available to another caller");
+        assert_eq!(slot.class(), class);
+        assert_eq!(budget.usage().peer.queued_work.used, 0);
+        assert_eq!(budget.usage().global.active_streams.used, 1);
+        drop(slot);
+    }
+    assert_eq!(isolation.usage().rpc.saturation_count, 0);
+    assert_eq!(isolation.usage().bulk.saturation_count, 0);
+    assert_eq!(budget.usage().global.active_streams.used, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_registered_waiter_gets_the_next_slot_on_a_multislot_lane() {
+    let (budget, isolation) = isolated(4, 1, 3, 1);
+    let mut holders: Vec<_> = (0..3)
+        .map(|_| {
+            isolation
+                .try_reserve(WorkClass::Rpc)
+                .expect("fill the lane")
+        })
+        .collect();
+    let waiting = isolation.clone();
+    let waiter = tokio::spawn(async move {
+        waiting
+            .reserve_until(WorkClass::Rpc, Instant::now() + Duration::from_secs(5))
+            .await
+    });
+    wait_for_class_queue(&isolation, WorkClass::Rpc, 1).await;
+    drop(holders.pop());
+    assert!(matches!(
+        isolation.try_reserve(WorkClass::Rpc),
+        Err(IsolationError::ClassSaturated { maximum: 3, .. })
+    ));
+    let slot = waiter
+        .await
+        .expect("waiter joins")
+        .expect("oldest waiter receives the slot");
+    assert_eq!(budget.usage().peer.queued_work.used, 0);
+    assert_eq!(isolation.usage().rpc.active, 3);
+    drop((holders, slot));
+    assert_eq!(budget.usage().global.active_streams.used, 0);
+}
+
+#[test]
 fn fair_handoff_keeps_valid_machine_word_class_limits() {
     let budget = admission(usize::MAX, 2);
     let isolation = IsolationBudget::new(budget.clone(), IsolationLimits::new(usize::MAX - 1, 1))

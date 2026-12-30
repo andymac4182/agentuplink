@@ -171,14 +171,14 @@ cancellation or timeout. Hold the returned reservation until the stream
 finishes. When transferring ownership with `into_parts`, retain both the
 ordinary stream reservation and the class permit for that lifetime.
 
-Each class hands out newly available slots in FIFO order among registered
-waiters. A new caller must take the same turn before it can claim capacity.
-Cancelling the first waiter or reaching its deadline passes the turn to
-the next one. The one-permit semaphore orders these attempts. The separate
-class counter enforces the configured capacity, including limits larger
-than the semaphore's own permit range. This ordering covers class admission
-only. Network delivery and the peer and global limits still affect when a
-stream finishes.
+Immediate callers can check separate slots concurrently. Each takes one
+semaphore permit while it tries to increment the active stream count.
+A waiting caller requests all permits in FIFO order, so a new caller cannot
+take a released slot ahead of it. Cancellation or timeout passes the turn
+to the next waiter. A separate counter enforces the configured stream cap,
+including limits larger than the semaphore can represent. This ordering
+covers admission to the class. Network delivery and the peer and global
+limits still affect when a stream finishes.
 
 `usage()` exposes two fixed sets of counters for saturation, refusals,
 deadlines, cancellation and queue delay. No route or payload determines

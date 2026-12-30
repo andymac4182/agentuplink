@@ -1,4 +1,5 @@
 import io
+import json
 import runpy
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -97,10 +98,73 @@ class PeerCostTests(unittest.TestCase):
                 compare(self.rows[:-1] + [dict(self.rows[-1], **override)])
 
 
+class RevisionCostTests(unittest.TestCase):
+    def setUp(self):
+        archive = Path(__file__).resolve().parents[1] / "docs/benchmarks/peer-revisions-20261230.jsonl"
+        self.rows = [json.loads(line) for line in archive.read_text().splitlines()]
+
+    def test_changes_pair_within_each_order_before_taking_medians(self):
+        output = io.StringIO()
+        with redirect_stdout(output):
+            summary["report_revisions"](self.rows)
+        lines = output.getvalue().splitlines()
+        self.assertIn("setup_seconds,14.236,39.552,14.430,+1.18%,-63.44%", lines)
+        self.assertIn("cpu_us_per_operation,107.234,112.068,110.572,+3.35%,-1.10%", lines)
+
+    def test_missing_failure_and_mixed_builds_produce_no_summary(self):
+        for rows in (self.rows[:-1], self.rows[:4] + [None] + self.rows[5:],
+                     self.rows[3:6] + self.rows[:3] + self.rows[6:]):
+            with self.assertRaises(ValueError), redirect_stdout(io.StringIO()):
+                summary["report_revisions"](rows)
+        last = self.rows[-1]
+        for field, bad in (
+            ("sha256", "0" * 64), ("position", 2), ("incomplete", True), ("passed", False),
+            ("unique_links", 19_999), ("errors", 1), ("issued", last["issued"] + 1),
+            ("answered_after_window", last["answered_after_window"] + 1),
+            ("completed_per_second", last["completed_per_second"][:-1]),
+            ("idle_samples", 1), ("active_rss_kib_per_pair", 1), ("setup_seconds", float("nan")),
+            ("latency_us", dict(last["latency_us"], p99=0)),
+        ):
+            output = io.StringIO()
+            with self.subTest(field=field), redirect_stdout(output), self.assertRaises(ValueError):
+                summary["report_revisions"](self.rows[:-1] + [dict(last, **{field: bad})])
+            self.assertEqual(output.getvalue(), "")
+
+
 events = runpy.run_path(str(Path(__file__).with_name('peer_event_cost.py')))
 
 
 class PeerEventCostTests(unittest.TestCase):
+    def test_incomplete_setup_keeps_its_position_and_fails_after_all_windows(self):
+        import subprocess
+        from unittest.mock import patch
+
+        versions = {Path(s): s for s in ("original", "admission", "candidate")}
+        ordered = list(events["revision_schedule"](versions))
+        log = ("cost idle links=20000 setup_s=10.5\n"
+               "peer issued=720000 unsent=0 errors=0 answered_after_window=0 unique_links=20000 "
+               "slowest_second=12000 scheduled_to_response_us p50=1 p95=2 p99=3 max=4\n"
+               "peer completed_per_second=" + json.dumps([12000] * 60))
+        good = subprocess.CompletedProcess([], 0, json.dumps(dict(
+            links=20000, seconds=60, operations=720000, passed=True)), log)
+        samples = [good] * len(ordered)
+        samples[1] = subprocess.CompletedProcess(
+            [], 1, "", "peer setup ready=15000 target=20000 elapsed_s=29.784\nError: Timeout\n")
+        output, errors = io.StringIO(), io.StringIO()
+        with patch.object(subprocess, "run", side_effect=samples), \
+                redirect_stdout(output), redirect_stderr(errors), \
+                self.assertRaisesRegex(SystemExit, "capacity window failed"):
+            events["run_schedule"](ordered, versions)
+        rows = list(map(json.loads, output.getvalue().splitlines()))
+        self.assertEqual(len(rows), 18)
+        self.assertEqual([r["revision"] for r in rows], [t["revision"] for _, t in ordered])
+        self.assertEqual(sum(r["passed"] for r in rows), 17)
+        self.assertEqual(rows[1], dict(ordered[1][1], passed=False, incomplete=True,
+                                       sampler_exit=1, last_reported_ready=15000,
+                                       binary="admission", sha256="admission"))
+        self.assertEqual(rows[2]["setup_seconds"], 10.5)
+        self.assertIn("Error: Timeout", errors.getvalue())
+
     def test_revisions_run_in_all_six_orders_and_layout_pairs_still_alternate(self):
         import itertools
         binaries = {"original": "a", "admission": "b", "candidate": "c"}

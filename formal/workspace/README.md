@@ -40,13 +40,17 @@ other obligations and retain integration tests for scheduling, network I/O,
 persistence, and external APIs. [The task tracker](../../docs/tasks.md#crate-factoring)
 records the rollout.
 
-## Local verification at `b66d04dd2`
+## Local verification at `9de677e24`
 
-The [per-crate counts](../../docs/evidence/mesh/workspace-proofs-b66d04dd2.json)
+The [per-crate counts](../../docs/evidence/mesh/workspace-proofs-9de677e24.json)
 match all 53 ordinary suite manifests. The full local macOS arm64 run checked
 291 named Lean theorems, verified 140 Kani harnesses and reached 511 cover
 sites. It used `--require-all --timeout-multiplier 10`. The time multiplier
 changes wall-clock limits only.
+
+The [earlier run](../../docs/evidence/mesh/workspace-proofs-b66d04dd2.json)
+recorded the same counts. This run includes the updated HTTP constructor
+and its production source check.
 
 The 54th crate, `tunnel-catalog`, uses the separate verification procedure.
 Its Rust sources and catalog proof directory matched the inputs to the
