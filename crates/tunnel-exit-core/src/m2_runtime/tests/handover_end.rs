@@ -447,7 +447,7 @@ async fn a_loss_during_an_abort_can_recover() {
                     .await
                     .expect("the loss is recorded");
             }
-            let mut both = [active.connection_id.clone(), candidate.connection_id];
+            let mut both = [active.connection_id.clone(), candidate.connection_id.clone()];
             both.sort();
             agree_on_closures(&mut actor, &mut control, &active, &both).await;
         }
