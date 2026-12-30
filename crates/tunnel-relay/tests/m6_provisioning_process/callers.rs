@@ -594,7 +594,10 @@ async fn delegated_http_service_upgrade_and_explicit_oidc_have_no_fallback() {
         toml::Value::try_from(["discovery"]).unwrap(),
     );
     config.insert("oidc_issuer".into(), ISSUER.into());
-    config.insert("oidc_audience".into(), AUDIENCE.into());
+    config.insert(
+        "oidc_audience".into(),
+        toml::Value::try_from([AUDIENCE]).unwrap(),
+    );
     config.insert(
         "oidc_jwks_path".into(),
         f.work.join("oidc-jwks.json").to_str().unwrap().into(),
