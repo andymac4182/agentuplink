@@ -298,6 +298,75 @@ impl Net {
 }
 
 #[tokio::test(start_paused = true)]
+async fn prepared_admission_cannot_hide_an_exhausted_local_pool() {
+    // Both budgets are full. Preparing a dial must still let the caller
+    // distinguish local capacity from a remote handshake timeout. A delayed
+    // external reservation must not start a second local grace interval.
+    for delay in [DIAL, Duration::from_millis(200)] {
+        let mut limits = limits();
+        limits.max_links = 1;
+        let grace = limits.permit_grace;
+        let net = Net::new(limits);
+        let held = Arc::clone(&net.permits).try_acquire_owned().unwrap();
+        let start = Instant::now();
+        let request = Request {
+            key: key(81, "peer-a"),
+            any_link: false,
+            admission: Fake::default(),
+            deadline: start + DIAL,
+        };
+        let result = net
+            .pool
+            .checkout_prepared(
+                request,
+                |_| async {
+                    tokio::time::sleep(delay).await;
+                    Ok::<_, PoolError>(())
+                },
+                |dial, ()| net.dial(dial, Plan::Connect),
+            )
+            .await;
+        assert!(matches!(result, Err(PoolError::Capacity)));
+        assert_eq!(start.elapsed(), grace);
+        assert_eq!(net.dials.load(Ordering::Relaxed), 0);
+        drop(held);
+        net.pool.shutdown().await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn prepared_admission_can_outlast_grace_after_local_capacity_returns() {
+    let mut limits = limits();
+    limits.max_links = 1;
+    let grace = limits.permit_grace;
+    let net = Net::new(limits);
+    let held = Arc::clone(&net.permits).try_acquire_owned().unwrap();
+    let request = Request {
+        key: key(81, "peer-a"),
+        any_link: false,
+        admission: Fake::default(),
+        deadline: Instant::now() + DIAL,
+    };
+    let checkout = net
+        .pool
+        .checkout_prepared(
+            request,
+            |_| async {
+                tokio::time::sleep(grace / 2).await;
+                drop(held);
+                tokio::time::sleep(grace).await;
+                assert_eq!(net.permits.available_permits(), 1);
+                Ok::<_, PoolError>(())
+            },
+            |dial, ()| net.dial(dial, Plan::Connect),
+        )
+        .await
+        .unwrap();
+    drop(checkout);
+    net.pool.shutdown().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
 async fn prepared_admission_runs_before_waiting_for_the_pool_link_permit() {
     let mut pool_limits = limits();
     pool_limits.max_links = 1;
