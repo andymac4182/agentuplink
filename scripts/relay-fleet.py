@@ -8,26 +8,35 @@ Build first:
   cargo build --release --locked -p tunnel-relay
   cargo build --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
 
+Use Python 3.9+ linked with TLS 1.3 for the Redis fixture. For a local WebSocket
+or MASQUE trial use --private to omit the public listener and provider discovery.
+To check 60 full seconds and allow five seconds on each side, add:
+
+  --calls 12500x256/256 --call-seconds 70 --trim-seconds 5 --target-rps 10000
+
 T3's connectors look up the fleet's names, so the computer has to know them:
 
   echo '127.0.0.1 home.fleet.test relay.fleet.test' >> /etc/hosts
 
-To count what Redis saves, and to give the disk a speed:
+On Linux, to count what Redis saves, and to give the disk a speed:
 
   cc -shared -fPIC -O2 -o /tmp/count-saves.so scripts/count-saves.c
   scripts/relay-fleet.py --saves /tmp/count-saves.so --save-ms 3 ...
 
 Each step prints one line of JSON. docs/relay-capacity.md says what they mean.
+On macOS relay_peak_mib, relay_waited and stolen_cores are unavailable (null).
 """
 
 import argparse
 import asyncio
 import contextlib
 import datetime
+import http.client
 import json
 import os
 from pathlib import Path
 import resource
+import runpy
 import shutil
 import signal
 import socket
@@ -35,11 +44,13 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
 KINDS = ("ws", "h2", "h3", "t3")
 TICK = os.sysconf("SC_CLK_TCK")
+DARWIN = runpy.run_path(str(Path(__file__).with_name("relay_fleet_darwin.py"))) if sys.platform == "darwin" else None
 # glibc's own threshold grows, and then the large and mostly unused receive
 # buffer of each HTTP/3 exit would be filled with zeros. One exit alone would
 # not notice, and the relay has one such buffer for all.
@@ -55,7 +66,15 @@ def arguments():
     parser.add_argument("--per-process", type=int, default=2500, help="exits in one process")
     parser.add_argument("--idle", type=int, default=20, help="seconds to measure without calls")
     parser.add_argument("--calls", default="", help="calls like 1000x256/256 as rate x up/down, comma separated")
-    parser.add_argument("--call-seconds", type=int, default=20)
+    parser.add_argument("--call-seconds", type=int, default=20,
+                        help="total offered seconds, including warmup and tail")
+    parser.add_argument("--target-rps", type=int, help="require this many verified calls in each measured second")
+    parser.add_argument("--trim-seconds", type=int, default=0,
+                        help="with --target-rps, drop this many offered seconds from each end")
+    parser.add_argument("--prime-rps", type=int, default=0,
+                        help="before measuring, cycle through every exit to open lazy data carriers at this rate")
+    parser.add_argument("--spread", choices=["both", "many", "few"],
+                        help="call every exit, just a few, or both in turn")
     parser.add_argument("--few", type=int, default=2, help="busy exits of each kind in the second round of calls")
     parser.add_argument("--callers", type=int, default=256)
     parser.add_argument("--restart", choices=["none", "kill", "stop"], default="none")
@@ -73,9 +92,16 @@ def arguments():
                         help="calls per second to --few exits of each kind while a fault lasts")
     parser.add_argument("--redis-ms", type=float, default=0,
                         help="put Redis this many milliseconds away, there and back, for the relay alone")
+    parser.add_argument("--relay-workers", type=int, help="Tokio workers for the relay only")
+    parser.add_argument("--exit-workers", type=int, help="Tokio workers per exit process")
     parser.add_argument("--relay-cores", type=int, default=0, help="let the relay have this many cores only")
     parser.add_argument("--revoke-with", type=Path, help="another release's tunnel-relay to revoke with")
     parser.add_argument("--settings", default="", help="lines for the top of the relay's configuration")
+    parser.add_argument("--private", action="store_true", help="skip the public listener and provider discovery")
+    parser.add_argument("--embedded", action="store_true",
+                        help="use an in-process response at each exit instead of the TCP origin (needs --private)")
+    parser.add_argument("--loopback-ports", action="store_true",
+                        help="bind device source ports explicitly (private WebSocket exits only)")
     parser.add_argument("--device-host", default="", help="another name of this computer at which exits reach the relay")
     parser.add_argument("--relay", type=Path, default=ROOT / "target/release/tunnel-relay")
     parser.add_argument("--program", type=Path, default=ROOT / "target/release/examples/relay_fleet")
@@ -83,11 +109,55 @@ def arguments():
     parser.add_argument("--save-ms", type=float, default=0, help="with --saves: what a save takes at least")
     parser.add_argument("--out", type=Path, help="also write the lines here")
     parser.add_argument("--log", type=Path, help="keep what the programs print here")
-    return parser.parse_args()
+    options = parser.parse_args()
+    if options.private and options.t3:
+        parser.error("--private cannot be used with T3 exits")
+    if options.embedded and not options.private:
+        parser.error("--embedded needs --private")
+    if options.loopback_ports and (
+            not options.private or options.ws <= 0 or options.h2 or options.h3 or options.device_host):
+        parser.error("--loopback-ports requires a private WebSocket-only fleet on loopback")
+    if options.prime_rps < 0 or (options.prime_rps and options.target_rps is None):
+        parser.error("--prime-rps needs a positive rate and --target-rps")
+    if options.spread is None:
+        options.spread = "many" if options.target_rps is not None else "both"
+    if options.target_rps is not None:
+        if options.target_rps <= 0 or options.trim_seconds < 0 or 2 * options.trim_seconds >= options.call_seconds:
+            parser.error("need a positive --target-rps and at least one full second after trimming")
+        if options.spread != "many" or not any(options.calls.split(",")):
+            parser.error("--target-rps needs --calls spread over all exits")
+        sizes = [getattr(options, kind) for kind in KINDS]
+        if not any(sizes) or min(sizes) < 0:
+            parser.error("--target-rps needs a nonempty fleet")
+        if float(options.steps.split(",")[-1]) != 1:
+            parser.error("--target-rps needs a final step with the entire fleet")
+    elif options.trim_seconds:
+        parser.error("--trim-seconds needs --target-rps")
+    if any(n is not None and n < 1 for n in (options.relay_workers, options.exit_workers)):
+        parser.error("worker counts must be positive")
+    if options.relay_cores and not hasattr(os, "sched_setaffinity"):
+        parser.error("--relay-cores needs CPU affinity support (Linux)")
+    if options.saves and not sys.platform.startswith("linux"):
+        parser.error("--saves needs Linux")
+    return options
+
+
+def files_each():
+    """Raise the process soft limit within the inherited hard and kernel limits."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = hard
+    if DARWIN:
+        ceiling = int(subprocess.check_output(["/usr/sbin/sysctl", "-n", "kern.maxfilesperproc"]))
+        target = ceiling if hard == resource.RLIM_INFINITY else min(hard, ceiling)
+    if soft != resource.RLIM_INFINITY and (soft < target or target == resource.RLIM_INFINITY):
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    return target
 
 
 def usage(pid):
     """What one process holds: seconds of CPU, MiB and open files."""
+    if DARWIN:
+        return DARWIN["usage"](pid)
     fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
     status = dict(line.split(":", 1) for line in Path(f"/proc/{pid}/status").read_text().splitlines() if ":" in line)
     return {
@@ -101,6 +171,8 @@ def usage(pid):
 
 def waited(pid):
     """Seconds that a process's threads were ready to run and got no core."""
+    if DARWIN:
+        return None
     total = 0
     for thread in Path(f"/proc/{pid}/task").iterdir():
         with contextlib.suppress(OSError):
@@ -110,6 +182,8 @@ def waited(pid):
 
 def busy():
     """Seconds of CPU that the whole computer has used, and those that its host took."""
+    if DARWIN:
+        return DARWIN["busy"]()
     user, nice, system, _, _, irq, softirq, steal = map(int, Path("/proc/stat").read_text().split()[1:9])
     return (user + nice + system + irq + softirq) / TICK, steal / TICK
 
@@ -158,19 +232,148 @@ def check_transport_changes(log, requested):
     return len(confirmed)
 
 
+def relay_metrics(port):
+    """The independent relay view, always through a private loopback listener."""
+    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=3)) as httpd:
+        httpd.request("GET", "/metrics")
+        response = httpd.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"invalid relay metrics response {response.status}")
+        names = ("ready", "device_sessions", "device_sockets", "actor_busy_microseconds_total",
+                 "actor_commands_total", "actor_queue_depth", "actor_policy_tick_max_microseconds")
+        fields = {}
+        for line in response.read().decode().splitlines():
+            name, _, value = line.partition(" ")
+            key = name.removeprefix("tunnel_relay_")
+            if key != name and key in names:
+                if key in fields or not value.isascii() or not value.isdecimal():
+                    raise RuntimeError(f"invalid or duplicate relay metric {name}")
+                fields[key] = int(value)
+        if fields.keys() != set(names):
+            raise RuntimeError(f"missing relay metrics: {sorted(set(names) - fields.keys())}")
+        return fields
+
+
+def relay_summary(samples):
+    """Do not turn missing samples or a stalled metrics listener into a pass."""
+    gaps = [b[0] - a[0] for a, b in zip(samples, samples[1:])]
+    if not gaps or min(gaps) <= 0:
+        raise RuntimeError("incomplete or unordered relay samples")
+    elapsed = samples[-1][0] - samples[0][0]
+    gap = max(gaps)
+
+    def series(name):
+        return [values[name] for _, values in samples]
+
+    def delta(name):
+        values = series(name)
+        if any(b < a for a, b in zip(values, values[1:])):
+            raise RuntimeError(f"relay counter reset: {name}")
+        return values[-1] - values[0]
+
+    return dict(samples=len(samples), max_gap_seconds=gap, ready=all(v == 1 for v in series("ready")),
+                min_sessions=min(series("device_sessions")), max_sessions=max(series("device_sessions")),
+                min_sockets=min(series("device_sockets")), max_sockets=max(series("device_sockets")),
+                actor_busy_fraction=delta("actor_busy_microseconds_total") / 1e6 / elapsed,
+                actor_commands_per_second=delta("actor_commands_total") / elapsed,
+                actor_max_queue=max(series("actor_queue_depth")),
+                largest_policy_tick_us=max(series("actor_policy_tick_max_microseconds")))
+
+
+@contextlib.contextmanager
+def observe_relay(port):
+    if port is None:
+        yield {}
+        return
+    samples, summary = [], {}
+    stop = threading.Event()
+    failures = []
+
+    def sample():
+        values = relay_metrics(port)
+        samples.append((time.monotonic(), values))
+
+    def watch():
+        try:
+            while not stop.wait(0.25):
+                sample()
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException) as error:
+            failures.append(error)
+
+    sample()
+    worker = threading.Thread(target=watch)
+    worker.start()
+    try:
+        yield summary
+    finally:
+        stop.set()
+        worker.join()
+    if failures:
+        raise SystemExit(f"relay sampling failed: {failures[0]}")
+    sample()
+    summary.update(relay_summary(samples))
+
+
+def capacity(result, held, before, after, minimum, complete, rate, options):
+    """Check the full offered interval and count only in-window completions for throughput."""
+    seconds, trim = options.call_seconds, options.trim_seconds
+    bins = result.get("completed_per_second")
+    drain = result.get("answered_after_window")
+    if (not isinstance(bins, list) or len(bins) != seconds
+            or any(type(value) is not int or value < 0 for value in bins)
+            or type(drain) is not int or drain < 0):
+        raise SystemExit("missing or invalid per-second completion counts, rebuild the fleet example")
+    window = bins[trim:seconds - trim]
+    requested = seconds * rate
+    clients = sum(held.values())
+    misses = []
+    if result.get("rate") != rate or result.get("asked") != requested:
+        misses.append("offered load differs from requested schedule")
+    if result.get("answered") != requested or sum(bins) + drain != requested or result.get("failures") != {}:
+        misses.append("failed or unaccounted calls")
+    if (result.get("targets") != clients or result.get("verified_targets") != clients
+            or result.get("trim_seconds") != trim or sum(window) < clients):
+        misses.append("calls did not cover all exits")
+    if not complete or minimum != clients:
+        misses.append("missing samples or insufficient ready exits")
+    for counts in (before, after):
+        if (counts["ready"] != clients or counts["ended"] != 0
+                or any(counts.get(kind, 0) != count for kind, count in held.items())):
+            misses.append("incomplete fleet")
+            break
+    if before["losses"] != after["losses"] or before["connects"] != after["connects"]:
+        misses.append("session changed during calls")
+    relay = result.get("relay_samples", {})
+    if (not relay.get("ready") or relay.get("min_sessions") != clients or relay.get("max_sessions") != clients
+            or relay.get("max_gap_seconds", float("inf")) > 1):
+        misses.append("relay lost readiness, live sessions or metrics coverage")
+    if min(window) < options.target_rps:
+        misses.append("a measured second missed the target")
+    verified = sum(window)
+    return dict(passed=not misses, misses=misses, target_rps=options.target_rps, trim_seconds=trim,
+                measured_seconds=len(window), completed_per_second=window, minimum_rps=min(window),
+                verified=verified, verified_rps=verified / len(window))
+
+
 class Fleet:
     def __init__(self, options, directory):
         self.options = options
-        self.directory = directory
-        self.logs = options.log or directory / "logs"
+        # macOS often supplies a /var -> /private/var temporary root.
+        # Supply the physical path to the relay's no-symlink loader.
+        self.directory = directory.resolve()
+        self.logs = options.log or self.directory / "logs"
         self.logs.mkdir(parents=True, exist_ok=True)
         self.children = []
         self.exits = []
         self.relay = None
+        self.metrics_port = None
+        self.exit_environment = EXITS_ENVIRONMENT.copy()
+        if options.exit_workers:
+            self.exit_environment["TOKIO_WORKER_THREADS"] = str(options.exit_workers)
 
     def spawn(self, name, command, **more):
-        log = open(self.logs / f"{name}.log", "ab")
-        child = subprocess.Popen([str(it) for it in command], stderr=log, stdout=more.pop("stdout", log), **more)
+        with open(self.logs / f"{name}.log", "ab") as log:
+            child = subprocess.Popen([str(it) for it in command], stderr=log, stdout=more.pop("stdout", log), **more)
         self.children.append(child)
         return child
 
@@ -184,6 +387,28 @@ class Fleet:
         return done.stdout
 
     def report(self, step, **values):
+        if step in ("calls", "idle") and (ready := values["exits"].get("ready", 0)):
+            units = {"exit": ready}
+            samples = values.get("relay_samples", {})
+            sockets = samples.get("min_sockets")
+            # An idle data carrier can park or wake mid-phase. Do not
+            # divide by a single socket count if it changed.
+            if (sockets and sockets == samples.get("max_sockets") and samples.get("ready")
+                    and samples.get("max_gap_seconds", float("inf")) <= 1):
+                units["device_socket"] = sockets
+            for unit, count in units.items():
+                values[f"relay_rss_kib_per_{unit}"] = round(1024 * values["relay_mib"] / count, 3)
+                values[f"relay_cpu_us_per_{unit}_second"] = round(1e6 * values["relay_cores"] / count, 4)
+                if values.get("relay_footprint_mib") is not None:
+                    values[f"relay_footprint_kib_per_{unit}"] = round(1024 * values["relay_footprint_mib"] / count, 3)
+            # CPU covers the whole call phase, including setup and drain.
+            # Charge it only on an entirely successful run, using the same
+            # scope for the numerator and denominator.
+            if (step == "calls" and values.get("answered") and values["answered"] == values.get("asked")
+                    and not values.get("failures") and "sample_seconds" in values):
+                for process in ("relay", "exits", "redis"):
+                    micros = values[f"{process}_cores"] * values["sample_seconds"] * 1e6
+                    values[f"{process}_cpu_us_per_answer"] = round(micros / values["answered"], 3)
         line = json.dumps({"step": step, **values})
         print(line, flush=True)
         if self.options.out:
@@ -191,8 +416,23 @@ class Fleet:
                 out.write(line + "\n")
 
     def prepare(self):
-        self.run("prepare", "--step", "files", "--settings", self.options.settings + "\n",
+        if not ssl.HAS_TLSv1_3:
+            raise SystemExit("Redis requires TLS 1.3. Use Python linked with a TLS 1.3 capable library such as OpenSSL.")
+        settings = self.options.settings + "\n"
+        if self.options.target_rps is not None:
+            if "metrics_bind" in settings:
+                raise SystemExit("--target-rps manages its own loopback metrics_bind")
+            with socket.create_server(("127.0.0.1", 0)) as listener:
+                self.metrics_port = listener.getsockname()[1]
+                settings += f'metrics_bind = "127.0.0.1:{self.metrics_port}"\n'
+        self.run("prepare", "--step", "files", "--settings", settings,
                  "--device-host", self.options.device_host)
+        if self.options.private:
+            config = self.directory / "relay.toml"
+            settings, marker, public = config.read_text().partition("\n[public]\n")
+            if not marker or "\n[" in public:
+                raise SystemExit("expected [public] as the final fleet configuration table")
+            config.write_text(settings + "\n")
         self.plan = json.loads((self.directory / "plan.json").read_text())
         environment = {**os.environ}
         if self.options.saves:
@@ -206,9 +446,11 @@ class Fleet:
         if self.options.hostile:
             wanted["ws"] += self.options.hostiles
         counts = [word for kind in KINDS for word in (f"--{kind}", str(wanted[kind]))]
-        self.run("prepare", "--step", "catalog", "--device-host", self.options.device_host, *counts)
+        step = "private-catalog" if self.options.private else "catalog"
+        self.run("prepare", "--step", step, "--device-host", self.options.device_host, *counts)
         self.report("prepared", seconds=round(time.monotonic() - started, 1))
-        self.origin = self.spawn("origin", self.program("origin"))
+        if not self.options.embedded:
+            self.origin = self.spawn("origin", self.program("origin"))
         if self.options.redis_ms:
             with socket.create_server(("127.0.0.1", 0)) as free:
                 port = free.getsockname()[1]
@@ -281,29 +523,71 @@ class Fleet:
 
     def start_relay(self):
         environment = {**os.environ, "RUST_LOG": os.environ.get("RELAY_LOG", "warn")}
+        if self.options.relay_workers:
+            environment["TOKIO_WORKER_THREADS"] = str(self.options.relay_workers)
         started = time.monotonic()
-        cores = sorted(os.sched_getaffinity(0))[:self.options.relay_cores or None]
+        affinity = None
+        if self.options.relay_cores:
+            cores = sorted(os.sched_getaffinity(0))[:self.options.relay_cores]
+            affinity = lambda: os.sched_setaffinity(0, cores)
         self.relay = self.spawn("relay", [self.options.relay, "serve", "--config", self.directory / "relay.toml"],
-                                env=environment, preexec_fn=lambda: os.sched_setaffinity(0, cores))
-        port = json.loads((self.directory / "fleet.json").read_text())["public_port"]
+                                env=environment, preexec_fn=affinity)
+        listener = "consumer_port" if self.options.private else "public_port"
+        port = json.loads((self.directory / "fleet.json").read_text())[listener]
         self.until(lambda: listens(port), 60, "relay")
         return time.monotonic() - started
 
-    def counts(self):
-        """The newest line of every process that holds exits."""
+    def counts(self, positions=None):
+        """Collect the newest complete sample and optionally its file offset for each worker."""
         total = {}
-        for _, kind, path in self.exits:
+        for child, kind, path in self.exits:
+            if child.poll() is not None:
+                raise SystemExit(f"exit process ended before measurement completed, see {self.logs}")
             with open(path, "rb") as text:
                 text.seek(0, 2)
-                text.seek(max(0, text.tell() - 1024))
-                lines = text.read().split(b"\n")
-            if len(lines) < 2 or not lines[-2].startswith(b"{"):
+                start = text.seek(max(0, text.tell() - 1024))
+                tail = text.read()
+            end = tail.rfind(b"\n")
+            begin = tail.rfind(b"\n", 0, end) + 1
+            if end < 0 or (start and begin == 0):
                 continue
-            newest = json.loads(lines[-2])
+            if positions is not None:
+                positions[path] = start + begin
+            newest = json.loads(tail[begin:end])
             for name in ("ready", "connects", "losses", "ended"):
                 total[name] = total.get(name, 0) + newest[name]
             total[kind] = total.get(kind, 0) + newest["ready"]
         return total
+
+    def call_coverage(self, positions):
+        """Bracket the calls with complete worker samples, even on a short run."""
+        ends = {path: path.stat().st_size for path in positions}
+        latest = {}
+
+        def fresh():
+            latest.clear()
+            self.counts(latest)
+            return all(latest.get(path, -1) >= end for path, end in ends.items())
+
+        self.until(fresh, 5, "an exit sample after the calls from every worker")
+        # The workers' clocks are independent. Adding each worker's minimum
+        # is a conservative lower bound across all sampling instants.
+        minimum, complete = 0, True
+        for path, start in positions.items():
+            with open(path, "rb") as text:
+                text.seek(start)
+                sample = json.loads(text.readline())
+                low, previous = sample["ready"], sample["seconds"]
+                while text.tell() <= latest[path]:
+                    sample = json.loads(text.readline())
+                    # Workers emit every half second. A gap over a second leaves
+                    # the live population unconfirmed for a full rate interval.
+                    if not 0 < sample["seconds"] - previous <= 1:
+                        complete = False
+                    previous = sample["seconds"]
+                    low = min(low, sample["ready"])
+                minimum += low
+        return minimum, complete
 
     def grow(self, wanted, held):
         """Start exits until there are `wanted` of each kind."""
@@ -318,9 +602,13 @@ class Fleet:
                 count = min(self.options.per_process, wanted[kind] - start)
                 rate = max(1, self.options.rate * missing[kind] // everything // groups)
                 path = self.logs / f"exits-{kind}-{start}.jsonl"
-                child = self.spawn(f"exits-{kind}-{start}", self.program(
-                    "exits", "--kind", kind, "--from", start, "--count", count, "--rate", rate),
-                    stdout=open(path, "wb"), env=EXITS_ENVIRONMENT)
+                extra = ["--embedded", "true"] if self.options.embedded else []
+                if self.options.loopback_ports:
+                    extra.extend(["--loopback-ports", "true"])
+                with open(path, "wb") as output:
+                    child = self.spawn(f"exits-{kind}-{start}", self.program(
+                        "exits", "--kind", kind, "--from", start, "--count", count, "--rate", rate, *extra),
+                        stdout=output, env=self.exit_environment)
                 self.exits.append((child, kind, path))
                 start += count
         target = sum(wanted.values())
@@ -344,6 +632,7 @@ class Fleet:
             "redis": usage(self.redis.pid),
             "counters": self.redis_counters(),
             "exits": {name: sum(one[name] for one in exits) for name in ("cpu", "mib", "files")},
+            "exits_footprint_mib": sum(one["footprint_mib"] for one in exits) if DARWIN else None,
         }
 
     @staticmethod
@@ -351,17 +640,26 @@ class Fleet:
         seconds = after["at"] - before["at"]
 
         def rate(name):
-            return round((after[name]["cpu"] - before[name]["cpu"]) / seconds, 3)
+            return round((after[name]["cpu"] - before[name]["cpu"]) / seconds, 6)
 
+        def optional_rate(name, field):
+            if after[name][field] is not None:
+                return round((after[name][field] - before[name][field]) / seconds, 2)
+            return None
+
+        peak = after["relay"]["peak_mib"]
         return {
-            "relay_mib": round(after["relay"]["mib"]),
-            "relay_peak_mib": round(after["relay"]["peak_mib"]),
+            "sample_seconds": seconds,
+            "relay_mib": round(after["relay"]["mib"], 3),
+            "relay_footprint_mib": after["relay"].get("footprint_mib"),
+            "exits_footprint_mib": after["exits_footprint_mib"],
+            "relay_peak_mib": None if peak is None else round(peak),
             "relay_cores": rate("relay"),
             # Seconds in each second, all threads together. Much more than the
             # relay's cores means that the computer is full, not the relay.
-            "relay_waited": round((after["relay"]["waited"] - before["relay"]["waited"]) / seconds, 2),
+            "relay_waited": optional_rate("relay", "waited"),
             "computer_cores": round((after["computer"][0] - before["computer"][0]) / seconds, 2),
-            "stolen_cores": round((after["computer"][1] - before["computer"][1]) / seconds, 2),
+            "stolen_cores": optional_rate("computer", 1),
             "relay_files": after["relay"]["files"],
             "redis_cores": rate("redis"),
             "redis_mib": round(after["counters"]["mib"]),
@@ -377,26 +675,64 @@ class Fleet:
 
     def idle(self):
         before, counted = self.snapshot(), self.counts()
-        time.sleep(self.options.idle)
+        with observe_relay(self.metrics_port) as samples:
+            time.sleep(self.options.idle)
         after = self.counts()
-        self.report("idle", seconds=self.options.idle, exits=after, lost=after["losses"] - counted["losses"],
+        self.report("idle", seconds=self.options.idle, relay_samples=samples, exits=after, lost=after["losses"] - counted["losses"],
                     **self.compare(before, self.snapshot()))
 
+    def prime(self, held):
+        """Start every lazy data carrier before the sustained measurement."""
+        rate = self.options.prime_rps
+        if not rate:
+            return
+        clients = sum(held.values())
+        seconds = (clients + rate - 1) // rate
+        up, down = self.options.calls.split(",")[0].split("x")[1].split("/")
+        words = [word for kind, count in held.items() for word in (f"--{kind}", count)]
+        positions = {}
+        before = self.counts(positions)
+        result = json.loads(self.run("call", *words, "--rate", rate, "--up", up, "--down", down,
+                                     "--seconds", seconds, "--callers", self.options.callers))
+        minimum, complete = self.call_coverage(positions)
+        after = self.counts()
+        # The sender is round-robin. Full success for at least one complete
+        # sweep proves coverage even when the last few calls finish in drain.
+        passed = (result["targets"] == clients and result["asked"] == result["answered"] == seconds * rate
+                  and not result["failures"] and complete and minimum == clients
+                  and before == after and not after["ended"])
+        self.report("primed", passed=passed, **result, exits=after)
+        if not passed:
+            raise SystemExit("failed to prime the entire fleet")
+
     def call(self, held):
+        spreads = ("many", "few") if self.options.spread == "both" else (self.options.spread,)
         for asked in filter(None, self.options.calls.split(",")):
             rate, sizes = asked.split("x")
             up, down = sizes.split("/")
-            for spread in ("many", "few"):
+            for spread in spreads:
                 counts = {kind: held[kind] if spread == "many" else min(held[kind], self.options.few)
                           for kind in KINDS}
-                before, counted = self.snapshot(), self.counts()
+                positions = {}
+                before, counted = self.snapshot(), self.counts(positions)
+                if not positions or len(positions) != len(self.exits):
+                    raise SystemExit("missing exit sample before the calls")
                 words = [word for kind, count in counts.items() for word in (f"--{kind}", count)]
-                result = json.loads(self.run("call", *words, "--rate", rate, "--up", up, "--down", down,
-                                             "--seconds", self.options.call_seconds,
-                                             "--callers", self.options.callers))
+                with observe_relay(self.metrics_port) as samples:
+                    result = json.loads(self.run("call", *words, "--rate", rate, "--up", up, "--down", down,
+                                                 "--seconds", self.options.call_seconds,
+                                                 "--trim-seconds", self.options.trim_seconds,
+                                                 "--callers", self.options.callers))
+                result["relay_samples"] = samples
+                measured = self.compare(before, self.snapshot())
+                minimum, complete = self.call_coverage(positions)
                 after = self.counts()
-                self.report("calls", spread=spread, **result, lost=after["losses"] - counted["losses"],
-                            **self.compare(before, self.snapshot()))
+                if self.options.target_rps is not None:
+                    result["capacity"] = capacity(result, held, counted, after, minimum, complete, int(rate), self.options)
+                self.report("calls", spread=spread, **result, exits=after, worker_min_ready=minimum,
+                            worker_samples_complete=complete, lost=after["losses"] - counted["losses"], **measured)
+                if self.options.target_rps is not None and not result["capacity"]["passed"]:
+                    raise SystemExit("relay capacity target missed")
 
     def attack(self, held):
         """Let hostile exits do each of their worst for a while, beside calls to the others."""
@@ -659,12 +995,14 @@ return 'done'
 
 def main():
     options = arguments()
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (hard, hard))
+    files = files_each()
     directory = Path(tempfile.mkdtemp(prefix="relay-fleet-"))
     fleet = Fleet(options, directory)
     try:
-        fleet.report("start", files_each=hard, cores=os.cpu_count(),
+        fleet.report("start", files_each=files, cores=os.cpu_count(), private=options.private, embedded=options.embedded,
+                     loopback_ports=options.loopback_ports,
+                     relay_workers=options.relay_workers, exit_workers=options.exit_workers,
+                     inherited_workers=os.environ.get("TOKIO_WORKER_THREADS"),
                      **{kind: getattr(options, kind) for kind in KINDS})
         fleet.prepare()
         held = dict.fromkeys(KINDS, 0)
@@ -674,7 +1012,10 @@ def main():
             held = wanted
             if fleet.relay.poll() is not None:
                 raise SystemExit("the relay ended")
+            if options.target_rps is not None and not whole:
+                raise SystemExit("the entire requested fleet did not connect")
             fleet.idle()
+            fleet.prime(held)
             fleet.call(held)
             if not whole:
                 break

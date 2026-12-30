@@ -369,7 +369,7 @@ impl M2Actor {
                 let Some(pending) = self
                     .pending_candidate
                     .as_mut()
-                    .filter(|pending| pending.attempt == attempt)
+                    .filter(|pending| pending.attempt == *attempt)
                 else {
                     // Teardown already dropped the unclaimed socket.
                     return Ok(());
@@ -405,7 +405,7 @@ impl M2Actor {
                 if self
                     .pending_candidate
                     .as_ref()
-                    .is_some_and(|pending| pending.attempt == attempt)
+                    .is_some_and(|pending| pending.attempt == *attempt)
                 {
                     let pending = self
                         .pending_candidate

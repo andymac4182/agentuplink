@@ -4,17 +4,18 @@
 //! behind shows it.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
+    io::{BufRead, BufReader},
     net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use bytes::Bytes;
-use http::{Request, StatusCode, header};
+use http::{Method, Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::{http1, http2};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -25,9 +26,8 @@ use tokio::{
     time::Instant,
 };
 use tunnel_http_forward::proxy::{EXIT_NODE_ID, SERVICE_ID};
-use uuid::Uuid;
 
-use crate::{Arguments, DOMAIN, Exit, Failure, Fleet, Kind, TENANT};
+use crate::{Arguments, DOMAIN, Exit, Failure, Fleet, Kind, TENANT, origin};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
 /// Callers come from this many addresses, as people do.
@@ -35,18 +35,38 @@ const NETWORKS: usize = 32;
 /// Requests that share one HTTP/2 connection.
 const PER_CONNECTION: usize = 32;
 
-enum Target {
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(super) enum Target {
     /// An exit and its service, through the relay's own listener.
-    Own(Uuid, Uuid),
+    Own(String, String),
     /// A public name.
     Public(String),
+}
+
+impl From<&Exit> for Target {
+    fn from(exit: &Exit) -> Self {
+        match exit {
+            Exit::Own {
+                device, service, ..
+            } => Self::Own(device.to_string(), service.to_string()),
+            Exit::T3 { name, .. } => Self::Public(format!("{name}--{TENANT}.{DOMAIN}")),
+        }
+    }
+}
+
+pub(super) fn targets_file(kind: Kind) -> String {
+    format!("targets-{}.jsonl", kind.name())
 }
 
 struct Load {
     fleet: Fleet,
     targets: Vec<Target>,
+    authorization: header::HeaderValue,
+    measured: std::ops::Range<u64>,
+    verified: Vec<AtomicBool>,
     up: Bytes,
     down: usize,
+    expected: Bytes,
     rate: f64,
     total: u64,
     next: AtomicU64,
@@ -57,10 +77,43 @@ struct Load {
 
 #[derive(Default)]
 struct Results {
+    /// Time of the last completion or error, before joining and sorting samples.
+    elapsed: Duration,
     micros: Vec<u32>,
     failures: BTreeMap<String, u64>,
     /// Answers in each second.
     seconds: BTreeMap<u64, u64>,
+}
+
+impl Results {
+    fn record(&mut self, started: Instant, due: Instant, finished: Instant, answered: bool) {
+        self.elapsed = finished.duration_since(started);
+        if answered {
+            let took = finished.duration_since(due).as_micros();
+            self.micros.push(u32::try_from(took).unwrap_or(u32::MAX));
+            *self.seconds.entry(self.elapsed.as_secs()).or_default() += 1;
+        }
+    }
+
+    /// Index zero starts at the first due time. Keep empty seconds even if
+    /// all of their requests failed or finished during the drain.
+    fn completions(&self, seconds: u32) -> Vec<u64> {
+        (0..u64::from(seconds))
+            .map(|second| self.seconds.get(&second).copied().unwrap_or_default())
+            .collect()
+    }
+}
+
+/// Exclude the first and last scheduled seconds, even if the run drains late.
+fn interior(completions: &[u64]) -> Option<&[u64]> {
+    (completions.len() > 2).then(|| &completions[1..completions.len() - 1])
+}
+
+fn whole(body: &[u8], up: usize, down: usize, expected: &[u8], number: u64) -> bool {
+    body.len() == down
+        && body.split_first_chunk::<8>().is_some_and(|(count, rest)| {
+            u64::from_be_bytes(*count) ^ number == up as u64 && rest == expected
+        })
 }
 
 type Secured = TokioIo<tokio_rustls::client::TlsStream<TcpStream>>;
@@ -72,8 +125,13 @@ async fn dial(
     from: usize,
 ) -> Result<Secured, Failure> {
     let socket = TcpSocket::new_v4()?;
-    let from = u8::try_from(from % NETWORKS)? + 1;
-    socket.bind(SocketAddr::from((Ipv4Addr::new(127, 0, 9, from), 0)))?;
+    // macOS only configures 127.0.0.1 on loopback by default.
+    let address = if cfg!(target_os = "macos") {
+        Ipv4Addr::LOCALHOST
+    } else {
+        Ipv4Addr::new(127, 0, 9, u8::try_from(from % NETWORKS)? + 1)
+    };
+    socket.bind(SocketAddr::from((address, 0)))?;
     let socket = socket
         .connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
         .await?;
@@ -103,26 +161,27 @@ struct Caller {
 }
 
 impl Caller {
-    async fn ask(&mut self, load: &Load, target: &Target) -> Result<(), Failure> {
+    async fn ask(&mut self, load: &Load, target: &Target, number: u64) -> Result<(), Failure> {
         // A call with nothing to send is a read, as most are. Those alone can
         // use an exit's offers in the standard profile.
-        let request = if load.up.is_empty() {
-            Request::get(format!("/{}", load.down))
+        let method = if load.up.is_empty() {
+            Method::GET
         } else {
-            Request::post(format!("/{}", load.down))
+            Method::POST
         };
+        let request = Request::builder().method(method);
         let body = Full::new(load.up.clone());
         let response = match target {
             Target::Own(device, service) => {
                 let port = load.fleet.consumer_port;
                 let request = request
-                    .uri(format!("https://localhost:{port}/{}", load.down))
-                    .header(EXIT_NODE_ID, device.to_string())
-                    .header(SERVICE_ID, service.to_string())
-                    .header(
-                        header::AUTHORIZATION,
-                        format!("Bearer {}", load.fleet.token),
-                    )
+                    .uri(format!(
+                        "https://localhost:{port}/{}?fleet={number}&to={device}.{service}",
+                        load.down
+                    ))
+                    .header(EXIT_NODE_ID, device.as_str())
+                    .header(SERVICE_ID, service.as_str())
+                    .header(header::AUTHORIZATION, load.authorization.clone())
                     .body(body)?;
                 let sender = match &mut self.own {
                     Some(sender) if !sender.is_closed() => sender,
@@ -134,6 +193,7 @@ impl Caller {
             Target::Public(host) => {
                 let port = load.fleet.public_port;
                 let request = request
+                    .uri(format!("/{}?fleet={number}", load.down))
                     .header(header::HOST, format!("{host}:{port}"))
                     .body(body)?;
                 let sender = match &mut self.public {
@@ -156,8 +216,7 @@ impl Caller {
             let text: String = String::from_utf8_lossy(&body).chars().take(120).collect();
             return Err(Refused(format!("{} {text}", status.as_u16())).into());
         }
-        let received = body.first_chunk().map(|it| u64::from_be_bytes(*it));
-        if received != Some(load.up.len() as u64) || body.len() != load.down {
+        if !whole(&body, load.up.len(), load.down, &load.expected, number) {
             return Err("not the whole request or answer".into());
         }
         Ok(())
@@ -193,20 +252,26 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
         }
         #[expect(clippy::cast_precision_loss, reason = "far fewer than 2^52 requests")]
         let due = load.started + Duration::from_secs_f64(index as f64 / load.rate);
-        tokio::time::sleep_until(due).await;
-        let target = &load.targets[usize::try_from(index).unwrap_or(0) % load.targets.len()];
-        let asked = tokio::time::timeout(TIMEOUT, caller.ask(&load, target)).await;
+        if Instant::now() < due {
+            tokio::time::sleep_until(due).await;
+        }
+        let slot = (index % load.targets.len() as u64) as usize;
+        let target = &load.targets[slot];
+        let asked = tokio::time::timeout(TIMEOUT, caller.ask(&load, target, index + 1)).await;
+        results.record(
+            load.started,
+            due,
+            Instant::now(),
+            matches!(&asked, Ok(Ok(()))),
+        );
         // An answer was read to its end, so its connection is good. Dialling
         // again after each refusal would load a full relay with handshakes.
         let refused = matches!(&asked, Ok(Err(error)) if error.is::<Refused>());
         let failure = match asked {
             Ok(Ok(())) => {
-                let took = due.elapsed().as_micros();
-                results.micros.push(u32::try_from(took).unwrap_or(u32::MAX));
-                *results
-                    .seconds
-                    .entry(load.started.elapsed().as_secs())
-                    .or_default() += 1;
+                if load.measured.contains(&results.elapsed.as_secs()) {
+                    load.verified[slot].store(true, Ordering::Relaxed);
+                }
                 continue;
             }
             Ok(Err(error)) => error.to_string(),
@@ -226,18 +291,37 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
     }
 }
 
+/// A caller only needs the destination. Read old fixtures without a
+/// target index a row at a time. A damaged index is always a hard error.
+fn destinations(arguments: &Arguments, kind: Kind, count: usize) -> Result<Vec<Target>, Failure> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let rows: Vec<Target> = match std::fs::File::open(arguments.directory.join(targets_file(kind)))
+    {
+        Ok(file) => BufReader::new(file)
+            .lines()
+            .take(count)
+            .map(|line| Ok(serde_json::from_str(&line?)?))
+            .collect::<Result<_, Failure>>()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => arguments
+            .exits(kind, 0, count)?
+            .map(|exit| Ok(Target::from(&exit?)))
+            .collect::<Result<_, Failure>>()?,
+        Err(error) => return Err(error.into()),
+    };
+    if rows.len() != count {
+        return Err("too few destinations for requested fleet".into());
+    }
+    Ok(rows)
+}
+
 /// So many exits of each kind, taken in turn.
 fn targets(arguments: &Arguments) -> Result<Vec<Target>, Failure> {
     let mut kinds = Vec::new();
     for kind in Kind::ALL {
         let count: usize = arguments.get(kind.name(), 0)?;
-        let exits = arguments.exits(kind, 0, count)?;
-        kinds.push(exits.into_iter().map(|exit| match exit {
-            Exit::Own {
-                device, service, ..
-            } => Target::Own(device, service),
-            Exit::T3 { name, .. } => Target::Public(format!("{name}--{TENANT}.{DOMAIN}")),
-        }));
+        kinds.push(destinations(arguments, kind, count)?.into_iter());
     }
     let mut all = Vec::new();
     loop {
@@ -247,7 +331,17 @@ fn targets(arguments: &Arguments) -> Result<Vec<Target>, Failure> {
             break;
         }
     }
-    // With kinds of different sizes each kind keeps its share of the calls.
+    // A slot is only proof of client coverage if no device appears twice.
+    let mut unique = HashSet::with_capacity(all.len());
+    for target in &all {
+        let name = match target {
+            Target::Own(device, _) => device,
+            Target::Public(host) => host,
+        };
+        if !unique.insert(name) {
+            return Err("duplicate destination in fleet".into());
+        }
+    }
     Ok(all)
 }
 
@@ -256,16 +350,35 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     let seconds: u32 = arguments.get("seconds", 20)?;
     let callers: usize = arguments.get("callers", 256)?;
     let up: usize = arguments.get("up", 256)?;
+    let down: usize = arguments.get("down", 256)?;
+    if rate == 0 || seconds == 0 || callers == 0 {
+        return Err("rate, seconds and callers must be positive".into());
+    }
+    if !(8..=origin::LARGEST).contains(&down) {
+        return Err("down must be between 8 bytes and 16 MiB".into());
+    }
     let ca = std::fs::read(arguments.directory.join("public-ca.pem"))?;
     let tls = |protocol: &[u8]| {
         tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(&ca, &[protocol])
             .map_err(|error| error.to_string())
     };
+    let trim = arguments.get("trim-seconds", 0_u32)?;
+    if trim > (seconds - 1) / 2 {
+        return Err("no measured seconds after trimming".into());
+    }
+    let targets = targets(arguments)?;
+    let fleet = arguments.fleet()?;
+    let mut authorization = header::HeaderValue::from_str(&format!("Bearer {}", fleet.token))?;
+    authorization.set_sensitive(true);
     let load = Arc::new(Load {
-        fleet: arguments.fleet()?,
-        targets: targets(arguments)?,
-        up: vec![0; up].into(),
-        down: arguments.get("down", 256)?,
+        fleet,
+        authorization,
+        verified: (0..targets.len()).map(|_| AtomicBool::new(false)).collect(),
+        measured: u64::from(trim)..u64::from(seconds - trim),
+        targets,
+        up: origin::payload(up),
+        down,
+        expected: origin::payload(down - 8),
         rate: rate.into(),
         total: u64::from(rate) * u64::from(seconds),
         next: AtomicU64::new(0),
@@ -293,6 +406,7 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     let mut results = Results::default();
     for one in running {
         let one = one.await?;
+        results.elapsed = results.elapsed.max(one.elapsed);
         results.micros.extend(one.micros);
         for (failure, count) in one.failures {
             *results.failures.entry(failure).or_default() += count;
@@ -302,7 +416,13 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
         }
     }
     results.micros.sort_unstable();
-    let took = load.started.elapsed().as_secs_f64();
+    let completions = results.completions(seconds);
+    let steady = interior(&completions);
+    let late: u64 = results
+        .seconds
+        .range(u64::from(seconds)..)
+        .map(|(_, n)| n)
+        .sum();
     let at = |hundredths: usize| {
         let index = (results.micros.len() * hundredths / 10_000).min(results.micros.len() - 1);
         f64::from(results.micros[index]) / 1_000.0
@@ -313,19 +433,110 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
         "{}",
         json!({
             "targets": load.targets.len(),
+            "verified_targets": load.verified.iter().filter(|seen| seen.load(Ordering::Relaxed)).count(),
+            "trim_seconds": trim,
             "rate": rate,
             "up": up,
             "down": load.down,
             "asked": load.total,
             "answered": results.micros.len(),
             "failures": results.failures,
-            "seconds": took,
+            "seconds": results.elapsed.as_secs_f64(),
             "milliseconds": times,
-            "slowest_second": results.seconds.iter()
-                .filter(|(second, _)| **second > 0 && **second < u64::from(seconds) - 1)
-                .map(|(_, count)| count)
-                .min(),
+            "completed_per_second": completions,
+            "answered_after_window": late,
+            "slowest_second_range": steady.map(|_| json!({"start": 1, "end_exclusive": seconds - 1})),
+            "slowest_second": steady.and_then(|counts| counts.iter().min()),
         })
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn caller_checks_distinct_devices_and_never_needs_their_credentials() -> Result<(), Failure> {
+        let dir = tempfile::tempdir()?;
+        let arguments = Arguments {
+            directory: dir.path().to_owned(),
+            values: [("ws".to_owned(), "2".to_owned())].into(),
+        };
+        let path = dir.path().join(targets_file(Kind::WebSocket));
+        let row = |device: &str, service: &str| {
+            serde_json::to_string(&Target::Own(device.into(), service.into())).unwrap()
+        };
+        let one = row("first", "alpha");
+        std::fs::write(&path, &one)?;
+        assert!(targets(&arguments).is_err());
+        std::fs::write(&path, format!("{one}\n{}", row("first", "beta")))?;
+        assert!(targets(&arguments).is_err());
+        std::fs::write(&path, format!("{one}\n{}", row("second", "beta")))?;
+        assert_eq!(targets(&arguments)?.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn caller_can_still_read_a_legacy_manifest() -> Result<(), Failure> {
+        let dir = tempfile::tempdir()?;
+        let arguments = Arguments {
+            directory: dir.path().to_owned(),
+            values: [("t3".to_owned(), "1".to_owned())].into(),
+        };
+        let row = Exit::T3 {
+            name: "fixture".into(),
+            token: "synthetic".into(),
+        };
+        std::fs::write(
+            dir.path().join(crate::exits_file(Kind::T3)),
+            serde_json::to_vec(&row)?,
+        )?;
+        assert!(
+            matches!(&targets(&arguments)?[..],[Target::Public(address)] if address.starts_with("fixture--"))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn latency_starts_when_due_but_only_verified_completions_fill_buckets() {
+        let mut results = Results::default();
+        let start = Instant::now();
+        let due = start + Duration::from_millis(750);
+        results.record(start, due, start + Duration::from_secs(2), true);
+        results.record(start, due, start + Duration::from_secs(3), false);
+        assert_eq!(results.micros, [1_250_000]);
+        assert_eq!(results.completions(4), [0, 0, 1, 0]);
+        assert_eq!(results.elapsed, Duration::from_secs(3));
+    }
+
+    #[test]
+    fn missing_seconds_count_as_zero_and_drain_never_fills_them() {
+        let mut results = Results::default();
+        results
+            .seconds
+            .extend([(0, 1), (1, 10_100), (3, 10_200), (4, 2), (5, 500)]);
+        let completed = results.completions(5);
+        assert_eq!(completed, [1, 10_100, 0, 10_200, 2]);
+        let steady = interior(&completed).unwrap();
+        assert_eq!(steady, [10_100, 0, 10_200]);
+        assert_eq!(steady.iter().min(), Some(&0));
+        assert_eq!(interior(&[1, 10_000, 1]), Some(&[10_000][..]));
+        assert_eq!(interior(&[1, 2]), None);
+        assert_eq!(interior(&[1]), None);
+    }
+
+    #[test]
+    fn whole_answer_checks_number_count_size_and_every_byte() {
+        let rest = origin::payload(512);
+        let mut body = (100_u64 ^ 7).to_be_bytes().to_vec();
+        body.extend_from_slice(&rest);
+        assert!(whole(&body, 100, 520, &rest, 7));
+        assert!(!whole(&body, 100, 520, &rest, 8));
+        assert!(!whole(&body, 101, 520, &rest, 7));
+        assert!(!whole(&body[..519], 100, 520, &rest, 7));
+        assert!(!whole(&body[..7], 100, 7, &[], 7));
+        body[519] ^= 1;
+        assert!(!whole(&body, 100, 520, &rest, 7));
+    }
 }

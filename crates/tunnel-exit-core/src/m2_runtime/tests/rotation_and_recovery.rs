@@ -1237,7 +1237,7 @@ async fn a_lost_recovery_candidates_phase_deadline_does_not_end_the_episode() {
     let first_candidate = first_attempt.new_connection_id.clone();
     actor
         .handle_carrier_event(CarrierEvent::CandidateFailed {
-            attempt: first_attempt.clone(),
+            attempt: Box::new(first_attempt.clone()),
             refused_before_upgrade: true,
         })
         .await

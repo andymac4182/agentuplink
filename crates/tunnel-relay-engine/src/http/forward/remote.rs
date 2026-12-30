@@ -917,6 +917,7 @@ pub(crate) async fn handle_peer_http_stream(
         hop.live_pair(),
     );
     let (up_tx, up_rx, up_stats) = channel(registration.request_handoff_capacity);
+    let handle = Arc::new(handle);
     let (actor_writer, actor_reader, signal_task, freeze) = actor_carriers(&handle, registration);
     // The ingress's progress clocks pause for exactly this owner's freeze.
     let pause_task = tokio::spawn(hop_writer.pauser().relay(freeze));

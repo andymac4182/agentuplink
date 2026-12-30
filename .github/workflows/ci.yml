@@ -239,6 +239,12 @@ jobs:
       - name: Check every guard-deletion anchor still resolves
         if: runner.os == 'Linux'
         run: python3 scripts/test_guard_anchors.py
+      - name: Check connection cost and per-second fleet accounting
+        if: runner.os == 'Linux' || runner.os == 'macOS'
+        run: |
+          python3 -I -B scripts/test_peer_cost_summary.py
+          python3 -I -B scripts/test_relay_fleet.py
+          python3 -I -B scripts/test_relay_fleet_transport.py
       - name: Check formatting
         run: cargo +1.100.1 fmt --all -- --check
       - name: Check crypto providers across all locked workspaces

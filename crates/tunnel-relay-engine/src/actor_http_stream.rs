@@ -612,6 +612,9 @@ type EchoReply = oneshot::Sender<Result<Vec<u8>, EchoOutcome>>;
 pub(super) enum StreamWriteReply {
     Echo(EchoReply),
     Http(oneshot::Sender<Result<HttpWrite, EchoOutcome>>),
+    /// The bridge has already queued its FIN behind this chunk. Keep that
+    /// intent with the reply while the actor holds an unsequenced write.
+    HttpLast(oneshot::Sender<Result<HttpWrite, EchoOutcome>>),
 }
 
 impl From<EchoReply> for StreamWriteReply {
@@ -624,7 +627,7 @@ impl StreamWriteReply {
     pub(super) fn send(self, result: Result<Vec<u8>, EchoOutcome>) -> Result<(), ()> {
         match self {
             Self::Echo(reply) => reply.send(result).map_err(drop),
-            Self::Http(reply) => reply
+            Self::Http(reply) | Self::HttpLast(reply) => reply
                 .send(result.map(|_| HttpWrite::Accepted))
                 .map_err(drop),
         }
@@ -632,7 +635,10 @@ impl StreamWriteReply {
 }
 
 pub(super) enum HttpWrite {
+    /// DATA alone was accepted. A final write still needs its ordinary FIN.
     Accepted,
+    /// DATA was accepted and FIN was attempted. Never retry either one.
+    Finished(bool),
     Waiting(Box<WaitingWrite>),
 }
 

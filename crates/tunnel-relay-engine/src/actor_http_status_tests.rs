@@ -166,7 +166,7 @@ async fn m6_c427_live_reader_and_reset_signal_agree_after_reclamation() {
         // drops reads after release so the reader must consult its watches.
         let (handle, _) = actor::RelayHandle::refusing_http_writes_for_test("STREAM_NOT_FOUND");
         let (_writer, mut reader, signal_task, _freeze) =
-            crate::http::forward::actor_carriers(&handle, registration);
+            crate::http::forward::actor_carriers(&std::sync::Arc::new(handle), registration);
         let mut signal = reader.reset_signal();
         fixture.connector_frame(stale_reset(&fixture)).await;
         tokio::task::yield_now().await;

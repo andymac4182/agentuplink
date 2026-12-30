@@ -452,3 +452,109 @@ JSON: `slowest_second` is the least number of answers in a whole second, and
 16 GB of memory and 20,000 open files for a process. `--hostile holds,deaf` adds
 attackers, one kind after the other. `--drop` ends one
 process with all its exits at once and checks the others.
+
+## Single-host 20,000-exit and 10,000 RPS test
+
+Use the WebSocket profile below to test **both** limits in one trial. It
+starts an isolated, TLS-enabled Redis with AOF and `appendfsync always`,
+a real relay, mutually authenticated exit sessions, and an HTTP/2 caller.
+All processes run on loopback and compete for the host's CPU and memory.
+The test provisions its own synthetic identities and removes the temporary
+catalog and credentials on exit.
+
+Use Python with TLS 1.3 and a TLS-enabled Redis on the path. Check the
+descriptor limits first. A warmed WebSocket fleet needs 40,000 sockets
+in the relay and another 40,000 across the exit workers. Leave room for
+rotations, callers, Redis and other host processes. On macOS the optional
+`--loopback-ports` selects available source ports from 4096 through 49151
+for these fixture WebSockets. It leaves system settings unchanged.
+The default TCP origin would require additional sockets. Here
+`--embedded` uses the SDK's in-process HTTP export on each exit. The test
+still uses the relay's regular device and consumer listeners. With
+`--private` there is no public listener, DNS setup or provider discovery.
+
+Build the relay and the load generator separately so the fixture's test
+features stay out of the server binary. Run from the repository root
+with an otherwise idle host.
+
+```sh
+cargo build --release --locked -p tunnel-relay
+cargo build --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
+release="${CARGO_TARGET_DIR:-target}/release"
+settings='max_devices = 21000
+max_devices_per_user = 64
+max_pending_operations = 4096
+listener_max_connections = 1024
+http_wide_credit_mib = 2048
+device_quiet_tls = true
+idle_data_park_seconds = 120'
+TOKIO_WORKER_THREADS=1 python3 -I -B scripts/relay-fleet.py \
+  --relay-workers 3 --exit-workers 1 \
+  --relay "$release/tunnel-relay" --program "$release/examples/relay_fleet" \
+  --private --embedded --loopback-ports --ws 20000 --per-process 2500 \
+  --rate 240 --idle 12 --prime-rps 800 --calls 12000x256/256 --callers 256 \
+  --call-seconds 70 --trim-seconds 5 --target-rps 10000 --settings "$settings"
+```
+
+The manual **HTTP load test** workflow runs this configuration when
+`suite` is `relay-fleet`. Separate calls to Cargo keep the loopback
+fixture out of the relay. The caller reads a compact destination list
+without loading device keys and rejects duplicate clients.
+
+The initial sweep at 800 offers/s opens the lazy data carriers. Its
+responses count only for priming. Each measured POST targets one exit
+in round-robin order. The handler checks the device and service, reads
+the whole upload and verifies its byte pattern. The caller verifies
+status 200, the request-specific receipt, the uploaded length and all
+response bytes. Scheduled-to-completion latency includes time spent
+waiting for a caller to become available.
+
+The command fails if any of the following occurs.
+
+* A full second in the middle 60 has fewer than 10,000 successful
+  completions. An empty second counts as zero. The first and last
+  five seconds of offers and any drain outside the schedule are excluded
+  from the throughput count.
+* An exit has no successful response in that interval, a scheduled call
+  fails, or the completion counts do not reconcile with all offers.
+* Independent exit-worker and private relay samples fail to cover the
+  load, show fewer live sessions, or record a loss or reconnect. The
+  relay must also stay ready. The test rejects sample gaps over one
+  second.
+
+Read `capacity.minimum_rps` and `capacity.verified_rps` for the measured
+interval. The top-level latency percentiles include warmup and drain.
+Relay RSS and open files are end-of-phase samples. Process CPU rates
+cover the whole phase. The idle and calls rows divide the relay's total
+RSS and CPU by the ready population, including fixed process overhead.
+On macOS, use `relay_footprint_kib_per_exit` alongside RSS to account
+for memory the OS compresses. Neither includes kernel socket buffers.
+When the number of device sockets stays constant, the report also divides
+the relay totals by that count. A parked exit holds only its control
+socket. An active WebSocket exit normally holds both control and data
+sockets. CPU per answer uses the whole call phase, including setup and
+drain, and appears only when every scheduled call succeeds.
+Redis and the exit workers have separate counters. The private metrics samples
+also include actor utilization and queue depth. This gate measures
+owner-local calls on one host. The [three-host shard test](shard-capacity.md)
+has separate routing, placement and evidence requirements.
+
+### First measured relay run
+
+The [four-vCPU run at 5fa05858](https://github.com/andymac4182/agentuplink/actions/runs/52636669421/job/162888029077)
+**missed the rate target**. All 20,000 exits stayed ready with no reconnects.
+The middle minute contained 143,803 verified responses, an average of
+2,396.72/s and a minimum of 1,884/s. All 840,000 offered POSTs eventually
+succeeded, but 672,037 of them completed after the 70-second schedule.
+The calls took 379.25 seconds including the backlog. Scheduled-to-completion
+p50 was 144.48 seconds and p99 was 306.44 seconds.
+
+| Phase | Relay RSS per exit | Relay CPU | Exit worker CPU | Redis CPU | Whole host CPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Idle, one control socket per exit | 18.17 KiB | 0.171 cores | 0.101 cores | 0.051 cores | 0.63 cores |
+| POST, including drain and rotation | 45.70 KiB | 1.877 cores | 1.164 cores | 0.492 cores | 3.82 cores |
+
+For each completed call the relay used 850 µs of CPU, the exit workers
+527 µs and Redis 223 µs. The relay actor was busy for 40% of the sample.
+These totals include background work and the cost of running both sides
+on the runner. They describe this saturated workload only.

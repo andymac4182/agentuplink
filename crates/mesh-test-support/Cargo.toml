@@ -8,6 +8,7 @@ license = "MIT"
 publish = false
 
 [features]
+capacity = ["dep:tokio", "tokio/rt"]
 listener = ["dep:tokio"]
 quic = ["dep:quinn"]
 

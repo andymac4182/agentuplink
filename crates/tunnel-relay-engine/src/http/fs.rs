@@ -730,14 +730,7 @@ async fn session_with_place(
             match session {
                 peer::Admission::Local(registration) => {
                     let (sink, stream) = socket.split();
-                    pump(
-                        sink,
-                        stream,
-                        crate::RelayHandle::clone(&handle),
-                        *registration,
-                        consumer_expires_at,
-                    )
-                    .await;
+                    pump(sink, stream, handle, *registration, consumer_expires_at).await;
                 }
                 peer::Admission::Remote(admission) => {
                     peer::bridge(socket, *admission, consumer_expires_at).await;
@@ -940,7 +933,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 async fn pump<S, R, E>(
     mut sink: S,
     mut stream: R,
-    handle: crate::RelayHandle,
+    handle: Arc<crate::RelayHandle>,
     session: OwnerSession,
     consumer_expires_at: chrono::DateTime<Utc>,
 ) where

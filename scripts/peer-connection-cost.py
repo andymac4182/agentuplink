@@ -1,94 +1,129 @@
-"""Sample a release connection_cost test process on macOS. Output JSON lines."""
+"""Sample a release connection test on macOS or a sustained capacity trial on Linux. Output JSON lines."""
 import argparse
-import ctypes
-import errno
 import itertools
 import json
 import os
+from pathlib import Path
 import re
+import runpy
 import statistics
 import subprocess
+import sys
 import threading
 import time
 
 
-# Darwin's <sys/resource.h>, RUSAGE_INFO_V0. Read the child directly so
-# sampling neither forks a process per tick nor rounds CPU to centiseconds.
-class Usage(ctypes.Structure):
-    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [
-        (field, ctypes.c_uint64)
-        for field in ("user", "system", "idle_wakeups", "interrupt_wakeups",
-                      "pageins", "wired", "resident", "footprint", "start", "exit")
-    ]
+def linux_counters(stat, ticks, page_size):
+    # proc_pid_stat fields 14, 15 and 24. The command can contain both
+    # spaces and closing parentheses. Keep physical footprint and wakeups
+    # absent instead of equating them to RSS or context switches.
+    fields = stat.rsplit(")", 1)[1].split()
+    return (int(fields[21]) * page_size / 1024, (int(fields[11]) + int(fields[12])) / ticks,
+            None, None, None)
 
 
-lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-lib.proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.POINTER(Usage)]
-timebase = (ctypes.c_uint32 * 2)()
-if lib.mach_timebase_info(ctypes.byref(timebase)):
-    raise RuntimeError("cannot read Mach clock scale")
-seconds_per_tick = timebase[0] / timebase[1] / 1e9
+def sample_linux(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    return linux_counters(stat.decode(errors="replace"), os.sysconf("SC_CLK_TCK"), os.sysconf("SC_PAGE_SIZE"))
 
 
-def sample(pid):
-    usage = Usage()
-    if lib.proc_pid_rusage(pid, 0, ctypes.byref(usage)):
-        if ctypes.get_errno() == errno.ESRCH:
-            return None
-        raise OSError(ctypes.get_errno(), "proc_pid_rusage")
-    return (usage.resident / 1024, (usage.user + usage.system) * seconds_per_tick,
-            usage.footprint / 1024, usage.idle_wakeups, usage.interrupt_wakeups)
+sample = (runpy.run_path(str(Path(__file__).with_name("relay_fleet_darwin.py")))["sample"]
+          if sys.platform == "darwin" else sample_linux)
 
 
-def measure(binary, count, rounds, idle):
-    env = dict(os.environ, PEER_LINKS=str(count), PEER_ROUNDS=str(rounds),
-               PEER_IDLE_SECONDS=str(idle))
+CAPACITY_TESTS = {
+    "peer": ("PEER", "sustained_peer_capacity"),
+    "9p": ("P9_CAPACITY", "capacity::tcp_capacity"),
+}
+
+
+def measure(binary, count, rounds, idle, *, capacity=None, seconds=None):
+    if capacity:
+        prefix, test = CAPACITY_TESTS[capacity]
+        env = {**os.environ, f"{prefix}_LINKS": str(count), f"{prefix}_SECONDS": str(seconds),
+               f"{prefix}_IDLE_SECONDS": str(idle)}
+    else:
+        test = "connection_cost"
+        env = dict(os.environ, PEER_LINKS=str(count), PEER_ROUNDS=str(rounds),
+                   PEER_IDLE_SECONDS=str(idle))
     with subprocess.Popen(
-        [binary, "--exact", "connection_cost", "--ignored", "--nocapture"],
+        [binary, "--exact", test, "--ignored", "--nocapture"],
         stdout=subprocess.PIPE, text=True, env=env
     ) as proc:
         samples = []
+        failures = []
         stop = threading.Event()
 
         def monitor():
-            while not stop.is_set():
-                reading = sample(proc.pid)
-                if reading:
-                    samples.append((time.monotonic(), *reading))
-                stop.wait(0.05)
+            try:
+                while not stop.is_set():
+                    reading = sample(proc.pid)
+                    if reading:
+                        samples.append((time.monotonic(), *reading))
+                    stop.wait(0.05)
+            except (OSError, IndexError, ValueError) as error:
+                failures.append(error)
 
         observer = threading.Thread(target=monitor, daemon=True)
         observer.start()
         marks = {}
+        population = None
         for line in proc.stdout:
-            match = re.search(r"cost (idle|active|done)", line)
+            if capacity:
+                print(line, file=sys.stderr, end="", flush=True)
+            match = re.search(r"cost (idle|warmup|active|done)", line)
             if match:
                 marks[match[1]] = time.monotonic()
+                if capacity and match[1] == "idle":
+                    links = re.search(r"links=(\d+)", line)
+                    population = int(links[1]) if links else None
             if "cost done" in line:
                 completed = int(re.search(r"(?:echoes|requests)=(\d+)", line)[1])
-                if completed != count * rounds:
+                if not capacity and completed != count * rounds:
                     raise RuntimeError("unexpected operation count")
-                seconds = float(line.split("seconds=")[1])
+                duration = float(line.split("seconds=")[1])
         stop.set()
         observer.join()
-        if proc.wait() or len(marks) != 3:
-            raise RuntimeError(f"failed run of {binary}")
-    result = dict(binary=binary, links=count, operations=rounds * count,
-                  seconds=seconds, operations_per_second=rounds * count / seconds)
-    for phase, end in [("idle", "active"), ("active", "done")]:
-        rows = [r for r in samples if marks[phase] < r[0] < marks[end]]
+        status = proc.wait()
+        if failures:
+            raise RuntimeError("process sampling failed") from failures[0]
+        if (not {"idle", "active", "done"} <= marks.keys()
+                or (capacity and ("warmup" not in marks or population != count or duration != seconds))):
+            raise RuntimeError(f"incomplete run of {binary}")
+    result = dict(binary=binary, links=count, operations=completed,
+                  seconds=duration, operations_per_second=completed / duration)
+    if capacity:
+        result.update(test=test, passed=status == 0)
+    # The test joins in-flight operations before printing its final count.
+    # Exclude that drain and the optional warmup from the CPU and RSS costs.
+    idle_end = marks.get("warmup", marks["active"])
+    active_end = min(marks["done"], marks["active"] + duration) if capacity else marks["done"]
+    for phase, end in [("idle", idle_end), ("active", active_end)]:
+        rows = [r for r in samples if marks[phase] < r[0] < end]
         if len(rows) < 3:
             raise RuntimeError("increase rounds or idle time to sample both phases")
         duration = rows[-1][0] - rows[0][0]
         cpu = (rows[-1][2] - rows[0][2]) / duration
         result[phase + "_rss_kib"] = statistics.median(r[1] for r in rows)
-        result[phase + "_footprint_kib"] = statistics.median(r[3] for r in rows)
         result[phase + "_cpu_cores"] = cpu
-        result[phase + "_idle_wakeups"] = rows[-1][4] - rows[0][4]
-        result[phase + "_interrupt_wakeups"] = rows[-1][5] - rows[0][5]
+        if rows[0][3] is not None:
+            result[phase + "_footprint_kib"] = statistics.median(r[3] for r in rows)
+            result[phase + "_idle_wakeups"] = rows[-1][4] - rows[0][4]
+            result[phase + "_interrupt_wakeups"] = rows[-1][5] - rows[0][5]
         result[phase + "_samples"] = len(rows)
-    result["cpu_us_per_operation"] = result["active_cpu_cores"] * 1e6 / result["operations_per_second"]
+        if capacity:
+            if phase + "_footprint_kib" in result:
+                result[phase + "_footprint_kib_per_pair"] = result[phase + "_footprint_kib"] / count
+            result[phase + "_rss_kib_per_pair"] = result[phase + "_rss_kib"] / count
+            result[phase + "_cpu_us_per_pair_second"] = cpu * 1e6 / count
+    result["cpu_us_per_operation"] = (result["active_cpu_cores"] * 1e6 / result["operations_per_second"]
+                                      if completed else None)
     print(json.dumps(result), flush=True)
+    if status:
+        raise RuntimeError(f"failed run of {binary}")
 
 
 if __name__ == "__main__":
@@ -99,9 +134,21 @@ if __name__ == "__main__":
     mode.add_argument("--three-way", action="store_true",
                       help="measure three binaries in all six orders at --links only")
     parser.add_argument("--idle", type=int, default=12)
-    parser.add_argument("--links", type=int, default=128)
+    mode.add_argument("--capacity", choices=CAPACITY_TESTS,
+                      help="measure one sustained capacity test with both endpoints in one process")
+    parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument("--links", type=int)
     parser.add_argument("--rounds", type=int, default=500)
     args = parser.parse_args()
+    if sys.platform != "darwin" and not (sys.platform.startswith("linux") and args.capacity):
+        parser.error("paired physical footprint needs macOS. Linux supports --capacity")
+    if args.links is None:
+        args.links = 20000 if args.capacity else 128
+    if args.capacity:
+        if len(args.binaries) != 1 or min(args.links, args.idle, args.seconds) < 1:
+            parser.error("--capacity needs one binary and positive links, idle seconds and seconds")
+        measure(args.binaries[0], args.links, args.rounds, args.idle, capacity=args.capacity, seconds=args.seconds)
+        raise SystemExit(0)
     if not 2 <= args.links <= 512 or min(args.repeats, args.idle, args.rounds) < 1:
         parser.error("choose 2..512 links and positive repeats, idle seconds and rounds")
     if args.three_way:

@@ -21,8 +21,9 @@ DIGEST = "4e5f3abb58c4c52562589e178a386e9237fd45a513acff3892f76434fd30b699"
 COUNT_REV = "356dab1429b0587a0c7efb08dc681a870ade3ca8"
 COUNT_DIGEST = "7e18ec6c72065840199cbd685e91520500f1a72de5f70efe96c90268bb15c0b6"
 HISTORICAL = {ORIGINAL_REV[:8]: (ORIGINAL_REV, DIGEST), COUNT_REV[:8]: (COUNT_REV, COUNT_DIGEST)}
-# The checkout must match the bounded gather in 629b89f4.
-SCAN_DIGEST = "a13e2b1b849fd8c047f329cdf118bd61837212dfc6d9041c6cdeab4ede1a0279"
+# 8855727c adds an owned script adapter. Its queue and the extracted
+# bounded gather, delivery and borrowed adapters are unchanged from 629b89f4.
+SCAN_DIGEST = "c665c30c264b4ba6545b03d3c45cd74605ea4b4d7080a47bae98d31fdddb10d2"
 # Original scripts from 541dd60d. Reuse their checks without copying a second
 # version of the client proof suite into this tree.
 PINS = {

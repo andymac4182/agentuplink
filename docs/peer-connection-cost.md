@@ -280,3 +280,65 @@ was 37,021 and 39,085 echoes/s respectively. The median paired change was
 paired change of +2.60%. Neither run resolves an end-to-end throughput
 difference on this host. The isolated codec savings do not justify a
 fleet capacity change.
+
+## Sustained 20,000-connection transport test
+
+The ignored `sustained_peer_capacity` test keeps one authenticated
+HTTP/3 connection per destination and rotates 1 KiB echoes through all
+of them. The client and server share the process. This isolates the
+transport from the [full relay workload](relay-capacity.md#single-host-20000-exit-and-10000-rps-test).
+The server must keep the same population with no replacements. All
+links must return a verified echo during the measurement. Each of 60
+whole seconds must reach at least 10,000 successful responses.
+
+```sh
+TOKIO_WORKER_THREADS=4 cargo test --release --locked -p tunnel-transport \
+  --test peer_stalls -- --exact sustained_peer_capacity --ignored --nocapture
+```
+
+Defaults are 20,000 links, 8 concurrent dials, 12 idle seconds, 5 warmup
+seconds, 11,000 offers/s and up to 256 outstanding calls. For a short
+functional rehearsal set `PEER_LINKS=64 PEER_RPS=1200 PEER_MIN_RPS=1000
+PEER_SECONDS=3 PEER_WARMUP_SECONDS=1 PEER_IDLE_SECONDS=1`. Use the full
+defaults for a capacity result. The latency clock starts at each
+scheduled offer. The report separates unsent requests and responses
+that finished after the measurement.
+
+On Linux and macOS the executable path printed by Cargo's `--no-run` can instead
+be passed to `python3 -I -B scripts/peer-connection-cost.py --capacity
+peer /path/to/peer_stalls`. The sampler excludes setup, warmup and drain.
+It reports process-wide costs including both endpoints. At a fixed
+population, per-pair numbers divide those totals by the link count.
+The `--capacity 9p` variant runs the corresponding mount-rs
+`protocol_integration` executable.
+
+The manual **HTTP load test** workflow also provides a `peer-fleet`
+suite. It offers 12,000 requests/s with four Tokio workers. Check the
+per-second completion log and the `peer-fleet.jsonl` artifact together.
+The threshold remains 10,000 verified responses in every full second.
+
+### HTTP/3 capacity on Linux, 29 December 2026 UTC
+
+At `a20660cc`, the [peer-fleet run](https://github.com/andymac4182/agentuplink/actions/runs/52633370047/job/162877015067)
+opened and verified 20,000 connections in 13.40 seconds. With four Tokio
+workers, 12 seconds idle and five seconds of warmup, the two endpoints
+completed 719,991 verified 1 KiB echoes over the next 60 seconds.
+The mean was 11,999.85/s and the lowest full second was 11,978/s.
+Nine scheduled offers remained unsent at cutoff. All issued requests
+completed inside the window. All 20,000 links answered, with 20,000
+accepted handshakes, 20,000 open connections at the end and zero failed
+streams. Scheduled-to-response latency was 1.16 ms at p50 and 2.40 ms
+at p99. See the [60 counts and process samples](peer-capacity-20261229.json).
+
+| Whole process divided by live links | Idle | Active |
+| --- | ---: | ---: |
+| Median RSS per connected pair | 143.88 KiB | 154.59 KiB |
+| CPU per pair per second | 15.15 µs | 61.75 µs |
+| CPU cores for all 20,000 pairs | 0.303 | 1.235 |
+
+The active process used 102.92 µs of CPU per verified echo, including
+the client, server, measurement and keepalives. The test runs both
+endpoints on one Ubuntu runner and excludes kernel buffers. The endpoints
+use a shared test identity per side and distinct destinations. Device
+authorization, Redis and WebSocket forwarding are measured separately
+by the [relay workload](relay-capacity.md#single-host-20000-exit-and-10000-rps-test).

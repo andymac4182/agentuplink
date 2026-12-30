@@ -890,3 +890,66 @@ async fn connection_cost() -> TestResult {
     serving.await??;
     Ok(())
 }
+
+/// Run in a fresh release process with --exact --ignored --nocapture.
+/// PEER_LINKS counts real QUIC connections using one UDP endpoint per side
+/// and one authenticated test identity per side. This exercises the private
+/// peer transport only. It does not simulate full device sessions.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "sustained HTTP/3 peer capacity, needs several GiB at the default 20,000 links"]
+async fn sustained_peer_capacity() -> TestResult {
+    use mesh_test_support::capacity::{Load, Population};
+
+    let load = Load::configured()?;
+    let limits = PeerTransportLimits {
+        max_connections: load.links(),
+        max_destinations: load.links(),
+        ..Default::default()
+    };
+    let (client, _, endpoint, pins) = endpoints(&limits, &limits)?;
+    let address = endpoint.local_addr()?;
+    let shutdown = CancellationToken::new();
+    let server = PeerServer::new(
+        endpoint.clone(),
+        pins,
+        limits,
+        |_: &TlsIdentity, _: &Request<()>| true,
+        |_: TlsIdentity, _: Request<()>, mut stream: PeerServerStream| async move {
+            stream.send_response(Response::new(())).await?;
+            while let Some(chunk) = stream.recv_chunk().await? {
+                stream.send_chunk(chunk.into_bytes()).await?;
+            }
+            stream.finish().await
+        },
+    )?;
+    let stats = server.diagnostics();
+    let serving = tokio::spawn(server.serve(shutdown.clone()));
+    let outcome = load
+        .run(
+            |index| {
+                let client = client.clone();
+                let destination = PeerDestination::new(address, format!("p{index}.bench.test"));
+                async move { client.connect(destination).await }
+            },
+            |link, body| async move { exchange(&link, &body).await },
+            || {
+                let rows = stats.snapshot().connections;
+                Population {
+                    open: endpoint.open_connections(),
+                    accepted_handshakes: endpoint.stats().accepted_handshakes,
+                    registered: rows.len(),
+                    failed_streams: rows
+                        .iter()
+                        .map(|row| row.error_streams + row.cancelled_streams)
+                        .sum(),
+                }
+            },
+        )
+        .await;
+    shutdown.cancel();
+    let (closed, joined) = tokio::join!(client.shutdown(), serving);
+    outcome?;
+    closed?;
+    joined??;
+    Ok(())
+}

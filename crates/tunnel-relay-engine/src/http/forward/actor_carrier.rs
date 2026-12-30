@@ -25,7 +25,7 @@ impl ActorWriteMode {
 
 /// Writes DATA/FIN/RESET to the owner actor's logical stream.
 pub(crate) struct ActorWriter {
-    pub(super) handle: RelayHandle,
+    pub(super) handle: Arc<RelayHandle>,
     pub(super) key: SessionKey,
     pub(super) stream_id: u64,
     pub(super) operation_id: String,
@@ -46,7 +46,7 @@ impl ActorWriter {
         operation_id: String,
     ) -> Self {
         Self {
-            handle,
+            handle: Arc::new(handle),
             key,
             stream_id,
             operation_id,
@@ -55,44 +55,30 @@ impl ActorWriter {
     }
 }
 
-impl CarrierWriter for ActorWriter {
-    fn hold_handoff_credit(&self) -> bool {
-        self.mode != ActorWriteMode::Filesystem
-    }
-
-    fn ready_data_limit(&self) -> usize {
-        // The handoff semaphore further limits the total to what the
-        // session can admit, including both payload and encoded frame.
-        if self.mode == ActorWriteMode::LargeProxyUpload {
-            HANDOFF_CAPACITY
-        } else {
-            0
-        }
-    }
-
-    async fn data(&mut self, data: Bytes) -> Result<(), CarrierClosed> {
+impl ActorWriter {
+    async fn write(&mut self, data: Bytes, finish: bool) -> Result<(), CarrierClosed> {
         // The registration creates one non-cloneable writer. Borrow it
         // until admission finishes so a later chunk cannot overtake a wait.
         let handle = &self.handle;
-        let key = self.key.clone();
         let stream_id = self.stream_id;
-        let operation_id = self.operation_id.clone();
         let reset_on_refusal = self.mode != ActorWriteMode::Filesystem;
         let body = tunnel_http_bridge::carrier::into_payload(data);
         let result = if reset_on_refusal {
             handle
-                .write_http_stream(key.clone(), stream_id, operation_id.clone(), body)
+                .write_http_stream(&self.key, stream_id, &self.operation_id, body, finish)
                 .await
         } else {
             // The filesystem carrier retains its own refusal and close
             // handling. It shares the raw DATA codec with HTTP.
             handle
-                .write_echo_stream(key.clone(), stream_id, operation_id.clone(), body)
+                .write_echo_stream(self.key.clone(), stream_id, self.operation_id.clone(), body)
                 .await
-                .map(drop)
+                .map(|_| true)
         };
         match result {
-            Ok(()) => Ok(()),
+            Ok(false) => Err(CarrierClosed),
+            Ok(true) if finish && !reset_on_refusal => self.finish().await,
+            Ok(true) => Ok(()),
             Err(error) => {
                 // M6-C190: a closed code only, never the outcome's
                 // bytes.
@@ -121,9 +107,9 @@ impl CarrierWriter for ActorWriter {
                 // retried.
                 let _ = handle
                     .reset_http_stream(
-                        key,
+                        self.key.clone(),
                         stream_id,
-                        operation_id,
+                        self.operation_id.clone(),
                         reset_reason_for(ResetDetail {
                             code: HttpErrorCode::StreamInterrupted,
                             execution: Execution::Unknown,
@@ -133,6 +119,30 @@ impl CarrierWriter for ActorWriter {
                 Err(CarrierClosed)
             }
         }
+    }
+}
+
+impl CarrierWriter for ActorWriter {
+    fn hold_handoff_credit(&self) -> bool {
+        self.mode != ActorWriteMode::Filesystem
+    }
+
+    fn ready_data_limit(&self) -> usize {
+        // The handoff semaphore further limits the total to what the
+        // session can admit, including both payload and encoded frame.
+        if self.mode == ActorWriteMode::LargeProxyUpload {
+            HANDOFF_CAPACITY
+        } else {
+            0
+        }
+    }
+
+    fn data(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
+        self.write(data, false)
+    }
+
+    fn last(&mut self, data: Bytes) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
+        self.write(data, true)
     }
 
     fn finish(&mut self) -> impl Future<Output = Result<(), CarrierClosed>> + Send {
@@ -167,7 +177,7 @@ impl CarrierWriter for ActorWriter {
 
 /// Reads the owner actor's logical stream.
 pub(crate) struct ActorReader {
-    handle: RelayHandle,
+    handle: Arc<RelayHandle>,
     key: SessionKey,
     stream_id: u64,
     operation_id: String,
@@ -345,7 +355,7 @@ impl CarrierReader for ActorReader {
 /// Build both carriers for an admitted HTTP stream plus the task that turns
 /// the actor's out-of-band RESET observation into the bridge signal.
 pub(crate) fn actor_carriers(
-    handle: &RelayHandle,
+    handle: &Arc<RelayHandle>,
     registration: HttpStreamRegistration,
 ) -> (ActorWriter, ActorReader, JoinHandle<()>, PauseSignal) {
     carriers(handle, registration, ActorWriteMode::Http)
@@ -355,14 +365,14 @@ pub(crate) fn actor_carriers(
 /// consumer direction without a relay RESET, so the session's close code is
 /// still the device's (M6-C190 review).
 pub(crate) fn actor_carriers_without_refusal_reset(
-    handle: &RelayHandle,
+    handle: &Arc<RelayHandle>,
     registration: HttpStreamRegistration,
 ) -> (ActorWriter, ActorReader, JoinHandle<()>, PauseSignal) {
     carriers(handle, registration, ActorWriteMode::Filesystem)
 }
 
 pub(super) fn carriers(
-    handle: &RelayHandle,
+    handle: &Arc<RelayHandle>,
     registration: HttpStreamRegistration,
     mode: ActorWriteMode,
 ) -> (ActorWriter, ActorReader, JoinHandle<()>, PauseSignal) {
@@ -393,16 +403,18 @@ pub(super) fn carriers(
             after_fin: peer.after_fin,
         });
     });
+    // Both pumps can outlive the request task. Share its handle without
+    // cloning every actor channel, supervisor and diagnostic for each pump.
     (
         ActorWriter {
-            handle: handle.clone(),
+            handle: Arc::clone(handle),
             key: base.key.clone(),
             stream_id: base.stream_id,
             operation_id: base.operation_id.clone(),
             mode,
         },
         ActorReader {
-            handle: handle.clone(),
+            handle: Arc::clone(handle),
             key: base.key,
             stream_id: base.stream_id,
             operation_id: base.operation_id,

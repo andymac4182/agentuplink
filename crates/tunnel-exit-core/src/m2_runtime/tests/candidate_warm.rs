@@ -57,7 +57,7 @@ impl Warm {
             .opened = opened;
         assert!(deliver.send(Box::new(client)).is_ok());
         let event = CarrierEvent::CandidateOpened {
-            attempt: self.attempt.clone(),
+            attempt: Box::new(self.attempt.clone()),
         };
         assert!(self.actor.events.try_send(ActorEvent::Data(event)).is_ok());
         server

@@ -13,17 +13,22 @@ use serde_json::json;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tunnel_exit_node::{
-    ConnectConfig, ConnectionConfig, ConnectionTransport, CredentialConfig, HttpProxyConfig,
-    LocalExport, LocalExportKind,
+    ClientError, ConnectConfig, ConnectOptions, ConnectionConfig, ConnectionTransport,
+    CredentialConfig, HttpProxyConfig, LocalExport, LocalExportKind, Readiness,
     connector::{self, ConnectorOptions},
     credentials::PinnedCredentials,
+    http_forward::{HttpExport, HttpHandlers},
     supervisor::{
         self, OfflineStop, Resilience, StopChannel, SupervisorIpcMode, SupervisorOptions,
     },
 };
+use tunnel_http_forward::{
+    Profile,
+    proxy::{DEFAULT_REQUEST_BYTES, DEFAULT_RESPONSE_BYTES, policies},
+};
 use uuid::Uuid;
 
-use crate::{Arguments, Exit, Failure, Fleet, Kind};
+use crate::{Arguments, Exit, Failure, Fleet, Kind, origin};
 
 /// What the whole process counts, and says each second.
 #[derive(Default)]
@@ -135,19 +140,27 @@ impl connector::Observer for Told {
 fn own(
     kind: Kind,
     fleet: &Fleet,
-    ca: &[u8],
-    (device, service): (Uuid, Uuid),
-    (certificate, key): (&str, &str),
-) -> Result<SupervisorOptions, Failure> {
-    let pinned = PinnedCredentials::from_pem(certificate.as_bytes(), key.as_bytes(), ca)
-        .map_err(|error| error.to_string())?;
-    let config = ConnectConfig {
+    ca: &Arc<[u8]>,
+    device: Uuid,
+    (certificate, key): (String, String),
+) -> Result<ConnectConfig, Failure> {
+    // Hand the key buffer to the SDK's wiping owner. Drop the input chain
+    // after pinning instead of keeping both copies throughout the session.
+    let pinned = PinnedCredentials::from_pem_with_shared_ca(
+        certificate.as_bytes(),
+        key.into_bytes(),
+        Arc::clone(ca),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(ConnectConfig {
         device_id: device.to_string(),
         relay_url: format!("wss://127.0.0.1:{}/v1/tunnel/control", fleet.device_port),
         credentials: CredentialConfig {
             pinned: Some(pinned),
             ..Default::default()
         },
+        // ConnectConfig's default echo service is not part of this fleet.
+        exports: Default::default(),
         connection: ConnectionConfig {
             transport: match kind {
                 Kind::Masque => ConnectionTransport::Masque,
@@ -156,22 +169,29 @@ fn own(
             },
             ..Default::default()
         },
-        exports: [(
-            service.to_string(),
-            LocalExport {
-                kind: LocalExportKind::HttpForward,
-                proxy: Some(HttpProxyConfig {
-                    upstream: format!("http://127.0.0.1:{}", fleet.origin_port),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        )]
-        .into_iter()
-        .collect(),
         ..Default::default()
-    };
-    Ok(SupervisorOptions {
+    })
+}
+
+/// The operator's export map reserves space for several large service
+/// descriptions. An embedded exit needs it only while connecting.
+fn exporting(mut config: ConnectConfig, service: Uuid, port: Option<u16>) -> ConnectConfig {
+    config.exports.insert(
+        service.to_string(),
+        LocalExport {
+            kind: LocalExportKind::HttpForward,
+            proxy: port.map(|port| HttpProxyConfig {
+                upstream: format!("http://127.0.0.1:{port}"),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    config
+}
+
+fn supervised(config: ConnectConfig) -> SupervisorOptions {
+    SupervisorOptions {
         config,
         reconnect: true,
         cua_opt_in: false,
@@ -180,10 +200,69 @@ fn own(
         owner_busy_startup_grace: true,
         resilience: Resilience::Unattended,
         reconnect_now: Default::default(),
-    })
+    }
 }
 
-async fn hold(kind: Kind, exit: Exit, place: Arc<(Fleet, Vec<u8>, PathBuf)>, mut seen: Seen) {
+/// The CLI supervisor supplies its own proxy handlers. An embedding host
+/// registers its handler on every connection and observes readiness itself.
+async fn embedded(
+    config: ConnectConfig,
+    service: Uuid,
+    export: HttpExport,
+    seen: &mut Seen,
+) -> Result<(), String> {
+    let initial = Duration::from_millis(config.reconnect.initial_delay_ms);
+    let maximum = Duration::from_millis(config.reconnect.max_delay_ms);
+    let mut delay = initial;
+    loop {
+        // Keep the handshake state out of the long-lived readiness wait.
+        let session = Box::pin(async {
+            let handlers = HttpHandlers::new().with_export(service.to_string(), export.clone());
+            let options = ConnectOptions::new(exporting(config.clone(), service, None));
+            let mut connection =
+                tunnel_exit_node::connect_with_http_handlers(options, handlers).await?;
+            connection.wait_ready().await?;
+            Ok::<_, ClientError>(connection)
+        })
+        .await;
+        let wait = match session {
+            Ok(connection) => {
+                seen.is_ready(true);
+                let mut readiness = connection.readiness();
+                if let Ok(state) = readiness
+                    .wait_for(|s| matches!(s, Readiness::Closed { .. }))
+                    .await
+                    && let Readiness::Closed { reason } = &*state
+                {
+                    seen.note(reason);
+                }
+                delay = initial;
+                initial
+            }
+            Err(error) => {
+                seen.note(&error.to_string());
+                if !error.retryable() && !matches!(error, ClientError::OwnerBusy) {
+                    return Err(error.to_string());
+                }
+                let wait = error.retry_after().unwrap_or_default().max(delay);
+                delay = (delay * 2).min(maximum);
+                wait
+            }
+        };
+        seen.is_ready(false);
+        tokio::time::sleep(wait).await;
+    }
+}
+
+// Box the two other hosts' futures only on their own paths. An embedded
+// exit would otherwise reserve space for the largest of all three hosts.
+async fn hold(
+    kind: Kind,
+    exit: Exit,
+    place: Arc<(Fleet, Arc<[u8]>, PathBuf)>,
+    mut seen: Seen,
+    profile: Option<Arc<Profile>>,
+) {
     let (fleet, ca, directory) = &*place;
     let ended = match exit {
         Exit::Own {
@@ -191,12 +270,18 @@ async fn hold(kind: Kind, exit: Exit, place: Arc<(Fleet, Vec<u8>, PathBuf)>, mut
             service,
             certificate,
             key,
-        } => match own(kind, fleet, ca, (device, service), (&certificate, &key)) {
-            Ok(options) => {
-                let (_running, mut stop) = StopChannel::new();
-                supervisor::run(options, &mut stop, &mut seen)
-                    .await
-                    .map_err(|error| format!("{error:?}"))
+        } => match own(kind, fleet, ca, device, (certificate, key)) {
+            Ok(config) => {
+                if let Some(profile) = profile {
+                    let export = origin::embedded(profile, format!("{device}.{service}"));
+                    embedded(config, service, export, &mut seen).await
+                } else {
+                    let options = supervised(exporting(config, service, Some(fleet.origin_port)));
+                    let (_running, mut stop) = StopChannel::new();
+                    Box::pin(supervisor::run(options, &mut stop, &mut seen))
+                        .await
+                        .map_err(|error| format!("{error:?}"))
+                }
             }
             Err(error) => Err(error.to_string()),
         },
@@ -210,8 +295,11 @@ async fn hold(kind: Kind, exit: Exit, place: Arc<(Fleet, Vec<u8>, PathBuf)>, mut
                 sealing: None,
             };
             let (told, mut hears) = tokio::sync::mpsc::unbounded_channel();
-            let running = connector::run(options, Arc::new(Told(told)), CancellationToken::new());
-            tokio::pin!(running);
+            let mut running = Box::pin(connector::run(
+                options,
+                Arc::new(Told(told)),
+                CancellationToken::new(),
+            ));
             loop {
                 tokio::select! {
                     ended = &mut running => break ended,
@@ -229,23 +317,35 @@ async fn hold(kind: Kind, exit: Exit, place: Arc<(Fleet, Vec<u8>, PathBuf)>, mut
 
 pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     let kind: Kind = arguments.get("kind", Kind::WebSocket)?;
+    let profile = if arguments.get("embedded", false)? {
+        if kind == Kind::T3 {
+            return Err("embedded handlers require private exits".into());
+        }
+        Some(Arc::new(policies(
+            DEFAULT_REQUEST_BYTES,
+            DEFAULT_RESPONSE_BYTES,
+        )?))
+    } else {
+        None
+    };
     let (from, count) = (arguments.get("from", 0)?, arguments.get("count", 100)?);
     let rate: u32 = arguments.get("rate", 100)?;
     let fleet = arguments.fleet()?;
     let exits = arguments.exits(kind, from, count)?;
-    let ca = std::fs::read(arguments.directory.join("device-server-ca.pem"))?;
+    let ca: Arc<[u8]> = std::fs::read(arguments.directory.join("device-server-ca.pem"))?.into();
     let counts = Arc::new(Counts::default());
     counts.clone().tell();
     let place = Arc::new((fleet, ca, arguments.directory.clone()));
     let mut ticks = tokio::time::interval(Duration::from_secs(1) / rate.max(1));
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
     for exit in exits {
+        let exit = exit?;
         ticks.tick().await;
         let seen = Seen {
             counts: counts.clone(),
             ready: false,
         };
-        tokio::spawn(hold(kind, exit, place.clone(), seen));
+        tokio::spawn(hold(kind, exit, place.clone(), seen, profile.clone()));
     }
     std::future::pending().await
 }

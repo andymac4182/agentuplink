@@ -515,7 +515,9 @@ impl M2Actor {
                     self.status_projection.record_exchange(fs);
                     self.publish_status();
                 }
-                self.service_registry.diagnostics().record(record);
+                if let Some(ring) = self.service_registry.exchange_diagnostics() {
+                    ring.record(record);
+                }
                 Ok(())
             }
         }

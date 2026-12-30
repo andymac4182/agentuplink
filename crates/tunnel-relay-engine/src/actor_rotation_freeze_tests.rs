@@ -4723,10 +4723,10 @@ async fn short_unary_echo_between_samples_restarts_idle_park_window() {
     let idle_start = Instant::now();
     let park_after = StdDuration::from_secs(60);
     let old_deadline = idle_start + park_after;
-    fixture.actor.maintain_idle_park(&key, idle_start);
+    fixture.actor.maintain_idle_parks(idle_start);
     fixture
         .actor
-        .maintain_idle_park(&key, old_deadline - StdDuration::from_millis(500));
+        .maintain_idle_parks(old_deadline - StdDuration::from_millis(500));
     assert!(fixture.drain_control().is_empty());
 
     let (stream_id, _, _, mut receiver) = fixture.admit_unary_echo(UNARY_BODY).await;
@@ -4747,11 +4747,9 @@ async fn short_unary_echo_between_samples_restarts_idle_park_window() {
     assert!(fixture.session().pending.is_empty());
     assert!(fixture.session().unary_tombstones.is_empty());
 
-    fixture.actor.maintain_idle_park(&key, old_deadline);
+    fixture.actor.maintain_idle_parks(old_deadline);
     assert!(fixture.drain_control().is_empty(), "old idle deadline");
-    fixture
-        .actor
-        .maintain_idle_park(&key, old_deadline + park_after);
+    fixture.actor.maintain_idle_parks(old_deadline + park_after);
     assert!(matches!(
         fixture.drain_control().as_slice(),
         [ControlMessage::DataPark(park)] if park.generation == generation
@@ -5218,6 +5216,8 @@ async fn an_http_stream_is_forgotten_at_its_own_close_once_its_proof_is_complete
     assert_eq!(forgets[0].operation_id, OPERATION_ID);
 }
 
+#[path = "actor_http_last_write_tests.rs"]
+mod http_last_write_tests;
 #[path = "actor_http_status_tests.rs"]
 mod http_status_tests;
 

@@ -1240,12 +1240,16 @@ where
         LastLook::default(),
     );
     let places = Places::new(limits);
-    let diagnostics = diagnostics_slot.as_ref().and_then(|slot| {
-        slot.diagnostics.register(
-            slot,
+    // An explicit close can precede the end of this task. Drop the lease
+    // before its close waiter and before the `ended` guard signals the end.
+    let closed = std::pin::pin!(link.close.cancelled());
+    let lease = diagnostics_slot;
+    let diagnostics = lease.as_ref().and_then(|slot| {
+        slot.register(
             identity.role_id(),
             server_name,
             &shared,
+            closed,
             places.free.clone(),
             limits.max_streams_per_connection,
         )

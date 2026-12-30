@@ -1,0 +1,300 @@
+"""Portable counters and strict whole-fleet throughput accounting."""
+
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import ssl
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+
+
+script = runpy.run_path(str(Path(__file__).with_name("relay-fleet.py")))
+Fleet = script["Fleet"]
+
+
+def options(*args):
+    with patch.object(sys, "argv", ["relay-fleet.py", *args]):
+        return script["arguments"]()
+
+
+class Capacity(unittest.TestCase):
+    def setUp(self):
+        self.options = options("--ws", "20000", "--target-rps", "10000", "--calls", "12500x256/256",
+                               "--call-seconds", "70", "--trim-seconds", "5")
+        self.held = dict(ws=20000, h2=0, h3=0, t3=0)
+        self.exits = dict(ws=20000, ready=20000, losses=0, ended=0, connects=20000)
+        bins = [12500] * 70
+        bins[0], bins[5], bins[64], bins[-1] = 500, 10000, 10002, 1234
+        self.metrics = dict(ready=True, min_sessions=20000, max_sessions=20000, max_gap_seconds=0.31)
+        self.result = dict(relay_samples=self.metrics, rate=12500, targets=20000, verified_targets=20000, trim_seconds=5,
+                           completed_per_second=bins,
+                           asked=875000, answered=875000, failures={}, answered_after_window=875000 - sum(bins))
+
+    def check_capacity(self, *, minimum=20000, complete=True, **changes):
+        return script["capacity"](self.result, self.held, self.exits, dict(self.exits, **changes),
+                                  minimum, complete, 12500, self.options)
+
+    def test_only_the_middle_sixty_full_seconds_count(self):
+        result = self.check_capacity()
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["measured_seconds"], 60)
+        self.assertEqual(result["completed_per_second"], [10000] + [12500] * 58 + [10002])
+        self.assertEqual(result["minimum_rps"], 10000)
+        self.assertEqual(result["verified"], 745002)
+        self.assertEqual(result["verified_rps"], 745002 / 60)
+
+    def test_drain_and_faster_seconds_cannot_cover_a_miss(self):
+        self.result["completed_per_second"][15] = 0
+        self.result["answered_after_window"] += 12500
+        self.assertFalse(self.check_capacity()["passed"])
+        self.assertEqual(self.check_capacity()["minimum_rps"], 0)
+
+    def test_failure_outside_the_window_or_incomplete_coverage_fails(self):
+        for key, value in (("failures", {"refused": 1}), ("asked", 874999), ("answered", 874999),
+                           ("rate", 12000), ("answered_after_window", 0), ("targets", 19999),
+                           ("verified_targets", 19999), ("trim_seconds", 4)):
+            with self.subTest(key=key), patch.dict(self.result, {key: value}):
+                self.assertFalse(self.check_capacity()["passed"])
+        for changes in (dict(minimum=19999), dict(complete=False), dict(ended=1), dict(losses=1),
+                        dict(ready=19999), dict(connects=20001), dict(ws=19999, h3=1)):
+            with self.subTest(changes=changes):
+                self.assertFalse(self.check_capacity(**changes)["passed"])
+
+    def test_missing_or_invalid_completion_counts_fail_closed(self):
+        for value in (None, [0] * 69, [0] * 71, [True] * 70, [-1] * 70):
+            with patch.dict(self.result, completed_per_second=value), self.assertRaises(SystemExit):
+                self.check_capacity()
+
+    def test_relay_must_independently_confirm_the_whole_fleet(self):
+        for changes in (dict(ready=False), dict(min_sessions=19999), dict(max_sessions=20001),
+                        dict(max_gap_seconds=1.01)):
+            with self.subTest(changes=changes), patch.dict(self.metrics, changes):
+                self.assertFalse(self.check_capacity()["passed"])
+
+    def test_priming_requires_a_complete_verified_sweep_including_drain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.options.prime_rps = 800
+            fleet = Fleet(self.options, Path(directory))
+            fleet.counts = Mock(return_value=self.exits)
+            fleet.call_coverage = Mock(return_value=(20000, True))
+            replies = dict(targets=20000, asked=20000, answered=20000, answered_after_window=50, failures={})
+            fleet.run, fleet.report = Mock(return_value=json.dumps(replies)), Mock()
+            fleet.prime(self.held)
+            args = fleet.run.call_args.args
+            self.assertEqual(args[args.index("--seconds") + 1], 25)
+            self.assertTrue(fleet.report.call_args.kwargs["passed"])
+            fleet.run.return_value = json.dumps(dict(replies, answered=19999))
+            with self.assertRaisesRegex(SystemExit, "failed to prime"):
+                fleet.prime(self.held)
+
+    def test_report_diagnostics_before_a_failed_gate_exits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            fleet = Fleet(self.options, Path(directory))
+            fleet.exits = [Mock()]
+            fleet.snapshot, fleet.compare, fleet.report = Mock(), Mock(return_value={}), Mock()
+            fleet.call_coverage = Mock(return_value=(20000, True))
+
+            def counts(positions=None):
+                if positions is not None:
+                    positions["ws"] = 0
+                return self.exits
+
+            fleet.counts = counts
+            fleet.run = Mock(return_value=json.dumps(self.result))
+            observer = lambda _: contextlib.nullcontext(self.metrics)
+            with patch.dict(Fleet.call.__globals__, observe_relay=observer):
+                fleet.call(self.held)
+            report = fleet.report.call_args.kwargs
+            self.assertTrue(report["capacity"]["passed"])
+            self.assertEqual(report["spread"], "many")
+            self.assertEqual(fleet.run.call_count, 1)
+            fleet.call_coverage.return_value = (19999, True)
+            with patch.dict(Fleet.call.__globals__, observe_relay=observer), self.assertRaisesRegex(SystemExit, "target missed"):
+                fleet.call(self.held)
+            self.assertFalse(fleet.report.call_args.kwargs["capacity"]["passed"])
+
+
+class RelayMetrics(unittest.TestCase):
+    def setUp(self):
+        self.values = dict(ready=1, device_sessions=20000, device_sockets=40000,
+                           actor_busy_microseconds_total=500000, actor_commands_total=23000,
+                           actor_queue_depth=3, actor_policy_tick_max_microseconds=350)
+        self.lines = "".join(f"tunnel_relay_{k} {v}\n" for k, v in self.values.items())
+
+    def test_parse_only_the_required_counters(self):
+        with patch("http.client.HTTPConnection") as connect:
+            response = connect.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = (self.lines + "tunnel_relay_other 33\n").encode()
+            self.assertEqual(script["relay_metrics"](1234), self.values)
+            connect.return_value.request.assert_called_once_with("GET", "/metrics")
+            for bad in ("", self.lines * 2, self.lines.replace("ready 1", "ready -1")):
+                response.read.return_value = bad.encode()
+                with self.assertRaises(RuntimeError):
+                    script["relay_metrics"](1234)
+            response.status = 503
+            with self.assertRaises(RuntimeError):
+                script["relay_metrics"](1234)
+
+    def test_samples_include_short_lived_losses_and_counter_deltas(self):
+        mid = dict(self.values, ready=0, device_sessions=19999, actor_queue_depth=32)
+        end = dict(self.values, actor_busy_microseconds_total=1500000, actor_commands_total=28000)
+        rows = [(5, self.values), (5.5, mid), (7, end)]
+        report = script["relay_summary"](rows)
+        self.assertEqual(report, dict(samples=3, max_gap_seconds=1.5, ready=False,
+                                      min_sessions=19999, max_sessions=20000,
+                                      min_sockets=40000, max_sockets=40000,
+                                      actor_busy_fraction=0.5, actor_commands_per_second=2500,
+                                      actor_max_queue=32, largest_policy_tick_us=350))
+        for invalid in (rows[:1], [rows[1], rows[0]], rows + [(8, self.values)]):
+            with self.assertRaises(RuntimeError):
+                script["relay_summary"](invalid)
+
+
+class Runner(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name)
+
+    def test_reject_incompatible_options(self):
+        for args in (("--relay-workers", "0"), ("--exit-workers", "-1"), ("--private", "--t3", "1"), ("--embedded",), ("--loopback-ports", "--ws", "1"),
+                     ("--loopback-ports", "--private", "--ws", "1", "--h2", "1"),
+                     ("--loopback-ports", "--private", "--ws", "1", "--device-host", "example.test"),
+                     ("--target-rps", "1", "--calls", "100x8/8", "--ws", "1", "--trim-seconds", "10"),
+                     ("--target-rps", "1", "--calls", "100x8/8", "--ws", "1", "--spread", "few")):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(*args)
+
+    def test_private_configuration_and_embedded_workers(self):
+        opts = options("--private", "--embedded", "--loopback-ports", "--ws", "2", "--per-process", "1",
+                       "--relay-workers", "3", "--exit-workers", "1")
+        fleet = Fleet(opts, self.path)
+        fleet.spawn, fleet.run, fleet.report = Mock(), Mock(), Mock()
+        fleet.until = lambda ready, *_: self.assertTrue(ready())
+        fleet.redis_command = Mock(return_value="PONG")
+        config = self.path / "relay.toml"
+        config.write_text("[http_forward]\nprofiles = []\n[public]\ndomain = 'example.test'\n")
+        (self.path / "plan.json").write_text("{}")
+        (self.path / "fleet.json").write_text('{"consumer_port": 9000}')
+        listener = Mock(return_value=True)
+        with patch.object(ssl, "HAS_TLSv1_3", True), patch.dict(Fleet.start_relay.__globals__, listens=listener):
+            fleet.prepare()
+        self.assertEqual(config.read_text(), "[http_forward]\nprofiles = []\n")
+        self.assertEqual(fleet.run.call_args.args[2], "private-catalog")
+        listener.assert_called_once_with(9000)
+        self.assertEqual([call.args[0] for call in fleet.spawn.call_args_list], ["redis", "relay"])
+        self.assertEqual(fleet.spawn.call_args.kwargs["env"]["TOKIO_WORKER_THREADS"], "3")
+        fleet.counts, fleet.snapshot, fleet.compare = Mock(return_value={"ready": 2}), Mock(), Mock(return_value={})
+        fleet.grow(dict(ws=2, h2=0, h3=0, t3=0), dict.fromkeys(script["KINDS"], 0))
+        for call in fleet.spawn.call_args_list[-2:]:
+            self.assertEqual(call.args[1][-4:], ["--embedded", "true", "--loopback-ports", "true"])
+            self.assertEqual(call.kwargs["env"]["TOKIO_WORKER_THREADS"], "1")
+
+    def test_complete_worker_samples_cover_both_boundaries(self):
+        fleet = Fleet(options("--ws", "3"), self.path)
+        worker = Mock()
+        worker.poll.return_value = None
+        path = self.path / "samples"
+        fleet.exits = [(worker, "ws", path)]
+
+        def row(timestamp, ready=3):
+            return json.dumps(dict(seconds=timestamp, ready=ready, connects=3, losses=0, ended=0)) + "\n"
+
+        path.write_text("prior samples\n" * 120 + row(1) + row(1.5)[:12])
+        positions = {}
+        self.assertEqual(fleet.counts(positions)["ready"], 3)
+        with path.open("a") as stream:
+            stream.write(row(1.5)[12:] + row(2, 2) + row(2.5))
+
+        def publish(ready, *_):
+            self.assertFalse(ready())
+            with path.open("a") as stream:
+                stream.write(row(3))
+            self.assertTrue(ready())
+
+        fleet.until = publish
+        self.assertEqual(fleet.call_coverage(positions), (2, True))
+        path.write_text(row(1))
+        fleet.counts(positions)
+        self.assertEqual(fleet.call_coverage(positions), (3, False))
+        worker.poll.return_value = 1
+        with self.assertRaises(SystemExit):
+            fleet.counts()
+
+    def test_per_exit_costs_keep_relay_separate(self):
+        fleet = Fleet(options(), self.path)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            fleet.report("idle", exits=dict(ready=20000), relay_mib=1000, relay_cores=0.005,
+                         relay_footprint_mib=1250, exits_mib=2500)
+        record = json.loads(out.getvalue())
+        self.assertEqual(record["relay_rss_kib_per_exit"], 51.2)
+        self.assertEqual(record["relay_footprint_kib_per_exit"], 64.0)
+        self.assertEqual(record["relay_cpu_us_per_exit_second"], 0.25)
+
+    def test_active_cost_accounts_for_separate_device_sockets_and_drain(self):
+        fleet = Fleet(options(), self.path)
+        samples = dict(min_sockets=40000, max_sockets=40000, max_gap_seconds=0.5, ready=True)
+        data = dict(exits=dict(ready=20000), relay_samples=samples, relay_mib=1000, relay_cores=2,
+                    relay_footprint_mib=1250, exits_cores=1, redis_cores=0.5, sample_seconds=72,
+                    asked=720000, answered=720000, failures={}, answered_after_window=250)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            fleet.report("calls", **data)
+        row = json.loads(out.getvalue())
+        self.assertEqual(row["relay_rss_kib_per_device_socket"], 25.6)
+        self.assertEqual(row["relay_footprint_kib_per_device_socket"], 32.0)
+        self.assertEqual(row["relay_cpu_us_per_device_socket_second"], 50.0)
+        self.assertEqual(row["relay_cpu_us_per_answer"], 200.0)
+        self.assertEqual(row["redis_cpu_us_per_answer"], 50.0)
+        self.assertEqual(row["exits_cpu_us_per_answer"], 100.0)
+        samples["min_sockets"] -= 1
+        data["answered"] -= 1
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            fleet.report("calls", **data)
+        row = json.loads(out.getvalue())
+        self.assertNotIn("relay_rss_kib_per_device_socket", row)
+        self.assertNotIn("relay_cpu_us_per_answer", row)
+
+    def test_fleet_uses_physical_paths_in_disposable_tls_config(self):
+        root = self.path / "root"
+        root.mkdir()
+        alias = self.path / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+        self.assertEqual(Fleet(options(), alias).directory, root.resolve())
+
+    def test_capacity_sampler_parses_proc_stat_fields_and_reads_a_live_process(self):
+        sampler = runpy.run_path(str(Path(__file__).with_name("peer-connection-cost.py")))
+        stat = "1234 (test (name) here) R " + " ".join(str(field) for field in range(4, 27))
+        self.assertEqual(sampler["linux_counters"](stat, 100, 4096), (96, 0.29, None, None, None))
+        resident, cpu, *_ = sampler["sample"](os.getpid())
+        self.assertGreater(resident, 0)
+        self.assertAlmostEqual(cpu, time.process_time(), delta=0.1)
+
+    def test_default_linux_and_mac_mode_and_live_counters(self):
+        defaults = options()
+        self.assertEqual(defaults.spread, "both")
+        self.assertFalse(defaults.private or defaults.embedded or defaults.loopback_ports)
+        read = script["usage"]
+        before = read(os.getpid())
+        with open(os.devnull) as _file:
+            after = read(os.getpid())
+        self.assertEqual(after["files"], before["files"] + 1)
+        self.assertGreater(after["mib"], 0)
+        self.assertGreaterEqual(after["cpu"], before["cpu"])
+        self.assertAlmostEqual(after["cpu"], time.process_time(), delta=0.1)
+        self.assertGreater(script["busy"]()[0], 0)
+        if sys.platform == "darwin":
+            self.assertGreater(after["footprint_mib"], 0)
+            self.assertIsNone(after["peak_mib"])
+            self.assertIsNone(script["waited"](os.getpid()))
+            self.assertIsNone(script["busy"]()[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

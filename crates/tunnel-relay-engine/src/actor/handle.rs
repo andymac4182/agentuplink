@@ -1106,15 +1106,18 @@ impl RelayHandle {
     /// The pump owns at most one unaccepted DATA chunk. Only the owner actor
     /// can return it for lack of space, before any sequence or replay change.
     /// Losing a reply after dispatch is always an unknown outcome.
+    /// A successful DATA with a refused FIN returns Ok(false). Only a DATA
+    /// failure triggers the writer's refusal RESET.
     pub(crate) async fn write_http_stream(
         &self,
-        key: SessionKey,
+        session: &SessionKey,
         stream_id: u64,
-        operation_id: String,
+        operation: &str,
         mut body: Vec<u8>,
-    ) -> Result<(), EchoOutcome> {
-        let mut key = key;
-        let mut operation_id = operation_id;
+        finish: bool,
+    ) -> Result<bool, EchoOutcome> {
+        let mut key = session.clone();
+        let mut operation_id = operation.to_owned();
         loop {
             let (response, receiver) = oneshot::channel();
             self.tx
@@ -1123,7 +1126,11 @@ impl RelayHandle {
                     stream_id,
                     operation_id,
                     body,
-                    response: StreamWriteReply::Http(response),
+                    response: if finish {
+                        StreamWriteReply::HttpLast(response)
+                    } else {
+                        StreamWriteReply::Http(response)
+                    },
                 })
                 .await
                 .map_err(|_| EchoOutcome::Failure {
@@ -1135,7 +1142,15 @@ impl RelayHandle {
                 execution: "unknown",
             };
             match self.reply(receiver).await.ok_or_else(interrupted)?? {
-                HttpWrite::Accepted => return Ok(()),
+                HttpWrite::Finished(queued) => return Ok(queued),
+                HttpWrite::Accepted if finish => {
+                    // A busy writer kept its ordinary maintenance turn
+                    // between DATA and FIN. Never resubmit the DATA.
+                    return Ok(self
+                        .finish_http_stream(session.clone(), stream_id, operation.to_owned())
+                        .await);
+                }
+                HttpWrite::Accepted => return Ok(true),
                 HttpWrite::Waiting(wait) => {
                     tokio::select! {
                         biased;

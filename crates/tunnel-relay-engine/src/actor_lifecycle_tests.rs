@@ -1281,6 +1281,40 @@ async fn more_sockets_than_one_batch_can_end_together() {
     cancel.cancel();
 }
 
+/// A consumed notification must rearm. No timer, new command or unrelated
+/// producer is needed to wake the actor after the next cleanup.
+#[tokio::test(start_paused = true)]
+async fn cleanup_wakes_rearm_across_commands_and_idle_waits() {
+    let cancel = CancellationToken::new();
+    let handle = test_handle_with_cancel(cancel.clone());
+    let free = handle.terminal_cleanup.tx.capacity();
+    for epoch in 1..=4 {
+        for _ in 0..16 {
+            handle.snapshot().await.expect("running relay");
+        }
+        let stale = super::SessionKey {
+            tenant_id: Uuid::from_u128(1),
+            device_id: Uuid::from_u128(2),
+            session_id: "stale".to_owned(),
+            epoch,
+        };
+        let place = handle.terminal_cleanup.place().expect("free slot");
+        drop(handle.control_cleanup_guard(stale, Some(place)));
+        assert_eq!(handle.terminal_cleanup.tx.capacity(), free - 1);
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+            if handle.terminal_cleanup.tx.capacity() == free {
+                break;
+            }
+        }
+        assert_eq!(handle.terminal_cleanup.tx.capacity(), free);
+    }
+    cancel.cancel();
+    timeout(Duration::from_secs(2), handle.join_actor_task())
+        .await
+        .expect("a pending shutdown waiter wakes the idle relay");
+}
+
 /// The queue is as long as it can be when a command comes.  The command has
 /// its answer after one batch of it, not after all.
 #[tokio::test]

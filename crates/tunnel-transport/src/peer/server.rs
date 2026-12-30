@@ -543,14 +543,15 @@ where
         LastLook::default(),
     );
     let places = Places::new(limits);
-    // The cell lease is held to the end of this connection: dropping it
-    // removes the entry registered here.
-    let connection_diagnostics = diagnostics_slot.as_ref().and_then(|slot| {
-        slot.diagnostics.register(
-            slot,
+    // Drop the cell lease (and remove the row) before the close waiter.
+    let closed = std::pin::pin!(connection.closed());
+    let lease = diagnostics_slot;
+    let connection_diagnostics = lease.as_ref().and_then(|slot| {
+        slot.register(
             identity.role_id(),
             observed_server_name(&connection),
             &link,
+            closed,
             places.free.clone(),
             limits.max_streams_per_connection,
         )

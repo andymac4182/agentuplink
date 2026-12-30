@@ -1,8 +1,12 @@
 //! Planned-drain state machines and server connection diagnostics.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+use std::{
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    task::{Context, Wake, Waker},
 };
 
 use mesh_transport::requests::RequestCounters;
@@ -565,9 +569,47 @@ pub(super) struct PeerServerConnectionDiagnostics {
     pub(super) requests: RequestCounters,
     /// The connection's drain state, published by its own task.
     pub(super) drain: watch::Sender<PeerConnectionDrain>,
-    /// Set once a later registration found this connection already closed:
-    /// the entry stops being reported while its task finishes.
-    pub(super) superseded: AtomicBool,
+    closed: Arc<CloseMarker>,
+}
+
+/// Record the next registration number when a transport closes. A later
+/// registration supersedes the row, even if its connection task is still
+/// joining handlers. Registrations before the close must not hide drain
+/// diagnostics. The callback runs inside the transport's notification path,
+/// so it only touches atomics and never owns or calls back into a transport.
+struct CloseMarker {
+    next_id: Arc<AtomicUsize>,
+    at_close: AtomicUsize,
+}
+
+impl Wake for CloseMarker {
+    fn wake(self: Arc<Self>) {
+        self.at_close
+            .store(self.next_id.load(Ordering::Acquire), Ordering::Release);
+    }
+}
+
+impl CloseMarker {
+    fn listen(next_id: &Arc<AtomicUsize>, closed: Pin<&mut impl Future>) -> Arc<Self> {
+        let marker = Arc::new(Self {
+            next_id: next_id.clone(),
+            at_close: AtomicUsize::new(0),
+        });
+        // Quinn's closed() and the TCP close token are one-shot notifications.
+        // Keep their waiters pinned in the serving task. Only the wake matters,
+        // so there is no extra task to schedule or join for each connection.
+        let waker = Waker::from(marker.clone());
+        if closed.poll(&mut Context::from_waker(&waker)).is_ready() {
+            waker.wake();
+        }
+        marker
+    }
+
+    fn superseded(&self, link: &PeerLink) -> bool {
+        let at_close = self.at_close.load(Ordering::Acquire);
+        // A wake alone is never evidence that a live connection has ended.
+        at_close != 0 && at_close != self.next_id.load(Ordering::Acquire) && link.is_closed()
+    }
 }
 
 /// In-process, bounded target-side peer diagnostics.
@@ -582,7 +624,7 @@ pub(super) struct PeerServerConnectionDiagnostics {
 /// `DiagnosticsSlot`, so every cell has one writer at a time and
 /// [`Self::snapshot`] samples them without waiting.
 pub struct PeerServerDiagnostics {
-    pub(super) next_connection_id: AtomicUsize,
+    next_connection_id: Arc<AtomicUsize>,
     pub(super) slots: Box<[watch::Sender<Option<Arc<PeerServerConnectionDiagnostics>>>]>,
     /// Returns a released cell's index to the listener, which hands indices
     /// out.  It holds exactly the indices not leased, so it never overflows.
@@ -614,7 +656,7 @@ impl PeerServerDiagnostics {
             let _ = free_slots.try_send(index);
         }
         let diagnostics = Arc::new(Self {
-            next_connection_id: AtomicUsize::new(1),
+            next_connection_id: Arc::new(AtomicUsize::new(1)),
             slots: (0..max_connections)
                 .map(|_| watch::Sender::new(None))
                 .collect(),
@@ -629,7 +671,7 @@ impl PeerServerDiagnostics {
             .slots
             .iter()
             .filter_map(|cell| cell.borrow().clone())
-            .filter(|connection| !connection.superseded.load(Ordering::Acquire))
+            .filter(|connection| !connection.closed.superseded(&connection.connection))
             .map(|connection| {
                 let stats = connection.connection.stats().unwrap_or_default();
                 let drain = connection.drain.borrow().report();
@@ -663,40 +705,35 @@ impl PeerServerDiagnostics {
             .collect();
         PeerServerStats { connections }
     }
+}
 
-    /// Publish one connection in the cell `slot` leases.
+impl DiagnosticsSlot {
+    /// Publish one connection in this lease's cell. The serving task keeps
+    /// its transport's close waiter pinned until the end of the lease.
     pub(super) fn register(
         &self,
-        slot: &DiagnosticsSlot,
         peer_node_id: &str,
         observed_server_name: Option<String>,
         connection: &PeerLink,
+        closed: Pin<&mut impl Future>,
         stream_permits: Arc<Semaphore>,
         max_stream_permits: usize,
     ) -> Option<Arc<PeerServerConnectionDiagnostics>> {
-        let cell = self.slots.get(slot.index)?;
-        // Completed connection entries stop being reported when a
-        // replacement is registered.
-        for other in &self.slots {
-            if let Some(entry) = other.borrow().as_ref()
-                && entry.connection.is_closed()
-            {
-                entry.superseded.store(true, Ordering::Release);
-            }
-        }
+        let cell = self.diagnostics.slots.get(self.index)?;
+        let next_id = &self.diagnostics.next_connection_id;
         let observation = Arc::new(PeerServerConnectionDiagnostics {
             peer_node_id: peer_node_id.to_owned(),
             observed_server_name,
             // Monotonic and non-zero: zero is the callers' "no connection"
             // sentinel, and a slab-indexed QUIC stable id could be reused by a
             // later connection while an earlier entry is still being drained.
-            connection_id: self.next_connection_id.fetch_add(1, Ordering::AcqRel),
+            connection_id: next_id.fetch_add(1, Ordering::AcqRel),
             connection: connection.clone(),
             stream_permits,
             max_stream_permits,
             requests: RequestCounters::default(),
             drain: watch::Sender::new(PeerConnectionDrain::Serving),
-            superseded: AtomicBool::new(false),
+            closed: CloseMarker::listen(next_id, closed),
         });
         cell.send_replace(Some(observation.clone()));
         Some(observation)
