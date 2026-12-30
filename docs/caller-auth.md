@@ -113,6 +113,14 @@ insert `TrustedCallerContext` into the request extensions. There is no
 identity-header fallback. Ordinary peer input cannot create that request
 extension.
 
+For a provider that redeems a proof, select
+`CallerAuthPolicy::with_single_use_credentials()`. The relay retains that
+verified result only within the current request, across bounded waits for
+readiness, relay capacity or an exit. Expiry and current catalog grants
+still apply after each wait. The default repeats verification against
+current provider keys. The [local verifier guide](caller-verification.md)
+covers the stock configuration, wire format and runnable example.
+
 ## Service, delegation, and staff policies
 
 A service-only policy can allow only `CallerKind::Service` and forbid

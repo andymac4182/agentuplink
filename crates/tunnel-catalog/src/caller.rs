@@ -184,6 +184,7 @@ pub struct CallerAuthPolicy {
     allowed_actor_issuers: Option<BTreeSet<String>>,
     allowed_principal_issuers: Option<BTreeSet<String>>,
     permission_ceiling: Option<BTreeSet<String>>,
+    single_use: bool,
 }
 
 impl fmt::Debug for CallerAuthPolicy {
@@ -208,6 +209,7 @@ impl fmt::Debug for CallerAuthPolicy {
                 &self.allowed_principal_issuers.is_some(),
             )
             .field("has_permission_ceiling", &self.permission_ceiling.is_some())
+            .field("single_use", &self.single_use)
             .finish()
     }
 }
@@ -228,6 +230,7 @@ impl CallerAuthPolicy {
             allowed_actor_issuers: None,
             allowed_principal_issuers: None,
             permission_ceiling: None,
+            single_use: false,
         }
     }
 
@@ -249,6 +252,7 @@ impl CallerAuthPolicy {
             allowed_actor_issuers: None,
             allowed_principal_issuers: None,
             permission_ceiling: None,
+            single_use: false,
         }
     }
 
@@ -270,7 +274,25 @@ impl CallerAuthPolicy {
             allowed_actor_issuers: None,
             allowed_principal_issuers: None,
             permission_ceiling: None,
+            single_use: false,
         }
+    }
+
+    /// Redeem credentials at most once for the life of one request. Use this
+    /// for verifiers that consume a one-use reference or enforce replay
+    /// protection. The relay rechecks expiry and current catalog access
+    /// after waiting. Reusable credentials are verified again by default.
+    #[must_use]
+    pub fn with_single_use_credentials(mut self) -> Self {
+        self.single_use = true;
+        self
+    }
+
+    /// Whether a caller waiting for admission must keep its verified result
+    /// instead of presenting the credential to its provider again.
+    #[must_use]
+    pub fn single_use_credentials(&self) -> bool {
+        self.single_use
     }
 
     /// Replace the credential-field requirements for this exact provider.
@@ -925,6 +947,7 @@ fn validate_policy(policy: &CallerAuthPolicy) -> Result<(), CallerAuthError> {
         })
     };
     if (!deny_policy && policy.actor_kinds.is_empty())
+        || (policy.single_use && policy.source != CallerCredentialSource::ProviderCredentials)
         || (deny_policy && (!policy.actor_kinds.is_empty() || policy.provider.is_some()))
         || policy.required_permissions.len() > tunnel_authority_core::MAX_CALLER_PERMISSIONS
         || policy

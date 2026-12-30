@@ -607,57 +607,76 @@ fn caller_route_for(target: &PublicForwardTarget, headers: &HeaderMap) -> Caller
     }
 }
 
-async fn refresh_request_caller(
-    state: &HttpState,
-    request: &Request,
-    addressed: Option<&Addressed>,
+/// A wait can never change the principal whose grants and capacity the
+/// request holds. A reusable proof must still establish the same identity
+/// and permissions. Retain the original deadline even on a longer renewal.
+struct WaitingCaller<'a> {
+    verified: &'a VerifiedCaller,
+    validated: &'a tunnel_catalog::ValidatedAccessToken,
     route: CallerRoute,
-    operation: &str,
-) -> Result<VerifiedCaller, tunnel_catalog::CallerAuthError> {
-    refresh_caller_from_headers(
-        state,
-        request.headers(),
-        request.extensions(),
-        addressed,
-        route,
-        operation,
-    )
-    .await
+    operation: &'a str,
 }
 
-async fn refresh_caller_from_headers(
-    state: &HttpState,
-    headers: &HeaderMap,
-    extensions: &Extensions,
-    addressed: Option<&Addressed>,
-    route: CallerRoute,
-    operation: &str,
-) -> Result<VerifiedCaller, tunnel_catalog::CallerAuthError> {
-    let public = caller_credentials(headers)?;
-    if addressed.is_some() && public.authorization.is_some() {
-        return Err(tunnel_catalog::CallerAuthError::AmbiguousCredential);
+impl WaitingCaller<'_> {
+    async fn recheck(
+        &self,
+        state: &HttpState,
+        catalog: &dyn tunnel_catalog::Catalog,
+        headers: &HeaderMap,
+        extensions: &Extensions,
+        addressed: Option<&Addressed>,
+    ) -> Result<(), CallerAuthError> {
+        let route = self.route;
+        let operation = self.operation;
+        let original = self.verified;
+        if !original.is_live_at(Utc::now()) {
+            return Err(CallerAuthError::Expired);
+        }
+        if !state.caller_auth.policy_for(route).single_use_credentials() {
+            let public = caller_credentials(headers)?;
+            if addressed.is_some() && public.authorization.is_some() {
+                return Err(tunnel_catalog::CallerAuthError::AmbiguousCredential);
+            }
+            let authorization = addressed
+                .map(|addressed| Cow::Owned(format!("Bearer {}", addressed.bearer)))
+                .or_else(|| public.authorization.map(Cow::Borrowed));
+            let credentials = CallerCredentials {
+                authorization: authorization.as_deref(),
+                user_context: public.user_context,
+            };
+            let extensions = caller_request_extensions(extensions);
+            let fresh = state
+                .caller_auth
+                .verify(
+                    credentials,
+                    CallerRequestContext {
+                        route,
+                        operation,
+                        is_upgrade: request_is_upgrade(headers),
+                        transport_identity: extensions.transport_identity,
+                    },
+                    extensions.trusted_context.as_ref(),
+                )
+                .await?;
+            if fresh.actor != original.actor
+                || fresh.delegated_user != original.delegated_user
+                || fresh.expires_at < original.expires_at
+                || !original
+                    .effective_permissions
+                    .is_subset(&fresh.effective_permissions)
+            {
+                return Err(CallerAuthError::InvalidContext);
+            }
+        }
+        let access = state
+            .caller_auth
+            .resolve_for_scope(catalog, original.clone(), None, route, operation)
+            .await?;
+        if access.consumer != self.validated.consumer {
+            return Err(CallerAuthError::UnknownConsumer);
+        }
+        Ok(())
     }
-    let authorization = addressed
-        .map(|addressed| Cow::Owned(format!("Bearer {}", addressed.bearer)))
-        .or_else(|| public.authorization.map(Cow::Borrowed));
-    let credentials = CallerCredentials {
-        authorization: authorization.as_deref(),
-        user_context: public.user_context,
-    };
-    let extensions = caller_request_extensions(extensions);
-    state
-        .caller_auth
-        .verify(
-            credentials,
-            CallerRequestContext {
-                route,
-                operation,
-                is_upgrade: request_is_upgrade(headers),
-                transport_identity: extensions.transport_identity,
-            },
-            extensions.trusted_context.as_ref(),
-        )
-        .await
 }
 
 /// `read` is the owner that came with the caller's grant, where it did.
@@ -845,21 +864,27 @@ async fn forward_once(
         transport_identity: extensions.transport_identity,
     };
     // Check the token before taking a bounded place for a broken route.
-    // enter() authenticates it again after the wait, including key changes.
+    // Reusable credentials are authenticated again after the wait.
+    let mut retained = None;
     if crate::relay_beacon::ROLLING_UPDATE && !cluster_is_ready(&state) {
-        if let Err(error) = state
+        match state
             .caller_auth
             .verify(credentials, context, extensions.trusted_context.as_ref())
             .await
         {
-            return refused_credential(
-                &error,
-                &exports,
-                &state.caller_auth,
-                caller_route,
-                headers,
-                request.uri(),
-            );
+            Ok(caller) => {
+                retained = super::RetainedCaller::for_wait(&state.caller_auth, caller_route, caller)
+            }
+            Err(error) => {
+                return refused_credential(
+                    &error,
+                    &exports,
+                    &state.caller_auth,
+                    caller_route,
+                    headers,
+                    request.uri(),
+                );
+            }
         }
         let began = *first_wait.get_or_insert_with(tokio::time::Instant::now);
         if let Some(response) = open_retry::still_unready(&state, began).await {
@@ -869,11 +894,12 @@ async fn forward_once(
     // The caller is known before the call takes a place here, so a request
     // without a valid token never holds one.
     let (claims, permit) = match state
-        .enter(
+        .enter_after_precheck(
             credentials,
             context,
             extensions.trusted_context.as_ref(),
             request.extensions().get(),
+            retained,
         )
         .await
     {
@@ -1031,7 +1057,7 @@ async fn forward_known_call(
     // read brings no group. An exit from a kept list is chosen before it.
     let (mut prefetched, mut chosen) = (None, None);
     let mut read_start = crate::routing::AuthorityReadStart::here();
-    let mut verified_caller = caller.clone();
+    let verified_caller = caller.clone();
     let authentication = match (&proxy, pinned_target) {
         (_, Some((device_id, service_id))) => {
             let query = tunnel_catalog::ServiceQuery::Device {
@@ -1098,7 +1124,7 @@ async fn forward_known_call(
             .await
             .map(|v| (v, None)),
     };
-    let (mut validated, read) = match authentication {
+    let (validated, read) = match authentication {
         Ok(value) => value,
         Err(error) => {
             return refused_credential(
@@ -1297,59 +1323,33 @@ async fn forward_known_call(
             }
         }
     };
-    // A waiting call repeats provider verification and current catalog
-    // membership before dispatch. The raw credential remains local to this
-    // request and is never put in the owner envelope.
-    if let Some(wait) = &mut wait {
-        let fresh = match refresh_request_caller(
-            &state,
-            &request,
-            addressed.as_ref(),
-            caller_route,
-            ask.operation(),
-        )
-        .await
-        {
-            Ok(caller) => caller,
-            Err(error) => {
-                let response = refused_credential(
-                    &error,
-                    &exports,
-                    &state.caller_auth,
-                    caller_route,
-                    request.headers(),
-                    request.uri(),
-                );
-                wait.refused(response.status());
-                return response;
-            }
-        };
-        validated = match state
-            .caller_auth
-            .resolve_for_scope(
+    let waiting_caller = WaitingCaller {
+        verified: &verified_caller,
+        validated: &validated,
+        route: caller_route,
+        operation: ask.operation(),
+    };
+    if let Some(wait) = &mut wait
+        && let Err(error) = waiting_caller
+            .recheck(
+                &state,
                 &**catalog,
-                fresh.clone(),
-                None,
-                caller_route,
-                ask.operation(),
+                request.headers(),
+                request.extensions(),
+                addressed.as_ref(),
             )
             .await
-        {
-            Ok(access) => access,
-            Err(error) => {
-                let response = refused_credential(
-                    &error,
-                    &exports,
-                    &state.caller_auth,
-                    caller_route,
-                    request.headers(),
-                    request.uri(),
-                );
-                wait.refused(response.status());
-                return response;
-            }
-        };
-        verified_caller = fresh;
+    {
+        let response = refused_credential(
+            &error,
+            &exports,
+            &state.caller_auth,
+            caller_route,
+            request.headers(),
+            request.uri(),
+        );
+        wait.refused(response.status());
+        return response;
     }
     let (mut parts, mut body) = request.into_parts();
     let request_version = parts.version;
@@ -1524,53 +1524,25 @@ async fn forward_known_call(
         {
             Ok(next) => {
                 permit = next.permit;
-                if crate::relay_beacon::ROLLING_UPDATE {
-                    let fresh = match refresh_caller_from_headers(
-                        &state,
-                        &spare.headers,
-                        &spare.extensions,
-                        addressed.as_ref(),
-                        caller_route,
-                        ask.operation(),
-                    )
-                    .await
-                    {
-                        Ok(caller) => caller,
-                        Err(error) => {
-                            return refused_credential(
-                                &error,
-                                &exports,
-                                &state.caller_auth,
-                                caller_route,
-                                &spare.headers,
-                                &spare.uri,
-                            );
-                        }
-                    };
-                    validated = match state
-                        .caller_auth
-                        .resolve_for_scope(
+                if crate::relay_beacon::ROLLING_UPDATE
+                    && let Err(error) = waiting_caller
+                        .recheck(
+                            &state,
                             &**catalog,
-                            fresh.clone(),
-                            None,
-                            caller_route,
-                            ask.operation(),
+                            &spare.headers,
+                            &spare.extensions,
+                            addressed.as_ref(),
                         )
                         .await
-                    {
-                        Ok(access) => access,
-                        Err(error) => {
-                            return refused_credential(
-                                &error,
-                                &exports,
-                                &state.caller_auth,
-                                caller_route,
-                                &spare.headers,
-                                &spare.uri,
-                            );
-                        }
-                    };
-                    verified_caller = fresh;
+                {
+                    return refused_credential(
+                        &error,
+                        &exports,
+                        &state.caller_auth,
+                        caller_route,
+                        &spare.headers,
+                        &spare.uri,
+                    );
                 }
                 // A group's call can go on at another exit.
                 if target.device_id != scope.device_id {

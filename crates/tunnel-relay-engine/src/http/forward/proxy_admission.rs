@@ -806,6 +806,11 @@ pub(super) fn prepare_forward(
                     &tunnel_catalog::CallerAuthError::Expired,
                     exports,
                     &state.caller_auth,
+                    if target.group.is_some() {
+                        CallerRoute::ExitGroup
+                    } else {
+                        CallerRoute::HttpForward
+                    },
                     &parts.headers,
                     &parts.uri,
                 ));

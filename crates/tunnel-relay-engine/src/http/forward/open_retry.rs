@@ -309,7 +309,7 @@ pub(super) async fn open_exchange(
         service_id,
         verified_caller,
         caller_route,
-        prepared.websocket == WebsocketAsk::Opens,
+        prepared.websocket,
         request_id.clone(),
         fault.diagnostic(),
         ForwardHints {

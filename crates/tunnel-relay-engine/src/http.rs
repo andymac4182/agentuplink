@@ -32,7 +32,8 @@ use tokio::{
 };
 use tunnel_catalog::{
     CallerAuth, CallerAuthError, CallerCredentials, CallerRequestContext, CallerRoute,
-    DeviceListFilter, OidcError, OidcVerifier, SharedCatalog, TrustedCallerContext, VerifiedCaller,
+    CallerVerificationError, DeviceListFilter, OidcError, OidcVerifier, SharedCatalog,
+    TrustedCallerContext, VerifiedCaller,
 };
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DeviceProofRole,
@@ -43,7 +44,9 @@ use tunnel_protocol::{
     CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE, CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON,
     DEVICE_CONTROL_IDLE_TIMEOUT, DEVICE_CONTROL_PING_INTERVAL,
 };
-use tunnel_transport::{OnKeyProven, PeerTransportError, TlsIdentity, VerifiedConsumerProxy, VerifiedOrigin};
+use tunnel_transport::{
+    OnKeyProven, PeerTransportError, TlsIdentity, VerifiedConsumerProxy, VerifiedOrigin,
+};
 
 pub use device_proof::{
     DeviceKeyProofConfig, DeviceKeyProofConfigError, MAX_KEY_PROOF_HOSTNAMES,
@@ -236,7 +239,8 @@ pub use tunnel_cluster_runtime::barrier::{PeerAdmissionBarrier, PeerAdmissionSco
 
 use tunnel_cluster::{
     envelope::{
-        Destination, InternalRequest, InternalRoute, RequestEnvelope, VerifiedPeerIdentity,
+        Destination, ForwardedCallerContext, InternalRequest, InternalRoute, RequestEnvelope,
+        VerifiedPeerIdentity,
     },
     peer_frame::{PeerRecord, PeerRecordKind},
 };
@@ -916,11 +920,32 @@ impl HttpState {
         trusted_context: Option<&TrustedCallerContext>,
         connection: Option<&tunnel_transport::ConnectionStanding>,
     ) -> Result<(VerifiedCaller, OwnedSemaphorePermit), NotEntered> {
-        let caller = self
-            .caller_auth
-            .verify(credentials, context, trusted_context)
+        self.enter_after_precheck(credentials, context, trusted_context, connection, None)
             .await
-            .map_err(NotEntered::Refused)?;
+    }
+
+    // A provider may have spent the proof before a readiness wait. A
+    // retained result belongs only to the current request and route.
+    async fn enter_after_precheck(
+        &self,
+        credentials: CallerCredentials<'_>,
+        context: CallerRequestContext<'_>,
+        trusted_context: Option<&TrustedCallerContext>,
+        connection: Option<&tunnel_transport::ConnectionStanding>,
+        retained: Option<RetainedCaller>,
+    ) -> Result<(VerifiedCaller, OwnedSemaphorePermit), NotEntered> {
+        let verify = async |retained: Option<RetainedCaller>| {
+            match retained {
+                Some(caller) => caller.current(),
+                None => {
+                    self.caller_auth
+                        .verify(credentials, context, trusted_context)
+                        .await
+                }
+            }
+            .map_err(NotEntered::Refused)
+        };
+        let caller = verify(retained).await?;
         // Its connection keeps its place from now on, also while the call
         // waits for one (M6-C946).
         if !keeps_its_place(connection) {
@@ -931,7 +956,7 @@ impl HttpState {
             return Ok((caller, place));
         }
         let caller_key = tunnel_catalog::CallerKey::from_bytes(caller.admission_key());
-        drop(caller);
+        let retained = RetainedCaller::for_wait(&self.caller_auth, context.route, caller);
         let counters = self.handle.http_forward_diagnostics().call_waits();
         let place = line.place_later(caller_key, counters).await;
         let place = place.ok_or(NotEntered::Full)?;
@@ -941,14 +966,29 @@ impl HttpState {
         if !cluster_is_ready(self) {
             return Err(NotEntered::Unready);
         }
-        // In the meantime the token can have expired, or its key can have been
-        // withdrawn.
-        let caller = self
-            .caller_auth
-            .verify(credentials, context, trusted_context)
-            .await
-            .map_err(NotEntered::Refused)?;
+        // Reusable credentials must still verify against the current keys.
+        let caller = verify(retained).await?;
         Ok((caller, place))
+    }
+}
+
+/// Never stored in shared state or carried over a peer link. The normal
+/// catalog lookup and operation-specific grant check still follow admission.
+struct RetainedCaller(VerifiedCaller);
+
+impl RetainedCaller {
+    fn for_wait(auth: &CallerAuth, route: CallerRoute, caller: VerifiedCaller) -> Option<Self> {
+        auth.policy_for(route)
+            .single_use_credentials()
+            .then_some(Self(caller))
+    }
+
+    fn current(self) -> Result<VerifiedCaller, CallerAuthError> {
+        if self.0.is_live_at(Utc::now()) {
+            Ok(self.0)
+        } else {
+            Err(CallerAuthError::Expired)
+        }
     }
 }
 

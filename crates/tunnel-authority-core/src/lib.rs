@@ -192,6 +192,17 @@ impl VerifiedCaller {
     /// Stable admission key for bounded waiting before tenant resolution.
     #[must_use]
     pub fn admission_key(&self) -> [u8; 16] {
+        self.identity_key(self.delegated_user.as_ref())
+    }
+
+    /// Correlate an actor across requests made for different users. This
+    /// identifier is for audit only and cannot establish authorization.
+    #[must_use]
+    pub fn actor_key(&self) -> [u8; 16] {
+        self.identity_key(None)
+    }
+
+    fn identity_key(&self, delegated: Option<&CallerPrincipal>) -> [u8; 16] {
         let mut hash = sha2::Sha256::new();
         use sha2::Digest as _;
         hash.update([self.actor.kind as u8]);
@@ -199,7 +210,7 @@ impl VerifiedCaller {
             hash.update((part.len() as u64).to_be_bytes());
             hash.update(part.as_bytes());
         }
-        if let Some(user) = &self.delegated_user {
+        if let Some(user) = delegated {
             hash.update([1, user.kind as u8]);
             for part in [&user.issuer_namespace, &user.subject] {
                 hash.update((part.len() as u64).to_be_bytes());

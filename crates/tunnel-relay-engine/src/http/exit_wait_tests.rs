@@ -83,12 +83,19 @@ impl Stage {
     }
 
     pub(super) async fn with_limits(limits: RelayLimits) -> Self {
+        Self::with_auth(limits, None).await
+    }
+
+    async fn with_auth(limits: RelayLimits, auth: Option<Arc<tunnel_catalog::CallerAuth>>) -> Self {
         let [tenant, user, device, service] = std::array::from_fn(|_| Uuid::new_v4());
         let catalog = Arc::new(MemoryCatalog::new());
         seed(&catalog, SUBJECT, tenant, user, device, service).await;
         let (oidc, signer) = Signer::new();
         let authorization = signer.bearer(SUBJECT);
-        let mut options = RelayOptions::new(Arc::clone(&oidc));
+        let caller_auth = auth.unwrap_or_else(|| {
+            Arc::new(tunnel_catalog::CallerAuth::oidc(oidc).expect("OIDC policy"))
+        });
+        let mut options = RelayOptions::new_with_caller_auth(Arc::clone(&caller_auth));
         options.limits = limits.clone();
         let gate = Arc::new(GatedCatalog::new(Arc::clone(&catalog)));
         let shared: tunnel_catalog::SharedCatalog = gate.clone();
@@ -100,7 +107,7 @@ impl Stage {
         let state = HttpState::from(HttpStateFields {
             handle: Arc::new(handle.clone()),
             catalog: Some(shared),
-            caller_auth: Arc::new(tunnel_catalog::CallerAuth::oidc(oidc).expect("OIDC policy")),
+            caller_auth,
             limits: limits.clone(),
             admission: Arc::clone(&admission),
             scoped_admission: Arc::clone(&scoped),
@@ -529,6 +536,133 @@ async fn a_token_is_checked_again_after_the_wait_for_a_full_relay() {
         assert_eq!(status, expected, "{meanwhile:?}: {body}");
         assert_eq!(body["execution"], "not_dispatched", "{meanwhile:?}: {body}");
         stage.assert_nothing_is_held(&[]).await;
+    }
+}
+
+/// The same request waits first for the relay, then for the exit. A new
+/// request must redeem its own reference even if the caller is unchanged.
+#[tokio::test]
+async fn a_one_use_proof_survives_both_waits_but_never_expiry_or_revocation() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tunnel_catalog::{
+        CallerAuth, CallerAuthLimits, CallerAuthPolicy, CallerIdentityProvider, CallerKind,
+        CallerPrincipal, CallerVerificationError, CallerVerificationFuture,
+        CallerVerificationRequest, VerifiedCaller,
+    };
+
+    struct Redeemer {
+        calls: AtomicUsize,
+        lifetime: chrono::Duration,
+    }
+    impl CallerIdentityProvider for Redeemer {
+        fn verify<'a>(
+            &'a self,
+            request: CallerVerificationRequest<'a>,
+        ) -> CallerVerificationFuture<'a> {
+            Box::pin(async move {
+                if request.credentials.authorization.is_none()
+                    || self.calls.fetch_add(1, Ordering::SeqCst) != 0
+                {
+                    return Err(CallerVerificationError::Rejected);
+                }
+                Ok(VerifiedCaller::new(
+                    CallerPrincipal::new(CallerKind::User, ISSUER, SUBJECT).unwrap(),
+                    None,
+                    [crate::HTTP_FORWARD_OPERATION.to_string()].into(),
+                    Utc::now() + self.lifetime,
+                )
+                .unwrap())
+            })
+        }
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum DuringWait {
+        Unchanged,
+        Expires,
+        Revoked,
+    }
+
+    for action in [
+        DuringWait::Unchanged,
+        DuringWait::Expires,
+        DuringWait::Revoked,
+    ] {
+        let redeemer = Arc::new(Redeemer {
+            calls: AtomicUsize::new(0),
+            lifetime: chrono::Duration::seconds(if matches!(action, DuringWait::Expires) {
+                1
+            } else {
+                60
+            }),
+        });
+        let auth = CallerAuth::new(
+            CallerAuthPolicy::provider(redeemer.clone()).with_single_use_credentials(),
+            CallerAuthLimits::default(),
+        )
+        .unwrap();
+        let mut stage = Stage::with_auth(
+            RelayLimits {
+                max_pending_operations: 8,
+                max_pending_operations_per_owner: 2,
+                max_waiting_per_exit: Some(4),
+                max_exit_wait: Some(Duration::from_secs(5)),
+                ..RelayLimits::default()
+            },
+            Some(Arc::new(auth)),
+        )
+        .await;
+        let permits = stage.admission.available_permits();
+        let all = Arc::clone(&stage.admission)
+            .try_acquire_many_owned(u32::try_from(permits).unwrap())
+            .unwrap();
+        let call = stage.call().await;
+        timeout(BUDGET, async {
+            while stage.diagnostics.call_waits().totals().current != 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the call waits for the relay");
+        drop(all);
+        stage.until_waiting(1).await;
+        match action {
+            DuringWait::Unchanged => {}
+            DuringWait::Expires => tokio::time::sleep(Duration::from_millis(1050)).await,
+            DuringWait::Revoked => {
+                stage
+                    .catalog
+                    .revoke_grant(
+                        stage.tenant,
+                        stage.user,
+                        stage.device,
+                        stage.service,
+                        Utc::now(),
+                    )
+                    .await
+                    .expect("revoke");
+            }
+        }
+        stage.held.clear();
+        let reply = call.await.expect("an answer");
+        assert_eq!(redeemer.calls.load(Ordering::SeqCst), 1);
+        let outcome = match action {
+            DuringWait::Unchanged => {
+                assert_refused(&reply, 503, "DEVICE_OFFLINE", "");
+                WaitOutcome::Unavailable
+            }
+            DuringWait::Expires => {
+                assert_eq!(reply.0, 401, "{reply:?}");
+                WaitOutcome::AccessWithdrawn
+            }
+            DuringWait::Revoked => {
+                assert!(matches!(reply.0, 403 | 404), "{reply:?}");
+                WaitOutcome::AccessWithdrawn
+            }
+        };
+        let replay = stage.call().await.await.unwrap();
+        assert!(matches!(replay.0, 401 | 403), "{replay:?}");
+        assert_eq!(redeemer.calls.load(Ordering::SeqCst), 2);
+        stage.assert_nothing_is_held(&[(outcome, 1)]).await;
     }
 }
 
