@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-31T03:52:33+10:00
+Last updated: 2026-12-31T03:57:04+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -7113,3 +7113,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-31T03:51:58+10:00 | M7-HARNESS-INT | dispatch regression reproduced and fixed | At `2c55744b9` the new synthetic eviction after the embedded held cut stopped the next step with a missing executable. Checking that the selected executable still exists before dispatch passed `sh scripts/test_m7_harness_dispatch.sh` with the original order and one extra build only after eviction. Failure status 37 still stops the suite. ShellCheck and the M7 evidence guard passed. Repeat the live suite. |
 | 2026-12-31T03:51:58+10:00 | IDP-404-INT, CAT-409 | regression checks to update | `python3 -B scripts/test_guard_anchors.py` found two stale checks in the deployment changes. Update the recovery config diagnostic and the HTTP bearer challenge checks to exercise the new implementation. Check the separate upstream M5-C20 anchor after integration. |
 | 2026-12-31T03:52:33+10:00 | IDP-403-INT, IDP-404-INT, IDP-405, IDP-406, IDP-407-INT, IDP-408, IDP-411, CAT-409 | integration | Integrated `74f6d5d49` into `149df45f0` locally. The exit API retains all 42 combined exports in its shared re-export block, including gateway credentials and directional progress. Both parent histories were retained in order, 4,805 and 4,742 lines respectively. Validate this combination with the embedded host test, guard anchors, deployment cases and full acceptance. |
+| 2026-12-31T03:57:04+10:00 | IDP-404-INT | public router verified | At `b1e050a6f` with the new test, `cargo test --locked -p tunnel-relay --test e1_embedded_ingress -- --test-threads=1` passed 20 tests and skipped only the timing benchmark. A typed host context listed the provisioned device in the correct tenant without a bearer. An assertion alone, simultaneous credentials, an unknown principal and a missing permission were refused. The separate OIDC forward reached the offline device check. `cargo test --locked -p tunnel-relay --doc` passed both [Rust examples](caller-auth.md), including the mixed OIDC and delegated owner policy. |
+| 2026-12-31T03:57:04+10:00 | IDP-404-INT, CAT-409 | guard checks aligned | Updated the bearer challenge and recovery diagnostic checks. The M5-C20 change came from upstream. All three `scripts/test_guard_anchors.py` cases passed with Python 3.11 and 3.14. Run the two affected checks and verify the source is restored. |

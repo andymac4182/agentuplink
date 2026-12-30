@@ -2235,7 +2235,7 @@ M7_CONNECTOR_CLIENT_CASES: list[Case] = [
 #: Without the header a standard MCP client that has no token cannot
 #: discover the authorization server, and nothing else in the relay would go
 #: red: the refusal's status, code and message are unchanged.
-RELAY_FORWARD = RELAY_ENGINE / "src" / "http" / "forward.rs"
+RELAY_FORWARD_AUTHORIZATION = RELAY_ENGINE / "src" / "http" / "forward" / "authorization.rs"
 AUTHORIZATION_TEST = [
     "cargo",
     "test",
@@ -2252,7 +2252,7 @@ AUTHORIZATION_CASES: list[Case] = [
         "a refused http-forward credential carries the bearer challenge",
         [
             (
-                RELAY_FORWARD,
+                RELAY_FORWARD_AUTHORIZATION,
                 "        response\n"
                 "            .headers_mut()\n"
                 "            .insert(header::WWW_AUTHENTICATE, challenge);\n",
@@ -2272,7 +2272,7 @@ AUTHORIZATION_CASES: list[Case] = [
         "the challenge scope is the published scope set",
         [
             (
-                RELAY_ENGINE / "src" / "http" / "forward" / "authorization.rs",
+                RELAY_FORWARD_AUTHORIZATION,
                 '    parameters.push(format!("scope=\\"{}\\"", scopes.join(" ")));\n',
                 '    let _ = scopes;\n'
                 '    parameters.push(format!("scope=\\"{}\\"", crate::HTTP_FORWARD_OPERATION));\n',
