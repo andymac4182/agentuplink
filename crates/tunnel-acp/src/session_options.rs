@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use agent_client_protocol::v1::schema::{
     InitialSessionConfigOption, InitializeResponse, NewSessionResponse,
 };
+use serde::Deserialize;
 use serde_json::Value;
 
 #[path = "session_options_policy.rs"]
@@ -41,13 +42,16 @@ pub enum SessionOptionsError {
 
 impl SessionOptions {
     /// Read this connection's advertisement from the agent's actual
-    /// `initialize` result. Malformed or absent capability fields use the
-    /// pinned schema's default-on-error behavior and therefore do not grant
-    /// support.
+    /// `initialize` result. Require both the wire object and a schema-valid
+    /// advertisement on this connection.
     #[must_use]
     pub fn from_initialize_response(result: &Value) -> Self {
-        let advertised =
-            serde_json::from_value::<InitializeResponse>(result.clone()).is_ok_and(|response| {
+        // Serde also accepts a positional sequence for a struct. ACP's
+        // capability is an object on the wire, so [] must not enable it.
+        let advertised = result
+            .pointer("/agentCapabilities/sessionCapabilities/options")
+            .is_some_and(Value::is_object)
+            && InitializeResponse::deserialize(result).is_ok_and(|response| {
                 response
                     .agent_capabilities
                     .session_capabilities
@@ -79,19 +83,16 @@ impl SessionOptions {
                 }
                 SetupOptionsAdmission::Validate(config_options) => config_options,
             };
-        if !config_options.is_array() {
-            return Err(SessionOptionsError::ConfigOptionsNotArray);
-        }
-
-        let parsed =
-            serde_json::from_value::<Vec<InitialSessionConfigOption>>(config_options.clone())
+        let entries = config_options
+            .as_array()
+            .ok_or(SessionOptionsError::ConfigOptionsNotArray)?;
+        let mut config_ids = HashSet::with_capacity(entries.len());
+        for entry in entries {
+            let option = InitialSessionConfigOption::deserialize(entry)
                 .map_err(|_| SessionOptionsError::InvalidConfigOption)?;
-        let mut config_ids = HashSet::with_capacity(parsed.len());
-        if parsed
-            .iter()
-            .any(|option| !config_ids.insert(option.config_id.clone()))
-        {
-            return Err(SessionOptionsError::DuplicateConfigId);
+            if !config_ids.insert(option.config_id) {
+                return Err(SessionOptionsError::DuplicateConfigId);
+            }
         }
         Ok(())
     }
@@ -104,7 +105,7 @@ impl SessionOptions {
     #[must_use]
     pub fn new_session_config_options(self, result: &Value) -> Option<Value> {
         let config_options = select_applied_options(self.advertised, || {
-            let response = serde_json::from_value::<NewSessionResponse>(result.clone()).ok()?;
+            let response = NewSessionResponse::deserialize(result).ok()?;
             response.config_options
         })?;
         serde_json::to_value(config_options).ok()

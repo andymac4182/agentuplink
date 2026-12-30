@@ -94,7 +94,7 @@ theorem separate_connections_make_independent_admission (first second : Bool)
 theorem unadvertised_response_is_not_parsed_or_selected (agentReturnedOptions : Bool) :
     mayParseAgentResponse false = false ∧
     selectAppliedOptions false agentReturnedOptions = .omit := by
-  cases agentReturnedOptions <;> rfl
+  exact ⟨rfl, rfl⟩
 
 theorem agent_response_is_parsed_iff_advertised (advertised : Bool) :
     mayParseAgentResponse advertised = true ↔ advertised = true := by
