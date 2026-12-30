@@ -341,6 +341,30 @@ Both matrices still check normal dependency edges and run the authenticated
 HTTP/2 exchange. The checker tags a new target as a cache so Cargo can
 clean it. Existing directories keep their original cache policy.
 
+The [checked-in source measurements](evidence/mesh/consumer-builds-df394863f.json)
+used the local candidate `df394863f` before the next upstream rebase.
+The report includes the source, checker and lock digests. The two suites
+exercise different consumers. Each runs 14 independent locked checks and
+one authenticated HTTP/2 exchange. Repeating a suite produced byte-identical
+dependency and feature reports. The separate graph-only checks agreed with
+the compiled profiles.
+
+| Consumer suite | Pass | Cargo seconds | Fresh | Checking | Compiling |
+| --- | --- | ---: | ---: | ---: | ---: |
+| General, 1.100.1 | First | 1,616.595 | 1,271 | 591 | 165 |
+| General, 1.100.1 | Unchanged | 143.197 | 1,921 | 103 | 3 |
+| Mesh, 1.95.0 | First | 384.023 | 406 | 122 | 78 |
+| Mesh, 1.95.0 | Unchanged | 3.674 | 606 | 0 | 0 |
+
+The shared macOS arm64 host used one Cargo job, debug info off and
+incremental compilation off. The existing worktree target was reused.
+These are sums of check and run times, including scheduling delays.
+They exclude graph resolution. The general repeat still checked 31
+units for the relay consumer and compiled three for the HTTP/2 exchange.
+The logs identify which units ran but omit Cargo's invalidation reasons.
+Measure those reasons separately before attributing the remaining work to
+a particular dependency or the cache manager.
+
 The earlier measurements below used stable copies in the target. On a
 shared Mac, the target manager later reclaimed a copy while the cluster
 consumer was being checked. The failed check reported a missing binary
