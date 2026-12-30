@@ -344,7 +344,6 @@ impl IsolatedReservation {
     ///
     /// Pass the admission reservation to the transport's stream lease and
     /// retain the returned class permit for the same lifetime as that stream.
-    #[must_use]
     pub fn into_parts(self) -> (AdmissionReservation, IsolationPermit) {
         (self.admission, self.isolation)
     }
@@ -590,7 +589,7 @@ impl SaturatingCounter {
     fn add(&self, amount: usize) {
         let _ = self
             .0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
                 Some(value.saturating_add(amount))
             });
     }

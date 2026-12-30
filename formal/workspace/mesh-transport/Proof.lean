@@ -106,3 +106,36 @@ theorem over_limit_reservation_is_rejected
   simp [nextUsed, Nat.ne_of_gt nonzero, Nat.not_le_of_gt over]
 
 end PeerAdmission
+
+namespace PeerIsolation
+
+def acquire (held maximum : Nat) : Option Nat :=
+  if held < maximum then some (held + 1) else none
+
+def release (held : Nat) : Option Nat :=
+  if held = 0 then none else some (held - 1)
+
+theorem acquired_slots_return_without_leaking (held maximum next : Nat)
+    (accepted : acquire held maximum = some next) :
+    next ≤ maximum ∧ release next = some held := by
+  unfold acquire at accepted
+  split at accepted
+  · simp at accepted
+    subst next
+    simp [release]
+    omega
+  · contradiction
+
+theorem class_limits_preserve_shared_bound (rpc bulk rpcCap bulkCap ceiling : Nat)
+    (withinRpc : rpc ≤ rpcCap) (withinBulk : bulk ≤ bulkCap)
+    (partition : rpcCap + bulkCap ≤ ceiling) :
+    rpc + bulk ≤ ceiling := by
+  omega
+
+theorem bulk_saturation_preserves_rpc_capacity (rpc bulk rpcCap bulkCap ceiling : Nat)
+    (room : rpc < rpcCap) (bounded : bulk ≤ bulkCap)
+    (partition : rpcCap + bulkCap ≤ ceiling) :
+    rpc + 1 + bulk ≤ ceiling := by
+  omega
+
+end PeerIsolation

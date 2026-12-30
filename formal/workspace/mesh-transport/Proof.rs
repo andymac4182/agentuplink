@@ -159,3 +159,49 @@ fn closure_requires_an_unanswered_followup_and_progress_resets_the_clock() {
     kani::cover!(followup && !progress && verdict == Heard::Gone);
     kani::cover!(followup && progress && verdict == Heard::Answering);
 }
+
+#[path = "../../../crates/mesh-transport/src/isolation/kernel.rs"]
+mod isolation_kernel;
+
+#[kani::proof]
+fn lane_acquisition_and_release_are_bounded_inverses() {
+    use isolation_kernel::{LaneEvent, LaneState, transition};
+    let held: usize = kani::any();
+    let maximum: usize = kani::any();
+    kani::assume(held <= maximum);
+    let state = LaneState { held, maximum };
+    let acquire = transition(state, LaneEvent::Acquire);
+    let release = transition(state, LaneEvent::Release);
+    assert_eq!(acquire.is_some(), held < maximum);
+    if let Some(next) = acquire {
+        assert_eq!(next.maximum, maximum);
+        assert_eq!(next.held, held + 1);
+        assert!(next.held <= maximum);
+        assert_eq!(transition(next, LaneEvent::Release), Some(state));
+    }
+    assert_eq!(release.is_some(), held != 0);
+    if let Some(next) = release {
+        assert_eq!(next.maximum, maximum);
+        assert_eq!(next.held, held - 1);
+        assert_eq!(transition(next, LaneEvent::Acquire), Some(state));
+    }
+    kani::cover!(acquire.is_none() && release.is_none());
+    kani::cover!(acquire.is_some() && release.is_some());
+    kani::cover!(held == usize::MAX && release.is_some());
+}
+
+#[kani::proof]
+fn valid_lane_partitions_are_nonzero_and_fit_shared_streams() {
+    let rpc: usize = kani::any();
+    let bulk: usize = kani::any();
+    let shared: usize = kani::any();
+    let accepted = isolation_kernel::partition_fits(rpc, bulk, shared);
+    assert_eq!(
+        accepted,
+        rpc > 0 && bulk > 0 && rpc <= shared && bulk <= shared - rpc
+    );
+    kani::cover!(accepted && rpc + bulk == shared);
+    kani::cover!(accepted && rpc + bulk < shared);
+    kani::cover!(!accepted && rpc.checked_add(bulk).is_none());
+    kani::cover!(!accepted && rpc == 0 && bulk == shared);
+}

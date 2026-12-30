@@ -1,6 +1,9 @@
 harness_timeout_seconds = 180
 
 theorems = [
+    "PeerIsolation.acquired_slots_return_without_leaking",
+    "PeerIsolation.class_limits_preserve_shared_bound",
+    "PeerIsolation.bulk_saturation_preserves_rpc_capacity",
     "CarrierBackoff.next_wait_is_capped",
     "CarrierBackoff.next_wait_does_not_shrink",
     "CarrierBackoff.long_recovery_resets",
@@ -20,3 +23,5 @@ recovered_carrier_failure_resets_only_after_the_cap = 2
 initial_suspicion_waits_for_notice_and_round_trips = 2
 closure_requires_an_unanswered_followup_and_progress_resets_the_clock = 3
 admission_capacity_arithmetic_never_exceeds_the_limit = 4
+lane_acquisition_and_release_are_bounded_inverses = 3
+valid_lane_partitions_are_nonzero_and_fit_shared_streams = 4
