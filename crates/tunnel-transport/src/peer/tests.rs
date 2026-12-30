@@ -943,6 +943,68 @@ async fn connection_tasks_abort_unjoined_tasks_when_the_connection_is_dropped() 
 }
 
 #[tokio::test]
+async fn rejected_handshake_waiting_to_be_joined_does_not_fail_planned_shutdown() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::{TcpListener, TcpStream};
+
+    let tls = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .unwrap()
+    .with_no_client_auth()
+    .with_cert_resolver(Arc::new(rustls::server::ResolvesServerCertUsingSni::new()));
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = PeerTcpListener::new(socket, tls, &[PeerCarrier::Http2]);
+    // During a rolling change a peer probes HTTP/1 before falling back to H2.
+    // Let the rejected probe finish, then give its result to the planned drain
+    // before the steady-state listener can collect it.
+    let mut probe = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    probe.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+    let incoming = server::Incoming::Tcp(listener.accept().await.unwrap());
+    let mut tasks = JoinSet::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (ready, done) = tokio::sync::oneshot::channel();
+    tasks.spawn(async move {
+        let result = incoming
+            .establish_until(&PeerTransportLimits::default(), deadline)
+            .await;
+        ready.send(()).unwrap();
+        assert!(result?.is_none(), "a disabled carrier was admitted");
+        Ok(())
+    });
+    tokio::time::timeout_at(deadline, done)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut error = None;
+    let outcome = server::drain_planned_connections(&mut tasks, deadline, &mut error).await;
+    assert_eq!(outcome, DrainOutcome::Joined);
+    assert!(tasks.is_empty());
+    assert!(
+        error.is_none(),
+        "a failed probe escaped its handshake: {error:?}"
+    );
+}
+
+#[tokio::test]
+async fn planned_shutdown_still_reports_established_connection_failures() {
+    let mut tasks = JoinSet::new();
+    tasks.spawn(async { Err(PeerTransportError::Timeout) });
+    let mut error = None;
+    let outcome = server::drain_planned_connections(
+        &mut tasks,
+        Instant::now() + Duration::from_secs(5),
+        &mut error,
+    )
+    .await;
+    assert_eq!(outcome, DrainOutcome::Joined);
+    assert!(matches!(error, Some(PeerTransportError::Timeout)));
+}
+
+#[tokio::test]
 async fn peer_shutdown_uses_one_shared_drain_deadline() {
     let mut tasks = JoinSet::new();
     tasks.spawn(async {

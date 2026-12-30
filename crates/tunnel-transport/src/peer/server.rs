@@ -252,7 +252,27 @@ impl Incoming {
         }
     }
 
-    pub(super) async fn establish(
+    /// A failed probe never admitted a request. Resolve it here so the
+    /// listener observes the same result whether it joins this task while
+    /// serving or after receiving a planned shutdown signal.
+    pub(super) async fn establish_until(
+        self,
+        limits: &PeerTransportLimits,
+        deadline: Instant,
+    ) -> Result<Option<Established>, PeerTransportError> {
+        let reason = match timeout_at(deadline, self.establish(limits)).await {
+            Ok(Ok(connection)) => return Ok(Some(connection)),
+            Err(_) | Ok(Err(PeerTransportError::Timeout)) => "deadline",
+            Ok(Err(PeerTransportError::Cancelled)) => "cancelled",
+            Ok(Err(PeerTransportError::Quic(_))) => "transport",
+            Ok(Err(PeerTransportError::Authentication(_))) => "authentication",
+            Ok(Err(error)) => return Err(error),
+        };
+        tracing::debug!(reason, "peer handshake closed before admission");
+        Ok(None)
+    }
+
+    async fn establish(
         self,
         limits: &PeerTransportLimits,
     ) -> Result<Established, PeerTransportError> {
@@ -433,17 +453,13 @@ where
                     let diagnostics_slot = diagnostics_slot;
                     let handshake_cancel = connection_cancel.clone();
                     let handshake_planned = planned.clone();
-                    let connection = tokio::select! {
+                    let Some(connection) = (tokio::select! {
                         biased;
-                        _ = handshake_cancel.cancelled() => {
-                            return Ok(())
-                        }
-                        _ = handshake_planned.draining(), if mode == PeerShutdownMode::PlannedDrain => {
-                            return Ok(())
-                        }
-                        result = timeout_at(handshake_deadline, incoming.establish(&limits)) => {
-                            result.map_err(|_| PeerTransportError::Timeout)??
-                        }
+                        _ = handshake_cancel.cancelled() => None,
+                        _ = handshake_planned.draining(), if mode == PeerShutdownMode::PlannedDrain => None,
+                        result = incoming.establish_until(&limits, handshake_deadline) => result?,
+                    }) else {
+                        return Ok(());
                     };
                     match connection {
                         Established::Quic(connection) => {
@@ -509,16 +525,7 @@ where
             endpoint.set_server_config(None);
             planned.close_admission();
             planned.begin_drain(deadline);
-            let _ = drain_peer_tasks_with_grace(
-                &mut tasks,
-                deadline,
-                false,
-                &mut supervisor_error,
-                "peer-connections",
-                false,
-                true,
-            )
-            .await;
+            let _ = drain_planned_connections(&mut tasks, deadline, &mut supervisor_error).await;
             // All connection tasks have either drained or been joined/aborted
             // at the shared deadline before the endpoint is closed.
             endpoint.close(quinn::VarInt::from_u32(0), b"peer planned drain");
@@ -529,6 +536,25 @@ where
         return Err(error);
     }
     Ok(())
+}
+
+/// Established connections get the full shared deadline. Keep their
+/// failures visible even if the listener has stopped accepting new peers.
+pub(super) async fn drain_planned_connections(
+    tasks: &mut JoinSet<Result<(), PeerTransportError>>,
+    deadline: Instant,
+    first_error: &mut Option<PeerTransportError>,
+) -> super::DrainOutcome {
+    drain_peer_tasks_with_grace(
+        tasks,
+        deadline,
+        false,
+        first_error,
+        "peer-connections",
+        false,
+        true,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
