@@ -11,7 +11,7 @@ use std::{
     fmt,
     hash::{BuildHasher, Hash, RandomState},
     sync::{
-        Arc, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -207,7 +207,9 @@ struct Counter {
     high_water: AtomicUsize,
     limit_hits: AtomicUsize,
     maximum: usize,
-    changed: Notify,
+    // Most peers never block. Allocate the wait list only on contention,
+    // then retain it until this scope is dropped.
+    changed: OnceLock<Box<Notify>>,
 }
 
 impl Counter {
@@ -217,7 +219,7 @@ impl Counter {
             high_water: AtomicUsize::new(0),
             limit_hits: AtomicUsize::new(0),
             maximum,
-            changed: Notify::new(),
+            changed: OnceLock::new(),
         }
     }
 
@@ -272,7 +274,36 @@ impl Counter {
 
     fn release(&self, amount: usize) {
         self.used.fetch_sub(amount, Ordering::AcqRel);
-        self.changed.notify_waiters();
+        if let Some(changed) = self.changed.get() {
+            changed.notify_waiters();
+        }
+    }
+
+    async fn wait_for_capacity(
+        &self,
+        amount: usize,
+        resource: AdmissionResource,
+        scope: AdmissionScope,
+        deadline: Instant,
+    ) -> Result<(), AdmissionError> {
+        if Instant::now() >= deadline {
+            return Err(AdmissionError::Deadline { resource, scope });
+        }
+        // Take the broadcast generation before rechecking capacity. The
+        // zero-add is a synchronization point, not a charge: every write
+        // to used is an AcqRel RMW. An earlier release is reflected in
+        // this read. A later release acquires publication of the wait list
+        // and notifies us even if we have not yet polled the future.
+        let notice = self.changed.get_or_init(Box::default).notified();
+        let used = self.used.fetch_add(0, Ordering::AcqRel);
+        if next_used(used, amount, self.maximum).is_some() {
+            return Ok(());
+        }
+        tokio::select! {
+            biased;
+            _ = sleep_until(deadline) => Err(AdmissionError::Deadline { resource, scope }),
+            _ = notice => Ok(()),
+        }
     }
 
     fn usage(&self) -> ResourceUsage {
@@ -506,9 +537,6 @@ where
         }
 
         loop {
-            let notice = counter.changed.notified();
-            // release uses notify_waiters, so the creation of Notified
-            // captures the generation even before the first poll.
             match counter.reserve(amount, resource, AdmissionScope::Global) {
                 Ok(()) => {
                     if Instant::now() >= deadline {
@@ -522,22 +550,9 @@ where
                     });
                 }
                 Err(AdmissionError::BudgetExceeded { .. }) => {
-                    if Instant::now() >= deadline {
-                        return Err(AdmissionError::Deadline {
-                            resource,
-                            scope: AdmissionScope::Global,
-                        });
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = sleep_until(deadline) => {
-                            return Err(AdmissionError::Deadline {
-                                resource,
-                                scope: AdmissionScope::Global,
-                            });
-                        }
-                        _ = notice => {}
-                    }
+                    counter
+                        .wait_for_capacity(amount, resource, AdmissionScope::Global, deadline)
+                        .await?;
                 }
                 Err(error) => return Err(error),
             }
@@ -693,11 +708,6 @@ impl AdmissionBudget {
         }
 
         loop {
-            // Both generations must be captured before trying either
-            // counter. Only a refused request needs to join a wait list.
-            let peer_notice = self.scope.peer.counter(resource).changed.notified();
-            let global_notice = self.scope.global.counter(resource).changed.notified();
-
             match self.try_reserve(resource, amount) {
                 Ok(reservation) => {
                     if Instant::now() >= deadline {
@@ -707,17 +717,13 @@ impl AdmissionBudget {
                     return Ok(reservation);
                 }
                 Err(AdmissionError::BudgetExceeded { scope, .. }) => {
-                    if Instant::now() >= deadline {
-                        return Err(AdmissionError::Deadline { resource, scope });
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = sleep_until(deadline) => {
-                            return Err(AdmissionError::Deadline { resource, scope });
-                        }
-                        _ = peer_notice, if scope == AdmissionScope::Peer => {}
-                        _ = global_notice, if scope == AdmissionScope::Global => {}
-                    }
+                    let counter = match scope {
+                        AdmissionScope::Peer => self.scope.peer.counter(resource),
+                        AdmissionScope::Global => self.scope.global.counter(resource),
+                    };
+                    counter
+                        .wait_for_capacity(amount, resource, scope, deadline)
+                        .await?;
                 }
                 Err(error) => return Err(error),
             }

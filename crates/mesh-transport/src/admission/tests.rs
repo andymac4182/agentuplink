@@ -176,6 +176,105 @@ fn a_global_handshake_cannot_be_bound_to_a_different_directory() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn fast_reservations_and_try_only_refusals_do_not_allocate_wait_lists() {
+    let directory = directory(limits(1, 1, 1, 1), limits(1, 1, 1, 1), 1);
+    let budget = directory.budget_for("peer".into()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let resource = AdmissionResource::Connections;
+    let handshake = directory
+        .reserve_global_until(resource, 1, deadline)
+        .await
+        .unwrap();
+    assert!(directory.try_reserve_global(resource, 1).is_err());
+    drop(handshake);
+    let held = budget.reserve_until(resource, 1, deadline).await.unwrap();
+    assert!(budget.try_reserve(resource, 1).is_err());
+    drop(held);
+    for scope in [&budget.scope.peer, budget.scope.global.as_ref()] {
+        let counter = scope.counter(resource);
+        assert!(counter.changed.get().is_none());
+        assert_eq!(counter.usage().used, 0);
+        assert_eq!(counter.usage().limit_hits, 1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn release_before_first_registration_is_seen_without_a_second_release() {
+    let counter = Counter::new(4);
+    let resource = AdmissionResource::ChargedBytes;
+    let scope = AdmissionScope::Peer;
+    counter.reserve(4, resource, scope).unwrap();
+    assert!(counter.reserve(3, resource, scope).is_err());
+    // Force a release between the failed reservation and the first wait.
+    counter.release(3);
+    let start = Instant::now();
+    counter
+        .wait_for_capacity(3, resource, scope, start + Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(Instant::now(), start);
+    counter.reserve(3, resource, scope).unwrap();
+    assert_eq!(counter.usage().limit_hits, 1);
+    counter.release(4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_release_wakes_all_waiters_whose_charges_fit() {
+    let directory = directory(limits(1, 1, 1, 4), limits(1, 1, 1, 4), 1);
+    let budget = directory.budget_for("peer".to_owned()).unwrap();
+    let resource = AdmissionResource::ChargedBytes;
+    let held = budget.try_reserve(resource, 4).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    // A biased first poll queues both waiters before releasing the four bytes.
+    let (small, large, ()) = tokio::join!(
+        biased;
+        budget.reserve_until(resource, 1, deadline),
+        budget.reserve_until(resource, 3, deadline),
+        async {
+            assert_eq!(budget.usage().peer.charged_bytes.limit_hits, 2);
+            assert!(budget.scope.peer.counter(resource).changed.get().is_some());
+            assert!(budget.scope.global.counter(resource).changed.get().is_none());
+            drop(held);
+        },
+    );
+    let permits = (small.unwrap(), large.unwrap());
+    assert_eq!(budget.usage().global.charged_bytes.used, 4);
+    drop(permits);
+    assert_eq!(budget.usage().global.charged_bytes.used, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn switching_from_peer_to_global_wait_keeps_the_original_deadline() {
+    let directory = directory(limits(1, 1, 1, 1), limits(1, 1, 1, 1), 2);
+    let a = directory.budget_for("a".into()).unwrap();
+    let b = directory.budget_for("b".into()).unwrap();
+    let resource = AdmissionResource::ActiveStreams;
+    let held = a.try_reserve(resource, 1).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut waiting = std::pin::pin!(a.reserve_until(resource, 1, deadline));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(a.usage().peer.active_streams.limit_hits, 1);
+    advance(Duration::from_secs(1)).await;
+    drop(held);
+    // Another peer takes the global place before a can retry.
+    let other = b.try_reserve(resource, 1).unwrap();
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(a.usage().global.active_streams.limit_hits, 1);
+    assert_eq!(a.usage().peer.active_streams.used, 0);
+    assert!(matches!(
+        waiting.await,
+        Err(AdmissionError::Deadline {
+            scope: AdmissionScope::Global,
+            ..
+        })
+    ));
+    assert!(Instant::now() < deadline + Duration::from_millis(100));
+    drop(other);
+    assert_eq!(directory.global_usage().active_streams.used, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn global_handshake_wait_uses_the_absolute_deadline_and_wakes_on_reclamation() {
     let directory = Arc::new(directory(limits(1, 2, 2, 8), limits(1, 4, 4, 16), 1));
     let held = directory
@@ -623,7 +722,7 @@ fn measure_twenty_thousand_live_peer_scopes() {
             let charge = budget
                 .try_reserve(AdmissionResource::ChargedBytes, 1024)
                 .unwrap();
-            std::hint::black_box(charge);
+            drop(std::hint::black_box(charge));
         }
     }
     let body = started.elapsed();
