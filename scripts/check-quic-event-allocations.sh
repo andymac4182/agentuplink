@@ -17,7 +17,14 @@ meter=$(mktemp -d "$CARGO_TARGET_DIR/quic-meter.XXXXXXXX")/libqueue_heap.rlib
 # in normal builds, the workspace, or any of the measured dependencies.
 {
     cat crates/redis-twin/measure/src/meter.rs
-    echo 'pub use heap::snapshot;'
+    # Keep the queue's four-counter interface independent of the optional
+    # process-wide high-water mark reported by the shared meter.
+    cat <<'RS'
+pub fn snapshot() -> [u64; 4] {
+    let [allocs, reallocs, requested, live, ..] = heap::snapshot();
+    [allocs, reallocs, requested, live]
+}
+RS
 } | rustc +1.100.1 --edition 2024 --crate-type rlib --crate-name queue_heap - -o "$meter"
 
 case_name=packet::queue_tests::allocation_counts
