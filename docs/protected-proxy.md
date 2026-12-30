@@ -132,5 +132,8 @@ TEST_REDIS_URL=redis://127.0.0.1:6379/15 cargo run --locked -p tunnel-test-harne
 The gate covers both header formats, header replacement, missing/malformed,
 expired and unregistered viewer credentials, catalog revocation, an untrusted
 or unpinned final hop, direct-origin refusal, real echo, a data rotation and a
-gateway cut followed by exit reconnect. It also exercises the optional dual
+gateway cut followed by exit reconnect. The stock client supervisor must
+establish a new session and echo a new call over a fresh consumer stream.
+An interrupted operation is never replayed as proof of recovery.
+The gate also exercises the optional dual
 proof across rotation and refuses a different credential for the same device.

@@ -16,7 +16,7 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
     task::{JoinHandle, JoinSet},
-    time::{Instant, sleep, timeout},
+    time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_tungstenite::{
@@ -144,8 +144,7 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         device.id,
         service_id,
         &canary,
-        edge.local_addr(),
-        relay.consumer_addr,
+        (edge.local_addr(), relay.consumer_addr),
         &gateway,
     )
     .await?;
@@ -241,8 +240,7 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
     .await?;
     run_nonready_exit_attempt(
         harness,
-        device.id,
-        service_id,
+        (device.id, service_id),
         &canary,
         mismatch_edge.local_addr(),
         rotation.clone(),
@@ -568,10 +566,23 @@ async fn run_reconnect_flow(
     device_id: Uuid,
     service_id: Uuid,
     canary: &str,
-    edge_addr: SocketAddr,
-    consumer_addr: SocketAddr,
+    (edge_addr, consumer_addr): (SocketAddr, SocketAddr),
     gateway: &ProtectedGateway,
 ) -> Result<()> {
+    use tunnel_exit_node::supervisor::{
+        self, Event, Observer, OfflineStop, Resilience, SupervisorIpcMode, SupervisorOptions,
+        TokenStop,
+    };
+
+    struct Sessions(tokio::sync::watch::Sender<Option<String>>);
+    impl Observer for Sessions {
+        fn event(&mut self, event: Event<'_>) {
+            if let Event::Ready { session_id, .. } = event {
+                self.0.send_replace(Some(session_id.to_owned()));
+            }
+        }
+    }
+
     let profile = cloudfront::write_client_profile(
         harness,
         device_id,
@@ -580,74 +591,80 @@ async fn run_reconnect_flow(
         edge_addr,
         rotation.clone(),
     )?;
-    let mut handle = timeout(
-        STARTUP_TIMEOUT,
-        tunnel_exit_node::connect(ConnectOptions::new(profile.config)),
-    )
-    .await
-    .map_err(|_| {
-        HarnessError::Timeout("protected-proxy reconnect fixture startup timed out".to_owned())
-    })?
-    .map_err(|error| {
-        HarnessError::Process(format!("protected-proxy reconnect fixture: {error}"))
-    })?;
-    let result = async {
-        timeout(STARTUP_TIMEOUT, handle.wait_ready())
+    // A control loss ends the entire session. Run the same reconnect loop
+    // as the stock CLI, and require fresh consumer traffic after a new HELLO.
+    let options = SupervisorOptions {
+        config: profile.config,
+        reconnect: true,
+        cua_opt_in: false,
+        ipc: SupervisorIpcMode::Disabled,
+        offline_stop: OfflineStop::Ordered,
+        owner_busy_startup_grace: true,
+        resilience: Resilience::Published,
+        reconnect_now: Default::default(),
+    };
+    let cancel = CancellationToken::new();
+    let mut stop = TokenStop::new(cancel.clone());
+    let (events, mut ready) = tokio::sync::watch::channel(None);
+    let mut sessions = Sessions(events);
+    let supervisor = supervisor::run(options, &mut stop, &mut sessions);
+    tokio::pin!(supervisor);
+    let exercise = async {
+        let mut previous = None;
+        for (step, deadline) in [("before", STARTUP_TIMEOUT), ("after", RECONNECT_TIMEOUT)] {
+            let current = timeout(
+                deadline,
+                ready.wait_for(|id| id.is_some() && *id != previous),
+            )
             .await
-            .map_err(|_| HarnessError::Timeout("protected-proxy initial session timed out".to_owned()))?
-            .map_err(|error| HarnessError::Process(format!("protected-proxy initial session: {error}")))?;
-        let initial = handle.status_snapshot();
-        let old_session = initial.session_id.clone().ok_or_else(|| {
-            HarnessError::Process("protected-proxy initial session had no session id".to_owned())
-        })?;
-        let token = harness.oidc.issue_with(
-            &harness.topology.consumers_a[0].name,
-            OidcTokenOptions {
-                expires_in: SCENARIO_TIMEOUT + Duration::from_secs(30),
-                ..OidcTokenOptions::default()
-            },
-        )?;
-        let mut stream = cloudfront::open_consumer_stream(
-            consumer_addr,
-            &harness.pki.server_ca.certificate_der,
-            &token,
-            device_id,
-            service_id,
-        )
-        .await?;
-        stream
-            .round_trip(format!("protected-proxy-before-cut:{device_id}").as_bytes(), canary.as_bytes())
+            .map_err(|_| HarnessError::Timeout(format!("no new exit session {step} gateway cut")))?
+            .map_err(|_| HarnessError::Process("exit supervisor ended before readiness".into()))?
+            .clone();
+            let token = harness.oidc.issue_with(
+                &harness.topology.consumers_a[0].name,
+                OidcTokenOptions {
+                    expires_in: SCENARIO_TIMEOUT + Duration::from_secs(30),
+                    ..OidcTokenOptions::default()
+                },
+            )?;
+            let mut stream = cloudfront::open_consumer_stream(
+                consumer_addr,
+                &harness.pki.server_ca.certificate_der,
+                &token,
+                device_id,
+                service_id,
+            )
             .await?;
-        gateway.cut_active();
-        let deadline = Instant::now() + RECONNECT_TIMEOUT;
-        loop {
-            let current = handle.status_snapshot();
-            if current.session_id.as_deref().is_some_and(|session| session != old_session)
-                && current.active_generation.is_some()
-            {
-                break;
+            stream
+                .round_trip(
+                    format!("protected-proxy-{step}-cut:{device_id}").as_bytes(),
+                    canary.as_bytes(),
+                )
+                .await?;
+            stream.close().await?;
+            if previous.is_none() {
+                previous = current;
+                gateway.cut_active();
             }
-            if Instant::now() >= deadline {
-                return Err(HarnessError::Timeout(format!(
-                    "protected-proxy exit did not reconnect after the gateway cut; phase={} recoveries={} active_generation={:?}",
-                    current.phase, current.recoveries_completed, current.active_generation,
-                )));
-            }
-            sleep(Duration::from_millis(100)).await;
         }
-        stream
-            .round_trip(format!("protected-proxy-after-cut:{device_id}").as_bytes(), canary.as_bytes())
-            .await?;
-        stream.close().await
-    }
-    .await;
-    let cleanup = timeout(STARTUP_TIMEOUT, handle.stop())
+        Ok(())
+    };
+    let result = tokio::select! {
+        result = exercise => result,
+        ended = &mut supervisor => {
+            let reason = ended.as_ref().err().map_or("early stop", |error| error.code());
+            return Err(HarnessError::Process(format!("protected-proxy supervisor ended: {reason}")));
+        }
+    };
+    cancel.cancel();
+    let cleanup = timeout(CLEANUP_TIMEOUT, supervisor)
         .await
-        .map_err(|_| {
-            HarnessError::Timeout("protected-proxy reconnect exit shutdown timed out".to_owned())
-        })?
+        .map_err(|_| HarnessError::Timeout("protected-proxy supervisor shutdown timed out".into()))?
         .map_err(|error| {
-            HarnessError::Process(format!("protected-proxy reconnect exit shutdown: {error}"))
+            HarnessError::Process(format!(
+                "protected-proxy supervisor shutdown: {}",
+                error.code()
+            ))
         });
     match (result, cleanup) {
         (Ok(()), Ok(())) => Ok(()),
@@ -660,8 +677,7 @@ async fn run_reconnect_flow(
 
 async fn run_nonready_exit_attempt(
     harness: &crate::RunningHarness,
-    device_id: Uuid,
-    service_id: Uuid,
+    (device_id, service_id): (Uuid, Uuid),
     canary: &str,
     proxy_addr: SocketAddr,
     rotation: RotationConfig,
@@ -868,8 +884,7 @@ impl ProtectedGateway {
     }
 
     fn cut_active(&self) {
-        let _ = self
-            .cuts
+        self.cuts
             .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
