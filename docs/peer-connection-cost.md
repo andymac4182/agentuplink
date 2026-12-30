@@ -341,6 +341,24 @@ suite. It offers 12,000 requests/s with four Tokio workers. Check the
 per-second completion log and the `peer-fleet.jsonl` artifact together.
 The threshold remains 10,000 verified responses in every full second.
 
+### Compare QUIC queue layouts
+
+With the `peer-fleet` suite, enable `compare_peer_events` to run four
+pairs on one runner. To repeat locally on a dedicated Linux host, run
+`python3 -IB scripts/peer_event_cost.py` at the workspace root with the
+pinned toolchain. Both release builds select the same packages. Only
+`tunnel-masque/compact-quic-events` changes. The script compares the
+Cargo artifact features, checks the resulting Quinn layout flag and
+requires distinct test executables. It runs fresh processes in alternating
+order after both builds finish. Each holds 20,000 connections with the
+standard peer TLS and keepalive settings and offers 12,000 echoes/s.
+Each second still needs 10,000 verified replies. The JSON lines contain
+the order, executable hashes, counts, latency and process samples.
+
+This experiment measures both ends of a private HTTP/3 connection. It
+leaves the release default unchanged. The [device relay
+comparison](testing.md#compact-quic-events) measures a different workload.
+
 ### HTTP/3 capacity on Linux, 29 December 2026 UTC
 
 At `a20660cc`, the [peer-fleet run](https://github.com/andymac4182/agentuplink/actions/runs/52633370047/job/162877015067)
