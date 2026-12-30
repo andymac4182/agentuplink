@@ -1371,11 +1371,11 @@ C3_CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 BRIDGE,
-                """                "result": {"sessionId": session},
+                """                "result": result,
             }))
             .unwrap_or_default();
             let _ = connection.stream.send(Bytes::from(body)).await;""",
-                """                "result": {"sessionId": session},
+                """                "result": result,
             }))
             .unwrap_or_default();
             let _ = (&connection, body);""",
