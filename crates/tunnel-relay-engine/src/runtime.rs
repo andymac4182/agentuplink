@@ -147,6 +147,13 @@ pub struct RelaySessionSnapshot {
     pub session_id: String,
     pub epoch: u64,
     pub profile: &'static str,
+    /// The rotation protocol's opaque owner identity, without its fencing token.
+    pub owner_id: String,
+    /// Actor-local cutoff for the last confirmed owner lease, on the same
+    /// monotonic clock as [`RelaySnapshot::monotonic_now_ms`]. An unknown
+    /// renewal outcome hides the deadline until the owner is read back.
+    /// This diagnostic never authorizes dispatch.
+    pub owner_lease_deadline_ms: Option<u64>,
     /// Payload-free cause (`reply_timeout`, `connection_lost`, `invalid_reply` or `unknown`)
     /// while the session's last owner-lease renewal has an unknown outcome
     /// and the session is unready pending an authoritative owner read.

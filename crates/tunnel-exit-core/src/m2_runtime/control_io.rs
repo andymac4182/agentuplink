@@ -554,7 +554,7 @@ impl M2Actor {
         })?;
         if attempt.session_id != self.session.session_id
             || attempt.epoch != self.session.epoch
-            || attempt.owner_id != self.owner_id
+            || attempt.owner_id.as_str() != self.owner_id.as_ref()
         {
             return Err(ClientError::Protocol(
                 "rotation message session identity mismatch".to_owned(),
