@@ -33,6 +33,8 @@ enum ExampleParser {
 /// relay walk keeps the same inventory, so an example added without
 /// classification fails both tests.
 const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
+    ("caller-catalog.toml", ExampleParser::Relay),
+    ("caller-relay.toml", ExampleParser::Relay),
     ("cloudfront-relay.toml", ExampleParser::Relay),
     ("http-proxy-client.toml", ExampleParser::ClientRuntime),
     ("m1-client.toml", ExampleParser::ClientRuntime),

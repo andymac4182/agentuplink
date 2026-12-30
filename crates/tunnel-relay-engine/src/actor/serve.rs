@@ -484,6 +484,13 @@ pub(super) struct BeyondFenceObservation {
 }
 
 impl RunningRelay {
+    /// Resolve when this instance begins stopping, including a listener
+    /// failure. Supervisors can observe several instances without gaining
+    /// cancellation authority. Call [`Self::shutdown`] to join and drain.
+    pub fn shutdown_requested(&self) -> tokio_util::sync::WaitForCancellationFutureOwned {
+        self.cancel.clone().cancelled_owned()
+    }
+
     /// The routes of an embedded relay; `None` for a relay with its own
     /// public listeners.
     #[must_use]
@@ -810,6 +817,9 @@ pub struct ListenerSocketOptions {
     /// Require a pinned CloudFront TLS peer and authenticate the viewer
     /// certificate on every device WebSocket request.
     pub cloudfront: Option<crate::CloudFrontOptions>,
+    /// Only a consumer proxy with one of these client SPKI pins may reach
+    /// the HTTP router. Configure the consumer TLS server for mandatory mTLS.
+    pub consumer_proxy_pins: Option<Arc<[tunnel_transport::SpkiSha256]>>,
     /// Options applied to each accepted public consumer TCP socket.
     pub consumer: tunnel_transport::AcceptedSocketOptions,
     /// Options applied to each accepted device TCP socket. Empty in
@@ -1366,6 +1376,18 @@ impl Relay {
                 );
                 let consumer_task =
                     spawn_transport_listener(cancel.clone(), handle.fault.clone(), async move {
+                        if let Some(pins) = listener_options.consumer_proxy_pins {
+                            return tunnel_transport::serve_with_pinned_consumer_proxy(
+                                consumer_listener,
+                                consumer_router,
+                                consumer_tls,
+                                consumer_cancel,
+                                consumer_socket_options,
+                                request_window,
+                                pins,
+                            )
+                            .await;
+                        }
                         tunnel_transport::serve_with_http2_window(
                             consumer_listener,
                             consumer_router,

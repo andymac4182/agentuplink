@@ -61,6 +61,9 @@ const CANARY: &str = "m1-device-a-synthetic";
 const STEP_DEADLINE: Duration = Duration::from_secs(20);
 
 #[cfg(unix)]
+#[path = "m6_provisioning_process/callers.rs"]
+mod callers;
+#[cfg(unix)]
 #[path = "m6_provisioning_process/credential_renewal.rs"]
 mod credential_renewal;
 #[cfg(unix)]
@@ -497,7 +500,7 @@ async fn consumer_request(
         STEP_DEADLINE,
         consumer_request_unbounded(
             consumer,
-            server_ca_pem,
+            consumer_tls(server_ca_pem)?,
             false,
             method,
             path,
@@ -525,7 +528,7 @@ async fn consumer_request_h2(
         STEP_DEADLINE,
         consumer_request_unbounded(
             consumer,
-            server_ca_pem,
+            consumer_tls(server_ca_pem)?,
             true,
             method,
             path,
@@ -541,7 +544,7 @@ async fn consumer_request_h2(
 #[allow(clippy::too_many_arguments)]
 async fn consumer_request_unbounded(
     consumer: SocketAddr,
-    server_ca_pem: &str,
+    mut config: rustls::ClientConfig,
     http2: bool,
     method: &str,
     path: &str,
@@ -549,7 +552,6 @@ async fn consumer_request_unbounded(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<(u16, hyper::HeaderMap, Vec<u8>), String> {
-    let mut config = consumer_tls(server_ca_pem)?;
     if http2 {
         config.alpn_protocols = vec![b"h2".to_vec()];
     }
@@ -942,6 +944,8 @@ async fn provision_and_serve_kind(
 /// What a gate may change in the shared bring-up.
 #[derive(Default)]
 struct ProvisionOptions {
+    /// Use the external caller examples with this local verifier.
+    caller: Option<(PathBuf, u32)>,
     /// A plaintext Redis the gate owns, instead of `TEST_REDIS_URL`.
     redis_url: Option<String>,
     /// Top-level relay configuration lines added to the shipped example.
@@ -977,7 +981,12 @@ async fn provision_and_serve_with(
     // docs/operator.md uses them: an example whose identifiers disagree with
     // its partner makes this gate red.
     let examples = repository().join("examples");
-    let records_example = kind.records_example();
+    let records_example = if options.caller.is_some() {
+        assert_eq!(kind, ServiceKind::Echo);
+        "caller-catalog.toml"
+    } else {
+        kind.records_example()
+    };
     let catalog_example = fs::read_to_string(examples.join(records_example))
         .unwrap_or_else(|error| panic!("read {records_example}: {error}"));
     let catalog_value: toml::Value = toml::from_str(&catalog_example).expect("parse catalog");
@@ -988,9 +997,12 @@ async fn provision_and_serve_with(
             .unwrap_or_else(|| panic!("{records_example} [{table}].id"))
     };
     let (device, service) = (id("device"), id("service"));
-    let subject = catalog_value["user"]["oidc_subject"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{records_example} [user].oidc_subject"))
+    let user = &catalog_value["user"];
+    let subject = user
+        .get("oidc_subject")
+        .or_else(|| user.get("external_identity")?.get("subject"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or_else(|| panic!("{records_example} [user] identity"))
         .to_owned();
     let _namespace_guard = NamespaceGuard {
         upstream,
@@ -1073,13 +1085,18 @@ async fn provision_and_serve_with(
     );
 
     // --- The operator's steps, with the shipped relay. ---
-    let mut relay_toml =
-        fs::read_to_string(examples.join("m1-relay.toml")).expect("read m1-relay.toml");
+    let mut relay_toml = if let Some((socket, uid)) = &options.caller {
+        let template = fs::read_to_string(examples.join("caller-relay.toml")).unwrap();
+        let profile = set_key(&template, "socket", &toml_string(socket));
+        set_key(&profile, "verifier_uid", &uid.to_string())
+    } else {
+        let template = fs::read_to_string(examples.join("m1-relay.toml")).unwrap();
+        let profile = set_key(&template, "oidc_issuer", &format!("\"{ISSUER}\""));
+        set_key(&profile, "oidc_jwks_path", &toml_string(&jwks))
+    };
     for (key, value) in [
         ("consumer_bind", format!("\"{consumer}\"")),
         ("device_bind", format!("\"{device_listener}\"")),
-        ("oidc_issuer", format!("\"{ISSUER}\"")),
-        ("oidc_jwks_path", toml_string(&jwks)),
         (
             "redis_url",
             format!("\"rediss://localhost:{}/{database}\"", redis_tls.port()),
@@ -3800,6 +3817,7 @@ async fn m6c65_redis_restart_keeps_the_namespace_and_refuses_lost_data() {
                 "redis_restart_continuity_seconds = {M6C65_CONTINUITY_SECONDS}\n"
             ),
             skip_stage_cases: true,
+            ..ProvisionOptions::default()
         },
     )
     .await;
@@ -4307,8 +4325,8 @@ async fn m6c67_single_relay_readyz_follows_the_redis_authority() {
         ServiceKind::Echo,
         ProvisionOptions {
             redis_url: Some(redis.url()),
-            relay_top_level: String::new(),
             skip_stage_cases: true,
+            ..ProvisionOptions::default()
         },
     )
     .await;
@@ -4452,9 +4470,9 @@ async fn m6c24_private_metrics_report_aggregates_and_no_identifier() {
         None,
         ServiceKind::Echo,
         ProvisionOptions {
-            redis_url: None,
             relay_top_level: format!("metrics_bind = \"{metrics}\"\n"),
             skip_stage_cases: true,
+            ..ProvisionOptions::default()
         },
     )
     .await;

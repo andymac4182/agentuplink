@@ -204,7 +204,8 @@ struct NewUser {
     id: Uuid,
     display_name: String,
     /// The `sub` claim the relay's `oidc_issuer` puts in this user's tokens.
-    oidc_subject: String,
+    oidc_subject: Option<String>,
+    external_identity: Option<crate::provisioning::ExternalIdentity>,
     #[serde(default)]
     role: UserRole,
 }
@@ -304,7 +305,9 @@ fn read_document<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, Provisi
     let bytes = read_bounded(path, "the records document").map_err(ProvisioningError::Records)?;
     let text = String::from_utf8(bytes)
         .map_err(|_| ProvisioningError::Records("the records document is not UTF-8".into()))?;
-    toml::from_str(&text).map_err(|error| ProvisioningError::Records(error.to_string()))
+    toml::from_str(&text).map_err(|error| {
+        ProvisioningError::Records(crate::config::toml_error_summary(&error, &text).to_string())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -331,17 +334,43 @@ impl UserPlan {
 
 /// Build the records of `add-user` without contacting Redis.
 pub fn plan_add_user(records_path: &Path, issuer: &str) -> Result<UserPlan, ProvisioningError> {
+    plan_user_with_provider(records_path, issuer, None)
+}
+
+/// The same offline planner as `add-user --dry-run`, including external
+/// identity policies. No verifier request or catalog mutation occurs.
+pub fn plan_add_user_for_config(
+    records_path: &Path,
+    config: &ServeConfig,
+) -> Result<UserPlan, ProvisioningError> {
+    config
+        .validate()
+        .map_err(|e| ProvisioningError::Records(e.to_string()))?;
+    plan_user_with_provider(
+        records_path,
+        &config.oidc_issuer,
+        config.caller_verification.as_ref(),
+    )
+}
+
+fn plan_user_with_provider(
+    records_path: &Path,
+    issuer: &str,
+    verifier: Option<&crate::caller_verification::VerifierConfig>,
+) -> Result<UserPlan, ProvisioningError> {
     let UserDocument { user } = read_document(records_path)?;
     let plan = UserPlan {
         user: UserRecord {
             user_id: user.id,
             display_name: user.display_name,
         },
-        identity: PrincipalIdentity {
-            issuer: issuer.to_owned(),
-            subject: user.oidc_subject,
-            user_id: user.id,
-        },
+        identity: crate::provisioning::principal_identity(
+            user.id,
+            issuer,
+            user.oidc_subject,
+            user.external_identity,
+            verifier,
+        )?,
         membership: MembershipRecord {
             tenant_id: user.tenant,
             user_id: user.id,
@@ -868,7 +897,7 @@ pub async fn add_user(args: &[OsString]) -> Result<String, Box<dyn Error>> {
     let arguments = parse_arguments(args, ADD_USER_USAGE, true, &[])?;
     let config = load_config(&arguments.config)?;
     let records = arguments.records.as_deref().expect("records required");
-    let plan = plan_add_user(records, &config.oidc_issuer)?;
+    let plan = plan_add_user_for_config(records, &config)?;
     if arguments.dry_run {
         return Ok(dry_run_line(&config, "add-user", &plan.summary()));
     }

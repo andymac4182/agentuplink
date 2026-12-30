@@ -184,15 +184,18 @@ pub struct ServeConfig {
     /// The origin connection uses a second, pinned client identity.
     #[serde(default)]
     pub cloudfront: Option<crate::CloudFrontConfig>,
-    /// This and the other settings of the relay's own listeners are required
-    /// unless `[public]` is present and none of them is
-    /// ([`Self::has_own_listeners`]).
+    /// Required for a consumer listener with any OIDC routes. An exclusively
+    /// external verifier does not need an OIDC issuer, audience or keys.
     #[serde(default)]
     pub oidc_issuer: String,
     #[serde(default)]
     pub oidc_audience: Vec<String>,
     #[serde(default, alias = "oidc_jwks_urls", alias = "jwks_path")]
     pub oidc_jwks_path: OidcJwksSource,
+    /// Optional verification of service, delegated and staff credentials.
+    /// The default consumer authentication policy remains bearer OIDC.
+    #[serde(default)]
+    pub caller_verification: Option<crate::caller_verification::VerifierConfig>,
     #[serde(default)]
     pub redis_url: String,
     /// A single owner-only line, instead of an inline `redis_url`.
@@ -972,6 +975,7 @@ impl ServeConfig {
                 OidcJwksSource::Urls(_) => true,
             };
             return jwks
+                || self.caller_verification.is_some()
                 || !self.oidc_issuer.is_empty()
                 || !self.oidc_audience.is_empty()
                 || self.consumer_tls_client_ca.is_some()
@@ -1042,12 +1046,42 @@ impl ServeConfig {
             ));
         }
         let own_listeners = self.has_own_listeners();
+        let uses_oidc = own_listeners
+            && self
+                .caller_verification
+                .as_ref()
+                .is_none_or(|v| v.uses_oidc());
+        if self
+            .oidc_issuer
+            .starts_with(crate::caller_verification::NAMESPACE_PREFIX)
+        {
+            return Err(ConfigError::Invalid("reserved OIDC issuer namespace"));
+        }
+        if let Some(caller) = &self.caller_verification {
+            if !own_listeners {
+                return Err(ConfigError::Invalid(
+                    "caller_verification needs a consumer listener or embedded ingress",
+                ));
+            }
+            caller
+                .validate(&self.oidc_issuer, self.consumer_tls_client_ca.is_some())
+                .map_err(ConfigError::Invalid)?;
+            if !uses_oidc
+                && (!self.oidc_issuer.is_empty()
+                    || !self.oidc_audience.is_empty()
+                    || !matches!(&self.oidc_jwks_path, OidcJwksSource::One(path) if path.as_os_str().is_empty()))
+            {
+                return Err(ConfigError::Invalid(
+                    "OIDC settings with caller_verification require explicit oidc_routes",
+                ));
+            }
+        }
         if !own_listeners && self.device_tcp_congestion != TcpCongestion::System {
             return Err(ConfigError::Invalid(
                 "device_tcp_congestion requires the relay's own device listener",
             ));
         }
-        if own_listeners && (self.oidc_issuer.trim().is_empty() || self.oidc_audience.is_empty())
+        if uses_oidc && (self.oidc_issuer.trim().is_empty() || self.oidc_audience.is_empty())
             || self.redis_namespace.trim().is_empty()
             || self.deployment_incarnation.trim().is_empty()
         {
@@ -1093,13 +1127,13 @@ impl ServeConfig {
                 "redis_namespace must contain 1..=96 ASCII letters, digits, dots, hyphens, or underscores",
             )
         })?;
-        if own_listeners {
+        if uses_oidc {
             self.oidc_jwks_path
                 .resolve()
                 .map_err(ConfigError::Invalid)?;
-            if self.device_tls_client_ca.as_os_str().is_empty() {
-                return Err(ConfigError::Invalid("TLS and OIDC paths must not be empty"));
-            }
+        }
+        if own_listeners && self.device_tls_client_ca.as_os_str().is_empty() {
+            return Err(ConfigError::Invalid("TLS and OIDC paths must not be empty"));
         }
         let listener_tls = [
             &self.device_tls_cert_chain,
@@ -1409,9 +1443,20 @@ impl ServeConfig {
         ))
     }
 
+    fn consumer_proxy_pins(
+        &self,
+    ) -> Result<Option<Arc<[tunnel_transport::SpkiSha256]>>, ConfigError> {
+        self.caller_verification
+            .as_ref()
+            .map_or(Ok(None), |verifier| {
+                verifier.proxy_pins().map_err(ConfigError::Invalid)
+            })
+    }
+
     fn base_listener_options(&self) -> Result<crate::ListenerSocketOptions, ConfigError> {
         let capacity = self.listener_capacity();
         Ok(crate::ListenerSocketOptions {
+            consumer_proxy_pins: self.consumer_proxy_pins()?,
             device_masque: self.device_masque,
             device_masque_congestion: self.device_masque_congestion,
             device_follow_network: self.device_follow_network,
@@ -1588,6 +1633,9 @@ impl ServeConfig {
         };
         // The explicit-options path is used by cluster callers too. Only
         // the serving configuration chooses which proxy to trust.
+        listener_options.consumer_proxy_pins = self
+            .consumer_proxy_pins()
+            .map_err(|error| crate::RelayError::Config(error.to_string()))?;
         if self.cloudfront.is_none() && listener_options.cloudfront.is_some() {
             return Err(crate::RelayError::Config(
                 "CloudFront options require [cloudfront] in the serving configuration".into(),
@@ -1865,7 +1913,7 @@ pub struct TomlErrorSummary {
     column: Option<usize>,
 }
 
-fn toml_error_summary(error: &toml::de::Error, input: &str) -> TomlErrorSummary {
+pub(crate) fn toml_error_summary(error: &toml::de::Error, input: &str) -> TomlErrorSummary {
     let message = error.message();
     let (category, field) = if let Some(field) = extract_toml_field(message, "unknown field") {
         ("unknown field", Some(field))
@@ -1927,19 +1975,23 @@ fn toml_error_location(input: &str, offset: usize) -> (Option<usize>, Option<usi
     (Some(line), Some(column))
 }
 
+impl std::fmt::Display for TomlErrorSummary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.category)?;
+        if let Some(field) = &self.field {
+            write!(formatter, " `{field}`")?;
+        }
+        if let (Some(line), Some(column)) = (self.line, self.column) {
+            write!(formatter, " at line {line}, column {column}")?;
+        }
+        Ok(())
+    }
+}
+
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Toml(error) => {
-                write!(formatter, "invalid relay TOML: {}", error.category)?;
-                if let Some(field) = &error.field {
-                    write!(formatter, " `{field}`")?;
-                }
-                if let (Some(line), Some(column)) = (error.line, error.column) {
-                    write!(formatter, " at line {line}, column {column}")?;
-                }
-                Ok(())
-            }
+            Self::Toml(error) => write!(formatter, "invalid relay TOML: {error}"),
             Self::Rotation(error) => write!(formatter, "invalid rotation policy: {error}"),
             Self::Invalid(message) => formatter.write_str(message),
         }
@@ -1983,6 +2035,52 @@ device_tls_client_ca = "device-ca.pem"
 consumer_tls_cert_chain = "consumer-cert.pem"
 consumer_tls_private_key = "consumer-key.pem"
 "#
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_only_and_mixed_providers_require_explicit_disjoint_routes() {
+        let external = include_str!("../../../examples/caller-relay.toml");
+        let file = ServeFile::parse(external).unwrap();
+        assert!(file.config.has_own_listeners());
+        assert!(file.config.oidc_issuer.is_empty());
+        let policy = &external[external.find("[caller_verification]").unwrap()..];
+        let mixed = format!("{}\n{policy}", valid_toml());
+        assert!(ServeFile::parse(&mixed).is_err());
+        let opt_in = |text: &str, route: &str| {
+            text.replace(
+                "[caller_verification]",
+                &format!("[caller_verification]\noidc_routes = ['{route}']"),
+            )
+        };
+        ServeFile::parse(&opt_in(&mixed, "files")).unwrap();
+        assert!(ServeFile::parse(&opt_in(&mixed, "streaming")).is_err());
+        assert!(ServeFile::parse(&opt_in(external, "files")).is_err());
+        assert!(
+            ServeFile::parse(
+                &external
+                    .replace("device-ca.pem", "")
+                    .replace("examples/credentials/", "")
+            )
+            .is_err()
+        );
+        assert!(
+            ServeFile::parse(&external.replace("mode = \"bearer\"", "mode = \"proxy\"")).is_err()
+        );
+        assert!(
+            ServeFile::parse(&valid_toml().replace(
+                "https://issuer.example.test/",
+                "urn:agentuplink:caller:v1:user:asap:people.example",
+            ))
+            .is_err()
+        );
+        let bad = external.replace("kind = \"staff\"", "kind = \"synthetic-private-value\"");
+        assert!(
+            !ServeFile::parse(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("synthetic-private-value")
+        );
     }
 
     /// A valid `[embedded]` configuration: `[cluster]`, the device CA, and

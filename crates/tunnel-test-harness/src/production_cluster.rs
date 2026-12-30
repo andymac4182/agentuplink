@@ -6465,6 +6465,7 @@ async fn start_relay(
         oidc_issuer: harness.oidc.issuer.clone(),
         oidc_audience: vec![harness.oidc.audience.clone()],
         oidc_jwks_path: oidc_jwks_path.into(),
+        caller_verification: None,
         redis_url_path: None,
         redis_url: harness.redis.redis_url().to_owned(),
         redis_namespace: harness.redis.namespace().to_owned(),

@@ -175,7 +175,15 @@ process.on('SIGHUP', async () => {
 
 ### Consumer authentication
 
-The relay is not changed. Your server authenticates the user however it already does, then signs a short-lived (about 60 s) **RS256** token the relay's ordinary OIDC verifier accepts, and replaces the caller's credentials with it before forwarding:
+An embedded host can configure [external caller verification](caller-verification.md)
+for services, delegated users and staff. Pass the bearer and any required
+`User-Context` through the same policy on requests and upgrades. A Rust host
+can install a caller provider directly. The pinned gateway profile requires
+the relay's own consumer TLS listener.
+
+With the default OIDC provider, your server authenticates the user, then signs
+a short-lived (about 60 s) **RS256** token that the relay accepts. Replace the
+caller's credentials with it before forwarding.
 
 - claims: `iss`, `aud`, `sub`, `iat`, `exp`, the `scope` for what this user may do (`echo:invoke`, for example; a token without the route's scope is refused `403`), matching the relay's `oidc_issuer` / `oidc_audience` and the catalog's user binding. The relay requires `iss`, `aud`, `sub` and `exp`, honours `nbf` and `scope`, and reads no other claim: `iat` is ignored, and so is a `tenant_id` claim, because the tenant comes from the catalog user found by (`iss`, `sub`);
 - `oidc_jwks_path` may name one local JWKS file or one to eight distinct HTTPS

@@ -58,7 +58,8 @@
 #    skips M6-C67's readiness gate (`m6c67_`), which does the same.
 #    The ACP demo (`m8_acp_demo_`) shares this binary and is skipped too: it
 #    needs the pinned client built with `--features interop`, and
-#    scripts/demo-acp.sh runs it.
+#    scripts/demo-acp.sh runs it. The caller policies require their own
+#    verifier executable and run in scripts/verify-caller-auth.sh.
 #
 # Every Redis test these steps run is `#[ignore]`d in the ordinary workspace
 # run because it needs Redis: the 8 catalog provisioning tests (M6-C63's
@@ -136,7 +137,7 @@ require "Redis connection stage tests" "$scratch/stage.log" "test result: ok. 3 
 
 echo "m6-provisioning-verify: end-to-end shipped-binary gate" >&2
 cargo test -p tunnel-relay --test m6_provisioning_process --locked -- --ignored --nocapture \
-  --test-threads=1 --skip m6c65_ --skip m6c67_ --skip m8_acp_demo > "$scratch/e2e.log" 2>&1 || { cat "$scratch/e2e.log" >&2; exit 1; }
+  --test-threads=1 --skip m6c65_ --skip m6c67_ --skip m8_acp_demo --skip callers:: > "$scratch/e2e.log" 2>&1 || { cat "$scratch/e2e.log" >&2; exit 1; }
 cat "$scratch/e2e.log"
 require "end-to-end gate" "$scratch/e2e.log" "test result: ok. 11 passed" "e1-92-embedded-order ok namespace=" "m6c21-e2e ok nonce=" "last_seen_listed=true" \
   "m6c56-same-device ok nonce=" "preflight_untrusted=true" "old_deadline_crossed=true" "old_refused=true" "incumbent_expired=true" \

@@ -1,5 +1,10 @@
 # Examples
 
+The [caller verification guide](../docs/caller-verification.md) pairs
+[a standalone relay](caller-relay.toml) with [catalog records](caller-catalog.toml)
+and a local verifier. Service, delegated-user and staff access each have
+an explicit route policy.
+
 ## Sample applications for the embedding libraries
 
 Two small applications to copy from when you embed agentuplink in your own

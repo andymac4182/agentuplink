@@ -150,6 +150,7 @@ restoration of arbitrary backups.
 | [Cloud machines](docs/cloud-machines.md) | Start and pause machines at a provider for the people of a tenant. First step, with Docker |
 | [Join an existing relay](docs/join-relay.md) | Testers: download a release, get a device certificate from an operator, connect, and call the echo |
 | [Operator guide](docs/operator.md) | Download, verify, credentials, deployment, readiness and diagnostics, executed by a docs check; what the alpha cannot do yet |
+| [Caller verification](docs/caller-verification.md) | Configure a local service verifier, delegated user context, staff policies and pinned gateway handoff |
 | [Production deployment goal](docs/production-readiness.md) | Current readiness review, release-blocking work, candidate checks and deployment completion criteria |
 | [CloudFront device connections](docs/cloudfront.md) | Authenticate a device over WebSockets through a pinned CloudFront origin |
 | [Guided AWS demo](deploy/aws/README.md#try-the-guided-demo) | Try the hosted group, enroll your own computer and test a fixed HTTP service |

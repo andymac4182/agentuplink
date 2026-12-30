@@ -509,6 +509,7 @@ See `examples/m1-relay.toml`:
 | --- | --- |
 | `consumer_tls_cert_chain`, `consumer_tls_private_key` | Server certificate and key for the public consumer HTTPS listener |
 | `consumer_tls_client_ca` (optional) | CA for consumer client certificates, only if consumers must also use mTLS |
+| `[caller_verification]` (optional) | [External service, delegated-user and staff policies](caller-verification.md), including pinned gateway handoff. Only routes assigned to OIDC need OIDC settings. |
 | `device_tls_cert_chain`, `device_tls_private_key` | Server certificate and key for the device mTLS listener |
 | `device_tls_client_ca` | CA that issued device certificates (section 2.1) |
 | `oidc_issuer`, `oidc_audience`, `oidc_jwks_path` | Your consumer identity issuer, accepted audiences, and either a local JWKS file or one to eight distinct HTTPS JWKS URLs |
@@ -932,7 +933,7 @@ their own user and device on your relay:
 
 | Command | What it does |
 | --- | --- |
-| `add-user --records USER.toml` | Adds one user, bound to the `sub` your identity issuer gives them, as a member of an existing tenant |
+| `add-user --records USER.toml` | Adds a member of an existing tenant by OIDC subject or a [configured external identity](caller-verification.md#provision-identities) |
 | `add-device --records DEVICE.toml` | Adds one device, owned by an existing member, with the credential of its issued certificate |
 | `add-credential --records CREDENTIAL.toml` | Adds a fresh key/certificate to an existing active device, keeps `previous_credential` through an explicit overlap of no more than 24 hours, and requires the new certificate expiry to extend the predecessor |
 | `add-service --records SERVICE.toml` | Adds one service to an existing device, of the types in section 2.3 |

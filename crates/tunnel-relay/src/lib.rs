@@ -9,6 +9,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod caller_verification;
 pub mod catalog_changes;
 mod cloudfront;
 mod config;

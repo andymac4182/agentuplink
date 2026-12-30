@@ -1,0 +1,45 @@
+# Service, delegated-user and staff routes on a single consumer listener.
+# See docs/caller-verification.md. Replace the paths, UID and synthetic names.
+consumer_bind = "127.0.0.1:8443"
+device_bind = "127.0.0.1:9443"
+consumer_tls_cert_chain = "examples/credentials/relay-consumer-cert-chain.pem"
+consumer_tls_private_key = "examples/credentials/relay-consumer-key.pem"
+device_tls_cert_chain = "examples/credentials/relay-device-cert-chain.pem"
+device_tls_private_key = "examples/credentials/relay-device-key.pem"
+device_tls_client_ca = "examples/credentials/device-ca.pem"
+redis_url = "rediss://redis.example.internal:6379/0"
+redis_namespace = "caller-example"
+deployment_incarnation = "caller-1"
+node_id = "relay-1"
+
+# No OIDC provider. Omitted routes are denied. A mixed listener must
+# explicitly set oidc_routes below and provide the top-level OIDC settings.
+[caller_verification]
+socket = "/run/agentuplink/caller.sock"
+verifier_uid = 10001
+mode = "bearer"
+audience = "relay.example"
+timeout_ms = 500
+max_in_flight = 32
+
+[[caller_verification.policy]]
+routes = ["unary", "http_forward"]
+kind = "service"
+mechanism = "asap"
+issuers = ["workload.example"]
+scopes = ["echo:invoke", "http:invoke"]
+
+[[caller_verification.policy]]
+routes = ["streaming", "websocket_upgrade"]
+kind = "delegated"
+mechanism = "asap"
+issuers = ["workload.example"]
+user_issuer = "people.example"
+scopes = ["echo:invoke"]
+
+[[caller_verification.policy]]
+routes = ["discovery"]
+kind = "staff"
+mechanism = "staff"
+issuers = ["staff.example"]
+scopes = ["devices:list", "services:list"]
