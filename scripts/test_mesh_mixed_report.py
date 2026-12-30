@@ -6,6 +6,7 @@ import gzip
 import hashlib
 import importlib.util
 import json
+import runpy
 from pathlib import Path
 import tempfile
 import unittest
@@ -15,6 +16,7 @@ SCRIPT = Path(__file__).with_name("mesh-mixed-report.py")
 SPEC = importlib.util.spec_from_file_location("mesh_mixed_report", SCRIPT)
 report = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(report)
+calibration = runpy.run_path(str(SCRIPT.with_name("mesh-mixed-calibration.py")))
 
 
 class FakeValidator:
@@ -271,6 +273,58 @@ class MeshMixedReportTests(unittest.TestCase):
                     for row in rows),
             encoding="utf-8",
         )
+
+    def draft_campaign(self, rounds=4):
+        self.settings["rounds"] = rounds
+        self.CONFIG_SHA = report.sha256(report.canonical(self.settings).encode())
+        return self.make_campaign("calibration")
+
+    def test_draft_is_bound_to_calibration_and_requires_review(self):
+        campaign = self.draft_campaign()
+        proposal = calibration["draft"](campaign, self.validator)
+        self.assertEqual(proposal["configuration_sha256"], self.CONFIG_SHA)
+        self.assertIn(campaign["input_sha256"]["baseline_jsonl"], proposal["basis"])
+        self.assertIsNone(proposal["reviewed_by"])
+        self.assertIsNone(proposal["reviewed_at"])
+        self.assertEqual(proposal["status"], "draft")
+        rpc = proposal["limits"]["h2/rpc-only"]
+        self.assertEqual(rpc["max_p99_regression_percent"], 10)
+        self.assertNotIn("min_bulk_throughput_ratio", rpc)
+        self.assertIn("median 3.00000", rpc["basis"])
+        self.assertEqual(proposal["limits"]["h2/mixed-down"]["min_bulk_throughput_ratio"], .95)
+        path = self.root / "draft.json"
+        self.write_json(path, proposal)
+        validator, _, _ = report.load_validator()
+        with self.assertRaisesRegex(ValueError, "reviewed"):
+            validator.load_threshold_policy(
+                path, ["h2"], self.settings["profiles"], baseline_revision=self.REVISION,
+                candidate_revision=self.REVISION, configuration_sha256=self.CONFIG_SHA,
+            )
+
+    def test_draft_rejects_holdout_or_stale_configuration(self):
+        campaign = self.draft_campaign()
+        campaign["log"]["threshold_policy"] = self.policy
+        with self.assertRaisesRegex(calibration["ReportError"], "holdout"):
+            calibration["draft"](campaign, self.validator)
+        campaign["log"]["threshold_policy"] = None
+        campaign["log"]["configuration_sha256"] = "0" * 64
+        with self.assertRaisesRegex(calibration["ReportError"], "digest"):
+            calibration["draft"](campaign, self.validator)
+
+    def test_draft_needs_four_counterbalanced_repeats(self):
+        with self.assertRaisesRegex(calibration["ReportError"], "four"):
+            calibration["draft"](self.draft_campaign(2), self.validator)
+
+    def test_draft_rounding_and_caps(self):
+        limits = calibration["profile_limits"]([
+            {"call": {"p99_ms": ms}, "bulk": {"bytes_per_second": rate}}
+            for ms, rate in [(96, 10), (96, 20), (104, 180), (104, 190)]
+        ])
+        self.assertEqual(limits["max_p99_regression_percent"], 15)
+        self.assertEqual(limits["min_bulk_throughput_ratio"], .80)
+        for bad in [0, float("nan"), -1, True]:
+            with self.assertRaises(calibration["ReportError"]):
+                calibration["profile_limits"]([{"call": {"p99_ms": bad}}])
 
     def test_bundled_validator_needs_no_git_history(self):
         validator, source, digest = report.load_validator()

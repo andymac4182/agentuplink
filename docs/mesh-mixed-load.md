@@ -60,6 +60,62 @@ correct responses, and leave the cause of the timing differences open.
 The earlier five-stream experiment used a different binary and slot
 count. It cannot isolate the effect of FIFO handoff. Keep isolation opt-in.
 
+### Reproduce the six-stream run
+
+Use a clean checkout of the executable revision above. Run the scripts from
+a clean checkout containing the calibration helper. Keep both output
+directories outside the checkout. The runner binds the configuration to
+the actual executable digests and host. A local rebuild may require a new
+calibration even at the same revision.
+
+```sh
+# In the executable checkout
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+rev=40f8da48b008c4d8ee2e28caefbf1e852d1e9d66
+test "$(git rev-parse HEAD)" = "$rev" || exit 1
+cargo +1.100.1 build --locked -p tunnel-transport --example mesh_bench || exit 1
+binary="$(cd "${CARGO_TARGET_DIR:-target}/debug/examples" && pwd)/mesh_bench"
+
+# In the scripts checkout, in the same shell
+out="$(mktemp -d)"
+run_six_streams() {
+  stage="$1"
+  shift
+  mkdir "$out/$stage" || return 1
+  printf '%s\n' "$out/$stage" > "$out/$stage.outpath"
+  python3.14 -I -B scripts/mesh-mixed-load.py --link loopback \
+    --baseline-revision "$rev" --candidate-revision "$rev" \
+    --baseline-binary "$binary" --candidate-binary "$binary" \
+    --baseline-out "$out/$stage/baseline.jsonl" \
+    --candidate-out "$out/$stage/candidate.jsonl" \
+    --toolchain rustc-1.100.1 --streams 6 --rpc-slots 2 --bulk-slots 4 \
+    --call-c 2 --bulk-k 4 --pause-ms 125 --bulk-bytes 131072 \
+    --rounds 4 --warm-ms 1500 --duration-s 14 --min-samples 100 \
+    "$@" > "$out/$stage.log"
+}
+run_six_streams calibration --calibration-only || exit 1
+python3.14 -I -B scripts/mesh-mixed-calibration.py \
+  --calibration "$out/calibration.outpath" --draft "$out/draft.json"
+```
+
+The draft uses only baseline samples and has no approval. Check each
+median, deviation and limit. Save the approved copy as `$out/reviewed.json`
+with `status` set to `reviewed`, a named `reviewed_by` and an ISO 8601
+`reviewed_at` timestamp with offset. Freeze its digest before running
+fresh pairs. A missed limit returns a nonzero status. Keep the log and
+generate the report even when that happens.
+
+```sh
+digest="$(shasum -a 256 "$out/reviewed.json" | cut -d' ' -f1)"
+status=0
+run_six_streams holdout --threshold-policy "$out/reviewed.json" || status=$?
+python3.14 -I -B scripts/mesh-mixed-report.py \
+  --calibration "$out/calibration.outpath" --holdout "$out/holdout.outpath" \
+  --policy "$out/reviewed.json" --expected-policy-sha256 "$digest" \
+  --report-json "$out/report.json" --sanitized-evidence "$out/trials.jsonl.gz" || exit 1
+test "$status" -eq 0
+```
+
 ## Five streams before FIFO handoff
 
 **The five-slot partition missed 27 performance checks.** Eight misses
