@@ -1,0 +1,101 @@
+# Protected viewer ingress through a TLS gateway
+
+Use `[protected_proxy]` when an edge terminates viewer TLS and a trusted
+gateway or sidecar makes the final TLS connection to the stock relay. The
+profile keeps the viewer certificate and the actual final-hop connection in
+the same request's authorization decision.
+
+```text
+Exit node ──viewer mTLS──▶ Edge / TLS terminator
+                                │ authenticated viewer assertion headers
+                                ▼
+                         Trusted gateway
+                                │ TLS 1.3 + mTLS + pinned gateway SPKI
+                                ▼
+                         Stock relay device listener
+                                │ active catalog credential and owner checks
+                                ▼
+                            Exit session
+```
+
+The relay authenticates the gateway's client certificate against
+`last_hop_client_ca` and pins its SPKI before HTTP. For each WebSocket request,
+it validates the viewer certificate chain, role, validity period and device
+identity. It binds that identity to the SPKI of the mTLS connection that
+carried the request, removes both assertion headers, then runs the usual
+control or data admission and Redis credential checks. Replacements repeat
+the same checks. There is no fallback to header-only trust or protocol key
+proof on this listener.
+
+The gateway is trusted to preserve the viewer assertion accurately. Every
+earlier TLS terminator must also be inside that trust boundary. At the first
+terminator, remove caller-supplied `Client-Cert` and `Client-Cert-Chain`
+fields, then create new fields only from the certificate presented on that
+viewer TLS connection. Do not trust source IP, `Host`, forwarded-address
+fields, or a certificate header by itself. Restrict network access to the
+gateway as an additional filter; the mTLS identity and pin make the final
+decision.
+
+## Configuration
+
+Start with [the relay profile example](../examples/protected-proxy-relay.toml).
+The two CA files have separate jobs:
+
+| Setting | Trust decision |
+| --- | --- |
+| `device_tls_client_ca` | Verifies the viewer/device certificate carried in the request headers. The normal device credential is still resolved from Redis. |
+| `protected_proxy.last_hop_client_ca` | Verifies the final gateway's TLS client certificate. |
+| `protected_proxy.last_hop_spki_sha256` | Pins one active gateway key, or two distinct keys during a bounded certificate rotation. |
+
+The relay rejects overlapping trust-root SPKIs between the viewer/device and
+last-hop CA bundles. The pin is the lower-case SHA-256 digest of the gateway
+client certificate's DER SubjectPublicKeyInfo:
+
+```sh
+openssl x509 -in gateway-client-cert.pem -pubkey -noout |
+  openssl pkey -pubin -outform DER | openssl dgst -sha256
+```
+
+Copy the 64 lower-case hex digits into `last_hop_spki_sha256`. For key
+rotation, configure the current and next distinct pins, deploy the new
+gateway certificate, confirm new device connections, then remove the old
+pin. Restart the relay to load changed CA and pin configuration. A failed
+TLS or pin check closes the request before the relay serves HTTP.
+
+`viewer_certificate_format` selects the input representation:
+
+- `"rfc9440"` accepts RFC 9440 structured-field byte sequences.
+- `"cloudfront"` accepts those byte sequences and CloudFront's `%2B`, `%2F`
+  and `%3D` escapes inside base64 data.
+
+The leaf uses `Client-Cert`. An optional ordered chain uses
+`Client-Cert-Chain`, as a comma-separated list or repeated field values. The
+relay caps the chain at four certificates, all encoded certificate headers at
+32 KiB, and aggregate decoded DER at 16 KiB. Duplicate certificates,
+ambiguous leaf fields, malformed structured fields, unsupported escapes and
+invalid chains are refused with a static 403. Header values are removed before
+routing and are not part of diagnostics.
+
+This is a separate ingress profile from `[cloudfront]`. Do not configure both
+profiles, `[embedded]`, or `device_masque` on the same relay. It requires a
+dedicated relay-owned device listener serving HTTP/1.1 WebSockets. The
+consumer listener and private HTTP/3 peer listener keep their own trust
+settings. With no `[protected_proxy]`, direct device mTLS and embedded
+key-proof defaults are unchanged.
+
+## Local acceptance
+
+The fixture uses synthetic certificates, loopback TLS proxies, a real exit
+process, the relay's Redis catalog and synthetic echo data. It does not need a
+CloudFront distribution or other private CDN account. Point it at a disposable
+Redis instance, then run:
+
+```sh
+tunnel-relay check-serve-config --config examples/protected-proxy-relay.toml
+TEST_REDIS_URL=redis://127.0.0.1:6379/15 cargo run --locked -p tunnel-test-harness -- verify-protected-proxy
+```
+
+The gate covers both header formats, header replacement, missing/malformed,
+expired and unregistered viewer credentials, catalog revocation, an untrusted
+or unpinned final hop, direct-origin refusal, real echo, a data rotation and a
+gateway cut followed by exit reconnect.

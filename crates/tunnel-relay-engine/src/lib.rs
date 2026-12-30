@@ -36,6 +36,7 @@ pub mod http_forward_diagnostics;
 pub use tunnel_cluster_runtime::membership_runtime;
 pub use tunnel_cluster_runtime::membership_version_state;
 mod metrics;
+mod protected_proxy;
 pub use tunnel_cluster_runtime::node_fence;
 pub use tunnel_cluster_runtime::ownership_surrender;
 pub(crate) use tunnel_cluster_runtime::peer_consumer_transport_diagnostics;
@@ -84,6 +85,7 @@ pub mod composition {
     };
     pub use crate::health::ReadinessChecks;
     pub use crate::http::consumer_router_with_peer_and_barriers;
+    pub use crate::protected_proxy::PROTECTED_PROXY_PINS_REFUSAL;
 }
 
 pub use actor::{
@@ -149,6 +151,7 @@ pub use peer_transport_diagnostics::{
     PeerTransportDiagnosticEventSnapshot, PeerTransportDiagnosticOutcome,
     PeerTransportDiagnosticRole, PeerTransportDiagnosticSnapshot,
 };
+pub use protected_proxy::{ProtectedProxyOptions, ViewerCertificateFormat};
 pub use recovery::{
     QuiescenceAcknowledgement, QuiescenceStatus, RecoverRequest, RecoveryObservation,
     RecoveryOutcome, RecoveryWorkflowConfig, RecoveryWorkflowError,

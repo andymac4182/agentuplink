@@ -222,19 +222,28 @@ type H2Callback<IO> = Arc<
         + Sync,
 >;
 
-/// A request extension proving that the listener authenticated a generic
-/// CloudFront/origin client certificate against its configured SPKI pin set.
+/// A request extension proving that the listener authenticated its final
+/// trusted proxy client certificate against its configured SPKI pin set.
 ///
 /// The field and constructor are private so callers can only receive this
-/// marker from [`serve_with_pinned_origin`].
+/// marker from [`serve_with_pinned_origin`]. The observed peer pin is carried
+/// into each HTTP request so downstream middleware can bind forwarded viewer
+/// evidence to the actual TLS hop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VerifiedOrigin {
-    private: (),
+    peer_spki_sha256: SpkiSha256,
 }
 
 impl VerifiedOrigin {
-    fn new() -> Self {
-        Self { private: () }
+    fn new(peer_spki_sha256: SpkiSha256) -> Self {
+        Self { peer_spki_sha256 }
+    }
+
+    /// Return the SPKI pin of the client certificate authenticated on this
+    /// request's TLS connection.
+    #[must_use]
+    pub fn peer_spki_sha256(&self) -> SpkiSha256 {
+        self.peer_spki_sha256
     }
 }
 
@@ -1089,7 +1098,7 @@ fn validate_origin_pins(pins: &[SpkiSha256]) -> Result<(), TransportError> {
 fn verify_origin_peer_pin<S>(
     stream: &TlsStream<S>,
     pins: &[SpkiSha256],
-) -> Result<(), &'static str> {
+) -> Result<SpkiSha256, &'static str> {
     let Some(certificates) = stream.get_ref().1.peer_certificates() else {
         return Err("peer_certificate_missing");
     };
@@ -1098,7 +1107,7 @@ fn verify_origin_peer_pin<S>(
     };
     let presented = spki_sha256_from_der(leaf.as_ref()).map_err(|_| "peer_certificate_invalid")?;
     if pins.contains(&presented) {
-        Ok(())
+        Ok(presented)
     } else {
         Err("peer_spki_pin_mismatch")
     }
@@ -1478,10 +1487,13 @@ async fn serve_connection(
             .await
         }
         ListenerRouteMode::PinnedOrigin(pins) => {
-            if let Err(reason) = verify_origin_peer_pin(&tls_stream, &pins) {
-                tracing::debug!(reason, "origin TLS peer rejected before HTTP serving");
-                return Ok(());
-            }
+            let peer_spki = match verify_origin_peer_pin(&tls_stream, &pins) {
+                Ok(peer_spki) => peer_spki,
+                Err(reason) => {
+                    tracing::debug!(reason, "origin TLS peer rejected before HTTP serving");
+                    return Ok(());
+                }
+            };
             if !shown() {
                 return Ok(());
             }
@@ -1499,7 +1511,7 @@ async fn serve_connection(
             serve_authenticated_io(
                 tls_stream,
                 router,
-                HttpPeer::PinnedOrigin(VerifiedOrigin::new()),
+                HttpPeer::PinnedOrigin(VerifiedOrigin::new(peer_spki)),
                 cancel,
                 timeouts,
                 turnover,

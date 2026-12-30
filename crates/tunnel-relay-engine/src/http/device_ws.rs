@@ -26,6 +26,8 @@ pub(super) fn run_device_socket<P: Send>(
 pub(super) async fn control(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
+    viewer_binding: Option<Extension<VerifiedViewerBinding>>,
+    origin: Option<Extension<VerifiedOrigin>>,
     proven: Option<Extension<OnKeyProven>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
@@ -36,6 +38,8 @@ pub(super) async fn control(
     let (authentication, accepted_subprotocol) = match device_authentication(
         &state,
         identity,
+        viewer_binding,
+        origin,
         &headers,
         CONTROL_SUBPROTOCOL,
         CONTROL_KEY_PROOF_SUBPROTOCOL,
@@ -83,6 +87,8 @@ pub(super) async fn control(
 pub(super) async fn data(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
+    viewer_binding: Option<Extension<VerifiedViewerBinding>>,
+    origin: Option<Extension<VerifiedOrigin>>,
     proven: Option<Extension<OnKeyProven>>,
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
@@ -106,6 +112,8 @@ pub(super) async fn data(
     let (authentication, accepted_subprotocol) = match device_authentication(
         &state,
         identity,
+        viewer_binding,
+        origin,
         &headers,
         DATA_SUBPROTOCOL,
         DATA_KEY_PROOF_SUBPROTOCOL,
@@ -300,6 +308,8 @@ impl DeviceSocketAdmission {
 pub(super) fn device_authentication(
     state: &HttpState,
     identity: Option<Extension<TlsIdentity>>,
+    viewer_binding: Option<Extension<VerifiedViewerBinding>>,
+    origin: Option<Extension<VerifiedOrigin>>,
     headers: &HeaderMap,
     subprotocol: &'static str,
     key_proof_subprotocol: &'static str,
@@ -315,12 +325,24 @@ pub(super) fn device_authentication(
     };
     match identity {
         Some(Extension(identity)) => {
+            match (viewer_binding, origin) {
+                (Some(Extension(binding)), Some(Extension(origin)))
+                    if binding.matches(&identity, &origin) => {}
+                (None, None) => {}
+                _ => return Err(Box::new(StatusCode::FORBIDDEN.into_response())),
+            }
             if !subprotocol_offered(headers, subprotocol) {
                 return Err(subprotocol_refusal());
             }
             Ok((DeviceAuthentication::Tls(identity), subprotocol))
         }
         None => {
+            // A request on an authenticated proxy connection must not fall
+            // back to the embedded key-proof profile when viewer validation
+            // was omitted or failed to bind the request.
+            if viewer_binding.is_some() || origin.is_some() {
+                return Err(Box::new(StatusCode::FORBIDDEN.into_response()));
+            }
             let offered_key_proof = subprotocol_offered(headers, key_proof_subprotocol);
             if !offered_key_proof && !subprotocol_offered(headers, subprotocol) {
                 return Err(subprotocol_refusal());

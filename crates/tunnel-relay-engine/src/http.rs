@@ -40,7 +40,7 @@ use tunnel_protocol::{
     CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_CODE, CONTROL_PROTOCOL_UNSUPPORTED_CLOSE_REASON,
     DEVICE_CONTROL_IDLE_TIMEOUT, DEVICE_CONTROL_PING_INTERVAL,
 };
-use tunnel_transport::{OnKeyProven, PeerTransportError, TlsIdentity};
+use tunnel_transport::{OnKeyProven, PeerTransportError, TlsIdentity, VerifiedOrigin};
 
 pub use device_proof::{
     DeviceKeyProofConfig, DeviceKeyProofConfigError, MAX_KEY_PROOF_HOSTNAMES,
@@ -69,6 +69,22 @@ const MAX_CONSUMER_PEER_BODY: usize = tunnel_cluster::peer_frame::MAX_CONSUMER_C
 const STREAM_RECORD_LIMIT: ConsumerRecordLimit = ConsumerRecordLimit::new(MAX_BODY_BYTES);
 // Includes the record prefix and the largest unmasked WebSocket frame header.
 const MAX_ECHO_WRITE_BYTES: usize = MAX_BODY_BYTES + MAX_ECHO_CANARY_BYTES + 4 + 10;
+
+/// Request-local binding between the authenticated final TLS hop and the
+/// viewer certificate whose identity the device route consumes. It is
+/// created only after both certificate checks have succeeded.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct VerifiedViewerBinding {
+    origin_spki_sha256: tunnel_transport::SpkiSha256,
+    viewer_spki_sha256: tunnel_transport::SpkiSha256,
+}
+
+impl VerifiedViewerBinding {
+    pub(super) fn matches(&self, identity: &TlsIdentity, origin: &VerifiedOrigin) -> bool {
+        self.origin_spki_sha256 == origin.peer_spki_sha256()
+            && self.viewer_spki_sha256 == identity.spki_sha256()
+    }
+}
 
 // Idle exits keep a control WebSocket even without HTTP traffic. This
 // sets the read size used while a frame is arriving. The vendored tungstenite

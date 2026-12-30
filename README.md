@@ -68,6 +68,11 @@ certificate profile. The [AWS compatibility brief](docs/aws-pqc-compatibility.md
 records what each connection supports, including the limits of public HTTPS,
 ElastiCache and current P-256 hardware providers.
 
+For a viewer TLS terminator followed by a trusted gateway or sidecar, see the
+[protected proxy ingress guide](docs/protected-proxy.md). It documents the
+opt-in pinned final-hop profile and a local acceptance fixture that needs no
+private CDN account.
+
 **Testers:** to connect your computer to a relay someone already runs, start
 with [Join an existing relay](docs/join-relay.md): download a release, get a
 device certificate from the operator, `connect`, and call the echo. To run your

@@ -59,6 +59,12 @@ is restricted to the dedicated HTTP/1.1 WebSocket origin; it is not direct
 mTLS and it does not carry the public HTTP/3/MASQUE device transport. Keep
 `device_masque = false` and do not combine CloudFront with `[embedded]`.
 
+For another TLS terminator or a gateway/sidecar between the edge and relay,
+use the separately selectable [protected proxy profile](protected-proxy.md).
+It reuses the request certificate parser while pinning the actual final TLS
+hop. The CloudFront origin profile remains the direct CloudFront-to-relay
+configuration described below.
+
 ## Configuration
 
 Start with `examples/cloudfront-relay.toml`. The two issuer files have

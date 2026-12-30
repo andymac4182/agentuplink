@@ -820,6 +820,9 @@ pub struct ListenerSocketOptions {
     /// Only a consumer proxy with one of these client SPKI pins may reach
     /// the HTTP router. Configure the consumer TLS server for mandatory mTLS.
     pub consumer_proxy_pins: Option<Arc<[tunnel_transport::SpkiSha256]>>,
+    /// Require a pinned final proxy TLS peer and authenticate the viewer
+    /// certificate on every device WebSocket request.
+    pub protected_proxy: Option<crate::ProtectedProxyOptions>,
     /// Options applied to each accepted public consumer TCP socket.
     pub consumer: tunnel_transport::AcceptedSocketOptions,
     /// Options applied to each accepted device TCP socket. Empty in
@@ -893,8 +896,7 @@ impl Relay {
         .await
     }
 
-    /// [`Self::start`] with explicit listener options (the configured
-    /// `http-forward/1` profiles, socket options).
+    /// [`Self::start`] with explicit ingress profiles and listener options.
     pub async fn start_with_listener_options(
         options: RelayOptions,
         catalog: SharedCatalog,
@@ -1043,6 +1045,12 @@ impl Relay {
         }
         let mut listener_options = listener_options;
         if listener_options.cloudfront.is_some() {
+            if listener_options.protected_proxy.is_some() {
+                return Err(RelayError::Config(
+                    "[cloudfront] and [protected_proxy] are separate device ingress profiles"
+                        .into(),
+                ));
+            }
             let PublicListeners::Sockets { device_tls, .. } = &listeners else {
                 return Err(RelayError::Config(
                     "CloudFront requires a dedicated device listener".into(),
@@ -1053,6 +1061,21 @@ impl Relay {
             {
                 return Err(RelayError::Config(
                     "CloudFront requires an HTTP/1.1 WebSocket origin without device_masque".into(),
+                ));
+            }
+        }
+        if listener_options.protected_proxy.is_some() {
+            let PublicListeners::Sockets { device_tls, .. } = &listeners else {
+                return Err(RelayError::Config(
+                    "[protected_proxy] requires a dedicated device listener".into(),
+                ));
+            };
+            if listener_options.device_masque
+                || device_tls.alpn_protocols.as_slice() != [b"http/1.1"]
+            {
+                return Err(RelayError::Config(
+                    "[protected_proxy] requires an HTTP/1.1 WebSocket origin without device_masque"
+                        .into(),
                 ));
             }
         }
@@ -1414,6 +1437,20 @@ impl Relay {
                                     device_cancel,
                                     device_socket_options,
                                     origin.pins,
+                                )
+                                .await;
+                        }
+                        if let Some(proxy) = listener_options.protected_proxy {
+                            return acceptor
+                                .serve_with_pinned_origin(
+                                    device_listener,
+                                    http::cloudfront::with_protected_proxy_viewer(
+                                        device_router,
+                                        proxy.clone(),
+                                    ),
+                                    device_cancel,
+                                    device_socket_options,
+                                    proxy.pins,
                                 )
                                 .await;
                         }

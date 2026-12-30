@@ -184,6 +184,10 @@ pub struct ServeConfig {
     /// The origin connection uses a second, pinned client identity.
     #[serde(default)]
     pub cloudfront: Option<crate::CloudFrontConfig>,
+    /// Opt in to a generic protected final proxy hop that carries viewer
+    /// certificates in `Client-Cert` request headers.
+    #[serde(default)]
+    pub protected_proxy: Option<crate::ProtectedProxyConfig>,
     /// Required for a consumer listener with any OIDC routes. An exclusively
     /// external verifier does not need an OIDC issuer, audience or keys.
     #[serde(default)]
@@ -215,9 +219,10 @@ pub struct ServeConfig {
     /// The device listener's private key; as `device_tls_cert_chain`.
     #[serde(default)]
     pub device_tls_private_key: PathBuf,
-    /// The device certificate authority: the mTLS listener uses it as its
-    /// client CA, and an embedded relay verifies key proofs against it. With
-    /// `[cloudfront]` it verifies each viewer chain.
+    /// The device certificate authority: a direct mTLS listener uses it as
+    /// its client CA, and an embedded relay verifies key proofs against it.
+    /// `[cloudfront]` and `[protected_proxy]` use it to verify each viewer
+    /// chain.
     #[serde(default)]
     pub device_tls_client_ca: PathBuf,
     /// The consumer listener's certificate chain; as `device_tls_cert_chain`.
@@ -987,7 +992,9 @@ impl ServeConfig {
                     &self.consumer_tls_private_key,
                 ]
                 .iter()
-                .any(|path| !path.as_os_str().is_empty());
+                .any(|path| !path.as_os_str().is_empty())
+                || self.cloudfront.is_some()
+                || self.protected_proxy.is_some();
         }
         true
     }
@@ -1016,9 +1023,13 @@ impl ServeConfig {
                     "public.bind must differ from consumer_bind and device_bind",
                 ));
             }
-        } else if self.device_masque || self.cloudfront.is_some() || self.http_forward.is_some() {
+        } else if self.device_masque
+            || self.cloudfront.is_some()
+            || self.protected_proxy.is_some()
+            || self.http_forward.is_some()
+        {
             return Err(ConfigError::Invalid(
-                "device_masque, [cloudfront] and [http_forward] need the relay's own listeners",
+                "device_masque, [cloudfront], [protected_proxy] and [http_forward] need the relay's own listeners",
             ));
         }
         Ok(())
@@ -1028,6 +1039,7 @@ impl ServeConfig {
         #[cfg(feature = "public")]
         self.validate_public()?;
         self.cloudfront_pins()?;
+        self.protected_proxy_pins()?;
         if self.device_masque && self.embedded.is_some() {
             return Err(ConfigError::Invalid(
                 "device_masque requires the relay's own mTLS device listener",
@@ -1415,16 +1427,16 @@ impl ServeConfig {
         }
     }
 
-    /// The listener options `serve` uses: default socket options plus the
-    /// configured `http-forward/1` profiles.  No fixture interposer can be
-    /// expressed in configuration.
+    /// The listener options `serve` uses: default socket options and the
+    /// configured ingress and `http-forward/1` profiles.
     ///
     /// # Errors
-    /// An invalid `[http_forward]` table or, for a CloudFront origin only,
-    /// an invalid pin set or unreadable device CA bundle.
+    /// An invalid `[http_forward]`, `[cloudfront]` or `[protected_proxy]`
+    /// table, pin set or trust-root bundle.
     pub fn listener_options(&self) -> Result<crate::ListenerSocketOptions, ConfigError> {
         Ok(crate::ListenerSocketOptions {
             cloudfront: self.cloudfront_options()?,
+            protected_proxy: self.protected_proxy_options()?,
             ..self.base_listener_options()?
         })
     }
@@ -1641,8 +1653,17 @@ impl ServeConfig {
                 "CloudFront options require [cloudfront] in the serving configuration".into(),
             ));
         }
+        if self.protected_proxy.is_none() && listener_options.protected_proxy.is_some() {
+            return Err(crate::RelayError::Config(
+                "protected proxy options require [protected_proxy] in the serving configuration"
+                    .into(),
+            ));
+        }
         listener_options.cloudfront = self
             .cloudfront_options()
+            .map_err(|error| crate::RelayError::Config(error.to_string()))?;
+        listener_options.protected_proxy = self
+            .protected_proxy_options()
             .map_err(|error| crate::RelayError::Config(error.to_string()))?;
         if listener_options.http_forward.is_none() {
             listener_options.http_forward = self
@@ -2351,6 +2372,68 @@ consumer_tls_private_key = "consumer-key.pem"
         ] {
             let error = ServeConfig::parse(&format!("{base}{malformed}")).unwrap_err();
             assert!(!error.to_string().contains("bad-pin-value"));
+        }
+    }
+
+    fn protected_proxy_profile(pin: &str, format: &str) -> String {
+        format!(
+            "\n[protected_proxy]\nlast_hop_client_ca = \"last-hop-ca.pem\"\nlast_hop_spki_sha256 = [{pin}]\nviewer_certificate_format = \"{format}\"\n"
+        )
+    }
+
+    #[test]
+    fn protected_proxy_profile_is_explicit_file_free_and_websocket_only() {
+        let direct = ServeConfig::parse(valid_toml()).unwrap();
+        assert!(direct.protected_proxy.is_none());
+        assert!(direct.listener_options().unwrap().protected_proxy.is_none());
+
+        let pin = format!("\"{}\"", "ab".repeat(32));
+        let profile = protected_proxy_profile(&pin, "rfc9440");
+        let config = ServeConfig::parse(&format!("{}{profile}", valid_toml())).unwrap();
+        assert_eq!(
+            config.protected_proxy_pins().unwrap().unwrap()[0].as_bytes(),
+            &[0xab; 32]
+        );
+        assert_eq!(
+            config
+                .protected_proxy
+                .as_ref()
+                .unwrap()
+                .viewer_certificate_format,
+            crate::ViewerCertificateFormat::Rfc9440
+        );
+        // Structural config validation does not read credential files.
+        assert!(config.listener_options().is_err());
+
+        let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]");
+        for base in [embedded, format!("device_masque = true\n{}", valid_toml())] {
+            assert!(ServeConfig::parse(&format!("{base}{profile}")).is_err());
+        }
+        let edge_pin = format!("\"{}\"", "cd".repeat(32));
+        let cloudfront = origin_profile(&edge_pin);
+        assert!(ServeConfig::parse(&format!("{}{cloudfront}{profile}", valid_toml())).is_err());
+    }
+
+    #[test]
+    fn protected_proxy_rejects_bad_pins_modes_and_shared_ca_path() {
+        let pin = format!("\"{}\"", "ad".repeat(32));
+        let valid = protected_proxy_profile(&pin, "cloudfront");
+        let base = valid_toml();
+        assert!(ServeConfig::parse(&format!("{base}{valid}")).is_ok());
+        for malformed in [
+            protected_proxy_profile("", "rfc9440"),
+            protected_proxy_profile("\"bad-pin-value\"", "rfc9440"),
+            protected_proxy_profile(&pin.to_ascii_uppercase(), "rfc9440"),
+            protected_proxy_profile(&format!("{pin}, {pin}"), "rfc9440"),
+            protected_proxy_profile(&pin, "unknown"),
+            valid.replace("last-hop-ca.pem", "device-ca.pem"),
+            valid.replace("last_hop_spki_sha256", "last_hop_spki_pin"),
+            format!("{valid}allow_untrusted_headers = true\n"),
+        ] {
+            match ServeConfig::parse(&format!("{base}{malformed}")) {
+                Ok(_) => panic!("malformed protected proxy profile was accepted"),
+                Err(error) => assert!(!error.to_string().contains("bad-pin-value")),
+            }
         }
     }
 

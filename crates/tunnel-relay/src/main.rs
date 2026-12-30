@@ -670,6 +670,11 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
             "Device transport uses CloudFront viewer mTLS passthrough over WebSocket with a pinned origin client."
         );
     }
+    if config.protected_proxy.is_some() {
+        println!(
+            "Device transport uses protected proxy viewer-certificate passthrough over WebSocket with a pinned final TLS hop."
+        );
+    }
     #[cfg(feature = "public")]
     if let Some(public) = &config.public {
         println!("Public addresses are on: bind={}", public.bind);

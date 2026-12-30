@@ -28,7 +28,10 @@ use tokio_util::sync::CancellationToken;
 use tunnel_catalog::SharedCatalog;
 use tunnel_core::RotationConfig;
 use tunnel_exit_node::{ConnectOptions, LocalExport, LocalExportKind};
-use tunnel_relay::{CloudFrontOptions, ListenerSocketOptions, Relay, RelayOptions, RunningRelay};
+use tunnel_relay::{
+    CloudFrontOptions, ListenerSocketOptions, Relay, RelayOptions, RunningRelay,
+    ViewerCertificateFormat,
+};
 use tunnel_transport::SpkiSha256;
 use uuid::Uuid;
 
@@ -227,7 +230,7 @@ async fn run_valid_flow(
     combine_results(result, proxy_cleanup, relay_cleanup)
 }
 
-async fn run_connected_flow(
+pub(crate) async fn run_connected_flow(
     harness: &crate::RunningHarness,
     rotation: &RotationConfig,
     device_id: Uuid,
@@ -354,6 +357,51 @@ async fn run_connected_flow(
     }
 }
 
+/// Start a real exit with a catalog-revoked device credential and require
+/// that it never reaches a ready session through the supplied proxy.
+pub(crate) async fn run_revoked_exit_attempt(
+    harness: &crate::RunningHarness,
+    device_id: Uuid,
+    service_id: Uuid,
+    canary: &str,
+    proxy_addr: SocketAddr,
+    rotation: RotationConfig,
+) -> Result<()> {
+    let profile =
+        write_client_profile(harness, device_id, service_id, canary, proxy_addr, rotation)?;
+    let cancellation = CancellationToken::new();
+    let mut handle = timeout(
+        STARTUP_TIMEOUT,
+        tunnel_exit_node::connect(ConnectOptions {
+            config: profile.config,
+            cancellation: cancellation.clone(),
+        }),
+    )
+    .await
+    .map_err(|_| HarnessError::Timeout("revoked protected-proxy connect timed out".to_owned()))?
+    .map_err(|error| {
+        HarnessError::Process(format!(
+            "revoked protected-proxy client setup failed: {error}"
+        ))
+    })?;
+    let ready = timeout(Duration::from_secs(8), handle.wait_ready()).await;
+    let status = handle.status_snapshot();
+    let cleanup = timeout(STARTUP_TIMEOUT, handle.stop())
+        .await
+        .map_err(|_| {
+            HarnessError::Timeout("revoked protected-proxy client shutdown timed out".to_owned())
+        })?
+        .map_err(|error| {
+            HarnessError::Process(format!("revoked protected-proxy client shutdown: {error}"))
+        });
+    if matches!(ready, Ok(Ok(_))) || status.active_generation.is_some() {
+        return Err(HarnessError::Process(
+            "revoked protected-proxy credential reached a ready device session".to_owned(),
+        ));
+    }
+    cleanup
+}
+
 async fn run_header_negative(
     harness: &crate::RunningHarness,
     origin: TestOrigin<'_>,
@@ -409,6 +457,7 @@ async fn run_viewer_refusal(harness: &crate::RunningHarness, origin: TestOrigin<
         HeaderMode::Missing,
         None,
         harness.pki.device_ca.certificate_pem.as_bytes(),
+        ViewerCertificateFormat::CloudFront,
     )
     .await?;
     let anonymous_tls = no_client_tls(&harness.pki.server_ca.certificate_pem)?;
@@ -438,6 +487,7 @@ async fn run_viewer_refusal(harness: &crate::RunningHarness, origin: TestOrigin<
         HeaderMode::Valid,
         None,
         harness.pki.peer_ca.certificate_pem.as_bytes(),
+        ViewerCertificateFormat::CloudFront,
     )
     .await?;
     let untrusted_tls = tunnel_transport::load_client_config_from_pem_with_alpn(
@@ -618,7 +668,7 @@ async fn start_relay_with_http_forward(
     Ok(relay)
 }
 
-async fn shutdown_relay(relay: RunningRelay, context: &str) -> Result<()> {
+pub(crate) async fn shutdown_relay(relay: RunningRelay, context: &str) -> Result<()> {
     let endpoints = [relay.device_addr, relay.consumer_addr];
     let result = relay
         .shutdown()
@@ -634,7 +684,7 @@ async fn shutdown_relay(relay: RunningRelay, context: &str) -> Result<()> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum HeaderMode {
+pub(crate) enum HeaderMode {
     Valid,
     Missing,
     Malformed,
@@ -735,14 +785,54 @@ impl SyntheticCloudFront {
         origin_client_chain: &str,
         origin_client_key: &str,
     ) -> Result<Self> {
+        Self::open_with_format(
+            harness,
+            origin_addr,
+            origin_client_chain,
+            origin_client_key,
+            ViewerCertificateFormat::CloudFront,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_with_format(
+        harness: &crate::RunningHarness,
+        origin_addr: SocketAddr,
+        origin_client_chain: &str,
+        origin_client_key: &str,
+        format: ViewerCertificateFormat,
+    ) -> Result<Self> {
+        Self::open_with_mode(
+            harness,
+            origin_addr,
+            origin_client_chain,
+            origin_client_key,
+            HeaderMode::Valid,
+            None,
+            format,
+        )
+        .await
+    }
+
+    pub(crate) async fn open_with_mode(
+        harness: &crate::RunningHarness,
+        origin_addr: SocketAddr,
+        origin_client_chain: &str,
+        origin_client_key: &str,
+        mode: HeaderMode,
+        mismatched: Option<Vec<u8>>,
+        format: ViewerCertificateFormat,
+    ) -> Result<Self> {
         Ok(Self {
-            proxy: start_proxy(
+            proxy: start_proxy_with_viewer_ca(
                 harness,
                 origin_addr,
                 origin_client_chain,
                 origin_client_key,
-                HeaderMode::Valid,
-                None,
+                mode,
+                mismatched,
+                harness.pki.device_ca.certificate_pem.as_bytes(),
+                format,
             )
             .await?,
         })
@@ -802,6 +892,7 @@ async fn start_proxy(
         mode,
         mismatched,
         harness.pki.device_ca.certificate_pem.as_bytes(),
+        ViewerCertificateFormat::CloudFront,
     )
     .await
 }
@@ -814,6 +905,7 @@ async fn start_proxy_with_viewer_ca(
     mode: HeaderMode,
     mismatched: Option<Vec<u8>>,
     viewer_ca_pem: &[u8],
+    format: ViewerCertificateFormat,
 ) -> Result<CloudFrontProxy> {
     let viewer_server = harness.pki.issue_server("cloudfront-viewer-edge")?;
     let viewer_server_chain = chain(
@@ -847,6 +939,7 @@ async fn start_proxy_with_viewer_ca(
         cancel.clone(),
         mode,
         mismatched.map(Arc::new),
+        format,
     ));
     Ok(CloudFrontProxy {
         address,
@@ -863,6 +956,7 @@ async fn serve_proxy(
     cancel: CancellationToken,
     mode: HeaderMode,
     mismatched: Option<Arc<Vec<u8>>>,
+    format: ViewerCertificateFormat,
 ) {
     let mut connections = JoinSet::new();
     let permits = Arc::new(tokio::sync::Semaphore::new(MAX_PROXY_CONNECTIONS));
@@ -892,6 +986,7 @@ async fn serve_proxy(
                         cancel,
                         mode,
                         mismatched,
+                        format,
                     )
                     .await;
                 });
@@ -911,6 +1006,7 @@ async fn proxy_connection(
     cancel: CancellationToken,
     mode: HeaderMode,
     mismatched: Option<Arc<Vec<u8>>>,
+    format: ViewerCertificateFormat,
 ) {
     // Match both tunnel endpoints. An 8 KiB flow-control window needs
     // hundreds of short credit updates for a single large response.
@@ -937,6 +1033,7 @@ async fn proxy_connection(
         mode,
         viewer_der.as_deref(),
         mismatched.as_ref().map(|bytes| bytes.as_slice()),
+        format,
     ) {
         Ok(request) => request,
         Err(_) => return,
@@ -1002,6 +1099,7 @@ fn rewrite_request(
     mode: HeaderMode,
     viewer_der: Option<&[u8]>,
     mismatched: Option<&[u8]>,
+    format: ViewerCertificateFormat,
 ) -> Result<Vec<u8>> {
     let end = request
         .windows(4)
@@ -1031,7 +1129,7 @@ fn rewrite_request(
             let der = viewer_der.ok_or_else(|| {
                 HarnessError::Http("CloudFront viewer certificate was absent".to_owned())
             })?;
-            append_viewer_header(&mut rewritten, der);
+            append_viewer_header(&mut rewritten, der, format);
         }
         HeaderMode::Missing => {}
         HeaderMode::Malformed => {
@@ -1041,23 +1139,28 @@ fn rewrite_request(
             let der = mismatched.ok_or_else(|| {
                 HarnessError::Http("CloudFront mismatched viewer certificate was absent".to_owned())
             })?;
-            append_viewer_header(&mut rewritten, der);
+            append_viewer_header(&mut rewritten, der, format);
         }
     }
     rewritten.extend_from_slice(b"\r\n");
     Ok(rewritten)
 }
 
-fn append_viewer_header(request: &mut Vec<u8>, der: &[u8]) {
+fn append_viewer_header(request: &mut Vec<u8>, der: &[u8], format: ViewerCertificateFormat) {
     request.extend_from_slice(b"client-cert: :");
-    // The live passthrough edge percent-escapes only the base64 data.
-    // Pooled-origin requests separately exercise plain RFC 9440 fields.
-    for byte in base64_standard(der).bytes() {
-        match byte {
-            b'+' => request.extend_from_slice(b"%2B"),
-            b'/' => request.extend_from_slice(b"%2F"),
-            b'=' => request.extend_from_slice(b"%3D"),
-            _ => request.push(byte),
+    let encoded = base64_standard(der);
+    match format {
+        ViewerCertificateFormat::Rfc9440 => request.extend_from_slice(encoded.as_bytes()),
+        ViewerCertificateFormat::CloudFront => {
+            // The live passthrough edge percent-escapes only the base64 data.
+            for byte in encoded.bytes() {
+                match byte {
+                    b'+' => request.extend_from_slice(b"%2B"),
+                    b'/' => request.extend_from_slice(b"%2F"),
+                    b'=' => request.extend_from_slice(b"%3D"),
+                    _ => request.push(byte),
+                }
+            }
         }
     }
     request.extend_from_slice(b":\r\n");
@@ -1079,7 +1182,7 @@ fn chain(leaf: &str, ca: &str) -> String {
     format!("{leaf}{ca}")
 }
 
-fn rfc9440_field(der: &[u8]) -> String {
+pub(crate) fn rfc9440_field(der: &[u8]) -> String {
     format!(":{}:", base64_standard(der))
 }
 
@@ -1106,7 +1209,7 @@ fn base64_standard(bytes: &[u8]) -> String {
     output
 }
 
-fn no_client_tls(server_ca_pem: &str) -> Result<Arc<ClientConfig>> {
+pub(crate) fn no_client_tls(server_ca_pem: &str) -> Result<Arc<ClientConfig>> {
     tunnel_transport::load_server_auth_client_config_from_pem_with_alpn(
         server_ca_pem.as_bytes(),
         &[b"http/1.1"],
@@ -1114,7 +1217,7 @@ fn no_client_tls(server_ca_pem: &str) -> Result<Arc<ClientConfig>> {
     .map_err(|error| HarnessError::Pki(format!("CloudFront no-client TLS: {error}")))
 }
 
-async fn probe_rejected(
+pub(crate) async fn probe_rejected(
     address: SocketAddr,
     tls: Arc<ClientConfig>,
     direct: bool,
@@ -1179,12 +1282,12 @@ async fn probe_rejected(
     }
 }
 
-struct ClientProfile {
-    config: tunnel_exit_node::ConnectConfig,
+pub(crate) struct ClientProfile {
+    pub(crate) config: tunnel_exit_node::ConnectConfig,
     _directory: TempDir,
 }
 
-fn write_client_profile(
+pub(crate) fn write_client_profile(
     harness: &crate::RunningHarness,
     device_id: Uuid,
     service_id: Uuid,
@@ -1192,20 +1295,40 @@ fn write_client_profile(
     proxy_addr: SocketAddr,
     rotation: RotationConfig,
 ) -> Result<ClientProfile> {
-    let directory = tempfile::tempdir().map_err(HarnessError::Io)?;
-    let root = directory.path();
-    let certificate_path = root.join("device-cert.pem");
-    let key_path = root.join("device-key.pem");
-    let server_ca_path = root.join("server-ca.pem");
-    let config_path = root.join("client.toml");
     let device = harness
         .topology
         .devices_a
         .iter()
         .find(|device| device.id == device_id)
         .ok_or_else(|| HarnessError::InvalidInput("CloudFront device disappeared".to_owned()))?;
-    fs::write(&certificate_path, &device.certificate.certificate_pem).map_err(HarnessError::Io)?;
-    fs::write(&key_path, &device.certificate.private_key_pem).map_err(HarnessError::Io)?;
+    write_client_profile_with_certificate(
+        harness,
+        device_id,
+        service_id,
+        canary,
+        proxy_addr,
+        rotation,
+        &device.certificate,
+    )
+}
+
+pub(crate) fn write_client_profile_with_certificate(
+    harness: &crate::RunningHarness,
+    device_id: Uuid,
+    service_id: Uuid,
+    canary: &str,
+    proxy_addr: SocketAddr,
+    rotation: RotationConfig,
+    certificate: &crate::CertificateMaterial,
+) -> Result<ClientProfile> {
+    let directory = tempfile::tempdir().map_err(HarnessError::Io)?;
+    let root = directory.path();
+    let certificate_path = root.join("device-cert.pem");
+    let key_path = root.join("device-key.pem");
+    let server_ca_path = root.join("server-ca.pem");
+    let config_path = root.join("client.toml");
+    fs::write(&certificate_path, &certificate.certificate_pem).map_err(HarnessError::Io)?;
+    fs::write(&key_path, &certificate.private_key_pem).map_err(HarnessError::Io)?;
     fs::write(&server_ca_path, &harness.pki.server_ca.certificate_pem).map_err(HarnessError::Io)?;
     for path in [&certificate_path, &key_path, &server_ca_path, &config_path] {
         crate::c11_capture::record_sentinel("filesystem_path", path.to_string_lossy().as_bytes())?;
@@ -1261,13 +1384,13 @@ fn write_client_profile(
     })
 }
 
-struct ConsumerStream {
+pub(crate) struct ConsumerStream {
     socket: ConsumerSocket,
     closed: bool,
 }
 
 impl ConsumerStream {
-    async fn round_trip(&mut self, payload: &[u8], canary: &[u8]) -> Result<()> {
+    pub(crate) async fn round_trip(&mut self, payload: &[u8], canary: &[u8]) -> Result<()> {
         if payload.len() > MAX_RECORD_BYTES {
             return Err(HarnessError::InvalidInput(
                 "CloudFront echo payload exceeds the 64 KiB bound".to_owned(),
@@ -1333,7 +1456,7 @@ impl ConsumerStream {
         Ok(())
     }
 
-    async fn close(&mut self) -> Result<()> {
+    pub(crate) async fn close(&mut self) -> Result<()> {
         if self.closed {
             return Ok(());
         }
@@ -1347,7 +1470,7 @@ impl ConsumerStream {
     }
 }
 
-async fn open_consumer_stream(
+pub(crate) async fn open_consumer_stream(
     consumer_addr: SocketAddr,
     server_ca_der: &[u8],
     token: &str,

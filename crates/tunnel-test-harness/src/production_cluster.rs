@@ -6606,6 +6606,7 @@ async fn start_relay(
                 device_follow_network: config.device_follow_network,
                 device_masque_restart: None,
                 cloudfront: None,
+                protected_proxy: None,
                 consumer: AcceptedSocketOptions {
                     send_buffer_bytes: consumer_send_buffer_bytes,
                     diagnostics: consumer_socket_diagnostics.clone(),

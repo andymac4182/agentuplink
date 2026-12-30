@@ -1,0 +1,31 @@
+# Generic protected viewer ingress through a trusted edge and final gateway.
+# See docs/protected-proxy.md. Replace all paths and the example SPKI pin.
+# This profile does not require CloudFront or another private CDN service.
+
+consumer_bind = "0.0.0.0:8443"
+device_bind = "0.0.0.0:9443"
+
+oidc_issuer = "https://issuer.example.test/"
+oidc_audience = ["agent-tunnel"]
+oidc_jwks_path = "examples/credentials/oidc-jwks.json"
+redis_url = "rediss://redis.example.internal:6379/0"
+redis_namespace = "agent-tunnel-protected-proxy"
+node_id = "relay-protected-proxy"
+deployment_incarnation = "replace-with-deployment-id"
+
+# The relay server certificate is presented to the final gateway.
+device_tls_cert_chain = "examples/credentials/origin-server-chain.pem"
+device_tls_private_key = "examples/credentials/origin-server-key.pem"
+# This CA verifies viewer/device certificates from Client-Cert headers.
+device_tls_client_ca = "examples/credentials/device-ca.pem"
+consumer_tls_cert_chain = "examples/credentials/relay-consumer-cert-chain.pem"
+consumer_tls_private_key = "examples/credentials/relay-consumer-key.pem"
+
+[protected_proxy]
+# This separate CA verifies the gateway's mTLS client certificate.
+last_hop_client_ca = "examples/credentials/proxy-client-ca.pem"
+# SHA-256 of the final gateway's DER SubjectPublicKeyInfo; one or two pins.
+last_hop_spki_sha256 = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+# Choose "rfc9440" for RFC 9440 byte sequences or "cloudfront" for the
+# exact percent escapes produced by CloudFront passthrough.
+viewer_certificate_format = "rfc9440"

@@ -15,6 +15,7 @@ mod cloudfront;
 mod config;
 pub mod device_credentials;
 mod extension;
+mod protected_proxy;
 pub mod provisioning;
 #[cfg(feature = "public")]
 pub mod public;
@@ -26,4 +27,5 @@ pub use cloudfront::CloudFrontConfig;
 pub use config::{
     EmbeddedConfig, HttpForwardServeConfig, OidcJwksSource, RecoveryConfig, ServeConfig, ServeFile,
 };
+pub use protected_proxy::ProtectedProxyConfig;
 pub use tunnel_relay_engine::*;

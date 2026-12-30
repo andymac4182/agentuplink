@@ -40,19 +40,33 @@ use crate::{
 pub type StartupError = Box<dyn Error + Send + Sync>;
 
 /// Build the device listener's TLS profile. A direct relay authenticates
-/// devices here. A CloudFront origin authenticates the edge here, then the
-/// device router verifies the forwarded viewer certificate on every request.
-/// Both profiles require client authentication and disable resumption.
+/// devices here. CloudFront and protected-proxy profiles authenticate their
+/// final TLS hop here, then the device router verifies the forwarded viewer
+/// certificate on every request. Proxy profiles use client authentication and
+/// disable resumption.
 pub fn device_listener_tls(
     config: &ServeConfig,
 ) -> Result<Arc<rustls::ServerConfig>, StartupError> {
     config.cloudfront_pins()?;
+    config.protected_proxy_pins()?;
     let certificate = fs::read(&config.device_tls_cert_chain)?;
     crate::certificate_expiry::observe(
         crate::certificate_expiry::ServingCertificate::DeviceServer,
         &certificate,
     );
     let key = fs::read(&config.device_tls_private_key)?;
+    if let Some(proxy) = &config.protected_proxy {
+        // This also reads and validates the separate device/viewer trust root.
+        config.protected_proxy_options()?;
+        let last_hop_ca = fs::read(&proxy.last_hop_client_ca)
+            .map_err(|_| "cannot read protected proxy last-hop client CA bundle")?;
+        return Ok(tunnel_transport::load_server_config_from_pem_with_alpn(
+            &certificate,
+            &key,
+            Some(&last_hop_ca),
+            &[b"http/1.1"],
+        )?);
+    }
     if let Some(edge) = &config.cloudfront {
         let origin_ca = fs::read(&edge.origin_client_ca)
             .map_err(|_| "cannot read CloudFront origin client CA bundle")?;
