@@ -138,7 +138,7 @@ impl Phase {
         }
         let total = usage.global;
         Ok(format!(
-            ",\"isolation\":{},\"rpc_slots\":{},\"bulk_slots\":{},\"overlapped_operations\":{},\
+            ",\"actual_dials\":{dial_count},\"isolation\":{},\"rpc_slots\":{},\"bulk_slots\":{},\"overlapped_operations\":{},\
              \"peak_active_streams\":{},\"peak_charged_bytes\":{},\"peak_queue\":{},\"queue_slots\":{}",
             u8::from(self.lanes.is_some()),
             self.limits.rpc_slots,
@@ -314,3 +314,6 @@ pub(super) fn overlap_count(
     }
     overlapping
 }
+
+#[cfg(test)]
+mod tests;
