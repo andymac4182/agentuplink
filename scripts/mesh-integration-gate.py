@@ -503,13 +503,89 @@ def validate_cargo_argv(argv, expected_features, test_name, case_id, *, ignored=
     if sorted(parsed_features) != expected_features:
         fail(f"{case_id} Cargo feature flags do not match cargo_features")
     positional = [argument for argument in test_args if not argument.startswith("-")]
-    expected_test_args = ["--nocapture"] + (
+    expected_test_args = ["--show-output"] + (
         ["--ignored"] if ignored else []
     ) + ["--exact", test_name]
     if test_args != expected_test_args or positional != [test_name]:
         fail(f"{case_id} Cargo command must run only the exact test {test_name}")
     if "--ignored" in test_args and not ignored:
         fail(f"{case_id} Cargo command cannot opt into an unapproved ignored test")
+
+
+def redis_restart_errors(row):
+    """Check the observations emitted by the two real restart runs."""
+    environment = row.get("environment")
+    if not isinstance(environment, dict):
+        return ["missing Redis restart observations"]
+    facts = {k.removeprefix("observation."): v for k, v in environment.items()
+             if k.startswith("observation.")}
+    errors = []
+    expected = {
+        "redis_run_id_changed": "true",
+        "independent_reconnected_clients": "3",
+        "published_result_expired_independently": "true",
+        "original_lease_expired": "true",
+        "late_pre_restart_response": "applied_after_successor_publication",
+        "successor_publication_preserved": "true",
+        "lost_history_control": "safe_stop_before_acquire_or_publish",
+        "lost_history_control_mutations": "0",
+    }
+    for name, value in expected.items():
+        if facts.get(name) != value:
+            errors.append(f"missing or wrong Redis restart observation {name}")
+
+    def number(name):
+        value = facts.get(name)
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9]{1,20}", value):
+            errors.append(f"invalid Redis restart count {name}")
+            return 0
+        return int(value)
+
+    before, after = (facts.get(f"redis_run_id_{side}") for side in ("before", "after"))
+    if before == after or not all(
+        isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value)
+        for value in (before, after)
+    ):
+        errors.append("Redis restart needs two distinct run IDs")
+    pids = [number(f"redis_pid_{side}") for side in ("before", "after")]
+    if min(pids) < 1 or pids[0] == pids[1]:
+        errors.append("Redis primary process was not replaced")
+    for key in ("lease", "advertisement", "publication"):
+        initial = number(f"{key}_ttl_before_restart_ms")
+        remaining = number(f"{key}_ttl_after_restart_ms")
+        if not 0 < remaining < initial:
+            errors.append(f"Redis {key} TTL must decrease across restart")
+    for key, event in (("lease", "expiry"), ("advertisement", "replacement")):
+        initial = number(f"{key}_generation_before_restart")
+        successor = number(f"{key}_generation_after_{event}")
+        if not 0 < initial < successor:
+            errors.append(f"Redis {key} generation did not advance")
+    for name in ("restart_outage_ms", "reconnect_recovery_latency_ms"):
+        number(name)
+
+    fixtures = row.get("fixtures")
+    required = {"redis_server", "scenario_process_group", "loopback_tcp"}
+    if not isinstance(fixtures, list) or required != {
+        f.get("name") for f in fixtures if isinstance(f, dict)
+        and isinstance(f.get("name"), str) and f.get("required") is True
+        and f.get("status") == "available"
+    }:
+        errors.append("Redis restart fixture set is incomplete")
+    cleanup = row.get("cleanup")
+    checks = cleanup.get("checks") if isinstance(cleanup, dict) else None
+    required_checks = {
+        "primary_process_reaped", "primary_port_reusable", "control_process_reaped",
+        "control_port_reusable", "late_publish_task_joined", "late_reply_proxy_joined",
+        "scenario_scratch_removed", "temporary_directory_removed",
+    }
+    if not isinstance(checks, dict) or not required_checks.issubset(checks):
+        errors.append("missing Redis restart teardown checks")
+    load = row.get("load")
+    if (not isinstance(load, dict) or load.get("concurrency") != 3
+            or load.get("offered") != 23 or load.get("completed") != 23
+            or row.get("success_count") != 23):
+        errors.append("Redis restart requires all 23 checks")
+    return errors
 
 
 def validate_qualification_record(row, scenario, candidate, scenario_features, case_id):
@@ -574,7 +650,9 @@ def validate_qualification_record(row, scenario, candidate, scenario_features, c
             if fixture.get("required") is True and fixture.get("status") != "available":
                 errors.append(f"required fixture {fixture.get('name', '<unnamed>')} was not available")
     evidence = row.get("evidence")
-    if not isinstance(evidence, dict) or not evidence:
+    if scenario == "redis-restart":
+        errors.extend(redis_restart_errors(row))
+    elif not isinstance(evidence, dict) or not evidence:
         errors.append("scenario-specific evidence is missing")
     return errors
 
@@ -1151,6 +1229,12 @@ def collect_case_row(case, candidate, previous, profile_features, artifact_cache
             case["scenario_features"],
             case_id,
         )
+        if case["scenario"] == "redis-restart" and not errors:
+            for side in ("before", "after"):
+                run = ("redis-run", source_record["environment"][f"observation.redis_run_id_{side}"])
+                if run in used_sources:
+                    errors.append("one Redis process was reused across two restart cases")
+                used_sources.add(run)
         if case_id in PLAN_REGISTRY.FIXTURES.CASE_SPECS:
             errors.extend(PLAN_REGISTRY.FIXTURES.case_evidence_errors(source_record, case_id, candidate))
             if not errors:

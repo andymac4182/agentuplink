@@ -162,6 +162,44 @@ def passing_case_rows():
     ]
 
 
+def restart_record(case_id, revision=CANDIDATE):
+    row = qualification_record("redis-restart", revision=revision, features=["redis"])
+    row["evidence"] = {}
+    row["load"].update(offered=23, completed=23, concurrency=3)
+    row["success_count"] = 23
+    row["fixtures"] = [
+        {"name": name, "required": True, "status": "available"}
+        for name in ("redis_server", "loopback_tcp", "scenario_process_group")
+    ]
+    row["cleanup"]["checks"].update(
+        primary_process_reaped=True, control_process_reaped=True,
+        primary_port_reusable=True, control_port_reusable=True,
+        late_publish_task_joined=True, late_reply_proxy_joined=True,
+    )
+    facts = {
+        "redis_pid_before": "12", "redis_pid_after": "13",
+        "redis_run_id_before": gate.sha256((case_id + "-before").encode())[:40],
+        "redis_run_id_after": gate.sha256((case_id + "-after").encode())[:40],
+        "redis_run_id_changed": "true",
+        "independent_reconnected_clients": "3",
+        "published_result_expired_independently": "true",
+        "original_lease_expired": "true",
+        "late_pre_restart_response": "applied_after_successor_publication",
+        "successor_publication_preserved": "true",
+        "lost_history_control": "safe_stop_before_acquire_or_publish",
+        "lost_history_control_mutations": "0",
+        "lease_generation_before_restart": "1", "lease_generation_after_expiry": "2",
+        "advertisement_generation_before_restart": "2",
+        "advertisement_generation_after_replacement": "3",
+        "restart_outage_ms": "25", "reconnect_recovery_latency_ms": "0",
+    }
+    for key in ("lease", "advertisement", "publication"):
+        facts[f"{key}_ttl_before_restart_ms"] = "3000"
+        facts[f"{key}_ttl_after_restart_ms"] = "2970"
+    row["environment"].update({f"observation.{key}": v for key, v in facts.items()})
+    return row
+
+
 def mixed_report(candidate=CANDIDATE, previous=PREVIOUS):
     fixture = gate.load_adapter("test_mixed_relay_versions.py")
     acceptance, teardown = gate.MIXED_RELAY.acceptance_records(
@@ -290,6 +328,63 @@ class MeshIntegrationGateTests(unittest.TestCase):
                 self.assertTrue(
                     gate.validate_qualification_record(row, "case", CANDIDATE, ["redis"], "case")
                 )
+
+    def test_restart_requires_real_identity_fence_ttl_and_control_observations(self):
+        def errors(row):
+            return gate.validate_qualification_record(
+                row, "redis-restart", CANDIDATE, ["redis"], "issue-356-fault"
+            )
+
+        base = restart_record("issue-356-fault")
+        self.assertEqual(errors(base), [])
+        for key, value in (
+            ("redis_pid_after", "12"),
+            ("redis_run_id_before", base["environment"]["observation.redis_run_id_after"]),
+            ("advertisement_ttl_after_restart_ms", "3001"),
+            ("publication_ttl_after_restart_ms", "0"),
+            ("lease_generation_after_expiry", "1"),
+            ("lost_history_control_mutations", "1"),
+            ("successor_publication_preserved", "false"),
+            ("late_pre_restart_response", None),
+            ("independent_reconnected_clients", True),
+            ("restart_outage_ms", "-1"),
+        ):
+            with self.subTest(key=key):
+                row = copy.deepcopy(base)
+                row["evidence"] = {"unrelated": "cannot substitute for an observation"}
+                row["environment"]["observation." + key] = value
+                self.assertTrue(errors(row))
+        for delete in (
+            lambda row: row["cleanup"]["checks"].pop("late_publish_task_joined"),
+            lambda row: row["fixtures"].pop(),
+            lambda row: row["load"].pop("completed"),
+        ):
+            row = copy.deepcopy(base)
+            delete(row)
+            self.assertTrue(errors(row))
+
+    def test_secondary_owner_case_cannot_reuse_redis_processes_with_a_new_seed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = {"qualification_reports": {}}
+            sources = set()
+            record = restart_record("issue-356-fault")
+            for case_id in ("issue-356-fault", "ownership-fencing"):
+                path = Path(directory) / f"{case_id}.jsonl"
+                record["seed"] += 1
+                path.write_text(json.dumps(record) + "\n")
+                case = {
+                    "case_id": case_id, "kind": "mesh-qualify",
+                    "scenario": "redis-restart", "scenario_features": ["redis"],
+                    "report_path": path,
+                }
+                result = gate.collect_case_row(
+                    case, CANDIDATE, PREVIOUS, PROFILE_FEATURES, cache, sources
+                )
+                if case_id == "issue-356-fault":
+                    self.assertEqual(result["status"], "passed")
+                else:
+                    self.assertEqual(result["status"], "failed")
+                    self.assertIn("reused", result["failure"])
 
     def test_mesh_qualify_rejects_unavailable_fixture_or_cleanup_failure(self):
         row = qualification_record("case", features=[])
@@ -843,7 +938,10 @@ class MeshIntegrationGateTests(unittest.TestCase):
                         case_id, candidate, fixtures.raw_jsonl(records).encode(),
                         timeout_ms=300_000, elapsed_ms=100, run_id=gate.sha256(case_id.encode())[:32],
                     )
-                row["evidence"]["case_id"] = case_id
+                if scenario == "redis-restart":
+                    row = restart_record(case_id, candidate)
+                else:
+                    row["evidence"]["case_id"] = case_id
                 case["scenario"] = scenario
                 case["scenario_features"] = scenario_features
                 case["report"] = qualification_path.name

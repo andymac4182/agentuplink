@@ -291,7 +291,9 @@ def cargo_test_argv(spec, test):
             "--test",
             test.get("test_target") or spec["test_target"],
             "--",
-            "--nocapture",
+            # With one test thread, --nocapture can interleave a JSON
+            # observation with the harness's "test ... ok" status line.
+            "--show-output",
         ]
     )
     if test["ignored"]:

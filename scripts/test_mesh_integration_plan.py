@@ -151,6 +151,8 @@ class MeshIntegrationPlanTests(unittest.TestCase):
                         invocation["argv"], plan.cargo_test_argv(spec, fixed_test)
                     )
                     self.assertNotIn("+1.100.1", invocation["argv"])
+                    self.assertIn("--show-output", invocation["argv"])
+                    self.assertNotIn("--nocapture", invocation["argv"])
                     self.assertEqual(
                         "--ignored" in invocation["argv"], fixed_test["ignored"]
                     )
