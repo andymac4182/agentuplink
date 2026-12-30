@@ -81,7 +81,7 @@ async fn m7_proxy_terminated_stock_process_provisions_echo_and_recovers() {
             .arg(&fixture.relay_config),
     ));
     assert!(
-        checked.contains("Proxy-terminated single-node configuration is valid")
+        checked.contains("Proxy-terminated single-node serving configuration is valid")
             && checked.contains("protocol=http/1.1"),
         "proxy-terminated preflight output: {checked}"
     );

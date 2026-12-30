@@ -682,7 +682,7 @@ fn check_serve_config(path: &Path) -> Result<(), Box<dyn Error>> {
     let config = ServeFile::parse(&fs::read_to_string(path)?)?.config;
     if let Some(proxy) = &config.proxy_terminated {
         println!(
-            "Proxy-terminated single-node configuration is valid: origin_bind={} protocol=http/1.1 relay_hostnames={} trusted_proxy_cidrs={} path_prefix={} recovery={}. `serve` owns this one HTTP/1.1 listener; the configured HTTPS proxy terminates public TLS and only the listed source networks and Host names are admitted. This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
+            "Proxy-terminated single-node serving configuration is valid: origin_bind={} protocol=http/1.1 relay_hostnames={} trusted_proxy_cidrs={} path_prefix={} recovery={}. `serve` owns this one HTTP/1.1 listener; the configured HTTPS proxy terminates public TLS and only the listed source networks and Host names are admitted. This command validated the configuration document only; it opened no socket, contacted no Redis authority, and read no credential material.",
             proxy.bind,
             proxy.relay_hostnames.len(),
             proxy.trusted_proxy_cidrs.len(),
