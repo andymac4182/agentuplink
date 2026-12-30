@@ -27,6 +27,9 @@ LOCAL_ONLY = {
     "wire::incomplete_at_cap", "wire::pipeline_at_cap", "wire::numeric_line_limit",
     "wire::padded_lengths", "wire::alignment::malformed_after_dispatch",
 }
+# The bounded debugger session exists only on Transport. Keep it mandatory
+# there and give neither client upstream compatibility credit for it.
+TRANSPORT_LOCAL = {"scripts::lua_debug_yes_sync_and_no_use_bounded_owned_sessions"}
 # Each integration binary includes the supervisor's exact-name entry point.
 # Check its complete roster separately, with no credit against redis-rs.
 OFFLINE_FIXTURE = {
@@ -454,7 +457,7 @@ def execute(transport):
     return tests, baseline
 
 
-def audit(cases, rows, run, local_only=frozenset(), *, transport_only=False):
+def audit(cases, rows, run, local_only=frozenset(), *, transport_local=frozenset(), transport_only=False):
     missing = [c for c in cases if c not in rows]
     if missing:
         for c in missing:
@@ -466,14 +469,15 @@ def audit(cases, rows, run, local_only=frozenset(), *, transport_only=False):
                      or any(t.startswith(FIXTURE_PREFIXES) for t in linked)),
                 f"{name} fixture checks linked to upstream")
         require(not (PROBE_NAMES - linked), f"unmapped {name} probes: {sorted(PROBE_NAMES - linked)}")
-        require(not (local_only & linked), f"{name} local-only checks linked to upstream")
+        required_local = local_only | transport_local if i == 0 else local_only
+        require(not ((local_only | transport_local) & linked), f"{name} local-only checks linked to upstream")
         if run and (i == 0 or not transport_only):
             tests, baseline = execute(i == 0)
             require(not (linked - tests - baseline), f"missing {name} checks: {sorted(linked - tests - baseline)}")
-            require(not (local_only - tests), f"missing {name} local checks: {sorted(local_only - tests)}")
-            extra = tests - linked - local_only
+            require(not (required_local - tests), f"missing {name} local checks: {sorted(required_local - tests)}")
+            extra = tests - linked - required_local
             require(not extra, f"unmapped {name} checks: {sorted(extra)}")
-            print(f"{name}: {len(tests)} local tests passed ({len(local_only)} local-only) "
+            print(f"{name}: {len(tests)} local tests passed ({len(required_local)} local-only) "
                   f"and {len(PROBE_ROWS)} baseline probes passed",
                   file=sys.stderr)
     for kind, subset in [("bodies", [c for c in cases if c.kind not in SUPPLEMENT]),
@@ -534,7 +538,8 @@ if __name__ == "__main__":
                 if case.kind == "seed":
                     (Path(tmp) / case.name).write_bytes(files[case.path])
             os.environ["REDIS_CONTRACT_SEEDS"] = tmp
-            audit(items, assignments, True, LOCAL_ONLY, transport_only=args.transport_only)
+            audit(items, assignments, True, LOCAL_ONLY, transport_local=TRANSPORT_LOCAL,
+                  transport_only=args.transport_only)
     else:
-        audit(items, assignments, False, LOCAL_ONLY)
+        audit(items, assignments, False, LOCAL_ONLY, transport_local=TRANSPORT_LOCAL)
     write(items, assignments, args.run, transport_only=args.transport_only)

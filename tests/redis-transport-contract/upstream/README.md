@@ -311,7 +311,10 @@ SREM, ZREM, ZCOUNT, EXPIRE, PEXPIRE and TIME on both clients. They also
 verify leased WAIT and shared-lane refusal. WAITAOF runs on a Transport
 lease with persistence disabled and is refused by Twin. Redis has no
 replica in this fixture. The audit requires six local command tests and
-five local parser checks and rejects linking them to a source row.
+five local parser checks for both clients. Transport also has a mandatory
+[owned Lua debugger check](../tests/upstream/scripts.rs) for YES, SYNC and
+NO, including read-only evaluation. The audit rejects linking these local
+checks to any source row. Twin does not expose a debugger session.
 
 The [batch checks](../tests/upstream/runtime.rs) separate queue depth,
 concurrent batches and batch bytes. They construct both lanes with a
