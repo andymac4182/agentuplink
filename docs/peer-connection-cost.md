@@ -15,7 +15,11 @@ The [pooled link probes](benchmarks/pool-20261230/README.md) measure
 checkout, retirement and idle eviction separately. Holding 20,000 leases
 saved 8.09 MiB of requested heap and removed 320,000 periodic checks over
 four simulated minutes. The final release wakes the eviction tasks, so
-dropping all leases at once took more time.
+dropping all leases at once took more time. In the separate
+[20,000-link Linux trial](benchmarks/pool-20261230/README.md#http3-traffic-at-20000-links),
+the updated build delivered at least 11,400 verified replies in every
+second. CPU per echo at 12,000 offers/s fell by 3.39% and active RSS by
+0.24% using median changes within each of six orders.
 
 ## Reproduce on macOS
 
@@ -376,7 +380,7 @@ observes 12 idle seconds, warms up for five seconds and offers 12,000
 requests/s for 60 seconds. The setup time includes the initial echo
 on each link. Compare revisions within each order to limit time drift.
 
-The `certificates` comparison also passes
+The `certificates` and `pool` comparisons also pass
 `--saturation peer-saturation.jsonl` to the driver. After the capacity
 test passes, the driver reuses the three executables for all six orders
 of the uncapped `connection_cost` test. Each fresh process uses two
@@ -687,7 +691,15 @@ At 20,000 connections the difference in median RSS is about 124 MiB
 idle and 233 MiB active, including both endpoints. Memory fell in
 every pair. Idle CPU rose in three pairs. CPU per echo and p99 each
 favoured compact queues in two pairs. Keep the layout opt-in.
-This fixed load verifies the rate floor. Peak throughput remains unmeasured.
+This first experiment used a fixed load.
+
+[Two subsequent Linux trials](benchmarks/peer-events-20261230/README.md)
+measured sustained and uncapped traffic using the same binary digests
+on both hosts. At 20,000 links the compact layout saved 4.95% idle RSS
+in both trials and 8.90% and 8.94% active RSS. All 960 seconds exceeded
+10,000 verified replies. Uncapped throughput fell 2.24% and 0.90% on
+two pinned CPUs. Compare layouts within each host, since CPU time per
+request differed substantially between runners.
 
 ### HTTP/3 capacity on Linux, 29 December 2026 UTC
 
