@@ -4,18 +4,19 @@
 from __future__ import annotations
 
 import argparse
-from copy import deepcopy
 from datetime import datetime
 import hashlib
 import json
 import math
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
 
 
+MIXED = runpy.run_path(str(Path(__file__).with_name("mesh-mixed-load.py")))
 ISSUES = ("349", "350", "351", "352", "361")
 METRICS = ("tail_latency", "verified_throughput", "allocations", "cpu", "mixed_workload")
 SHARED_SCENARIOS = {
@@ -25,6 +26,11 @@ SHARED_SCENARIOS = {
     "peer_body_handoff_16384",
     "coordination_read_published_64",
 }
+REDIS_WORKLOADS = {
+    "redis-cache-get": "cache_get_verified",
+    "redis-coordination-complete-read": "lease_complete_read_verified",
+}
+REDIS_SCRIPTS = {"direct_eval", "prepared_evalsha"}
 SCOPE_BY_ISSUE = {
     "349": {"integrated_cache", "integrated_relay"},
     "350": {"integrated_cache", "integrated_relay"},
@@ -376,7 +382,7 @@ def validate_environment_machine(record: dict, profile: dict, label: str) -> Non
         need(environment["host"] == profile["id"], f"{label} host label differs from its machine profile")
 
 
-def match_metadata(record: dict, load: dict, evidence: dict | None, side: str, label: str,
+def match_metadata(record: dict, load: dict, evidence: dict | None, expected_variant: str, label: str,
                    *, require_repeat: bool = True) -> tuple[str, str, int | None]:
     environment = record.get("environment", {})
     variant = load.get("variant") if isinstance(load, dict) else None
@@ -384,7 +390,10 @@ def match_metadata(record: dict, load: dict, evidence: dict | None, side: str, l
         variant = environment.get("variant")
     if not variant and isinstance(evidence, dict):
         variant = evidence.get("variant")
-    need(variant == side, f"{label} variant is {variant!r}, expected {side}")
+    need(variant == expected_variant,
+         f"{label} variant is {variant!r}, expected {expected_variant}")
+    if is_record(environment) and environment.get("variant") not in (None, "unmatched"):
+        need(environment["variant"] == expected_variant, f"{label} conflicting environment variant")
     match_id = load.get("match_id") if isinstance(load, dict) else None
     if not match_id and isinstance(environment, dict):
         match_id = environment.get("match_id")
@@ -410,10 +419,13 @@ def operation_metrics(record: dict, measurement: dict, label: str) -> tuple[dict
     need(len(samples) == verified and latency.get("sample_count") == verified,
          f"{label} latency sample count does not equal verified operations")
     minimum = integer(latency.get("minimum_sample_count"), f"{label}.latency.minimum_sample_count", minimum=1)
+    need(minimum == integer(record["load"].get("minimum_latency_samples"),
+                            f"{label}.load.minimum_latency_samples", minimum=1),
+         f"{label} measurement and declared sample minimum differ")
     need(latency.get("status") == "sufficient" and len(samples) >= minimum,
          f"{label} latency samples are missing or insufficient")
     ordered = sorted(samples)
-    p99 = ordered[max(0, math.ceil(0.99 * len(ordered)) - 1)]
+    p99 = ordered[(99 * len(ordered) + 99) // 100 - 1]
     need(latency.get("p99_ns") == p99, f"{label} p99 does not match its raw latency samples")
     ops_per_second = verified * 1_000_000_000 / elapsed_ns
     reported_rate = measurement.get("operations_per_second")
@@ -431,11 +443,47 @@ def operation_metrics(record: dict, measurement: dict, label: str) -> tuple[dict
     }, []
 
 
+def redis_script(record: dict, context: dict, label: str) -> str:
+    """The Redis driver runs both scripts at each revision in alternating order."""
+    case = record["scenario"]
+    need(case in context["workload_cases"]["integrated_cache"],
+         f"{label} Redis workload must belong to the integrated cache")
+    script = required_text(record["load"].get("variant"), f"{label}.load.variant")
+    need(script in REDIS_SCRIPTS, f"{label} must identify the native Redis script")
+    need(record["measurement"].get("operation_class") == REDIS_WORKLOADS[case],
+         f"{label} Redis operation class differs from its workload")
+    need(isinstance(record.get("fixtures"), list), f"{label} needs a fixture list")
+    required = {f.get("name") for f in record["fixtures"]
+                if is_record(f) and f.get("required") is True and isinstance(f.get("name"), str)}
+    need({"dedicated_loopback_redis", "known_size_negative_control"} <= required,
+         f"{label} lacks the required Redis server or payload control")
+    payload = integer(record["load"].get("payload_bytes"), f"{label}.payload_bytes", minimum=1)
+    verified = integer(record["measurement"].get("verified_operations"), f"{label}.verified_operations")
+    need(record["measurement"].get("useful_bytes") == payload * verified,
+         f"{label} Redis useful bytes differ from verified payloads")
+    control = required_object(record["load"].get("fixture_control"), f"{label}.fixture_control")
+    env = required_object(record.get("environment"), f"{label}.environment")
+    need(control.get("redis_fixture") == "dedicated_loopback"
+         and control.get("same_length_corrupt_negative_control") == "rejected_before_run"
+         and control.get("known_size_bytes") == str(payload)
+         and env.get("redis_keyspace") == "mesh-cache-load-qualification",
+         f"{label} needs the dedicated Redis load fixture")
+    address = required_text(env.get("redis_address"), f"{label}.redis_address")
+    endpoint = re.fullmatch(r"(?:127\.0\.0\.1|\[::1\]):([0-9]{1,5})", address)
+    need(endpoint is not None and 0 < int(endpoint[1]) <= 65535,
+         f"{label} requires a loopback Redis endpoint")
+    prefix = required_text(env.get("fixture_key_prefix"), f"{label}.fixture_key_prefix")
+    need(re.fullmatch(r"p[1-9][0-9]*", prefix) is not None,
+         f"{label} requires the driver's process-specific Redis key prefix")
+    return script
+
+
 def direct_measurement_observations(issue: str, side: str, source: dict, expected_revision: str,
                                     profile: dict) -> tuple[list[dict], list[str]]:
     observations, reasons = [], []
     seen = set()
     seen_scenarios = set()
+    redis_pairs = {}
     for line_number, record in enumerate(source["rows"], 1):
         if record.get("record_type") == "matched_comparison":
             continue
@@ -444,10 +492,13 @@ def direct_measurement_observations(issue: str, side: str, source: dict, expecte
         normalize_revision(record, expected_revision, label)
         measurement = required_object(record.get("measurement"), f"{label}.measurement")
         load = required_object(record.get("load"), f"{label}.load")
-        _, match_id, repeat = match_metadata(record, load, None, side, label)
         case = required_text(record.get("scenario"), f"{label}.scenario")
         seen_scenarios.add(case)
+        script = redis_script(record, source["context"], label) if case in REDIS_WORKLOADS else None
+        _, match_id, repeat = match_metadata(record, load, None, script or side, label)
         case_key = f"{issue}/{case}/match={match_id}"
+        if script:
+            case_key += f"/script={script}"
         pair_key = (case_key, repeat)
         need(pair_key not in seen, f"{label} duplicates case/repeat {pair_key}")
         seen.add(pair_key)
@@ -458,6 +509,13 @@ def direct_measurement_observations(issue: str, side: str, source: dict, expecte
         if measurement.get("deadline_met") is not True:
             reasons.append(f"{label}: measurement missed its deadline")
         native_profile = measurement_profile(record, source["context"], label, measured_load=load)
+        if script:
+            # Fresh processes isolate their keys by PID. Preserve this value in
+            # the raw record and match every other field, including the port.
+            pair = redis_pairs.setdefault((case, match_id, repeat), {})
+            pair[script] = canonical(native_profile)
+            native_profile["environment"].pop("fixture_key_prefix")
+            native_profile["redis_script"] = script
         validate_environment_machine(record, profile, label)
         values, _ = operation_metrics(record, measurement, label)
         observations.append({
@@ -475,6 +533,9 @@ def direct_measurement_observations(issue: str, side: str, source: dict, expecte
             "line": line_number,
         })
     need(observations, f"#{issue} {side} has no measurement records")
+    for key, pair in redis_pairs.items():
+        need(set(pair) == REDIS_SCRIPTS and len(set(pair.values())) == 1,
+             f"#{issue} {side} requires both Redis scripts under matching conditions for {key}")
     if issue in ("349", "350"):
         expected_scenarios = {
             scenario
@@ -645,14 +706,13 @@ def shared_observations(issue: str, side: str, source: dict, expected_revision: 
                     "verified": success,
                     "failed": failure,
                     "timeouts": 0,
-                "rejections": 0,
+                    "rejections": 0,
                     "refusals": 0,
                     "errors": 0,
                 },
                 "raw": record,
                 "artifact_sha256": source["sha256"],
                 "line": line_number,
-                "record_key": f"{source['sha256']}:{line_number}",
                 "portable_reasons": reasons_for_row,
             })
         reasons.extend(reasons_for_row)
@@ -661,146 +721,94 @@ def shared_observations(issue: str, side: str, source: dict, expected_revision: 
     return observations, reasons
 
 
-def normalize_phase(phase: object) -> str:
-    text = required_text(phase, "#361 phase")
-    parts = []
-    for load in text.split("+"):
-        fields = load.split(",")
-        name = fields[0]
-        options = []
-        for field in fields[1:]:
-            if "=" not in field:
-                options.append(field)
-                continue
-            key, value = field.split("=", 1)
-            if key in {"variant", "match", "repeat"}:
-                continue
-            options.append((key, value))
-        options.sort(key=lambda item: item if isinstance(item, tuple) else (item, ""))
-        rendered = []
-        for option in options:
-            if isinstance(option, tuple):
-                rendered.append(f"{option[0]}={option[1]}")
-            else:
-                rendered.append(option)
-        parts.append(name + ("," + ",".join(rendered) if rendered else ""))
-    return "+".join(parts)
-
-
-def phase_options(phase: str) -> dict[str, dict[str, str]]:
-    result = {}
-    for load in phase.split("+"):
-        fields = load.split(",")
-        name = fields[0]
-        values = {}
-        for field in fields[1:]:
-            if "=" in field:
-                key, value = field.split("=", 1)
-                values[key] = value
-        result[name] = values
-    return result
+def mixed_sample(record: dict, side: str, revision: str, label: str) -> tuple[str, dict, dict]:
+    """Replay the native #361 checks from the recorded plan, without trusting summaries."""
+    normalize_revision(record, revision, label, outer=True)
+    normalize_revision(record, revision, label)
+    mode = required_text(record.get("mode"), f"{label}.mode")
+    profile = required_text(record.get("profile"), f"{label}.profile")
+    need(mode in ("h2", "h3") and profile.startswith("mixed-") and profile in MIXED["PROFILE_NAMES"],
+         f"{label} requires an HTTP/2 or HTTP/3 mixed workload")
+    settings = required_object(record.get("workload_settings"), f"{label}.workload_settings")
+    for name in ("call_c", "min_samples", "bulk_k", "bulk_bytes", "duration_s", "workers", "streams"):
+        integer(settings.get(name), f"{label}.{name}", minimum=1)
+    for name in ("call_in", "call_out", "pause_ms", "warm_ms", "rpc_slots", "bulk_slots", "seed"):
+        integer(settings.get(name), f"{label}.{name}")
+    repeat = integer(settings.get("repeat"), f"{label}.repeat", minimum=1)
+    order = MIXED["counterbalanced_order"](repeat)
+    match = MIXED["match_id"](mode, profile, repeat, settings)
+    need(integer(record.get("round"), label) == integer(record.get("repeat"), label) == repeat
+         and record.get("pair_order") == order and integer(record.get("trial_order"), label) == order.index(side)
+         and record.get("match_id") == match, f"{label} inconsistent counterbalanced match")
+    need(integer(record.get("isolation"), label) == MIXED["SIDES"][side]
+         and record.get("connections_per_peer") == 1
+         and record.get("streams_per_connection") == settings["streams"]
+         and record.get("rpc_slots") == settings["rpc_slots"]
+         and record.get("bulk_slots") == settings["bulk_slots"],
+         f"{label} workload and applied admission settings differ")
+    phase = MIXED["phase_parts"](
+        profile, side=side, match_id=match,
+        **{key: settings[key] for key in ("repeat", "call_c", "call_in", "call_out", "bulk_k",
+                                           "bulk_bytes", "pause_ms", "warm_ms", "duration_s", "min_samples")},
+    )
+    values, errors = MIXED["inspect_native_row"](
+        record, mode=mode, profile=profile, side=side, revision=revision,
+        match=match, expected_phase=phase, settings=settings,
+    )
+    need(not errors, f"{label} invalid mixed sample: " + " | ".join(errors))
+    loads = {item["load"]: item for item in record["loads"]}
+    return MIXED["normalized_phase"](phase), loads, values
 
 
 def mixed_observations(side: str, source: dict, expected_revision: str, profile: dict) -> tuple[list[dict], list[str]]:
     observations, reasons, seen = [], [], set()
     for line_number, record in enumerate(source["rows"], 1):
         label = f"#361 {side} line {line_number}"
-        need(not record.get("failed"), f"{label} runner marked the sample failed")
-        normalize_revision(record, expected_revision, label, outer=True)
-        need(record.get("variant") == side, f"{label} outer variant is not {side}")
-        phase = required_text(record.get("phase"), f"{label}.phase")
-        options = phase_options(phase)
-        need("call" in options and "bulk" in options,
-             f"{label} must run a small call beside sustained or stalled bulk")
-        loads = record.get("loads")
-        need(isinstance(loads, list), f"{label}.loads must be an array")
-        load_map = {}
-        for load in loads:
-            need(is_record(load), f"{label} contains an invalid load record")
-            name = required_text(load.get("load"), f"{label}.loads.load")
-            need(name not in load_map, f"{label} duplicates load {name}")
-            load_map[name] = load
-        need(set(load_map) == set(options), f"{label} phase and measured load sets differ")
-        call = load_map["call"]
-        bulk = load_map["bulk"]
-        measurement = required_object(call.get("measurement"), f"{label}.call.measurement")
-        nested_load = required_object(measurement.get("load"), f"{label}.call.measurement.load")
-        need(measurement.get("schema_version") == 1, f"{label} nested call measurement schema must be 1")
-        normalize_revision(measurement, expected_revision, f"{label} nested call measurement")
-        _, match_id, inner_repeat = match_metadata(measurement, nested_load, None, side, label)
-        outer_round = integer(record.get("round"), f"{label}.round")
+        phase, loads, checked = mixed_sample(record, side, expected_revision, label)
+        call, bulk = loads["call"], loads["bulk"]
+        measurement = call["measurement"]
+        nested_load = measurement["load"]
+        _, match_id, repeat = match_metadata(measurement, nested_load, None, side, label)
         client_node = integer(record.get("client_node"), f"{label}.client_node")
         link = required_text(record.get("link"), f"{label}.link")
-        case = f"{link}|{normalize_phase(phase)}|client={client_node}"
-        case_key = f"361/{case}/match={match_id}"
-        repeat = f"round={outer_round};repeat={inner_repeat}"
-        pair_key = (case_key, repeat)
-        need(pair_key not in seen, f"{label} duplicates case/repeat {pair_key}")
-        seen.add(pair_key)
-        call_counts, row_reasons = count_fields(measurement, nested_load, measurement["measurement"], label)
+        need("rate_mbit" in record and "mtu" in record, f"{label} lacks link metadata")
+        if link == "loopback":
+            need(record["rate_mbit"] is None and record["mtu"] is None,
+                 f"{label} loopback link must be unshaped")
+        else:
+            number(record["rate_mbit"], f"{label}.rate_mbit", minimum=0)
+            integer(record["mtu"], f"{label}.mtu", minimum=1)
+        # The runner hashes the repeat into its match ID. Group a workload's
+        # repeats for the budget, while comparing each match ID separately.
+        case = f"{record['mode']}|{link}|{phase}|client={client_node}"
+        case_key = f"361/{case}"
+        need((case, repeat) not in seen, f"{label} duplicates case/repeat")
+        seen.add((case, repeat))
+        details = measurement["measurement"]
+        call_counts, row_reasons = count_fields(measurement, nested_load, details, label)
         if not required_fixtures(measurement, label):
             row_reasons.append(f"{label}: a required fixture was unavailable")
-        if measurement["measurement"].get("deadline_met") is not True:
-            row_reasons.append(f"{label}: call measurement missed its deadline")
-        if integer(call.get("errors"), f"{label}.call.errors"):
-            row_reasons.append(f"{label}: outer call load reported errors")
-        need(integer(call.get("errors"), f"{label}.call.errors") == call_counts["errors"],
-             f"{label} outer and verified-call error counts disagree")
-        if integer(call.get("verified_replies"), f"{label}.call.verified_replies") != integer(
-            call.get("done"), f"{label}.call.done"
-        ):
-            row_reasons.append(f"{label}: outer call completions and verified replies differ")
-        if integer(call.get("verified_requests"), f"{label}.call.verified_requests") != integer(
-            call.get("done"), f"{label}.call.done"
-        ):
-            row_reasons.append(f"{label}: outer call completions and verified requests differ")
-
-        phase_call = options["call"]
-        phase_bulk = options["bulk"]
-        input_bytes = integer(int(phase_call.get("in", "256")), f"{label}.call.input_bytes")
-        output_bytes = integer(int(phase_call.get("out", "1024")), f"{label}.call.output_bytes")
-        call_payload_bytes = input_bytes + output_bytes
-        need(integer(nested_load.get("payload_bytes"), f"{label}.call.measurement.payload_bytes")
-             == call_payload_bytes,
-             f"{label} call phase payload differs from its verified measurement")
-        done = integer(call.get("done"), f"{label}.call.done")
-        need(integer(call.get("bytes"), f"{label}.call.bytes") == done * call_payload_bytes
-             and integer(call.get("verified_request_bytes"), f"{label}.call.verified_request_bytes")
-             == done * input_bytes
-             and integer(call.get("verified_reply_bytes"), f"{label}.call.verified_reply_bytes")
-             == done * output_bytes,
-             f"{label} call payload byte totals do not match completed verified calls")
-        duration_ms = integer(int(phase_call.get("dur", "0")) * 1000, f"{label}.call duration", minimum=1)
-        warmup_ms = integer(int(phase_call.get("warm", "0")), f"{label}.call warmup")
-        need(int(phase_bulk.get("dur", phase_call.get("dur", "-1")))
-             == int(phase_call.get("dur", "-2")), f"{label} call and bulk durations differ")
-        need(int(phase_bulk.get("warm", phase_call.get("warm", "-1")))
-             == int(phase_call.get("warm", "-2")), f"{label} call and bulk warmups differ")
-        need(nested_load.get("duration_ms") == duration_ms and nested_load.get("warmup_ms") == warmup_ms,
-             f"{label} phase duration/warmup differs from nested measurement")
-
-        elapsed_ns = integer(bulk.get("elapsed_ns"), f"{label}.bulk.elapsed_ns", minimum=1)
-        bulk_bytes = integer(bulk.get("bytes"), f"{label}.bulk.bytes")
-        bulk_errors = integer(bulk.get("errors"), f"{label}.bulk.errors")
-        bulk_rate = bulk_bytes * 1_000_000_000 / elapsed_ns
-        if bulk_errors or bulk_bytes == 0:
-            row_reasons.append(f"{label}: bulk progress/errors are bytes={bulk_bytes}, errors={bulk_errors}")
-        if bulk.get("mb_per_second") is not None:
-            finite_equal(bulk["mb_per_second"], bulk_rate / 1_000_000,
-                         f"{label} bulk throughput", tolerance=5.1e-4)
-        values, _ = operation_metrics(measurement, measurement["measurement"], label)
+        values, _ = operation_metrics(measurement, details, label)
         native_profile = measurement_profile(measurement, source["context"], label,
                                              measured_load=nested_load)
         outer_profile = {
-            "phase": normalize_phase(phase),
-            "settings": record.get("settings"),
+            "phase": phase,
+            "mode": record["mode"],
+            "settings": required_text(record.get("settings"), f"{label}.settings"),
+            "workload": {k: v for k, v in record["workload_settings"].items() if k != "repeat"},
             "link": link,
-            "rate_mbit": record.get("rate_mbit"),
-            "mtu": record.get("mtu"),
-            "topology_and_limits": source["context"],
+            "rate_mbit": record["rate_mbit"],
+            "mtu": record["mtu"],
         }
-        full_profile = {"call": native_profile, "mixed_run": outer_profile}
         validate_environment_machine(measurement, profile, label)
+        # Throughput counts verified completions within the timed window.
+        # Latency follows submissions through drain. The runner reconciles both.
+        calls = checked["call"]["done"]
+        exchanges = checked["bulk"]["done"]
+        bulk_rate = checked["bulk"]["bytes_per_second"]
+        if bulk.get("mb_per_second") is not None:
+            finite_equal(bulk["mb_per_second"], bulk_rate / 1_000_000,
+                         f"{label} bulk throughput", tolerance=5.1e-4)
         observations.append({
             "issue": "361",
             "side": side,
@@ -808,28 +816,24 @@ def mixed_observations(side: str, source: dict, expected_revision: str, profile:
             "case": case,
             "match_id": match_id,
             "repeat": repeat,
-            "profile": full_profile,
+            "profile": {"call": native_profile, "mixed_run": outer_profile},
             "values": {
                 "p99_ns": values["p99_ns"],
-                "verified_operations_per_second": values["operations_per_second"],
+                "verified_operations_per_second": calls * 1_000_000_000 / call["elapsed_ns"],
                 "bulk_bytes_per_second": bulk_rate,
             },
             "counts": call_counts,
             "bulk": {
-                "offered_streams": integer(int(phase_bulk.get("k", "1")),
-                                            f"{label}.bulk.offered_streams", minimum=1),
-                # Bulk streams run until the measurement window ends. The
-                # native runner reports progress bytes and errors, not a
-                # stream completion or per-stream verification count.
-                "completed_streams": None,
-                "verified_streams": None,
-                "bytes": bulk_bytes,
-                "errors": bulk_errors,
+                "configured_concurrency": record["workload_settings"]["bulk_k"],
+                "verified_exchanges": exchanges,
+                "bytes": checked["bulk"]["useful_bytes"],
+                "errors": bulk["errors"],
+                "timeouts": checked["bulk"]["timeouts"],
+                "refusals": checked["bulk"]["refusals"],
             },
             "raw": record,
             "artifact_sha256": source["sha256"],
             "line": line_number,
-            "record_key": f"{source['sha256']}:{line_number}",
             "portable_reasons": row_reasons,
         })
         reasons.extend(row_reasons)
@@ -1140,90 +1144,70 @@ def make_pairs(grouped: dict[str, dict[str, list[dict]]]) -> list[tuple[dict, di
 
 
 def count_totals(grouped: dict[str, dict[str, list[dict]]], side: str) -> tuple[dict, dict]:
-    per_issue = {}
-    unique_records = {}
+    # A CPU record contributes multiple repeat observations. The same native
+    # file can also supply both latency and throughput. Count it once in each
+    # relevant issue, and once overall, by immutable input and line number.
+    fields = ("offered", "completed", "verified", "failed", "timeouts", "rejections", "refusals", "errors")
+
+    def totals(records):
+        return {key: sum(record[key] for record in records.values()) for key in fields}
+
+    unique, per_issue = {}, {}
     for issue in ISSUES:
-        totals = {key: 0 for key in (
-            "offered", "completed", "verified", "failed", "timeouts", "rejections", "refusals", "errors"
-        )}
+        records = {}
         for observation in grouped[issue][side]:
-            record_key = observation.get("record_key", f"{issue}:{observation['line']}")
-            if record_key in unique_records:
-                continue
-            unique_records[record_key] = observation["counts"]
-            for field in totals:
-                totals[field] += observation["counts"][field]
+            key = observation["artifact_sha256"], observation["line"]
+            counts = observation["counts"].copy()
             if issue == "361":
-                totals["errors"] += observation["bulk"]["errors"]
-        per_issue[issue] = totals
-    grand = {field: sum(row[field] for row in per_issue.values()) for field in next(iter(per_issue.values()))}
-    return grand, per_issue
+                for field in ("errors", "refusals", "timeouts"):
+                    counts[field] += observation["bulk"][field]
+            need(unique.setdefault(key, counts) == counts, f"#{issue} conflicting counts for the same input")
+            records[key] = counts
+        per_issue[issue] = totals(records)
+    return totals(unique), per_issue
 
 
 def bulk_totals(grouped: dict[str, dict[str, list[dict]]], side: str) -> dict:
-    samples = grouped["361"][side]
+    rows = [item["bulk"] for item in grouped["361"][side]]
     return {
-        "offered_streams": sum(item["bulk"]["offered_streams"] for item in samples),
-        "completed_streams": None,
-        "verified_streams": None,
-        "transferred_bytes": sum(item["bulk"]["bytes"] for item in samples),
-        "errors": sum(item["bulk"]["errors"] for item in samples),
-        "accounting": "continuous_stream_bytes_and_errors; no terminal stream count in mesh-bench JSONL",
+        "verified_exchanges": sum(row["verified_exchanges"] for row in rows),
+        "transferred_bytes": sum(row["bytes"] for row in rows),
+        "errors": sum(row["errors"] for row in rows),
+        "refusals": sum(row["refusals"] for row in rows),
+        "timeouts": sum(row["timeouts"] for row in rows),
     }
 
 
-def run_controls(metric_data: dict, metrics: dict, grouped: dict[str, dict[str, list[dict]]], budget: dict) -> dict:
-    passing = all(value["status"] == "passed" for value in metrics.values())
-    regressed = True
+def run_controls(metrics: dict, grouped: dict, budget: dict) -> dict:
+    # These controls exercise the decision rules independently of whether the
+    # real candidate passes. Never edit the measurements or copy latency arrays.
+    passing = regressed = True
     for metric in METRICS:
-        case_key = sorted(metric_data[metric]["candidate"])[0]
-        case_budget = budget["metrics"][metric]["cases"][case_key]
-        baseline = deepcopy(metric_data[metric]["baseline"][case_key])
-        candidate = deepcopy(metric_data[metric]["candidate"][case_key])
-        if metric == "tail_latency":
-            field, limit, direction = "p99_ns", case_budget["max_ns"], "lower"
-        elif metric == "verified_throughput":
-            field, limit, direction = "operations_per_second", case_budget["min_operations_per_second"], "higher"
-        elif metric == "allocations":
-            field, limit, direction = "allocations_per_operation", case_budget[
-                "max_allocations_per_operation"], "lower"
-        elif metric == "cpu":
-            field, limit, direction = "retired_instructions_per_operation", case_budget[
-                "max_retired_instructions_per_operation"], "lower"
-        else:
-            field, limit, direction = "verified_operations_per_second", case_budget[
-                "min_verified_operations_per_second"], "higher"
-        rejected_value = number(limit, "regression control limit") + 1 if direction == "lower" else 0
-        candidate[0]["values"][field] = rejected_value
+        case = metrics[metric]["comparisons"][0]
+        key, fields = case["case"], case["fields"]
+        limits = {name: field["limit"] for name, field in fields.items()}
+        case_budget = budget["metrics"][metric]["cases"][key]
+        boundary = [{"values": limits}]
+        control = metric_case_result(metric, key, boundary, boundary, case_budget)
+        passing &= control["status"] == "passed"
+        for name, field in fields.items():
+            outside = math.nextafter(field["limit"], math.inf if field["direction"] == "lower" else 0.0)
+            changed = [{"values": {**limits, name: outside}}]
+            result = metric_case_result(metric, key, boundary, changed, case_budget)
+            regressed &= result["status"] == "failed" and result["fields"][name]["status"] == "failed"
+
+    def rejected(issue, candidates):
         try:
-            regressed = regressed and metric_case_result(
-                metric, case_key, baseline, candidate, case_budget
-            )["status"] == "failed"
+            compare_observation_profiles(grouped[issue]["baseline"], candidates, "control")
         except GateError:
-            regressed = False
-        break
+            return True
+        return False
 
-    baseline = grouped["349"]["baseline"]
-    candidate = deepcopy(grouped["349"]["candidate"])
-    incomparable = False
-    if candidate:
-        candidate[0]["profile"]["context"] = deepcopy(candidate[0]["profile"]["context"])
-        candidate[0]["profile"]["context"]["link"] = {"changed_by_control": True}
-        try:
-            compare_observation_profiles(baseline, candidate, "control")
-        except GateError:
-            incomparable = True
-
-    missing_base = grouped["350"]["baseline"]
-    missing_candidate = deepcopy(grouped["350"]["candidate"])
-    if missing_candidate:
-        missing_candidate.pop()
-    try:
-        compare_observation_profiles(missing_base, missing_candidate, "control")
-        missing_sample = False
-    except GateError:
-        missing_sample = True
-
+    original = grouped["349"]["candidate"]
+    first = original[0]
+    profile = {**first["profile"], "changed_by_control": True}
+    incomparable = rejected("349", [{**first, "profile": profile}, *original[1:]])
+    missing_sample = rejected("350", grouped["350"]["candidate"][:-1])
     return {
         "passing": "passed" if passing else "rejected",
         "deliberately_regressed": "rejected" if regressed else "passed",
@@ -1275,7 +1259,7 @@ def verify_git_pins(repository: Path, baseline: str, candidate: str) -> None:
 
 
 def json_report_bytes(value: dict) -> bytes:
-    return (json.dumps(value, sort_keys=True, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+    return (json.dumps(value, sort_keys=True, indent=2, ensure_ascii=True, allow_nan=False) + "\n").encode("utf-8")
 
 
 def atomic_write(path: Path, data: bytes) -> None:
@@ -1318,7 +1302,7 @@ def compare_command(args: argparse.Namespace) -> int:
         candidate_counts[key] == 0 and baseline_counts[key] == 0
         for key in ("failed", "timeouts", "rejections", "refusals", "errors")
     )
-    controls = run_controls(metric_data, metrics, grouped, budget)
+    controls = run_controls(metrics, grouped, budget)
     benchmark = benchmark_bytes(make_pairs(grouped), manifest["candidate_commit"], source_digests(loaded))
     report = {
         "schema": 1,
@@ -1341,7 +1325,7 @@ def compare_command(args: argparse.Namespace) -> int:
                 "latency samples and CPU/allocation denominators use verified work",
                 "required fixtures and cleanup checks pass",
                 "candidate and baseline timeouts, refusals, and errors are reported separately",
-                "continuous mixed bulk work is counted as transferred bytes and errors; its runner does not expose terminal stream completion counts",
+                "mixed RPCs and bulk transfers overlap on one dial with verified request and reply byte totals",
             ],
             "failures": portable_reasons,
         },

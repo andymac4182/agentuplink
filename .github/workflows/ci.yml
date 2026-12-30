@@ -277,6 +277,15 @@ jobs:
           python3 -P scripts/check-mesh-versions.py
           python3 -P scripts/test_mesh_versions.py
           python3 -P scripts/test_mesh_api_compatibility.py
+      - name: Verify mesh integration and performance evidence checks
+        if: runner.os == 'Linux'
+        run: |
+          python3 -I -B scripts/test_mesh_integration_plan.py
+          python3 -I -B scripts/test_mesh_integration_fixtures.py
+          python3 -I -B scripts/test_mesh_integration_gate.py
+          python3 -I -B scripts/test_mesh_mixed_load.py
+          python3 -I -B scripts/test_mesh_mixed_report.py
+          python3 -I -B scripts/test_mesh_performance_gate.py
       - name: Verify mesh release manifest reproducibility
         if: runner.os == 'Linux'
         run: |
