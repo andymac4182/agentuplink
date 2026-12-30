@@ -5,6 +5,12 @@ over HTTP/2, MASQUE over HTTP/3 and T3 Connect. This page has the settings, the
 measurements, every limit on the way, and what a small server can hold.
 [Exit fleets](exit-fleets.md) has the larger WebSocket trial on EC2.
 
+The [single-host Graviton trial](#five-minutes-at-40000-offers-per-second)
+held 20,000 authenticated WebSocket exits across eight independent
+relay processes. Every measured second delivered at least 39,737
+verified HTTP responses for five minutes. See the [single-relay results](#how-the-worker-count-and-request-order-affected-the-result)
+before applying this to one process.
+
 ## Settings for 20,000 exits
 
 ```toml
@@ -465,7 +471,7 @@ catalog and credentials on exit.
 Use Python with TLS 1.3 and a TLS-enabled Redis on the path. Check the
 descriptor limits first. A warmed WebSocket fleet needs 40,000 sockets
 in the relay and another 40,000 across the exit workers. Leave room for
-rotations, callers, Redis and other host processes. On macOS the optional
+rotations, callers, Redis and other host processes. For a single relay the optional
 `--loopback-ports` selects available source ports from 4096 through 49151
 for these fixture WebSockets. It leaves system settings unchanged.
 The default TCP origin would require additional sockets. Here
@@ -582,3 +588,135 @@ one interval. Per-exit costs include all relay processes.
 This mode measures independently addressed populations. Routing between
 relays, shared authorization stores, failover and front-end load balancing
 need separate tests. Report the relay count alongside any host result.
+
+### Five minutes above 10,000 verified responses per second on one host
+
+On 30 December 2026 UTC, one **c8g.16xlarge** (64 Graviton cores,
+Ubuntu 24.04 arm64) sustained **20,000 authenticated WebSocket exits**
+while completing at least **11,917 verified HTTP/2 POSTs in every
+measured second**. Four independent relay processes each served 5,000
+exits, with two Tokio workers per relay and one TLS Redis per relay.
+The same host ran the exits and caller. Redis used disk-backed AOF
+with `appendfsync always`. Traffic stayed on loopback.
+
+The [five-minute sample](benchmarks/relay-20261230/four-w2-long.jsonl)
+contains all 310 one-second buckets. After trimming five seconds from
+each end, **3,599,908** replies landed in the middle 300 seconds
+(11,999.69/s). All 20,000 destinations answered in that interval.
+All 3,720,000 scheduled calls succeeded. The 84 replies after the
+schedule count toward that total only. There were no disconnects or
+reconnects. Scheduled-to-completion latency across all offers was
+1.72 ms at p50, 17.29 ms at p95, 29.49 ms at p99 and 483.96 ms maximum.
+
+| Phase | Device sockets | Relay RSS per exit | Relay CPU per exit per second | Whole host CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Idle for 60 s | 20,000 | 22.52 KiB | 5.30 µs | 0.19 cores |
+| 12,000 offers/s | 40,000–40,149 | 50.45 KiB | 276.51 µs | 9.17 cores |
+
+Each answer used 463 µs of CPU in the relays, 148 µs in the exit workers
+and 95 µs in Redis. The relay column includes process overhead and
+excludes kernel socket memory, Redis and the test clients. A client here
+means one authenticated exit. The 256 concurrent caller slots drive the
+requests. These numbers do not measure 20,000 simultaneous HTTP callers,
+WAN latency or a shared cross-relay catalog.
+
+To repeat the five-minute trial, use the two separate release builds,
+`release` and `settings` from the single-host command above. Allow at
+least 131,072 file descriptors per process, keep the temporary Redis
+data on disk and set the following options.
+
+```sh
+TOKIO_WORKER_THREADS=6 python3 -I -B scripts/relay-fleet.py \
+  --relay "$release/tunnel-relay" --program "$release/examples/relay_fleet" \
+  --private --embedded --host-relays 4 --relay-workers 2 --exit-workers 1 \
+  --ws 20000 --per-process 1000 --rate 400 --idle 60 --prime-rps 800 \
+  --calls 12000x256/256 --callers 256 --call-seconds 310 --trim-seconds 5 \
+  --target-rps 10000 --settings "$settings" --out rows.jsonl
+```
+
+### How the worker count and request order affected the result
+
+These trials used the same relay executable, 20,000 exits, 256 concurrent
+caller slots, 256 bytes in each direction, 12 s idle, 70 s of offers and
+60 measured seconds. Each exit worker process used one thread. Each
+served 1,000 exits in the one-, two- and four-relay trials and 500 exits
+in the eight-relay trials. Rates are totals for the machine.
+
+| Relays × threads | Exit order | Offers/s | Lowest second | Mean/s | p99 | After schedule |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 × 8 | Contiguous | 12,000 | 7,179 | 7,801 | 37,497 ms | 295,169 |
+| 1 × 8 | Interleaved | 12,000 | 10,662 | 11,591 | 2,438 ms | 28,670 |
+| 1 × 8 | Interleaved | 10,800 | 9,308 | 10,798 | 166 ms | 825 |
+| 1 × 6 | Interleaved | 11,200 | 9,471 | 10,215 | 6,537 ms | 66,900 |
+| 1 × 12 | Interleaved | 11,200 | 9,858 | 11,140 | 618 ms | 6,971 |
+| 2 × 4 | Contiguous | 12,000 | 11,847 | 12,000 | 55.3 ms | 19 |
+| 4 × 4 | Contiguous | 12,000 | 11,951 | 12,000 | 25.5 ms | 20 |
+| 4 × 2 | Contiguous | 12,000 | 11,980 | 12,000 | 26.4 ms | 41 |
+| 4 × 2 | Interleaved | 12,000 | 11,920 | 12,000 | 26.4 ms | 61 |
+| 4 × 4 | Interleaved | 20,000 | 19,798 | 20,000 | 28.5 ms | 33 |
+| 8 × 2 | Interleaved | 24,000 | 23,962 | 24,000 | 17.0 ms | 61 |
+| 8 × 4 | Interleaved | 36,000 | 35,986 | 36,000 | 17.4 ms | 78 |
+
+The default caller visits adjacent destinations. With a single relay
+this sends a run of consecutive requests to the same exit worker.
+`--interleave-workers` visits one destination per worker before returning
+to the next destination in each worker's slice. This changes the offered
+traffic pattern. It does not change the relay code, caller clock, byte
+checks or threshold. A single process cleared 10,000/s at 12,000
+interleaved offers/s but built a backlog. At 10,800 offers/s it missed
+the floor despite a shorter queue. Choose multiple processes for the
+tested workload when the population can be partitioned.
+
+In the matched four-relay trials with contiguous traffic, two Tokio
+workers per relay took 451 µs of relay CPU per answer compared with
+563 µs for four workers. Both sustained 12,000/s. This 20% reduction
+is specific to that load. For higher offered rates the table uses
+additional threads.
+
+The [manifest](benchmarks/relay-20261230/manifest.json) lists each raw
+report, settings, SHA-256 digests, and the revisions of the relay and
+test tools. It includes the 1,000-exit pilot, the below-target runs and
+a startup failure before any connections. The fixture now reserves
+the listener ports during setup. To verify the files and replay the
+same acceptance rules run `python3 -IB scripts/test_relay_fleet.py`.
+
+### Five minutes at 40,000 offers per second
+
+The [eight-relay sample](benchmarks/relay-20261230/eight-durable.jsonl)
+kept all **20,000 exits** ready and delivered at least **39,737 verified
+POST responses in each of 300 consecutive seconds**. The middle five
+minutes contained 12,000,085 replies. Completion times can move a
+small number of replies between adjacent seconds. All 12,400,000
+scheduled calls succeeded with no disconnects or reconnects. The 230
+replies after the schedule are excluded from the measured rate. Latency
+from the scheduled offer was 1.98 ms at p50, 7.27 ms at p95, 21.82 ms
+at p99 and 57.29 ms maximum.
+
+Each process served 2,500 exits with four Tokio workers. To reproduce
+this run use the five-minute command above with `--host-relays 8`,
+`--relay-workers 4`, `--per-process 500`, `--calls 40000x256/256` and
+`--interleave-workers`. The population, request verification, caller
+count, clock and 10,000/s minimum stay the same.
+
+| Phase | Device sockets | Relay RSS per exit | Relay CPU per exit per second | Workload CPU |
+| --- | ---: | ---: | ---: | ---: |
+| Idle for 60 s | 20,000 | 29.22 KiB | 6.84 µs | 0.25 cores |
+| 40,000 offers/s | 40,000–40,091 | 58.99 KiB | 1,140 µs | 39.35 cores |
+
+Each answer used 573 µs of relay CPU, 243 µs of exit CPU and 121 µs of
+Redis CPU. The 79.91 µs inside Redis scripts are part of the Redis total.
+The sample includes maintenance and rotation. Each exit here received
+two requests per second on average. These per-exit costs depend on
+traffic and include an equal share of fixed process overhead.
+
+On this host, the Linux `/proc/stat` busy-time counter undercounted CPU
+during heavy loopback traffic. It reported 33.12 cores here while just
+the relays, exits and Redis consumed 37.28. The table uses the non-root
+cgroup v2 scheduler counter (`cpu.stat`, `usage_usec`), measured once
+over the outer interval. It covers all processes in the runner's group,
+including the generator. Three independent three-second samples during
+the load found 39.34–39.35 cores in that group and 39.36 in the sum of
+process CPU times. On a shared machine, the cgroup can also contain
+unrelated work. Isolate it before interpreting `cgroup_cores` as the
+cost of the workload. A missing or reset counter produces a null value.
+Earlier runs report only the machine counter and separate process costs.

@@ -25,6 +25,8 @@ On Linux, to count what Redis saves, and to give the disk a speed:
 
 Each step prints one line of JSON. docs/relay-capacity.md says what they mean.
 On macOS relay_peak_mib, relay_waited and stolen_cores are unavailable (null).
+cgroup_cores measures the runner's non-root Linux cgroup v2, including
+other processes in that group. It is null when unavailable or discontinuous.
 redis_script_us covers all EVAL and EVALSHA work during the sample, including
 maintenance. Unavailable or reset counters have null rates.
 """
@@ -68,6 +70,8 @@ def arguments():
     parser.add_argument("--steps", default="1", help="fractions of the fleet to measure at, like 0.25,0.5,1")
     parser.add_argument("--rate", type=int, default=100, help="exits started per second, all kinds together")
     parser.add_argument("--per-process", type=int, default=2500, help="exits in one process")
+    parser.add_argument("--interleave-workers", action="store_true",
+                        help="cycle across exit processes instead of calling each process's exits in a burst")
     parser.add_argument("--idle", type=int, default=20, help="seconds to measure without calls")
     parser.add_argument("--calls", default="", help="calls like 1000x256/256 as rate x up/down, comma separated")
     parser.add_argument("--call-seconds", type=int, default=20,
@@ -75,6 +79,10 @@ def arguments():
     parser.add_argument("--target-rps", type=int, help="require this many verified calls in each measured second")
     parser.add_argument("--trim-seconds", type=int, default=0,
                         help="with --target-rps, drop this many offered seconds from each end")
+    parser.add_argument("--park-cycles", type=int, default=0,
+                        help="repeat load and verify parked RSS on the same relay")
+    parser.add_argument("--park-seconds", type=int, default=120, help="idle park timer for --park-cycles")
+    parser.add_argument("--parked-limit-mib", type=int, default=900, help="maximum sampled parked RSS")
     parser.add_argument("--prime-rps", type=int, default=0,
                         help="before measuring, cycle through every exit to open lazy data carriers at this rate")
     parser.add_argument("--spread", choices=["both", "many", "few"],
@@ -116,6 +124,14 @@ def arguments():
     parser.add_argument("--out", type=Path, help="also write the lines here")
     parser.add_argument("--log", type=Path, help="keep what the programs print here")
     options = parser.parse_args()
+    if options.park_cycles:
+        if (options.park_cycles < 1 or not 1 <= options.park_seconds <= 86400 or options.parked_limit_mib < 1
+                or options.idle < 1 or options.host_relays != 1 or options.steps != "1"
+                or not options.target_rps or not options.ws or options.h2 or options.h3 or options.t3
+                or options.embedded or "idle_data_park_seconds" in options.settings):
+            parser.error("--park-cycles requires one standalone WebSocket fleet, --target-rps, "
+                         "positive durations and memory limit, and manages idle_data_park_seconds")
+        options.settings += f"\nidle_data_park_seconds = {options.park_seconds}"
     if options.private and options.t3:
         parser.error("--private cannot be used with T3 exits")
     if options.embedded and not options.private:
@@ -141,6 +157,8 @@ def arguments():
         parser.error("--trim-seconds needs --target-rps")
     if any(n is not None and n < 1 for n in (options.relay_workers, options.exit_workers)):
         parser.error("worker counts must be positive")
+    if options.interleave_workers and (not options.target_rps or "," in options.steps or options.per_process < 1):
+        parser.error("--interleave-workers needs one full capacity step and positive --per-process")
     if not 1 <= options.host_relays <= 32:
         parser.error("--host-relays must be between 1 and 32")
     if options.host_relays > 1:
@@ -204,6 +222,35 @@ def busy():
         return DARWIN["busy"]()
     user, nice, system, _, _, irq, softirq, steal = map(int, Path("/proc/stat").read_text().split()[1:9])
     return (user + nice + system + irq + softirq) / TICK, steal / TICK
+
+
+def cgroup_cpu(membership=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup")):
+    """Read the current non-root cgroup v2's scheduler CPU time in microseconds."""
+    try:
+        for line in membership.read_text().splitlines():
+            if not line.startswith("0::/"):
+                continue
+            relative = Path(line[4:])
+            if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+                return None
+            with (root / relative / "cpu.stat").open() as stats:
+                identity = os.fstat(stats.fileno())
+                for field in stats:
+                    name, _, value = field.partition(" ")
+                    if name == "usage_usec":
+                        usage = int(value)
+                        if usage >= 0:
+                            return identity.st_dev, identity.st_ino, usage
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def cgroup_cores(before, after, seconds):
+    # Never difference unrelated groups, a reset or a partial observation.
+    if before is None or after is None or before[:2] != after[:2] or after[2] < before[2]:
+        return None
+    return round((after[2] - before[2]) / (seconds * 1e6), 6)
 
 
 def listens(port):
@@ -423,6 +470,8 @@ def capacity(result, held, before, after, minimum, complete, rate, options):
     misses = []
     if result.get("host_relays", 1) != options.host_relays:
         misses.append("caller used the wrong number of relays")
+    if result.get("worker_span", 0) != (options.per_process if options.interleave_workers else 0):
+        misses.append("caller used the wrong destination order")
     if result.get("rate") != rate or result.get("asked") != requested:
         misses.append("offered load differs from requested schedule")
     if result.get("answered") != requested or sum(bins) + drain != requested or result.get("failures") != {}:
@@ -477,7 +526,10 @@ class Fleet:
         return child
 
     def program(self, *words, **more):
-        return [self.options.program, words[0], "--dir", self.directory, *words[1:]]
+        command = [self.options.program, words[0], "--dir", self.directory, *words[1:]]
+        if words[0] == "call" and self.options.interleave_workers:
+            command.extend(["--worker-span", self.options.per_process])
+        return command
 
     def run(self, *words):
         done = subprocess.run([str(it) for it in self.program(*words)], capture_output=True, text=True)
@@ -522,12 +574,19 @@ class Fleet:
         if not ssl.HAS_TLSv1_3:
             raise SystemExit("Redis requires TLS 1.3. Use Python linked with a TLS 1.3 capable library such as OpenSSL.")
         settings = self.options.settings + "\n"
-        if self.options.target_rps is not None:
-            if "metrics_bind" in settings:
-                raise SystemExit("--target-rps manages its own loopback metrics_bind")
-            with socket.create_server(("127.0.0.1", 0)) as listener:
+        # Hold the metrics port while the fixture chooses its own ports and
+        # connects to Redis. Release it only when the relay can take it over.
+        with contextlib.ExitStack() as reservations:
+            if self.options.target_rps is not None:
+                if "metrics_bind" in settings:
+                    raise SystemExit("--target-rps manages its own loopback metrics_bind")
+                listener = reservations.enter_context(socket.create_server(("127.0.0.1", 0)))
                 self.metrics_port = listener.getsockname()[1]
                 settings += f'metrics_bind = "127.0.0.1:{self.metrics_port}"\n'
+            self.provision(settings)
+        self.start_relay()
+
+    def provision(self, settings):
         self.run("prepare", "--step", "files", "--settings", settings,
                  "--device-host", self.options.device_host)
         if self.options.private:
@@ -564,7 +623,6 @@ class Fleet:
             config.write_text(text.replace(f"localhost:{near}/", f"localhost:{port}/"))
             self.far_command = [sys.executable, __file__, "--far-away", port, near, self.options.redis_ms / 1000]
             self.reach_redis()
-        self.start_relay()
 
     def reach_redis(self):
         """Start what stands between the relay and Redis, and wait until it listens."""
@@ -722,6 +780,7 @@ class Fleet:
             "at": time.monotonic(),
             "relay": {**usage(self.relay.pid), "waited": waited(self.relay.pid)},
             "computer": busy(),
+            "cgroup": cgroup_cpu() if sys.platform.startswith("linux") else None,
             "redis": usage(self.redis.pid),
             "counters": self.redis_counters(),
             "exits": {name: sum(one[name] for one in exits) for name in ("cpu", "mib", "files")},
@@ -753,6 +812,7 @@ class Fleet:
             "relay_waited": optional_rate("relay", "waited"),
             "computer_cores": round((after["computer"][0] - before["computer"][0]) / seconds, 2),
             "stolen_cores": optional_rate("computer", 1),
+            "cgroup_cores": cgroup_cores(before["cgroup"], after["cgroup"], seconds),
             "relay_files": after["relay"]["files"],
             "redis_cores": rate("redis"),
             **redis_rates(before["counters"], after["counters"], seconds),
@@ -770,6 +830,27 @@ class Fleet:
         after = self.counts()
         self.report("idle", seconds=self.options.idle, relay_samples=samples, exits=after, lost=after["losses"] - counted["losses"],
                     **self.compare(before, self.snapshot()))
+
+    def check_parked(self, cycle, baseline):
+        # Let the last call drain and the park handshake finish before sampling.
+        time.sleep(self.options.park_seconds + 30)
+        rss = []
+        with self.observe() as samples:
+            for _ in range(self.options.idle * 4):
+                rss.append(usage(self.relay.pid)["mib"])
+                time.sleep(0.25)
+        exits = self.counts()
+        expected = self.options.ws
+        passed = (self.relay.poll() is None and exits == baseline and exits["ready"] == expected
+                  and exits["connects"] == expected and not exits["losses"] and not exits["ended"]
+                  and samples["ready"] and samples["max_gap_seconds"] <= 1
+                  and samples["min_sessions"] == samples["max_sessions"] == expected
+                  and samples["min_sockets"] == samples["max_sockets"] == expected
+                  and 0 < min(rss) <= max(rss) <= self.options.parked_limit_mib)
+        self.report("parked", cycle=cycle, passed=passed, exits=exits, relay_samples=samples,
+                    max_rss_mib=max(rss), limit_mib=self.options.parked_limit_mib)
+        if not passed:
+            raise SystemExit("parked relay exceeded memory or lost fleet stability")
 
     def prime(self, held):
         """Start every lazy data carrier before the sustained measurement."""
@@ -789,6 +870,7 @@ class Fleet:
         # The sender is round-robin. Full success for at least one complete
         # sweep proves coverage even when the last few calls finish in drain.
         passed = (result.get("host_relays", 1) == self.options.host_relays
+                  and result.get("worker_span", 0) == (self.options.per_process if self.options.interleave_workers else 0)
                   and result["targets"] == clients and result["asked"] == result["answered"] == seconds * rate
                   and not result["failures"] and complete and minimum == clients
                   and before == after and not after["ended"])
@@ -1100,7 +1182,7 @@ def host_summary(summaries, expected):
 def host_usage(rows, seconds, host):
     """Combine process totals. Sample host CPU once and keep the separate process costs."""
     result = dict(sample_seconds=seconds, computer_cores=host["computer_cores"],
-                  stolen_cores=host["stolen_cores"], by_relay=rows)
+                  stolen_cores=host["stolen_cores"], cgroup_cores=host["cgroup_cores"], by_relay=rows)
     for field in ("relay_mib", "relay_footprint_mib", "exits_footprint_mib", "relay_files",
                   "redis_mib", "exits_mib", "redis_script_us"):
         values = [r[field] for r in rows]
@@ -1170,6 +1252,7 @@ class RelayHost(Fleet):
         # outermost difference, even when multiple relay processes are busy.
         first, last = before[0]["computer"], after[-1]["computer"]
         host = dict(computer_cores=round((last[0] - first[0]) / seconds, 2),
+                    cgroup_cores=cgroup_cores(before[0]["cgroup"], after[-1]["cgroup"], seconds),
                     stolen_cores=round((last[1] - first[1]) / seconds, 2) if last[1] is not None else None)
         return host_usage(rows, seconds, host)
 
@@ -1186,7 +1269,8 @@ def main():
     try:
         fleet = (RelayHost if options.host_relays > 1 else Fleet)(options, directory)
         fleet.report("start", files_each=files, cores=os.cpu_count(), private=options.private, embedded=options.embedded,
-                     loopback_ports=options.loopback_ports,
+                     loopback_ports=options.loopback_ports, per_process=options.per_process,
+                     interleave_workers=options.interleave_workers,
                      relay_workers=options.relay_workers, exit_workers=options.exit_workers,
                      inherited_workers=os.environ.get("TOKIO_WORKER_THREADS"),
                      **{kind: getattr(options, kind) for kind in KINDS})
@@ -1201,8 +1285,12 @@ def main():
             if options.target_rps is not None and not whole:
                 raise SystemExit("the entire requested fleet did not connect")
             fleet.idle()
-            fleet.prime(held)
-            fleet.call(held)
+            baseline = fleet.counts() if options.park_cycles else None
+            for cycle in range(1, (options.park_cycles or 1) + 1):
+                fleet.prime(held)
+                fleet.call(held)
+                if options.park_cycles:
+                    fleet.check_parked(cycle, baseline)
             if not whole:
                 break
         for what in filter(None, options.faults.split(",")):

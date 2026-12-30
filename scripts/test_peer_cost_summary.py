@@ -65,6 +65,25 @@ class PeerCostTests(unittest.TestCase):
         stat = "42 (echo (test)) S " + " ".join(map(str, range(4, 25)))
         self.assertEqual(sampler["linux_counters"](stat, 100, 4096), (96, 0.29, None, None, None))
 
+    def test_minimum_operations_keeps_paired_controls_and_alternating_order(self):
+        from unittest.mock import Mock, call, patch
+        main = runpy.run_path(str(Path(__file__).with_name("peer-connection-cost.py")))["main"]
+        recorder = Mock()
+        with patch.dict(main.__globals__, measure=recorder):
+            main(["old", "new", "--repeats", "2", "--idle", "3", "--minimum-operations", "50000"])
+            self.assertEqual(recorder.call_args_list, [
+                call(binary, links, rounds, 3)
+                for binary in ("old", "new", "new", "old")
+                for links, rounds in [(1, 50000), (128, 500)]
+            ])
+            recorder.reset_mock()
+            main(["old", "--repeats", "1", "--links", "3"])
+            self.assertEqual(recorder.call_args_list, [call("old", 1, 10000, 12), call("old", 3, 3334, 12)])
+            for args in (["0"], ["1", "--three-way"], ["1", "--capacity", "peer"]):
+                with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    main(["old", "--minimum-operations", *args])
+                self.assertEqual(error.exception.code, 2)
+
     def test_reject_truncated_or_repeated_order(self):
         for rows in [[], self.rows[:-1], self.rows * 2]:
             with self.assertRaises(ValueError):
@@ -76,6 +95,49 @@ class PeerCostTests(unittest.TestCase):
                          dict(operations_per_second=float("nan"))]:
             with self.assertRaises(ValueError):
                 compare(self.rows[:-1] + [dict(self.rows[-1], **override)])
+
+
+events = runpy.run_path(str(Path(__file__).with_name('peer_event_cost.py')))
+
+
+class PeerEventCostTests(unittest.TestCase):
+    def test_compiled_feature_and_unique_binary_required(self):
+        def artifact(target, features, binary=None):
+            return dict(reason="compiler-artifact", package_id=target, target=dict(name=target),
+                        executable=binary, features=features)
+        peer = artifact("peer_stalls", [], "test")
+        base = artifact("quinn_proto", ["aws-lc-rs"])
+        compact = artifact("quinn_proto", ["compact-quic-events", "aws-lc-rs"])
+        build = events["build_info"]
+        self.assertEqual(build([peer, base], False), build([compact, peer], True))
+        different = artifact("quinn_proto", ["compact-quic-events", "extra", "aws-lc-rs"])
+        self.assertNotEqual(build([peer, base], False), build([different, peer], True))
+        for invalid in ([base, peer], [peer], [compact], [compact, peer, peer], [compact, base, peer]):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                build(invalid, True)
+
+    def test_no_credit_for_late_replies_or_missing_seconds(self):
+        stats = ("peer issued=719999 unsent=1 errors=0 answered_after_window=3 unique_links=20000 "
+                 "rps=11999.93 slowest_second=11996 scheduled_to_response_us p50=20 p95=30 p99=50 max=91\n"
+                 "peer completed_per_second=")
+        row = dict(links=20000, seconds=60, operations=719996, passed=True)
+        counts = [11996] + [12000] * 59
+        check = events["append_counts"]
+        good = stats + str(counts)
+        check(row, good)
+        self.assertEqual((row["minimum_rps"], row["latency_us"]["p99"]), (11996, 50))
+        self.assertEqual(row["answered_after_window"], 3)
+        for invalid in [good.replace("unsent=1", "unsent=0"), stats + str(counts[:-1]),
+                        good.replace("window=3", "window=0"), good.replace("links=20000", "links=19999"),
+                        good.replace("11996", "11997", 1), good + "\n" + good]:
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                check(row, invalid)
+        below = stats.replace("11996", "9999") + str([9999, 13997] + counts[2:])
+        with self.assertRaises(ValueError):
+            check(row, below)
+        row["passed"] = False
+        check(row, below)
+        self.assertEqual(row["minimum_rps"], 9999)
 
 
 if __name__ == "__main__":

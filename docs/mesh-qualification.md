@@ -436,10 +436,10 @@ directory. Both processes authenticate the certificate chain and the other
 endpoint's SPKI pin. The matrix uses a 96 KiB deterministic echo in both
 directions, baseline-to-baseline and candidate-to-candidate controls, and
 separate chunk and stream-timeout limits, with each sender chunk bound at or
-below its peer's receive bound. The baseline enables HTTP/3, `http2-plain` and
-`http1`; the candidate enables HTTP/3, `http2-plain` and `http2`. The matrix
-exercises `http2-plain` and `http3` in both mixed-build directions, and verifies
-same-build controls over `http3`, baseline `http1`, and candidate `http2`. A candidate-only carrier request to the
+below its peer's receive bound. Both peers enable HTTP/3, `http2-plain` and
+`http1-plain`. The baseline also enables `http1`, and the candidate also enables
+`http2`. The matrix exercises all three common carriers in both directions
+and checks the two one-sided carriers against their own versions. A candidate-only carrier request to the
 baseline server is made with one selected carrier and no fallback. That request
 targets a counted mutation; the before/after handler count must stay unchanged.
 Positive same-version mutation controls must each return and retain a count of
@@ -472,6 +472,9 @@ uncovered and must be reported as such:
 
 ### Local mixed-build result
 
+The original run used local fixture commits. For publicly reachable pins,
+see the [published matrix](#published-mixed-version-matrix).
+
 On macOS arm64 with Rust 1.100.1, independently compiled
 `peer-compat-fixture` builds passed all 25 checks for seed 741. Both mixed
 directions passed byte-exact 96 KiB echoes over HTTP/3, HTTP/2 with inner
@@ -485,17 +488,146 @@ was refused before the baseline mutation counter advanced.
 | Candidate | `4b326b256731e73c4c98dbc843ade717e239d3f0` | `ad8b5cb48df2c907015f4df9454484a9dd5318ddabfdae9896e99b53af93eff4` |
 
 The baseline applies the fixture-only overlay to production revision
-`0bfff278`; the candidate uses the rebased carrier stack at `06102ea5`.
+`1b1c6975b`; the candidate uses the rebased carrier stack at `06102ea5`.
 Both compiled the same fixture source. The planned replacement and rollback
 drained a held read and a held mutation. The original process recorded one
 mutation. Both successors reported zero. All eight process launches were
 reaped, both loopback protocols released their ports, and the fixture
 directory was removed.
 
-The Python supervisor is reusable independently of the relay. This pair
-exercises application `tunnel-transport` pinned to Rust 1.100.1. A Rust 1.95
-standalone peer fixture and the deployed ownership scenarios remain separate
-qualification targets.
+This pair exercises the application `tunnel-transport` adapter pinned to Rust
+1.100.1. It does not qualify the shared adapter directly. Use the profile below
+for that boundary; the deployed ownership scenarios remain a separate gate.
+
+### Shared HTTP/3 adapter mixed-version witness
+
+`mesh-compat-qualify.py --adapter mesh-transport-http3` runs the same
+process-supervised matrix against `mesh-transport::http3::PeerClient` and
+`ServerConnection`. The fixture is an example in the `mesh-transport` package,
+so its two executables can be built independently at different source
+revisions with Rust 1.95.0. It uses the same generated mTLS CA and peer leaves,
+checks the authenticated leaf against the expected certificate, binds only
+loopback UDP for HTTP/3, and holds a TCP socket on the same port for the
+supervisor's port-reuse check.
+
+Build once in each pinned source tree and retain both executables. Use one
+target directory per worktree; do not copy target contents between pins:
+
+```sh
+MESH_COMPAT_BUILD_REVISION="$(git rev-parse HEAD)" \
+MESH_COMPAT_BUILD_TOOLCHAIN="$(rustc +1.95.0 --version)" \
+cargo +1.95.0 build --locked \
+  --manifest-path crates/mesh-transport/Cargo.toml \
+  --no-default-features --features http3,peer-compat-fixture \
+  --example peer_compat_fixture --target-dir target/mesh-compat
+```
+
+Run that command in the baseline and candidate source trees, with each
+`MESH_COMPAT_BUILD_REVISION` set to the exact checked-out source revision.
+Compute each executable SHA-256 and keep the files in place:
+
+```sh
+shasum -a 256 /absolute/path/baseline/target/mesh-compat/debug/examples/peer_compat_fixture
+shasum -a 256 /absolute/path/candidate/target/mesh-compat/debug/examples/peer_compat_fixture
+python3 -I -B scripts/mesh-compat-qualify.py \
+  --adapter mesh-transport-http3 \
+  --baseline-bin /absolute/path/baseline/target/mesh-compat/debug/examples/peer_compat_fixture \
+  --baseline-revision BASELINE_COMMIT --baseline-sha256 BASELINE_BINARY_SHA256 \
+  --candidate-bin /absolute/path/candidate/target/mesh-compat/debug/examples/peer_compat_fixture \
+  --candidate-revision CANDIDATE_COMMIT --candidate-sha256 CANDIDATE_BINARY_SHA256 \
+  --seed 741 --output /tmp/mesh-shared-http3-compatibility.jsonl
+```
+
+The baseline must be at or after `69665599` (`Add standalone HTTP/3 server
+admission`), which introduced the `ServerConnection` and `PendingRequest`
+surface used by the fixture. It must be an older, distinct production source
+revision than the candidate. If the chosen baseline predates this fixture
+example, apply only the fixture example, its `peer-compat-fixture` feature,
+optional `serde_json` dependency and corresponding lockfile entry from the
+qualification change. Do not copy `mesh-transport/src` from the candidate into
+the baseline. The candidate source revision must include this qualification
+fixture and be `4b56bab5` or newer.
+
+The profile verifies an exact 96 KiB echo in both mixed directions, same-build
+H3 controls for both pins, different configured chunk and timeout limits, a
+planned drain with one admitted read and one admitted mutation, replacement
+and rollback on the reused port, and zero duplicate mutation dispatch. It also
+records an unsupported HTTP/2 request rejected by the fixture capability
+preflight before a network attempt; this profile does not claim an HTTP/2 wire
+refusal. The original `tunnel-transport` profile continues to exercise all
+five carriers and its real one-sided carrier refusal. These profiles share one
+supervisor and report schema; the H3-only profile deliberately omits HTTP/1
+and HTTP/2 pairs because the shared adapter does not expose those carriers.
+
+### Published mixed-version matrix
+
+Both profiles used candidate `0f23247365803eb471ab6fe77a0d2f0c3d89ea41`
+on macOS arm64. Each row in the linked gzip JSONL contains the two executable
+digests, enabled features, carrier lists, limits, per-call results, omitted
+combinations and teardown checks. These are local authenticated loopback runs.
+
+| Profile and raw reports | Production baseline | Rust | Seeds | Passing checks |
+| --- | --- | --- | --- | --- |
+| [Relay](evidence/mesh/peer-wire-compatibility.jsonl.gz) | `1b1c6975bbc033f16440bd6552bf8f170c7e2607` | 1.100.1 | 741–745 | 125 of 125 |
+| [Shared HTTP/3](evidence/mesh/shared-http3-peer-wire-compatibility.jsonl.gz) | `69665599f4ac2143f94db360dd47e291f06f0833` | 1.95.0 | 741–743 | 51 of 51 |
+
+Each run admitted the held read and mutation before drain, reused the same
+port for replacement and rollback, and reaped all eight server processes.
+The original peer counted one mutation and both successors counted zero.
+The relay tested refusal on the wire. The standalone HTTP/3 example rejected
+HTTP/2 before dispatch. The relay reports also passed the integration gate's
+25-case compatibility validator. The separate HTTP/3 reports carry their own
+scenario name and do not count as relay results.
+
+Three fixture errors surfaced during qualification. The HTTP/2 server now
+consumes the empty request's FIN before dispatch. The shared HTTP/3 example
+bounds responses by the smaller of the sender and receiver chunk limits,
+and lets the peer finish reading before closing QUIC. The receive limit
+travels in a fixture-only header. This exercise does not add a deployed
+negotiation protocol or certify a live cluster upgrade.
+
+To reproduce a baseline, set `package` to `tunnel-transport` or
+`mesh-transport` and `baseline` to the corresponding full commit above.
+From this repository with the evidence files present, prepare an empty
+scratch tree and apply only the example declarations and dependencies.
+
+```sh
+candidate=0f23247365803eb471ab6fe77a0d2f0c3d89ea41
+scratch=$(mktemp -d)
+git archive "$baseline" | tar -xf - -C "$scratch"
+patch="$PWD/docs/evidence/mesh/$package-fixture.patch"
+(cd "$scratch" && git apply --whitespace=error "$patch")
+git archive "$candidate" "crates/$package/examples/peer_compat_fixture.rs" |
+  tar -xf - -C "$scratch"
+```
+
+Both [relay](evidence/mesh/tunnel-transport-fixture.patch) and
+[shared](evidence/mesh/mesh-transport-fixture.patch) patches reproduce the
+measured manifest and lockfile byte for byte. Leave the baseline's production
+source intact. Use the build and run commands above for each profile, setting
+the baseline revision explicitly in the archive. Use the same example from
+the candidate and compute the hashes of the two new executables locally.
+Reject any identical revisions or hashes. Remove the scratch tree after
+the peer processes exit.
+
+### Directional peer partitions (#359)
+
+On the same candidate, the 48 `peer_carriers` tests passed. Three serial
+repeats of the two directional tests measured QUIC recovery in 25.56–73.70 ms
+and replacement identity recovery in 17.88–117.80 ms. The request-side probe
+waited for a real dropped datagram and checked exact retransmitted bytes.
+On a lost reply after dispatch, the caller received an unknown outcome and
+the counted mutation did not repeat on the available fallback. A healthy
+third peer remained usable. The retired identity failed on the reused ports.
+
+In one repeat the two directions forwarded 138 and 110 datagrams and dropped
+1 and 20 respectively. TCP held 50 request bytes and 32 reply bytes, then
+forwarded them on healing without dropping bytes. Both paths reported no
+remaining buffers or workers. The fixture distinguishes held bytes from
+discarded datagrams and counts partition drops separately from profile loss
+and teardown. The 12 automated stall tests and two delay tests passed.
+Four opt-in stall probes were excluded. Proving that a stale owner stays
+fenced after healing still requires a Redis-backed multi-relay run.
 
 ## Cache cancellation qualification (#360)
 

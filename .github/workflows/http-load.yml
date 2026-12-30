@@ -23,6 +23,10 @@ on:
           - sockets
           - replay
         default: all
+      compare_peer_events:
+        description: In peer-fleet, run four alternating comparisons of the default and compact Quinn queues
+        type: boolean
+        default: false
       generator_workers:
         description: HTTP/2 generator threads for the capacity suite, sharing one concurrency limit
         type: choice
@@ -86,11 +90,16 @@ jobs:
         env:
           TOKIO_WORKER_THREADS: '4'
           PEER_RPS: '12000'
+          COMPARE_PEER_EVENTS: ${{ inputs.compare_peer_events }}
         run: |
           set -euo pipefail
           export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           ulimit -Sn "$(ulimit -Hn)"
           mkdir -p "$RUNNER_TEMP/http-load"
+          if [[ "$COMPARE_PEER_EVENTS" == true ]]; then
+            python3 -IB scripts/peer_event_cost.py | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+            exit 0
+          fi
           cargo test --release --locked -p tunnel-transport --test peer_stalls --no-run \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/peer-build.jsonl"
           binary=$(python3 -I -c 'import json,sys

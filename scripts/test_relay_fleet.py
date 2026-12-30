@@ -1,11 +1,13 @@
 """Portable counters and strict whole-fleet throughput accounting."""
 
 import contextlib
+import errno
 import io
 import json
 import os
 from pathlib import Path
 import runpy
+import socket
 import ssl
 import sys
 import tempfile
@@ -48,6 +50,16 @@ class Capacity(unittest.TestCase):
         self.assertEqual(result["minimum_rps"], 10000)
         self.assertEqual(result["verified"], 745002)
         self.assertEqual(result["verified_rps"], 745002 / 60)
+
+    def test_interleaving_requires_the_caller_to_confirm_the_worker_size(self):
+        self.options.interleave_workers = True
+        self.assertFalse(self.check_capacity()["passed"])
+        self.result["worker_span"] = self.options.per_process - 1
+        self.assertFalse(self.check_capacity()["passed"])
+        self.result["worker_span"] = self.options.per_process
+        self.assertTrue(self.check_capacity()["passed"])
+        self.options.interleave_workers = False
+        self.assertFalse(self.check_capacity()["passed"])
 
     def test_drain_and_faster_seconds_cannot_cover_a_miss(self):
         self.result["completed_per_second"][15] = 0
@@ -101,13 +113,104 @@ class Capacity(unittest.TestCase):
         with self.assertRaises(ValueError):
             script["host_summary"]([], 10000)
 
+    def test_cpu_time_is_for_one_continuous_non_root_cgroup(self):
+        sample, cores = script["cgroup_cpu"], script["cgroup_cores"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            membership = root / "current"
+            self.assertIsNone(sample(membership, root))
+            (root / "cpu.stat").write_text("usage_usec 1234\n")
+            for invalid in ["0::/", "1:cpu:/", "0::/child/..", "0:://"]:
+                membership.write_text(invalid)
+                self.assertIsNone(sample(membership, root))
+            membership.write_text("2:cpu:/other\n0::/child\n")
+            (root / "child").mkdir()
+            stats = root / "child" / "cpu.stat"
+            for invalid in ["user_usec 10", "usage_usec bad", "usage_usec -3"]:
+                stats.write_text(invalid)
+                self.assertIsNone(sample(membership, root))
+            stats.write_text("user_usec 100\nusage_usec 1000000\n")
+            first = sample(membership, root)
+            stats.write_text("usage_usec 4500000\n")
+            last = sample(membership, root)
+            self.assertEqual(cores(first, last, 2), 1.75)
+            self.assertEqual(cores(first, first, 2), 0)
+            for a, b in [(None, last), (first, None), (last, first), (first, (0, 0, last[2]))]:
+                self.assertIsNone(cores(a, b, 2))
+
+    def test_recorded_host_windows_reconcile_with_live_acceptance(self):
+        from hashlib import sha256
+        from types import SimpleNamespace
+
+        directory = Path(__file__).resolve().parents[1] / "docs/benchmarks/relay-20261230"
+        manifest = json.loads((directory / "manifest.json").read_text())
+        outcomes = {}
+        for trial in manifest["trials"]:
+            filename, config = trial["file"], trial["parameters"]
+            with self.subTest(filename=filename):
+                self.assertEqual(Path(filename).name, filename)
+                self.assertNotIn(filename, outcomes)
+                raw = (directory / filename).read_bytes()
+                self.assertEqual(sha256(raw).hexdigest(), trial["sha256"])
+                rows = [json.loads(line) for line in raw.splitlines()]
+                phases = {row["step"]: row for row in rows}
+                self.assertEqual(len(rows), len(phases))
+                start, prime, calls = (phases[key] for key in ("start", "primed", "calls"))
+                clients, relays = config["links"], config["relays"]
+                self.assertEqual((start["ws"], start.get("host_relays", 1)), (clients, relays))
+                self.assertEqual((start["relay_workers"], start["exit_workers"]),
+                                 (config["relay_threads"], config["exit_threads"]))
+                self.assertTrue(start["private"] and start["embedded"] and prime["passed"])
+                # Priming rounds up to a whole second, even in the 1,000-exit pilot.
+                rate = config["prime"]
+                self.assertEqual(prime["targets"], clients)
+                self.assertEqual(prime["asked"], (clients + rate - 1) // rate * rate)
+                self.assertEqual(prime["answered"], prime["asked"])
+                self.assertEqual(prime["failures"], {})
+                self.assertEqual(config["calls"], f'{calls["rate"]}x{calls["up"]}/{calls["down"]}')
+                options = SimpleNamespace(call_seconds=config["seconds"], trim_seconds=config["trim"],
+                                          target_rps=config["minimum"], host_relays=relays,
+                                          per_process=config["group"], interleave_workers=config["interleave"])
+                for phase in (phases["idle"], calls):
+                    self.assertEqual(phase["lost"], 0)
+                    self.assertEqual(phase["exits"]["connects"], clients)
+                    metrics = phase["relay_samples"]
+                    parts = metrics.get("by_relay", [metrics])
+                    self.assertEqual(len(parts), relays)
+                    for part in parts:
+                        self.assertTrue(part["ready"])
+                        self.assertLessEqual(part["max_gap_seconds"], 1)
+                        self.assertEqual(part["max_sessions"], clients // relays)
+                        self.assertEqual(part["min_sessions"], clients // relays)
+                    for process in ("relay", "exits", "redis"):
+                        field = process + "_cores"
+                        total = sum(r[field] * r["sample_seconds"] for r in phase.get("by_relay", [phase]))
+                        self.assertAlmostEqual(total / phase["sample_seconds"], phase[field], delta=1e-6)
+                        if phase is calls:
+                            self.assertAlmostEqual(phase[field] * phase["sample_seconds"] * 1e6 / phase["answered"],
+                                                   phase[process + "_cpu_us_per_answer"], delta=0.001)
+                if filename in ("four-w2-long.jsonl", "eight-durable.jsonl"):
+                    self.assertEqual((clients, options.target_rps), (20000, 10000))
+                    self.assertEqual(options.call_seconds - 2 * options.trim_seconds, 300)
+                if trial["harness"] == "cgroup":
+                    self.assertGreater(calls["cgroup_cores"], 0)
+                verdict = script["capacity"](calls, {"ws": clients}, prime["exits"], calls["exits"],
+                                             calls["worker_min_ready"], calls["worker_samples_complete"],
+                                             calls["rate"], options)
+                self.assertEqual(verdict, calls["capacity"])
+                outcomes[filename] = verdict["passed"]
+        self.assertTrue(outcomes["four-w2-long.jsonl"])
+        self.assertTrue(outcomes["eight-durable.jsonl"])
+        self.assertFalse(outcomes["single-eight.jsonl"])
+
     def test_host_cpu_covers_one_interval_and_incomplete_totals_are_unknown(self):
         row = dict(sample_seconds=10, relay_mib=80, relay_footprint_mib=None, exits_footprint_mib=None,
                    relay_files=31, redis_mib=10, exits_mib=20, redis_script_us=888,
                    relay_cores=3, redis_cores=0.25, exits_cores=1, computer_cores=16)
         other = dict(row, sample_seconds=8, relay_cores=2, redis_script_us=None)
-        result = script["host_usage"]([row, other], 12, dict(computer_cores=16, stolen_cores=None))
+        result = script["host_usage"]([row, other], 12, dict(computer_cores=16, stolen_cores=None, cgroup_cores=9.5))
         self.assertEqual(result["computer_cores"], 16)
+        self.assertEqual(result["cgroup_cores"], 9.5)
         self.assertEqual(result["relay_files"], 62)
         self.assertEqual(result["relay_mib"], 160)
         self.assertEqual(result["relay_cores"], round((30 + 16) / 12, 6))
@@ -132,6 +235,31 @@ class Capacity(unittest.TestCase):
             fleet.run.return_value = json.dumps(dict(replies, answered=19999))
             with self.assertRaisesRegex(SystemExit, "failed to prime"):
                 fleet.prime(self.held)
+
+    def test_park_cycles_enforce_rss_sockets_and_lifetime(self):
+        opts = options("--ws", "20000", "--target-rps", "1000", "--calls", "1250x256/256",
+                       "--park-cycles", "3", "--idle", "1")
+        self.assertIn("idle_data_park_seconds = 120", opts.settings)
+        with tempfile.TemporaryDirectory() as directory, patch.object(time, "sleep"):
+            fleet = Fleet(opts, Path(directory))
+            fleet.relay = Mock()
+            fleet.relay.poll.return_value = None
+            fleet.report = Mock()
+            valid = dict(self.metrics, min_sockets=20000, max_sockets=20000)
+            for peak, sockets, connects, passed in [
+                    (900, 20000, 20000, True), (900.01, 20000, 20000, False),
+                    (880, 20001, 20000, False), (880, 20000, 20001, False)]:
+                with self.subTest(peak=peak, sockets=sockets, connects=connects):
+                    fleet.observe = lambda: contextlib.nullcontext(dict(valid, max_sockets=sockets))
+                    fleet.counts = Mock(return_value=dict(self.exits, connects=connects))
+                    usage = Mock(side_effect=[{"mib": value} for value in (800, peak, 800, 800)])
+                    with patch.dict(Fleet.check_parked.__globals__, usage=usage):
+                        if passed:
+                            fleet.check_parked(1, self.exits)
+                        else:
+                            with self.assertRaisesRegex(SystemExit, "parked relay"):
+                                fleet.check_parked(1, self.exits)
+                    self.assertEqual(fleet.report.call_args.kwargs["passed"], passed)
 
     def test_report_diagnostics_before_a_failed_gate_exits(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -305,6 +433,16 @@ class Runner(unittest.TestCase):
             fleet.grow.assert_called_once_with(dict(ws=5000), dict(ws=0))
             fleet.stop.assert_called_once_with()
 
+    def test_interleaving_applies_only_to_calls_in_a_single_fleet_step(self):
+        args = ("--ws", "50", "--target-rps", "100", "--calls", "150x8/8", "--interleave-workers")
+        for more in (("--steps", "0.5,1"), ("--per-process", "0")):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(*args, *more)
+        fleet = Fleet(options(*args, "--per-process", "17"), self.path)
+        self.assertEqual(fleet.program("call")[-2:], ["--worker-span", 17])
+        self.assertNotIn("--worker-span", fleet.program("exits"))
+        self.assertNotIn("--worker-span", fleet.program("prepare"))
+
     def test_reject_incompatible_options(self):
         for args in (("--relay-workers", "0"), ("--exit-workers", "-1"), ("--private", "--t3", "1"), ("--embedded",), ("--loopback-ports", "--ws", "1"),
                      ("--loopback-ports", "--private", "--ws", "1", "--h2", "1"),
@@ -313,6 +451,24 @@ class Runner(unittest.TestCase):
                      ("--target-rps", "1", "--calls", "100x8/8", "--ws", "1", "--spread", "few")):
             with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 options(*args)
+
+    def test_metrics_port_is_held_during_provisioning_and_released_for_startup(self):
+        opts = options("--private", "--embedded", "--ws", "2", "--calls", "100x8/8", "--target-rps", "1")
+        fleet = Fleet(opts, self.path)
+
+        def provision(settings):
+            self.assertIn(f'metrics_bind = "127.0.0.1:{fleet.metrics_port}"', settings)
+            with self.assertRaises(OSError) as busy:
+                socket.create_server(("127.0.0.1", fleet.metrics_port)).close()
+            self.assertEqual(busy.exception.errno, errno.EADDRINUSE)
+
+        def start():
+            with socket.create_server(("127.0.0.1", fleet.metrics_port)):
+                pass
+
+        with patch.object(ssl, "HAS_TLSv1_3", True), patch.object(fleet, "provision", provision), \
+                patch.object(fleet, "start_relay", start):
+            fleet.prepare()
 
     def test_private_configuration_and_embedded_workers(self):
         opts = options("--private", "--embedded", "--loopback-ports", "--ws", "2", "--per-process", "1",

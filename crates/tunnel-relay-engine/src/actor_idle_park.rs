@@ -109,7 +109,6 @@ pub(super) struct SessionPark {
     pub(super) phase: ParkPhase,
     pub(super) idle_since: Option<Instant>,
     pub(super) park_message_id: String,
-    pub(super) wake_message_id: String,
     pub(super) wake_deadline: Option<Instant>,
     pub(super) held: VecDeque<HeldKind>,
 }
@@ -510,7 +509,7 @@ impl RelayActor {
                 &ticket,
                 handshake_ms,
             );
-            session.idle_park.wake_message_id = wake.message_id().to_owned();
+            let wake_message_id = wake.message_id().to_owned();
             session.idle_park.wake_deadline =
                 Some(Instant::now() + Duration::from_millis(handshake_ms));
             let encoded = match crate::wire::encode_control_message(&wake) {
@@ -534,7 +533,7 @@ impl RelayActor {
                 session.key.session_id.clone(),
                 session.key.epoch,
                 session.owner.clone(),
-                session.idle_park.wake_message_id.clone(),
+                wake_message_id,
             )
         };
         let (
@@ -605,6 +604,13 @@ impl RelayActor {
         {
             let _ = session.idle_park.transition(ParkEvent::Parked);
             session.active_carrier = None;
+            session.idle_park.park_message_id = String::new();
+            // Return spare request storage only at the cold boundary. Never
+            // discard late-frame fences, credits or opens held during parking.
+            session.streams.shrink_to_fit();
+            session.pending.shrink_to_fit();
+            session.unary_tombstones.shrink_to_fit();
+            session.http_credit_waiting.shrink_to_fit();
             Self::drop_parked_rotation(session);
             !session.idle_park.held.is_empty()
         } else {
@@ -696,6 +702,30 @@ mod tests {
         fleet_maintenance_tests::{identity, key},
         stream_identity_tests::{admitted_control_actor, enable_active_rotation},
     };
+
+    #[test]
+    fn completed_park_releases_spare_storage_and_preserves_stream_fences() {
+        let active = key(0);
+        let (mut actor, _control) = admitted_control_actor(identity(&active, 0), active.clone());
+        let session = actor.session_mut(&active).unwrap();
+        session.idle_park = SessionPark::selected(true);
+        session.idle_park.transition(ParkEvent::BeginPark).unwrap();
+        session.idle_park.park_message_id = "park-request".into();
+        session.streams.reserve(16);
+        session.pending.reserve(16);
+        session.unary_tombstones.reserve(16);
+        session.http_credit_waiting.reserve(16);
+        session.forgotten_stream_through = 17;
+        actor.complete_idle_park(&active);
+        let session = actor.session_for(&active).unwrap();
+        assert_eq!(session.idle_park.phase, ParkPhase::Parked);
+        assert_eq!(session.idle_park.park_message_id.capacity(), 0);
+        assert_eq!(session.streams.capacity(), 0);
+        assert_eq!(session.pending.capacity(), 0);
+        assert_eq!(session.unary_tombstones.capacity(), 0);
+        assert_eq!(session.http_credit_waiting.capacity(), 0);
+        assert_eq!(session.forgotten_stream_through, 17);
+    }
 
     #[test]
     fn idle_park_sweep_restarts_busy_window_and_parks_only_once() {

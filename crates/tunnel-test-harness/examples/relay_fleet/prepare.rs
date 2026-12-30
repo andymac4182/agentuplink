@@ -4,6 +4,7 @@
 //! fixture without a public listener uses `--step private-catalog` instead.
 
 use std::io::{BufWriter, Write};
+use std::net::{TcpListener, UdpSocket};
 use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -108,10 +109,20 @@ fn server(names: &[&str]) -> Result<[String; 3], Failure> {
     Ok([ca.pem(), leaf.pem(), key.serialize_pem()])
 }
 
-fn free_port() -> Result<u16, Failure> {
-    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port())
+// The device listener also serves MASQUE over UDP. Keep a TCP candidate
+// with a busy UDP port out of the kernel's pool until a retry succeeds.
+fn device_sockets() -> std::io::Result<(TcpListener, UdpSocket)> {
+    let mut busy = Vec::new();
+    loop {
+        let tcp = TcpListener::bind("127.0.0.1:0")?;
+        match UdpSocket::bind(tcp.local_addr()?) {
+            Ok(udp) => return Ok((tcp, udp)),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && busy.len() < 16 => {
+                busy.push(tcp);
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn files(arguments: &Arguments) -> Result<(), Failure> {
@@ -126,8 +137,15 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
     write("public-key.pem", &key)?;
 
     let suffix = Uuid::new_v4().simple().to_string();
+    // Ask the OS for distinct ports. Dropping each socket immediately lets
+    // a subsequent bind to port zero return the same number in this file.
+    let redis = TcpListener::bind("127.0.0.1:0")?;
+    let consumer = TcpListener::bind("127.0.0.1:0")?;
+    let (device, _udp) = device_sockets()?;
+    let public = TcpListener::bind("127.0.0.1:0")?;
+    let origin = TcpListener::bind("127.0.0.1:0")?;
     let plan = Plan {
-        redis_port: free_port()?,
+        redis_port: redis.local_addr()?.port(),
         namespace: format!("test-http-fleet-{suffix}"),
         incarnation: format!("fleet-{suffix}"),
     };
@@ -150,10 +168,10 @@ fn files(arguments: &Arguments) -> Result<(), Failure> {
         },
     )?;
     let fleet = Fleet {
-        consumer_port: free_port()?,
-        device_port: free_port()?,
-        public_port: free_port()?,
-        origin_port: free_port()?,
+        consumer_port: consumer.local_addr()?.port(),
+        device_port: device.local_addr()?.port(),
+        public_port: public.local_addr()?.port(),
+        origin_port: origin.local_addr()?.port(),
         token,
     };
     write("fleet.json", &serde_json::to_string(&fleet)?)?;
@@ -565,6 +583,14 @@ mod private_tests {
     use super::*;
 
     #[test]
+    fn device_reserves_the_same_port_for_tcp_and_udp() -> Result<(), Failure> {
+        let (tcp, udp) = device_sockets()?;
+        assert_eq!(tcp.local_addr()?, udp.local_addr()?);
+        assert!(tcp.local_addr()?.ip().is_loopback());
+        Ok(())
+    }
+
+    #[test]
     fn workers_read_only_the_requested_manifest_slice() -> Result<(), Failure> {
         let temp = tempfile::tempdir()?;
         let arguments = Arguments {
@@ -606,6 +632,16 @@ mod private_tests {
         };
         files(&arguments)?;
         let plan: Plan = serde_json::from_slice(&std::fs::read(temp.path().join("plan.json"))?)?;
+        let fleet = arguments.fleet()?;
+        let ports = [
+            plan.redis_port,
+            fleet.consumer_port,
+            fleet.device_port,
+            fleet.public_port,
+            fleet.origin_port,
+        ];
+        assert!(!ports.contains(&0));
+        assert_eq!(BTreeSet::from(ports).len(), ports.len());
         let path = temp.path().join("relay.toml");
         assert_eq!(
             check_private(&arguments, &plan).unwrap_err().to_string(),

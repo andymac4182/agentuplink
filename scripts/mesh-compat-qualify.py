@@ -23,7 +23,8 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIXTURE_PROTOCOL = 1
-SCENARIO = "peer-wire-compatibility"
+TUNNEL_ADAPTER = "tunnel-transport"
+SHARED_H3_ADAPTER = "mesh-transport-http3"
 COMMON_CARRIER = "http2-plain"
 OTHER_COMMON_CARRIERS = ("http3", "http1-plain")
 BASELINE_ONLY_CARRIER = "http1"
@@ -59,7 +60,12 @@ def parse_json_lines(output, *, event=None):
     return records
 
 
-def describe_binary(path, expected_sha256, expected_revision):
+def describe_binary(
+    path,
+    expected_sha256,
+    expected_revision,
+    expected_adapter=TUNNEL_ADAPTER,
+):
     binary = pathlib.Path(path).resolve()
     if not binary.is_file():
         raise QualificationError(f"fixture executable is unavailable: {binary}")
@@ -98,12 +104,31 @@ def describe_binary(path, expected_sha256, expected_revision):
         raise QualificationError(f"{binary.name} does not report its build toolchain")
     if not isinstance(description.get("features"), list):
         raise QualificationError(f"{binary.name} does not report its build features")
+    # The first fixture protocol predates the explicit adapter field. Keep
+    # those immutable application fixture artifacts readable as the original
+    # tunnel-transport profile.
+    adapter = description.get("adapter", TUNNEL_ADAPTER)
+    if adapter != expected_adapter:
+        raise QualificationError(
+            f"{binary.name} reports adapter {adapter!r}; expected {expected_adapter!r}"
+        )
+    expected_carriers = sorted(matrix_profile(expected_adapter)["supported_carriers"])
+    carriers = description.get("carriers")
+    if (
+        not isinstance(carriers, list)
+        or not all(isinstance(carrier, str) for carrier in carriers)
+        or sorted(carriers) != expected_carriers
+    ):
+        raise QualificationError(
+            f"{binary.name} reports carriers {carriers!r}; expected {expected_carriers}"
+        )
     return {
         "path": str(binary),
         "sha256": actual_sha256,
         "revision": expected_revision,
         "toolchain": description["toolchain"],
         "features": sorted(description["features"]),
+        "adapter": adapter,
         "carriers": sorted(description.get("carriers", [])),
         "fixture_protocol": description["fixture_protocol"],
     }
@@ -115,7 +140,65 @@ def validate_identity_pair(baseline, candidate):
         errors.append("baseline and candidate executable SHA-256 values are identical")
     if baseline["revision"] == candidate["revision"]:
         errors.append("baseline and candidate embedded revisions are identical")
+    if baseline.get("adapter", TUNNEL_ADAPTER) != candidate.get("adapter", TUNNEL_ADAPTER):
+        errors.append("baseline and candidate fixture adapters differ")
     return errors
+
+
+def matrix_profile(adapter):
+    if adapter == TUNNEL_ADAPTER:
+        return {
+            "scenario": "peer-wire-compatibility",
+            "common_carrier": COMMON_CARRIER,
+            "other_common_carriers": OTHER_COMMON_CARRIERS,
+            "baseline_tcp_carriers": [COMMON_CARRIER, "http1-plain", BASELINE_ONLY_CARRIER],
+            "candidate_tcp_carriers": [COMMON_CARRIER, "http1-plain", CANDIDATE_ONLY_CARRIER],
+            "baseline_control_carrier": BASELINE_ONLY_CARRIER,
+            "candidate_control_carrier": CANDIDATE_ONLY_CARRIER,
+            "unsupported_carrier": CANDIDATE_ONLY_CARRIER,
+            "supported_carriers": ["http3", "http2-plain", "http1-plain", "http1", "http2"],
+            "uncovered_combinations": [
+                {
+                    "combination": "multi-carrier negotiation across the rolling pair",
+                    "reason": "each call pins one carrier so the observed outcome is attributable",
+                },
+                {
+                    "combination": "Redis membership, owner fencing and application recovery",
+                    "reason": "the process fixture does not run a deployed relay cluster",
+                },
+            ],
+        }
+    if adapter == SHARED_H3_ADAPTER:
+        return {
+            "scenario": "shared-http3-peer-wire-compatibility",
+            "common_carrier": "http3",
+            "other_common_carriers": (),
+            "baseline_tcp_carriers": [],
+            "candidate_tcp_carriers": [],
+            "baseline_control_carrier": "http3",
+            "candidate_control_carrier": "http3",
+            "unsupported_carrier": "http2",
+            "supported_carriers": ["http3"],
+            "uncovered_combinations": [
+                {
+                    "combination": "HTTP/1 and HTTP/2 carrier pairs",
+                    "reason": "mesh-transport::http3 exposes only HTTP/3; the tunnel-transport profile retains the real one-sided carrier refusal",
+                },
+                {
+                    "combination": "Redis membership, owner fencing and application recovery",
+                    "reason": "the process fixture does not run a deployed relay cluster",
+                },
+            ],
+        }
+    raise QualificationError(f"unknown peer compatibility adapter: {adapter}")
+
+
+def fixture_names(adapter):
+    if adapter == TUNNEL_ADAPTER:
+        return ("baseline_peer_compat_fixture", "candidate_peer_compat_fixture")
+    if adapter == SHARED_H3_ADAPTER:
+        return ("baseline_shared_http3_fixture", "candidate_shared_http3_fixture")
+    raise QualificationError(f"unknown peer compatibility adapter: {adapter}")
 
 
 def safe_refusal_observed(refusal, before_count, after_count, deadline_ms):
@@ -148,17 +231,19 @@ def fixture(name, status, reason=None):
 
 
 def base_record(args, started):
+    profile = matrix_profile(args.adapter)
+    baseline_fixture, candidate_fixture = fixture_names(args.adapter)
     return {
         "schema_version": 1,
-        "scenario": SCENARIO,
+        "scenario": profile["scenario"],
         "seed": args.seed,
         "revision": args.candidate_revision,
         "toolchain": "unavailable",
         "features": [],
         "environment": environment_metadata(),
         "fixtures": [
-            fixture("baseline_peer_compat_fixture", "unavailable", "not probed"),
-            fixture("candidate_peer_compat_fixture", "unavailable", "not probed"),
+            fixture(baseline_fixture, "unavailable", "not probed"),
+            fixture(candidate_fixture, "unavailable", "not probed"),
             fixture("loopback_tcp_udp", "skipped", "no endpoint was started"),
             fixture("synthetic_mtls_pki", "skipped", "preflight did not reach PKI setup"),
         ],
@@ -190,16 +275,13 @@ def base_record(args, started):
             "observed": False,
         },
         "compatibility": {
+            "adapter": args.adapter,
             "baseline": None,
             "candidate": None,
             "cases": [],
+            "supported_carriers": profile["supported_carriers"],
             "resource_evidence": {},
-            "uncovered_combinations": [
-                {
-                    "combination": "all other carrier pairs and feature combinations",
-                    "reason": "the fixture selects one carrier per call and exercises both TLS TCP carrier choices as one-sided controls",
-                },
-            ],
+            "uncovered_combinations": profile["uncovered_combinations"],
             "application_scope": "authenticated peer transport only",
         },
         "_started_monotonic": started,
@@ -232,10 +314,15 @@ def pki_paths(directory):
         "b_certificate": directory / "b.pem",
         "b_key": directory / "b.key",
         "b_pin": directory / "b.pin",
+        "root_der": directory / "root.der",
+        "a_certificate_der": directory / "a-leaf.der",
+        "a_key_der": directory / "a-key.der",
+        "b_certificate_der": directory / "b-leaf.der",
+        "b_key_der": directory / "b-key.der",
     }
 
 
-def generate_pki(binary, directory, timeout_seconds):
+def generate_pki(binary, directory, timeout_seconds, adapter):
     command = [str(binary["path"]), "pki", "--directory", str(directory)]
     completed = subprocess.run(
         command,
@@ -248,7 +335,25 @@ def generate_pki(binary, directory, timeout_seconds):
     if completed.returncode != 0:
         raise QualificationError("candidate fixture could not generate synthetic PKI")
     paths = pki_paths(directory)
-    missing = [path.name for path in paths.values() if not path.is_file()]
+    if adapter == TUNNEL_ADAPTER:
+        required = [
+            paths["root"],
+            paths["a_certificate"],
+            paths["a_key"],
+            paths["a_pin"],
+            paths["b_certificate"],
+            paths["b_key"],
+            paths["b_pin"],
+        ]
+    else:
+        required = [
+            paths["root_der"],
+            paths["a_certificate_der"],
+            paths["a_key_der"],
+            paths["b_certificate_der"],
+            paths["b_key_der"],
+        ]
+    missing = [path.name for path in required if not path.is_file()]
     if missing:
         raise QualificationError(f"synthetic PKI is incomplete: {', '.join(missing)}")
     return paths
@@ -297,17 +402,33 @@ def start_server(binary, pki, accepted, limits, timeout_seconds, *, port=None, s
     command = [
         binary["path"],
         "serve",
-        "--root", str(pki["root"]),
-        "--certificate", str(pki["b_certificate"]),
-        "--key", str(pki["b_key"]),
-        "--peer-pin", pki["a_pin"].read_text(encoding="ascii").strip(),
-        "--accept", ",".join(accepted),
-        "--max-chunk-bytes", str(limits["max_chunk_bytes"]),
-        "--handshake-timeout-ms", str(limits["handshake_timeout_ms"]),
-        "--stream-timeout-ms", str(limits["stream_timeout_ms"]),
-        "--drain-timeout-ms", str(limits["drain_timeout_ms"]),
-        "--hold-ms", str(hold_ms),
     ]
+    if binary["adapter"] == SHARED_H3_ADAPTER:
+        command.extend([
+            "--root-der", str(pki["root_der"]),
+            "--certificate-der", str(pki["b_certificate_der"]),
+            "--key-der", str(pki["b_key_der"]),
+            "--peer-certificate-der", str(pki["a_certificate_der"]),
+            "--accept", ",".join(accepted),
+            "--max-chunk-bytes", str(limits["max_chunk_bytes"]),
+            "--handshake-timeout-ms", str(limits["handshake_timeout_ms"]),
+            "--stream-timeout-ms", str(limits["stream_timeout_ms"]),
+            "--drain-timeout-ms", str(limits["drain_timeout_ms"]),
+            "--hold-ms", str(hold_ms),
+        ])
+    else:
+        command.extend([
+            "--root", str(pki["root"]),
+            "--certificate", str(pki["b_certificate"]),
+            "--key", str(pki["b_key"]),
+            "--peer-pin", pki["a_pin"].read_text(encoding="ascii").strip(),
+            "--accept", ",".join(accepted),
+            "--max-chunk-bytes", str(limits["max_chunk_bytes"]),
+            "--handshake-timeout-ms", str(limits["handshake_timeout_ms"]),
+            "--stream-timeout-ms", str(limits["stream_timeout_ms"]),
+            "--drain-timeout-ms", str(limits["drain_timeout_ms"]),
+            "--hold-ms", str(hold_ms),
+        ])
     if port is not None:
         command.extend(["--port", str(port)])
     if stop_after_first_ms is not None:
@@ -412,18 +533,35 @@ def call(binary, pki, server, carrier, path, limits, *, body_file=None, expect_f
     command = [
         binary["path"],
         "call",
-        "--root", str(pki["root"]),
-        "--certificate", str(pki["a_certificate"]),
-        "--key", str(pki["a_key"]),
-        "--peer-pin", pki["b_pin"].read_text(encoding="ascii").strip(),
-        "--carrier", carrier,
-        "--address", f"127.0.0.1:{server.port}",
-        "--path", path,
-        "--max-chunk-bytes", str(limits["max_chunk_bytes"]),
-        "--handshake-timeout-ms", str(limits["handshake_timeout_ms"]),
-        "--stream-timeout-ms", str(limits["stream_timeout_ms"]),
-        "--drain-timeout-ms", str(limits["drain_timeout_ms"]),
     ]
+    if binary["adapter"] == SHARED_H3_ADAPTER:
+        command.extend([
+            "--root-der", str(pki["root_der"]),
+            "--certificate-der", str(pki["a_certificate_der"]),
+            "--key-der", str(pki["a_key_der"]),
+            "--peer-certificate-der", str(pki["b_certificate_der"]),
+            "--carrier", carrier,
+            "--address", f"127.0.0.1:{server.port}",
+            "--path", path,
+            "--max-chunk-bytes", str(limits["max_chunk_bytes"]),
+            "--handshake-timeout-ms", str(limits["handshake_timeout_ms"]),
+            "--stream-timeout-ms", str(limits["stream_timeout_ms"]),
+            "--drain-timeout-ms", str(limits["drain_timeout_ms"]),
+        ])
+    else:
+        command.extend([
+            "--root", str(pki["root"]),
+            "--certificate", str(pki["a_certificate"]),
+            "--key", str(pki["a_key"]),
+            "--peer-pin", pki["b_pin"].read_text(encoding="ascii").strip(),
+            "--carrier", carrier,
+            "--address", f"127.0.0.1:{server.port}",
+            "--path", path,
+            "--max-chunk-bytes", str(limits["max_chunk_bytes"]),
+            "--handshake-timeout-ms", str(limits["handshake_timeout_ms"]),
+            "--stream-timeout-ms", str(limits["stream_timeout_ms"]),
+            "--drain-timeout-ms", str(limits["drain_timeout_ms"]),
+        ])
     if body_file is not None:
         command.extend(["--body-file", str(body_file)])
     if expect_file is not None:
@@ -475,7 +613,7 @@ def case_record(name, client, server, carrier, limits, result, *, expected_ok, e
         "server_revision": server["revision"],
         "carrier": carrier,
         "attempted_carriers": [carrier],
-        "client_enabled_carriers": [carrier],
+        "client_enabled_carriers": client.get("enabled_carriers", [carrier]),
         "server_enabled_carriers": server.get("enabled_carriers", []),
         "client_limits": limits["client_config"],
         "server_limits": limits["server_config"],
@@ -511,9 +649,14 @@ def append_call(cases, name, client_identity, server_identity, carrier, limits, 
 
 def run_matrix(args, baseline, candidate, record):
     cases = record["compatibility"]["cases"]
-    # Every fixture server binds HTTP/3 alongside its selected TCP carriers.
-    baseline_tcp = [COMMON_CARRIER, "http1-plain", BASELINE_ONLY_CARRIER]
-    candidate_tcp = [COMMON_CARRIER, "http1-plain", CANDIDATE_ONLY_CARRIER]
+    profile = matrix_profile(args.adapter)
+    common_carrier = profile["common_carrier"]
+    other_common_carriers = profile["other_common_carriers"]
+    baseline_control_carrier = profile["baseline_control_carrier"]
+    candidate_control_carrier = profile["candidate_control_carrier"]
+    unsupported_carrier = profile["unsupported_carrier"]
+    baseline_tcp = profile["baseline_tcp_carriers"]
+    candidate_tcp = profile["candidate_tcp_carriers"]
     baseline["enabled_carriers"] = ["http3", *baseline_tcp]
     candidate["enabled_carriers"] = ["http3", *candidate_tcp]
     fixture_temp = tempfile.TemporaryDirectory(prefix="mesh-compat-")
@@ -529,7 +672,7 @@ def run_matrix(args, baseline, candidate, record):
     setup_finished = started
     run_finished = started
     try:
-        pki = generate_pki(candidate, temp_root / "pki", args.timeout_ms / 1000)
+        pki = generate_pki(candidate, temp_root / "pki", args.timeout_ms / 1000, args.adapter)
         record["fixtures"][3] = fixture("synthetic_mtls_pki", "available")
         payload = bytes(((index * 73 + args.seed) % 256) for index in range(CHUNK_BYTES))
         body_file = temp_root / "payload.bin"
@@ -580,7 +723,7 @@ def run_matrix(args, baseline, candidate, record):
 
         def echo_profiles(name, client, endpoint, server_identity, primary, limits):
             echo_case(name, client, endpoint, server_identity, primary, limits)
-            for carrier in OTHER_COMMON_CARRIERS:
+            for carrier in other_common_carriers:
                 echo_case(f"{name}-{carrier}", client, endpoint, server_identity, carrier, limits)
 
         baseline_limits = make_limits(1024, 4096, 5000, 7000)
@@ -592,7 +735,7 @@ def run_matrix(args, baseline, candidate, record):
         common_limits = make_limits(2048, 4096, 5000, 7000)
         echo_profiles(
             "candidate-client-to-baseline-server", candidate, baseline_server, baseline,
-            COMMON_CARRIER, common_limits,
+            common_carrier, common_limits,
         )
 
         refusal_limits = make_limits(1024, 4096, 5000, 7000)
@@ -600,7 +743,7 @@ def run_matrix(args, baseline, candidate, record):
             baseline,
             pki,
             baseline_server,
-            COMMON_CARRIER,
+            common_carrier,
             "/status",
             baseline_limits["client_config"],
         )
@@ -609,7 +752,7 @@ def run_matrix(args, baseline, candidate, record):
             "baseline-mutation-count-before-refusal",
             baseline,
             baseline,
-            COMMON_CARRIER,
+            common_carrier,
             baseline_limits,
             before_refusal,
             expected_ok=True,
@@ -619,16 +762,21 @@ def run_matrix(args, baseline, candidate, record):
             candidate,
             pki,
             baseline_server,
-            CANDIDATE_ONLY_CARRIER,
+            unsupported_carrier,
             "/mutate",
             refusal_limits["client_config"],
         )
+        refusal_name = (
+            "candidate-only-carrier-refused-by-baseline"
+            if args.adapter == TUNNEL_ADAPTER
+            else "unsupported-carrier-refused-before-adapter-dispatch"
+        )
         append_call(
             cases,
-            "candidate-only-carrier-refused-by-baseline",
+            refusal_name,
             candidate,
             baseline,
-            CANDIDATE_ONLY_CARRIER,
+            unsupported_carrier,
             refusal_limits,
             refused,
             expected_ok=False,
@@ -637,7 +785,7 @@ def run_matrix(args, baseline, candidate, record):
             baseline,
             pki,
             baseline_server,
-            COMMON_CARRIER,
+            common_carrier,
             "/status",
             baseline_limits["client_config"],
         )
@@ -646,7 +794,7 @@ def run_matrix(args, baseline, candidate, record):
             "refused-mutation-was-not-dispatched",
             baseline,
             baseline,
-            COMMON_CARRIER,
+            common_carrier,
             baseline_limits,
             baseline_count,
             expected_ok=True,
@@ -654,10 +802,14 @@ def run_matrix(args, baseline, candidate, record):
         )
         refusal_case = next(
             case for case in reversed(cases)
-            if case["name"] == "candidate-only-carrier-refused-by-baseline"
+            if case["name"] == refusal_name
         )
         refusal_case["mutation_count_before"] = before_refusal.get("body_text")
         refusal_case["mutation_count_after"] = baseline_count.get("body_text")
+        refusal_case["refusal_layer"] = (
+            "peer_listener" if args.adapter == TUNNEL_ADAPTER else "fixture_capability_preflight"
+        )
+        refusal_case["wire_attempted"] = refused.get("wire_attempted", True)
         if not safe_refusal_observed(
             refused,
             before_refusal,
@@ -665,17 +817,19 @@ def run_matrix(args, baseline, candidate, record):
             refusal_limits["client_config"]["handshake_timeout_ms"],
         ):
             refusal_case["verdict"] = "failed"
-            refusal_case["failure"] = "no-common-carrier refusal did not preserve the mutation count"
+            refusal_case["failure"] = (
+                "unsupported-carrier refusal did not preserve the mutation count"
+            )
 
         echo_profiles(
             "baseline-same-version-control", baseline, baseline_server, baseline,
-            BASELINE_ONLY_CARRIER, baseline_limits,
+            baseline_control_carrier, baseline_limits,
         )
         baseline_mutation = call(
             baseline,
             pki,
             baseline_server,
-            BASELINE_ONLY_CARRIER,
+            baseline_control_carrier,
             "/mutate",
             baseline_limits["client_config"],
         )
@@ -684,7 +838,7 @@ def run_matrix(args, baseline, candidate, record):
             "baseline-mutation-count-control",
             baseline,
             baseline,
-            BASELINE_ONLY_CARRIER,
+            baseline_control_carrier,
             baseline_limits,
             baseline_mutation,
             expected_ok=True,
@@ -694,7 +848,7 @@ def run_matrix(args, baseline, candidate, record):
             baseline,
             pki,
             baseline_server,
-            COMMON_CARRIER,
+            common_carrier,
             "/status",
             baseline_limits["client_config"],
         )
@@ -703,7 +857,7 @@ def run_matrix(args, baseline, candidate, record):
             "baseline-mutation-count-is-one",
             baseline,
             baseline,
-            COMMON_CARRIER,
+            common_carrier,
             baseline_limits,
             baseline_after,
             expected_ok=True,
@@ -724,17 +878,17 @@ def run_matrix(args, baseline, candidate, record):
         forward_limits = make_limits(1024, 8192, 5000, 4000)
         echo_profiles(
             "baseline-client-to-candidate-server", baseline, candidate_server, candidate,
-            COMMON_CARRIER, forward_limits,
+            common_carrier, forward_limits,
         )
         echo_profiles(
             "candidate-same-version-control", candidate, candidate_server, candidate,
-            CANDIDATE_ONLY_CARRIER, candidate_limits,
+            candidate_control_carrier, candidate_limits,
         )
         candidate_mutation = call(
             candidate,
             pki,
             candidate_server,
-            CANDIDATE_ONLY_CARRIER,
+            candidate_control_carrier,
             "/mutate",
             candidate_limits["client_config"],
         )
@@ -743,7 +897,7 @@ def run_matrix(args, baseline, candidate, record):
             "candidate-mutation-count-control",
             candidate,
             candidate,
-            CANDIDATE_ONLY_CARRIER,
+            candidate_control_carrier,
             candidate_limits,
             candidate_mutation,
             expected_ok=True,
@@ -753,7 +907,7 @@ def run_matrix(args, baseline, candidate, record):
             candidate,
             pki,
             candidate_server,
-            COMMON_CARRIER,
+            common_carrier,
             "/status",
             candidate_limits["client_config"],
         )
@@ -762,7 +916,7 @@ def run_matrix(args, baseline, candidate, record):
             "candidate-mutation-count-is-one",
             candidate,
             candidate,
-            COMMON_CARRIER,
+            common_carrier,
             candidate_limits,
             candidate_after,
             expected_ok=True,
@@ -789,7 +943,7 @@ def run_matrix(args, baseline, candidate, record):
                 candidate,
                 pki,
                 rolling_old,
-                COMMON_CARRIER,
+                common_carrier,
                 "/hold-mutate" if counted_mutation else "/hold",
                 rolling_limits["client_config"],
                 body_file=payload,
@@ -802,7 +956,7 @@ def run_matrix(args, baseline, candidate, record):
                 f"admitted-{mode}-drains-during-one-peer-replacement",
                 candidate,
                 baseline,
-                COMMON_CARRIER,
+                common_carrier,
                 rolling_limits,
                 admitted,
                 expected_ok=True,
@@ -840,18 +994,18 @@ def run_matrix(args, baseline, candidate, record):
                 )
                 if counted_mutation:
                     observed = call(
-                        caller, pki, endpoint, COMMON_CARRIER, "/status",
+                        caller, pki, endpoint, common_carrier, "/status",
                         rolling_limits["client_config"],
                     )
                     append_call(
                         cases, f"{label}-mutation-count-after-{phase}-is-zero",
-                        caller, owner, COMMON_CARRIER, rolling_limits, observed,
+                        caller, owner, common_carrier, rolling_limits, observed,
                         expected_ok=True, expected_text="0",
                     )
                 else:
                     echo_case(
                         f"{label}-serves-new-streams-after-{phase}",
-                        caller, endpoint, owner, COMMON_CARRIER, rolling_limits,
+                        caller, endpoint, owner, common_carrier, rolling_limits,
                     )
                 stopped = finish(endpoint)
                 cases[-1]["server_stop"] = stopped
@@ -913,6 +1067,11 @@ def run_matrix(args, baseline, candidate, record):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--adapter",
+        choices=(TUNNEL_ADAPTER, SHARED_H3_ADAPTER),
+        default=TUNNEL_ADAPTER,
+    )
     parser.add_argument("--baseline-bin", required=True)
     parser.add_argument("--candidate-bin", required=True)
     parser.add_argument("--baseline-revision", required=True)
@@ -931,22 +1090,25 @@ def main():
 
     started = time.monotonic()
     record = base_record(args, started)
+    baseline_fixture, candidate_fixture = fixture_names(args.adapter)
     preflight_finished = started
     try:
         baseline = describe_binary(
             args.baseline_bin,
             args.baseline_sha256,
             args.baseline_revision,
+            args.adapter,
         )
         record["compatibility"]["baseline"] = baseline
-        record["fixtures"][0] = fixture("baseline_peer_compat_fixture", "available")
+        record["fixtures"][0] = fixture(baseline_fixture, "available")
         candidate = describe_binary(
             args.candidate_bin,
             args.candidate_sha256,
             args.candidate_revision,
+            args.adapter,
         )
         record["compatibility"]["candidate"] = candidate
-        record["fixtures"][1] = fixture("candidate_peer_compat_fixture", "available")
+        record["fixtures"][1] = fixture(candidate_fixture, "available")
         errors = validate_identity_pair(baseline, candidate)
         if errors:
             raise QualificationError("; ".join(errors))
@@ -968,9 +1130,9 @@ def main():
         record["verdict"] = "failed"
         record["execution"]["observed"] = False
         if "baseline" not in record["compatibility"]:
-            record["fixtures"][0] = fixture("baseline_peer_compat_fixture", "unavailable", str(error))
+            record["fixtures"][0] = fixture(baseline_fixture, "unavailable", str(error))
         if "candidate" not in record["compatibility"]:
-            record["fixtures"][1] = fixture("candidate_peer_compat_fixture", "unavailable", str(error))
+            record["fixtures"][1] = fixture(candidate_fixture, "unavailable", str(error))
         if not record["execution"]["process_started"]:
             record["cleanup"]["teardown_completed"] = True
             record["cleanup"]["scratch_removed"] = True

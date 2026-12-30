@@ -44,6 +44,14 @@ Three AWS Guard controls need review for this short-lived fixture.
 | `IAM_POLICYDOCUMENT_NO_WILDCARD_RESOURCE` | The four [Systems Manager message channel actions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazonmessagegatewayservice.html) have no resource ARN. Only those actions use `Resource: '*'`, limited to the stack region. The heartbeat is scoped to instances in the account and region. Delete the role after the run. |
 | `EC2_INSTANCE_DETAILED_MONITORING_ENABLED` | The short test uses local process samples. Set `Monitoring: true` if detailed CloudWatch monitoring is required and budgeted. |
 
+On 30 December 2026 UTC, CloudFormation validated the template from
+`75ea9e812` in `us-east-1`. `cfn-lint` 1.64.0 reported no findings.
+`cfn-guard` 3.4.0 with the
+[AWS rule set](https://github.com/aws-cloudformation/aws-guard-rules-registry/tree/7f7340c26ae5d5e8874651dbffeb12e0e9f505b6/rules/aws)
+reported 24 passes, 186 skips and the three failures above. The
+five-resource CREATE change set was reviewed before execution. Guard's
+nonzero result remains relevant when choosing whether to run this fixture.
+
 ## Start and verify the host
 
 Execute the reviewed change set and record the EC2 launch time in UTC, the

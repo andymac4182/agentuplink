@@ -307,6 +307,19 @@ and back for 0.3 s cost none its session, in six gaps of each kind at each
 distance. One relay ran them all; a group of relays has not been measured at
 this size.
 
+## Replace workers without competing for live leases
+
+For a planned replacement, stop the old supervisor for each affected exit
+and verify that those sessions have disappeared. On a dedicated emptying
+shard check that every relay reports zero device sessions. On a shared shard
+track only the affected identities. Allow a full owner lease plus margin
+before reusing those identities. The [AWS replacement trial](shard-capacity.md#replacement-checks-on-the-same-jemalloc-processes)
+used 35 seconds after drain for a 30-second lease, then 160 joins/s per host.
+Stop the rollout if old supervisors keep reconnecting or ownership is unclear.
+An immediate replacement can legitimately receive `OWNER_BUSY`. Keep the
+existing retry bounds and investigate a persistent owner. Never delete
+Redis owner records to force takeover.
+
 ## Upgrade an existing namespace
 
 1. Take a restorable backup and identify the configured Redis namespace,

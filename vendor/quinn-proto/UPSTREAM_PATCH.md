@@ -215,3 +215,16 @@ The default and legacy Rustls features select AWS-LC. This fork also uses
 AWS-LC for QUIC tokens and test certificates, without a target-specific
 Ring dependency. The standalone H3 tests patch Quinn to this same fork.
 Run `python3 scripts/check-crypto-provider.py` after refreshing either crate.
+
+## Refused Initial datagrams
+
+The default AWS-LC ClientHello can span multiple QUIC Initial datagrams.
+After an application refuses a connection, the next datagram of the same
+flight could claim a newly released slot and wait for a client that had
+already received CONNECTION_REFUSED. Preserve the refusal for up to three
+seconds using the local and remote addresses, version and both connection
+IDs. Only explicit refusals populate the queue, at most 64 per endpoint.
+A repeated datagram reuses the normal refusal response without extending
+the deadline. A fresh connection ID is immediately eligible for admission.
+Run `refused_initial_cannot_claim_a_released_slot` and the manual refusal
+and Retry tests on upgrades.

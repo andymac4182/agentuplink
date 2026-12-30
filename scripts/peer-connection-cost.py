@@ -132,7 +132,7 @@ def measure(binary, count, rounds, idle, *, capacity=None, seconds=None):
         raise RuntimeError(f"failed run of {binary}")
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binaries", nargs="+")
     mode = parser.add_mutually_exclusive_group()
@@ -145,7 +145,14 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--links", type=int)
     parser.add_argument("--rounds", type=int, default=500)
-    args = parser.parse_args()
+    parser.add_argument("--minimum-operations", type=int,
+                        help="minimum operations per process in paired mode (default 10000)")
+    args = parser.parse_args(argv)
+    if args.minimum_operations is not None:
+        if args.three_way or args.capacity or args.minimum_operations < 1:
+            parser.error("--minimum-operations requires paired mode and a positive count")
+    else:
+        args.minimum_operations = 10000
     if sys.platform != "darwin" and not sys.platform.startswith("linux"):
         parser.error("process sampling requires Linux or macOS")
     if args.links is None:
@@ -167,4 +174,9 @@ if __name__ == "__main__":
     for run in range(args.repeats):
         for binary in args.binaries[::1 if run % 2 == 0 else -1]:
             for count in [1, args.links]:
-                measure(binary, count, max(args.rounds, (10000 + count - 1) // count), args.idle)
+                minimum_rounds = (args.minimum_operations + count - 1) // count
+                measure(binary, count, max(args.rounds, minimum_rounds), args.idle)
+
+
+if __name__ == "__main__":
+    main()

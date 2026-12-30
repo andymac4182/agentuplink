@@ -20,6 +20,14 @@ BINARIES = ("tunnel-exit-node", "tunnel-relay", "tunnel-deadman", "tunnel-author
 DEVICE_BINARIES = ("tunnel-exit-node", "tunnel-deadman")
 
 
+def release_features(target):
+    """Keep the release build and its dependency notices on the same features."""
+    features = ["tunnel-exit-node/masque"]
+    if target == "aarch64-unknown-linux-gnu":
+        features.append("tunnel-relay/alloc-jemalloc")
+    return ",".join(features)
+
+
 def binaries_for(target, root=None):
     """The binaries one target's bundle carries.
 
@@ -538,5 +546,7 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--format-version", "1"], cwd=root))
+    metadata = json.loads(subprocess.check_output([
+        "cargo", "metadata", "--locked", "--format-version", "1", "--features", release_features(args.target)
+    ], cwd=root))
     print(package(root, args.target, args.sha, args.run, args.output, metadata))

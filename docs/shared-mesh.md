@@ -382,7 +382,7 @@ Reserve aggregate capacity before adding connections and account for
 draining links. Test the vendored library separately from the workspace.
 
 ```sh
-cargo test --locked --manifest-path vendor/quinn-proto/Cargo.toml --target-dir target --lib -- connection:: transport_parameters::
+cargo test --locked --manifest-path vendor/quinn-proto/Cargo.toml --target-dir target --lib
 ```
 
 The probe uses one deadline for setup and the request and response. Its

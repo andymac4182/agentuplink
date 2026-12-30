@@ -141,7 +141,8 @@ jobs:
             packages+=(-p "$binary")
           done
           # The shipped CLI supports all carriers. Profiles still default to WebSocket.
-          cargo +1.100.1 build --release --locked --target "${{ matrix.target }}" "${packages[@]}" --features tunnel-exit-node/masque --bins
+          features=$(python3 -c 'import sys; sys.path.insert(0, "scripts"); from package_release import release_features; print(release_features(sys.argv[1]))' "${{ matrix.target }}")
+          cargo +1.100.1 build --release --locked --target "${{ matrix.target }}" "${packages[@]}" --features "$features" --bins
       # There is deliberately no smoke test of `target/` here any more: the
       # `verify` job below runs every probe it ran, and more, against the
       # unpacked archive on a runner that never built it (M6-C13).
