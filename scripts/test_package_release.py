@@ -49,6 +49,23 @@ class PackagingTests(unittest.TestCase):
                 expected.append("tunnel-relay/alloc-jemalloc")
             self.assertEqual(package_release.release_features(target).split(","), expected)
 
+    def test_allocator_follows_release_metadata(self):
+        target = next(t for t in TARGETS if "tunnel-relay" in binaries_for(t))
+        base = "tunnel-exit-node/masque"
+        self.assertEqual(package_release.release_features(target, self.root), base)
+        with (self.root / "Cargo.toml").open("a") as manifest:
+            manifest.write(f'jemalloc-targets = ["{target}"]\n')
+        self.assertEqual(package_release.release_features(target, self.root),
+                         base + ",tunnel-relay/alloc-jemalloc")
+
+    def test_allocator_rejects_unpublished_and_device_only_targets(self):
+        path = self.root / "Cargo.toml"
+        original = path.read_text()
+        windows = next(t for t in TARGETS if t.endswith("windows-msvc"))
+        for target in ("unknown-os-abi", windows):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "jemalloc-targets"):
+                path.write_text(original + f'jemalloc-targets = ["{target}"]\n')
+                package_release.release_features(TARGETS[0], self.root)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

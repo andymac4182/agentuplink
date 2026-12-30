@@ -255,6 +255,9 @@ jobs:
         run: >-
           cargo +1.100.1 test --locked --manifest-path vendor/quinn-proto/Cargo.toml
           --target-dir target --lib
+      - name: Check allocations for both Quinn event layouts
+        if: runner.os == 'Linux'
+        run: CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" bash scripts/check-quic-event-allocations.sh
       - name: Check lints
         run: cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
       - name: Populate the cargo registry cache for every target

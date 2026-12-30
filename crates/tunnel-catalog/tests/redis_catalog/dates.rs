@@ -37,13 +37,14 @@ struct Damage {
 
 impl Damage {
     async fn set(&mut self, key: &str, field: &str, value: &str) {
-        redis::cmd("HSET")
+        let created = redis::cmd("HSET")
             .arg(key)
             .arg(field)
             .arg(value)
-            .query_async::<()>(&mut self.connection)
+            .query_async::<u64>(&mut self.connection)
             .await
             .expect("write a date");
+        assert_eq!(created, 0, "must overwrite an existing date");
     }
 
     async fn get(&mut self, key: &str, field: &str) -> String {
@@ -86,6 +87,7 @@ async fn redis_dates_that_are_none_permit_nothing() {
     let spki = credential.spki_fingerprint.clone();
     let key = |rest: String| format!("tunnel-catalog:{namespace}:{rest}");
     let route = format!("{}:{device}", who.tenant_id);
+    let lease_deadline = || Utc::now() + Duration::seconds(30);
     let owner = catalog
         .claim_owner(&OwnerClaimRequest {
             deployment_incarnation: INCARNATION.into(),
@@ -94,7 +96,7 @@ async fn redis_dates_that_are_none_permit_nothing() {
             node_id: "node-a".into(),
             boot_id: "boot-a".into(),
             session_id: "session-a".into(),
-            lease_expires_at: Utc::now() + Duration::seconds(10),
+            lease_expires_at: lease_deadline(),
         })
         .await
         .expect("claim");
@@ -151,7 +153,9 @@ async fn redis_dates_that_are_none_permit_nothing() {
         }
         (grant, owned, resolved)
     };
-    let issue = AttachmentTicketIssueRequest {
+    // Each issue needs its own valid deadline, even when durable writes
+    // make the entire matrix take longer than a ticket's lifetime.
+    let issue = || AttachmentTicketIssueRequest {
         tenant_id: who.tenant_id,
         device_id: device,
         spki_fingerprint: spki.clone(),
@@ -208,12 +212,22 @@ async fn redis_dates_that_are_none_permit_nothing() {
 
     // From here on the empty text is no date either.
     for value in NO_DATES.into_iter().chain([""]) {
+        assert!(
+            catalog
+                .renew_owner(&owner.token, lease_deadline())
+                .await
+                .expect("renew valid lease"),
+            "positive lease control for {value:?}"
+        );
         for field in ["expires_at_us", "not_before_us"] {
             let before = damage.get(&credential_key, field).await;
             damage.set(&credential_key, field, value).await;
             assert_eq!(read().await, (true, true, false), "{field} {value:?}");
             assert!(
-                catalog.issue_attachment_ticket(&issue).await.is_err(),
+                matches!(
+                    catalog.issue_attachment_ticket(&issue()).await,
+                    Err(CatalogError::StaleOwner)
+                ),
                 "{field} {value:?}"
             );
             damage.set(&credential_key, field, &before).await;
@@ -222,7 +236,7 @@ async fn redis_dates_that_are_none_permit_nothing() {
         let before = damage.get(&owner_key, "lease_expires_at_us").await;
         damage.set(&owner_key, "lease_expires_at_us", value).await;
         assert_eq!(read().await, (true, false, true), "lease {value:?}");
-        let later = Utc::now() + Duration::seconds(10);
+        let later = lease_deadline();
         assert!(
             !catalog
                 .renew_owner(&owner.token, later)
@@ -235,33 +249,23 @@ async fn redis_dates_that_are_none_permit_nothing() {
             "lease {value:?}"
         );
         assert!(
-            catalog.issue_attachment_ticket(&issue).await.is_err(),
+            matches!(
+                catalog.issue_attachment_ticket(&issue()).await,
+                Err(CatalogError::StaleOwner)
+            ),
             "lease {value:?}"
         );
         damage.set(&owner_key, "lease_expires_at_us", &before).await;
 
         let ticket = catalog
-            .issue_attachment_ticket(&issue)
+            .issue_attachment_ticket(&issue())
             .await
             .expect("ticket");
-        let keys: Vec<String> = redis::cmd("KEYS")
-            .arg(key("coord:ticket:*".into()))
-            .query_async(&mut damage.connection)
-            .await
-            .expect("ticket keys");
-        let mut damaged = 0;
-        for one in keys {
-            let kind: String = redis::cmd("TYPE")
-                .arg(&one)
-                .query_async(&mut damage.connection)
-                .await
-                .expect("type");
-            if kind == "hash" {
-                damage.set(&one, "expires_at_us", value).await;
-                damaged += 1;
-            }
-        }
-        assert!(damaged > 0);
+        let ticket_key = key(format!(
+            "coord:ticket:{INCARNATION}:{route}:{}",
+            ticket.locator.digest
+        ));
+        damage.set(&ticket_key, "expires_at_us", value).await;
         assert!(
             matches!(
                 catalog
