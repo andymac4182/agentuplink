@@ -2421,6 +2421,15 @@ async fn a_cut_after_dispatch_is_not_replayed_on_another_carrier() -> TestResult
     assert_eq!(server.counted.load(Ordering::SeqCst), 1);
 
     datagrams.set_blocked(Direction::IngressToOwner, true);
+    let probe = Bytes::from_static(b"request queued during the partition");
+    request_partition.send_chunk(probe.clone()).await?;
+    // Don't rely on an incidental ACK racing the reverse-path response.
+    timeout(PATIENCE, async {
+        while datagrams.path.blocked_packets(Direction::IngressToOwner) == 0 {
+            sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await?;
     server.release.send_replace(true);
     assert_eq!(
         timeout(PATIENCE, request_partition.recv_response())
@@ -2431,7 +2440,12 @@ async fn a_cut_after_dispatch_is_not_replayed_on_another_carrier() -> TestResult
     );
     datagrams.set_blocked(Direction::IngressToOwner, false);
     request_partition.finish().await?;
-    while request_partition.recv_chunk().await?.is_some() {}
+    let mut echoed = Vec::new();
+    while let Some(part) = timeout(PATIENCE, request_partition.recv_chunk()).await?? {
+        echoed.extend_from_slice(part.as_bytes());
+        assert!(echoed.len() <= probe.len());
+    }
+    assert_eq!(echoed, probe);
     assert_eq!(server.counted.load(Ordering::SeqCst), 1);
 
     server.release.send_replace(false);

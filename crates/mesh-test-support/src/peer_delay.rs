@@ -10,7 +10,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -129,6 +129,7 @@ pub struct PeerDelay {
     profile: Profile,
     stopped: Arc<AtomicBool>,
     blocked: Arc<AtomicU8>,
+    observed: Arc<[AtomicU64; 2]>,
     worker: Option<JoinHandle<RunStats>>,
 }
 
@@ -139,6 +140,13 @@ impl PeerDelay {
             stats.active_workers_after_cleanup = 0;
             stats
         })
+    }
+
+    /// Cumulative packets dropped by the selected partition so far. A
+    /// controller can observe a new drop before it heals a direction.
+    /// Profile loss and teardown disposal never advance this counter.
+    pub fn blocked_packets(&self, direction: Direction) -> u64 {
+        self.observed[direction as usize].load(Ordering::Acquire)
     }
 
     /// Start or clear a one-way blackhole without changing the reverse path.
@@ -247,6 +255,8 @@ pub fn start_on(
     let stop = stopped.clone();
     let blocked = Arc::new(AtomicU8::new(0));
     let worker_blocked = blocked.clone();
+    let observed = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let worker_observed = observed.clone();
     let worker = thread::spawn(move || {
         let one_way = Duration::from_millis(profile.rtt_ms()) / 2;
         let mut buffer = vec![0; 65536];
@@ -272,6 +282,8 @@ pub fn start_on(
                     direction_stats.dropped_packets += 1;
                     direction_stats.dropped_bytes += packet.data.len() as u64;
                     direction_stats.blocked_packets += 1;
+                    worker_observed[packet.direction as usize]
+                        .store(direction_stats.blocked_packets, Ordering::Release);
                 } else {
                     socket.send_to(&packet.data, packet.target).unwrap();
                     let direction_stats = stats.direction_mut(packet.direction);
@@ -319,6 +331,8 @@ pub fn start_on(
                 direction_stats.dropped_bytes += len as u64;
                 if blocked_now {
                     direction_stats.blocked_packets += 1;
+                    worker_observed[direction as usize]
+                        .store(direction_stats.blocked_packets, Ordering::Release);
                 } else {
                     direction_stats.profile_drops += 1;
                 }
@@ -372,6 +386,7 @@ pub fn start_on(
         profile,
         stopped,
         blocked,
+        observed,
         worker: Some(worker),
     }
 }
