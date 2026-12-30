@@ -369,6 +369,25 @@ class PackagingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             release_examples(self.root, TARGETS[0])
 
+    def test_cargo_examples_are_not_archive_templates(self):
+        # Source links are pinned during staging. Both the packager and the
+        # unpacked verifier must still require the top-level files.
+        pinned = f"{SOURCE_URL}/blob/{self.sha}"
+        for root in ("..", pinned):
+            with self.subTest(root=root):
+                texts = [
+                    f"[source]({root}/crates/relay/examples/verifier/server.rs)",
+                    "target/debug/examples/verifier",
+                    "${CARGO_TARGET_DIR:-target}/release/examples/verifier",
+                    "$CARGO_TARGET_DIR/aarch64-unknown-linux-gnu/debug/examples/verifier",
+                    f"[exchange]({root}/examples/verifier.json)",
+                    "/opt/release/examples/relay.toml",
+                    "examples/service/",
+                ]
+                self.assertEqual(package_release.named_examples(texts), [
+                    "examples/relay.toml", "examples/service/", "examples/verifier.json",
+                ])
+
     def test_the_real_documents_examples_all_ship(self):
         # Against this repository: every example the real shipped documents
         # name exists, and the real guide's section 2.3 records examples are
@@ -378,7 +397,10 @@ class PackagingTests(unittest.TestCase):
                          "examples/m6-catalog-acp.toml", "examples/m6-catalog-fs.toml",
                          "examples/m7-cluster-relay.toml", "examples/m1-relay.toml",
                          "examples/cloudfront-relay.toml", "examples/http-proxy-client.toml",
-                         "examples/m6-catalog-proxy.toml"):
+                         "examples/m6-catalog-proxy.toml", "examples/proxy-terminated-relay.toml",
+                         "examples/protected-proxy-relay.toml", "examples/caller-relay.toml",
+                         "examples/caller-catalog.toml", "examples/caller-verifier-v1.json",
+                         "examples/viewer-mtls-client.toml"):
             self.assertIn(required, unix)
         windows = release_examples(ROOT, next(t for t in TARGETS if t.endswith("windows-msvc")))
         self.assertIn("examples/m1-client.toml", windows)
