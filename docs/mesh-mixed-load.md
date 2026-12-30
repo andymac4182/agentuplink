@@ -78,8 +78,13 @@ are byte-identical at the published `0b2935fe2`. The same Rust 1.100.1
 binary ran both sides on macOS arm64, Apple M1 Pro, with two runtime
 workers and a 256-byte request and 1,024-byte reply.
 
-Set `BINARY` to the release build of the `tunnel-transport` example
-`mesh_bench` at the revision below. Use fresh output files for each run.
+The probes used Cargo's **unoptimized dev profile**. At the binary
+revision below, build with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
+cargo +1.100.1 build --locked -p tunnel-transport --example mesh_bench`.
+Set `BINARY` to the absolute path of `debug/examples/mesh_bench` under
+that target directory. The measured binary had SHA-256
+`68fe785a6aedc2c1512050809d6700a606e601dfe0ae849e64bf5773c777b6ed`. Use fresh output
+files for each run.
 
 ```sh
 revision=c8fcc9ccccb6a0243714c5a55b861aa1163423d4
