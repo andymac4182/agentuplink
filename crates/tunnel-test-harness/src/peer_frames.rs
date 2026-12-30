@@ -32,7 +32,6 @@ use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 use bytes::Bytes;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use http::{Request, StatusCode};
-use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
 use tokio::{
     sync::watch,
@@ -443,7 +442,6 @@ pub(crate) struct RunningFixture {
     owner_token: watch::Sender<OwnerToken>,
     last_ingress_error: watch::Receiver<Option<String>>,
     source_boot_id: String,
-    pub(crate) consumer_token: String,
     cancel: CancellationToken,
     /// Planned GOAWAY drain signal, present only when requested.
     planned: Option<CancellationToken>,
@@ -1609,7 +1607,7 @@ async fn start_fixture(
         .claim_owner(&bootstrap_claim_request(cluster, owner, now))
         .await
         .map_err(|error| HarnessError::Http(format!("ec044 bootstrap owner claim: {error}")))?;
-    let (oidc, consumer_token) = oidc_fixture()?;
+    let oidc = oidc_fixture()?;
     let mut options = RelayOptions::new(Arc::clone(&oidc));
     options.node_id = owner.node_id.clone();
     options.boot_id = owner.boot_id.clone();
@@ -1724,7 +1722,6 @@ async fn start_fixture(
         owner_token: watch::Sender::new(bootstrap.token),
         last_ingress_error,
         source_boot_id: source.boot_id.clone(),
-        consumer_token,
         cancel,
         planned,
         server_task,
@@ -1818,7 +1815,7 @@ fn verified_binding(cluster: &ClusterFixture, node_id: &str) -> Result<VerifiedP
         .map_err(|error| HarnessError::InvalidInput(format!("ec044 peer binding: {error}")))
 }
 
-fn oidc_fixture() -> Result<(Arc<OidcVerifier>, String)> {
+fn oidc_fixture() -> Result<Arc<OidcVerifier>> {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519)
         .map_err(|error| HarnessError::Pki(format!("ec044 OIDC signing key: {error}")))?;
     let approved = ApprovedJwk::from_ed25519_der("ec044", key.public_key_raw())
@@ -1830,31 +1827,7 @@ fn oidc_fixture() -> Result<(Arc<OidcVerifier>, String)> {
             HarnessError::InvalidInput(format!("ec044 OIDC verifier: {error}"))
         })?);
 
-    #[derive(Serialize)]
-    struct Claims {
-        iss: String,
-        sub: String,
-        aud: String,
-        exp: usize,
-        scope: String,
-    }
-
-    let mut header = Header::new(Algorithm::EdDSA);
-    header.kid = Some("ec044".to_owned());
-    let claims = Claims {
-        iss: ISSUER.to_owned(),
-        sub: SUBJECT.to_owned(),
-        aud: AUDIENCE.to_owned(),
-        exp: (Utc::now().timestamp() + 600) as usize,
-        scope: tunnel_relay::ECHO_OPERATION.to_owned(),
-    };
-    let token = encode(
-        &header,
-        &claims,
-        &EncodingKey::from_ed_der(key.serialized_der()),
-    )
-    .map_err(|error| HarnessError::InvalidInput(format!("ec044 OIDC token: {error}")))?;
-    Ok((verifier, token))
+    Ok(verifier)
 }
 
 fn catalog_fixture(now: DateTime<Utc>) -> CatalogFixture {

@@ -31,6 +31,15 @@ class DriverTests(unittest.TestCase):
         for path in self.certs.values():
             path.write_text("synthetic path only\n", encoding="ascii")
 
+    def test_fixture_credential_paths_start_at_a_private_physical_directory(self) -> None:
+        parent = self.root / "real"
+        parent.mkdir()
+        alias = self.root / "temporary"
+        alias.symlink_to(parent, target_is_directory=True)
+        directory = driver.create_private_root(alias)
+        self.assertEqual(directory.parent, parent.resolve(strict=True))
+        self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+
     def test_cli_uses_mutual_tls_and_loopback_hostname(self) -> None:
         argv = driver.redis_cli_args(
             "/usr/bin/redis-cli", self.certs, "default", 16379

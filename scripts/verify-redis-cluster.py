@@ -527,6 +527,14 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def create_private_root(parent: Path | None = None) -> Path:
+    # The relay refuses symlinks anywhere in a credential path. macOS may
+    # return /var/folders via a symlink even for a private new directory.
+    directory = Path(tempfile.mkdtemp(prefix="agentuplink-redis-cluster-", dir=parent))
+    directory.chmod(0o700)
+    return directory.resolve(strict=True)
+
+
 def main() -> int:
     args = parse_args()
     os.umask(0o077)
@@ -542,8 +550,7 @@ def main() -> int:
     if not args.skip_cargo:
         prepare_binaries(ROOT, args)
 
-    temp_root = Path(tempfile.mkdtemp(prefix="agentuplink-redis-cluster-"))
-    temp_root.chmod(0o700)
+    temp_root = create_private_root()
     fixture_root = temp_root / "fixture"
     fixture = LocalRedisCluster(fixture_root, redis_server, redis_cli, openssl)
     try:
