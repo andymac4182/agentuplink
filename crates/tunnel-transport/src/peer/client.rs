@@ -398,7 +398,8 @@ impl PeerClient {
                 async move {
                     let admission =
                         Self::reserve_carrier_attempt(&budget, initial, deadline).await?;
-                    let reached = client.reach(&destination, deadline, carrier).await?;
+                    let until = choice::attempt_deadline(&budget, order, carrier, deadline);
+                    let reached = client.reach(&destination, until, carrier).await?;
                     Ok((reached, admission))
                 }
             })

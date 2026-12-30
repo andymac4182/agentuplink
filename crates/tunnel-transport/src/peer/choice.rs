@@ -34,6 +34,33 @@ use crate::peer_silence::LastLook;
 /// handshake between continents takes less.
 const HEAD_START: Duration = Duration::from_secs(1);
 
+/// A stalled handshake must leave setup time for another approved carrier
+/// even when the peer or global limit rules out racing a second connection.
+/// Resource snapshots only choose the time slice. Every attempt still needs
+/// a real permit, and no attempt can extend the caller's absolute deadline.
+pub(super) fn attempt_deadline(
+    budget: &mesh_transport::admission::AdmissionBudget,
+    order: &[usize],
+    carrier: usize,
+    deadline: Instant,
+) -> Instant {
+    let remaining = order.iter().rev().take_while(|&&id| id != carrier).count();
+    if remaining == 0 {
+        return deadline;
+    }
+    let usage = budget.usage();
+    let has_room = [usage.peer.connections, usage.global.connections]
+        .iter()
+        .all(|scope| scope.used < scope.maximum);
+    if has_room {
+        return deadline;
+    }
+    let now = Instant::now();
+    let attempts = u32::try_from(remaining + 1).unwrap_or(u32::MAX);
+    let slice = deadline.saturating_duration_since(now) / attempts;
+    deadline.min(now + slice.min(HEAD_START))
+}
+
 /// How a client reaches a peer over one carrier.
 pub(super) enum Dialer {
     Quic,
@@ -137,8 +164,9 @@ pub(super) fn order(carriers: usize, begin_with: usize) -> Vec<usize> {
 /// the next, and a failure starts the next one at once. While one of them is
 /// still waiting for an answer, those that failed are tried again: a relay
 /// that is starting refuses TCP at first, and says nothing over UDP. The
-/// caller gives each dial the same absolute setup deadline. Losing in-flight
-/// dials are dropped, and any losing connected candidates are closed.
+/// caller bounds every dial by the original absolute setup deadline. With
+/// just one free slot an earlier attempt gives way to the next carrier
+/// after its head start. Connected losers are closed before returning.
 pub(super) async fn first_to_connect<T, F>(
     dialers: &[Dialer],
     order: &[usize],
@@ -476,6 +504,59 @@ mod tests {
     impl CancelLosingDial for (mesh_transport::admission::AdmissionReservation, usize) {
         fn cancel_losing_dial(self) {
             drop(self);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_handshake_yields_the_last_slot_before_the_setup_deadline() {
+        use mesh_transport::admission::{
+            AdmissionBudgetDirectory, AdmissionLimits, AdmissionResource,
+        };
+
+        for (peer, global) in [(1, 2), (2, 1)] {
+            let directory = AdmissionBudgetDirectory::new(
+                AdmissionLimits::new(peer, 2, 4, 64),
+                AdmissionLimits::new(global, 2, 4, 64),
+                2,
+            )
+            .unwrap();
+            let budget = directory.budget_for("limited".to_owned()).unwrap();
+            let mut first = Some(
+                budget
+                    .try_reserve(AdmissionResource::Connections, 1)
+                    .unwrap(),
+            );
+            let start = Instant::now();
+            let deadline = start + Duration::from_millis(800);
+            let order = [1, 0];
+            let (winner, carrier) = first_to_connect(&[Dialer::Quic, Dialer::Quic], &order, |id| {
+                let initial = first.take();
+                let budget = budget.clone();
+                async move {
+                    let permit =
+                        PeerClient::reserve_carrier_attempt(&budget, initial, deadline).await?;
+                    let until = attempt_deadline(&budget, &order, id, deadline);
+                    if id == 1 {
+                        assert_eq!(until, start + Duration::from_millis(400));
+                        tokio::time::sleep_until(until).await;
+                        Err(PeerTransportError::Timeout)
+                    } else {
+                        assert_eq!(until, deadline);
+                        Ok((permit, id))
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(carrier, 0);
+            assert!(Instant::now() < deadline);
+            for scope in [budget.usage().peer, budget.usage().global] {
+                assert_eq!(scope.connections.high_water, 1);
+                assert_eq!(scope.connections.used, 1);
+                assert_eq!(scope.queued_work.used, 0);
+            }
+            drop(winner);
+            assert_eq!(budget.usage().global.connections.used, 0);
         }
     }
 
