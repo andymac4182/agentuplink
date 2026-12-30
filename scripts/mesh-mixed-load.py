@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run matched RPC and bulk mesh loads with and without isolation.
 
-The driver reuses scripts/mesh-bench.py for the real H2/H3 peer topology and
-the mesh_bench client phase format. It never builds the benchmark binary.
+Use --link loopback for local H2/H3 trials, or the mesh-bench.py Linux
+namespace topology for shaped links. Supply a previously built benchmark binary.
 Each output line is a native mesh_bench row with comparison metadata added.
 """
 
@@ -16,6 +16,8 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
+import platform
 import signal
 import statistics
 import subprocess
@@ -271,8 +273,15 @@ def inspect_native_row(row: dict[str, Any], *, mode: str, profile: str, side: st
             done = check_integer(load, "done", minimum=1)
             samples = check_integer(load, "latency_samples", minimum=1)
             p99_ms = check_metric(load, "p99_ms")
-            if done is not None and samples is not None and samples != done:
-                errors.append(f"{label}.call: latency sample count differs from completed calls")
+            # Throughput includes warmup calls finishing inside the window.
+            # Latencies follow calls submitted in the window through drain.
+            warm = check_integer(load, "warmup_completions")
+            drained = check_integer(load, "drained_completions")
+            if None not in (done, samples, warm, drained) and (
+                done + drained != samples + warm or warm > min(done, settings["call_c"])
+                or drained > min(samples, settings["call_c"])
+            ):
+                errors.append(f"{label}.call: latency sample count differs after warmup/drain reconciliation")
             input_bytes = int(params["in"])
             output_bytes = int(params["out"])
             verified_requests = check_integer(load, "verified_requests")
@@ -313,7 +322,7 @@ def inspect_native_row(row: dict[str, Any], *, mode: str, profile: str, side: st
                     if done is not None:
                         offered = integer_or_none(nested_load.get("offered"))
                         completed = integer_or_none(nested_load.get("completed"))
-                        if completed != done or offered is None or offered < completed:
+                        if completed != samples or offered != samples:
                             errors.append(f"{label}.call: offered/completed totals differ from the native row")
                 details = record.get("measurement") if isinstance(record, dict) else None
                 if not isinstance(details, dict):
@@ -325,12 +334,12 @@ def inspect_native_row(row: dict[str, Any], *, mode: str, profile: str, side: st
                     rejections = integer_or_none(details.get("rejections"))
                     nested_refusals = integer_or_none(details.get("refusals"))
                     nested_errors = integer_or_none(details.get("errors"))
-                    if (done is not None and verified != done) or failed != 0:
+                    if verified != samples or failed != 0:
                         errors.append(f"{label}.call: measured successes/failures differ from verified calls")
                     if any(value is None or value != 0 for value in
                            (nested_timeouts, rejections, nested_refusals, nested_errors)):
                         errors.append(f"{label}.call: measured timeout, rejection, refusal or error count is nonzero/missing")
-                    if record.get("success_count") != done or record.get("failure_count") != 0:
+                    if record.get("success_count") != samples or record.get("failure_count") != 0:
                         errors.append(f"{label}.call: measurement record success/failure totals disagree")
                     if record.get("verdict") != "passed" or record.get("measurement", {}).get("deadline_met") is not True:
                         errors.append(f"{label}.call: measurement deadline or verdict did not pass")
@@ -344,7 +353,7 @@ def inspect_native_row(row: dict[str, Any], *, mode: str, profile: str, side: st
                         minimum = integer_or_none(latency.get("minimum_sample_count"))
                         if (not valid_samples or len(samples_ns) != verified
                                 or latency.get("sample_count") != verified
-                                or minimum is None or len(samples_ns) < minimum
+                                or minimum != settings["min_samples"] or len(samples_ns) < minimum
                                 or latency.get("status") != "sufficient"):
                             errors.append(f"{label}.call: raw latency sample count/status is invalid")
                         elif samples_ns:
@@ -399,15 +408,15 @@ def counterbalanced_order(repeat: int) -> list[str]:
 
 
 def validate_link(value: str) -> None:
-    if value == "veth":
+    if value in ("veth", "loopback"):
         return
     pieces = value.split(":")
     if len(pieces) != 2:
-        raise ValueError("--link must be veth or RTT_MS:LOSS_PERCENT")
+        raise ValueError("--link must be loopback, veth or RTT_MS:LOSS_PERCENT")
     try:
         rtt_ms, loss_percent = (float(piece) for piece in pieces)
     except ValueError as error:
-        raise ValueError("--link must be veth or RTT_MS:LOSS_PERCENT") from error
+        raise ValueError("--link must be loopback, veth or RTT_MS:LOSS_PERCENT") from error
     if (not math.isfinite(rtt_ms) or rtt_ms < 0
             or not math.isfinite(loss_percent) or not 0 <= loss_percent <= 100):
         raise ValueError("--link RTT must be >= 0 and loss must be between 0 and 100")
@@ -551,40 +560,7 @@ def compare_thresholds(rows: list[dict[str, Any]], policy: dict[str, Any]) -> li
     return failures
 
 
-def run_one(args: argparse.Namespace, *, side: str, mode: str, profile: str,
-            repeat: int, order: list[str], serial: int, work_dir: Path) -> dict[str, Any]:
-    revision = args.baseline_revision if side == "baseline" else args.candidate_revision
-    binary = args.baseline_binary if side == "baseline" else args.candidate_binary
-    isolation = SIDES[side]
-    settings = {
-        "call_c": args.call_c,
-        "call_in": args.call_in,
-        "call_out": args.call_out,
-        "bulk_k": args.bulk_k,
-        "bulk_bytes": args.bulk_bytes,
-        "rpc_slots": args.rpc_slots,
-        "bulk_slots": args.bulk_slots,
-        "pause_ms": args.pause_ms,
-        "warm_ms": args.warm_ms,
-        "duration_s": args.duration_s,
-        "min_samples": args.min_samples,
-        "streams": args.streams,
-        "workers": args.workers,
-        "seed": args.seed,
-        "repeat": repeat,
-    }
-    identity = match_id(mode, profile, repeat, settings)
-    phase = phase_parts(profile, side=side, match_id=identity, repeat=repeat,
-                        call_c=args.call_c, call_in=args.call_in, call_out=args.call_out,
-                        bulk_k=args.bulk_k, bulk_bytes=args.bulk_bytes,
-                        pause_ms=args.pause_ms, warm_ms=args.warm_ms,
-                        duration_s=args.duration_s, min_samples=args.min_samples)
-    common_settings = (
-        f"adapter=relay conns=1 streams={args.streams} rpc-slots={args.rpc_slots} "
-        f"bulk-slots={args.bulk_slots} workers={args.workers} "
-        f"seed={args.seed} toolchain={args.toolchain}"
-    )
-    variant = f"{side}:{mode} {common_settings} isolation={isolation} measure=1 revision={revision}"
+def run_namespace(args, binary, variant, phase, mode, serial, work_dir):
     tag = f"{(os.getpid() + serial) & 0xffff:04x}"
     raw_path = work_dir / f"native-{serial}.jsonl"
     command = [
@@ -653,6 +629,75 @@ def run_one(args: argparse.Namespace, *, side: str, mode: str, profile: str,
         row["failed"] = process_failure
     if completed and completed.returncode != 0 and not row.get("failed"):
         row["failed"] = f"mesh-bench.py exited {completed.returncode}: {completed.stderr.strip()}"
+    return row
+
+
+def run_loopback(args, binary, revision, phase, mode, isolation, work_dir):
+    runner = runpy.run_path(str(ROOT / "scripts" / "mesh-loopback.py"))
+    artifact = runner["variant"](binary, revision, "relay")
+    certs = work_dir / "certs"
+    if not certs.exists():
+        subprocess.run([binary, "gen", certs, "2"], check=True, timeout=30)
+    options = {
+        "conns": 1, "streams": args.streams, "rpc-slots": args.rpc_slots,
+        "bulk-slots": args.bulk_slots, "workers": args.workers, "seed": args.seed,
+        "measure": 1, "isolation": isolation, "revision": revision,
+        "toolchain": args.toolchain,
+    }
+    fields = [field for key, value in options.items() for field in (f"--{key}", str(value))]
+    row, client, server = runner["run_local"](
+        artifact, certs, phase, mode=mode, options=fields, timeout=args.trial_timeout_s,
+    )
+    if any(item["cpu_s"] <= 0 or item["peak_rss_bytes"] <= 0 for item in (client, server)):
+        row["failed"] = "missing process CPU or peak RSS"
+    row.update(process_usage={"client": client, "server": server},
+               source_commit=args.runner_commit, source_clean=args.runner_clean)
+    return row
+
+
+def run_one(args: argparse.Namespace, *, side: str, mode: str, profile: str,
+            repeat: int, order: list[str], serial: int, work_dir: Path) -> dict[str, Any]:
+    revision = args.baseline_revision if side == "baseline" else args.candidate_revision
+    binary = args.baseline_binary if side == "baseline" else args.candidate_binary
+    isolation = SIDES[side]
+    settings = {
+        "call_c": args.call_c,
+        "call_in": args.call_in,
+        "call_out": args.call_out,
+        "bulk_k": args.bulk_k,
+        "bulk_bytes": args.bulk_bytes,
+        "rpc_slots": args.rpc_slots,
+        "bulk_slots": args.bulk_slots,
+        "pause_ms": args.pause_ms,
+        "warm_ms": args.warm_ms,
+        "duration_s": args.duration_s,
+        "min_samples": args.min_samples,
+        "streams": args.streams,
+        "workers": args.workers,
+        "seed": args.seed,
+        "repeat": repeat,
+    }
+    identity = match_id(mode, profile, repeat, settings)
+    phase = phase_parts(profile, side=side, match_id=identity, repeat=repeat,
+                        call_c=args.call_c, call_in=args.call_in, call_out=args.call_out,
+                        bulk_k=args.bulk_k, bulk_bytes=args.bulk_bytes,
+                        pause_ms=args.pause_ms, warm_ms=args.warm_ms,
+                        duration_s=args.duration_s, min_samples=args.min_samples)
+    common_settings = (
+        f"adapter=relay conns=1 streams={args.streams} rpc-slots={args.rpc_slots} "
+        f"bulk-slots={args.bulk_slots} workers={args.workers} "
+        f"seed={args.seed} toolchain={args.toolchain}"
+    )
+    variant = f"{side}:{mode} {common_settings} isolation={isolation} measure=1 revision={revision}"
+    if args.link == "loopback":
+        row = run_loopback(args, binary, revision, phase, mode, isolation, work_dir)
+    else:
+        row = run_namespace(args, binary, variant, phase, mode, serial, work_dir)
+    for field, expected in (("phase", phase), ("isolation", isolation),
+                            ("connections_per_peer", 1), ("streams_per_connection", args.streams),
+                            ("rpc_slots", args.rpc_slots), ("bulk_slots", args.bulk_slots)):
+        if row.get(field) != expected:
+            row.setdefault("failed", f"native {field} differs from requested workload")
     runner_commit = row.get("source_commit")
     runner_clean = row.pop("source_clean", None)
     row.update({
@@ -663,14 +708,12 @@ def run_one(args: argparse.Namespace, *, side: str, mode: str, profile: str,
         "match_id": identity,
         "pair_order": order,
         "trial_order": order.index(side),
-        "isolation": isolation,
         "revision": revision,
         "source_commit": revision,
         "commit": revision[:8],
         "runner_source_commit": runner_commit,
         "runner_source_clean": runner_clean,
         "binary_sha256": args.binary_digests[side],
-        "phase": phase,
         "settings": common_settings,
         "link": args.link,
         "rate_mbit": args.rate_mbit,
@@ -740,7 +783,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--rounds", type=positive_int, default=4,
                         help="even number of counterbalanced baseline/candidate pairs")
     result.add_argument("--link", required=True,
-                        help="mesh-bench link: veth or RTT_MS:LOSS_PERCENT")
+                        help="loopback (unshaped), veth or RTT_MS:LOSS_PERCENT")
     result.add_argument("--rate-mbit", type=float, default=1000)
     result.add_argument("--buffer-ms", type=float, default=50)
     result.add_argument("--mtu", type=positive_int, default=1500)
@@ -798,6 +841,10 @@ def validate_args(args: argparse.Namespace) -> tuple[list[str], list[str]]:
     if args.buffer_ms < 0 or not math.isfinite(args.buffer_ms):
         raise ValueError("--buffer-ms must be finite and >= 0")
     validate_link(args.link)
+    if args.link == "loopback":
+        if args.pin or (args.rate_mbit, args.buffer_ms, args.mtu) != (1000, 50, 1500):
+            raise ValueError("loopback does not configure pinning, link rate, buffer or MTU")
+        args.rate_mbit = args.buffer_ms = args.mtu = None
     if not args.toolchain.strip() or any(character.isspace() for character in args.toolchain):
         raise ValueError("--toolchain must be a non-empty token without whitespace")
     modes = args.mode or ["h2", "h3"]
@@ -843,6 +890,9 @@ def validate_args(args: argparse.Namespace) -> tuple[list[str], list[str]]:
         "baseline_revision": args.baseline_revision,
         "candidate_revision": args.candidate_revision,
     }
+    if args.link == "loopback":
+        settings["host"] = {"system": platform.system(), "release": platform.release(),
+                            "arch": platform.machine(), "cpus": os.cpu_count()}
     args.configuration_sha256 = hashlib.sha256(
         json.dumps(settings, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     args.experiment_settings = settings
@@ -871,7 +921,12 @@ def main(argv: list[str] | None = None) -> int:
                 baseline_revision=args.baseline_revision,
                 candidate_revision=args.candidate_revision,
                 configuration_sha256=args.configuration_sha256)
-        if sys.platform != "linux" or os.geteuid() != 0:
+        if args.link == "loopback":
+            args.runner_commit = subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+            args.runner_clean = not subprocess.check_output(
+                ["git", "status", "--porcelain", "--untracked-files=no"], cwd=ROOT, text=True)
+        elif sys.platform != "linux" or os.geteuid() != 0:
             raise ValueError("the real mesh-bench namespace harness requires Linux and root")
 
         settings = {

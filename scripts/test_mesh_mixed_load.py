@@ -58,6 +58,8 @@ class MixedLoadReportTests(unittest.TestCase):
             "load": "call",
             "done": done,
             "latency_samples": done,
+            "warmup_completions": 0,
+            "drained_completions": 0,
             "p99_ms": 3.0,
             "elapsed_ns": 5_000_000_000,
             "errors": 0,
@@ -258,6 +260,26 @@ class MixedLoadReportTests(unittest.TestCase):
         row, phase, match = self.valid_row()
         row["loads"][0]["latency_samples"] = 3
         with self.assertRaisesRegex(mesh.ReportError, "latency sample count differs"):
+            self.validate(row, phase, match)
+
+    def test_warmup_and_drain_are_verified_against_the_correct_cohort(self):
+        for warm, drained in ((1, 0), (0, 1), (1, 1)):
+            row, phase, match = self.valid_row()
+            call = row["loads"][0]
+            done = call["done"] + warm - drained
+            call.update(done=done, verified_requests=done, verified_replies=done,
+                        warmup_completions=warm, drained_completions=drained,
+                        verified_request_bytes=done * 256, verified_reply_bytes=done * 1024,
+                        bytes=done * 1280)
+            self.validate(row, phase, match)
+            call["drained_completions"] += 1
+            with self.assertRaisesRegex(mesh.ReportError, "warmup/drain reconciliation"):
+                self.validate(row, phase, match)
+
+    def test_minimum_sample_count_cannot_be_lowered_in_report(self):
+        row, phase, match = self.valid_row()
+        row["loads"][0]["measurement"]["measurement"]["latency"]["minimum_sample_count"] = 1
+        with self.assertRaisesRegex(mesh.ReportError, "raw latency sample"):
             self.validate(row, phase, match)
 
     def test_counterbalanced_pairs_preserve_same_match_settings(self):
