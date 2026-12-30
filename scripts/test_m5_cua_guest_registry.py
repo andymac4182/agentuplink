@@ -3,6 +3,7 @@
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
+import json
 import runpy
 import tarfile
 from tempfile import TemporaryDirectory
@@ -45,10 +46,25 @@ class GuestRegistry(unittest.TestCase):
         (latest.parent / "unrelated.crate").write_bytes(b"unrelated")
         (self.registry / "credentials.toml").write_bytes(b"unused fixture")
         with self.archive() as data:
-            self.assertEqual(len(data.getmembers()), 9)
-            self.assertEqual(set(data.getnames()), set(GUEST["inputs"](self.lock)))
+            config = f"index/{GUEST['SPARSE']}/config.json"
+            self.assertEqual(len(data.getmembers()), 10)
+            self.assertEqual(set(data.getnames()), set(GUEST["inputs"](self.lock)) | {config})
             self.assertTrue(all(entry.isfile() and entry.mtime == 0 for entry in data))
             self.assertEqual(data.extractfile(latest.relative_to(self.registry).as_posix()).read(), latest.read_bytes())
+
+    def test_offline_index_uses_only_public_registry_metadata(self):
+        self.add_package("bytes")
+        config = f"index/{GUEST['SPARSE']}/config.json"
+        (self.registry / config).write_bytes(b"local settings must not be copied")
+        with self.archive() as data:
+            self.assertEqual(json.load(data.extractfile(config)), {
+                "dl": "https://static.crates.io/crates",
+                "api": "https://crates.io",
+            })
+
+    def test_local_packages_need_no_registry(self):
+        with self.archive() as data:
+            self.assertEqual(data.getnames(), [])
 
     def test_mismatched_or_missing_archive_is_rejected(self):
         path = self.add_package("abc")

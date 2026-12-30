@@ -44,9 +44,21 @@ def inputs(lock):
     return selected
 
 
+def add_file(archive, name, contents):
+    # Keep host ownership and timestamps out of the guest.
+    entry = tarfile.TarInfo(name)
+    entry.size = len(contents)
+    archive.addfile(entry, BytesIO(contents))
+
+
 def write_archive(lock, registry, output):
     files = inputs(lock)
     with tarfile.open(fileobj=output, mode="w|") as archive:
+        if files:
+            # A fresh Cargo home needs the sparse registry descriptor even
+            # offline. Synthesize it without reading any host configuration.
+            add_file(archive, f"index/{SPARSE}/config.json",
+                     b'{"dl":"https://static.crates.io/crates","api":"https://crates.io"}')
         for name, checksum in sorted(files.items()):
             path = registry / name
             if not path.is_file() or path.resolve() != path:
@@ -54,11 +66,7 @@ def write_archive(lock, registry, output):
             contents = path.read_bytes()
             if checksum is not None and sha256(contents).hexdigest() != checksum:
                 raise ValueError(f"archive does not match Cargo.lock: {name}")
-            # Only write file bytes. Do not copy host ownership, timestamps,
-            # Cargo configuration, credentials or unrelated registry data.
-            entry = tarfile.TarInfo(name)
-            entry.size = len(contents)
-            archive.addfile(entry, BytesIO(contents))
+            add_file(archive, name, contents)
 
 
 if __name__ == "__main__":

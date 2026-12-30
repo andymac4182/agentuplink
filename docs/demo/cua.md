@@ -132,9 +132,12 @@ RELAY_BIN="${CARGO_TARGET_DIR:-target}/debug/tunnel-relay" \
 
 `build-client` takes about 20 minutes on 4 vCPU. The host needs Python
 3.11 or later and Cargo's default crates.io sparse registry. The script
-selects one commit for the source and lockfile. It sends only the locked
-crates.io archives and their sparse index entries, checking each archive
-against the lockfile checksum. The clone downloads `rustup` and Rust
+selects one commit for the source and lockfile. It checks each locked
+crates.io archive against its checksum and sends the archives and their
+sparse index entries. A fresh offline Cargo home also needs the public
+registry descriptor. The script generates that file from the two public
+crates.io URLs and leaves host configuration and credentials on the host.
+The clone downloads `rustup` and Rust
 1.100.1 from the official distribution, then builds with `--offline --locked`. A Docker cross-build (`rust:1.95.0`, Debian 13, glibc
 2.41) was tried first. It is not recommended: its I/O through bind mounts
 stalled, and its glibc is newer than the guest's 2.39.
