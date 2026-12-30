@@ -36,7 +36,7 @@ use bytes::{Buf, Bytes};
 use futures_util::{Sink, Stream};
 use http::{Request, Response, StatusCode};
 use mesh_transport::admission::{
-    AdmissionBudget, AdmissionReservation, AdmissionResource, GlobalAdmissionReservation,
+    AdmissionReservation, AdmissionResource, GlobalAdmissionReservation,
 };
 use mesh_transport::http2::{self as shared_h2, ClientTls as SharedClientTls, PeerIdentity};
 use mesh_transport::requests::RequestGuard;
@@ -60,8 +60,7 @@ use super::{
     PeerServerConnectionDiagnostics, PeerServerStream, PeerShutdownMode, PeerTransportError,
     PeerTransportLimits, Places, PlannedDrainSignal, PlannedDrainStep, SharedPeerPins,
     VerifyPinSnapshot, drain_peer_tasks_without_recording_task_errors, join_handle_until,
-    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher,
-    stream_budgets_with_admission,
+    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher, stream_budgets,
     wire::{ServerRx, ServerTx},
 };
 use crate::{
@@ -1402,7 +1401,6 @@ where
                             cancel,
                             planned,
                             limits,
-                            peer_admission,
                             connection_bytes,
                             stream_admission,
                             permit,
@@ -1548,7 +1546,6 @@ async fn serve_pending_stream<P, H>(
     cancel: CancellationToken,
     planned: PlannedDrainSignal,
     limits: PeerTransportLimits,
-    admission: AdmissionBudget,
     connection_bytes: Arc<std::sync::atomic::AtomicUsize>,
     stream_admission: AdmissionReservation,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -1585,7 +1582,7 @@ where
         let stream = PeerServerStream::new(
             ServerTx::H2(send),
             ServerRx::H2(Some(recv)),
-            stream_budgets_with_admission(&limits, connection_bytes, permit, stream_admission),
+            stream_budgets(&limits, connection_bytes, permit, stream_admission),
             limits.idle_timeout,
         );
         tokio::select! {

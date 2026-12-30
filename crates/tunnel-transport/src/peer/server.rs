@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Bytes;
 use mesh_transport::admission::{
-    AdmissionBudget, AdmissionReservation, AdmissionResource, GlobalAdmissionReservation,
+    AdmissionReservation, AdmissionResource, GlobalAdmissionReservation,
 };
 use mesh_transport::requests::{RequestGuard, RequestOutcome};
 use tokio::{
@@ -27,8 +27,7 @@ use super::{
     PeerTcpListener, PeerTransportError, PeerTransportLimits, PlannedDrainSignal, PlannedDrainStep,
     SharedPeerPins, VerifyPinSnapshot, configure_quic_connection, drain_peer_tasks,
     drain_peer_tasks_with_grace, drain_peer_tasks_without_recording_task_errors, join_handle_until,
-    join_handle_until_bounded, map_probe_error, spawn_pin_watcher, stream_budgets_with_admission,
-    tcp,
+    join_handle_until_bounded, map_probe_error, spawn_pin_watcher, stream_budgets, tcp,
     wire::{H3Tx, ServerRx, ServerTx},
 };
 use crate::{
@@ -739,7 +738,6 @@ where
                         policy,
                         handler,
                         limits,
-                        peer_admission,
                         connection_bytes,
                         stream_admission,
                         permit,
@@ -1032,7 +1030,6 @@ pub(super) async fn handle_incoming_stream<P, H>(
     policy: Arc<P>,
     handler: Arc<H>,
     limits: PeerTransportLimits,
-    admission: AdmissionBudget,
     connection_bytes: Arc<AtomicUsize>,
     stream_admission: AdmissionReservation,
     permit: OwnedSemaphorePermit,
@@ -1091,8 +1088,7 @@ where
             stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
             return Ok(());
         }
-        let budgets =
-            stream_budgets_with_admission(&limits, connection_bytes, permit, stream_admission);
+        let budgets = stream_budgets(&limits, connection_bytes, permit, stream_admission);
         let (send, recv) = stream.split();
         let stream = PeerServerStream::new(
             ServerTx::H3(H3Tx::new(send)),

@@ -5,6 +5,7 @@ use super::*;
 use crate::{load_peer_client_config_from_pem, load_peer_server_config_from_pem};
 use h3::quic::SendStream as _;
 use mesh_test_support::flow::{UploadEnd, partial_upload};
+use mesh_transport::admission::AdmissionResource;
 use rcgen::{
     BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
     SanType,
@@ -328,6 +329,9 @@ async fn planned_resolver_case(case: ResolverCase, prove_drain: bool) -> TestRes
             },
         );
         let permits = Arc::new(Semaphore::new(2));
+        let admission = limits()
+            .default_inbound_admission_directory()?
+            .budget_for("resolver-peer".to_owned())?;
         let bytes = Arc::new(AtomicUsize::new(0));
         let first = timeout(BOUND, h3_connection.accept())
             .await??
@@ -341,6 +345,7 @@ async fn planned_resolver_case(case: ResolverCase, prove_drain: bool) -> TestRes
             handler.clone(),
             limits(),
             bytes.clone(),
+            admission.try_reserve(AdmissionResource::ActiveStreams, 1)?,
             permits.clone().acquire_owned().await?,
             None,
             server_cancel.child_token(),
@@ -370,6 +375,7 @@ async fn planned_resolver_case(case: ResolverCase, prove_drain: bool) -> TestRes
                 handler,
                 limits(),
                 bytes,
+                admission.try_reserve(AdmissionResource::ActiveStreams, 1)?,
                 permits.acquire_owned().await?,
                 None,
                 server_cancel.child_token(),
@@ -762,7 +768,11 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
     };
     let checkout = client.pool().checkout(request, async |dial| {
         assert!(dial.begin_with == 0 && !dial.peer_closes);
-        let dialed = client.dial_in_turn(dial).await?;
+        let budget = client
+            .admission_directory()
+            .budget_for(destination.admission_key().to_owned())?;
+        let connection = budget.try_reserve(AdmissionResource::Connections, 1)?;
+        let dialed = client.dial_in_turn(dial, budget, connection).await?;
         assert_eq!(client.connections.available_permits(), max_connections - 1);
         assert!(dialed.connection.quic().close_reason().is_none());
         // Shutdown begins and completes with the dial still out: it has

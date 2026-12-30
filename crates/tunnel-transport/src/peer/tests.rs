@@ -77,8 +77,8 @@ fn relay_ids_separate_shared_tls_names_and_join_alternate_routes() {
     assert_eq!(directory.global_usage().connections.used, 0);
 }
 
-#[test]
-fn shared_peer_directory_bounds_links_across_clients_and_preserves_global_exhaustion() {
+#[tokio::test]
+async fn shared_peer_directory_bounds_links_across_clients_and_preserves_global_exhaustion() {
     use mesh_transport::admission::{
         AdmissionBudgetDirectory, AdmissionError, AdmissionLimits, AdmissionResource,
         AdmissionScope,
@@ -104,6 +104,12 @@ fn shared_peer_directory_bounds_links_across_clients_and_preserves_global_exhaus
     );
     let first = make_client().with_admission_directory(Arc::clone(&directory));
     let second = make_client().with_admission_directory(Arc::clone(&directory));
+    assert!(Arc::ptr_eq(&first.admission_directory(), &directory));
+    assert!(Arc::ptr_eq(
+        &first.clone().admission_directory(),
+        &directory
+    ));
+    assert!(Arc::ptr_eq(&second.admission_directory(), &directory));
     let a = first.admission.budget_for("peer-a".to_owned()).unwrap();
     let same_a = second.admission.budget_for("peer-a".to_owned()).unwrap();
     let b = second.admission.budget_for("peer-b".to_owned()).unwrap();
@@ -215,27 +221,6 @@ fn bidirectional_default_preserves_each_directional_connection_ceiling() {
         assert_eq!(usage.global.charged_bytes.maximum, 8 * 64);
         assert_eq!(directory.max_peers(), limits.max_destinations);
     }
-}
-
-#[test]
-fn client_exposes_the_exact_directory_installed_for_server_sharing() {
-    use mesh_transport::admission::{AdmissionBudgetDirectory, AdmissionLimits};
-
-    let directory = Arc::new(
-        AdmissionBudgetDirectory::new(
-            AdmissionLimits::new(2, 4, 8, 16),
-            AdmissionLimits::new(4, 8, 16, 32),
-            4,
-        )
-        .unwrap(),
-    );
-    let client = make_client().with_admission_directory(Arc::clone(&directory));
-
-    assert!(Arc::ptr_eq(&client.admission_directory(), &directory));
-    assert!(Arc::ptr_eq(
-        &client.clone().admission_directory(),
-        &client.admission_directory()
-    ));
 }
 
 #[test]

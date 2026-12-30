@@ -52,7 +52,7 @@ pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
 use client::Dialed;
 use config::{
     CAPACITY_RELEASE_GRACE, VerifyPinSnapshot, configure_quic_connection, map_probe_error,
-    stream_budgets, stream_budgets_with_admission, with_checkout_deadline,
+    stream_budgets, with_checkout_deadline,
 };
 #[cfg(test)]
 use config::{DEFAULT_PEER_DRAIN_TIMEOUT, DEFAULT_PEER_IDLE_TIMEOUT};

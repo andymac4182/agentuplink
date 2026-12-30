@@ -1002,20 +1002,6 @@ pub(super) fn stream_budgets(
     limits: &PeerTransportLimits,
     connection_bytes: Arc<AtomicUsize>,
     permit: OwnedSemaphorePermit,
-) -> (StreamLease, StreamLease) {
-    StreamLease::pair(
-        permit,
-        connection_bytes,
-        limits.max_stream_body_bytes,
-        limits.max_connection_body_bytes,
-        limits.max_chunk_bytes,
-    )
-}
-
-pub(super) fn stream_budgets_with_admission(
-    limits: &PeerTransportLimits,
-    connection_bytes: Arc<AtomicUsize>,
-    permit: OwnedSemaphorePermit,
     admission: AdmissionReservation,
 ) -> (StreamLease, StreamLease) {
     StreamLease::pair_with_admission(
