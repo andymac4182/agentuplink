@@ -10,13 +10,15 @@ use std::fmt;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use tunnel_authority_core::{DeviceId, OwnerToken, ServiceId, TenantId, ValidatedAccessToken};
+use tunnel_authority_core::{
+    CallerRoute, DeviceId, OwnerToken, ServiceId, TenantId, ValidatedAccessToken, VerifiedCaller,
+};
 
 use crate::error::{EnvelopeValidationError, InternalErrorCode};
 use crate::membership::VerifiedPeerBinding;
 
 /// The only schema version understood by this crate.
-pub const ENVELOPE_SCHEMA_VERSION: u16 = 1;
+pub const ENVELOPE_SCHEMA_VERSION: u16 = 2;
 /// The encoded envelope limit.  This is checked before JSON parsing.
 pub const MAX_ENVELOPE_BYTES: usize = 8 * 1024;
 /// Every peer forward consumes exactly one direct hop.
@@ -269,62 +271,46 @@ impl DeviceAuthenticationContext {
     }
 }
 
-/// A consumer bearer that may cross a private peer link only when it is
-/// bound to the exact owner token in the destination.
-///
-/// The owner must independently validate this JWT with the configured OIDC
-/// verifier and catalog.  A peer-provided principal header is not represented
-/// by this type and can never authorize a consumer stream.
+/// A provider-verified caller context that may cross a private peer link only
+/// when it is bound to the exact owner token in the destination. Raw caller
+/// credentials are deliberately absent; the owner repeats current catalog
+/// membership, tenant, scope and grant checks against this immutable context.
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ForwardedConsumerBearer {
+pub struct ForwardedCallerContext {
     #[serde(with = "strict_owner_token")]
     pub destination_owner: OwnerToken,
-    #[serde(rename = "bearer_token")]
-    token: String,
+    pub verified_caller: VerifiedCaller,
 }
 
-impl ForwardedConsumerBearer {
+impl ForwardedCallerContext {
     pub fn new(
-        token: impl Into<String>,
+        verified_caller: VerifiedCaller,
         destination_owner: OwnerToken,
     ) -> Result<Self, EnvelopeValidationError> {
-        let bearer = Self {
+        let caller = Self {
             destination_owner,
-            token: token.into(),
+            verified_caller,
         };
-        bearer.validate()?;
-        Ok(bearer)
-    }
-
-    /// Expose the bearer only to the owner-side JWT verifier.  Callers must
-    /// not log or copy this value into diagnostics.
-    #[must_use]
-    pub fn token(&self) -> &str {
-        &self.token
+        caller.validate()?;
+        Ok(caller)
     }
 
     fn validate(&self) -> Result<(), EnvelopeValidationError> {
         validate_owner_token(&self.destination_owner)?;
-        if self.token.is_empty()
-            || self.token.len() > MAX_CERTIFICATE_FIELD_BYTES * 8
-            || self
-                .token
-                .chars()
-                .any(|character| character.is_control() || character.is_whitespace())
-        {
-            return Err(EnvelopeValidationError::InvalidConsumerBearer);
-        }
+        self.verified_caller
+            .validate()
+            .map_err(|_| EnvelopeValidationError::InvalidVerifiedCaller)?;
         Ok(())
     }
 }
 
-impl fmt::Debug for ForwardedConsumerBearer {
+impl fmt::Debug for ForwardedCallerContext {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("ForwardedConsumerBearer")
+            .debug_struct("ForwardedCallerContext")
             .field("destination_owner", &self.destination_owner)
-            .field("bearer_token", &"<redacted>")
+            .field("verified_caller", &self.verified_caller)
             .finish()
     }
 }
@@ -357,14 +343,17 @@ pub struct DeviceDataRequest {
     pub bytes: Vec<u8>,
 }
 
-/// Consumer bytes and the scope that the owner must independently check in
-/// the JWT/catalog before allocating a stream.
+/// Consumer bytes and a provider-verified caller context. The owner checks
+/// both the private forwarding policy and the exact original public route
+/// policy against current catalog state before allocating a stream.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsumerStreamsRequest {
     pub stream_id: String,
     pub required_scope: String,
-    pub bearer: ForwardedConsumerBearer,
+    pub public_route: CallerRoute,
+    pub is_upgrade: bool,
+    pub caller: ForwardedCallerContext,
     pub bytes: Vec<u8>,
 }
 
@@ -583,23 +572,49 @@ impl RequestEnvelope {
             InternalRequest::ConsumerStreams(request) => {
                 validate_identifier("consumer_streams.stream_id", &request.stream_id)?;
                 validate_identifier("consumer_streams.required_scope", &request.required_scope)?;
-                request.bearer.validate()?;
-                if request.bearer.destination_owner != self.destination.owner_token {
-                    return Err(EnvelopeValidationError::ConsumerBearerOwnerMismatch);
+                if request.public_route == CallerRoute::PeerForwarded
+                    || (matches!(
+                        request.public_route,
+                        CallerRoute::Streaming | CallerRoute::WebSocketUpgrade
+                    ) && !request.is_upgrade)
+                    || (request.is_upgrade
+                        && !matches!(
+                            request.public_route,
+                            CallerRoute::Streaming
+                                | CallerRoute::WebSocketUpgrade
+                                | CallerRoute::Files
+                                | CallerRoute::HttpForward
+                                | CallerRoute::ExitGroup
+                        ))
+                {
+                    return Err(EnvelopeValidationError::RoutePayloadMismatch);
+                }
+                request.caller.validate()?;
+                if request.caller.destination_owner != self.destination.owner_token {
+                    return Err(EnvelopeValidationError::ConsumerContextOwnerMismatch);
                 }
                 let owner_access =
-                    owner_access.ok_or(EnvelopeValidationError::OwnerJwtValidationRequired)?;
+                    owner_access.ok_or(EnvelopeValidationError::OwnerCallerValidationRequired)?;
+                if request.caller.verified_caller.expires_at <= now {
+                    return Err(EnvelopeValidationError::ConsumerContextExpired);
+                }
+                let caller = &request.caller.verified_caller;
+                let Some(principal) = caller.catalog_principal() else {
+                    return Err(EnvelopeValidationError::ConsumerContextIdentityMismatch);
+                };
+                if owner_access.issuer != principal.issuer_namespace
+                    || owner_access.subject != principal.subject
+                {
+                    return Err(EnvelopeValidationError::ConsumerContextIdentityMismatch);
+                }
                 if owner_access.expires_at <= now {
-                    return Err(EnvelopeValidationError::OwnerJwtExpired);
+                    return Err(EnvelopeValidationError::OwnerCallerExpired);
                 }
                 if owner_access.consumer.tenant_id != self.destination.tenant_id {
-                    return Err(EnvelopeValidationError::OwnerJwtTenantMismatch);
+                    return Err(EnvelopeValidationError::OwnerCallerTenantMismatch);
                 }
                 if !owner_access.scopes.contains(&request.required_scope) {
-                    return Err(EnvelopeValidationError::OwnerJwtScopeMissing);
-                }
-                if request.bearer.token().is_empty() {
-                    return Err(EnvelopeValidationError::InvalidConsumerBearer);
+                    return Err(EnvelopeValidationError::OwnerCallerScopeMissing);
                 }
             }
             InternalRequest::OperationStatus(request) => {
@@ -738,13 +753,15 @@ pub fn validation_error_code(error: &EnvelopeValidationError) -> InternalErrorCo
         }
         EnvelopeValidationError::DeviceCertificateNotYetValid
         | EnvelopeValidationError::DeviceCertificateExpired
-        | EnvelopeValidationError::ConsumerBearerMissing
-        | EnvelopeValidationError::ConsumerBearerOwnerMismatch
-        | EnvelopeValidationError::OwnerJwtValidationRequired
-        | EnvelopeValidationError::OwnerJwtExpired
-        | EnvelopeValidationError::OwnerJwtTenantMismatch
-        | EnvelopeValidationError::OwnerJwtScopeMissing
-        | EnvelopeValidationError::InvalidConsumerBearer
+        | EnvelopeValidationError::ConsumerContextMissing
+        | EnvelopeValidationError::ConsumerContextOwnerMismatch
+        | EnvelopeValidationError::ConsumerContextExpired
+        | EnvelopeValidationError::ConsumerContextIdentityMismatch
+        | EnvelopeValidationError::OwnerCallerValidationRequired
+        | EnvelopeValidationError::OwnerCallerExpired
+        | EnvelopeValidationError::OwnerCallerTenantMismatch
+        | EnvelopeValidationError::OwnerCallerScopeMissing
+        | EnvelopeValidationError::InvalidVerifiedCaller
         | EnvelopeValidationError::DeviceAuthenticationMissing
         | EnvelopeValidationError::DeviceBindingMismatch
         | EnvelopeValidationError::DeviceBindingExpired => InternalErrorCode::CredentialInvalid,
@@ -896,6 +913,21 @@ mod tests {
             .expect("test peer is valid")
     }
 
+    fn verified_caller(now: DateTime<Utc>, subject: &str) -> VerifiedCaller {
+        VerifiedCaller::new(
+            tunnel_authority_core::CallerPrincipal::new(
+                tunnel_authority_core::CallerKind::User,
+                "https://issuer.example",
+                subject,
+            )
+            .expect("test principal is valid"),
+            None,
+            BTreeSet::from(["service:read".to_owned()]),
+            now + Duration::seconds(30),
+        )
+        .expect("test caller is valid")
+    }
+
     fn base(route: InternalRoute, request: InternalRequest) -> RequestEnvelope {
         RequestEnvelope::new(
             route,
@@ -951,12 +983,14 @@ mod tests {
     }
 
     fn consumer(now: DateTime<Utc>) -> (RequestEnvelope, ValidatedAccessToken) {
-        let bearer = ForwardedConsumerBearer::new("secret.jwt.value", owner())
-            .expect("test bearer is valid");
+        let caller = ForwardedCallerContext::new(verified_caller(now, "user-1"), owner())
+            .expect("test caller context is valid");
         let request = InternalRequest::ConsumerStreams(ConsumerStreamsRequest {
             stream_id: "stream-1".into(),
             required_scope: "service:read".into(),
-            bearer,
+            public_route: CallerRoute::Unary,
+            is_upgrade: false,
+            caller,
             bytes: Vec::new(),
         });
         let mut envelope = base(InternalRoute::ConsumerStreams, request);
@@ -1189,7 +1223,7 @@ mod tests {
         let (envelope, access) = consumer(now);
         assert_eq!(
             envelope.validate(now, &verified_peer(), &destination(), None),
-            Err(EnvelopeValidationError::OwnerJwtValidationRequired)
+            Err(EnvelopeValidationError::OwnerCallerValidationRequired)
         );
         assert!(
             envelope
@@ -1207,29 +1241,30 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_bearer_is_revalidated_after_deserialization() {
+    fn forwarded_caller_is_revalidated_after_deserialization() {
         let now = Utc::now();
         let (mut envelope, _) = consumer(now);
         if let InternalRequest::ConsumerStreams(request) = &mut envelope.request {
-            request.bearer.token = "token\r\nforged".into();
+            request.caller.verified_caller.actor.subject = "user\r\nforged".into();
         }
         assert_eq!(
             envelope.validate(now, &verified_peer(), &destination(), None),
-            Err(EnvelopeValidationError::InvalidConsumerBearer)
+            Err(EnvelopeValidationError::InvalidVerifiedCaller)
         );
     }
 
     #[test]
-    fn bearer_constructor_rejects_whitespace_and_invalid_owner_generation() {
+    fn caller_context_rejects_invalid_owner_generation() {
+        let now = Utc::now();
+        let caller = verified_caller(now, "user-1");
         assert_eq!(
-            ForwardedConsumerBearer::new("token with spaces", owner()),
-            Err(EnvelopeValidationError::InvalidConsumerBearer)
-        );
-
-        let mut malformed_owner = owner();
-        malformed_owner.epoch = 0;
-        assert_eq!(
-            ForwardedConsumerBearer::new("token", malformed_owner),
+            ForwardedCallerContext::new(
+                caller,
+                OwnerToken {
+                    epoch: 0,
+                    ..owner()
+                }
+            ),
             Err(EnvelopeValidationError::InvalidIdentifier {
                 field: "owner_token.epoch"
             })
@@ -1257,10 +1292,11 @@ mod tests {
     }
 
     #[test]
-    fn bearer_debug_redacts_secret() {
-        let bearer = ForwardedConsumerBearer::new("super-secret-token", owner())
-            .expect("test bearer is valid");
-        let debug = format!("{bearer:?}");
+    fn forwarded_caller_debug_redacts_subject() {
+        let caller =
+            ForwardedCallerContext::new(verified_caller(Utc::now(), "super-secret-token"), owner())
+                .expect("test caller context is valid");
+        let debug = format!("{caller:?}");
         assert!(!debug.contains("super-secret-token"));
         assert!(debug.contains("<redacted>"));
     }

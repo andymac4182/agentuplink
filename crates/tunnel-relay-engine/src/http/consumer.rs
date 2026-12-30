@@ -4,43 +4,54 @@ pub(super) async fn echo(
     State(state): State<HttpState>,
     connection: Connection,
     headers: HeaderMap,
+    extensions: CallerRequestExtensions,
     Path((device, service)): Path<(String, String)>,
     request: Request,
 ) -> Response {
     if let Some(response) = cluster_unready_response(&state) {
         return response;
     }
-    let (claims, permit) = match enter(&state, &headers, connection.as_deref(), "echo").await {
+    let (caller, permit) = match enter(
+        &state,
+        &headers,
+        connection.as_deref(),
+        CallerRoute::Unary,
+        crate::ECHO_OPERATION,
+        "echo",
+        &extensions,
+    )
+    .await
+    {
         Ok(entered) => entered,
         Err(response) => return response,
     };
     // What a running call needs is large, and a waiting one does without it.
     let target = (device, service);
-    Box::pin(echo_with_place(
-        state, headers, target, request, claims, permit,
-    ))
-    .await
+    Box::pin(echo_with_place(state, target, request, caller, permit)).await
 }
 
 pub(super) async fn echo_with_place(
     state: HttpState,
-    headers: HeaderMap,
     (device, service): (String, String),
     request: Request,
-    claims: ValidatedClaims,
+    caller: VerifiedCaller,
     _permit: OwnedSemaphorePermit,
 ) -> Response {
-    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+    let verified_caller = caller.clone();
+    if state.catalog.is_none() {
         return catalog_missing_response();
-    };
-    let validated = match oidc
-        .resolve_for_scope(&**catalog, claims, None, crate::ECHO_OPERATION)
-        .await
+    }
+    let validated = match resolve_for_scope(
+        &state,
+        caller,
+        CallerRoute::Unary,
+        crate::ECHO_OPERATION,
+        "echo",
+    )
+    .await
     {
         Ok(value) => value,
-        Err(error) => {
-            return consumer_authentication_response(&error, "echo");
-        }
+        Err(response) => return response,
     };
     let device_id = match parse_uuid(&device) {
         Ok(value) => value,
@@ -116,7 +127,6 @@ pub(super) async fn echo_with_place(
         return response;
     }
     grant.valid_until = grant.valid_until.min(validated.expires_at);
-    let bearer_token = forwarded_bearer_token(&headers).to_owned();
     if let Some(peer) = state.peer.clone() {
         let scope = OwnerScope::new(grant.tenant_id, device_id);
         // One bounded stage/cause tuple per dispatch attempt.  The observer
@@ -136,16 +146,18 @@ pub(super) async fn echo_with_place(
                     Some(request_id.clone()),
                 ));
                 let destination = Destination::new(route.owner_token().clone(), service_id);
-                let forwarded =
-                    match forwarded_consumer_bearer(&bearer_token, route.owner_token().clone()) {
-                        Ok(value) => value,
-                        Err(_) => {
-                            // The token was already accepted above; only
-                            // re-framing it for the owner failed.  Same text
-                            // as every other refused token (M6-C53).
-                            return refused_consumer_token_response(CONSUMER_TOKEN_REFUSED);
-                        }
-                    };
+                let forwarded = match ForwardedCallerContext::new(
+                    verified_caller.clone(),
+                    route.owner_token().clone(),
+                ) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        // The token was already accepted above; only
+                        // re-framing it for the owner failed.  Same text
+                        // as every other refused token (M6-C53).
+                        return refused_consumer_token_response(CONSUMER_TOKEN_REFUSED);
+                    }
+                };
                 let envelope = RequestEnvelope::new(
                     InternalRoute::ConsumerStreams,
                     request_id.clone(),
@@ -157,7 +169,9 @@ pub(super) async fn echo_with_place(
                         tunnel_cluster::envelope::ConsumerStreamsRequest {
                             stream_id: request_id,
                             required_scope: crate::ECHO_OPERATION.to_owned(),
-                            bearer: forwarded,
+                            public_route: CallerRoute::Unary,
+                            is_upgrade: false,
+                            caller: forwarded,
                             bytes: Vec::new(),
                         },
                     ),
@@ -269,7 +283,9 @@ pub(super) async fn open_remote_consumer_admission(
     peer: &PeerRuntime,
     route: &OwnerRoute,
     service_id: Uuid,
-    bearer_token: &str,
+    verified_caller: &VerifiedCaller,
+    public_route: CallerRoute,
+    is_upgrade: bool,
     profile: StreamProfile,
     request_id: String,
     peer_admission_barrier: Option<(&PeerAdmissionBarrier, PeerAdmissionScope)>,
@@ -287,7 +303,8 @@ pub(super) async fn open_remote_consumer_admission(
         ),
     };
     let destination = Destination::new(route.owner_token().clone(), service_id);
-    let bearer = forwarded_consumer_bearer(bearer_token, route.owner_token().clone())?;
+    let caller = ForwardedCallerContext::new(verified_caller.clone(), route.owner_token().clone())
+        .map_err(|_| PeerRuntimeError::PeerIdentityMismatch)?;
     let envelope = RequestEnvelope::new(
         InternalRoute::ConsumerStreams,
         request_id.clone(),
@@ -298,7 +315,9 @@ pub(super) async fn open_remote_consumer_admission(
         InternalRequest::ConsumerStreams(tunnel_cluster::envelope::ConsumerStreamsRequest {
             stream_id: request_id.clone(),
             required_scope: operation.to_owned(),
-            bearer,
+            public_route,
+            is_upgrade,
+            caller,
             bytes,
         }),
     );
@@ -389,6 +408,7 @@ pub(super) async fn echo_stream(
     State(state): State<HttpState>,
     connection: Connection,
     headers: HeaderMap,
+    extensions: CallerRequestExtensions,
     Path((device, service)): Path<(String, String)>,
     upgrade: WebSocketUpgrade,
 ) -> Response {
@@ -403,36 +423,49 @@ pub(super) async fn echo_stream(
             "not_dispatched",
         );
     }
-    let (claims, permit) = match enter(&state, &headers, connection.as_deref(), "stream").await {
+    let (caller, permit) = match enter(
+        &state,
+        &headers,
+        connection.as_deref(),
+        CallerRoute::Streaming,
+        crate::ECHO_OPERATION,
+        "stream",
+        &extensions,
+    )
+    .await
+    {
         Ok(entered) => entered,
         Err(response) => return response,
     };
     let target = (device, service);
     Box::pin(echo_stream_with_place(
-        state, headers, target, upgrade, claims, permit,
+        state, target, upgrade, caller, permit,
     ))
     .await
 }
 
 pub(super) async fn echo_stream_with_place(
     state: HttpState,
-    headers: HeaderMap,
     (device, service): (String, String),
     upgrade: WebSocketUpgrade,
-    claims: ValidatedClaims,
+    caller: VerifiedCaller,
     permit: OwnedSemaphorePermit,
 ) -> Response {
-    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+    let verified_caller = caller.clone();
+    if state.catalog.is_none() {
         return catalog_missing_response();
-    };
-    let validated = match oidc
-        .resolve_for_scope(&**catalog, claims, None, crate::ECHO_OPERATION)
-        .await
+    }
+    let validated = match resolve_for_scope(
+        &state,
+        caller,
+        CallerRoute::Streaming,
+        crate::ECHO_OPERATION,
+        "stream",
+    )
+    .await
     {
         Ok(value) => value,
-        Err(error) => {
-            return consumer_authentication_response(&error, "stream");
-        }
+        Err(response) => return response,
     };
     let device_id = match parse_uuid(&device) {
         Ok(value) => value,
@@ -484,7 +517,6 @@ pub(super) async fn echo_stream_with_place(
     let handle = state.handle.clone();
     let consumer = validated.consumer;
     let consumer_expires_at = validated.expires_at;
-    let bearer_token = forwarded_bearer_token(&headers).to_owned();
     let dispatch_peer = state.peer.clone();
     let mut selected_route = None;
     let mut remote = None;
@@ -527,7 +559,9 @@ pub(super) async fn echo_stream_with_place(
                         &peer,
                         &route,
                         service_id,
-                        &bearer_token,
+                        &verified_caller,
+                        CallerRoute::Streaming,
+                        true,
                         StreamProfile::Echo,
                         request_id.clone(),
                         peer_admission_barrier,

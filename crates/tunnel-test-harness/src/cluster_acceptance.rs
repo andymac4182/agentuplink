@@ -22,13 +22,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{
-    AuthenticatedConsumer, Catalog, CatalogError, OwnerClaim, OwnerClaimRequest, OwnerToken,
-    RedisCatalog, SharedCatalog, ValidatedAccessToken,
+    AuthenticatedConsumer, CallerKind, CallerPrincipal, Catalog, CatalogError, OwnerClaim,
+    OwnerClaimRequest, OwnerToken, RedisCatalog, SharedCatalog, ValidatedAccessToken,
+    VerifiedCaller,
 };
 use tunnel_cluster::{
     envelope::{
         Destination, DeviceAuthenticationContext, DeviceControlRequest, DeviceDataRequest,
-        ForwardedConsumerBearer, IngressRequestBinding, InternalRequest, InternalRoute,
+        ForwardedCallerContext, IngressRequestBinding, InternalRequest, InternalRoute,
         PeerIdentity, RequestEnvelope, VerifiedDeviceCertificate, VerifiedPeerIdentity,
     },
     membership::{
@@ -54,7 +55,6 @@ use crate::{
 
 const REDIS_DEPLOYMENT_INCARNATION: &str = "m7-cluster-harness";
 const REDIS_NAMESPACE_PREFIX: &str = "m7-cluster";
-const SYNTHETIC_BEARER: &str = "m7-synthetic-consumer-bearer";
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(8);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -565,6 +565,16 @@ async fn verify_with_redis(redis: &RedisLease) -> Result<ClusterAcceptanceEviden
         .consumers_b
         .first()
         .ok_or_else(|| HarnessError::InvalidInput("M7 fixture has no tenant-B consumer".into()))?;
+    let verified_caller = VerifiedCaller::new(
+        CallerPrincipal::new(CallerKind::User, oidc.issuer.clone(), consumer.name.clone())
+            .map_err(|error| {
+                HarnessError::InvalidInput(format!("M7 caller identity: {error:?}"))
+            })?,
+        None,
+        BTreeSet::from(["echo:invoke".to_owned()]),
+        Utc::now() + chrono::Duration::seconds(20),
+    )
+    .map_err(|error| HarnessError::InvalidInput(format!("M7 caller context: {error:?}")))?;
     let consumer_auth = Arc::new(ConsumerAuth {
         consumer: AuthenticatedConsumer {
             tenant_id: consumer.tenant_id,
@@ -572,6 +582,7 @@ async fn verify_with_redis(redis: &RedisLease) -> Result<ClusterAcceptanceEviden
         },
         issuer: oidc.issuer.clone(),
         subject: consumer.name.clone(),
+        verified_caller: verified_caller.clone(),
     });
 
     let owners = claim_three_owners(&catalog, &cluster, &topology).await?;
@@ -586,7 +597,7 @@ async fn verify_with_redis(redis: &RedisLease) -> Result<ClusterAcceptanceEviden
     let mut peers = start_peers(&cluster, peer_sockets, shared_catalog, bindings, callback).await?;
     sleep(Duration::from_millis(50)).await;
 
-    let scenario = run_route_scenarios(&topology, &owners, &peers).await;
+    let scenario = run_route_scenarios(&topology, &owners, &peers, &verified_caller).await;
     let scenario = match scenario {
         Ok(value) => value,
         Err(error) => {
@@ -659,6 +670,7 @@ struct ConsumerAuth {
     consumer: AuthenticatedConsumer,
     issuer: String,
     subject: String,
+    verified_caller: VerifiedCaller,
 }
 
 fn owner_callback(
@@ -740,9 +752,9 @@ async fn handle_peer_request(
         .map_err(|error| PeerRuntimeError::Membership(error.to_string()))?;
 
     if let InternalRequest::ConsumerStreams(request_body) = &envelope.request {
-        if request_body.bearer.token() != SYNTHETIC_BEARER {
+        if request_body.caller.verified_caller != consumer.verified_caller {
             return Err(PeerRuntimeError::Membership(
-                "consumer bearer rejected".into(),
+                "verified caller context rejected".into(),
             ));
         }
         let grant = catalog
@@ -1003,6 +1015,7 @@ async fn run_route_scenarios(
     topology: &FixtureTopology,
     owners: &HashMap<Uuid, OwnerClaim>,
     peers: &[RunningPeer],
+    caller: &VerifiedCaller,
 ) -> Result<ScenarioEvidence> {
     let control_device = &topology.devices_a[0];
     let data_device = &topology.devices_a[1];
@@ -1075,6 +1088,7 @@ async fn run_route_scenarios(
         consumer_owner.token.clone(),
         consumer_service,
         "m7-consumer-1",
+        caller,
     )?;
     let consumer = exchange(
         consumer_runtime,
@@ -1433,10 +1447,11 @@ fn consumer_envelope(
     owner: OwnerToken,
     service_id: Uuid,
     request_id: &str,
+    verified_caller: &VerifiedCaller,
 ) -> Result<RequestEnvelope> {
     let destination = Destination::new(owner.clone(), service_id);
-    let bearer = ForwardedConsumerBearer::new(SYNTHETIC_BEARER, owner)
-        .map_err(|error| HarnessError::InvalidInput(format!("M7 consumer bearer: {error}")))?;
+    let caller = ForwardedCallerContext::new(verified_caller.clone(), owner)
+        .map_err(|error| HarnessError::InvalidInput(format!("M7 caller context: {error}")))?;
     Ok(RequestEnvelope::new(
         InternalRoute::ConsumerStreams,
         request_id,
@@ -1447,7 +1462,9 @@ fn consumer_envelope(
         InternalRequest::ConsumerStreams(tunnel_cluster::envelope::ConsumerStreamsRequest {
             stream_id: request_id.to_owned(),
             required_scope: "echo:invoke".to_owned(),
-            bearer,
+            public_route: tunnel_catalog::CallerRoute::Unary,
+            is_upgrade: false,
+            caller,
             bytes: Vec::new(),
         }),
     ))

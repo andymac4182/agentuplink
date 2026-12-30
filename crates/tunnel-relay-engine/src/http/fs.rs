@@ -74,11 +74,11 @@ use crate::runtime::StreamTerminalCause;
 use tunnel_http_bridge::{CarrierEvent, CarrierReader as _, CarrierWriter as _};
 
 use tokio::sync::OwnedSemaphorePermit;
-use tunnel_catalog::ValidatedClaims;
+use tunnel_catalog::{CallerAuthError, CallerRequestContext, CallerRoute, VerifiedCaller};
 
 use super::{
-    HttpState, NotEntered, bearer, cluster_is_ready, parse_uuid, service_and_grant_of_type,
-    subprotocol_offered,
+    CallerRequestExtensions, HttpState, NotEntered, caller_credentials, caller_request_extensions,
+    cluster_is_ready, parse_uuid, service_and_grant_of_type, subprotocol_offered,
 };
 
 /// The header a Node client sends the descriptor's `grantRevision` in.
@@ -120,12 +120,6 @@ fn fs_error(status: StatusCode, code: &'static str, message: &'static str) -> Re
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
-    if status == StatusCode::UNAUTHORIZED {
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            header::HeaderValue::from_static("Bearer"),
-        );
-    }
     response
 }
 
@@ -210,8 +204,17 @@ pub(crate) async fn fs_route(
         return cluster_unready_fs_error();
     }
     let connection = request.extensions().get().cloned();
+    let caller_extensions = caller_request_extensions(request.extensions());
     if !is_upgrade(&headers) {
-        return serve_descriptor(state, connection, headers, device, service).await;
+        return serve_descriptor(
+            state,
+            connection,
+            headers,
+            caller_extensions,
+            device,
+            service,
+        )
+        .await;
     }
     // Built only for a request that actually asked to upgrade, because
     // `WebSocketUpgrade` has no optional extractor in this Axum version and a
@@ -233,7 +236,16 @@ pub(crate) async fn fs_route(
                 );
             }
         };
-    upgrade_session(state, connection, headers, device, service, upgrade).await
+    upgrade_session(
+        state,
+        connection,
+        headers,
+        caller_extensions,
+        device,
+        service,
+        upgrade,
+    )
+    .await
 }
 
 /// Whether this request asked to upgrade to WebSocket.
@@ -250,6 +262,7 @@ fn is_upgrade(headers: &HeaderMap) -> bool {
 /// Everything the two answers share: authenticate, resolve, authorize, and
 /// derive the grant.
 struct Admitted {
+    caller: VerifiedCaller,
     device_id: Uuid,
     service_id: Uuid,
     grant: tunnel_catalog::GrantSnapshot,
@@ -295,10 +308,10 @@ fn export_features(capabilities: &serde_json::Value, grant: CapabilitySet) -> Fe
     }
 }
 
-/// M6-C53: the same classification, status and message as every other route,
-/// in this contract's code vocabulary.
-fn refused_credential(error: &tunnel_catalog::OidcError) -> Response {
-    let refusal = super::classify_consumer_refusal(error);
+/// Provider-neutral caller refusal in the filesystem contract's code
+/// vocabulary. No provider detail or credential is reflected.
+fn refused_caller(error: &CallerAuthError) -> Response {
+    let refusal = super::classify_caller_refusal(error);
     super::log_consumer_refusal("fs", &refusal);
     let code = match refusal.status {
         StatusCode::SERVICE_UNAVAILABLE => "BACKEND_UNAVAILABLE",
@@ -321,19 +334,34 @@ async fn enter(
     state: &HttpState,
     connection: Option<&tunnel_transport::ConnectionStanding>,
     headers: &HeaderMap,
-) -> Result<(ValidatedClaims, OwnedSemaphorePermit), Response> {
-    let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
+    route: CallerRoute,
+    operation: &'static str,
+    extensions: &CallerRequestExtensions,
+) -> Result<(VerifiedCaller, OwnedSemaphorePermit), Response> {
+    if state.catalog.is_none() {
         return Err(fs_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "BACKEND_UNAVAILABLE",
             "catalog unavailable",
         ));
+    }
+    let credentials = caller_credentials(headers).map_err(|error| refused_caller(&error))?;
+    let context = CallerRequestContext {
+        route,
+        operation,
+        is_upgrade: route == CallerRoute::WebSocketUpgrade,
+        transport_identity: extensions.transport_identity,
     };
     state
-        .enter(oidc, bearer(headers), connection)
+        .enter(
+            credentials,
+            context,
+            extensions.trusted_context.as_ref(),
+            connection,
+        )
         .await
         .map_err(|refused| match refused {
-            NotEntered::Refused(error) => refused_credential(&error),
+            NotEntered::Refused(error) => refused_caller(&error),
             NotEntered::Full => fs_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "RESOURCE_EXHAUSTED",
@@ -345,21 +373,24 @@ async fn enter(
 
 async fn admit(
     state: &HttpState,
-    claims: tunnel_catalog::ValidatedClaims,
+    caller: VerifiedCaller,
+    route: CallerRoute,
     device: &str,
     service: &str,
 ) -> Result<Admitted, Response> {
-    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+    let Some(catalog) = state.catalog.as_ref() else {
         return Err(fs_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "BACKEND_UNAVAILABLE",
             "catalog unavailable",
         ));
     };
-    let validated = oidc
-        .resolve_for_scope(&**catalog, claims, None, crate::FS_SESSION_OPERATION)
+    let verified_caller = caller.clone();
+    let validated = state
+        .caller_auth
+        .resolve_for_scope(&**catalog, caller, None, route, crate::FS_SESSION_OPERATION)
         .await
-        .map_err(|error| refused_credential(&error))?;
+        .map_err(|error| refused_caller(&error))?;
     let device_id = parse_uuid(device).map_err(|()| {
         // A nonexistent and an undiscoverable export get the same external
         // answer, so a 404 discloses nothing about which it was.
@@ -424,6 +455,7 @@ async fn admit(
     let mut grant = grant;
     grant.valid_until = grant.valid_until.min(validated.expires_at);
     Ok(Admitted {
+        caller: verified_caller,
         device_id,
         service_id,
         consumer_expires_at: validated.expires_at,
@@ -541,17 +573,27 @@ pub(super) async fn serve_descriptor(
     state: HttpState,
     connection: Option<tunnel_transport::ConnectionStanding>,
     headers: HeaderMap,
+    extensions: CallerRequestExtensions,
     device: String,
     service: String,
 ) -> Response {
-    let (claims, permit) = match enter(&state, connection.as_ref(), &headers).await {
+    let (caller, permit) = match enter(
+        &state,
+        connection.as_ref(),
+        &headers,
+        CallerRoute::Files,
+        "files:descriptor",
+        &extensions,
+    )
+    .await
+    {
         Ok(entered) => entered,
         Err(response) => return response,
     };
     // What a running call needs is large, and a waiting one does without it.
     let target = (device, service);
     Box::pin(descriptor_with_place(
-        state, headers, target, claims, permit,
+        state, headers, target, caller, permit,
     ))
     .await
 }
@@ -560,10 +602,14 @@ async fn descriptor_with_place(
     state: HttpState,
     headers: HeaderMap,
     (device, service): (String, String),
-    claims: ValidatedClaims,
+    caller: VerifiedCaller,
     _permit: OwnedSemaphorePermit,
 ) -> Response {
-    let admitted = match timeout(ADMISSION_TIMEOUT, admit(&state, claims, &device, &service)).await
+    let admitted = match timeout(
+        ADMISSION_TIMEOUT,
+        admit(&state, caller, CallerRoute::Files, &device, &service),
+    )
+    .await
     {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(response)) => return response,
@@ -627,6 +673,7 @@ pub(super) async fn upgrade_session(
     state: HttpState,
     connection: Option<tunnel_transport::ConnectionStanding>,
     headers: HeaderMap,
+    extensions: CallerRequestExtensions,
     device: String,
     service: String,
     upgrade: WebSocketUpgrade,
@@ -640,13 +687,22 @@ pub(super) async fn upgrade_session(
             "the agent-tunnel.9p.v1 subprotocol is required",
         );
     }
-    let (claims, permit) = match enter(&state, connection.as_ref(), &headers).await {
+    let (caller, permit) = match enter(
+        &state,
+        connection.as_ref(),
+        &headers,
+        CallerRoute::WebSocketUpgrade,
+        "files:session",
+        &extensions,
+    )
+    .await
+    {
         Ok(entered) => entered,
         Err(response) => return response,
     };
     let target = (device, service);
     Box::pin(session_with_place(
-        state, headers, target, upgrade, claims, permit,
+        state, headers, target, upgrade, caller, permit,
     ))
     .await
 }
@@ -656,10 +712,20 @@ async fn session_with_place(
     headers: HeaderMap,
     (device, service): (String, String),
     upgrade: WebSocketUpgrade,
-    claims: ValidatedClaims,
+    caller: VerifiedCaller,
     permit: OwnedSemaphorePermit,
 ) -> Response {
-    let admitted = match timeout(ADMISSION_TIMEOUT, admit(&state, claims, &device, &service)).await
+    let admitted = match timeout(
+        ADMISSION_TIMEOUT,
+        admit(
+            &state,
+            caller,
+            CallerRoute::WebSocketUpgrade,
+            &device,
+            &service,
+        ),
+    )
+    .await
     {
         Ok(Ok(admitted)) => admitted,
         Ok(Err(response)) => return response,
@@ -697,11 +763,7 @@ async fn session_with_place(
 
     let handle = state.handle.clone();
     let consumer_expires_at = admitted.consumer_expires_at;
-    let session = match timeout(
-        state.limits.operation_timeout,
-        peer::open(&state, &headers, admitted),
-    )
-    .await
+    let session = match timeout(state.limits.operation_timeout, peer::open(&state, admitted)).await
     {
         Ok(Ok(session)) => session,
         Ok(Err(refusal)) => return refusal,

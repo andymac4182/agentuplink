@@ -4,12 +4,23 @@ pub(super) async fn list_devices(
     State(state): State<HttpState>,
     connection: Connection,
     headers: HeaderMap,
+    extensions: CallerRequestExtensions,
 ) -> Response {
-    let (claims, _permit) = match enter(&state, &headers, connection.as_deref(), "devices").await {
+    let (caller, _permit) = match enter(
+        &state,
+        &headers,
+        connection.as_deref(),
+        CallerRoute::Discovery,
+        "devices:list",
+        "devices",
+        &extensions,
+    )
+    .await
+    {
         Ok(entered) => entered,
         Err(response) => return response,
     };
-    let principal = match resolve(&state, claims, "devices").await {
+    let principal = match resolve(&state, caller, "devices").await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -34,13 +45,24 @@ pub(super) async fn list_services(
     State(state): State<HttpState>,
     connection: Connection,
     headers: HeaderMap,
+    extensions: CallerRequestExtensions,
     Path(device): Path<String>,
 ) -> Response {
-    let (claims, _permit) = match enter(&state, &headers, connection.as_deref(), "services").await {
+    let (caller, _permit) = match enter(
+        &state,
+        &headers,
+        connection.as_deref(),
+        CallerRoute::Discovery,
+        "services:list",
+        "services",
+        &extensions,
+    )
+    .await
+    {
         Ok(entered) => entered,
         Err(response) => return response,
     };
-    let principal = match resolve(&state, claims, "services").await {
+    let principal = match resolve(&state, caller, "services").await {
         Ok(principal) => principal,
         Err(response) => return response,
     };
@@ -214,29 +236,119 @@ pub(super) async fn enter(
     state: &HttpState,
     headers: &HeaderMap,
     connection: Option<&tunnel_transport::ConnectionStanding>,
+    route: CallerRoute,
+    operation: &'static str,
+    route_label: &'static str,
+    extensions: &CallerRequestExtensions,
+) -> Result<(VerifiedCaller, OwnedSemaphorePermit), Response> {
+    if state.catalog.is_none() {
+        return Err(catalog_missing_response());
+    }
+    let credentials = caller_credentials(headers)
+        .map_err(|error| caller_authentication_response(&error, route_label))?;
+    let context = CallerRequestContext {
+        route,
+        operation,
+        is_upgrade: matches!(
+            route,
+            CallerRoute::Streaming | CallerRoute::WebSocketUpgrade
+        ),
+        transport_identity: extensions.transport_identity,
+    };
+    state
+        .enter(
+            credentials,
+            context,
+            extensions.trusted_context.as_ref(),
+            connection,
+        )
+        .await
+        .map_err(|refused| refused.response(route_label))
+}
+
+pub(super) fn caller_credentials(
+    headers: &HeaderMap,
+) -> Result<CallerCredentials<'_>, CallerAuthError> {
+    fn unique<'a>(
+        headers: &'a HeaderMap,
+        name: &'static str,
+    ) -> Result<Option<&'a str>, CallerAuthError> {
+        let mut values = headers.get_all(name).iter();
+        let Some(value) = values.next() else {
+            return Ok(None);
+        };
+        if values.next().is_some() || value.as_bytes().contains(&b',') {
+            return Err(CallerAuthError::AmbiguousCredential);
+        }
+        let value = value.to_str().map_err(|_| {
+            CallerAuthError::Verification(CallerVerificationError::InvalidCredential)
+        })?;
+        Ok(Some(value))
+    }
+
+    Ok(CallerCredentials {
+        authorization: unique(headers, "authorization")?,
+        user_context: unique(headers, "user-context")?,
+    })
+}
+
+/// Resolve the verified caller's effective user through the authoritative
+/// tenant catalog. A request never supplies the tenant as authority.
+pub(super) async fn resolve(
+    state: &HttpState,
+    caller: VerifiedCaller,
     route: &'static str,
-) -> Result<(ValidatedClaims, OwnedSemaphorePermit), Response> {
-    let Some(oidc) = state.oidc.as_ref().filter(|_| state.catalog.is_some()) else {
+) -> Result<tunnel_catalog::AuthenticatedConsumer, Response> {
+    let Some(catalog) = state.catalog.as_ref() else {
         return Err(catalog_missing_response());
     };
     state
-        .enter(oidc, bearer(headers), connection)
+        .caller_auth
+        .resolve(&**catalog, caller, None, CallerRoute::Discovery)
         .await
-        .map_err(|refused| refused.response(route))
+        .map_err(|error| caller_authentication_response(&error, route))
 }
 
-/// The catalog's identity for the claims [`enter`] proved.
-pub(super) async fn resolve(
+/// Resolve one required operation permission and the service in one
+/// catalog-authoritative read where the backend supports it.
+pub(super) async fn resolve_for_service(
     state: &HttpState,
-    claims: tunnel_catalog::ValidatedClaims,
-    route: &'static str,
-) -> Result<tunnel_catalog::AuthenticatedConsumer, Response> {
-    let (Some(catalog), Some(oidc)) = (state.catalog.as_ref(), state.oidc.as_ref()) else {
+    caller: VerifiedCaller,
+    route: CallerRoute,
+    query: tunnel_catalog::ServiceQuery<'_>,
+    route_label: &'static str,
+) -> Result<
+    (
+        tunnel_catalog::ValidatedAccessToken,
+        Option<tunnel_catalog::ServiceRead>,
+    ),
+    Response,
+> {
+    let Some(catalog) = state.catalog.as_ref() else {
         return Err(catalog_missing_response());
     };
-    oidc.resolve(&**catalog, claims, None)
+    state
+        .caller_auth
+        .resolve_for_service(&**catalog, caller, None, route, query)
         .await
-        .map_err(|error| consumer_authentication_response(&error, route))
+        .map_err(|error| caller_authentication_response(&error, route_label))
+}
+
+pub(super) async fn resolve_for_scope(
+    state: &HttpState,
+    caller: VerifiedCaller,
+    route: CallerRoute,
+    operation: &str,
+    route_label: &'static str,
+) -> Result<tunnel_catalog::ValidatedAccessToken, Response> {
+    let Some(catalog) = state.catalog.as_ref() else {
+        return Err(catalog_missing_response());
+    };
+    state
+        .caller_auth
+        .resolve_for_scope(&**catalog, caller, None, route, operation)
+        .await
+        .map_err(|error| caller_authentication_response(&error, route_label))
 }
 
 /// The connection a request came on, where the listener makes room.
@@ -433,6 +545,97 @@ pub(super) fn consumer_authentication_response(error: &OidcError, route: &'stati
     ))
 }
 
+/// Render provider-neutral caller refusals without including provider error
+/// text, credentials, or identity claims in responses or logs.
+pub(super) fn caller_authentication_response(
+    error: &CallerAuthError,
+    route: &'static str,
+) -> Response {
+    let refusal = classify_caller_refusal(error);
+    log_consumer_refusal(route, &refusal);
+    let code = match refusal.status {
+        StatusCode::SERVICE_UNAVAILABLE => "AUTHORIZATION_UNAVAILABLE",
+        StatusCode::FORBIDDEN => "FORBIDDEN",
+        _ => "UNAUTHORIZED",
+    };
+    refusal.with_bearer_challenge(error_response(
+        refusal.status,
+        code,
+        refusal.message,
+        "not_dispatched",
+    ))
+}
+
+pub(super) fn classify_caller_refusal(error: &CallerAuthError) -> ConsumerRefusal {
+    let (status, message, stage, challenge) = match error {
+        CallerAuthError::Catalog(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "consumer authorization is unavailable",
+            "identity_lookup_unavailable",
+            None,
+        ),
+        CallerAuthError::CapacityExhausted | CallerAuthError::VerificationTimedOut => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "consumer authorization is unavailable",
+            "verification_capacity",
+            None,
+        ),
+        CallerAuthError::Verification(CallerVerificationError::Unavailable)
+        | CallerAuthError::InvalidPolicy
+        | CallerAuthError::RouteNotConfigured => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "consumer authorization is unavailable",
+            "verifier_unavailable",
+            None,
+        ),
+        CallerAuthError::MissingCredential => (
+            StatusCode::UNAUTHORIZED,
+            "a consumer access token is required",
+            "credential_missing",
+            Some("Bearer"),
+        ),
+        CallerAuthError::InsufficientPermission => (
+            StatusCode::FORBIDDEN,
+            "the consumer identity does not grant this route's permission",
+            "permission",
+            Some("Bearer error=\"insufficient_scope\""),
+        ),
+        CallerAuthError::ActorNotAllowed
+        | CallerAuthError::DelegationNotAllowed
+        | CallerAuthError::IssuerNotAllowed
+        | CallerAuthError::PermissionOutsideCeiling
+        | CallerAuthError::UpgradeMismatch => (
+            StatusCode::FORBIDDEN,
+            "the consumer identity is not allowed on this route",
+            "identity_kind",
+            None,
+        ),
+        CallerAuthError::MissingTrustedContext => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "consumer authorization is unavailable",
+            "trusted_context_missing",
+            None,
+        ),
+        CallerAuthError::UnexpectedCredential
+        | CallerAuthError::AmbiguousCredential
+        | CallerAuthError::InvalidContext
+        | CallerAuthError::Expired
+        | CallerAuthError::UnknownConsumer
+        | CallerAuthError::Verification(_) => (
+            StatusCode::UNAUTHORIZED,
+            CONSUMER_TOKEN_REFUSED,
+            "credential_refused",
+            Some("Bearer error=\"invalid_token\""),
+        ),
+    };
+    ConsumerRefusal {
+        status,
+        message,
+        stage,
+        challenge,
+    }
+}
+
 /// A token accepted at ingress was refused before dispatch. Keep this
 /// boundary's existing message while publishing the same safe challenge as
 /// the initial verifier, without manufacturing another refusal log event.
@@ -443,23 +646,6 @@ pub(super) fn refused_consumer_token_response(message: &'static str) -> Response
         message,
         "not_dispatched",
     ))
-}
-
-pub(super) fn bearer(headers: &HeaderMap) -> &str {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-}
-
-// Called after OIDC validation; peer envelopes carry the raw token and the
-// owner reconstructs the Authorization header for independent validation.
-pub(super) fn forwarded_bearer_token(headers: &HeaderMap) -> &str {
-    let authorization = bearer(headers);
-    authorization
-        .strip_prefix("Bearer ")
-        .or_else(|| authorization.strip_prefix("bearer "))
-        .unwrap_or("")
 }
 
 pub(super) fn parse_uuid(value: &str) -> Result<Uuid, ()> {

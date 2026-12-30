@@ -1205,7 +1205,7 @@ impl Relay {
                 let owner_callback = http::peer_ingress_handler_with_control_attach_barrier(
                     handle.clone(),
                     catalog.clone(),
-                    options.oidc.clone(),
+                    options.caller_auth.clone(),
                     options.node_id.clone(),
                     options.boot_id.clone(),
                     listener_options.http_forward.clone(),
@@ -1348,10 +1348,10 @@ impl Relay {
             clock,
             node_fence: Some(node_fence),
         };
-        let consumer_router = http::consumer_router_with_peer_and_barriers(
+        let consumer_router = http::consumer_router_with_caller_auth_and_peer_and_barriers(
             handle.clone(),
             catalog.clone(),
-            options.oidc.clone(),
+            options.caller_auth.clone(),
             options.limits.clone(),
             peer_runtime.clone(),
             listener_options.consumer_upgrade_barrier.clone(),

@@ -815,6 +815,15 @@ impl fmt::Debug for CallerKey {
     }
 }
 
+impl CallerKey {
+    /// Build the bounded scheduler key from an already verified provider
+    /// identity. The bytes remain opaque in diagnostics.
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 16]) -> Self {
+        Self(bytes)
+    }
+}
+
 /// Only a verifier makes these.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]

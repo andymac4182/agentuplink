@@ -92,16 +92,24 @@ pub(super) fn singleton_proxy_header<'a>(
 /// Reject a second copy of the caller's own token, even under another scheme.
 pub(super) fn validate_proxy_credentials(
     headers: &http::HeaderMap,
+    caller_authorization: Option<&str>,
 ) -> Result<bool, HttpProxyTargetError> {
     use tunnel_http_forward::proxy::{WORKLOAD_AUTHORIZATION, valid_workload_authorization};
     singleton_proxy_header(headers, "authorization")?;
     let Some(value) = singleton_proxy_header(headers, WORKLOAD_AUTHORIZATION)? else {
         return Ok(false);
     };
+    let caller_token = caller_authorization
+        .and_then(|authorization| {
+            authorization
+                .strip_prefix("Bearer ")
+                .or_else(|| authorization.strip_prefix("bearer "))
+        })
+        .unwrap_or_default();
     if !valid_workload_authorization(value)
         || value
             .split_once(' ')
-            .is_some_and(|(_, token)| token == forwarded_bearer_token(headers))
+            .is_some_and(|(_, token)| token == caller_token)
     {
         return Err(HttpProxyTargetError::MalformedHeader);
     }
@@ -713,12 +721,13 @@ pub(super) fn prepare_forward(
     parts.uri = uri;
     if addressed {
         // Its credentials are for the service, and it named no selector.
+        parts.headers.remove("user-context");
         join_cookies(&mut parts.headers);
     } else {
         strip_public_credentials(&mut parts.headers, &export.profile.request.headers);
-        if export.profile.request.headers.passes_through() {
-            strip_client_claims(&mut parts.headers);
-        }
+    }
+    if export.profile.request.headers.passes_through() {
+        strip_client_claims(&mut parts.headers);
     }
     if is_http_proxy && !addressed {
         strip_proxy_selectors(&mut parts.headers);
@@ -793,18 +802,12 @@ pub(super) fn prepare_forward(
         match limits.with_deadline(token_remaining) {
             Ok(config) => config,
             Err(_) => {
-                let refused =
-                    refused_consumer_token_response("consumer token expired before dispatch");
-                let Some(oidc) = state.oidc.as_ref() else {
-                    return Err(refused);
-                };
-                return Err(authorization::with_bearer_challenge(
-                    refused,
+                return Err(super::refused_credential(
+                    &tunnel_catalog::CallerAuthError::Expired,
                     exports,
+                    &state.caller_auth,
                     &parts.headers,
                     &parts.uri,
-                    &OidcError::ClaimsRejected,
-                    &authorization::scopes_supported(oidc),
                 ));
             }
         }

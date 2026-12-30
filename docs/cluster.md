@@ -419,6 +419,16 @@ HTTP/3 requests use reliable QUIC streams. Request and response bodies carry bou
 | `POST /internal/v1/streams` | Forward echo, HTTP services and [9P sessions](crate-data-flow.md#9p-forwarding) to the owner. |
 | `POST /internal/v1/operations/status` | Reserved for scoped outcome lookup. The [current handler](../crates/tunnel-relay-engine/src/http.rs#L4012) returns an empty `200`. It cannot confirm the outcome of a dispatched operation. |
 
+`ConsumerStreams` uses private envelope schema version 2. Its bounded caller
+context contains the provider-verified actor, optional delegated user,
+effective permissions and expiry, bound to the exact owner token. It contains
+no public bearer or user-context credential. The owner checks both its
+`PeerForwarded` policy and the original public route policy, then repeats the
+current identity-to-membership, tenant, scope, grant and owner checks before
+allocating the stream. A mismatched or expired context fails before the owner
+reads consumer bytes. Version 1 envelopes carried a raw bearer and are not
+accepted by version 2; update cluster relays as one unit.
+
 For `fs:connect`, the envelope carries the ASCII bytes `9P/1` followed by the
 unsigned 64-bit grant revision in network byte order. The owner must return
 `200` and exactly one `x-agent-tunnel-stream-profile: 9P/1` header. The ingress

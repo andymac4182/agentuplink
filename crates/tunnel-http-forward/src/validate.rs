@@ -39,10 +39,62 @@ pub const FORBIDDEN_HEADERS: &[&str] = &[
     "x-client-ip",
     "true-client-ip",
     "cf-connecting-ip",
+    "cf-connecting-ipv6",
+    "x-remote-user",
+    "remote-user",
+    "remote-groups",
+    "x-auth-user",
+    "x-user",
+    "x-groups",
+    "x-roles",
+    "x-proxy-user",
+    "x-proxy-groups",
+    "x-ms-client-principal",
 ];
 
 /// Forbidden name prefixes.
-pub const FORBIDDEN_HEADER_PREFIXES: &[&str] = &["x-forwarded-", "x-agent-tunnel-"];
+pub const FORBIDDEN_HEADER_PREFIXES: &[&str] = &[
+    "x-forwarded-",
+    "x-agent-tunnel-",
+    "x-auth-request-",
+    "x-authenticated-",
+    "x-identity-",
+    "x-amzn-oidc-",
+    "x-goog-authenticated-user-",
+    "x-ms-client-principal-",
+    "x-ms-token-aad-",
+];
+
+const FORWARDED_IDENTITY_HEADERS: &[&str] = &[
+    "forwarded",
+    "via",
+    "x-real-ip",
+    "x-client-ip",
+    "true-client-ip",
+    "cf-connecting-ip",
+    "cf-connecting-ipv6",
+    "x-remote-user",
+    "remote-user",
+    "remote-groups",
+    "x-auth-user",
+    "x-user",
+    "x-groups",
+    "x-roles",
+    "x-proxy-user",
+    "x-proxy-groups",
+    "x-ms-client-principal",
+];
+
+const FORWARDED_IDENTITY_PREFIXES: &[&str] = &[
+    "x-forwarded-",
+    "x-auth-request-",
+    "x-authenticated-",
+    "x-identity-",
+    "x-amzn-oidc-",
+    "x-goog-authenticated-user-",
+    "x-ms-client-principal-",
+    "x-ms-token-aad-",
+];
 
 /// What never crosses even a service that passes requests through as they
 /// come: the framing of one connection, and the names that the relay and the
@@ -181,6 +233,10 @@ impl HeaderPolicy {
             return if UNSUPPORTED_HEADERS.contains(&name) {
                 Some(HeaderRule::Unsupported)
             } else if FRAMING_HEADERS.contains(&name)
+                || FORWARDED_IDENTITY_HEADERS.contains(&name)
+                || FORWARDED_IDENTITY_PREFIXES
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
                 || INTERNAL_HEADER_PREFIXES
                     .iter()
                     .any(|prefix| name.starts_with(prefix))
@@ -1097,7 +1153,17 @@ mod tests {
     #[test]
     fn runtime_guard_rejects_forbidden_headers_even_when_allowlisted() {
         let mut names: Vec<&str> = FORBIDDEN_HEADERS.to_vec();
-        names.extend(["x-forwarded-for", "x-agent-tunnel-tenant"]);
+        names.extend([
+            "x-forwarded-for",
+            "x-agent-tunnel-tenant",
+            "x-auth-request-user",
+            "x-authenticated-groups",
+            "x-identity-subject",
+            "x-amzn-oidc-data",
+            "x-goog-authenticated-user-email",
+            "x-ms-client-principal-id",
+            "x-ms-token-aad-id-token",
+        ]);
         let policy = permissive(&names);
         for name in &names {
             let fields = [HeaderField::new(*name, "x")];
@@ -1120,6 +1186,32 @@ mod tests {
         let policy = permissive(&["accept"]);
         assert_eq!(
             validate_headers(&[HeaderField::new("accept", "x")], &policy),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn pass_through_keeps_explicit_workload_authorization_but_blocks_identity_claims() {
+        let mut policy = HeaderPolicy::new();
+        policy.pass_through();
+        for name in [
+            "x-auth-request-user",
+            "x-authenticated-groups",
+            "x-amzn-oidc-data",
+            "x-ms-client-principal",
+            "x-forwarded-for",
+        ] {
+            assert_eq!(
+                validate_headers(&[HeaderField::new(name, "alice")], &policy),
+                Err(HeaderRule::Forbidden),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            validate_headers(
+                &[HeaderField::new("x-authorization", "Bearer app")],
+                &policy
+            ),
             Ok(())
         );
     }

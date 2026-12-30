@@ -16,7 +16,7 @@
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use http::{Request, StatusCode};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -25,10 +25,12 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
-use tunnel_catalog::{MemoryCatalog, OwnerToken, SharedCatalog};
+use tunnel_catalog::{
+    CallerKind, CallerPrincipal, MemoryCatalog, OwnerToken, SharedCatalog, VerifiedCaller,
+};
 use tunnel_cluster::{
     envelope::{
-        ConsumerStreamsRequest, Destination, ForwardedConsumerBearer, InternalRequest,
+        ConsumerStreamsRequest, Destination, ForwardedCallerContext, InternalRequest,
         InternalRoute, PeerIdentity, RequestEnvelope,
     },
     membership::{
@@ -1004,12 +1006,26 @@ fn envelope_for_case(running: &RunningFixture, request_id: String) -> Result<Vec
     };
     let service_id = uuid::Uuid::from_u128(0x33333333333333333333333333333333);
     let destination = Destination::new(token.clone(), service_id);
-    let bearer = ForwardedConsumerBearer::new("fragmentation-bearer", token)
-        .map_err(|error| HarnessError::InvalidInput(format!("fragmentation bearer: {error}")))?;
+    let verified_caller = VerifiedCaller::new(
+        CallerPrincipal::new(
+            CallerKind::User,
+            "https://fragmentation.example",
+            "consumer",
+        )
+        .map_err(|error| HarnessError::InvalidInput(format!("fragmentation identity: {error}")))?,
+        None,
+        std::collections::BTreeSet::from(["echo:invoke".to_owned()]),
+        Utc::now() + ChronoDuration::minutes(1),
+    )
+    .map_err(|error| HarnessError::InvalidInput(format!("fragmentation caller: {error}")))?;
+    let caller = ForwardedCallerContext::new(verified_caller, token)
+        .map_err(|error| HarnessError::InvalidInput(format!("fragmentation context: {error}")))?;
     let request = InternalRequest::ConsumerStreams(ConsumerStreamsRequest {
         stream_id: format!("stream-{request_id}"),
         required_scope: "echo:invoke".to_owned(),
-        bearer,
+        public_route: tunnel_catalog::CallerRoute::Unary,
+        is_upgrade: false,
+        caller,
         bytes: Vec::new(),
     });
     let envelope = RequestEnvelope::new(

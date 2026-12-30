@@ -41,15 +41,15 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{
-    ApprovedJwk, Catalog, CatalogFixture, CredentialRecord, FixtureDevice, GrantSpec,
-    MembershipRecord, MembershipRole, MemoryCatalog, OidcConfig, OidcVerifier, OwnerClaimRequest,
-    OwnerToken, PermissionSet, PrincipalIdentity, ServiceSpec, SharedCatalog, TenantRecord,
-    UserRecord,
+    ApprovedJwk, CallerKind, CallerPrincipal, Catalog, CatalogFixture, CredentialRecord,
+    FixtureDevice, GrantSpec, MembershipRecord, MembershipRole, MemoryCatalog, OidcConfig,
+    OidcVerifier, OwnerClaimRequest, OwnerToken, PermissionSet, PrincipalIdentity, ServiceSpec,
+    SharedCatalog, TenantRecord, UserRecord, VerifiedCaller,
 };
 use tunnel_cluster::{
     envelope::{
         ConsumerStreamsRequest, Destination, DeviceAuthenticationContext, DeviceControlRequest,
-        DeviceDataRequest, ForwardedConsumerBearer, IngressRequestBinding, InternalRequest,
+        DeviceDataRequest, ForwardedCallerContext, IngressRequestBinding, InternalRequest,
         InternalRoute, PeerIdentity, RequestEnvelope, VerifiedDeviceCertificate,
     },
     membership::{
@@ -1549,12 +1549,10 @@ fn device_envelope(
 
 fn consumer_envelope(running: &RunningFixture, label: &str) -> Result<RequestEnvelope> {
     let source = PeerIdentity::new(SOURCE_NODE_ID, running.source_boot_id.clone());
-    let destination = Destination::new(running.owner_token(), service_id());
-    let bearer =
-        ForwardedConsumerBearer::new(running.consumer_token.clone(), running.owner_token())
-            .map_err(|error| {
-                HarnessError::InvalidInput(format!("ec044 consumer bearer: {error}"))
-            })?;
+    let owner = running.owner_token();
+    let destination = Destination::new(owner.clone(), service_id());
+    let caller = ForwardedCallerContext::new(verified_caller(), owner)
+        .map_err(|error| HarnessError::InvalidInput(format!("ec044 caller context: {error}")))?;
     Ok(RequestEnvelope::new(
         InternalRoute::ConsumerStreams,
         format!("ec044-{label}"),
@@ -1565,10 +1563,23 @@ fn consumer_envelope(running: &RunningFixture, label: &str) -> Result<RequestEnv
         InternalRequest::ConsumerStreams(ConsumerStreamsRequest {
             stream_id: format!("ec044-{label}-stream"),
             required_scope: tunnel_relay::ECHO_OPERATION.to_owned(),
-            bearer,
+            public_route: tunnel_catalog::CallerRoute::Unary,
+            is_upgrade: false,
+            caller,
             bytes: Vec::new(),
         }),
     ))
+}
+
+fn verified_caller() -> VerifiedCaller {
+    VerifiedCaller::new(
+        CallerPrincipal::new(CallerKind::User, ISSUER, SUBJECT)
+            .expect("fixture principal is valid"),
+        None,
+        std::collections::BTreeSet::from([tunnel_relay::ECHO_OPERATION.to_owned()]),
+        Utc::now() + ChronoDuration::minutes(5),
+    )
+    .expect("fixture caller is valid")
 }
 
 async fn start_fixture(

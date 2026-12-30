@@ -157,6 +157,42 @@ pub(crate) fn scopes_supported(oidc: &tunnel_catalog::OidcVerifier) -> Vec<Strin
     scopes.into_iter().collect()
 }
 
+/// Provider-neutral protected-resource challenge for a bearer route. The
+/// route policy supplies its advertised permissions; no provider error detail
+/// or credential is copied into the challenge.
+pub(crate) fn caller_bearer_challenge(
+    origin: Option<&str>,
+    resource_path: &str,
+    error: &tunnel_catalog::CallerAuthError,
+    scopes: &[String],
+) -> Option<HeaderValue> {
+    use tunnel_catalog::{CallerAuthError, CallerVerificationError};
+
+    let error_code = match error {
+        CallerAuthError::MissingCredential => None,
+        CallerAuthError::InsufficientPermission => Some("insufficient_scope"),
+        CallerAuthError::Catalog(_)
+        | CallerAuthError::CapacityExhausted
+        | CallerAuthError::MissingTrustedContext
+        | CallerAuthError::RouteNotConfigured
+        | CallerAuthError::InvalidPolicy
+        | CallerAuthError::Verification(CallerVerificationError::Unavailable)
+        | CallerAuthError::VerificationTimedOut => return None,
+        _ => Some("invalid_token"),
+    };
+    let mut parameters = Vec::new();
+    if let Some(code) = error_code {
+        parameters.push(format!("error=\"{code}\""));
+    }
+    if let Some(origin) = origin {
+        parameters.push(format!(
+            "resource_metadata=\"{origin}{PROTECTED_RESOURCE_WELL_KNOWN}{resource_path}\""
+        ));
+    }
+    parameters.push(format!("scope=\"{}\"", scopes.join(" ")));
+    HeaderValue::from_str(&format!("Bearer {}", parameters.join(", "))).ok()
+}
+
 /// `GET /.well-known/oauth-protected-resource/v1/devices/{device}/services/{service}/http/{*path}`:
 /// RFC 9728 metadata for that `http-forward` route.
 pub(crate) async fn protected_resource_metadata_route(
@@ -172,7 +208,13 @@ pub(crate) async fn protected_resource_metadata_route(
             "not_dispatched",
         )
     };
-    let (Some(exports), Some(oidc)) = (state.http_forward.as_ref(), state.oidc.as_ref()) else {
+    let Some(exports) = state.http_forward.as_ref() else {
+        return not_found();
+    };
+    let Some(provider) = state
+        .caller_auth
+        .metadata_for(tunnel_catalog::CallerRoute::HttpForward)
+    else {
         return not_found();
     };
     if Uuid::parse_str(&device).is_err()
@@ -193,12 +235,30 @@ pub(crate) async fn protected_resource_metadata_route(
             "{origin}{}/v1/devices/{device}/services/{service}/http/{path}",
             exports.mount_prefix()
         ),
-        "authorization_servers": [oidc.config().issuer.clone()],
-        "scopes_supported": scopes_supported(oidc),
+        "authorization_servers": [provider.authorization_server],
+        "scopes_supported": scopes_supported_for_caller_auth(
+            &state.caller_auth,
+            tunnel_catalog::CallerRoute::HttpForward,
+        ),
         "bearer_methods_supported": ["header"],
         "resource_name": "Agent Uplink http-forward export",
     });
     (StatusCode::OK, Json(body)).into_response()
+}
+
+pub(crate) fn scopes_supported_for_caller_auth(
+    caller_auth: &tunnel_catalog::CallerAuth,
+    route: tunnel_catalog::CallerRoute,
+) -> Vec<String> {
+    let mut scopes: std::collections::BTreeSet<String> = caller_auth
+        .metadata_for(route)
+        .into_iter()
+        .flat_map(|metadata| metadata.scopes_supported)
+        .collect();
+    scopes.extend(caller_auth.permissions_for(route));
+    scopes.insert(crate::HTTP_FORWARD_OPERATION.to_owned());
+    scopes.insert(crate::HTTP_CONNECT_OPERATION.to_owned());
+    scopes.into_iter().collect()
 }
 
 #[cfg(test)]

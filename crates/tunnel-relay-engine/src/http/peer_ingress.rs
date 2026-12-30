@@ -5,7 +5,7 @@ use super::*;
 /// The callback is deliberately after transport admission: the peer runtime
 /// has already checked the peer certificate, signed membership binding, route
 /// path, and first bounded envelope record.  This layer rechecks the current
-/// Redis owner, envelope scope, device credential or consumer bearer, then
+/// Redis owner, envelope scope, device credential or verified caller context, then
 /// enters the same relay actor used by local device sockets.
 pub fn peer_ingress_handler(
     handle: RelayHandle,
@@ -14,10 +14,11 @@ pub fn peer_ingress_handler(
     local_node_id: String,
     local_boot_id: String,
 ) -> impl PeerIngressHandler {
+    let caller_auth = Arc::new(CallerAuth::oidc(oidc).expect("valid OIDC caller policy"));
     peer_ingress_handler_with_http_forward(
         handle,
         catalog,
-        oidc,
+        caller_auth,
         local_node_id,
         local_boot_id,
         None,
@@ -30,7 +31,7 @@ pub fn peer_ingress_handler(
 pub fn peer_ingress_handler_with_http_forward(
     handle: RelayHandle,
     catalog: SharedCatalog,
-    oidc: Arc<OidcVerifier>,
+    caller_auth: Arc<CallerAuth>,
     local_node_id: String,
     local_boot_id: String,
     http_forward: Option<crate::http::forward::HttpForwardExports>,
@@ -38,7 +39,7 @@ pub fn peer_ingress_handler_with_http_forward(
     peer_ingress_handler_with_control_attach_barrier(
         handle,
         catalog,
-        oidc,
+        caller_auth,
         local_node_id,
         local_boot_id,
         http_forward,
@@ -79,7 +80,7 @@ pub(super) fn peer_admission_write(
 pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
     handle: RelayHandle,
     catalog: SharedCatalog,
-    oidc: Arc<OidcVerifier>,
+    caller_auth: Arc<CallerAuth>,
     local_node_id: String,
     local_boot_id: String,
     http_forward: Option<crate::http::forward::HttpForwardExports>,
@@ -89,7 +90,7 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
     move |request: InboundPeerRequest| {
         let handle = handle.clone();
         let catalog = catalog.clone();
-        let oidc = oidc.clone();
+        let caller_auth = caller_auth.clone();
         let local_node_id = local_node_id.clone();
         let local_boot_id = local_boot_id.clone();
         let http_forward = http_forward.clone();
@@ -102,23 +103,30 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
         } else {
             None
         };
-        // The verifier decides; the token only says which one to ask.
+        // The already-verified actor namespace selects only an explicitly
+        // configured internal export; caller credentials never cross this hop.
         let edge = match &request.envelope().request {
-            InternalRequest::ConsumerStreams(stream) => public_edge
-                .as_ref()
-                .filter(|edge| edge.verifier.names_key_of(stream.bearer.token())),
+            InternalRequest::ConsumerStreams(stream) => public_edge.as_ref().filter(|edge| {
+                stream
+                    .caller
+                    .verified_caller
+                    .actor
+                    .issuer_namespace
+                    .as_str()
+                    == edge.verifier.config().issuer.as_str()
+            }),
             _ => None,
         };
-        let (oidc, http_forward) = match edge {
-            Some(edge) => (edge.verifier.clone(), Some(edge.exports.clone())),
-            None => (oidc, http_forward),
+        let http_forward = match edge {
+            Some(edge) => Some(edge.exports.clone()),
+            None => http_forward,
         };
         async move {
             let sent = handle_peer_ingress(
                 request,
                 handle,
                 catalog,
-                oidc,
+                caller_auth,
                 &local_node_id,
                 &local_boot_id,
                 http_forward,
@@ -138,7 +146,7 @@ pub(super) async fn handle_peer_ingress(
     request: InboundPeerRequest,
     handle: RelayHandle,
     catalog: SharedCatalog,
-    oidc: Arc<OidcVerifier>,
+    caller_auth: Arc<CallerAuth>,
     local_node_id: &str,
     local_boot_id: &str,
     http_forward: Option<crate::http::forward::HttpForwardExports>,
@@ -167,7 +175,7 @@ pub(super) async fn handle_peer_ingress(
         request,
         &handle,
         catalog,
-        oidc,
+        caller_auth,
         local_node_id,
         local_boot_id,
         &fault,
@@ -186,7 +194,7 @@ pub(super) async fn handle_peer_ingress_inner(
     request: InboundPeerRequest,
     handle: &RelayHandle,
     catalog: SharedCatalog,
-    oidc: Arc<OidcVerifier>,
+    caller_auth: Arc<CallerAuth>,
     local_node_id: &str,
     local_boot_id: &str,
     fault: &PeerFaultObserver,
@@ -204,12 +212,12 @@ pub(super) async fn handle_peer_ingress_inner(
     // request reads ownership by itself.  The answers are judged in the order
     // below either way: a request for another owner is refused as that
     // whatever its credential is.
-    let owner_access = authenticate_forwarded_consumer(&oidc, &catalog, &envelope).await;
+    let owner_access = authenticate_forwarded_consumer(&caller_auth, &catalog, &envelope).await;
     // A catalog that failed that read is not read again for the owner: the
     // two waits would add up, and the ingress would give up on this refusal.
     // It never evaluated the credential: retryable, as for the public
     // boundary (2aefebca).  Only a rejected credential is a 401.
-    if let Some(Err(tunnel_catalog::OidcError::Catalog(_))) = &owner_access {
+    if let Some(Err(CallerAuthError::Catalog(_))) = &owner_access {
         let _ = admission(request.reject_owner_not_ready().await);
         return Err(PeerRuntimeError::Membership(
             OWNER_AUTHORIZATION_UNAVAILABLE.to_owned(),
@@ -514,7 +522,7 @@ pub(super) async fn resolve_peer_device(
 /// The read is this owner's own and is made for this request; nothing the
 /// forwarding relay read is used.
 pub(super) async fn authenticate_forwarded_consumer(
-    oidc: &OidcVerifier,
+    caller_auth: &CallerAuth,
     catalog: &SharedCatalog,
     envelope: &RequestEnvelope,
 ) -> Option<
@@ -523,14 +531,13 @@ pub(super) async fn authenticate_forwarded_consumer(
             tunnel_catalog::ValidatedAccessToken,
             Option<tunnel_catalog::ServiceRead>,
         ),
-        tunnel_catalog::OidcError,
+        CallerAuthError,
     >,
 > {
     let InternalRequest::ConsumerStreams(stream) = &envelope.request else {
         return None;
     };
     let destination = &envelope.destination;
-    let authorization = format!("Bearer {}", stream.bearer.token());
     let tenant = Some(destination.tenant_id);
     // A filesystem session reads its own service and grant revision.
     let reads_service = [
@@ -539,24 +546,61 @@ pub(super) async fn authenticate_forwarded_consumer(
         crate::ECHO_OPERATION,
     ]
     .contains(&stream.required_scope.as_str());
-    Some(if reads_service {
-        oidc.authenticate_for_service(
-            &**catalog,
-            &authorization,
-            tenant,
-            tunnel_catalog::ServiceQuery::Device {
-                device_id: destination.device_id,
-                service_id: destination.service_id,
+    Some(
+        async {
+            let trusted = TrustedCallerContext::new(stream.caller.verified_caller.clone())?;
+            let context = CallerRequestContext {
+                route: CallerRoute::PeerForwarded,
                 operation: &stream.required_scope,
-                owner: true,
-            },
-        )
-        .await
-    } else {
-        oidc.authenticate_for_scope(&**catalog, &authorization, tenant, &stream.required_scope)
-            .await
-            .map(|access| (access, None))
-    })
+                is_upgrade: stream.is_upgrade,
+                transport_identity: None,
+            };
+            let verified = caller_auth
+                .verify(
+                    CallerCredentials {
+                        authorization: None,
+                        user_context: None,
+                    },
+                    context,
+                    Some(&trusted),
+                )
+                .await?;
+            caller_auth.validate_forwarded_context(
+                &verified,
+                stream.public_route,
+                &stream.required_scope,
+                stream.is_upgrade,
+            )?;
+            if reads_service {
+                caller_auth
+                    .resolve_for_service(
+                        &**catalog,
+                        verified,
+                        tenant,
+                        CallerRoute::PeerForwarded,
+                        tunnel_catalog::ServiceQuery::Device {
+                            device_id: destination.device_id,
+                            service_id: destination.service_id,
+                            operation: &stream.required_scope,
+                            owner: true,
+                        },
+                    )
+                    .await
+            } else {
+                caller_auth
+                    .resolve_for_scope(
+                        &**catalog,
+                        verified,
+                        tenant,
+                        CallerRoute::PeerForwarded,
+                        &stream.required_scope,
+                    )
+                    .await
+                    .map(|access| (access, None))
+            }
+        }
+        .await,
+    )
 }
 
 pub(super) async fn owner_stream_grant(

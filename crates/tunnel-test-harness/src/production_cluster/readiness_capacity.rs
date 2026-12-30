@@ -22,9 +22,9 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
-use tunnel_catalog::OwnerToken;
+use tunnel_catalog::{CallerKind, CallerPrincipal, OidcVerifier, OwnerToken, VerifiedCaller};
 use tunnel_cluster::envelope::{
-    ConsumerStreamsRequest, Destination, ForwardedConsumerBearer, InternalRequest, InternalRoute,
+    ConsumerStreamsRequest, Destination, ForwardedCallerContext, InternalRequest, InternalRoute,
     RequestEnvelope,
 };
 use tunnel_cluster::peer_frame::PeerRecordKind;
@@ -662,6 +662,8 @@ async fn run(
             ..OidcTokenOptions::default()
         },
     )?;
+    let oidc = harness.production_oidc_verifier()?;
+    let verified_caller = verified_caller(&oidc, &token)?;
     let profile_root = tempdir().map_err(HarnessError::Io)?;
     let mut profiles = Vec::with_capacity(devices.len());
     for (index, device) in devices.iter().enumerate() {
@@ -873,16 +875,18 @@ async fn run_capacity_phase(
             let request_id = format!("m7-peer-capacity-{index}-{peer_index}-{}", Uuid::new_v4());
             let owner = route.owner_token().clone();
             let destination = Destination::new(owner.clone(), service_id);
-            let bearer =
-                ForwardedConsumerBearer::new(token.to_owned(), owner).map_err(|error| {
+            let caller =
+                ForwardedCallerContext::new(verified_caller.clone(), owner).map_err(|error| {
                     HarnessError::InvalidInput(format!(
-                        "peer-capacity forwarded consumer bearer: {error}"
+                        "peer-capacity forwarded caller context: {error}"
                     ))
                 })?;
             let request = InternalRequest::ConsumerStreams(ConsumerStreamsRequest {
                 stream_id: request_id.clone(),
                 required_scope: tunnel_relay::ECHO_OPERATION.to_owned(),
-                bearer,
+                public_route: tunnel_catalog::CallerRoute::Unary,
+                is_upgrade: false,
+                caller,
                 bytes: Vec::new(),
             });
             let envelope = RequestEnvelope::new(
@@ -1413,6 +1417,19 @@ async fn run_capacity_phase(
         public_readyz_ok_after_recovery: true,
         fresh_recovery_echo,
         elapsed_ms: u64::try_from(phase_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
+fn verified_caller(oidc: &OidcVerifier, token: &str) -> Result<VerifiedCaller> {
+    let claims = oidc.identify(&format!("Bearer {token}")).map_err(|error| {
+        HarnessError::InvalidInput(format!("peer-capacity caller token: {error}"))
+    })?;
+    let actor =
+        CallerPrincipal::new(CallerKind::User, claims.issuer, claims.subject).map_err(|error| {
+            HarnessError::InvalidInput(format!("peer-capacity caller identity: {error:?}"))
+        })?;
+    VerifiedCaller::new(actor, None, claims.scopes, claims.expires_at).map_err(|error| {
+        HarnessError::InvalidInput(format!("peer-capacity caller context: {error:?}"))
     })
 }
 

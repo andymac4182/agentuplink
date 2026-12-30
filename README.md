@@ -173,6 +173,7 @@ restoration of arbitrary backups.
 | [Embedding in Node and Electron](docs/embedding.md) | The relay as a native addon inside a Node web server behind a TLS-terminating load balancer, the client inside an Electron app, key proof in protocol |
 | [Publishing the embedding libraries to npm](docs/npm-publishing.md) | The two npm packages, the one-time npm and GitHub setup, cutting a release, dry runs, taking a version back |
 | [Relay cluster](docs/cluster.md) | HTTP/3 peers, mTLS, Redis key distribution, ownership, recovery |
+| [Caller authentication](docs/caller-auth.md) | OIDC default, public provider adapter API, route policy, delegation boundaries and remote-owner checks |
 | [Shared mesh release recovery](docs/mesh-release-recovery.md) | Read-only predecessor planning, version withdrawal markers, and rollback safety gates |
 | [Redis Cluster catalog partitions](docs/redis-cluster.md) | Explicit one-partition profiles, key placement, provisioning, migration, recovery and rollback |
 | [Filesystem API](docs/filesystem-api.md) | Endpoint, authentication, capabilities, paths, byte/operation semantics |

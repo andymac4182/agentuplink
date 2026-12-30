@@ -14,9 +14,9 @@ use axum::{http::StatusCode, response::Response};
 use chrono::Utc;
 use tokio::sync::oneshot;
 use tunnel_catalog::{
-    AuthenticatedConsumer, Catalog, DeviceService, DeviceSummary, OidcError, OidcVerifier,
-    OwnerRead, ServiceCandidates, ServiceOwnerQuery, ServiceQuery, ServiceRead,
-    ValidatedAccessToken, ValidatedClaims,
+    AuthenticatedConsumer, CallerAuth, CallerAuthError, CallerRoute, Catalog, DeviceService,
+    DeviceSummary, OwnerRead, ServiceCandidates, ServiceOwnerQuery, ServiceQuery, ServiceRead,
+    ValidatedAccessToken, VerifiedCaller,
 };
 use uuid::Uuid;
 
@@ -694,11 +694,11 @@ pub(super) struct Admitted {
 /// now: a kept list decides which exit to ask about, and nothing else.
 pub(super) async fn identify(
     state: &HttpState,
-    oidc: &OidcVerifier,
+    caller_auth: &CallerAuth,
     catalog: &dyn Catalog,
-    claims: ValidatedClaims,
+    verified: VerifiedCaller,
     named: Named,
-) -> Result<Admitted, OidcError> {
+) -> Result<Admitted, CallerAuthError> {
     let Named {
         group,
         service,
@@ -706,11 +706,23 @@ pub(super) async fn identify(
     } = named;
     let admission = &state.scoped_admission;
     // A kept list belongs to the caller that these claims name.
-    let key =
-        (admission.keeps_groups && oidc.holds_scopes(&claims, Some(ask.operation()))).then(|| {
-            let who = (&*claims.issuer, &*claims.subject);
-            Key::new(who, group, service, ask)
-        });
+    let key = if admission.keeps_groups
+        && caller_auth.holds_permissions(&verified, CallerRoute::ExitGroup, Some(ask.operation()))
+    {
+        verified.catalog_principal().map(|principal| {
+            Key::new(
+                (
+                    principal.issuer_namespace.as_str(),
+                    principal.subject.as_str(),
+                ),
+                group,
+                service,
+                ask,
+            )
+        })
+    } else {
+        None
+    };
     if let Some(key) = key
         && let Some(list) = admission.kept_group(key).await
         && let Some((device_id, places, due)) = pick(state, &list).await
@@ -722,7 +734,13 @@ pub(super) async fn identify(
             operation: ask.operation(),
             owner: true,
         };
-        let answer = oidc.resolve_for_service(catalog, claims.clone(), None, query);
+        let answer = caller_auth.resolve_for_service(
+            catalog,
+            verified.clone(),
+            None,
+            CallerRoute::ExitGroup,
+            query,
+        );
         let (caller, read) = match answer.await {
             Ok(answer) => answer,
             Err(error) => {
@@ -756,8 +774,8 @@ pub(super) async fn identify(
     }
     let (since, began) = (AuthorityReadStart::here(), tokio::time::Instant::now());
     let query = ServiceQuery::Group(group_query(service, group, ask));
-    let (caller, read) = oidc
-        .resolve_for_service(catalog, claims, None, query)
+    let (caller, read) = caller_auth
+        .resolve_for_service(catalog, verified, None, CallerRoute::ExitGroup, query)
         .await?;
     let read = match read {
         Some(ServiceRead::Group(read)) => Some(read),

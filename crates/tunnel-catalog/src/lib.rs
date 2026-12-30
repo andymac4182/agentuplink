@@ -6,6 +6,7 @@
 //! authoritative Redis namespace.
 
 pub use tunnel_authority_core::clock;
+mod caller;
 mod cluster;
 mod error;
 mod memory;
@@ -14,6 +15,13 @@ pub use tunnel_authority_core::recovery;
 mod redis;
 mod types;
 
+pub use caller::{
+    CallerAuth, CallerAuthError, CallerAuthLimits, CallerAuthPolicy, CallerCredentialRules,
+    CallerCredentialSource, CallerCredentials, CallerIdentityProvider, CallerProviderMetadata,
+    CallerRequestContext, CallerRoute, CallerVerificationError, CallerVerificationFuture,
+    CallerVerificationRequest, CredentialRequirement, DelegationPolicy,
+    MAX_CALLER_CREDENTIAL_BYTES, TrustedCallerContext, UpgradeRequirement,
+};
 pub use cluster::{attachment_locator_matches, ticket_digest};
 pub use error::{
     CatalogConnectionError, CatalogConnectionFailure, CatalogConnectionLane,
@@ -34,6 +42,10 @@ pub use redis::{
     RedisClusterConfig, RedisMembershipPublisher, RedisRunRebind, RedisTlsOptions, RedisTransport,
     RestartWitness, validate_device_addition, validate_redis_namespace, validate_service_addition,
     validate_user_addition,
+};
+pub use tunnel_authority_core::{
+    CallerContextError, CallerKind, CallerPrincipal, MAX_CALLER_ISSUER_NAMESPACES,
+    MAX_CALLER_PERMISSION_BYTES, MAX_CALLER_PERMISSIONS, VerifiedCaller, VerifiedTransportIdentity,
 };
 pub use types::{
     AttachmentPurpose, AttachmentTicket, AttachmentTicketBinding, AttachmentTicketConsumeRequest,

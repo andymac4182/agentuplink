@@ -192,7 +192,7 @@ process.on('SIGHUP', async () => {
 An embedded host can configure [external caller verification](caller-verification.md)
 for services, delegated users and staff. Pass the bearer and any required
 `User-Context` through the same policy on requests and upgrades. A Rust host
-can install a caller provider directly. The pinned gateway profile requires
+can install a [caller provider](caller-auth.md) directly. The pinned gateway profile requires
 the relay's own consumer TLS listener.
 
 With the default OIDC provider, your server authenticates the user, then signs
@@ -205,6 +205,8 @@ caller's credentials with it before forwarding.
   the last complete set for at most 15 minutes after a failed refresh. The
   private signing key stays in your server;
 - never forward the user's own cookie or bearer token to the relay.
+
+Rust embedders can instead configure `RelayOptions::new_with_caller_auth` with the public `tunnel_catalog::CallerIdentityProvider` API. A provider returns a bounded `VerifiedCaller`; tenant membership and grants still come from the Redis catalog. A host that already verified a caller may attach `TrustedCallerContext` to request extensions. Arbitrary identity headers are never a fallback. See [provider-neutral caller authentication](caller-auth.md) for the public types, synthetic example and remote-owner behavior. This Rust API does not change the Node addon's configuration surface.
 
 The [Node sample](../examples/node-server/README.md#consumer-login-and-refresh) provides a login callback for HTTP and upgrades, a signer that caps expiry at the verified login deadline, and a separate public metadata route. The host refreshes its own login and issues a new relay token on each admission. An open socket keeps its original deadline. Reconnect for a fresh admission and reconcile ambiguous operations before retrying.
 

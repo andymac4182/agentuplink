@@ -19,11 +19,11 @@ use chrono::Duration as ChronoDuration;
 use http::StatusCode;
 use tokio::task::JoinHandle;
 use tunnel_catalog::{
-    Catalog, DeviceIdentity, MemoryCatalog, OwnerClaim, OwnerClaimRequest, OwnerToken,
+    Catalog, DeviceIdentity, MemoryCatalog, OidcVerifier, OwnerClaim, OwnerClaimRequest, OwnerToken,
 };
 use tunnel_cluster::envelope::{
     ConsumerStreamsRequest, Destination, DeviceAuthenticationContext, DeviceControlRequest,
-    DeviceDataRequest, ForwardedConsumerBearer, IngressRequestBinding, InternalRequest,
+    DeviceDataRequest, ForwardedCallerContext, IngressRequestBinding, InternalRequest,
     PeerIdentity, VerifiedDeviceCertificate,
 };
 use tunnel_transport::{
@@ -118,6 +118,7 @@ struct H3PeerFixture {
     server_cancel: CancellationToken,
     server_task: Option<JoinHandle<Result<(), PeerTransportError>>>,
     returned_errors: Arc<AtomicUsize>,
+    consumer_verifier: Arc<OidcVerifier>,
     consumer_token: String,
     consumer_signer: jsonwebtoken::EncodingKey,
 }
@@ -324,7 +325,7 @@ impl H3PeerFixture {
             Arc::clone(&runtime),
             handle.clone(),
             Arc::clone(&catalog),
-            oidc,
+            Arc::clone(&oidc),
             device,
             Arc::clone(&returned_errors),
         );
@@ -349,6 +350,7 @@ impl H3PeerFixture {
             server_cancel,
             server_task: Some(server_task),
             returned_errors,
+            consumer_verifier: oidc,
             consumer_token,
             consumer_signer,
         }
@@ -670,12 +672,12 @@ fn consumer_envelope(
     request_id: &str,
     stream_id: &str,
     owner: &OwnerToken,
-    token: &str,
+    verified_caller: VerifiedCaller,
 ) -> RequestEnvelope {
     let source = PeerIdentity::new(SOURCE_NODE, SOURCE_BOOT);
     let destination = Destination::new(owner.clone(), service_id());
-    let bearer =
-        ForwardedConsumerBearer::new(token.to_owned(), owner.clone()).expect("consumer bearer");
+    let caller = ForwardedCallerContext::new(verified_caller, owner.clone())
+        .expect("verified consumer caller context");
     RequestEnvelope::new(
         InternalRoute::ConsumerStreams,
         request_id,
@@ -686,7 +688,9 @@ fn consumer_envelope(
         InternalRequest::ConsumerStreams(ConsumerStreamsRequest {
             stream_id: stream_id.to_owned(),
             required_scope: crate::ECHO_OPERATION.to_owned(),
-            bearer,
+            public_route: tunnel_catalog::CallerRoute::Unary,
+            is_upgrade: false,
+            caller,
             bytes: Vec::new(),
         }),
     )
@@ -914,11 +918,11 @@ async fn admit_device_data(
 async fn admit_consumer(
     stream: &mut PeerClientStream,
     owner: &OwnerToken,
-    token: &str,
+    caller: VerifiedCaller,
     request_id: &str,
     stream_id: &str,
 ) {
-    let envelope = consumer_envelope(request_id, stream_id, owner, token);
+    let envelope = consumer_envelope(request_id, stream_id, owner, caller);
     stream
         .send_chunk(encode_peer_record(
             PeerRecordKind::CompleteControlText,
@@ -1638,7 +1642,7 @@ async fn peer_consumer_cancel_closes_exact_stream_and_preserves_sibling() {
         "staged-consumer-request",
         "staged-consumer-stream",
         &owner.token,
-        &fixture.consumer_token,
+        verified_caller(&fixture.consumer_verifier, &fixture.consumer_token),
     );
     stream
         .send_chunk(encode_peer_record(
@@ -1742,7 +1746,7 @@ async fn peer_consumer_idle_deadline_closes_exact_stream_and_preserves_sibling()
     admit_consumer(
         &mut stream,
         &owner.token,
-        &fixture.consumer_token,
+        verified_caller(&fixture.consumer_verifier, &fixture.consumer_token),
         "staged-idle-consumer-request",
         "staged-idle-consumer-stream",
     )
@@ -1981,7 +1985,7 @@ async fn peer_consumer_outstanding_write_is_bounded_by_consumer_expiry() {
     admit_consumer(
         &mut stream,
         &owner.token,
-        &short_lived_token,
+        verified_caller(&fixture.consumer_verifier, &short_lived_token),
         "staged-outstanding-write-request",
         "staged-outstanding-write-stream",
     )
@@ -2162,7 +2166,7 @@ async fn peer_consumer_outstanding_write_outlives_the_receive_idle_timeout() {
     admit_consumer(
         &mut stream,
         &owner.token,
-        &short_lived_token,
+        verified_caller(&fixture.consumer_verifier, &short_lived_token),
         "staged-parked-past-idle-request",
         "staged-parked-past-idle-stream",
     )
@@ -2328,7 +2332,12 @@ async fn a_hop_given_up_during_a_write_leaves_the_peer_connection_open() {
         .await
         .expect("resolve the staged remote owner route");
     let open = async |name: &str| {
-        let envelope = consumer_envelope(name, name, route.owner_token(), &fixture.consumer_token);
+        let envelope = consumer_envelope(
+            name,
+            name,
+            route.owner_token(),
+            verified_caller(&fixture.consumer_verifier, &fixture.consumer_token),
+        );
         let exchange = fixture.runtime.open(&route, envelope).await;
         let (send, mut recv) = exchange.expect("open a staged exchange").split();
         recv.accept_response().await.expect("response head");
@@ -2408,7 +2417,7 @@ async fn peer_ingress_response_read_outlives_the_receive_idle_timeout() {
         "ingress-parked-response-request",
         "ingress-parked-response-stream",
         route.owner_token(),
-        &fixture.consumer_token,
+        verified_caller(&fixture.consumer_verifier, &fixture.consumer_token),
     );
     let exchange = fixture
         .runtime
@@ -2536,7 +2545,7 @@ async fn peer_consumer_transport_shutdown_closes_exact_stream_and_preserves_sibl
         "staged-shutdown-consumer-request",
         "staged-shutdown-consumer-stream",
         &owner.token,
-        &fixture.consumer_token,
+        verified_caller(&fixture.consumer_verifier, &fixture.consumer_token),
     );
     stream
         .send_chunk(encode_peer_record(
@@ -2652,11 +2661,11 @@ fn consumer_envelope_with_source(
     stream_id: &str,
     source: PeerIdentity,
     owner: &OwnerToken,
-    token: &str,
+    verified_caller: VerifiedCaller,
 ) -> RequestEnvelope {
     let destination = Destination::new(owner.clone(), service_id());
-    let bearer =
-        ForwardedConsumerBearer::new(token.to_owned(), owner.clone()).expect("consumer bearer");
+    let caller = ForwardedCallerContext::new(verified_caller, owner.clone())
+        .expect("verified consumer caller context");
     RequestEnvelope::new(
         InternalRoute::ConsumerStreams,
         request_id,
@@ -2667,7 +2676,9 @@ fn consumer_envelope_with_source(
         InternalRequest::ConsumerStreams(ConsumerStreamsRequest {
             stream_id: stream_id.to_owned(),
             required_scope: crate::ECHO_OPERATION.to_owned(),
-            bearer,
+            public_route: tunnel_catalog::CallerRoute::Unary,
+            is_upgrade: false,
+            caller,
             bytes: Vec::new(),
         }),
     )
@@ -2774,7 +2785,7 @@ async fn peer_owner_refuses_body_before_preflight_on_invalid_envelope() {
         "ec049-wrong-owner-stream",
         PeerIdentity::new(SOURCE_NODE, SOURCE_BOOT),
         &wrong_owner,
-        &fixture.consumer_token,
+        verified_caller(&fixture.consumer_verifier, &fixture.consumer_token),
     );
     let refused = drive_owner_negative_case(
         &fixture,
@@ -2789,14 +2800,21 @@ async fn peer_owner_refuses_body_before_preflight_on_invalid_envelope() {
     .await;
     assert!(refused, "mismatched owner token must be refused");
 
-    // Case 2: a bearer the owner cannot authenticate is refused; the owner
-    // validates the JWT itself and never reads the request body on failure.
+    // Case 2: a caller context from an issuer the owner does not trust is
+    // refused before it reads the request body.
     let bad_bearer_envelope = consumer_envelope_with_source(
         "ec049-bad-bearer-request",
         "ec049-bad-bearer-stream",
         PeerIdentity::new(SOURCE_NODE, SOURCE_BOOT),
         &owner.token,
-        "ec049-not-a-valid-consumer-token",
+        VerifiedCaller::new(
+            CallerPrincipal::new(CallerKind::User, "https://untrusted.example", "consumer")
+                .expect("negative caller principal"),
+            None,
+            BTreeSet::from([crate::ECHO_OPERATION.to_owned()]),
+            Utc::now() + ChronoDuration::seconds(30),
+        )
+        .expect("negative caller context"),
     );
     let refused = drive_owner_negative_case(
         &fixture,
@@ -2809,7 +2827,7 @@ async fn peer_owner_refuses_body_before_preflight_on_invalid_envelope() {
         PeerRecordKind::ConsumerChunk,
     )
     .await;
-    assert!(refused, "unauthenticated consumer bearer must be refused");
+    assert!(refused, "untrusted caller context must be refused");
 
     // Case 3: a source identity that does not match the authenticated peer
     // certificate is refused by the runtime before owner lookup.
@@ -2818,7 +2836,7 @@ async fn peer_owner_refuses_body_before_preflight_on_invalid_envelope() {
         "ec049-wrong-source-stream",
         PeerIdentity::new("ec049-not-the-authenticated-node", SOURCE_BOOT),
         &owner.token,
-        &fixture.consumer_token,
+        verified_caller(&fixture.consumer_verifier, &fixture.consumer_token),
     );
     let refused = drive_owner_negative_case(
         &fixture,
@@ -3021,7 +3039,7 @@ async fn admit_consumer_with_open(
     admit_consumer(
         &mut stream,
         &owner.token,
-        token,
+        verified_caller(&fixture.consumer_verifier, token),
         &request_id,
         &format!("{label}-stream"),
     )
@@ -3868,7 +3886,7 @@ async fn forwarded_rotation_freeze_refusal_keeps_its_distinct_reason() {
             "forwarded-freeze-request",
             "forwarded-freeze-stream",
             route.owner_token(),
-            &fixture.consumer_token,
+            verified_caller(&fixture.consumer_verifier, &fixture.consumer_token),
         );
         let exchange = fixture
             .runtime
@@ -4081,7 +4099,7 @@ async fn the_ingress_drops_a_stale_route_on_owner_changed_and_answers_typed() {
         "m7c110-stale-request",
         "m7c110-stale-stream",
         stale_route.owner_token(),
-        &fixture.consumer_token,
+        verified_caller(&fixture.consumer_verifier, &fixture.consumer_token),
     );
     let exchange = fixture
         .runtime
@@ -4416,11 +4434,11 @@ fn assert_owner_not_ready(response: &http::Response<()>, path: &str) {
     );
 }
 
-fn http_forward_envelope(owner: &OwnerToken, token: &str) -> RequestEnvelope {
+fn http_forward_envelope(owner: &OwnerToken, verified_caller: VerifiedCaller) -> RequestEnvelope {
     let source = PeerIdentity::new(SOURCE_NODE, SOURCE_BOOT);
     let destination = Destination::new(owner.clone(), service_id());
-    let bearer =
-        ForwardedConsumerBearer::new(token.to_owned(), owner.clone()).expect("consumer bearer");
+    let caller = ForwardedCallerContext::new(verified_caller, owner.clone())
+        .expect("verified HTTP caller context");
     RequestEnvelope::new(
         InternalRoute::ConsumerStreams,
         "flaky-http-request",
@@ -4431,7 +4449,9 @@ fn http_forward_envelope(owner: &OwnerToken, token: &str) -> RequestEnvelope {
         InternalRequest::ConsumerStreams(ConsumerStreamsRequest {
             stream_id: "flaky-http-stream".to_owned(),
             required_scope: crate::HTTP_FORWARD_OPERATION.to_owned(),
-            bearer,
+            public_route: tunnel_catalog::CallerRoute::HttpForward,
+            is_upgrade: false,
+            caller,
             bytes: Vec::new(),
         }),
     )
@@ -4442,8 +4462,15 @@ fn leaving_peer_writers_count_only_failed_http_admission_writes() {
     use crate::http::{forward::HopAggregates, peer_admission_write};
 
     let owner = component_owner_token();
-    let mut http = http_forward_envelope(&owner, "test-token").request;
-    let echo = consumer_envelope("request", "stream", &owner, "test-token").request;
+    let mut http =
+        http_forward_envelope(&owner, synthetic_caller(crate::HTTP_FORWARD_OPERATION)).request;
+    let echo = consumer_envelope(
+        "request",
+        "stream",
+        &owner,
+        synthetic_caller(crate::ECHO_OPERATION),
+    )
+    .request;
     let peers = HopAggregates::default();
     let failed = |request: &InternalRequest| {
         assert!(matches!(
@@ -4465,6 +4492,17 @@ fn leaving_peer_writers_count_only_failed_http_admission_writes() {
     stream.required_scope = crate::HTTP_CONNECT_OPERATION.to_owned();
     failed(&http);
     assert_eq!(peers.response_failures(), Some(2));
+}
+
+fn synthetic_caller(permission: &str) -> VerifiedCaller {
+    VerifiedCaller::new(
+        CallerPrincipal::new(CallerKind::User, ISSUER, SUBJECT)
+            .expect("synthetic caller principal"),
+        None,
+        BTreeSet::from([permission.to_owned()]),
+        Utc::now() + ChronoDuration::seconds(30),
+    )
+    .expect("synthetic caller context")
 }
 
 fn http_scope_token(fixture: &H3PeerFixture) -> String {
@@ -4512,13 +4550,20 @@ async fn an_unreadable_grant_catalog_refuses_echo_and_http_streams_as_retryable(
             "flaky-echo-request",
             "flaky-echo-stream",
             &owner.token,
-            &fixture.consumer_token,
+            verified_caller(&fixture.consumer_verifier, &fixture.consumer_token),
         ),
     )
     .await;
     assert_owner_not_ready(&echo, "echo grant");
     let token = http_scope_token(&fixture);
-    let http = refusal_for(&fixture, http_forward_envelope(&owner.token, &token)).await;
+    let http = refusal_for(
+        &fixture,
+        http_forward_envelope(
+            &owner.token,
+            verified_caller(&fixture.consumer_verifier, &token),
+        ),
+    )
+    .await;
     assert_owner_not_ready(&http, "http-forward grant");
     fixture.shutdown().await;
 }
@@ -4534,7 +4579,7 @@ async fn an_unreadable_consumer_catalog_refuses_as_retryable_and_a_bad_token_sti
             "flaky-consumer-request",
             "flaky-consumer-stream",
             &owner.token,
-            &fixture.consumer_token,
+            verified_caller(&fixture.consumer_verifier, &fixture.consumer_token),
         ),
     )
     .await;
@@ -4549,7 +4594,7 @@ async fn an_unreadable_consumer_catalog_refuses_as_retryable_and_a_bad_token_sti
             "flaky-denied-request",
             "flaky-denied-stream",
             &owner.token,
-            &wrong_scope,
+            verified_caller(&fixture.consumer_verifier, &wrong_scope),
         ),
     )
     .await;

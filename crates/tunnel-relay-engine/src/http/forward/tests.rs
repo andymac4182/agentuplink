@@ -1884,6 +1884,65 @@ fn proxy_credentials_are_distinct_singletons() {
 }
 
 #[test]
+fn exit_group_headers_select_the_exact_caller_policy() {
+    let headers = http::HeaderMap::new();
+    assert_eq!(
+        caller_route_for(&PublicForwardTarget::HttpProxy, &headers),
+        tunnel_catalog::CallerRoute::HttpForward
+    );
+
+    let mut group = http::HeaderMap::new();
+    group.insert(
+        tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
+        http::HeaderValue::from_static("malformed-still-selects-group-policy"),
+    );
+    assert_eq!(
+        caller_route_for(&PublicForwardTarget::HttpProxy, &group),
+        tunnel_catalog::CallerRoute::ExitGroup
+    );
+    assert_eq!(
+        caller_route_for(
+            &PublicForwardTarget::ServicePath {
+                device: "device".to_owned(),
+                service: "service".to_owned(),
+            },
+            &group,
+        ),
+        tunnel_catalog::CallerRoute::HttpForward
+    );
+}
+
+#[test]
+fn proxy_identity_assertions_are_removed_but_workload_authorization_is_preserved() {
+    use tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION;
+
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        "x-auth-request-user",
+        http::HeaderValue::from_static("alice"),
+    );
+    headers.insert("x-amzn-oidc-data", http::HeaderValue::from_static("opaque"));
+    headers.insert(
+        "x-ms-client-principal",
+        http::HeaderValue::from_static("opaque"),
+    );
+    headers.insert(
+        WORKLOAD_AUTHORIZATION,
+        http::HeaderValue::from_static("Bearer app"),
+    );
+
+    strip_client_claims(&mut headers);
+    assert!(!headers.contains_key("x-auth-request-user"));
+    assert!(!headers.contains_key("x-amzn-oidc-data"));
+    assert!(!headers.contains_key("x-ms-client-principal"));
+    assert!(
+        headers
+            .get(WORKLOAD_AUTHORIZATION)
+            .is_some_and(|value| value.to_str().is_ok_and(|value| value == "Bearer app"))
+    );
+}
+
+#[test]
 fn owner_and_ingress_select_a_separate_header_policy_for_each_service() {
     use tunnel_http_forward::proxy::{PROFILE_ID, WORKLOAD_AUTHORIZATION, policies};
     let proxy = HttpForwardExport::new(

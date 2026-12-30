@@ -181,7 +181,9 @@ impl ProxyIngress {
         let state = HttpState::from(HttpStateFields {
             handle: Arc::new(relays.ingress.clone()),
             catalog: Some(gate.clone()),
-            oidc: Some(Arc::clone(&relays.oidc)),
+            caller_auth: Arc::new(
+                tunnel_catalog::CallerAuth::oidc(Arc::clone(&relays.oidc)).expect("OIDC policy"),
+            ),
             limits,
             admission: Arc::clone(&admission),
             scoped_admission: Arc::clone(&scoped),

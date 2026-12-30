@@ -70,6 +70,16 @@ These identifiers have different meanings:
 
 The relay derives tenant and principal from validated credentials. A client-supplied tenant, connector or stream identifier is never sufficient authorization. Every consumer request is authorized for its tenant, target connector, adapter and operation. One user can control several connectors; several users can receive grants to the same connector; unrelated tenants remain isolated. Concurrent consumers have independent stream and operation identities.
 
+Public caller verification is provider-neutral at the relay/catalog boundary.
+The default provider remains OIDC. A route policy can name one other verifier
+or consume an explicitly trusted host context, but verification never falls
+back across providers. The verified actor kind, provider namespace, subject,
+delegated user, effective permissions and expiry are separate from catalog
+membership and grants. A private owner hop carries only this typed verified
+context, bound to the owner fence; it does not carry the caller's bearer or
+user-context credential. The owner repeats catalog and route-policy checks.
+See [caller authentication](caller-auth.md) for the Rust adapter API.
+
 Only one control owner is active for a connector at a time. A replacement connection with valid reconnect credentials acquires a greater epoch atomically. Frames, tickets and control messages from an earlier epoch are rejected, including messages from a previously partitioned connection that becomes reachable again. An unrelated second process presenting the same connector identity must receive an explicit conflict unless the replacement policy and credentials authorize takeover; it must not silently split ownership.
 
 Cluster ownership is part of the first usable core. Both device sockets route to the same session owner, directly or through authenticated relay peers. [Cluster design](cluster.md) defines HTTP/3 peer mTLS, Redis-distributed server public-key records, ownership leases and fencing. Peer authentication does not grant tenant access or replace stream admission. The owner serializes stream and rotation state; an ingress proxy must not originate independent sequence numbers. Owner process loss ends its in-memory sessions; Redis durable-catalog persistence does not provide transport continuity.

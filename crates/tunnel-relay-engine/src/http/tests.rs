@@ -546,10 +546,9 @@ use super::{
     PeerEchoLookahead, PeerEchoLookaheadFull, PeerEchoSignal, PeerEchoTermination,
     ROTATION_FREEZE_CODE, RemoteConsumerEnd, RemoteConsumerPhase, RemoteConsumerRefused,
     RemoteConsumerStep, RemoteConsumerTurn, control_refusal_close, echo_failure_response,
-    forwarded_bearer_token, forwarded_control_refusal_status, is_no_live_owner,
-    local_consumer_admission_response, method_not_allowed, owner_busy_close,
-    peer_consumer_diagnostic_outcome, peer_failure_response, remote_control_refusal_close,
-    service_resolution_response, stream_limit_response,
+    forwarded_control_refusal_status, is_no_live_owner, local_consumer_admission_response,
+    method_not_allowed, owner_busy_close, peer_consumer_diagnostic_outcome, peer_failure_response,
+    remote_control_refusal_close, service_resolution_response, stream_limit_response,
 };
 use crate::runtime::StreamTerminalCause;
 use crate::{
@@ -1024,25 +1023,36 @@ fn the_peer_echo_lookahead_holds_exactly_one_event() {
 }
 
 #[test]
-fn forwarded_bearer_contains_only_the_validated_token() {
+fn caller_credential_extraction_rejects_duplicate_fields_and_combined_values() {
     let mut headers = HeaderMap::new();
-    for authorization in [
-        "Bearer synthetic.jwt.signature",
-        "bearer synthetic.jwt.signature",
-    ] {
-        headers.insert(
-            header::AUTHORIZATION,
-            HeaderValue::from_static(authorization),
-        );
-        assert_eq!(forwarded_bearer_token(&headers), "synthetic.jwt.signature");
-    }
+    headers.append(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer one"),
+    );
+    headers.append(
+        header::AUTHORIZATION,
+        HeaderValue::from_static("Bearer two"),
+    );
+    assert!(matches!(
+        super::discovery::caller_credentials(&headers),
+        Err(tunnel_catalog::CallerAuthError::AmbiguousCredential)
+    ));
+    headers.clear();
     headers.insert(
         header::AUTHORIZATION,
-        HeaderValue::from_static("Basic synthetic"),
+        HeaderValue::from_static("Bearer one, Bearer two"),
     );
-    assert!(forwarded_bearer_token(&headers).is_empty());
+    assert!(matches!(
+        super::discovery::caller_credentials(&headers),
+        Err(tunnel_catalog::CallerAuthError::AmbiguousCredential)
+    ));
     headers.clear();
-    assert!(forwarded_bearer_token(&headers).is_empty());
+    headers.append("user-context", HeaderValue::from_static("uct-one"));
+    headers.append("user-context", HeaderValue::from_static("uct-two"));
+    assert!(matches!(
+        super::discovery::caller_credentials(&headers),
+        Err(tunnel_catalog::CallerAuthError::AmbiguousCredential)
+    ));
 }
 
 #[test]

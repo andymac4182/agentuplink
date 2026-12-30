@@ -100,7 +100,7 @@ impl Stage {
         let state = HttpState::from(HttpStateFields {
             handle: Arc::new(handle.clone()),
             catalog: Some(shared),
-            oidc: Some(oidc),
+            caller_auth: Arc::new(tunnel_catalog::CallerAuth::oidc(oidc).expect("OIDC policy")),
             limits: limits.clone(),
             admission: Arc::clone(&admission),
             scoped_admission: Arc::clone(&scoped),
@@ -587,7 +587,6 @@ async fn a_relay_that_left_its_group_during_the_wait_passes_no_call_on() {
         peer: Some(peer),
         ..(*stage.state).clone()
     });
-    let oidc = state.oidc.clone().expect("the verifier");
     let all = Arc::clone(&stage.admission)
         .try_acquire_many_owned(8)
         .expect("every permit");
@@ -597,7 +596,17 @@ async fn a_relay_that_left_its_group_during_the_wait_passes_no_call_on() {
         }
         drop(all);
     };
-    let (entered, ()) = tokio::join!(state.enter(&oidc, &stage.authorization, None), freed);
+    let credentials = tunnel_catalog::CallerCredentials {
+        authorization: Some(&stage.authorization),
+        user_context: None,
+    };
+    let context = tunnel_catalog::CallerRequestContext {
+        route: tunnel_catalog::CallerRoute::HttpForward,
+        operation: super::HTTP_FORWARD_OPERATION,
+        is_upgrade: true,
+        transport_identity: None,
+    };
+    let (entered, ()) = tokio::join!(state.enter(credentials, context, None, None), freed);
     assert!(matches!(entered, Err(super::NotEntered::Unready)));
     drop(entered);
     stage.assert_nothing_is_held(&[]).await;
