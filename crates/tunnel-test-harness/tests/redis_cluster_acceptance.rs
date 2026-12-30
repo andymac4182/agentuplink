@@ -301,23 +301,36 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
         .find(|node| node.id != original_east_owner.id && node.id != original_west_owner.id)
         .expect("third primary is available for an online slot move")
         .clone();
-    move_slot(
+    migrate_slot_keys(
         &redis_cli,
         &cli_tls,
         east_slot,
         &original_east_owner,
         &destination,
+    )
+    .await;
+    // All keys are on the importing node, but the old primary still owns
+    // the slot. A read must not follow the ASK and admit anyone there.
+    let other = records
+        .credentials
+        .iter()
+        .find(|entry| entry.device_id != device.id)
+        .expect("independent unrevoked credential");
+    assert_redirect(
+        east.resolve_device(&other.spki_fingerprint, Utc::now())
+            .await,
+        "ASK",
+    );
+    assign_slot(
+        &redis_cli,
+        &cli_tls,
+        east_slot,
+        &destination,
         &original_nodes,
     )
     .await;
-    assert!(
-        destination.port != original_east_owner.port,
-        "the slot actually moved to another primary"
-    );
-    assert!(
-        east.check_authority().await.is_err(),
-        "MOVED must fence the old authority"
-    );
+    // The authority check uses a separate lane from the preceding read.
+    assert_redirect(east.check_authority().await, "MOVED");
     assert!(!matches!(
         east.renew_owner(&owner.token, Utc::now() + Duration::seconds(20))
             .await,
@@ -337,11 +350,6 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
         .expect("configure prior incarnation");
     assert_ne!(moved.bound_redis_run_id(), east.bound_redis_run_id());
     assert!(moved.verify_authority_staged().await.is_err());
-    let other = records
-        .credentials
-        .iter()
-        .find(|entry| entry.device_id != device.id)
-        .expect("independent unrevoked credential");
     assert!(
         moved
             .resolve_device(&other.spki_fingerprint, Utc::now())
@@ -746,13 +754,20 @@ fn slot_owner(nodes: &[ClusterNode], slot: u16) -> Option<&ClusterNode> {
     })
 }
 
-async fn move_slot(
+fn assert_redirect<T>(result: Result<T, tunnel_catalog::CatalogError>, code: &str) {
+    match result {
+        Err(tunnel_catalog::CatalogError::Database(error)) => assert_eq!(error.code(), Some(code)),
+        Err(_) => panic!("expected a {code} refusal on the original primary"),
+        Ok(_) => panic!("must not follow {code} and replay a catalog operation"),
+    }
+}
+
+async fn migrate_slot_keys(
     redis_cli: &str,
     tls: &CliTls,
     slot: u16,
     source: &ClusterNode,
     destination: &ClusterNode,
-    nodes: &[ClusterNode],
 ) {
     cli_owned(
         redis_cli,
@@ -811,8 +826,20 @@ async fn move_slot(
     ];
     migrate.extend(keys);
     assert_eq!(cli_owned(redis_cli, tls, source.port, migrate).await, "OK");
+}
 
-    for master in nodes.iter().filter(|node| node.role == "master") {
+async fn assign_slot(
+    redis_cli: &str,
+    tls: &CliTls,
+    slot: u16,
+    destination: &ClusterNode,
+    nodes: &[ClusterNode],
+) {
+    for master in std::iter::once(destination).chain(
+        nodes
+            .iter()
+            .filter(|node| node.role == "master" && node.id != destination.id),
+    ) {
         cli_owned(
             redis_cli,
             tls,
@@ -827,8 +854,12 @@ async fn move_slot(
         )
         .await;
     }
-    let updated = wait_for_slot_owner(redis_cli, tls, source.port, slot, &destination.id).await;
-    assert_eq!(updated.id, destination.id);
+    for node in nodes
+        .iter()
+        .filter(|node| node.role == "master" || node.upstream_id == destination.id)
+    {
+        wait_for_slot_owner(redis_cli, tls, node.port, slot, &destination.id).await;
+    }
 }
 
 async fn wait_for_slot_owner(
