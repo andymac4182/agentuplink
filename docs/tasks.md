@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T21:12:44+10:00
+Last updated: 2026-12-30T21:24:18+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2180,6 +2180,9 @@ cargo test --workspace --locked
 | PERF-HOST-55 | [ ] Order checkout and stream handoff against idle eviction. | in progress | Codex | A paused caller can publish its use before it holds the link, or install a newly dialed link after an idle claim. Cover both claim orderings and fresh replacement paths with a paused clock. Repeat the pool and live transport suites. | — |
 | PERF-HOST-54 | [ ] Port the mount-rs Rustls packet number space handling and refresh WebSocket size defaults. | in progress | Codex | Exercise both Quinn event representations and fragmentation. Keep the configured AWS-LC provider and explicit limits. | — |
 | PERF-HOST-56 | [ ] Share a strict event-queue comparison between the two peer adapters. | in progress | Codex | Compare four alternating pairs under the same 20,000-link gate, verify the actual compiled feature graphs, reject missing or mismatched windows and preserve the revision and uncapped checks. | — |
+| PERF-HOST-57 | [ ] Reduce HTTP/3 field decoding allocations on both peer adapters. | in progress | Codex | Replay the real echo headers plus small and larger controls. Bound allocation hints and preserve size checks, duplicate and ordering errors, fragmented input and static 200 handling. Keep the locked downstream consumer in sync. | — |
+| PERF-HOST-58 | [ ] Measure delayed sharing for HTTP receive charges. | in progress | Codex | Measure the no-clone and cloned paths including inline size, hold and handoff behavior. Retain eager sharing if the cost moves to clones or larger retained buffers without a compensating workload win. | — |
+| PERF-HOST-59 | [ ] Measure the common short-packet path through compact QUIC events. | in progress | Codex | Compare release traffic on matched layouts and check both workspaces. Keep the current default unless throughput and memory results support a change. | — |
 
 ### Idle connections on the relay
 
@@ -6909,3 +6912,6 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T21:00:50+10:00 | CRATE-13 | re-verification | [Hosted run 52732439168](https://github.com/andymac4182/agentuplink/actions/runs/52732439168/job/163208944515) at `855c7bd2b` matched all 53 ordinary suites and the catalog, including detection of 11 Lean and 20 Kani mutations. General CI at this commit was cancelled. |
 | 2026-12-30T21:11:23+10:00 | CRATE-BUILD-01 | new scope | Reused the completed Clippy target on Linux and scoped fallback restores for the separate Rust 1.95 consumer cache. Five target controls passed. All 14 general profiles emitted identical offline graph evidence with and without a target path. Workflow YAML, shell syntax, gate order, cache inputs and save conditions passed local checks. Compile timings and hosted restores remain open. |
 | 2026-12-30T21:12:44+10:00 | MESH-PERF-01 | new scope | RPC-only windows in the real calibration had distinct match IDs for each repeat. The old gate gave each observation a separate budget. Added a regression, retained exact pair checks and verified two RPC and six mixed profiles with two repeats each. All 12 performance, 22 load and 11 report tests passed. Specified the local comparison method before taking new measurements. |
+| 2026-12-30T21:24:14+10:00 | PERF-HOST-57 | new scope | Reduce HTTP/3 field decoding allocations on both peer adapters. Replay the real echo headers plus small and larger controls. Bound allocation hints and preserve size checks, duplicate and ordering errors, fragmented input and static 200 handling. Keep the locked downstream consumer in sync. |
+| 2026-12-30T21:24:16+10:00 | PERF-HOST-58 | new scope | Measure delayed sharing for HTTP receive charges. Measure the no-clone and cloned paths including inline size, hold and handoff behavior. Retain eager sharing if the cost moves to clones or larger retained buffers without a compensating workload win. |
+| 2026-12-30T21:24:18+10:00 | PERF-HOST-59 | new scope | Measure the common short-packet path through compact QUIC events. Compare release traffic on matched layouts and check both workspaces. Keep the current default unless throughput and memory results support a change. |
