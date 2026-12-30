@@ -174,7 +174,9 @@ read. Its worst trial reached 1.256 ms against a 0.378 ms limit. The
 two-caller coordination EVAL path fell to 4,108 verified operations/s
 against a floor of 6,542.
 
-The candidate-release reader rejected the report. Keep the original
+The [43-case integration run](mesh-integration-gate.md#local-decision-at-855c7bd2b)
+passed on this candidate. The candidate-release reader accepted the
+integration records, then rejected the performance report. Keep the original
 decision when investigating trial order and host contention. A future
 qualification must bind its own complete raw samples, reviewed budgets
 and [integration result](mesh-integration-gate.md) to the same candidate.

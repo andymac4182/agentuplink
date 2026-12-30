@@ -533,6 +533,36 @@ so treat the file as the private key it is.
 
 ## Debugging and deployment contract
 
+Local `tunnel-exit-node status` reports up to eight stream IDs in ascending
+order. The JSON result includes the stock relay's owner digest in
+`session.owner_id` when available. Compare it with the relay snapshot for
+the same session and epoch.
+`session.stream_cursors` carries `total`, `reported`, `omitted`
+and `entries`. The totals refer to the active stream table in steady state
+and the immutable roster during a handover. A zero fence can represent a
+deferred or refused OPEN. Older supervisors omit the entire report.
+
+For each direction, read `last_emitted` and `peer_acked` on the sending side,
+and `recv_contiguous` and `delivered_contiguous` on the receiving side.
+`immutable_fence` identifies the last sequence on the old writer.
+`drain_ack` becomes available when rotation accepts a proof for that direction.
+A missing proof and a confirmed zero are distinct. Neither a transport ACK
+nor a drain proof establishes completion of an application operation.
+
+Use the relay's in-process `RelaySessionSnapshot` to correlate the device's
+session and epoch with the rotation protocol's `owner_id`. The owner token
+stays private. Compare `owner_lease_deadline_ms` with the same snapshot's
+`monotonic_now_ms`. This is the relay's local cutoff. A lost renewal reply
+leaves `owner_write_unknown` set and the deadline absent until an
+authoritative read confirms ownership. Never infer dispatch rights from a
+sample or compare these process-local milliseconds between hosts.
+
+Signed membership has a separate lifetime. `MembershipRuntime::snapshot()`
+reports the checkpoint and trust deadlines and each accepted record's
+`valid_until`. Check the device certificate separately with local
+`tunnel-exit-node status`. None of these inspections renews a lease.
+
+
 Each transition emits a structured event with stable event name, reason code, previous/next state, duration/deadline, and applicable IDs: trace/request, tenant, device, credential fingerprint, relay, cluster incarnation, owner epoch, socket generation, stream, and operation. Store opaque identifiers under log-access policy; never add high-cardinality IDs as metric labels. Validate incoming trace context and generate trusted internal IDs when absent or malformed.
 
 `status` provides current state, owner/epoch, active/candidate/draining connection IDs and generations, certificate expiry, negotiated rotation policy, last successful rotation, retry deadline, last typed error, queue/replay/drain byte counts, pending per-direction/per-stream drain watermarks, absolute drain/overlap deadlines, stream count, and redacted export capability names. A bounded detail option lists stream watermark progress with a truncation indicator when the snapshot budget is reached. Snapshots come from the actor through a bounded request, so they describe one consistent state. They must not include raw certificate chains, environment values, endpoint query strings, file paths/content, prompts, screenshots, tool arguments, enrollment codes, tickets, or tokens.

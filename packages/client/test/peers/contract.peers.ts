@@ -30,21 +30,31 @@ import { readFileSync } from 'node:fs';
 import { after, describe, it } from 'node:test';
 
 import { Files, FilesError, type Adapter } from 'files-sdk';
+import * as filesAiSdk from 'files-sdk/ai-sdk';
 import * as workspaceModule from '@mastra/core/workspace';
 import { Workspace } from '@mastra/core/workspace';
 import { Bash } from 'just-bash';
-import type { IFileSystem, SecurityViolationType } from 'just-bash';
+import type { BashOptions, IFileSystem, SecurityViolationType } from 'just-bash';
+import { createBashTool } from 'bash-tool';
+import { z } from 'zod';
 import { generateText, stepCountIs, uploadFile } from 'ai';
 import { Agent } from '@mastra/core/agent';
 import type { FilesV4 } from '@ai-sdk/provider';
 
-import { createFilesAdapter, type FilesErrorConstructor } from '../../src/adapters/files-sdk.ts';
+import { createFilesAdapter, type FilesAdapter, type FilesErrorConstructor } from '../../src/adapters/files-sdk.ts';
 import { TunnelMastraFilesystem, type MastraErrorClasses } from '../../src/adapters/mastra.ts';
 import {
   REQUIRED_DEFENSE_EXCLUSIONS,
   TunnelJustBashFilesystem,
 } from '../../src/adapters/just-bash.ts';
-import { createFilesApi, createFilesystemTools, PROVIDER_KEY } from '../../src/adapters/ai-sdk.ts';
+import {
+  BashToolExecutionError,
+  createFilesApi,
+  createFilesSdkAiTools,
+  createFilesystemTools,
+  createTunnelBashTool,
+  PROVIDER_KEY,
+} from '../../src/adapters/ai-sdk.ts';
 import { scriptedModel } from '../../demo/scripted-model.ts';
 import { FilesystemError } from '../../src/errors.ts';
 import type { RemoteFilesystem } from '../../src/filesystem.ts';
@@ -73,7 +83,7 @@ describe('the pinned packages are the pinned packages', () => {
     // `./package.json` through its `exports` map, and `files-sdk` has no CJS
     // main either, so `import()` and `require.resolve()` both refuse — worth
     // knowing when pinning them, and the reason this reads the installed tree.
-    const versions = ['files-sdk', '@mastra/core', 'just-bash', 'ai', '@ai-sdk/provider'].map(
+    const versions = ['files-sdk', '@mastra/core', 'just-bash', 'ai', '@ai-sdk/provider', 'bash-tool', 'zod'].map(
       (name) => {
         const manifest = JSON.parse(
           readFileSync(new URL(`../../node_modules/${name}/package.json`, import.meta.url), 'utf8'),
@@ -87,6 +97,8 @@ describe('the pinned packages are the pinned packages', () => {
       'just-bash': '3.6.4',
       ai: '7.1.7',
       '@ai-sdk/provider': '4.0.41',
+      'bash-tool': '1.3.19',
+      zod: '4.6.7',
     });
   });
 
@@ -490,6 +502,314 @@ describe("AI SDK: the real ai.uploadFile over the real FilesV4", () => {
     await download?.content.cancel();
     const deleted = await files.deleteFile?.({ file: uploaded.providerReference });
     assert.equal(deleted?.deleted, true);
+  });
+});
+
+const filesSdkAiFactories = {
+  copyFile: filesAiSdk.copyFile,
+  deleteFile: filesAiSdk.deleteFile,
+  downloadFile: filesAiSdk.downloadFile,
+  getFileMetadata: filesAiSdk.getFileMetadata,
+  listFiles: filesAiSdk.listFiles,
+  uploadFile: filesAiSdk.uploadFile,
+};
+
+function makeFilesSdkAiTools(remote: RemoteFilesystem, files: Files<FilesAdapter>): ReturnType<typeof createFilesSdkAiTools> {
+  return createFilesSdkAiTools({ remote, files, factories: filesSdkAiFactories });
+}
+
+function isAsyncIterable<T>(value: T | AsyncIterable<T>): value is AsyncIterable<T> {
+  return typeof value === 'object' && value !== null && Symbol.asyncIterator in value;
+}
+
+describe('Files SDK AI tools: filtered factories over the granted adapter', () => {
+  it('omits tools whose required operations are absent, read-only writes, and every URL tool', async () => {
+    const readOperations = ['stat', 'readDirectory', 'readStream'] as const;
+    const readOnly = await wire({ 'readme.txt': 'visible' }, {
+      operations: [...readOperations],
+      root: { ...descriptorFixture().root, readOnly: true },
+    });
+    const readFiles = new Files({ adapter: createFilesAdapter({ remote: readOnly.remote, FilesError }), retries: 0 });
+    const readTools = makeFilesSdkAiTools(readOnly.remote, readFiles);
+    assert.deepEqual(Object.keys(readTools).sort(), ['downloadFile', 'getFileMetadata', 'listFiles']);
+
+    const incomplete = await wire({}, { operations: ['readDirectory', 'readStream', 'writeStream'] });
+    const incompleteFiles = new Files({ adapter: createFilesAdapter({ remote: incomplete.remote, FilesError }), retries: 0 });
+    const incompleteTools = makeFilesSdkAiTools(incomplete.remote, incompleteFiles);
+    assert.deepEqual(Object.keys(incompleteTools).sort(), ['uploadFile']);
+    assert.equal('getFileUrl' in incompleteTools, false);
+    assert.equal('signUploadUrl' in incompleteTools, false);
+  });
+
+  it('rejects different grants and lets the application narrow a writable grant', async () => {
+    const first = await remoteOver();
+    const other = await remoteOver();
+    const files = new Files({ adapter: createFilesAdapter({ remote: first.remote, FilesError }), retries: 0 });
+    const before = [first, other].map(({ wired }) => wired.connection.received.length);
+    assert.throws(
+      () => makeFilesSdkAiTools(other.remote, files),
+      (error: unknown) => error instanceof FilesystemError && error.code === 'EINVAL',
+    );
+    const tools = createFilesSdkAiTools({ remote: first.remote, files, factories: filesSdkAiFactories, readOnly: true });
+    assert.deepEqual(Object.keys(tools).sort(), ['downloadFile', 'getFileMetadata', 'listFiles']);
+    assert.deepEqual([first, other].map(({ wired }) => wired.connection.received.length), before);
+  });
+
+  it('returns exact binary bytes as base64 and rejects caller limits before provider I/O', async () => {
+    const { remote, wired } = await remoteOver({ 'blob.bin': Uint8Array.from([0, 1, 127, 255]) });
+    const files = new Files({ adapter: createFilesAdapter({ remote, FilesError }), retries: 0 });
+    const tools = createFilesSdkAiTools({ remote, files, factories: filesSdkAiFactories, maxDownloadBytes: 4 });
+    const download = tools.downloadFile;
+    assert.ok(download?.execute);
+    assert.match(String(download.description), /maximum is 4 received bytes/u);
+
+    const result = await download.execute(
+      { key: 'blob.bin', maxBytes: 4, binary: true },
+      { toolCallId: 'download', messages: [], context: {} },
+    );
+    if (isAsyncIterable(result)) throw new Error('bounded download unexpectedly streamed its tool output');
+    assert.equal(result.encoding, 'base64');
+    assert.equal(result.content, 'AAF//w==');
+    assert.equal(result.size, 4);
+
+    const before = wired.connection.received.length;
+    await assert.rejects(
+      async () => await download.execute(
+        { key: 'blob.bin', maxBytes: 5 },
+        { toolCallId: 'oversized', messages: [], context: {} },
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof FilesystemError);
+        assert.equal(error.code, 'EFBIG');
+        assert.equal(error.outcome, 'not_started');
+        return true;
+      },
+    );
+    assert.equal(wired.connection.received.length, before, 'oversized input never reaches the adapter');
+  });
+
+  it('uploads pinned-schema base64 bytes and refuses unsupported metadata before I/O', async () => {
+    const { remote, wired } = await remoteOver();
+    const files = new Files({ adapter: createFilesAdapter({ remote, FilesError }), retries: 0 });
+    const tools = makeFilesSdkAiTools(remote, files);
+    const upload = tools.uploadFile;
+    assert.ok(upload?.execute);
+
+    await upload.execute(
+      { key: 'uploaded.bin', content: 'AAF//w==', encoding: 'base64' },
+      { toolCallId: 'upload-binary', messages: [], context: {} },
+    );
+    assert.deepEqual(Array.from(wired.provider.read('/uploaded.bin') ?? []), [0, 1, 127, 255]);
+
+    const before = wired.connection.received.length;
+    await assert.rejects(
+      async () => await upload.execute(
+        { key: 'unsupported.txt', content: 'text', metadata: { owner: 'synthetic' } },
+        { toolCallId: 'upload-metadata', messages: [], context: {} },
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof FilesystemError);
+        assert.equal(error.code, 'ENOTSUP');
+        assert.equal(error.outcome, 'not_started');
+        return true;
+      },
+    );
+    assert.equal(wired.connection.received.length, before, 'unsupported metadata never reaches the adapter');
+    assert.equal(wired.provider.has('/unsupported.txt'), false);
+  });
+
+  it('bounds received bytes when a file grows after both size observations', async () => {
+    const { remote, wired } = await remoteOver({ 'grow.bin': Uint8Array.from([1, 2, 3, 4]) }, (provider) => {
+      const handle = provider.handle;
+      let stats = 0;
+      provider.handle = (message, connection) => {
+        handle(message, connection);
+        if (message.kind === 'Tgetattr') {
+          stats += 1;
+          if (stats === 2) {
+            const node = provider.root.children.get('grow.bin');
+            if (node !== undefined) node.bytes = Uint8Array.from([1, 2, 3, 4, 5]);
+          }
+        }
+      };
+    });
+    const files = new Files({ adapter: createFilesAdapter({ remote, FilesError }), retries: 0 });
+    const download = makeFilesSdkAiTools(remote, files).downloadFile;
+    assert.ok(download?.execute);
+    await assert.rejects(
+      async () => await download.execute(
+        { key: 'grow.bin', maxBytes: 4, binary: true },
+        { toolCallId: 'growth', messages: [], context: {} },
+      ),
+      (error: unknown) => {
+        assert.ok(error instanceof FilesystemError);
+        assert.equal(error.code, 'EFBIG');
+        assert.equal(error.operation, 'downloadFile:received');
+        return true;
+      },
+    );
+    const reads = wired.connection.received.filter((message) => message.kind === 'Tread');
+    assert.equal(reads.length, 1);
+    assert.equal(reads[0]?.count, 5, 'only maxBytes plus the one-byte overflow sentinel was requested');
+  });
+
+  it('rejects unsafe factory ceilings before creating a tool', async () => {
+    const { remote } = await remoteOver();
+    const files = new Files({ adapter: createFilesAdapter({ remote, FilesError }), retries: 0 });
+    assert.throws(
+      () => createFilesSdkAiTools({ remote, files, factories: filesSdkAiFactories, maxDownloadBytes: Number.MAX_SAFE_INTEGER }),
+      (error: unknown) => error instanceof FilesystemError && error.code === 'EINVAL',
+    );
+  });
+});
+
+describe('bash-tool: the pinned bash wrapper drains structured failures', () => {
+  it('uses the patched Zod command schema and requires a string', async () => {
+    const { remote } = await remoteOver();
+    const wrapped = await createTunnelBashTool({ remote, Bash, createBashTool });
+    const schema = wrapped.bash.inputSchema;
+    assert.ok(schema instanceof z.ZodObject);
+    assert.deepEqual(schema.parse({ command: 'pwd' }), { command: 'pwd' });
+    assert.equal(schema.safeParse({}).success, false);
+    assert.equal(schema.safeParse({ command: ['pwd'] }).success, false);
+  });
+
+  it('exposes only bash and includes an empty drain on a successful run', async () => {
+    const { remote } = await remoteOver({ 'notes.txt': 'hello from the grant' });
+    const wrapped = await createTunnelBashTool({ remote, Bash, createBashTool });
+    assert.deepEqual(Object.keys(wrapped.tools), ['bash']);
+    const execute = wrapped.bash.execute;
+    assert.ok(execute);
+    const result = await execute(
+      { command: 'cat /notes.txt' },
+      { toolCallId: 'bash-success', messages: [], context: {} },
+    );
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.stdout, 'hello from the grant');
+    assert.deepEqual(result.operationFailures, { entries: [], dropped: 0 });
+  });
+
+  it('keeps upstream command output bounded', async () => {
+    const { remote } = await remoteOver();
+    const wrapped = await createTunnelBashTool({ remote, Bash, createBashTool });
+    const execute = wrapped.bash.execute;
+    assert.ok(execute);
+    const result = await execute(
+      { command: "printf '%040000d' 0" },
+      { toolCallId: 'bash-output-bound', messages: [], context: {} },
+    );
+    assert.ok(result.stdout.length <= 30_100);
+    assert.match(result.stdout, /stdout truncated/u);
+  });
+
+  it('attaches drained records to a rejected execution', async () => {
+    const { remote, wired } = await remoteOver({}, (provider) => {
+      provider.swallow.add('Twrite');
+    });
+    const wrapped = await createTunnelBashTool({ remote, Bash, createBashTool });
+    const execute = wrapped.bash.execute;
+    assert.ok(execute);
+    const pending = execute(
+      { command: 'echo abc > /fresh.txt' },
+      { toolCallId: 'bash-failure', messages: [], context: {} },
+    );
+    await waitFor(() => wired.connection.received.some((message) => message.kind === 'Twrite'));
+    wired.connection.close(1011, 'synthetic');
+
+    await assert.rejects(pending, (error: unknown) => {
+      assert.ok(error instanceof BashToolExecutionError);
+      assert.equal(error.operationFailures.entries.length, 1);
+      assert.equal(error.operationFailures.entries[0]?.outcome, 'unknown');
+      assert.equal(error.operationFailures.dropped, 0);
+      return true;
+    });
+  });
+
+  it('keeps an ambiguous write attached to its own overlapping command', async () => {
+    const { remote, wired } = await remoteOver({}, (provider) => {
+      provider.swallow.add('Twrite');
+    });
+    let recorded = false;
+    let resume!: () => void;
+    const paused = new Promise<void>((done) => { resume = done; });
+    class PausedAfterWrite extends Bash {
+      private readonly scope: TunnelJustBashFilesystem;
+
+      constructor(options: BashOptions) {
+        super(options);
+        assert.ok(options.fs instanceof TunnelJustBashFilesystem);
+        this.scope = options.fs;
+      }
+
+      override async exec(...args: Parameters<Bash['exec']>): ReturnType<Bash['exec']> {
+        if (args[0]?.endsWith('&& echo first') === true) {
+          await assert.rejects(this.scope.writeFile('/first.txt', 'one'));
+          recorded = true;
+          await paused;
+          return super.exec('true');
+        }
+        return super.exec(...args);
+      }
+    }
+
+    const { bash } = await createTunnelBashTool({ remote, Bash: PausedAfterWrite, createBashTool });
+    const first = bash.execute(
+      { command: 'echo first' },
+      { toolCallId: 'first', messages: [], context: {} },
+    );
+    await waitFor(() => wired.connection.received.some((message) => message.kind === 'Twrite'));
+    wired.connection.close(1011, 'synthetic');
+    await waitFor(() => recorded);
+    const second = await bash.execute(
+      { command: 'true' },
+      { toolCallId: 'second', messages: [], context: {} },
+    ).finally(resume);
+    const writer = await first;
+    assert.deepEqual(second.operationFailures, { entries: [], dropped: 0 });
+    assert.equal(writer.operationFailures.entries.length, 1);
+    assert.equal(writer.operationFailures.entries[0]?.outcome, 'unknown');
+  });
+
+  it('keeps explicit overflow on the success path', async () => {
+    const { remote, wired } = await remoteOver({}, (provider) => {
+      provider.swallow.add('Twrite');
+    });
+    let filesystem: TunnelJustBashFilesystem | undefined;
+    class AmbiguousWritesThenSuccessBash extends Bash {
+      constructor(options: BashOptions) {
+        super(options);
+        if (options.fs instanceof TunnelJustBashFilesystem) filesystem = options.fs;
+      }
+
+      override async exec(...args: Parameters<Bash['exec']>): ReturnType<Bash['exec']> {
+        if (args[0]?.endsWith('&& true') === true && filesystem !== undefined) {
+          await Promise.allSettled([
+            filesystem.writeFile('/first.txt', 'one'),
+            filesystem.writeFile('/second.txt', 'two'),
+          ]);
+        }
+        return await super.exec(...args);
+      }
+    }
+
+    const wrapped = await createTunnelBashTool({
+      remote,
+      Bash: AmbiguousWritesThenSuccessBash,
+      createBashTool,
+      maxOperationFailures: 1,
+    });
+    const execute = wrapped.bash.execute;
+    assert.ok(execute);
+    const pending = execute(
+      { command: 'true' },
+      { toolCallId: 'bash-overflow', messages: [], context: {} },
+    );
+    await waitFor(() => wired.connection.received.filter((message) => message.kind === 'Twrite').length === 2);
+    wired.connection.close(1011, 'synthetic');
+    const result = await pending;
+    assert.equal(result.exitCode, 0);
+    assert.equal(result.operationFailures.entries.length, 1);
+    assert.equal(result.operationFailures.dropped, 1);
   });
 });
 

@@ -161,9 +161,11 @@ UNAUTHENTICATED`, while a grant revision that moved between discovery and
 upgrade is surfaced as `409 CAPABILITIES_CHANGED`. The client does not retry or
 reconnect either case.
 
-So are the four frameworks — `files-sdk` 3.2.2, `@mastra/core` 1.89.0,
-`just-bash` 3.6.4, `ai` 7.1.7 and `@ai-sdk/provider` 4.0.41 — as exact dev
-**and** peer dependencies. `typecheck` is where the adapters are checked against
+The client pins `files-sdk` 3.2.2, `@mastra/core` 1.89.0, `just-bash` 3.6.4,
+`ai` 7.1.7, `@ai-sdk/provider` 4.0.41, `bash-tool` 1.3.19 and `zod` 4.6.7
+as development dependencies and optional peers. Applications can supply
+the pinned factories to [filter Files SDK tools or wrap Bash](../../docs/filesystem-adapters.md#filtered-files-sdk-ai-tools-and-bash-tool).
+The core client loads without those packages. `typecheck` is where the adapters are checked against
 their own declarations, which is the contract compilation
 [`docs/testing.md`](../../docs/testing.md) asks for: every adapter source imports
 the upstream types and is annotated with the upstream interface, with no `any`,
@@ -186,6 +188,15 @@ that fixed version if a compatible Mastra graph reintroduces the package. Its
 Peer tests exercise the server SDK's initialization, tools, concurrent
 principal isolation, wrong-audience refusal and HTTP body bound. The audience
 and body-bound tests fail against `2.0.0`.
+
+`bash-tool` 1.3.19 requests Zod 3.x, so a direct Zod 4.6.7 dependency
+alone still installs a second copy covered by
+[GHSA-mrhx-c7xc-m3w5](https://github.com/advisories/GHSA-mrhx-c7xc-m3w5).
+The scoped override below uses the existing Zod 4.6.7 pin for that
+version of `bash-tool`. This crosses the upstream major-version range.
+The peer suite checks the actual command schema with both valid and
+invalid inputs and exercises the Bash wrapper. Recheck the override
+when updating `bash-tool`.
 
 The current just-bash `3.6.4` graph no longer includes `minimatch`. The scoped
 override and explicit dev pin retain the advisory regression fixture at
@@ -210,13 +221,14 @@ coverage and policy resolution. Functional and advisory passes do not approve
 that license or an exception.
 
 **npm overrides apply only at an application's root.** A consuming application
-using either affected pin must carry its override in its own root manifest
-(or use a separately verified fixed framework release):
+using an affected pin must carry the corresponding override in its own
+root manifest, or use a separately verified fixed framework release.
 
 ```json
 {
   "overrides": {
     "@mastra/core": { "@modelcontextprotocol/server": "2.5.0" },
+    "bash-tool@1.3.19": { "zod": "4.6.7" },
     "just-bash": { "minimatch": "11.0.25" }
   }
 }
@@ -224,12 +236,15 @@ using either affected pin must carry its override in its own root manifest
 
 This private package's overrides do not propagate into a consuming
 application's dependency tree. `npm run test:consumer-overrides` packs this
-package and runs npm's real lockfile resolver for two isolated consumers:
-without the application override, just-bash still resolves minimatch 10.x;
-with it, the dependency resolves to 11.0.25. The gate uses the legacy
-just-bash graph only for this resolver comparison; supported consumers use
-3.6.4. This explicit CI gate needs registry access, executes no package scripts
-and installs no consumer node_modules.
+package and runs npm's lockfile resolver with and without application
+overrides. One pair uses the supported Bash and AI peers with npm's normal
+peer checks. Both consumers pin Zod 4.6.7. With only that direct pin,
+`bash-tool` resolves its own Zod 3.x. With the scoped override, it shares
+the application's Zod 4.6.7. A second pair uses legacy just-bash 3.4.2 with
+`--legacy-peer-deps` to check that minimatch moves from 10.x to 11.0.25.
+The gate needs registry access. It runs no package scripts and installs no
+consumer node_modules.
+
 These checks do not certify the separately packaged `@mastra/mcp` server or
 every application configuration. Run `npm audit --audit-level=high` alongside
 `npm run check`; no advisory is ignored by this package.

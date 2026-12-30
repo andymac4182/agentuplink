@@ -179,6 +179,34 @@ fn a_lease_taken_after_a_restart_never_reuses_a_pre_restart_lease_id() {
     );
 }
 
+/// A later holder gets the warning after supervisor invalidation. The
+/// warning is not the invalidation object: it is carried by the new grant.
+#[test]
+fn a_lease_acquired_after_restart_warns_about_unresolved_prior_input() {
+    let mut leases = InputLeases::new();
+    let mut captures = Captures::new();
+    let desktop = target("desktop-0");
+    let before = leases
+        .acquire(&desktop, SessionId::new(1), GrantRevision::new(0))
+        .expect("the target is free");
+    assert_eq!(before.prior_input_residue(), RESTART_RESIDUE);
+
+    let invalidation = invalidate(
+        &mut leases,
+        &mut captures,
+        BackendGeneration::INITIAL.next(),
+    );
+    assert_eq!(invalidation.residue(), RESTART_RESIDUE);
+
+    let after = leases
+        .acquire(&desktop, SessionId::new(2), GrantRevision::new(0))
+        .expect("restart freed the lease");
+    assert_eq!(after.prior_input_residue(), RESTART_RESIDUE);
+    assert!(after.prior_input_residue().key_may_be_held());
+    assert!(after.prior_input_residue().pointer_button_may_be_down());
+    assert!(after.prior_input_residue().effect_may_be_partial());
+}
+
 #[test]
 fn restarting_an_idle_backend_frees_nothing_and_says_so() {
     let mut leases = InputLeases::new();

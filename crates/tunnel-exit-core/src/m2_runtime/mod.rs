@@ -2104,7 +2104,7 @@ struct M2Actor {
     /// configured for small-256.
     max_roster_entries: usize,
     session: SessionInfo,
-    owner_id: String,
+    owner_id: Arc<str>,
     owner_fence: Option<OwnerFenceState>,
     rotation: RotationState,
     control_queue: OutboundQueue,
@@ -2312,6 +2312,7 @@ mod rotation_steps;
 use rotation_steps::{QuiesceEvent, QuiesceStep, RotationPhaseMessageIds};
 
 mod control_io;
+mod cursor_report;
 mod data_io;
 mod handshake;
 mod rotation;

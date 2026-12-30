@@ -1,0 +1,18 @@
+theorems = [
+    "RedisTransportWords.admitted_share_updates_all_budgets",
+    "RedisTransportWords.command_exhaustion_refuses_a_share",
+    "RedisTransportWords.byte_exhaustion_refuses_a_share",
+    "RedisTransportWords.non_head_caller_cannot_bypass_waiting_turn",
+    "RedisTransportWords.fifo_head_can_use_a_returned_turn",
+    "RedisTransportWords.repeated_left_notice_is_coalesced",
+    "RedisTransportWords.heard_left_notice_rearms_the_next_signal",
+    "RedisTransportWords.first_dispatch_decision_wins",
+    "RedisTransportWords.send_and_withdraw_cannot_both_claim_waiting",
+    "RedisTransportWords.a_sent_or_withdrawn_request_is_terminal",
+]
+
+[harnesses]
+taken_word_enforces_joint_limits_and_releases_capacity = 4
+the_fifo_head_is_not_bypassed_and_hears_returned_room = 3
+left_notice_coalesces_until_the_driver_hears_it = 1
+dispatch_and_withdraw_are_one_shot_winners = 2

@@ -1,5 +1,6 @@
 //! Single-threaded, deterministic probes of the public cache operations.
 
+mod budget_policy;
 #[path = "../../../redis-twin/measure/src/meter.rs"]
 #[allow(
     dead_code,
@@ -77,11 +78,7 @@ impl Meter {
         } else {
             // Always enforce structural allocation counts and zero growth.
             // An optional reviewed file can also bound requested bytes on fills.
-            let bytes = if allocs == 0 {
-                0
-            } else {
-                cap.unwrap_or(u64::MAX)
-            };
+            let bytes = budget_policy::byte_ceiling(allocs, cap);
             Some(Limit(allocs, 0, bytes, 0, 0))
         };
 

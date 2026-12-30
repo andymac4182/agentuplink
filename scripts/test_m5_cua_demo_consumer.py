@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -38,6 +39,140 @@ class FakeConsumer:
         if operation in ("acquire_input_lease", "release_input_lease"):
             return {"outcome": "answered_locally"}
         return {"outcome": "ok", "result": {}}
+
+
+class FakeRecoveryConsumer:
+    def __init__(self, *, old_release=None, stale_capture=None, reuse_ids=False, missing_warning=None):
+        self.missing_warning = missing_warning
+        self.log = []
+        self.header_file = "/nonexistent/task11-test-header"
+        self.lease_held = False
+        self.captures = 0
+        self.leases = 0
+        self.old_release = old_release
+        self.stale_capture = stale_capture
+        self.reuse_ids = reuse_ids
+
+    def call(self, operation, params=None):
+        record = {"operation": operation, "params": params}
+        self.log.append(record)
+        def answer(value):
+            record["outcome"] = value.get("outcome")
+            record["error"] = value.get("error")
+            return value
+        if operation == "capture":
+            self.captures += 1
+            return answer({"outcome": "ok", "result": {"capture": self.captures}, "_png": b"fake"})
+        if operation == "acquire_input_lease":
+            self.leases += 1
+            self.lease_held = True
+            lease_id = 9 if self.reuse_ids else self.leases
+            result = {"held": True, "lease": lease_id}
+            if self.leases != self.missing_warning:
+                result["prior_input_residue"] = {
+                    "pointer_button_may_be_down": True,
+                    "key_may_be_held": True,
+                    "effect_may_be_partial": True,
+                }
+            return answer({"outcome": "answered_locally", "result": result})
+        if operation == "release_input_lease":
+            if self.old_release is None:
+                if sum(call["operation"] == operation for call in self.log) == 1:
+                    return answer({"outcome": "not_dispatched", "error": {"code": "lease_not_held"}})
+            elif sum(call["operation"] == operation for call in self.log) == 1:
+                return answer(self.old_release)
+            self.lease_held = False
+            return answer({"outcome": "answered_locally", "result": {"held": False}})
+        if operation == "screen_info":
+            return answer({"outcome": "ok", "result": {"width": 1280, "height": 800}})
+        if operation == "click":
+            return answer(self.stale_capture or {"outcome": "not_dispatched", "error": {"code": "capture_unknown"}})
+        return answer({"outcome": "ok", "result": {}})
+
+
+class ControllerControls(unittest.TestCase):
+    """Exercise the actual consumer and temporary headers with no network."""
+
+    def attempt(self, change=None, *, warned=True):
+        peer_denial = {"outcome": "not_dispatched", "error": {"code": "lease_held_by_another_session"}}
+        no_grant = {"execution": "not_dispatched", "code": "DEVICE_NOT_FOUND"}
+        responses = {
+            ("rival", "screen_info"): ({"outcome": "ok", "result": {"width": 1280}}, "200 2"),
+            ("rival", "acquire_input_lease"): (peer_denial, "200 2"),
+            ("rival", "press_key"): (peer_denial, "200 2"),
+            ("rival", "release_input_lease"): ({"outcome": "answered_locally"}, "200 2"),
+            ("outside", "devices"): ([], "200 2"),
+            ("outside", "capture"): (no_grant, "404 2"),
+            ("outside", "press_key"): (no_grant, "404 2"),
+        }
+        if change:
+            responses.update(change)
+        observed = []
+        evidence = {}
+
+        def reply(command, **options):
+            self.assertNotIn("synthetic-rival", " ".join(command))
+            self.assertNotIn("synthetic-outside", " ".join(command))
+            header = Path(command[command.index("-H") + 1].removeprefix("@"))
+            self.assertEqual(header.stat().st_mode & 0o777, 0o600)
+            who = header.read_text().strip().split("synthetic-")[1]
+            operation = json.loads(options["input"])["operation"] if "input" in options else "devices"
+            observed.append((who, operation))
+            body, trailer = responses[who, operation]
+            return subprocess.CompletedProcess(command, 0, json.dumps(body) + "\n" + trailer, "")
+
+        with tempfile.TemporaryDirectory() as root:
+            files = [Path(root) / name for name in ("rival", "outside")]
+            for path in files:
+                path.write_text("synthetic-" + path.name)
+            args = SimpleNamespace(controller_tokens=files, device="device", service="service",
+                                   consumer_port=8443, ca="unused")
+            lease = {"held": True, "prior_input_residue": {
+                "key_may_be_held": warned, "pointer_button_may_be_down": True, "effect_may_be_partial": True,
+            }}
+            with patch.object(demo, "supervised", side_effect=reply):
+                result = demo.check_controllers(args, lease, evidence)
+            self.assertCountEqual(Path(root).iterdir(), files)
+        self.assertNotIn("synthetic", json.dumps(evidence))
+        return result, observed, evidence
+
+    def test_same_tenant_competing_and_ungranted_users(self):
+        passed, observed, evidence = self.attempt()
+        self.assertTrue(passed)
+        self.assertEqual(observed, [
+            ("rival", "screen_info"), ("rival", "acquire_input_lease"), ("rival", "press_key"),
+            ("outside", "devices"), ("outside", "capture"), ("outside", "press_key"),
+        ])
+        self.assertTrue(evidence["ungranted_identity_confirmed"])
+        self.assertTrue(evidence["ungranted_press_key_denied"])
+
+    def test_unexpected_grant_is_released_without_input(self):
+        passed, observed, _ = self.attempt({
+            ("rival", "acquire_input_lease"): ({"outcome": "answered_locally", "result": {"held": True}}, "200 2"),
+        })
+        self.assertFalse(passed)
+        self.assertEqual(observed[-1], ("rival", "release_input_lease"))
+        self.assertNotIn(("rival", "press_key"), observed)
+
+    def test_unrelated_errors_and_unsuccessful_fences_fail(self):
+        for who, op, body, status in (
+            ("rival", "screen_info", {"outcome": "ok"}, "503 2"),
+            ("rival", "press_key", {"outcome": "ok"}, "200 2"),
+            ("rival", "press_key", {"outcome": "not_dispatched", "error": {"code": "lease_not_held"}}, "200 2"),
+            ("outside", "devices", [], "401 2"),
+            ("outside", "devices", [{"id": "visible"}], "200 2"),
+            ("outside", "capture", {"code": "DEVICE_NOT_FOUND", "execution": "not_dispatched"}, "404 1.1"),
+            ("outside", "capture", {"code": "DEVICE_NOT_FOUND", "execution": "unknown"}, "404 2"),
+            ("outside", "capture", {"code": "DEVICE_NOT_FOUND", "execution": "not_dispatched", "result": {}}, "404 2"),
+            ("outside", "press_key", {"code": "UNAUTHORIZED", "execution": "not_dispatched"}, "401 2"),
+        ):
+            with self.subTest(who=who, operation=op, status=status, body=body):
+                self.assertFalse(self.attempt({(who, op): (body, status)})[0])
+
+    def test_missing_holder_warning_precedes_new_requests(self):
+        passed, observed, _ = self.attempt(warned=False)
+        self.assertFalse(passed)
+        self.assertEqual(observed, [])
 
 
 class ConsumerControls(unittest.TestCase):
@@ -86,6 +221,117 @@ class ConsumerControls(unittest.TestCase):
         self.assertNotIn("type_text", [call["operation"] for call in consumer.log])
 
         self.assertNotIn({"key": "backspace"}, [call["params"] for call in consumer.log])
+
+    def recovery_flow(self, consumer, marker_ok=True):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            state = root / "state.json"
+            state.write_text("{}")
+            go = root / "go"
+            ready = root / "ready"
+            go.write_text("0123456789ab\n")
+            args = SimpleNamespace(state=str(state), out=str(root), nonce="0123456789ab",
+                                   ready_file=str(ready), go_file=str(go), timeout=0.5)
+            with patch.object(demo, "markers", return_value={"png_width": 1280, "png_height": 800}), \
+                 patch.object(demo, "markers_match", return_value=marker_ok):
+                result = demo.c23_recovery_flow(args, consumer)
+            evidence = json.loads((root / "recovery.json").read_text())
+            return result, evidence, consumer.log
+
+    def test_m5_c23_recovery_succeeds_without_dispatched_input(self):
+        consumer = FakeRecoveryConsumer()
+        result, evidence, calls = self.recovery_flow(consumer)
+        self.assertEqual(result, 0)
+        self.assertTrue(evidence["ok"])
+        self.assertTrue(evidence["old_lease_invalidated"])
+        self.assertTrue(evidence["old_capture_invalidated"])
+        self.assertTrue(evidence["input_calls_not_dispatched"])
+        self.assertEqual([call["operation"] for call in calls], [
+            "capture", "acquire_input_lease", "screen_info", "release_input_lease",
+            "capture", "acquire_input_lease", "click", "release_input_lease",
+        ])
+        click = next(call for call in calls if call["operation"] == "click")
+        self.assertEqual((click["params"]["x"], click["params"]["y"]), (1280, 800))
+
+    def test_m5_c23_waits_for_a_ready_backend_before_testing_the_old_lease(self):
+        consumer = FakeRecoveryConsumer()
+        with patch.object(demo, "c23_read_until_ready", return_value={"outcome": "unknown"}):
+            result, evidence, calls = self.recovery_flow(consumer)
+        self.assertEqual(result, 4)
+        self.assertEqual(evidence["failure"], "replacement_not_ready")
+        self.assertEqual([call["operation"] for call in calls], ["capture", "acquire_input_lease"])
+
+    def test_m5_c23_wrong_initial_markers_send_no_lease_or_input(self):
+        consumer = FakeRecoveryConsumer()
+        result, evidence, calls = self.recovery_flow(consumer, marker_ok=False)
+        self.assertEqual(result, 3)
+        self.assertFalse(evidence["ok"])
+        self.assertNotIn("acquire_input_lease", [call["operation"] for call in calls])
+        self.assertNotIn("click", [call["operation"] for call in calls])
+
+    def test_m5_c23_old_lease_still_held_fails(self):
+        consumer = FakeRecoveryConsumer(old_release={"outcome": "answered_locally"})
+        result, evidence, _ = self.recovery_flow(consumer)
+        self.assertEqual(result, 4)
+        self.assertFalse(evidence["old_lease_invalidated"])
+
+    def test_m5_c23_accepted_old_capture_fails(self):
+        consumer = FakeRecoveryConsumer(stale_capture={"outcome": "ok", "result": {}})
+        result, evidence, _ = self.recovery_flow(consumer)
+        self.assertEqual(result, 4)
+        self.assertFalse(evidence["old_capture_invalidated"])
+        self.assertFalse(evidence["input_calls_not_dispatched"])
+
+    def test_recovery_requires_both_warnings_and_still_releases_the_lease(self):
+        for grant in (1, 2):
+            with self.subTest(grant=grant):
+                result, evidence, calls = self.recovery_flow(FakeRecoveryConsumer(missing_warning=grant))
+                self.assertEqual(result, 4)
+                self.assertIs(evidence["initial_input_warning"], grant != 1)
+                self.assertIs(evidence["replacement_input_warning"], grant != 2)
+                self.assertEqual(calls[-1]["operation"], "release_input_lease")
+
+    def test_warning_needs_all_three_boolean_flags(self):
+        warning = {"pointer_button_may_be_down": True, "key_may_be_held": True,
+                   "effect_may_be_partial": True}
+        for field in warning:
+            for value in (False, 1, "true", None):
+                with self.subTest(field=field, value=value):
+                    self.assertFalse(demo.prior_input_warning({"prior_input_residue": {**warning, field: value}}))
+
+    def test_m5_c23_reused_lease_identity_fails(self):
+        consumer = FakeRecoveryConsumer(reuse_ids=True)
+        result, evidence, _ = self.recovery_flow(consumer)
+        self.assertEqual(result, 4)
+        self.assertFalse(evidence["new_lease_changed"])
+
+    def test_m5_c23_verdict_requires_replacement_and_same_device_process(self):
+        consumer = {"ok": True, "post_restart_screen_info": "ok", "fresh_capture": "ok",
+                    "fresh_markers_match_fixture": True, "fresh_capture_changed": True,
+                    "old_lease_invalidated": True,
+                    "old_capture_invalidated": True, "new_lease_changed": True,
+                    "initial_input_warning": True, "replacement_input_warning": True,
+                    "new_lease_release": "answered_locally", "input_calls_not_dispatched": True}
+        guest = {"retirement_marker_matches": True, "old_child_exit_status": 143,
+                 "nonce_scoped": True, "old_generation": "a" * 32,
+                 "new_generation": "b" * 32, "old_address": "127.0.0.1:40000",
+                 "new_address": "127.0.0.1:40001", "same_device_process": True,
+                 "old_endpoint_closed": True}
+        self.assertTrue(demo.c23_recovery_verdict(consumer, guest)["ok"])
+        for field in ("initial_input_warning", "replacement_input_warning"):
+            incomplete = {**consumer, field: False}
+            self.assertFalse(demo.c23_recovery_verdict(incomplete, guest)["ok"])
+        for field, value in (("new_generation", "a" * 32),
+                             ("retirement_marker_matches", False),
+                             ("same_device_process", False),
+                             ("new_address", "0.0.0.0:40001"),
+                             ("nonce_scoped", False),
+                             ("old_endpoint_closed", False),
+                             ("new_address", "127.0.0.1:40000")):
+            with self.subTest(field=field):
+                broken = dict(guest)
+                broken[field] = value
+                self.assertFalse(demo.c23_recovery_verdict(consumer, broken)["ok"])
 
     def test_exception_releases_lease_and_deletes_header(self):
         with tempfile.TemporaryDirectory() as root:
@@ -200,6 +446,124 @@ demo.cmd_consumer(SimpleNamespace(consumer_port=18443,device="synthetic",service
                     child.kill()
                     child.wait()
                 child.stdout.close()
+
+
+class SupervisedWrapperRecoveryControls(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX guest wrapper process control")
+    def test_replacement_wait_requires_new_generation_and_endpoint(self):
+        helper = Path(__file__).with_name("m5-cua-recovery.sh").resolve()
+        with tempfile.TemporaryDirectory() as root:
+            # Substitute just the guest boundary. Use the real wait script
+            # on temporary files and advance its clock without a VM or sudo.
+            probe = r"""
+set -eu
+source "$1"
+C23_GENERATION=generation
+address_file=address
+OLD_GENERATION=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+OLD_ADDRESS=127.0.0.1:41001
+CONSUMER_PID=$$
+gexec() {
+    [[ "$1 $2 $3 $4 $5" = "sudo -u cua bash -c" ]] || return 1
+    local body="$6"
+    shift 6
+    bash -c "sleep() { :; }; $body" "$@"
+}
+c23_wait_for_replacement "$address_file"
+"""
+            for generation, endpoint, expected in (
+                ("a" * 32, 41002, 1), ("b" * 32, 41001, 1),
+                ("invalid", 41002, 1), ("b" * 32, 41002, 0),
+            ):
+                with self.subTest(generation=generation, endpoint=endpoint):
+                    Path(root, "generation").write_text(generation + "\n")
+                    Path(root, "address").write_text(f"127.0.0.1:{endpoint}")
+                    proc = subprocess.run(["bash", "-c", probe, "probe", str(helper)], cwd=root,
+                                          capture_output=True, text=True, timeout=5)
+                    self.assertEqual(proc.returncode, expected, proc.stderr)
+                    self.assertEqual(proc.stderr, "")
+
+    @unittest.skipIf(os.name == "nt", "POSIX guest wrapper process control")
+    def test_nonce_trigger_retires_only_its_child_and_rejects_wrong_nonce(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            stubs = root / "bin"
+            stubs.mkdir()
+            uname = stubs / "uname"
+            uname.write_text("#!/bin/sh\nprintf 'Linux\\n'\n")
+            uname.chmod(0o755)
+            curl = stubs / "curl"
+            curl.write_text("#!/bin/sh\nexit 0\n")
+            curl.chmod(0o755)
+            pid_file = root / "server.pid"
+            server_start = root / "cua-server-start"
+            server_start.write_text(
+                "#!/bin/sh\n"
+                "echo $$ >\"$FAKE_PID_FILE\"\n"
+                "exec python3 -c 'import signal,time,sys; "
+                "signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0)); time.sleep(60)'\n"
+            )
+            server_start.chmod(0o755)
+            source = (Path(demo.__file__).resolve().parent.parent
+                      / "tests/cua-fixture/cua-backend-supervised.sh").read_text()
+            source = source.replace("/usr/local/bin/cua-server-start", f'"{server_start}"')
+            wrapper = root / "cua-backend-supervised.sh"
+            wrapper.write_text(source)
+            wrapper.chmod(0o755)
+
+            address = root / "backend.address"
+            nonce = "0123456789ab"
+            trigger = Path(f"{address}.m5-c23-{nonce}.trigger")
+            generation_file = Path(f"{address}.m5-c23-{nonce}.generation")
+            env = dict(os.environ, PATH=f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+                       FAKE_PID_FILE=str(pid_file))
+            process = subprocess.Popen(
+                [str(wrapper), str(address), "native", "--m5-c23-test-nonce", nonce],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                env=env, start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not (address.exists() and generation_file.exists() and pid_file.exists()):
+                    if process.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(address.exists())
+                self.assertTrue(generation_file.exists())
+                server_pid = int(pid_file.read_text())
+                generation = generation_file.read_text().strip()
+                self.assertRegex(generation, r"^[0-9a-f]{32}$")
+
+                trigger.write_text("wrong-nonce\n")
+                deadline = time.monotonic() + 3
+                while trigger.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertFalse(trigger.exists())
+                self.assertIsNone(process.poll())
+                os.kill(server_pid, 0)
+
+                tmp = Path(f"{trigger}.tmp")
+                tmp.write_text(f"{nonce}\n")
+                os.replace(tmp, trigger)
+                self.assertEqual(process.wait(timeout=5), 0)
+                retired = Path(f"{address}.m5-c23-{nonce}.retired-{generation}")
+                fields = retired.read_text().split()
+                self.assertEqual(fields[:3], [nonce, generation, "signaled"])
+                self.assertEqual(fields[3], "0")
+                self.assertFalse(trigger.exists())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(server_pid, 0)
+            finally:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    process.wait(timeout=5)
+                if process.stdout:
+                    process.stdout.close()
+                if process.stderr:
+                    process.stderr.close()
 
 
 if __name__ == "__main__":

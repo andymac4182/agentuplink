@@ -3,6 +3,7 @@
 // the rest of the cases when a comparison implementation fails one of them.
 #![forbid(unsafe_code)]
 mod adapter;
+mod cut_contract;
 use adapter::{Error, Value, open};
 use std::{
     io,
@@ -99,10 +100,14 @@ async fn write_cuts() {
         });
         let answer = c.query_before(&set(), deadline()).await;
         let next = c.query_before(&get(), deadline()).await;
-        let pass = (answer == Err(Error::OutcomeUnknown)
-            || (n == 0 && answer == Err(Error::NotDispatched)))
-            && next == Err(Error::NotDispatched)
-            && written.load(Ordering::Relaxed) == n;
+        let answer = match answer {
+            Err(Error::NotDispatched) => cut_contract::CutAnswer::NotDispatched,
+            Err(Error::OutcomeUnknown) => cut_contract::CutAnswer::OutcomeUnknown,
+            _ => cut_contract::CutAnswer::Other,
+        };
+        let pass =
+            cut_contract::write_cut_accepted(SET.len(), n, written.load(Ordering::Relaxed), answer)
+                && next == Err(Error::NotDispatched);
         emit(
             if flush { "failed_flush" } else { "request_cut" },
             n,

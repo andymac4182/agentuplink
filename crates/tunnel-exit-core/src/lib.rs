@@ -22,6 +22,10 @@ pub mod device_transport;
 pub mod fleet_loopback;
 pub mod http_forward;
 mod m2_runtime;
+mod stream_cursors;
+pub use stream_cursors::{
+    STREAM_CURSOR_ENTRIES_REPORTED, StreamCursorEntry, StreamCursorReport, StreamDirectionProgress,
+};
 mod reach;
 mod rotation_hooks;
 pub mod stream_body;
@@ -468,6 +472,8 @@ pub const OPEN_JOURNAL_STREAM_IDS_REPORTED: usize = 8;
 pub struct ConnectionStatus {
     pub phase: String,
     pub session_id: Option<String>,
+    /// Validated WELCOME owner identifier. This carries no ownership token.
+    pub owner_id: Option<Arc<str>>,
     pub epoch: Option<u64>,
     pub active_generation: Option<u64>,
     pub active_connection_id: Option<String>,
@@ -486,6 +492,9 @@ pub struct ConnectionStatus {
     pub drain_wait_unknown_streams: usize,
     pub drain_wait_unknown_nonzero_streams: usize,
     pub drain_wait_below_fence_streams: usize,
+    /// At most [`STREAM_CURSOR_ENTRIES_REPORTED`] ordered per-stream cursor
+    /// and drain-fence entries; `omitted` accounts for all remaining IDs.
+    pub stream_cursors: StreamCursorReport,
     pub replay_frames: usize,
     pub replay_bytes: usize,
     pub queue_frames: usize,
@@ -708,6 +717,7 @@ impl Default for ConnectionStatus {
         Self {
             phase: "connecting".to_owned(),
             session_id: None,
+            owner_id: None,
             epoch: None,
             active_generation: None,
             active_connection_id: None,
@@ -726,6 +736,7 @@ impl Default for ConnectionStatus {
             drain_wait_unknown_streams: 0,
             drain_wait_unknown_nonzero_streams: 0,
             drain_wait_below_fence_streams: 0,
+            stream_cursors: StreamCursorReport::default(),
             replay_frames: 0,
             replay_bytes: 0,
             queue_frames: 0,

@@ -79,7 +79,17 @@ claim those release outcomes.
 The [candidate manifest and input records](evidence/mesh/performance-855c7bd2b/README.md)
 resolve both pinned revisions and reproduce the failed decision. Passing
 the actual report and raw samples to `check_performance` blocked the
-candidate before publication. The manifest identifies a local API baseline
+candidate before publication.
+
+The full local dry run then supplied the same candidate's [integration
+result](evidence/mesh/integration-855c7bd2b.json), the original integration
+JSONL, performance report and samples, MSRV and compatibility files and
+the rustdoc directory. It accepted the integration evidence against
+`33feac3dd`, then exited with status 1 at the #374 check. No bundle was
+created. Checks after that failure, including validation of the MSRV
+file by this command, were never reached.
+
+The manifest identifies a local API baseline
 and a proposed candidate. The baseline is available for comparison and
 does not establish a previously supported library release. No release
 tag, consumer recommendation or current documentation pointer changed.

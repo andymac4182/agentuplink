@@ -565,6 +565,19 @@ fn lost_reply_is_its_own_maintenance_category_with_a_payload_free_cause() {
 async fn lost_renewal_reply_keeps_the_session_unready_without_replay_until_the_owner_is_read_back()
 {
     let mut fixture = owned_session_fixture("owner-write-unknown").await;
+    let owner_id = crate::runtime::owner_id(&fixture.claim.token);
+    let before = fixture.actor.snapshot();
+    let initial = before
+        .sessions
+        .iter()
+        .find(|s| s.session_id == fixture.key.session_id)
+        .unwrap();
+    assert_eq!(initial.owner_id, owner_id);
+    assert!(
+        initial
+            .owner_lease_deadline_ms
+            .is_some_and(|end| end > before.monotonic_now_ms)
+    );
     let key = fixture.key.clone();
     assert!(
         dispatch_outcome(&mut fixture).await.is_none(),
@@ -619,6 +632,11 @@ async fn lost_renewal_reply_keeps_the_session_unready_without_replay_until_the_o
         Some("connection_lost"),
         "diagnostics surface the unknown owner write with its payload-free cause"
     );
+    assert_eq!(session_snapshot.owner_id, owner_id);
+    assert_eq!(
+        session_snapshot.owner_lease_deadline_ms, None,
+        "the pre-write clock is not evidence of a confirmed lease while reconciliation is pending"
+    );
 
     // The next round reads the owner back instead of renewing again.
     fixture
@@ -649,6 +667,21 @@ async fn lost_renewal_reply_keeps_the_session_unready_without_replay_until_the_o
         session.last_lease_renewal.elapsed() < Duration::from_secs(5),
         "the local lease clock is re-anchored on the lease the lost write committed"
     );
+    let after = fixture.actor.snapshot();
+    let current = after
+        .sessions
+        .iter()
+        .find(|s| s.session_id == key.session_id)
+        .unwrap();
+    assert_eq!(current.owner_id, owner_id);
+    assert_eq!(current.owner_write_unknown, None);
+    assert_eq!(
+        current.owner_lease_deadline_ms,
+        Some(crate::runtime::monotonic_millis_at(
+            session.last_lease_renewal + fixture.actor.options.owner_lease
+        ))
+    );
+    assert!(current.owner_lease_deadline_ms > initial.owner_lease_deadline_ms);
     let reconciled = fixture
         .catalog
         .current_owner(key.tenant_id, key.device_id, Utc::now())

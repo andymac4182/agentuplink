@@ -1919,6 +1919,67 @@ async fn owner_abort_crossing_the_last_drain_keeps_the_old_generation() {
 }
 
 #[tokio::test]
+async fn status_cursor_report_publishes_each_accepted_direction_on_the_watch() {
+    let (mut actor, attempt, _old, _control, _candidate) = m6c195_draining_actor(vec![7]);
+    let mut status = actor.status.subscribe();
+    let frozen = m6c195_owner_frozen(&mut actor, &attempt, vec![(7, 0)]);
+    actor.handle_rotate_frozen(frozen).expect("owner fence");
+
+    assert!(status.has_changed().expect("watch open"));
+    let first = status.borrow_and_update().clone();
+    assert_eq!(first.phase, "draining");
+    assert_eq!(first.drain_acks, 1);
+    assert_eq!(first.streams, 0);
+    assert_eq!(first.stream_cursors.total(), 1);
+    let cursor = first
+        .stream_cursors
+        .iter()
+        .next()
+        .expect("roster-only stream");
+    assert_eq!(cursor.stream_id, 7);
+    assert_eq!(cursor.relay_to_connector.drain_ack, Some(0));
+    assert_eq!(cursor.connector_to_relay.immutable_fence, Some(0));
+    assert_eq!(cursor.connector_to_relay.drain_ack, None);
+
+    let digest = actor
+        .local_fence
+        .as_ref()
+        .expect("local fence")
+        .digest()
+        .expect("digest");
+    actor
+        .handle_control(ControlMessage::RotateDrained(RotateDrained {
+            message_id: "owner-drained".to_owned(),
+            reply_to: "connector-frozen".to_owned(),
+            attempt,
+            proof: tunnel_protocol::rotation_control::DrainProof::new(
+                "snapshot",
+                digest,
+                Direction::ConnectorToRelay,
+                vec![StreamAck::new(7, 0)],
+            ),
+        }))
+        .await
+        .expect("owner proof");
+
+    assert!(
+        status
+            .has_changed()
+            .expect("second proof published without another data frame")
+    );
+    let second = status.borrow_and_update();
+    assert_eq!(second.phase, "committing");
+    assert_eq!(second.drain_acks, 2);
+    let cursor = second
+        .stream_cursors
+        .iter()
+        .next()
+        .expect("roster-only stream");
+    assert_eq!(cursor.relay_to_connector.drain_ack, Some(0));
+    assert_eq!(cursor.connector_to_relay.drain_ack, Some(0));
+}
+
+#[tokio::test]
 async fn m6c195_a_refused_open_fenced_at_zero_does_not_withhold_the_drain_proof() {
     // Stream 7 was in the roster and refused here: no stream remains.
     let (mut actor, attempt, _old, mut control_receiver, _candidate) =

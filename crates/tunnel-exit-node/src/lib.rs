@@ -69,9 +69,10 @@ pub use tunnel_exit_core::{
     HOST_SLEPT, HttpBodyZstdCounts, HttpWindow, MAX_HONOURED_RETRY_AFTER_MS,
     MAX_PROTOCOL_MESSAGE_CHARS, NETWORK_CHANGED, OPEN_JOURNAL_STREAM_IDS_REPORTED,
     OpenRefusalCounts, RELAY_CERTIFICATE_NOT_CURRENT_SCOPE, RELAY_LET_GO_SCOPE,
-    RELAY_STOPPING_SCOPE, Readiness, STREAM_FORGET_PROOF_EXPIRED, STREAM_FORGET_PROOF_SCOPE,
-    SessionInfo, StreamAuthCounters, StreamExportCounters as FsCounters, TRANSPORT_FAILURE_POLICY,
-    TcpStartCounts, max_candidate_dials,
+    RELAY_STOPPING_SCOPE, Readiness, STREAM_CURSOR_ENTRIES_REPORTED, STREAM_FORGET_PROOF_EXPIRED,
+    STREAM_FORGET_PROOF_SCOPE, SessionInfo, StreamAuthCounters, StreamCursorEntry,
+    StreamCursorReport, StreamDirectionProgress, StreamExportCounters as FsCounters,
+    TRANSPORT_FAILURE_POLICY, TcpStartCounts, max_candidate_dials,
 };
 
 /// Every process exit status `tunnel-exit-node` can produce to report a

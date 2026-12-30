@@ -192,7 +192,7 @@ pub(super) async fn run_m2_session(
             tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES
         },
         session,
-        owner_id,
+        owner_id: owner_id.into(),
         owner_fence,
         rotation,
         control_queue,
@@ -1237,6 +1237,7 @@ impl M2Actor {
         ConnectionStatus {
             phase: phase.to_owned(),
             session_id: Some(self.session.session_id.clone()),
+            owner_id: Some(Arc::clone(&self.owner_id)),
             epoch: Some(self.session.epoch),
             active_generation: Some(rotation_status.active_generation),
             active_connection_id: Some(rotation_status.active_connection_id.clone()),
@@ -1274,6 +1275,8 @@ impl M2Actor {
             drain_wait_unknown_streams,
             drain_wait_unknown_nonzero_streams,
             drain_wait_below_fence_streams,
+            stream_cursors: self
+                .stream_cursor_report(rotation_status.writers_frozen, rotation_status.drain_proofs),
             replay_frames,
             replay_bytes,
             queue_frames: self.pending_outputs.len(),

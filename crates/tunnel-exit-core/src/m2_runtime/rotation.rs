@@ -94,7 +94,7 @@ impl M2Actor {
     ) -> Result<(), ClientError> {
         if begin.attempt.session_id != self.session.session_id
             || begin.attempt.epoch != self.session.epoch
-            || begin.attempt.owner_id != self.owner_id
+            || begin.attempt.owner_id.as_str() != self.owner_id.as_ref()
         {
             return Err(ClientError::Protocol(
                 "RECOVERY_BEGIN session identity mismatch".to_owned(),
@@ -524,6 +524,7 @@ impl M2Actor {
             .drained(&drained.attempt, drained.proof, self.now_ms())
             .map_err(|error| ClientError::Protocol(format!("remote drain rejected: {error}")))?;
         self.phase_ids.peer_drained = Some(drained.message_id);
+        self.publish_status();
         // The relay owns the session and is the sole commit coordinator.  A
         // connector records the second proof and waits for the owner's
         // ROTATE_COMMIT; emitting a commit here would be an unsolicited
@@ -682,7 +683,7 @@ impl M2Actor {
     ) -> Result<(), ClientError> {
         if prepare.attempt.session_id != self.session.session_id
             || prepare.attempt.epoch != self.session.epoch
-            || prepare.attempt.owner_id != self.owner_id
+            || prepare.attempt.owner_id.as_str() != self.owner_id.as_ref()
             || prepare.attempt.old_generation != self.rotation.active_generation()
             || prepare.attempt.old_connection_id != self.rotation.active_connection_id()
         {
@@ -2919,7 +2920,7 @@ impl M2Actor {
             reply_to: String::new(),
             session_id: self.session.session_id.clone(),
             epoch: self.session.epoch,
-            owner_id: self.owner_id.clone(),
+            owner_id: self.owner_id.to_string(),
             generation: self.rotation.active_generation(),
             connection_id: self.rotation.active_connection_id().to_owned(),
             desired_interval_ms: None,

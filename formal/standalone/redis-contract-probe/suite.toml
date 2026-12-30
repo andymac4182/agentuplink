@@ -1,0 +1,8 @@
+theorems = [
+    "RedisContractProbe.accepted_iff_contract",
+    "RedisContractProbe.definite_non_dispatch_requires_empty_cut",
+    "RedisContractProbe.unknown_outcome_is_accepted_at_every_valid_cut",
+]
+
+[harnesses]
+write_cut_acceptance_matches_the_ambiguity_contract = 8

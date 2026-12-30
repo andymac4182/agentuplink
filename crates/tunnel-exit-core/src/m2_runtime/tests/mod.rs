@@ -26,6 +26,7 @@ use handover_and_c274::{
 use read_gate_and_loop::{runtime_welcome, test_websocket_pair, websocket_control};
 use rotation_and_recovery::installed_recovery_context;
 
+mod cursor_report;
 mod handover_end;
 mod http_authorization;
 mod http_terminal_ack;
@@ -218,7 +219,7 @@ fn test_actor_with_control_bounds(
         http_terminal_ack_enabled: false,
         max_roster_entries: tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
         session,
-        owner_id,
+        owner_id: owner_id.into(),
         owner_fence: None,
         rotation,
         control_queue,

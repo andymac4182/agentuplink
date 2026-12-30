@@ -1,0 +1,12 @@
+theorems = [
+    "RedisContractRace.paired_start_is_in_bounds",
+    "RedisContractRace.three_client_pairs_rotate_distinct_starts",
+    "RedisContractRace.two_clients_alternate",
+    "RedisContractRace.even_round_runs_forward",
+    "RedisContractRace.odd_round_runs_reversed",
+]
+
+[harnesses]
+paired_three_client_cells_rotate_start_and_remain_in_bounds = 3
+adjacent_paired_rounds_reverse_order = 3
+one_and_two_eligible_clients_have_no_holes = 2

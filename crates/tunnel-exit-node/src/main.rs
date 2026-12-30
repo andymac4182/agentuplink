@@ -601,18 +601,48 @@ async fn run_status(path: &Path, json: bool) -> Result<(), CliError> {
     );
     match &status.session {
         Some(session) => println!(
-            "Session: {} epoch={} generation={} phase={} rotations={} streams={} queue_bytes={}",
+            "Session: {} epoch={} generation={} phase={} rotations={} streams={} queue_bytes={} owner={}",
             session.session_id.as_deref().unwrap_or("-"),
             session.epoch.unwrap_or_default(),
             session.active_generation.unwrap_or_default(),
             session.phase,
             session.rotations_completed,
             session.streams,
-            session.queue_bytes
+            session.queue_bytes,
+            session.owner_id.as_deref().unwrap_or("-")
         ),
         None => println!("Session: none"),
     }
     if let Some(session) = &status.session {
+        match &session.stream_cursors {
+            None => println!("Stream cursors: not reported by this supervisor"),
+            Some(report) => {
+                println!(
+                    "Stream cursors: {} reported, {} omitted of {}",
+                    report.reported(),
+                    report.omitted(),
+                    report.total()
+                );
+                for stream in report.iter() {
+                    for (direction, cursor) in [
+                        ("connector_to_relay", stream.connector_to_relay),
+                        ("relay_to_connector", stream.relay_to_connector),
+                    ] {
+                        println!(
+                            "  stream={} direction={} emitted={} peer_acked={} received={} delivered={} fence={} drain_ack={}",
+                            stream.stream_id,
+                            direction,
+                            cursor.last_emitted,
+                            cursor.peer_acked,
+                            cursor.recv_contiguous,
+                            cursor.delivered_contiguous,
+                            cursor_value(cursor.immutable_fence),
+                            cursor_value(cursor.drain_ack),
+                        );
+                    }
+                }
+            }
+        }
         match &session.open_refusals_sent {
             // A supervisor from before M7-C168 does not report the counts;
             // saying so keeps its silence from reading as "none sent".
@@ -634,6 +664,10 @@ async fn run_status(path: &Path, json: bool) -> Result<(), CliError> {
         println!("Last session end: {code}");
     }
     Ok(())
+}
+
+fn cursor_value(value: Option<u64>) -> String {
+    value.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
 
 async fn run_doctor(path: PathBuf, json: bool) -> ExitCode {

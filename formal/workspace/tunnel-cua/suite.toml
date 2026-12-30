@@ -1,8 +1,13 @@
 theorems = [
     "BackendEndpoint.mapped_ipv6_acceptance_matches_ipv4",
     "BackendEndpoint.unbound_port_cannot_dispatch",
+    "InputWarning.interruption_survives_union",
+    "InputWarning.every_input_is_considered",
+    "InputWarning.unknown_prior_input_warns_for_every_hazard",
 ]
 
 [harnesses]
 ipv4_admission_checks_port_and_loopback_block = 3
 ipv6_admission_uses_mapped_address_and_preserves_endpoint = 3
+prior_input_covers_each_interruption = 5
+a_new_grant_cannot_assume_an_empty_desktop = 2

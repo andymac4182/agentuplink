@@ -1,0 +1,9 @@
+theorems = [
+  "PeerIdentityRotationQualification.approved_matching_generation_returns_current_revision",
+  "PeerIdentityRotationQualification.withdrawn_identity_is_rejected",
+  "PeerIdentityRotationQualification.missing_generation_is_rejected",
+  "PeerIdentityRotationQualification.wrong_generation_is_rejected",
+]
+
+[harnesses]
+current_revision_and_generation_control_admission = 4

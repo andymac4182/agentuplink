@@ -78,6 +78,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::residue::{DesktopResidue, RESTART_RESIDUE};
+
 /// The tunnel session an operation arrived on. **This is the lease holder.**
 ///
 /// Opaque: this crate never renders it into a payload, and it carries no
@@ -182,6 +184,18 @@ impl LeaseGrant {
     #[must_use]
     pub const fn grant_revision(&self) -> GrantRevision {
         self.grant_revision
+    }
+
+    /// The conservative warning attached to this lease grant about input
+    /// state that may have been left by an earlier holder.
+    ///
+    /// The pinned backend has no reliable all-clear. This warning is therefore
+    /// present on every grant, including after release, replacement or
+    /// reconnect. It does not assert that input is currently held and is not
+    /// used to authorize or refuse operations.
+    #[must_use]
+    pub const fn prior_input_residue(&self) -> DesktopResidue {
+        RESTART_RESIDUE
     }
 }
 

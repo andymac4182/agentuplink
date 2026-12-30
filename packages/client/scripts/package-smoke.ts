@@ -171,14 +171,16 @@ function main(): void {
       "import { createFilesAdapter } from '@agent-tunnel/client/files-sdk';",
       "import { TunnelMastraFilesystem } from '@agent-tunnel/client/mastra';",
       "import { TunnelJustBashFilesystem } from '@agent-tunnel/client/just-bash';",
-      "import { createFilesApi, createFilesystemTools } from '@agent-tunnel/client/ai-sdk';",
+      "import { createFilesApi, createFilesystemTools, createFilesSdkAiTools, createTunnelBashTool } from '@agent-tunnel/client/ai-sdk';",
       'void connectFilesystem; void decodeExact; void createFilesAdapter; void TunnelMastraFilesystem;',
-      'void TunnelJustBashFilesystem; void createFilesApi; void createFilesystemTools;',
+      'void TunnelJustBashFilesystem; void createFilesApi; void createFilesystemTools; void createFilesSdkAiTools; void createTunnelBashTool;',
     ].join('\n'));
     writeFileSync(peerStubs, [
       "declare module 'files-sdk' {}",
+      "declare module 'files-sdk/ai-sdk' {}",
       "declare module '@mastra/core/workspace' {}",
       "declare module 'just-bash' {}",
+      "declare module 'bash-tool' {}",
       "declare module 'ai' {}",
       "declare module '@ai-sdk/provider' {}",
     ].join('\n'));

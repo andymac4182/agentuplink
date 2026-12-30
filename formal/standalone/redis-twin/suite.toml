@@ -1,0 +1,12 @@
+theorems = [
+    "RedisTwinAdmission.accepted_claim_preserves_joint_bounds",
+    "RedisTwinAdmission.closed_word_refuses",
+    "RedisTwinAdmission.non_head_waiter_cannot_bypass",
+    "RedisTwinAdmission.full_queue_refuses_nonempty_request",
+    "RedisTwinAdmission.byte_limit_refuses_overflowing_request",
+    "RedisTwinAdmission.head_may_enter_with_armed_waiter",
+]
+source_check = true
+
+[harnesses]
+packed_commit_checks_joint_limits_and_priority = 9

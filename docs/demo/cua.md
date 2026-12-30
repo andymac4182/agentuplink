@@ -130,12 +130,57 @@ RELAY_BIN="${CARGO_TARGET_DIR:-target}/debug/tunnel-relay" \
   scripts/m5-cua-demo.sh /tmp/cua-demo-evidence
 ```
 
-`build-client` takes about 20 minutes on 4 vCPU. It downloads `rustup` and
-the pinned 1.100.1 toolchain from the official Rust distribution **inside the
-clone**; crates come from your host's cargo registry, so the build itself is
-`--offline --locked`. A Docker cross-build (`rust:1.95.0`, Debian 13, glibc
+`build-client` takes about 20 minutes on 4 vCPU. The host needs Python
+3.11 or later and Cargo's default crates.io sparse registry. The script
+selects one commit for the source and lockfile. It checks each locked
+crates.io archive against its checksum and sends the archives and their
+sparse index entries. A fresh offline Cargo home also needs the public
+registry descriptor. The script generates that file from the two public
+crates.io URLs and leaves host configuration and credentials on the host.
+The clone downloads `rustup` and Rust
+1.100.1 from the official distribution, then builds with `--offline --locked`. A Docker cross-build (`rust:1.95.0`, Debian 13, glibc
 2.41) was tried first. It is not recommended: its I/O through bind mounts
 stalled, and its glibc is newer than the guest's 2.39.
+
+### Check competing callers in a new guest
+
+Set `M5_CUA_CONTROLLERS=1` for the fresh guest runner. It adds two
+synthetic members to the same tenant. All three tokens use the same
+issuer, audience and scope. Only the original user and the second
+member receive the service grant.
+
+Once the five fixture markers match and the original user holds the
+lease, the second member must be able to read screen information.
+Acquiring the lease and pressing a key must both return
+`lease_held_by_another_session`. The third member must authenticate
+successfully, see an empty device list and receive catalog refusals for
+both capture and input. The check requires HTTP/2 for these requests.
+A missing grant, invalid token and unavailable backend are different
+outcomes. The last two fail this check.
+
+Review `controllers.json` alongside `verdict.json`. The caller check
+records booleans and status codes. The ordinary demo still checks the
+contents of the text field and exactly one button click. Both checks
+run in the same disposable guest. The service grant covers the entire
+export, so this does not establish separate read and input permissions.
+
+### Exercise backend replacement in the guest
+
+Set `M5_C23_RECOVERY=1` on the demo command above to add the recovery
+check. The default stays off. The same switch works with the separate
+[reuse runner](../../scripts/m5-cua-demo-reuse.sh) under its existing
+approval and isolation requirements. Use a new evidence directory per run.
+
+The consumer acquires a lease and captures the fixture through the relay.
+A file scoped to this run asks the guest wrapper to stop its own child.
+The check requires a matching exit record, a new backend generation on
+a different loopback port, a closed old listener and an unchanged device
+process. It checks that the old lease and capture no longer work, acquires
+a fresh lease, and verifies the fixture markers again. Both lease responses
+must warn about possible prior input. The stale input
+request must be refused before dispatch. A missing or failed recovery
+verdict fails the demo. Inspect `m5-c23/verdict.json` alongside the ordinary
+fixture verdict. This covers one backend replacement on a live session.
 
 ## What the script does
 
@@ -257,8 +302,12 @@ capture, the image's SHA-256, size and marker colours instead of the image),
 
 ## The wire, by example
 
-Every answer is HTTP 200 with a `computer.v1` body. **Read `outcome`, not the
-status.**
+The relay can refuse a request before it reaches the device. For an
+HTTP 200 answer from the device, read `outcome` in the `computer.v1` body.
+On every successful acquisition, check `result.prior_input_residue`. A
+previous action may have left a button down, a key held or an effect
+partially applied. The device cannot establish a clean input state.
+A missing warning from an older device gives no such assurance either.
 
 ```sh
 # describe: answered from the negotiated set, no backend exchange
@@ -267,7 +316,9 @@ status.**
 
 # the input lease has a wire form in this export (task row M5-C20)
 {"version":"computer.v1","operation":"acquire_input_lease","params":{}}
-# -> {"outcome":"answered_locally","result":{"held":true,"lease":1,"target":"primary"},...}
+# -> {"outcome":"answered_locally","result":{"held":true,"lease":1,"target":"primary",
+#     "prior_input_residue":{"pointer_button_may_be_down":true,"key_may_be_held":true,
+#                            "effect_may_be_partial":true}},...}
 
 # capture: the device reads the PNG's dimensions and issues a capture id
 {"version":"computer.v1","operation":"capture","params":{}}
@@ -327,5 +378,5 @@ status.**
 - **Cancellation, lost-answer, unsupported-capability and permission-denied
   fixtures over the tunnel** (M5-03, M5-04), and the `vnc` and `cua-driver`
   backends through the tunnel (M5-C02).
-- **A second principal through the relay**: the second-agent lease refusal
-  is proven against the fixture (`cua_export::tests`), not through the relay.
+- **Competing callers in the original recording**. Use the separate
+  [caller check](#check-competing-callers-in-a-new-guest) for new runs.

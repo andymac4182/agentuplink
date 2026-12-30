@@ -25,17 +25,21 @@
 #                      tunnel-exit-node (built --features cua) and tunnel-deadman
 #   RELAY_BIN          host tunnel-relay (default: cargo build it)
 #   TART               tart binary (default: tart on PATH; pinned 2.38.0)
+#   M5_CUA_CONTROLLERS=1   check two more synthetic callers on this fresh guest
 #   KEEP_VM=1          do not delete the clone (for debugging only)
 #
 # Prerequisite: OpenSSL >= 3.5 with ML-DSA-65 support. The direct device
 # listener and exit-node certificate roots use ML-DSA-65. The host consumer and
 # Redis TLS fixtures use separate classical RSA certificates for curl/Python.
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TART="${TART:-tart}"
 VM_SCRIPT="${ROOT}/scripts/m5-cua-vm.sh"
 TOOLS="${ROOT}/scripts/m5-cua-demo.py"
+# shellcheck source=scripts/m5-cua-recovery.sh
+source "${ROOT}/scripts/m5-cua-recovery.sh"
 NONCE="$(openssl rand -hex 6)"
 HEAD="$(git -C "${ROOT}" rev-parse --short HEAD)$(git -C "${ROOT}" diff --quiet || echo +dirty)"
 VM="cua-demo-${NONCE}"
@@ -55,6 +59,10 @@ DEMO_TEXT="agentuplink-demo"
 
 die() { echo "m5-cua-demo: $*" >&2; exit 1; }
 log() { echo "m5-cua-demo: $*" >&2; }
+case "${M5_CUA_CONTROLLERS:-0}" in
+  0|1) ;;
+  *) die "M5_CUA_CONTROLLERS must be 0 or 1" ;;
+esac
 require_mldsa65() {
   probe="$1/.mldsa-65-probe"
   if ! openssl req -new -newkey ML-DSA-65 -nodes -subj "/CN=agent-uplink ML-DSA capability probe" \
@@ -80,6 +88,10 @@ echo "nonce=${NONCE} head=${HEAD} m5-cua-demo start $(date +%Y-%m-%dT%H:%M:%S%z)
 CLEANUP=()
 on_exit() {
   local i
+  if [ -n "${CONSUMER_PID:-}" ]; then
+    kill "${CONSUMER_PID}" 2>/dev/null || true
+    wait "${CONSUMER_PID}" 2>/dev/null || true
+  fi
   for ((i = ${#CLEANUP[@]} - 1; i >= 0; i--)); do ( eval "${CLEANUP[i]}" ) || true; done
 }
 trap on_exit EXIT
@@ -109,7 +121,7 @@ gexec sudo bash /opt/cua-fixture/guest-manifest.sh >"${OUT}/manifest.json"
 gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-before.json"
 
 # ---- synthetic PKI and identity issuer (host, in WORK/secrets) -------------
-S="${WORK}/secrets"; mkdir -m 700 -p "${S}"
+S="${WORK}/secrets"; mkdir -m 700 "${S}"
 openssl req -x509 -newkey ML-DSA-65 -nodes -days 1 -subj "/CN=m5-cua-demo synthetic direct server CA" \
   -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
   -keyout "${S}/server-ca-key.pem" -out "${S}/server-ca.pem" 2>/dev/null
@@ -207,6 +219,7 @@ text = open(sys.argv[1]).read()
 text = re.sub(r'(?m)^relay_url = .*$', 'relay_url = "wss://${RELAY_HOST}:${GUEST_PORT}/v1/tunnel/control"', text)
 start = text.index("[exports.")
 end = text.index("\n\n", start)
+backend_args = ', "native", "--m5-c23-test-nonce", "${NONCE}"' if "${M5_C23_RECOVERY}" == "1" else ""
 export = '''[exports."${SERVICE}"]
 type = "http-forward"
 
@@ -218,7 +231,7 @@ operations = ["describe", "capture", "screen_info", "cursor_position", "click", 
 
 [exports."${SERVICE}".cua.backend]
 command = "/opt/cua-fixture/cua-backend-supervised.sh"
-args = ["/home/cua/cua-export/backend.address"]
+args = ["/home/cua/cua-export/backend.address"''' + backend_args + ''']
 workspace = "/home/cua/cua-export"
 address_file = "/home/cua/cua-export/backend.address"
 env = { PATH = "/usr/local/bin:/usr/bin:/bin", HOME = "/home/cua" }
@@ -241,6 +254,37 @@ cp "${RECORDS}" "${S}/catalog.toml"
 ( cd "${S}" && "${RELAY_BIN}" provision-catalog --config "${WORK}/relay.toml" --records catalog.toml --dry-run ) >&2
 "${RELAY_BIN}" activate-first-incarnation --config "${WORK}/relay.toml" >&2
 ( cd "${S}" && "${RELAY_BIN}" provision-catalog --config "${WORK}/relay.toml" --records catalog.toml ) >&2
+# The third user has the same issuer, tenant and bearer scope as the
+# others. Only the service grant is absent.
+controller_args=()
+if [ "${M5_CUA_CONTROLLERS:-0}" = 1 ]; then
+  tenant="11111111-1111-4111-8111-111111111111"
+  peer="44444444-4444-4444-8444-444444444444"
+  for subject in trial-peer trial-ungranted; do
+    user="${peer}"
+    if [ "${subject}" = trial-ungranted ]; then user="55555555-5555-4555-8555-555555555555"; fi
+    cat >"${S}/user.toml" <<EOF
+[user]
+tenant = "${tenant}"
+id = "${user}"
+display_name = "${subject}"
+oidc_subject = "${subject}"
+role = "member"
+EOF
+    ( cd "${S}" && "${RELAY_BIN}" add-user --config "${WORK}/relay.toml" --records user.toml ) >&2
+    python3 "${TOOLS}" token "${S}/issuer-key.pem" "${ISSUER}" "${AUDIENCE}" "${subject}" >"${S}/${subject}.token"
+  done
+  cat >"${S}/grant.toml" <<EOF
+[grant]
+tenant = "${tenant}"
+user = "${peer}"
+device = "${DEVICE}"
+service = "${SERVICE}"
+operations = ["http:invoke"]
+EOF
+  ( cd "${S}" && "${RELAY_BIN}" set-grant --config "${WORK}/relay.toml" --records grant.toml ) >&2
+  controller_args=(--controller-tokens "${S}/trial-peer.token" "${S}/trial-ungranted.token")
+fi
 RUST_LOG=warn "${RELAY_BIN}" serve --config "${WORK}/relay.toml" 2>"${WORK}/relay.log" &
 RELAY_PID=$!
 CLEANUP+=("kill ${RELAY_PID} 2>/dev/null; sleep 1")
@@ -271,8 +315,7 @@ case "${owner}" in 'users:(("sshd" '|'users:(("sshd-session" ') ;; *) false;; es
 log "guest 127.0.0.1:${GUEST_PORT} forwards to the relay's device listener over SSH"
 
 # ---- connect the device (guest), opted in to Lane B ----------------------------
-gexec sudo -u cua env AGENT_TUNNEL_CUA_LANE_B=1 TUNNEL_DEADMAN_BIN=/opt/agentuplink/bin/tunnel-deadman \
-  setsid bash -c "/opt/agentuplink/bin/tunnel-exit-node connect --config ${GD}/client.toml --json >${GD}/connect.log 2>&1 </dev/null &"
+gexec sudo -u cua bash -c "setsid bash -c 'echo \$\$ >${GD}/client.pid.tmp; mv ${GD}/client.pid.tmp ${GD}/client.pid; exec env AGENT_TUNNEL_CUA_LANE_B=1 TUNNEL_DEADMAN_BIN=/opt/agentuplink/bin/tunnel-deadman /opt/agentuplink/bin/tunnel-exit-node connect --config ${GD}/client.toml --json' >${GD}/connect.log 2>&1 </dev/null &"
 CLEANUP+=("${TART} exec ${VM} sudo pkill -u cua -f 'tunnel-exit-node connect' 2>/dev/null")
 for _ in $(seq 1 100); do
   gexec sudo -u cua grep -q '"ready"' "${GD}/connect.log" 2>/dev/null && break
@@ -287,9 +330,12 @@ chmod 600 "${S}/token"
 gexec cat /tmp/cua-fixture/state.json >"${S}/state.json"
 set +e
 python3 "${TOOLS}" consumer --consumer-port "${CONSUMER_PORT}" --device "${DEVICE}" --service "${SERVICE}" \
-  --ca "${S}/consumer-ca.pem" --token-file "${S}/token" --state "${S}/state.json" --out "${OUT}" --text "${DEMO_TEXT}"
+  --ca "${S}/consumer-ca.pem" --token-file "${S}/token" --state "${S}/state.json" --out "${OUT}" --text "${DEMO_TEXT}" ${controller_args[@]+"${controller_args[@]}"}
 consumer_exit=$?
 set -e
+if [ "${M5_C23_RECOVERY}" = 1 ]; then
+  run_m5_c23_recovery /home/cua/cua-export/backend.address
+fi
 sleep 1
 gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-after.json"
 gexec sudo -u cua cat "${GD}/connect.log" | grep -v '^\s*$' >"${OUT}/connect.log" || true
@@ -336,7 +382,7 @@ print(json.dumps({"button1_down": bool(mask & X.Button1Mask), "shift_mask": bool
 fi
 
 # ---- the verdict, from the application's own state file --------------------------
-python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" <<'EOF'
+python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" "${M5_CUA_CONTROLLERS:-0}" <<'EOF'
 import json, sys
 out, text, consumer_exit = sys.argv[1], sys.argv[2], int(sys.argv[3])
 before = json.load(open(f"{out}/fixture-state-before.json"))
@@ -355,6 +401,20 @@ verdict["ok"] = (consumer_exit == 0 and verdict["clicks_after"] == verdict["clic
                  and verdict["text_matches"] and verdict["markers_match_fixture"]
                  and verdict["unleased_click"] == "lease_not_held"
                  and verdict["stale_click"] == "capture_superseded")
+if sys.argv[5] == "1":
+    with open(f"{out}/controllers.json") as handle:
+        controllers = json.load(handle)
+    verdict["controllers"] = controllers
+    verdict["ok"] = verdict["ok"] and all(controllers.get(k) is True for k in (
+        "ok", "holder_warned", "ungranted_identity_confirmed", "peer_can_read", "peer_acquire_input_lease_denied",
+        "peer_press_key_denied", "ungranted_capture_denied", "ungranted_press_key_denied",
+    ))
+c23_path = sys.argv[4]
+if c23_path:
+    with open(c23_path) as recovery_file:
+        c23 = json.load(recovery_file)
+    verdict["m5_c23_recovery"] = c23
+    verdict["ok"] = verdict["ok"] and c23.get("ok") is True
 json.dump(verdict, open(f"{out}/verdict.json", "w"), indent=2, sort_keys=True)
 # Typed text is never kept, even synthetic: replace it with its length and
 # digest once the verdict has compared it.

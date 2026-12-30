@@ -11,6 +11,8 @@ use tokio::{
     time::Instant,
 };
 
+mod lookup_counts;
+
 pub mod canned;
 pub mod live;
 
@@ -64,6 +66,7 @@ impl Case {
                     wire.extend_from_slice(b"$-1\r\n");
                 }
             }
+            let answer = lookup_counts::lookup_counts(keys, hits, body.len());
             Self {
                 name,
                 words: [b"MGET".to_vec()]
@@ -71,8 +74,8 @@ impl Case {
                     .chain((0..keys).map(key))
                     .collect(),
                 times: 1,
-                values: keys,
-                bytes: hits * body.len(),
+                values: answer.values,
+                bytes: answer.bytes,
                 wire,
             }
         };
