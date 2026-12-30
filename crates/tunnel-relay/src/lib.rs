@@ -8,6 +8,8 @@
 //! and T3 Connect.
 
 #![deny(unsafe_code)]
+// Exercise the public adapter example as an external crate in workspace tests.
+#![cfg_attr(doctest, doc = include_str!("../../../docs/caller-auth.md"))]
 
 pub mod caller_verification;
 pub mod catalog_changes;

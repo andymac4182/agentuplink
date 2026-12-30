@@ -32,7 +32,8 @@ verification. A `Device` actor cannot resolve as a consumer principal.
 
 ## Embedding a verifier
 
-Implement the public trait with an owned, cancellable future. Verify every
+Implement the public trait with a cancellable future. The request borrows
+credential fields only for the lifetime of that future. Verify every
 credential consumed by the selected policy and return only the fully verified
 result. Do not fetch a key URL or issuer named by token input. The `deadline`
 is fixed by `CallerAuth`; an adapter must not extend it or detach provider work
@@ -96,6 +97,8 @@ fn relay_options() -> Result<tunnel_relay::RelayOptions, CallerAuthError> {
         .with_route_policy(CallerRoute::Unary, policy)?;
     Ok(tunnel_relay::RelayOptions::new_with_caller_auth(Arc::new(auth)))
 }
+
+let options = relay_options().expect("valid offline caller policy");
 ```
 
 For a deployment that retains OIDC, start with

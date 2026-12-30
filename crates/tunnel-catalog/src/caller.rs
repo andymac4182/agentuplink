@@ -106,7 +106,7 @@ pub struct CallerVerificationRequest<'a> {
     pub deadline: tokio::time::Instant,
 }
 
-/// Owned future returned by a provider adapter.
+/// Cancellable provider future that may borrow the request credentials.
 pub type CallerVerificationFuture<'a> =
     Pin<Box<dyn Future<Output = Result<VerifiedCaller, CallerVerificationError>> + Send + 'a>>;
 
