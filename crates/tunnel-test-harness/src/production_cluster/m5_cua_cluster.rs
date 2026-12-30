@@ -470,6 +470,11 @@ async fn run_live_cluster(
     device_id: Uuid,
     revocation_grant: Option<RevocationGrant>,
 ) -> Result<()> {
+    // The first scheduled rotation is 60 seconds after attachment. The
+    // bootstrap records expire 60 seconds after signing, before that dial.
+    // Keep publishing the same identities at newer membership versions,
+    // just as the other long-running production cluster fixtures do.
+    cluster.start_membership_resigning().await?;
     let owner_device_addr = cluster
         .relay("relay-a")?
         .running
@@ -501,6 +506,11 @@ async fn run_live_cluster(
     let mut pre_rotation_request_ids = BTreeSet::new();
     let mut last_progress = None;
     loop {
+        if let Some(failure) = cluster.membership_resign_failure() {
+            return Err(HarnessError::Process(format!(
+                "M5 CUA cluster membership refresh failed: {failure}"
+            )));
+        }
         if paths.stop_path.exists() {
             break;
         }
@@ -614,9 +624,6 @@ async fn run_live_cluster(
                 revoke_cua_lease_grant(cluster, paths, request_path, grant, rotation).await?;
             write_json_new(signal_path, &signal)?;
             lease_revocation_signal = Some(signal);
-        }
-        if rotation_proof.is_some() && paths.stop_path.exists() {
-            break;
         }
         sleep(Duration::from_millis(100)).await;
     }
