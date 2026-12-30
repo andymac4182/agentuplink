@@ -70,19 +70,14 @@ fn diagnostics_keep_closed_peers_until_a_later_registration_and_reuse_their_slot
     assert!(visible().is_empty());
 }
 
-fn test_admission(
-    limits: &PeerTransportLimits,
-    server_name: &str,
-) -> (
-    mesh_transport::admission::AdmissionBudget,
-    mesh_transport::admission::AdmissionReservation,
-) {
-    let directory = limits.default_admission_directory().unwrap();
-    let budget = directory.budget_for(server_name.to_owned()).unwrap();
-    let connection = budget
-        .try_reserve(mesh_transport::admission::AdmissionResource::Connections, 1)
-        .unwrap();
-    (budget, connection)
+fn test_admission(limits: &PeerTransportLimits, server_name: &str) -> AdmissionReservation {
+    limits
+        .default_admission_directory()
+        .unwrap()
+        .budget_for(server_name.to_owned())
+        .unwrap()
+        .try_reserve(AdmissionResource::Connections, 1)
+        .unwrap()
 }
 
 fn inbound_admission(
@@ -227,12 +222,11 @@ async fn preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway() {
     .unwrap();
     let connection_permits = Arc::new(Semaphore::new(1));
     let destination = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
-    let (admission, connection_admission) = test_admission(&limits, destination.admission_key());
+    let connection_admission = test_admission(&limits, destination.admission_key());
     let connection = Arc::new(ClientConnection {
         incarnation: 1,
         destination,
-        admission,
-        _peer_connection_admission: connection_admission,
+        connection_admission,
         identity,
         pin_provider,
         connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
@@ -318,7 +312,7 @@ async fn check_queued_h2_goaway() {
             max_streams_per_connection: 1,
             ..PeerTransportLimits::default()
         };
-        let (admission, peer_connection_admission) = test_admission(&limits, "peer.test");
+        let connection_admission = test_admission(&limits, "peer.test");
         let handshake = shared_h2::client_handshake(
             near,
             test_peer_identity(),
@@ -341,7 +335,6 @@ async fn check_queued_h2_goaway() {
             tasks: Default::default(),
             usage: mesh_transport::pool::LinkUsage::new(1),
             connection_bytes: Arc::default(),
-            admission,
             limits,
             cancel: CancellationToken::new(),
             phase: Arc::default(),
@@ -350,7 +343,7 @@ async fn check_queued_h2_goaway() {
             carrier: 0,
             runs_over: PeerCarrier::Http2,
             _connection_permit: connection_permits.clone().try_acquire_owned().unwrap(),
-            _peer_connection_admission: peer_connection_admission,
+            connection_admission,
         };
         let probe = sender.clone();
         let phase = c.phase.clone();
@@ -433,7 +426,7 @@ fn test_pool_link(
     use mesh_transport::pool::LinkUsage;
 
     let destination = PeerDestination::from_key(dial.key);
-    let (admission, peer_connection_admission) = test_admission(limits, &destination.server_name);
+    let connection_admission = test_admission(limits, &destination.server_name);
     Arc::new(ClientConnection {
         incarnation,
         destination,
@@ -444,7 +437,6 @@ fn test_pool_link(
         tasks: Default::default(),
         usage: LinkUsage::new(limits.max_streams_per_connection),
         connection_bytes: Arc::default(),
-        admission,
         limits: limits.clone(),
         cancel: CancellationToken::new(),
         phase: Arc::default(),
@@ -453,7 +445,7 @@ fn test_pool_link(
         carrier: 0,
         runs_over: PeerCarrier::Http2,
         _connection_permit: dial.permit,
-        _peer_connection_admission: peer_connection_admission,
+        connection_admission,
     })
 }
 

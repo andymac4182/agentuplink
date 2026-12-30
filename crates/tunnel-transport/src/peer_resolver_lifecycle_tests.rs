@@ -772,7 +772,7 @@ async fn dial_finished_after_shutdown_is_closed_joined_and_not_pooled() -> TestR
             .admission_directory()
             .budget_for(destination.admission_key().to_owned())?;
         let connection = budget.try_reserve(AdmissionResource::Connections, 1)?;
-        let dialed = client.dial_in_turn(dial, budget, connection).await?;
+        let dialed = client.dial_in_turn(dial, connection).await?;
         assert_eq!(client.connections.available_permits(), max_connections - 1);
         assert!(dialed.connection.quic().close_reason().is_none());
         // Shutdown begins and completes with the dial still out: it has

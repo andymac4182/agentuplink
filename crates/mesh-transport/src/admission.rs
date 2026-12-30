@@ -738,6 +738,13 @@ impl Drop for GlobalAdmissionReservation {
 }
 
 impl AdmissionReservation {
+    /// The peer and global counters that own this charge. Use them for
+    /// sub-resources so a stream cannot drift to a different peer budget.
+    #[must_use]
+    pub const fn budget(&self) -> &AdmissionBudget {
+        &self.budget
+    }
+
     pub(crate) fn shared_byte_budget(&self) -> SharedByteBudget {
         self.budget.shared_byte_budget()
     }

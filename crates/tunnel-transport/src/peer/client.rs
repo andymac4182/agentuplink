@@ -287,9 +287,9 @@ impl PeerClient {
                         .reserve_until(AdmissionResource::Connections, 1, deadline)
                         .await?;
                     drop(queued);
-                    Ok((budget, connection))
+                    Ok(connection)
                 },
-                move |dial, (budget, connection)| self.dial_in_turn(dial, budget, connection),
+                move |dial, connection| self.dial_in_turn(dial, connection),
             )
             .await?;
         self.check_checkout(handle.link()).await?;
@@ -321,8 +321,7 @@ impl PeerClient {
     pub(super) async fn dial_in_turn(
         &self,
         dial: pool::Dial<choice::Choices>,
-        budget: AdmissionBudget,
-        connection_admission: mesh_transport::admission::AdmissionReservation,
+        connection_admission: AdmissionReservation,
     ) -> Result<Arc<ClientConnection>, PeerTransportError> {
         let order = choice::order(self.dialers.len(), dial.begin_with);
         self.dial_with_admission(
@@ -331,7 +330,6 @@ impl PeerClient {
             dial.epoch,
             dial.deadline,
             &order,
-            budget,
             connection_admission,
         )
         .await
@@ -375,7 +373,6 @@ impl PeerClient {
             local_generation,
             deadline,
             order,
-            budget,
             connection_admission,
         )
         .await
@@ -388,11 +385,10 @@ impl PeerClient {
         local_generation: u64,
         deadline: Instant,
         order: &[usize],
-        budget: AdmissionBudget,
-        connection_admission: mesh_transport::admission::AdmissionReservation,
+        connection_admission: AdmissionReservation,
     ) -> Result<Arc<ClientConnection>, PeerTransportError> {
+        let attempt_budget = connection_admission.budget().clone();
         let mut first_admission = Some(connection_admission);
-        let attempt_budget = budget.clone();
         let (reached, connection_admission) =
             choice::first_to_connect(&self.dialers, order, |carrier| {
                 let initial = first_admission.take();
@@ -438,8 +434,7 @@ impl PeerClient {
             tasks: ConnectionTasks::new(driver_task, pin_watcher),
             usage,
             connection_bytes: Arc::new(AtomicUsize::new(0)),
-            admission: budget,
-            _peer_connection_admission: connection_admission,
+            connection_admission,
             limits: self.limits.clone(),
             cancel: connection_cancel,
             phase,
