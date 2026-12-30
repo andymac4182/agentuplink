@@ -58,6 +58,12 @@ Run the buffer and frame tests and `client_close_only_on_last_sender_drop`.
 Reuse parsed URI components when reconstructing requests. A status-only
 response skips the allocation for regular headers. Run the header tests.
 
+For small sections the regular header map reserves slots only for fields
+after the leading pseudo-fields. Every field still goes through the same
+validation. Larger sections keep the up-front capacity check on the full
+field count. Run `small_requests_size_the_map_for_regular_fields_only`
+and `rejects_too_many_header_fields` as well as the ordering tests.
+
 A 200 response with no other fields uses a static three-byte QPACK block.
 Only the exact block takes the client shortcut, and both ends still apply
 the decoded field section limit. Run
