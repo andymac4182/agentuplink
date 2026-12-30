@@ -50,6 +50,7 @@ cache-cancellation-qualification = [
 ]
 
 [dependencies]
+arc-swap = "1.9"
 bytes = { version = "1.12.2", optional = true }
 h3 = { version = "0.0.9", optional = true }
 h3-quinn = { version = "0.0.12", optional = true }

@@ -12,6 +12,7 @@ use std::{
 
 use arc_swap::ArcSwapOption;
 use http::Request;
+use mesh_transport::admission::{AdmissionBudget, AdmissionReservation, AdmissionResource};
 use mesh_transport::http2 as shared_h2;
 use mesh_transport::pool::{Handle, IdleEviction, LinkLease, LinkUsage};
 use tokio::{
@@ -173,6 +174,10 @@ pub(super) struct ClientConnection {
     /// this connection. Its watcher's idle eviction shares them.
     pub(super) usage: LinkUsage,
     pub(super) connection_bytes: Arc<AtomicUsize>,
+    /// Peer-wide stream and retained-byte admission for this authenticated
+    /// route. Its key is the canonical peer ID or standalone TLS-name
+    /// fallback stored in the destination.
+    pub(super) admission: AdmissionBudget,
     pub(super) limits: PeerTransportLimits,
     /// Emergency and local close.  Also cancelled from outside this
     /// connection: by the owning client's shutdown (it is a child of the
@@ -195,6 +200,8 @@ pub(super) struct ClientConnection {
     pub(super) carrier: usize,
     pub(super) runs_over: PeerCarrier,
     pub(super) _connection_permit: OwnedSemaphorePermit,
+    /// Counts this link from before its handshake through drain and teardown.
+    pub(super) _peer_connection_admission: AdmissionReservation,
 }
 
 /// How a client connection opens a request stream.
@@ -770,11 +777,33 @@ impl ClientConnection {
             // bounded acknowledgement and stream-lease drain.
             return Err(PeerTransportError::GoAway);
         }
+        let queued = self
+            .admission
+            .try_reserve(AdmissionResource::QueuedWork, 1)?;
         let permit_deadline = std::cmp::min(deadline, Instant::now() + self.limits.stream_timeout);
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::StreamPermitCheckout);
         }
         let permit = self.acquire_stream_permit_until(permit_deadline).await?;
+        let stream_admission = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => return Err(PeerTransportError::Cancelled),
+            () = remote_goaway_observed(&self.phase) => return Err(PeerTransportError::GoAway),
+            _ = self.connection.closed() => {
+                if self.cancel.is_cancelled() {
+                    return Err(PeerTransportError::Cancelled);
+                }
+                if self.phase().remote_goaway() {
+                    return Err(PeerTransportError::GoAway);
+                }
+                return Err(PeerTransportError::Quic("peer connection is closed".to_owned()));
+            }
+            result = self.admission.reserve_until(
+                AdmissionResource::ActiveStreams,
+                1,
+                permit_deadline,
+            ) => result?,
+        };
         // Waiting for a stream place must not carry the old pin into dispatch.
         self.pin_provider
             .snapshot()
@@ -799,7 +828,13 @@ impl ClientConnection {
                     }
                 })?;
 
-        let budgets = stream_budgets(&self.limits, self.connection_bytes.clone(), permit);
+        let budgets = stream_budgets_with_admission(
+            &self.limits,
+            self.connection_bytes.clone(),
+            permit,
+            stream_admission,
+        );
+        drop(queued);
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::Complete);
         }

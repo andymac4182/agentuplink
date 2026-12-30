@@ -35,6 +35,9 @@ use std::{
 use bytes::{Buf, Bytes};
 use futures_util::{Sink, Stream};
 use http::{Request, Response, StatusCode};
+use mesh_transport::admission::{
+    AdmissionBudget, AdmissionReservation, AdmissionResource, GlobalAdmissionReservation,
+};
 use mesh_transport::http2::{self as shared_h2, ClientTls as SharedClientTls, PeerIdentity};
 use mesh_transport::requests::RequestGuard;
 use rustls::pki_types::ServerName;
@@ -52,12 +55,13 @@ use tokio_tungstenite::{
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
 
 use super::{
-    ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerConnectionDrain,
-    PeerDestination, PeerRequestHandler, PeerRequestPolicy, PeerServerConnectionDiagnostics,
-    PeerServerStream, PeerShutdownMode, PeerTransportError, PeerTransportLimits, Places,
-    PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, VerifyPinSnapshot,
-    drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
-    map_probe_error, request_outcome, spawn_pin_watcher, stream_budgets,
+    ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerAdmissionDirectory,
+    PeerConnectionDrain, PeerDestination, PeerRequestHandler, PeerRequestPolicy,
+    PeerServerConnectionDiagnostics, PeerServerStream, PeerShutdownMode, PeerTransportError,
+    PeerTransportLimits, Places, PlannedDrainSignal, PlannedDrainStep, SharedPeerPins,
+    VerifyPinSnapshot, drain_peer_tasks_without_recording_task_errors, join_handle_until,
+    join_handle_until_bounded, map_probe_error, request_outcome, spawn_pin_watcher,
+    stream_budgets_with_admission,
     wire::{ServerRx, ServerTx},
 };
 use crate::{
@@ -1189,6 +1193,8 @@ pub(super) async fn serve_connection<P, H>(
     established: Established,
     pin_provider: &SharedPeerPins,
     limits: &PeerTransportLimits,
+    admission: Arc<PeerAdmissionDirectory>,
+    global_connection: GlobalAdmissionReservation,
     policy: Arc<P>,
     handler: Arc<H>,
     diagnostics_slot: Option<DiagnosticsSlot>,
@@ -1213,6 +1219,18 @@ where
         .snapshot()
         .verify(&identity)
         .map_err(map_probe_error)?;
+    let peer_id = policy
+        .admission_peer_id(&identity)
+        .filter(|peer_id| !peer_id.is_empty())
+        .ok_or_else(|| {
+            PeerTransportError::Authentication(
+                "authenticated peer has no admission identity".to_owned(),
+            )
+        })?;
+    let peer_admission = admission.budget_for(peer_id)?;
+    // Keep the original global handshake charge while adding this stable
+    // authenticated peer's connection usage, including H2 setup and drain.
+    let _connection_admission = peer_admission.bind_global_reservation(global_connection)?;
     let heard = io.heard.clone();
     // The same deadline as for everything before it, and a relay that stops
     // does not wait for a peer that says nothing.
@@ -1310,12 +1328,43 @@ where
                     pending.refuse_capacity();
                     continue;
                 };
+                let queued_work = if matches!(&place, super::server::Place::Wait(..)) {
+                    match peer_admission.try_reserve(AdmissionResource::QueuedWork, 1) {
+                        Ok(reservation) => Some(reservation),
+                        Err(error) => {
+                            if let Some(diagnostics) = &diagnostics {
+                                diagnostics.requests.record_refused();
+                            }
+                            tracing::debug!(%error, "refused queued TCP peer stream at shared admission limit");
+                            pending.refuse_capacity();
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let stream_admission = if queued_work.is_none() {
+                    match peer_admission.try_reserve(AdmissionResource::ActiveStreams, 1) {
+                        Ok(reservation) => Some(reservation),
+                        Err(error) => {
+                            if let Some(diagnostics) = &diagnostics {
+                                diagnostics.requests.record_refused();
+                            }
+                            tracing::debug!(%error, "refused TCP peer stream at shared admission limit");
+                            pending.refuse_capacity();
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let serve = {
                     let (identity, pin_provider) = (identity.clone(), pin_provider.clone());
                     let (policy, handler) = (policy.clone(), handler.clone());
                     let (diagnostics, planned) = (diagnostics.clone(), planned.clone());
                     let (cancel, limits) = (stream_cancel.child_token(), limits.clone());
                     let connection_bytes = connection_bytes.clone();
+                    let peer_admission = peer_admission.clone();
                     async move {
                         let mut pending = pending;
                         let gone = std::future::poll_fn(|context| pending.poll_reset(context));
@@ -1325,6 +1374,23 @@ where
                             }
                             pending.refuse_capacity();
                             return Ok(());
+                        };
+                        drop(queued_work);
+                        let stream_admission = match stream_admission {
+                            Some(reservation) => reservation,
+                            None => match peer_admission
+                                .try_reserve(AdmissionResource::ActiveStreams, 1)
+                            {
+                                Ok(reservation) => reservation,
+                                Err(error) => {
+                                    if let Some(diagnostics) = &diagnostics {
+                                        diagnostics.requests.record_refused();
+                                    }
+                                    tracing::debug!(%error, "refused TCP peer stream after queued admission");
+                                    pending.refuse_capacity();
+                                    return Ok(());
+                                }
+                            },
                         };
                         serve_pending_stream(
                             pending,
@@ -1336,7 +1402,9 @@ where
                             cancel,
                             planned,
                             limits,
+                            peer_admission,
                             connection_bytes,
+                            stream_admission,
                             permit,
                         )
                         .await
@@ -1480,7 +1548,9 @@ async fn serve_pending_stream<P, H>(
     cancel: CancellationToken,
     planned: PlannedDrainSignal,
     limits: PeerTransportLimits,
+    admission: AdmissionBudget,
     connection_bytes: Arc<std::sync::atomic::AtomicUsize>,
+    stream_admission: AdmissionReservation,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<(), PeerTransportError>
 where
@@ -1515,7 +1585,7 @@ where
         let stream = PeerServerStream::new(
             ServerTx::H2(send),
             ServerRx::H2(Some(recv)),
-            stream_budgets(&limits, connection_bytes, permit),
+            stream_budgets_with_admission(&limits, connection_bytes, permit, stream_admission),
             limits.idle_timeout,
         );
         tokio::select! {

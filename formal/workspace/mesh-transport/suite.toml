@@ -5,6 +5,9 @@ theorems = [
     "CarrierBackoff.next_wait_does_not_shrink",
     "CarrierBackoff.long_recovery_resets",
     "CarrierBackoff.short_recovery_keeps_backoff",
+    "PeerAdmission.accepted_reservation_is_nonzero_bounded",
+    "PeerAdmission.zero_reservation_is_rejected",
+    "PeerAdmission.over_limit_reservation_is_rejected",
     "PeerSilence.progress_resets_suspicion",
     "PeerSilence.idle_connection_stays_answering",
     "PeerSilence.no_followup_cannot_close",
@@ -16,3 +19,4 @@ carrier_retry_backoff_is_capped_and_does_not_shrink = 2
 recovered_carrier_failure_resets_only_after_the_cap = 2
 initial_suspicion_waits_for_notice_and_round_trips = 2
 closure_requires_an_unanswered_followup_and_progress_resets_the_clock = 3
+admission_capacity_arithmetic_never_exceeds_the_limit = 4

@@ -75,3 +75,34 @@ theorem short_recovery_keeps_backoff (current initial activeFor : Nat)
   simp [afterRecoveredFailure, Nat.not_lt.mpr short_enough]
 
 end CarrierBackoff
+
+namespace PeerAdmission
+
+def nextUsed (used requested maximum : Nat) : Option Nat :=
+  if requested = 0 then none
+  else if used + requested ≤ maximum then some (used + requested)
+  else none
+
+theorem accepted_reservation_is_nonzero_bounded
+    (used requested maximum next : Nat)
+    (accepted : nextUsed used requested maximum = some next) :
+    0 < requested ∧ next = used + requested ∧ next ≤ maximum := by
+  by_cases zero : requested = 0
+  · simp [nextUsed, zero] at accepted
+  · by_cases fits : used + requested ≤ maximum
+    · simp [nextUsed, zero, fits] at accepted
+      omega
+    · simp [nextUsed, zero, fits] at accepted
+
+theorem zero_reservation_is_rejected (used maximum : Nat) :
+    nextUsed used 0 maximum = none := by
+  simp [nextUsed]
+
+theorem over_limit_reservation_is_rejected
+    (used requested maximum : Nat)
+    (nonzero : 0 < requested)
+    (over : maximum < used + requested) :
+    nextUsed used requested maximum = none := by
+  simp [nextUsed, Nat.ne_of_gt nonzero, Nat.not_le_of_gt over]
+
+end PeerAdmission

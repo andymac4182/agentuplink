@@ -9,6 +9,9 @@ use std::{
 };
 
 use bytes::Bytes;
+use mesh_transport::admission::{
+    AdmissionBudget, AdmissionReservation, AdmissionResource, GlobalAdmissionReservation,
+};
 use mesh_transport::requests::{RequestGuard, RequestOutcome};
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
@@ -18,13 +21,14 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerConnectionDrain, PeerLink,
-    PeerRequestHandler, PeerRequestPolicy, PeerServerConnectionDiagnostics, PeerServerDiagnostics,
-    PeerServerStream, PeerShutdownMode, PeerTcpListener, PeerTransportError, PeerTransportLimits,
-    PlannedDrainSignal, PlannedDrainStep, SharedPeerPins, VerifyPinSnapshot,
-    configure_quic_connection, drain_peer_tasks, drain_peer_tasks_with_grace,
-    drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
-    map_probe_error, spawn_pin_watcher, stream_budgets, tcp,
+    ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerAdmissionDirectory,
+    PeerConnectionDrain, PeerLink, PeerRequestHandler, PeerRequestPolicy,
+    PeerServerConnectionDiagnostics, PeerServerDiagnostics, PeerServerStream, PeerShutdownMode,
+    PeerTcpListener, PeerTransportError, PeerTransportLimits, PlannedDrainSignal, PlannedDrainStep,
+    SharedPeerPins, VerifyPinSnapshot, configure_quic_connection, drain_peer_tasks,
+    drain_peer_tasks_with_grace, drain_peer_tasks_without_recording_task_errors, join_handle_until,
+    join_handle_until_bounded, map_probe_error, spawn_pin_watcher, stream_budgets_with_admission,
+    tcp,
     wire::{H3Tx, ServerRx, ServerTx},
 };
 use crate::{
@@ -42,6 +46,8 @@ where
     endpoint: quinn::Endpoint,
     pin_provider: SharedPeerPins,
     limits: PeerTransportLimits,
+    /// Shared inbound and outbound peer accounting for this trust domain.
+    admission: Arc<PeerAdmissionDirectory>,
     policy: Arc<P>,
     handler: Arc<H>,
     diagnostics: Arc<PeerServerDiagnostics>,
@@ -94,16 +100,27 @@ where
     ) -> Result<Self, PeerTransportError> {
         limits.validate()?;
         let (diagnostics, diagnostics_slots) = PeerServerDiagnostics::new(limits.max_connections);
+        let admission = Arc::new(limits.default_inbound_admission_directory()?);
         Ok(Self {
             endpoint,
             pin_provider,
             limits,
+            admission,
             policy: Arc::new(policy),
             handler: Arc::new(handler),
             diagnostics,
             diagnostics_slots,
             tcp: None,
         })
+    }
+
+    /// Share one peer/global admission directory with other inbound or
+    /// outbound transports in the same caller-selected trust domain.
+    /// Install it before serving begins.
+    #[must_use]
+    pub fn with_admission_directory(mut self, admission: Arc<PeerAdmissionDirectory>) -> Self {
+        self.admission = admission;
+        self
     }
 
     /// Also accept peers over TCP, under the same limits, pins, policy,
@@ -152,6 +169,7 @@ where
             self.endpoint,
             self.pin_provider,
             self.limits,
+            self.admission,
             self.policy,
             self.handler,
             self.diagnostics,
@@ -173,6 +191,7 @@ where
             self.endpoint,
             self.pin_provider,
             self.limits,
+            self.admission,
             self.policy,
             self.handler,
             self.diagnostics,
@@ -275,6 +294,7 @@ pub(super) async fn serve_peer_inner<P, H>(
     endpoint: quinn::Endpoint,
     pin_provider: SharedPeerPins,
     limits: PeerTransportLimits,
+    admission: Arc<PeerAdmissionDirectory>,
     policy: Arc<P>,
     handler: Arc<H>,
     diagnostics: Arc<PeerServerDiagnostics>,
@@ -364,6 +384,17 @@ where
                 };
                 let pin_provider = pin_provider.clone();
                 let limits = limits.clone();
+                let admission = admission.clone();
+                let global_connection = match admission
+                    .try_reserve_global(AdmissionResource::Connections, 1)
+                {
+                    Ok(reservation) => reservation,
+                    Err(error) => {
+                        tracing::debug!(%error, "refused relay peer handshake at global admission limit");
+                        incoming.refuse();
+                        continue;
+                    }
+                };
                 let policy = policy.clone();
                 let handler = handler.clone();
                 // A connection permit and a diagnostics cell are released
@@ -421,6 +452,8 @@ where
                                 connection,
                                 &pin_provider,
                                 &limits,
+                                admission,
+                                global_connection,
                                 policy,
                                 handler,
                                 diagnostics_slot,
@@ -435,6 +468,8 @@ where
                                 *connection,
                                 &pin_provider,
                                 &limits,
+                                admission,
+                                global_connection,
                                 policy,
                                 handler,
                                 diagnostics_slot,
@@ -502,6 +537,8 @@ pub(super) async fn serve_incoming_connection<P, H>(
     connection: quinn::Connection,
     pin_provider: &SharedPeerPins,
     limits: &PeerTransportLimits,
+    admission: Arc<PeerAdmissionDirectory>,
+    global_connection: GlobalAdmissionReservation,
     policy: Arc<P>,
     handler: Arc<H>,
     diagnostics_slot: Option<DiagnosticsSlot>,
@@ -519,6 +556,19 @@ where
         .snapshot()
         .verify(&identity)
         .map_err(map_probe_error)?;
+    let peer_id = policy
+        .admission_peer_id(&identity)
+        .filter(|peer_id| !peer_id.is_empty())
+        .ok_or_else(|| {
+            PeerTransportError::Authentication(
+                "authenticated peer has no admission identity".to_owned(),
+            )
+        })?;
+    let peer_admission = admission.budget_for(peer_id)?;
+    // This reservation begins as global-only before TLS reveals an identity.
+    // Binding it keeps the global charge continuous while adding the stable
+    // authenticated node scope; it remains held through connection drain.
+    let _connection_admission = peer_admission.bind_global_reservation(global_connection)?;
 
     let quic = h3_quinn::Connection::new(connection.clone());
     let mut builder = h3::server::builder();
@@ -608,6 +658,36 @@ where
                     resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
                     continue;
                 };
+                let queued_work = if matches!(&place, Place::Wait(..)) {
+                    match peer_admission.try_reserve(AdmissionResource::QueuedWork, 1) {
+                        Ok(reservation) => Some(reservation),
+                        Err(error) => {
+                            if let Some(connection_diagnostics) = &connection_diagnostics {
+                                connection_diagnostics.requests.record_refused();
+                            }
+                            tracing::debug!(%error, "refused queued HTTP/3 peer stream at shared admission limit");
+                            resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let stream_admission = if queued_work.is_none() {
+                    match peer_admission.try_reserve(AdmissionResource::ActiveStreams, 1) {
+                        Ok(reservation) => Some(reservation),
+                        Err(error) => {
+                            if let Some(connection_diagnostics) = &connection_diagnostics {
+                                connection_diagnostics.requests.record_refused();
+                            }
+                            tracing::debug!(%error, "refused HTTP/3 peer stream at shared admission limit");
+                            resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let identity = identity.clone();
                 let policy = policy.clone();
                 let handler = handler.clone();
@@ -615,6 +695,7 @@ where
                 let pin_provider = pin_provider.clone();
                 let stream_cancel = stream_cancel.child_token();
                 let connection_bytes = connection_bytes.clone();
+                let peer_admission = peer_admission.clone();
                 let connection_diagnostics = connection_diagnostics.clone();
                 let planned = planned.clone();
                 stream_tasks.spawn(async move {
@@ -634,6 +715,23 @@ where
                         resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
                         return Ok(());
                     };
+                    drop(queued_work);
+                    let stream_admission = match stream_admission {
+                        Some(reservation) => reservation,
+                        None => match peer_admission
+                            .try_reserve(AdmissionResource::ActiveStreams, 1)
+                        {
+                            Ok(reservation) => reservation,
+                            Err(error) => {
+                                if let Some(connection_diagnostics) = &connection_diagnostics {
+                                    connection_diagnostics.requests.record_refused();
+                                }
+                                tracing::debug!(%error, "refused HTTP/3 peer stream after queued admission");
+                                resolver.reject(h3::error::Code::H3_REQUEST_REJECTED);
+                                return Ok(());
+                            }
+                        },
+                    };
                     handle_incoming_stream(
                         resolver,
                         identity,
@@ -641,7 +739,9 @@ where
                         policy,
                         handler,
                         limits,
+                        peer_admission,
                         connection_bytes,
+                        stream_admission,
                         permit,
                         connection_diagnostics,
                         stream_cancel,
@@ -932,7 +1032,9 @@ pub(super) async fn handle_incoming_stream<P, H>(
     policy: Arc<P>,
     handler: Arc<H>,
     limits: PeerTransportLimits,
+    admission: AdmissionBudget,
     connection_bytes: Arc<AtomicUsize>,
+    stream_admission: AdmissionReservation,
     permit: OwnedSemaphorePermit,
     diagnostics: Option<Arc<PeerServerConnectionDiagnostics>>,
     cancel: CancellationToken,
@@ -989,7 +1091,8 @@ where
             stream.stop_stream(h3::error::Code::H3_REQUEST_REJECTED);
             return Ok(());
         }
-        let budgets = stream_budgets(&limits, connection_bytes, permit);
+        let budgets =
+            stream_budgets_with_admission(&limits, connection_bytes, permit, stream_admission);
         let (send, recv) = stream.split();
         let stream = PeerServerStream::new(
             ServerTx::H3(H3Tx::new(send)),

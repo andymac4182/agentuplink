@@ -31,8 +31,8 @@ pub use config::{
     DEFAULT_PEER_DESTINATIONS, DEFAULT_PEER_HANDSHAKE_TIMEOUT, DEFAULT_PEER_HEADER_BYTES,
     DEFAULT_PEER_STREAM_BODY_BYTES, DEFAULT_PEER_STREAM_TIMEOUT, DEFAULT_PEER_STREAM_WINDOW_BYTES,
     DEFAULT_PEER_STREAMS_PER_CONNECTION, PEER_KEEP_ALIVE_INTERVAL, PEER_LIVENESS_TIMEOUT,
-    PeerBodyChunk, PeerCongestion, PeerDestination, PeerHandlerFuture, PeerOpenProgress,
-    PeerPinSnapshot, PeerPolicyRejected, PeerPoolConnectionStats, PeerPoolStats,
+    PeerAdmissionDirectory, PeerBodyChunk, PeerCongestion, PeerDestination, PeerHandlerFuture,
+    PeerOpenProgress, PeerPinSnapshot, PeerPolicyRejected, PeerPoolConnectionStats, PeerPoolStats,
     PeerRequestHandler, PeerRequestPolicy, PeerTransportError, PeerTransportLimits,
     PeerTransportOpenStage, SharedPeerPins,
 };
@@ -52,7 +52,7 @@ pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
 use client::Dialed;
 use config::{
     CAPACITY_RELEASE_GRACE, VerifyPinSnapshot, configure_quic_connection, map_probe_error,
-    stream_budgets, with_checkout_deadline,
+    stream_budgets, stream_budgets_with_admission, with_checkout_deadline,
 };
 #[cfg(test)]
 use config::{DEFAULT_PEER_DRAIN_TIMEOUT, DEFAULT_PEER_IDLE_TIMEOUT};

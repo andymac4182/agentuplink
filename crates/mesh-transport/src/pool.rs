@@ -485,6 +485,40 @@ impl<A: PoolAdapter> Pool<A> {
         F: FnOnce(Dial<A>) -> Fut,
         Fut: Future<Output = Result<Arc<A::Link>, E>>,
     {
+        self.checkout_prepared(
+            request,
+            |_| std::future::ready(Ok::<(), E>(())),
+            move |request, ()| dial(request),
+        )
+        .await
+    }
+
+    /// Check out a pooled link, preparing an external resource before taking
+    /// this pool's link permit when a new link is needed.
+    ///
+    /// `prepare` runs only after the pool grants this caller the dial turn,
+    /// after the predecessor has shut down, and before `link_permit` waits on
+    /// the pool's local connection ceiling. Its future uses the request's
+    /// absolute deadline and pool cancellation token. The prepared value is
+    /// passed to `dial`, and is dropped if pool capacity or dialing fails.
+    /// This lets callers wait for a peer-wide budget without reserving a local
+    /// pool slot while they wait. Reused links skip `prepare` entirely.
+    ///
+    /// # Errors
+    /// Whatever `prepare` or `dial` returns, or why the pool refused.
+    pub async fn checkout_prepared<E, P, PFut, F, Fut, Prepared>(
+        &self,
+        request: Request<A>,
+        prepare: P,
+        dial: F,
+    ) -> Result<Checkout<A::Link>, E>
+    where
+        E: From<PoolError>,
+        P: FnOnce(Instant) -> PFut,
+        PFut: Future<Output = Result<Prepared, E>>,
+        F: FnOnce(Dial<A>, Prepared) -> Fut,
+        Fut: Future<Output = Result<Arc<A::Link>, E>>,
+    {
         let Request {
             key,
             any_link,
@@ -515,14 +549,19 @@ impl<A: PoolAdapter> Pool<A> {
             // How the predecessor ended says nothing about this dial.
             let _ = previous.shutdown(deadline).await;
         }
-        let link = dial(Dial {
-            key: granted.key,
-            epoch: granted.epoch,
-            begin_with: granted.begin_with,
-            peer_closes: granted.peer_closes,
-            deadline,
-            permit: self.link_permit(deadline).await?,
-        })
+        let prepared = within_deadline(&self.cancel, deadline, prepare(deadline)).await??;
+        let permit = self.link_permit(deadline).await?;
+        let link = dial(
+            Dial {
+                key: granted.key,
+                epoch: granted.epoch,
+                begin_with: granted.begin_with,
+                peer_closes: granted.peer_closes,
+                deadline,
+                permit,
+            },
+            prepared,
+        )
         .await?;
         let handle = self.finish(turn, link).await?;
         Ok(Checkout {

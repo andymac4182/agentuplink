@@ -70,6 +70,21 @@ fn diagnostics_keep_closed_peers_until_a_later_registration_and_reuse_their_slot
     assert!(visible().is_empty());
 }
 
+fn test_admission(
+    limits: &PeerTransportLimits,
+    server_name: &str,
+) -> (
+    mesh_transport::admission::AdmissionBudget,
+    mesh_transport::admission::AdmissionReservation,
+) {
+    let directory = limits.default_admission_directory().unwrap();
+    let budget = directory.budget_for(server_name.to_owned()).unwrap();
+    let connection = budget
+        .try_reserve(mesh_transport::admission::AdmissionResource::Connections, 1)
+        .unwrap();
+    (budget, connection)
+}
+
 /// A peer that always has another request, sent before it is asked for.
 struct Eager {
     unread: Vec<u8>,
@@ -289,6 +304,7 @@ async fn check_queued_h2_goaway() {
             max_streams_per_connection: 1,
             ..PeerTransportLimits::default()
         };
+        let (admission, peer_connection_admission) = test_admission(&limits, "peer.test");
         let handshake = shared_h2::client_handshake(
             near,
             test_peer_identity(),
@@ -311,6 +327,7 @@ async fn check_queued_h2_goaway() {
             tasks: Default::default(),
             usage: mesh_transport::pool::LinkUsage::new(1),
             connection_bytes: Arc::default(),
+            admission,
             limits,
             cancel: CancellationToken::new(),
             phase: Arc::default(),
@@ -319,6 +336,7 @@ async fn check_queued_h2_goaway() {
             carrier: 0,
             runs_over: PeerCarrier::Http2,
             _connection_permit: connection_permits.clone().try_acquire_owned().unwrap(),
+            _peer_connection_admission: peer_connection_admission,
         };
         let probe = sender.clone();
         let phase = c.phase.clone();
@@ -400,9 +418,11 @@ fn test_pool_link(
     use super::super::{ClientConnection, PeerLink, RequestSender};
     use mesh_transport::pool::LinkUsage;
 
+    let destination = PeerDestination::from_key(dial.key);
+    let (admission, peer_connection_admission) = test_admission(limits, &destination.server_name);
     Arc::new(ClientConnection {
         incarnation,
-        destination: PeerDestination::from_key(dial.key),
+        destination,
         identity,
         pin_provider: pins,
         connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
@@ -410,6 +430,7 @@ fn test_pool_link(
         tasks: Default::default(),
         usage: LinkUsage::new(limits.max_streams_per_connection),
         connection_bytes: Arc::default(),
+        admission,
         limits: limits.clone(),
         cancel: CancellationToken::new(),
         phase: Arc::default(),
@@ -418,6 +439,7 @@ fn test_pool_link(
         carrier: 0,
         runs_over: PeerCarrier::Http2,
         _connection_permit: dial.permit,
+        _peer_connection_admission: peer_connection_admission,
     })
 }
 

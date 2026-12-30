@@ -8,6 +8,41 @@ mod silence;
 use carrier::{next_carrier_backoff, recovered_carrier_backoff};
 use silence::{Heard, PeerSilence, Unanswered};
 
+#[path = "../../../crates/mesh-transport/src/admission_model.rs"]
+mod admission_model;
+
+#[kani::proof]
+fn admission_capacity_arithmetic_never_exceeds_the_limit() {
+    let used: usize = kani::any();
+    let requested: usize = kani::any();
+    let maximum: usize = kani::any();
+
+    match admission_model::next_used(used, requested, maximum) {
+        Some(next) => {
+            assert!(requested > 0);
+            assert!(next >= used);
+            assert_eq!(next - used, requested);
+            assert!(next <= maximum);
+            kani::cover!(next == maximum);
+        }
+        None => {
+            let fits = requested != 0
+                && used
+                    .checked_add(requested)
+                    .is_some_and(|next| next <= maximum);
+            assert!(!fits);
+            kani::cover!(requested == 0);
+            kani::cover!(requested != 0 && used.checked_add(requested).is_none());
+            kani::cover!(
+                requested != 0
+                    && used
+                        .checked_add(requested)
+                        .is_some_and(|next| next > maximum)
+            );
+        }
+    }
+}
+
 #[kani::proof]
 #[kani::unwind(4)]
 fn carrier_retry_backoff_is_capped_and_does_not_shrink() {

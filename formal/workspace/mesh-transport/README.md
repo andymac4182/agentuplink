@@ -13,6 +13,11 @@ the timing with which observations become eligible follow-ups. These
 checks cover the shared decision. Carrier observations, queue and
 socket cleanup and multi-peer isolation are integration obligations.
 
+The Kani suite also includes the production peer-admission capacity arithmetic
+and checks that accepted reservations are nonzero, do not overflow and never
+exceed the configured maximum. Rejected cases cover zero requests, overflow
+and over-limit sums.
+
 ## Carrier preference backoff
 
 The Lean source states that the retry interval never exceeds twenty times its
@@ -22,3 +27,11 @@ production `Duration` transition, including saturating arithmetic. Neither
 proof runner was executed on this revision. Real carrier tests still own dial
 ordering, deadline sharing, loser cancellation and the boundary between
 connection setup and application dispatch.
+
+## Shared admission arithmetic
+
+Lean proves that an accepted reservation is nonzero and bounded, and that
+zero or over-limit requests are rejected. These arithmetic results do not
+prove runtime atomic pair rollback, directory concurrency, cancellation
+cleanup or retained body-buffer lifetime; those remain Rust source and
+adapter coverage.

@@ -15,6 +15,9 @@ use std::{
 use bytes::Bytes;
 use http::Request;
 use mesh_http::{Chunk, LimitExceeded};
+use mesh_transport::admission::{
+    AdmissionBudgetDirectory, AdmissionError, AdmissionLimits, AdmissionReservation,
+};
 use mesh_transport::flow::StreamLease;
 pub use mesh_transport::flow::{
     DEFAULT_PEER_CONNECTION_BODY_BYTES, DEFAULT_PEER_STREAM_BODY_BYTES,
@@ -35,6 +38,12 @@ use crate::{
     peer_silence::PeerSilence,
     tls::TlsIdentity,
 };
+
+/// A bounded peer identity index whose global budget can be shared by peer
+/// clients and servers in one caller-selected trust domain. Outbound
+/// destinations with an explicit peer ID use that canonical ID; inbound
+/// connections use the authenticated peer identity's canonical node ID.
+pub type PeerAdmissionDirectory = AdmissionBudgetDirectory<String>;
 
 /// The default maximum size of one body chunk exposed by this transport.
 pub const DEFAULT_PEER_BODY_CHUNK_BYTES: usize = 64 * 1024;
@@ -429,6 +438,69 @@ impl PeerTransportLimits {
         }
     }
 
+    /// Build the intentionally bounded default admission profile. A client
+    /// without spread uses one steady link and, when the pool ceiling allows,
+    /// one handoff connection per peer. A spread client may use its full
+    /// connection ceiling for one peer, including replacement or carrier
+    /// failback. Callers that need different
+    /// limits can install an explicit directory. Global defaults equal the
+    /// old per-client pool's full theoretical concurrency and byte capacity.
+    pub fn default_admission_directory(&self) -> Result<PeerAdmissionDirectory, AdmissionError> {
+        self.admission_for_directions(1)
+    }
+
+    fn admission_limits(&self, connections: usize, queue_floor: usize) -> AdmissionLimits {
+        let streams = connections.saturating_mul(self.max_streams_per_connection);
+        AdmissionLimits::new(
+            connections,
+            streams,
+            streams.saturating_mul(2).max(queue_floor),
+            connections.saturating_mul(self.max_connection_body_bytes),
+        )
+    }
+
+    fn admission_for_directions(
+        &self,
+        directions: usize,
+    ) -> Result<PeerAdmissionDirectory, AdmissionError> {
+        let per_peer = if self.spread {
+            self.max_connections
+        } else {
+            self.max_connections.min(2)
+        };
+        AdmissionBudgetDirectory::new(
+            self.admission_limits(per_peer.saturating_mul(directions), 64),
+            self.admission_limits(self.max_connections.saturating_mul(directions), 128),
+            self.max_destinations,
+        )
+    }
+
+    /// Build the default directory for one relay's inbound and outbound peer
+    /// transports. Each direction keeps its existing global connection
+    /// ceiling. Without spreading, each peer gets one steady connection plus
+    /// one handoff slot per direction when the ceiling allows it; with
+    /// spreading, one peer may use the entire directional ceiling, including
+    /// replacement or failback. Streams, queued work and bytes scale with
+    /// those combined connection ceilings.
+    pub fn default_bidirectional_admission_directory(
+        &self,
+    ) -> Result<PeerAdmissionDirectory, AdmissionError> {
+        self.admission_for_directions(2)
+    }
+
+    /// Build a shareable default directory for inbound peer connections.
+    ///
+    /// Both scopes use the listener's existing theoretical ceiling, so a
+    /// server created with its existing constructors keeps the same maximum
+    /// connections, streams, and bytes. The directory can also be supplied to
+    /// a client or another server to compose those limits across transports.
+    pub fn default_inbound_admission_directory(
+        &self,
+    ) -> Result<PeerAdmissionDirectory, AdmissionError> {
+        let limits = self.admission_limits(self.max_connections, 64);
+        AdmissionBudgetDirectory::new(limits, limits, self.max_connections)
+    }
+
     pub(super) fn quic_transport_config(
         &self,
     ) -> Result<Arc<quinn::TransportConfig>, PeerTransportError> {
@@ -523,13 +595,20 @@ impl PeerBodyChunk {
 ///
 /// The transport never resolves or chooses a destination.  The `server_name`
 /// is used only for TLS certificate-name verification; the address must come
-/// from an already-authorized membership record.
+/// from an already-authorized membership record. Production cluster routing
+/// also supplies the authenticated relay's canonical node ID with
+/// [`Self::with_peer_id`], so admission scopes do not merge distinct relays
+/// that share a TLS name. Standalone callers that omit it keep the historical
+/// server-name admission key.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct PeerDestination {
     /// Private QUIC endpoint address.
     pub address: SocketAddr,
     /// TLS server name expected for the peer certificate.
     pub server_name: String,
+    /// Canonical relay ID for pooling and resource accounting, when the
+    /// caller has one from authenticated membership.
+    pub(super) peer_id: Option<String>,
     /// Which of the connections to the destination.  The first carries the
     /// readiness probe as well.
     pub(super) link: usize,
@@ -542,8 +621,24 @@ impl PeerDestination {
         Self {
             address,
             server_name: server_name.into(),
+            peer_id: None,
             link: 0,
         }
+    }
+
+    /// Scope this destination by its canonical relay identity for pooling and
+    /// peer-wide admission. Production routing passes the `node_id` from its
+    /// [`tunnel_cluster::membership::VerifiedPeerBinding`]. This value is a
+    /// resource identity only; it does not establish or change authorization,
+    /// TLS verification, or pin checks.
+    #[must_use]
+    pub fn with_peer_id(mut self, peer_id: impl Into<String>) -> Self {
+        self.peer_id = Some(peer_id.into());
+        self
+    }
+
+    pub(super) fn admission_key(&self) -> &str {
+        self.peer_id.as_deref().unwrap_or(&self.server_name)
     }
 
     pub(super) fn on_link(self, link: usize) -> Self {
@@ -739,6 +834,19 @@ pub trait PeerRequestPolicy: Send + Sync + 'static {
     /// Return `true` only when this authenticated peer and request are
     /// allowed by the caller's current membership snapshot.
     fn authorize(&self, identity: &TlsIdentity, request: &Request<()>) -> bool;
+
+    /// Return the stable caller-authenticated node ID used for inbound peer
+    /// accounting after TLS verification. The default uses the peer role ID
+    /// from the verified URI SAN; membership-backed policies can override it
+    /// with their canonical node ID. Certificate rotation for one node must
+    /// keep the same result. Server names, certificate serials and SPKI pins
+    /// are not peer accounting identities.
+    fn admission_peer_id(&self, identity: &TlsIdentity) -> Option<String> {
+        identity
+            .role()
+            .is_peer()
+            .then(|| identity.role_id().to_owned())
+    }
 }
 
 impl<F> PeerRequestPolicy for F
@@ -786,7 +894,7 @@ pub enum PeerTransportError {
     /// One or more limits were zero, inconsistent, or otherwise unusable.
     #[error("peer transport limits are invalid")]
     InvalidLimits,
-    /// The connection or destination pool is at capacity.
+    /// A connection, destination pool, or configured shared admission budget is full or expired.
     #[error("peer transport capacity is exhausted")]
     Capacity,
     /// A dynamic pin snapshot exceeded its configured key bound.
@@ -821,7 +929,7 @@ pub enum PeerTransportError {
         /// Maximum permitted chunk bytes.
         maximum: usize,
     },
-    /// A stream or connection body budget would be exceeded.
+    /// A stream, connection, peer, or global body budget would be exceeded.
     #[error("peer body exceeds bound: observed {observed} bytes, maximum {maximum} bytes")]
     BodyTooLarge {
         /// Bytes observed after the rejected chunk.
@@ -882,6 +990,14 @@ impl From<LimitExceeded> for PeerTransportError {
     }
 }
 
+impl From<AdmissionError> for PeerTransportError {
+    fn from(_: AdmissionError) -> Self {
+        // Preserve the existing public error surface. Callers that need the
+        // exact peer/global refusal can sample AdmissionBudget usage directly.
+        Self::Capacity
+    }
+}
+
 pub(super) fn stream_budgets(
     limits: &PeerTransportLimits,
     connection_bytes: Arc<AtomicUsize>,
@@ -893,6 +1009,22 @@ pub(super) fn stream_budgets(
         limits.max_stream_body_bytes,
         limits.max_connection_body_bytes,
         limits.max_chunk_bytes,
+    )
+}
+
+pub(super) fn stream_budgets_with_admission(
+    limits: &PeerTransportLimits,
+    connection_bytes: Arc<AtomicUsize>,
+    permit: OwnedSemaphorePermit,
+    admission: AdmissionReservation,
+) -> (StreamLease, StreamLease) {
+    StreamLease::pair_with_admission(
+        permit,
+        connection_bytes,
+        limits.max_stream_body_bytes,
+        limits.max_connection_body_bytes,
+        limits.max_chunk_bytes,
+        admission,
     )
 }
 

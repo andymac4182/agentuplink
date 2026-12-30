@@ -297,6 +297,48 @@ impl Net {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn prepared_admission_runs_before_waiting_for_the_pool_link_permit() {
+    let mut pool_limits = limits();
+    pool_limits.max_links = 1;
+    pool_limits.max_destinations = 1;
+    let net = Net::new(pool_limits);
+    let held = Arc::clone(&net.permits).try_acquire_owned().unwrap();
+    let request = Request {
+        key: key(81, "peer-a"),
+        any_link: false,
+        admission: Fake::default(),
+        deadline: Instant::now() + DIAL,
+    };
+    let (prepared_send, prepared_receive) = tokio::sync::oneshot::channel();
+    let (dial_send, dial_receive) = tokio::sync::oneshot::channel();
+    let pool = net.pool.clone();
+    let dial_net = net.clone();
+    let checkout = tokio::spawn(async move {
+        pool.checkout_prepared(
+            request,
+            move |_| async move {
+                prepared_send.send(()).unwrap();
+                Ok::<(), PoolError>(())
+            },
+            move |dial, ()| {
+                dial_send.send(()).unwrap();
+                async move { dial_net.dial(dial, Plan::Connect).await }
+            },
+        )
+        .await
+    });
+
+    prepared_receive.await.unwrap();
+    assert!(dial_receive.try_recv().is_err());
+    drop(held);
+    dial_receive.await.unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let checkout = checkout.await.unwrap().unwrap();
+    drop(checkout);
+    net.pool.shutdown().await.unwrap();
+}
+
 fn alive_tasks() -> usize {
     let runtime = tokio::runtime::Handle::current();
     runtime.metrics().num_alive_tasks()

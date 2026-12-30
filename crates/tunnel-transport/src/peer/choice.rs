@@ -53,11 +53,47 @@ impl Dialer {
 pub(super) struct Reached {
     /// The carrier's place in the client's list.
     pub(super) carrier: usize,
-    pub(super) dialed: Dialed,
-    pub(super) cancel: CancellationToken,
+    pub(super) dialed: Option<Dialed>,
+    pub(super) cancel: Option<CancellationToken>,
     pub(super) phase: Arc<ClientConnectionEvents>,
     pub(super) usage: LinkUsage,
     pub(super) last_look: LastLook,
+}
+
+impl Reached {
+    pub(super) fn into_parts(
+        mut self,
+    ) -> (
+        usize,
+        Dialed,
+        CancellationToken,
+        Arc<ClientConnectionEvents>,
+        LinkUsage,
+        LastLook,
+    ) {
+        (
+            self.carrier,
+            self.dialed.take().expect("a reached carrier has a dial"),
+            self.cancel
+                .take()
+                .expect("a reached carrier has a cancellation token"),
+            Arc::clone(&self.phase),
+            self.usage.clone(),
+            self.last_look.clone(),
+        )
+    }
+}
+
+impl Drop for Reached {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+        if let Some(dialed) = self.dialed.take() {
+            dialed.link.close(0, b"carrier attempt lost");
+            dialed.driver_task.abort();
+        }
+    }
 }
 
 pub(super) trait CancelLosingDial {
@@ -66,9 +102,17 @@ pub(super) trait CancelLosingDial {
 
 impl CancelLosingDial for Reached {
     fn cancel_losing_dial(self) {
-        self.cancel.cancel();
-        self.dialed.driver_task.abort();
-        self.dialed.link.close(0, b"lost peer carrier race");
+        drop(self);
+    }
+}
+
+impl<T, U> CancelLosingDial for (T, U)
+where
+    T: CancelLosingDial,
+{
+    fn cancel_losing_dial(self) {
+        self.0.cancel_losing_dial();
+        drop(self.1);
     }
 }
 
@@ -98,7 +142,7 @@ pub(super) fn order(carriers: usize, begin_with: usize) -> Vec<usize> {
 pub(super) async fn first_to_connect<T, F>(
     dialers: &[Dialer],
     order: &[usize],
-    reach: impl Fn(usize) -> F,
+    mut reach: impl FnMut(usize) -> F,
 ) -> Result<T, PeerTransportError>
 where
     T: CancelLosingDial,
@@ -427,5 +471,74 @@ mod tests {
         assert_eq!(reached.carrier, 1);
         assert!(!cancelled[1].load(Ordering::SeqCst));
         assert!(cancelled[0].load(Ordering::SeqCst));
+    }
+
+    impl CancelLosingDial for (mesh_transport::admission::AdmissionReservation, usize) {
+        fn cancel_losing_dial(self) {
+            drop(self);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn simultaneous_carrier_handshakes_each_hold_connection_admission() {
+        use mesh_transport::admission::{
+            AdmissionBudgetDirectory, AdmissionLimits, AdmissionReservation, AdmissionResource,
+        };
+
+        let directory = AdmissionBudgetDirectory::new(
+            AdmissionLimits::new(2, 1, 2, 1),
+            AdmissionLimits::new(2, 1, 2, 1),
+            1,
+        )
+        .unwrap();
+        let budget = directory.budget_for("relay-a".to_owned()).unwrap();
+        let initial = budget
+            .try_reserve(AdmissionResource::Connections, 1)
+            .unwrap();
+        let mut first = Some(initial);
+        let attempt_budget = budget.clone();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let dialers = [Dialer::Quic, Dialer::Quic];
+
+        let (winner_admission, carrier) = first_to_connect(&dialers, &[0, 1], |carrier| {
+            let initial = first.take();
+            let budget = attempt_budget.clone();
+            async move {
+                let admission =
+                    PeerClient::reserve_carrier_attempt(&budget, initial, deadline).await?;
+                if carrier == 0 {
+                    std::future::pending::<
+                        Result<(AdmissionReservation, usize), PeerTransportError>,
+                    >()
+                    .await
+                } else {
+                    Ok((admission, carrier))
+                }
+            }
+        })
+        .await
+        .expect("the second carrier reaches first");
+
+        assert_eq!(carrier, 1);
+        assert_eq!(budget.usage().peer.connections.high_water, 2);
+        assert_eq!(budget.usage().peer.connections.used, 1);
+        drop(winner_admission);
+        assert_eq!(budget.usage().peer.connections.used, 0);
+    }
+
+    #[test]
+    fn dropping_an_unselected_reached_carrier_cancels_its_connection() {
+        let cancel = CancellationToken::new();
+        let reached = Reached {
+            carrier: 1,
+            dialed: None,
+            cancel: Some(cancel.clone()),
+            phase: Arc::new(ClientConnectionEvents::default()),
+            usage: LinkUsage::new(1),
+            last_look: LastLook::default(),
+        };
+
+        drop(reached);
+        assert!(cancel.is_cancelled());
     }
 }
