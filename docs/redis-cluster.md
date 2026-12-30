@@ -240,7 +240,8 @@ unchanged when `[redis_cluster]` is absent.
 ## Local acceptance
 
 Use a Unix host with Python 3, OpenSSL, the pinned Rust toolchain and TLS-enabled
-Redis 7.2 or later with redis-cli. Run from the repository root.
+server and CLI binaries. Run from the repository root. The default uses Redis
+7.2 or later.
 
 ```sh
 python3 -B scripts/test_verify_redis_cluster.py
@@ -252,14 +253,24 @@ and three replicas, and generates a temporary CA, client certificates and ACL
 password. It needs no cloud account. It provisions two partitions with the same
 tenant, device and service identifiers. One relay process must serve the right
 exit on each listener, deny a caller from the other partition and shut down
-all listeners together. The harness then performs authenticated device calls,
+all listeners together. A separate partition uses the
+[one-origin caller configuration](deployment-extensions.md#select-the-caller-policy)
+with a TLS terminator, device key proof and the example service verifier.
+Its authenticated echo must succeed. Reusing the same proof or substituting
+an OIDC token must fail. The harness then performs authenticated device calls,
 moves a slot, promotes a replica, checks that revoked credentials and consumed
 tickets stay unusable, and tests partition-scoped signed recovery. A changed
 primary cannot authorize a fresh call until recovery. The fixture removes
 only the processes and files it owns.
 
-Use `--skip-cargo` for a Redis and TLS setup check alone. A successful setup
-check does not qualify routing, calls or failover. Verify the exact commands,
-TLS names, ACL and operational failover policy on the target managed service
-before enabling traffic. The loopback fixture exercises Redis, not a managed
-Valkey deployment.
+Use the same gate for a native Valkey cluster. The two variables select
+local executables. The fixture still owns every server it starts.
+
+```sh
+REDIS_SERVER=valkey-server REDIS_CLI=valkey-cli python3 -B scripts/verify-redis-cluster.py
+```
+
+Use `--skip-cargo` for a server and TLS setup check alone. A setup check
+leaves routing, calls and failover untested. Before enabling a managed
+service, separately verify its command permissions, advertised TLS names,
+ACL and operational failover policy.

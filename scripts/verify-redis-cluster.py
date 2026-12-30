@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """Run the local, native TLS Redis Cluster acceptance gate for issue #409.
 
-The driver owns six loopback-only ``redis-server`` processes, their data and
+The driver owns six loopback-only Redis or Valkey processes, their data and
 cluster files, a short-lived synthetic PKI, and the temporary stock-relay
 profile files.  It never attaches to or cleans up a Redis process it did not
 start.  No Docker service or external endpoint is used.
 
-Prerequisites: Python 3, OpenSSL, Redis 7.2+ ``redis-server`` and ``redis-cli``,
-and the repository's pinned Rust toolchain.  Run from any directory with
+Prerequisites: Python 3, OpenSSL, TLS-enabled server and client binaries
+and the repository's pinned Rust toolchain. The defaults are ``redis-server``
+and ``redis-cli`` (Redis 7.2+). Set REDIS_SERVER and REDIS_CLI to use
+``valkey-server`` and ``valkey-cli`` instead. Run from any directory with
 ``python3 scripts/verify-redis-cluster.py``.  The Rust gate builds the exit and
-relay binaries, exercises two live partitions on one stock relay, then runs the
-ignored test that moves a catalog slot, fails over its primary, checks ticket
-and revocation fences, and runs the real relay/exit echo acceptance path.
+relay binaries, exercises two live partitions on one stock relay and verifies
+a service caller through a TLS proxy. It then moves a slot, fails over the
+primary and checks ticket and revocation fences after a real relay/exit echo.
 """
 from __future__ import annotations
 
@@ -341,7 +343,7 @@ class LocalRedisCluster:
         deadline = time.monotonic() + NODE_START_TIMEOUT
         while time.monotonic() < deadline:
             if process.poll() is not None:
-                raise FixtureError(f"owned redis-server exited during startup on port {port}")
+                raise FixtureError(f"owned server exited during startup on port {port}")
             try:
                 response = redis_command(
                     self.redis_cli,
@@ -373,7 +375,7 @@ class LocalRedisCluster:
                 "--cluster-replicas", "1",
                 "--cluster-yes",
             ],
-            label="stock redis-cli --cluster create",
+            label="CLI cluster creation",
             env={**os.environ, "REDISCLI_AUTH": self.password},
             timeout_seconds=60,
         )
@@ -454,15 +456,19 @@ class LocalRedisCluster:
 
 TESTS = [
     ("m6_provisioning_process", "cluster_partitions::two_partitions_one_stock_relay"),
+    ("m6_provisioning_process", "cluster_partitions::verified_caller_through_one_origin_on_a_tls_partition"),
     ("redis_cluster_acceptance", "real_tls_cluster_shards_transfer_and_failover"),
 ]
 
 
 def cargo_tests() -> list[str]:
-    return [
+    argv = [
         executable("CARGO", "cargo"), "test", "--locked", "-p", "tunnel-relay",
-        "-p", "tunnel-test-harness", "--test", TESTS[0][0], "--test", TESTS[1][0],
+        "-p", "tunnel-test-harness",
     ]
+    for suite in dict.fromkeys(suite for suite, _ in TESTS):
+        argv.extend(["--test", suite])
+    return argv
 
 
 def prepare_binaries(root: Path, args: argparse.Namespace) -> None:
@@ -471,6 +477,8 @@ def prepare_binaries(root: Path, args: argparse.Namespace) -> None:
     for name, argv in [
         ("build the real exit CLI", [executable("CARGO", "cargo"), "build", "--locked",
                                     "-p", "tunnel-exit-node", "--bin", "tunnel-exit-node"]),
+        ("build the local caller verifier", [executable("CARGO", "cargo"), "build", "--locked",
+                                             "-p", "tunnel-relay", "--example", "caller_verifier"]),
         ("build the relay and cluster tests", [*cargo_tests(), "--no-run"]),
     ]:
         print(name, flush=True)
@@ -502,6 +510,8 @@ def cargo_gate(root: Path, fixture: LocalRedisCluster, args: argparse.Namespace)
     )
     env["CARGO_TARGET_DIR"] = str(target_dir)
     env["TUNNEL_EXIT_NODE_BIN"] = str(target_dir / "debug" / "tunnel-exit-node")
+    env["TUNNEL_CALLER_VERIFIER_BIN"] = str(target_dir / "debug" / "examples" / "caller_verifier")
+    env.pop("TUNNEL_RELAY_BIN", None)
     env["TUNNEL_CATALOG_REDIS_URL"] = env["TEST_REDIS_URL"]
     env.pop("M6C21_KEEP_WORKDIR", None)
     for _, name in TESTS:
@@ -539,12 +549,12 @@ def main() -> int:
     args = parse_args()
     os.umask(0o077)
     if os.name != "posix":
-        raise FixtureError("this native redis-server process fixture currently requires a Unix host")
+        raise FixtureError("this native cluster fixture currently requires a Unix host")
     redis_server = executable("REDIS_SERVER", "redis-server")
     redis_cli = executable("REDIS_CLI", "redis-cli")
     openssl = executable("OPENSSL", "openssl")
-    command([redis_server, "--version"], label="inspect redis-server version", timeout_seconds=5)
-    command([redis_cli, "--version"], label="inspect redis-cli version", timeout_seconds=5)
+    command([redis_server, "--version"], label="inspect server version", timeout_seconds=5)
+    command([redis_cli, "--version"], label="inspect CLI version", timeout_seconds=5)
     command([openssl, "version"], label="inspect OpenSSL version", timeout_seconds=5)
 
     if not args.skip_cargo:
@@ -557,14 +567,15 @@ def main() -> int:
         fixture.start()
         if not args.skip_cargo:
             cargo_gate(ROOT, fixture, args)
-        print(
-            "Redis Cluster acceptance fixture completed: six owned loopback TLS nodes, "
-            "hostname verification, stock redis-cli provisioning, and bounded teardown."
-        )
-        return 0
     finally:
         fixture.close()
         temp_root.rmdir()
+    scope = "setup only" if args.skip_cargo else "application acceptance"
+    print(
+        f"Cluster {scope} passed with {Path(redis_server).name} and {Path(redis_cli).name} "
+        "(six loopback TLS nodes, hostname verification, provisioning and teardown)."
+    )
+    return 0
 
 
 if __name__ == "__main__":

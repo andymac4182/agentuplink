@@ -33,14 +33,29 @@ bearer token. To admit services, delegated users or employees, connect a
 [local verifier](caller-verification.md) or implement the
 [Rust provider interface](caller-auth.md).
 
-For a single stock relay where the proxy passes the original service
-credential through, start with [the proxy example](../examples/proxy-terminated-relay.toml).
-Remove its three top-level OIDC settings and append the
-`[caller_verification]` table and policy array from
-[the caller example](../examples/caller-relay.toml). Keep `mode = "bearer"`.
-Set the verifier socket, expected process UID and audience. Keep the device
-CA and the public hostname list in the relay config. Set the exit's
-`[connection].device_auth` to `"key-proof"` and dial that public WSS name.
+For one stock origin that receives the original bearer from the proxy,
+combine [the proxy example](../examples/proxy-terminated-relay.toml) with
+the verifier policy from [the caller example](../examples/caller-relay.toml).
+Run this offline check from the repository root. It creates a temporary
+profile without changing the examples or opening a listener.
+
+```sh
+profile=$(mktemp "${TMPDIR:-/tmp}/uplink-origin.XXXXXXXX")
+{
+  sed '/^oidc_/d' examples/proxy-terminated-relay.toml
+  printf '\n'
+  sed -n '/^\[caller_verification\]$/,$p' examples/caller-relay.toml
+} > "$profile"
+cargo run --locked -p tunnel-relay --bin tunnel-relay -- \
+  check-serve-config --config "$profile"
+```
+
+Keep `mode = "bearer"`. Replace the example verifier socket, process UID,
+audience, trusted issuers, public hostname, proxy CIDR and credential paths
+with the values for the deployment. The audience is a verifier requirement,
+independent of the public Host header. Provision the catalog using the same
+profile. Set the exit's `device_auth = "key-proof"` under `[connection]`
+and dial the public WSS name.
 
 The example has three distinct policies.
 

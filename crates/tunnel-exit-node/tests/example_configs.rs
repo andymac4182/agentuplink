@@ -50,6 +50,7 @@ const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("m6-catalog-proxy.toml", ExampleParser::Relay),
     ("m7-cluster-relay.toml", ExampleParser::Relay),
     ("protected-proxy-relay.toml", ExampleParser::Relay),
+    ("proxy-terminated-relay.toml", ExampleParser::Relay),
     ("public-relay.toml", ExampleParser::Relay),
     ("public-t3-connect-tenant.toml", ExampleParser::Relay),
     ("public-tenant.toml", ExampleParser::Relay),

@@ -96,6 +96,14 @@ expiry is the earliest applicable service, user, proxy certificate and grant
 expiry. Keep clocks synchronized. A long-lived connection does not extend
 the credentials that authorized it.
 
+The verifier adapter logs a debug event after it verifies an identity and
+before the catalog authorizes the operation. Its `actor_key` correlates the
+same service across different delegated users. The event includes the route,
+actor kind and whether delegation was present. It omits raw credentials,
+issuer names and user subjects. Keep this correlation key out of access
+decisions. The event alone does not establish that a grant allowed the call
+or that an exit ran it.
+
 The external adapter redeems a proof once per request. A readiness or
 capacity wait retains the verified result only for that request. Before
 dispatch the relay checks its expiry and current catalog access again.

@@ -404,6 +404,7 @@ struct IssuedHandshake {
 
 struct SyntheticGatewayProvider {
     calls: AtomicUsize,
+    before_retry: Option<Arc<tokio::sync::Notify>>,
     requests: mpsc::UnboundedSender<IssuedHandshake>,
     fail_at: Option<usize>,
     expired: bool,
@@ -420,6 +421,7 @@ impl SyntheticGatewayProvider {
         (
             Arc::new(Self {
                 calls: AtomicUsize::new(0),
+                before_retry: None,
                 requests,
                 fail_at,
                 expired,
@@ -443,6 +445,7 @@ impl GatewayCredentialProvider for SyntheticGatewayProvider {
             role: request.role(),
         });
         let fail = self.fail_at == Some(call);
+        let before_retry = self.before_retry.clone();
         let expired = self.expired;
         let stall = self.stall;
         Box::pin(async move {
@@ -451,6 +454,11 @@ impl GatewayCredentialProvider for SyntheticGatewayProvider {
             }
             if fail {
                 return Err(GatewayCredentialError::Unavailable);
+            }
+            if call == 3
+                && let Some(permit) = before_retry
+            {
+                permit.notified().await;
             }
             let expires_at = if expired {
                 SystemTime::now()
@@ -793,13 +801,31 @@ async fn gateway_broker_file_checks_origin_and_refreshes_for_data_rotation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gateway_provider_outage_aborts_replacement_and_keeps_echo_working() {
+    exercise_failed_replacement(ReplacementFailure::BrokerOutage).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_denied_replacement_keeps_the_old_carrier_until_a_fresh_rotation() {
+    exercise_failed_replacement(ReplacementFailure::GatewayDenial).await;
+}
+
+enum ReplacementFailure {
+    BrokerOutage,
+    GatewayDenial,
+}
+
+async fn exercise_failed_replacement(failure: ReplacementFailure) {
     let mut gateway = deploy_gateway(&["localhost"], |options| {
         options.rotation.interval_seconds = 6;
         options.rotation.handshake_timeout_seconds = 4;
         options.rotation.overlap_seconds = 5;
     })
     .await;
-    let (provider, _issued) = SyntheticGatewayProvider::new(Some(2), false, false);
+    let fail_at = matches!(failure, ReplacementFailure::BrokerOutage).then_some(2);
+    let (mut provider, _issued) = SyntheticGatewayProvider::new(fail_at, false, false);
+    // Keep the retry from committing before we have checked the old carrier.
+    let retry = Arc::new(tokio::sync::Notify::new());
+    Arc::get_mut(&mut provider).unwrap().before_retry = Some(retry.clone());
     let mut handle = timeout(
         BUDGET,
         tunnel_exit_node::connect(
@@ -815,8 +841,24 @@ async fn gateway_provider_outage_aborts_replacement_and_keeps_echo_working() {
         .expect("ready in time")
         .expect("ready");
 
-    wait_for_gateway_calls(&provider, 3).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    let initial = handle.status_snapshot();
+    assert!(initial.active_connection_id.is_some());
+    assert_gateway_and_forwarded_heads(&mut gateway, 2).await;
+    match failure {
+        ReplacementFailure::BrokerOutage => wait_for_gateway_calls(&provider, 3).await,
+        ReplacementFailure::GatewayDenial => {
+            // The proxy samples the denial flag before publishing the head.
+            gateway.denied.store(true, Ordering::Release);
+            let denied = timeout(BUDGET, gateway.requests.recv())
+                .await
+                .expect("candidate reaches gateway")
+                .expect("gateway is running");
+            assert!(denied.path.ends_with("/data"));
+            assert!(denied.authorized && denied.has_attachment_authorization);
+            assert_eq!(denied.credential_serial, Some(2));
+            gateway.denied.store(false, Ordering::Release);
+        }
+    }
     assert_eq!(
         handle.status_snapshot().rotations_completed,
         0,
@@ -825,6 +867,11 @@ async fn gateway_provider_outage_aborts_replacement_and_keeps_echo_working() {
     let (status, body) = gateway.deployment.echo(b"old carrier remains live").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, expected_echo(b"old carrier remains live"));
+    assert_eq!(
+        handle.status_snapshot().active_connection_id,
+        initial.active_connection_id
+    );
+    retry.notify_one();
 
     timeout(BUDGET, async {
         while handle.status_snapshot().rotations_completed == 0 {
@@ -834,6 +881,12 @@ async fn gateway_provider_outage_aborts_replacement_and_keeps_echo_working() {
     .await
     .expect("a later fresh credential permits a rotation");
     assert!(provider.calls() >= 4);
+    let fresh = assert_gateway_and_forwarded_heads(&mut gateway, 1).await;
+    assert!(fresh[0].path.ends_with("/data"));
+    assert!(fresh[0].credential_serial.is_some_and(|n| n >= 3));
+    let rotated = handle.status_snapshot();
+    assert_eq!(rotated.session_id, initial.session_id);
+    assert_ne!(rotated.active_connection_id, initial.active_connection_id);
     handle.shutdown().await.expect("client shutdown");
     gateway
         .deployment
@@ -845,7 +898,7 @@ async fn gateway_provider_outage_aborts_replacement_and_keeps_echo_working() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gateway_provider_expiry_outage_cancellation_and_denial_are_bounded() {
-    let mut gateway = deploy_gateway(&["localhost"], |_| {}).await;
+    let gateway = deploy_gateway(&["localhost"], |_| {}).await;
 
     let (expired, _expired_requests) = SyntheticGatewayProvider::new(None, true, false);
     let expired_error = timeout(

@@ -19,7 +19,7 @@ const PAYLOAD: &str = "synthetic-echo";
 
 type Stream = WebSocketStream<tokio_rustls::client::TlsStream<TcpStream>>;
 
-struct Example {
+pub(super) struct Example {
     _process: Running,
     key: jsonwebtoken::EncodingKey,
     fixtures: serde_json::Value,
@@ -27,7 +27,7 @@ struct Example {
 }
 
 impl Example {
-    async fn launch(dir: &Path, socket: &Path, pin: Option<&str>) -> Self {
+    pub(super) async fn launch(dir: &Path, socket: &Path, pin: Option<&str>) -> Self {
         let binary =
             env::var_os("TUNNEL_CALLER_VERIFIER_BIN").expect("fresh caller_verifier example");
         let fixture_file = dir.join("fixtures.json");
@@ -82,7 +82,7 @@ impl Example {
             .expect("opaque fixture value")
     }
 
-    fn token(&self) -> String {
+    pub(super) fn token(&self) -> String {
         issue(
             &self.key,
             SERVICE,
@@ -92,7 +92,7 @@ impl Example {
         )
     }
 
-    fn check_log(&self, secrets: &[&str]) {
+    pub(super) fn check_log(&self, secrets: &[&str]) {
         let log = fs::read_to_string(&self.log).unwrap();
         for secret in secrets {
             assert!(
@@ -134,7 +134,7 @@ async fn wait_for_device(device: &Device) {
     .expect("device registered");
 }
 
-fn verifier_directory() -> Workdir {
+pub(super) fn verifier_directory() -> Workdir {
     // Keep the socket path short even on macOS with a long TMPDIR.
     let path = PathBuf::from("/tmp").join(format!("caller-{}", Uuid::new_v4().simple()));
     fs::DirBuilder::new().mode(0o700).create(&path).unwrap();

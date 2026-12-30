@@ -1022,3 +1022,9 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-30T12:49:20+10:00 — Added [IDP-404-INT](tasks.md#deployment-identity-extensions) for EC-001, EC-007 and EC-008. Exercise verified actor and delegation context across a real owner hop and ensure private proxy and caller headers cannot reach an exit. The prior OIDC-only results remain historical.
 
 - 2026-12-30T13:21:26+10:00 — Added [IDP-407-INT](tasks.md#deployment-identity-extensions) for exit reconnect through a credential-checking gateway. Verify independent device proof, fresh per-socket credentials and a usable replacement session.
+
+- 2026-12-30T13:35:00+10:00 — Added [IDP-403-INT](tasks.md#deployment-identity-extensions) for EC-007 and EC-008. Single-origin HTTP routing, source and host validation, per-socket proof, credential forwarding and readiness need joint verification on the integrated revision.
+
+- 2026-12-30T13:43:40+10:00 — Extended [IDP-403-INT, IDP-405](tasks.md#deployment-identity-extensions) and [CAT-409](tasks.md#redis-cluster-catalog-partitions) to cover a proof-bound exit and one-use service credential on a proxy origin backed by a TLS cluster partition. Added denial of a proposed data socket to IDP-407-INT.
+
+- 2026-12-30T13:56:32+10:00 — Tracked [CAT-409](tasks.md#redis-cluster-catalog-partitions) recovery after real M1 admission. Consumption leaves a spent replay record outside the live index. Exercise live, spent, malformed and independently expiring tickets. The protected proxy reconnect and direct CloudFront gates passed locally at `076ac9b50`.

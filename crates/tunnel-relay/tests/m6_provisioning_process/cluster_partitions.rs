@@ -141,27 +141,35 @@ fn group(operation: &str, east: &Partition, west: &Partition) -> Command {
     command
 }
 
-async fn check_echo(
-    profile: &Partition,
-    foreign: &Partition,
-    ca: &str,
-    key: &jsonwebtoken::EncodingKey,
-) {
+// Each request needs a fresh credential when the verifier rejects replay.
+async fn wait_for_echo(profile: &Partition, ca: &str, issue: impl Fn() -> String) -> String {
     let name = profile.name;
-    let token = access_token(key, &format!("user-{name}"));
     let deadline = Instant::now() + STEP_DEADLINE;
     loop {
+        let token = issue();
         let result = consumer_post(profile.consumer, ca, &profile.path, &token, b"probe").await;
         match result {
             Ok((200, body)) => {
                 assert_eq!(body, format!("{name}-probe").as_bytes());
-                break;
+                return token;
             }
             _ if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(150)).await,
             Ok((status, _)) => panic!("{name} echo returned HTTP {status}"),
             Err(error) => panic!("{name} echo failed: {error}"),
         }
     }
+}
+
+async fn check_echo(
+    profile: &Partition,
+    foreign: &Partition,
+    ca: &str,
+    key: &jsonwebtoken::EncodingKey,
+) {
+    wait_for_echo(profile, ca, || {
+        access_token(key, &format!("user-{}", profile.name))
+    })
+    .await;
     let foreign_token = access_token(key, &format!("user-{}", foreign.name));
     let (status, _) = consumer_post(
         profile.consumer,
@@ -178,9 +186,7 @@ async fn check_echo(
     );
 }
 
-#[tokio::test]
-#[ignore = "requires scripts/verify-redis-cluster.py"]
-async fn two_partitions_one_stock_relay() {
+fn cluster_inputs() -> (Workdir, ServerPki, PathBuf) {
     use std::io::Write;
 
     // The driver always provisions its own temporary loopback cluster. Never
@@ -188,9 +194,10 @@ async fn two_partitions_one_stock_relay() {
     let url = env::var("TEST_REDIS_URL").unwrap();
     assert!(url.starts_with("rediss://default:fixture-") && url.contains("@localhost:"));
     let client_bin = PathBuf::from(env::var_os("TUNNEL_EXIT_NODE_BIN").unwrap());
-    let dir = Workdir(env::temp_dir().join(format!("redis-partitions-{}", Uuid::new_v4())));
+    let mut dir = Workdir(env::temp_dir().join(format!("redis-partitions-{}", Uuid::new_v4())));
     fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
-    let root = dir.0.canonicalize().unwrap();
+    dir.0 = dir.0.canonicalize().unwrap();
+    let root = &dir.0;
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -203,9 +210,16 @@ async fn two_partitions_one_stock_relay() {
     fs::write(root.join("server-ca.pem"), &pki.ca_pem).unwrap();
     fs::write(root.join("chain.pem"), &pki.chain_pem).unwrap();
     fs::write(root.join("key.pem"), &pki.key_pem).unwrap();
-    let (key, jwks) = oidc_issuer(&root);
-    let east = profile(&root, "east", &client_bin, &jwks);
-    let west = profile(&root, "west", &client_bin, &jwks);
+    (dir, pki, client_bin)
+}
+
+#[tokio::test]
+#[ignore = "requires scripts/verify-redis-cluster.py"]
+async fn two_partitions_one_stock_relay() {
+    let (dir, pki, client_bin) = cluster_inputs();
+    let (key, jwks) = oidc_issuer(&dir.0);
+    let east = profile(&dir.0, "east", &client_bin, &jwks);
+    let west = profile(&dir.0, "west", &client_bin, &jwks);
     let checked = step(
         "validate both profiles",
         &mut group("check-serve-config", &east, &west),
@@ -272,5 +286,103 @@ async fn two_partitions_one_stock_relay() {
     for partition in [&east, &west] {
         assert!(TcpStream::connect(partition.consumer).await.is_err());
         assert!(TcpStream::connect(partition.device).await.is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires scripts/verify-redis-cluster.py"]
+async fn verified_caller_through_one_origin_on_a_tls_partition() {
+    let (dir, pki, client_bin) = cluster_inputs();
+    let (oidc, jwks) = oidc_issuer(&dir.0);
+    let mut partition = profile(&dir.0, "gateway", &client_bin, &jwks);
+    let examples = repository().join("examples");
+    let verifier_dir = callers::verifier_directory();
+    let socket = verifier_dir.0.join("verify.sock");
+    let verifier = callers::Example::launch(&verifier_dir.0, &socket, None).await;
+    let origin = partition.consumer;
+    let mut proxy = TestTlsTerminator::start("127.0.0.1:0".parse().unwrap(), origin, &pki).await;
+    partition.consumer = proxy.address;
+
+    // Keep the cluster profile and the provisioned device CA. Only the
+    // listener and caller policy change, as in the deployment guide.
+    let read =
+        |file: &Path| toml::from_str::<toml::Table>(&fs::read_to_string(file).unwrap()).unwrap();
+    let mut config = read(&partition.relay);
+    for name in [
+        "consumer_bind",
+        "device_bind",
+        "consumer_tls_cert_chain",
+        "consumer_tls_private_key",
+        "device_tls_cert_chain",
+        "device_tls_private_key",
+        "oidc_issuer",
+        "oidc_audience",
+        "oidc_jwks_path",
+    ] {
+        config.remove(name).expect("direct listener setting");
+    }
+    let mut listener = read(&examples.join("proxy-terminated-relay.toml"))
+        .remove("proxy_terminated")
+        .unwrap();
+    listener["bind"] = origin.to_string().into();
+    listener["relay_hostnames"] = toml::Value::try_from(["127.0.0.1"]).unwrap();
+    listener["trusted_proxy_cidrs"] = toml::Value::try_from(["127.0.0.1/32"]).unwrap();
+    config.insert("proxy_terminated".into(), listener);
+    let mut callers = read(&examples.join("caller-relay.toml"))
+        .remove("caller_verification")
+        .unwrap();
+    callers["socket"] = socket.to_str().unwrap().into();
+    callers["verifier_uid"] = i64::from(rustix::process::geteuid().as_raw()).into();
+    config.insert("caller_verification".into(), callers);
+    fs::write(&partition.relay, toml::to_string(&config).unwrap()).unwrap();
+    fs::copy(
+        examples.join("caller-catalog.toml"),
+        partition.client.with_file_name("catalog.toml"),
+    )
+    .unwrap();
+    let exit = set_key(
+        &fs::read_to_string(&partition.client).unwrap(),
+        "relay_url",
+        &format!("\"wss://{}/v1/tunnel/control\"", proxy.address),
+    );
+    fs::write(
+        &partition.client,
+        format!("{exit}\n[connection]\ndevice_auth = \"key-proof\"\n"),
+    )
+    .unwrap();
+
+    provision(&partition);
+    let (mut relay, log) = start_serve(Path::new(RELAY), &partition.relay);
+    let _exit = Running(
+        Command::new(client_bin)
+            .args(["connect", "--config"])
+            .arg(&partition.client)
+            .arg("--json")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let redeemed = wait_for_echo(&partition, &pki.ca_pem, || verifier.token()).await;
+    let substitution = access_token(&oidc, "workload.example");
+    for token in [&redeemed, &substitution] {
+        let (status, _) = consumer_post(
+            proxy.address,
+            &pki.ca_pem,
+            &partition.path,
+            token,
+            b"refuse",
+        )
+        .await
+        .expect("bounded admission response");
+        assert!(
+            matches!(status, 401 | 403),
+            "invalid credential received {status}"
+        );
+    }
+    m6c65_stop_relay(&mut relay);
+    proxy.stop().await;
+    verifier.check_log(&[&redeemed, &substitution]);
+    for line in log.try_iter() {
+        assert!(!line.contains(&redeemed) && !line.contains(&substitution));
     }
 }

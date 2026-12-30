@@ -5,6 +5,7 @@ import importlib.util
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -79,6 +80,15 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(driver.NODE_COUNT, 6)
         self.assertGreater(driver.NODE_START_TIMEOUT, 0)
         self.assertGreater(driver.CLUSTER_READY_TIMEOUT, driver.NODE_START_TIMEOUT)
+
+    def test_each_suite_is_compiled_once_even_with_multiple_exact_tests(self) -> None:
+        with patch.object(driver, "executable", return_value="cargo"):
+            argv = driver.cargo_tests()
+        self.assertIn("--locked", argv)
+        suites = [argv[i + 1] for i, arg in enumerate(argv) if arg == "--test"]
+        self.assertEqual(suites, ["m6_provisioning_process", "redis_cluster_acceptance"])
+        self.assertEqual(set(suites), {suite for suite, _ in driver.TESTS})
+        self.assertEqual(len(driver.TESTS), len(set(driver.TESTS)))
 
 
 if __name__ == "__main__":
