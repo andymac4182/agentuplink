@@ -19,7 +19,7 @@ all = "warn"
 
 [dependencies]
 rcgen.workspace = true
-ring = "0.17.14"
+aws-lc-rs.workspace = true
 rustls.workspace = true
 thiserror = "2.0.27"
 zeroize = "1.9.2"

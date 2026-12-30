@@ -63,6 +63,14 @@ exact `ON` acknowledgement, replyless `OFF`/`SKIP` commands, one bounded
 suppressed request, generic shared refusal, and cancellation retirement.
 The reply-control qualification checked 26 Lean theorems, 16 Kani harnesses and 60 reached covers.
 
+The shutdown harness imports the same decision function that
+`Verified::shutdown` uses after a single exchange. It covers every stop
+option, explicit abort, exact acknowledgement, closure after dispatch and
+other signals. Only an acknowledged abort is confirmed. Lean models the two
+request classes and proves both result equivalences. Duplex tests exercise
+the exact frames, pre-dispatch deadlines and Redis errors. The disposable
+server test checks actual child termination independently of the EOF.
+
 The ASKING mode slice imports the production `mode_contract.rs` into Kani.
 It checks that the target has exactly one command, requires the accepted
 ASKING reply, and cannot start a second target. Lean states the one-command

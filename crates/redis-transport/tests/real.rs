@@ -363,14 +363,18 @@ async fn cancelled_tls_dial_cannot_redirect_a_reconnect() {
         // verify the scripted child on the third stream only.
         let (result, ()) = tokio::join!(factory.connect(deadline), async {
             let mut peer = acceptor.accept(rx.recv().await.unwrap()).await.unwrap();
-            const HELLO: &[u8] = b"*2\r\n$5\r\nHELLO\r\n$1\r\n2\r\n";
-            let mut hello = [0; HELLO.len()];
-            peer.read_exact(&mut hello).await.unwrap();
-            assert_eq!(&hello[..], HELLO);
-            peer.write_all(b"*2\r\n$5\r\nproto\r\n:2\r\n")
-                .await
-                .unwrap();
-            peer.flush().await.unwrap();
+            for expected in [
+                b"*2\r\n$5\r\nHELLO\r\n$1\r\n2\r\n".as_slice(),
+                b"*1\r\n$5\r\nHELLO\r\n",
+            ] {
+                let mut hello = vec![0; expected.len()];
+                peer.read_exact(&mut hello).await.unwrap();
+                assert_eq!(hello, expected);
+                peer.write_all(b"*2\r\n$5\r\nproto\r\n:2\r\n")
+                    .await
+                    .unwrap();
+                peer.flush().await.unwrap();
+            }
 
             const INFO: &[u8] = b"*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n";
             let mut request = [0; INFO.len()];
@@ -421,7 +425,9 @@ async fn another_live_redis_cannot_supply_the_first_run_id() {
     let crossed = first.checked(other.plain(), Login::default(), None);
     let error = crossed.connect(soon()).await.unwrap_err();
     assert_eq!(error.kind(), &Kind::Refused("another Redis child"));
-    assert_eq!(error.stage(), Stage::Verify(2));
+    // HELLO 2, HELLO and INFO each answered. The refused HELLO 3
+    // never reached this child and cannot advance the reply count.
+    assert_eq!(error.stage(), Stage::Verify(3));
     let factory = first.factory(Login::default());
     let run = factory.connect(soon()).await.unwrap().identity().clone();
     assert_eq!(factory.connect(soon()).await.unwrap().identity(), &run);
@@ -462,6 +468,10 @@ impl Verify for RunId {
         let hello = connection.setup(Request::new("HELLO").arg("2")).await?;
         if !hello_selects_resp2(hello.value()) {
             return Err(Error::refused("HELLO 2 did not select RESP2"));
+        }
+        let current = connection.setup(Request::new("HELLO")).await?;
+        if !hello_selects_resp2(current.value()) {
+            return Err(Error::refused("HELLO did not report RESP2"));
         }
         let hello_three = connection.setup(Request::new("HELLO").arg("3")).await;
         let refused = match hello_three {
@@ -655,12 +665,11 @@ async fn every_command_of_this_redis_has_a_place() {
     // RESP2's five wire types and binary bulk payloads survive the shared
     // path. A lone error is returned directly; errors inside a multi-reply
     // request stay in command order.
-    let hello_after_share = shared
-        .run(Request::new("HELLO").arg("2"), soon())
-        .await
-        .unwrap_err();
-    assert!(matches!(hello_after_share.kind(), Kind::Refused(_)));
-    assert_eq!(hello_after_share.sent(), Sent::No);
+    for hello in [Request::new("HELLO"), Request::new("HELLO").arg("2")] {
+        let error = shared.run(hello, soon()).await.unwrap_err();
+        assert!(matches!(error.kind(), Kind::Refused(_)));
+        assert_eq!(error.sent(), Sent::No);
+    }
     assert!(matches!(
         shared
             .run(Request::new("PING"), soon())
@@ -741,44 +750,75 @@ async fn every_command_of_this_redis_has_a_place() {
         Value::Bulk(text) | Value::Status(text) => String::from_utf8_lossy(text).into_owned(),
         _ => panic!("{value:?}"),
     };
-    let mut wrong = Vec::new();
-    let mut seen = 0;
-    for command in commands {
+    let mut rows: Vec<_> = commands.collect();
+    let top_level = rows.len();
+    let mut names = std::collections::BTreeSet::new();
+    while let Some(command) = rows.pop() {
         let Value::Array(mut parts) = command else {
-            panic!("{command:?}")
+            panic!("missing COMMAND row")
         };
         let name = text(parts.next().unwrap());
-        // Name, arity, flags, three positions of keys, categories.
+        // Name, arity, flags, three key positions, categories.
         let Some(Value::Array(categories)) = parts.nth(5) else {
-            panic!("{name}")
+            panic!("missing ACL categories for {name}")
         };
+        // Redis 7+ also reports tips, key specs and the nested subcommands.
+        if let Some(subcommands) = parts.nth(2) {
+            let Value::Array(subcommands) = subcommands else {
+                panic!("invalid subcommands for {name}")
+            };
+            rows.extend(subcommands);
+        }
         let categories: Vec<_> = categories.map(text).collect();
         let is = |category: &str| categories.iter().any(|one| one == category);
-        let place = Request::new(&name).place();
-        let fits = match name.as_str() {
-            // They block only when they are asked to.
-            "xread" | "xreadgroup" => place == Place::Shared,
-            // What it does depends on its next word, and its unit test has
-            // those.
-            "client" => place == Place::Refused,
-            // It blocks, and not every Redis says so.
-            "wait" | "waitaof" => place == Place::Leased,
-            // Harmless ones of the group that is about connections.
-            "ping" | "echo" | "command" | "lolwut" => place == Place::Shared,
-            _ if is("@blocking") || is("@transaction") => place == Place::Leased,
-            _ if is("@connection") || is("@pubsub") && name.contains("subscribe") => {
-                place >= Place::Setup
-            }
-            "monitor" | "psync" | "sync" | "replconf" => place == Place::Refused,
-            _ => place == Place::Shared,
+        let expected = match name.as_str() {
+            "xread" | "xreadgroup" => Place::Shared, // BLOCK is checked separately.
+            "wait" | "waitaof" => Place::Leased,
+            "auth" | "select" | "hello" | "client|setname" | "client|setinfo" => Place::Setup,
+            "client" | "client|reply" | "client|caching" | "client|tracking"
+            | "client|no-evict" | "client|no-touch" | "script|debug" | "monitor" | "psync"
+            | "sync" | "replconf" | "shutdown" | "quit" | "reset" | "asking" | "readonly"
+            | "readwrite" => Place::Refused,
+            _ if is("@pubsub") && name.contains("subscribe") => Place::Refused,
+            _ if is("@blocking") || is("@transaction") => Place::Leased,
+            _ => Place::Shared,
         };
-        if !fits {
-            wrong.push((name, place, categories));
-        }
-        seen += 1;
+        // Redis uses a vertical bar in COMMAND output. On the wire each
+        // subcommand is its own bulk string, including in a pipeline.
+        let mut words = name.split('|');
+        let verb = words.next().unwrap();
+        assert_eq!(
+            Request::new(verb).args(words.clone()).place(),
+            expected,
+            "{name}"
+        );
+        assert_eq!(
+            Request::new("PING")
+                .and(verb)
+                .args(words)
+                .and("PING")
+                .place(),
+            expected,
+            "pipeline with {name}"
+        );
+        assert!(names.insert(name), "duplicate COMMAND entry");
     }
-    assert!(seen > 200, "{seen}");
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(top_level > 200, "{top_level}");
+    if names.contains("command|list") {
+        let list = shared
+            .run(Request::new("COMMAND").arg("LIST"), soon())
+            .await
+            .unwrap();
+        let Value::Array(advertised) = list.value() else {
+            panic!("COMMAND LIST did not return names")
+        };
+        assert_eq!(names, advertised.map(text).collect());
+    }
+    println!(
+        "RESP2 COMMAND routing: {top_level} commands, {} subcommands, {} pipeline placements",
+        names.len() - top_level,
+        names.len()
+    );
     drop(shared);
     server.close().unwrap();
 }
@@ -1782,6 +1822,41 @@ async fn terminal_resp2_commands_acknowledge_and_retire_verified_sockets() {
     let successor = factory.connect(soon()).await.unwrap();
     assert_eq!(successor.generation(), 2);
     successor.quit(soon()).await.unwrap();
+    // The factory verifies this fixture's PID and Redis run ID on the
+    // actual socket. No address or client supplied by the environment is used.
+    use redis_transport::{Shutdown, ShutdownOutcome, ShutdownSave};
+    let abort = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .shutdown(Shutdown::Abort, soon())
+        .await
+        .unwrap_err();
+    assert_eq!(abort.sent(), Sent::Answered);
+    assert!(abort.server().is_some());
+    let stop = Shutdown::Stop {
+        save: ShutdownSave::ServerDefault,
+        now: false,
+        force: false,
+    };
+    let outcome = factory
+        .connect(soon())
+        .await
+        .unwrap()
+        .shutdown(stop, soon())
+        .await
+        .unwrap();
+    assert_eq!(outcome, ShutdownOutcome::Unconfirmed);
+    // Only the process supervisor can attest to actual termination.
+    let deadline = soon();
+    tokio::time::timeout_at(deadline, async {
+        while redis.owner.live(deadline).await.is_ok() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(Instant::now() < deadline);
     drop(factory);
     redis.close().unwrap();
 }

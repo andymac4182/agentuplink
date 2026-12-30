@@ -422,8 +422,8 @@ fn websocket_upgrade(tls: &mut (impl Read + std::io::Write)) -> Result<(), Strin
     };
     let key = header("sec-websocket-key").ok_or("no Sec-WebSocket-Key")?;
     let protocol = header("sec-websocket-protocol").ok_or("no Sec-WebSocket-Protocol")?;
-    let digest = ring::digest::digest(
-        &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+    let digest = aws_lc_rs::digest::digest(
+        &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
         format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11").as_bytes(),
     );
     let response = format!(

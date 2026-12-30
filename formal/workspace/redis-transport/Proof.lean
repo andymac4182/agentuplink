@@ -1,5 +1,3 @@
-import Std
-
 namespace RedisReplyAllowance
 
 def declaredItemsFit (bytes count size overhead : Nat) : Prop :=
@@ -351,6 +349,15 @@ end RedisReplyControl
 
 namespace RedisModes
 
+-- The one-byte string "2" has ASCII value 50.
+def helloAccepted : Option (List Nat) → Bool
+  | none => true
+  | some bytes => bytes == [50]
+
+theorem hello_preserves_resp2 (protocol : Option (List Nat)) :
+    helloAccepted protocol = true ↔ protocol = none ∨ protocol = some [50] := by
+  cases protocol <;> simp [helloAccepted]
+
 def oneCommand (commands : Nat) : Bool := commands == 1
 
 theorem asking_target_iff_one (commands : Nat) :
@@ -384,6 +391,33 @@ theorem client_settings_map_to_one_exact_command
       | .noTouch, .on => ("NO-TOUCH", "ON")
       | .noTouch, .off => ("NO-TOUCH", "OFF") := by
   cases setting <;> cases mode <;> rfl
+
+inductive Shutdown where
+  | stop
+  | abort
+
+inductive ShutdownSignal where
+  | closedAfterDispatch
+  | ok
+  | other
+
+inductive ShutdownOutcome where
+  | unconfirmed
+  | aborted
+
+def shutdownOutcome : Shutdown → ShutdownSignal → Option ShutdownOutcome
+  | .stop, .closedAfterDispatch => some .unconfirmed
+  | .abort, .ok => some .aborted
+  | _, _ => none
+
+theorem abort_requires_an_exact_ack (command : Shutdown) (signal : ShutdownSignal) :
+    shutdownOutcome command signal = some .aborted ↔ command = .abort ∧ signal = .ok := by
+  cases command <;> cases signal <;> simp [shutdownOutcome]
+
+theorem shutdown_closure_is_unconfirmed (command : Shutdown) (signal : ShutdownSignal) :
+    shutdownOutcome command signal = some .unconfirmed ↔
+      command = .stop ∧ signal = .closedAfterDispatch := by
+  cases command <;> cases signal <;> simp [shutdownOutcome]
 
 end RedisModes
 

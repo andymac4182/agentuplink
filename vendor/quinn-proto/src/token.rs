@@ -407,13 +407,10 @@ impl fmt::Display for ResetToken {
     }
 }
 
-#[cfg(all(test, any(feature = "aws-lc-rs", feature = "ring")))]
+#[cfg(all(test, feature = "aws-lc-rs"))]
 mod test {
     use super::*;
-    #[cfg(all(feature = "aws-lc-rs", not(feature = "ring")))]
     use aws_lc_rs::hkdf;
-    #[cfg(feature = "ring")]
-    use ring::hkdf;
 
     fn token_round_trip(payload: TokenPayload) -> TokenPayload {
         let rng = &mut rand::rng();

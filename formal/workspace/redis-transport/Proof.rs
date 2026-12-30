@@ -292,44 +292,32 @@ fn pubsub_transition_serializes_acknowledgements_and_rejects_wrong_order() {
         },
         4,
     );
-    let started = started.unwrap();
-    let wrong_order = transition(
-        started.clone(),
+    // Check both acknowledgement orders from the same production Begin.
+    // A real connection consumes that state once. Branch on the reply bytes
+    // instead of deep-cloning its nested vectors for a second transition.
+    let out_of_order: bool = kani::any();
+    let target = if out_of_order { b"two" } else { b"one" };
+    let next = transition(
+        started.unwrap(),
         Event::Acknowledged {
             family: PubSubMode::Patterns,
             action: Action::Subscribe,
-            target: Some(b"two".to_vec()),
+            target: Some(target.to_vec()),
             count: 1,
         },
         4,
     );
-    assert!(wrong_order.is_none());
-    let first = transition(
-        started,
-        Event::Acknowledged {
-            family: PubSubMode::Patterns,
-            action: Action::Subscribe,
-            target: Some(b"one".to_vec()),
-            count: 1,
-        },
-        4,
-    )
-    .unwrap();
-    assert!(matches!(
-        &first,
-        State::Selected {
-            pending: Some(_),
-            ..
-        }
-    ));
-    kani::cover!(wrong_order.is_none());
-    kani::cover!(matches!(
-        &first,
-        State::Selected {
-            pending: Some(_),
-            ..
-        }
-    ));
+    let pending = matches!(
+        &next,
+        Some(State::Selected { active, pending: Some(_) }) if active.counts().patterns == 1
+    );
+    if out_of_order {
+        assert!(next.is_none());
+    } else {
+        assert!(pending);
+    }
+    kani::cover!(out_of_order && next.is_none());
+    kani::cover!(!out_of_order && pending);
 }
 
 #[kani::proof]
@@ -499,6 +487,21 @@ fn reply_mode_transitions_require_ack_or_retire_after_replyless_writes() {
 
 #[path = "../../../crates/redis-transport/src/mode_contract.rs"]
 mod asking_mode_contract;
+
+#[kani::proof]
+fn hello_accepts_only_current_or_explicit_resp2() {
+    let bytes: [u8; 2] = kani::any();
+    let length: usize = kani::any();
+    kani::assume(length <= 3);
+    let protocol = bytes.get(..length);
+    let accepted = asking_mode_contract::hello_keeps_resp2(protocol);
+    assert_eq!(accepted, length == 3 || (length == 1 && bytes[0] == 50));
+    kani::cover!(protocol.is_none() && accepted);
+    kani::cover!(length == 1 && accepted);
+    kani::cover!(length == 1 && bytes[0] == b'3' && !accepted);
+    kani::cover!(length == 0 && !accepted);
+    kani::cover!(length == 2 && !accepted);
+}
 
 use asking_mode_contract::{
     AskingEvent, AskingPhase, ClientMode, ClientSetting, advance_asking, asking_target_is_single,
@@ -1043,4 +1046,45 @@ fn replication_ack_delivery_never_crosses_signed_offset_limit() {
             kani::cover!(true);
         }
     }
+}
+
+#[kani::proof]
+fn shutdown_connection_loss_never_confirms_an_abort() {
+    use asking_mode_contract::{
+        Shutdown, ShutdownOutcome, ShutdownSave, ShutdownSignal, shutdown_outcome,
+    };
+    let abort: bool = kani::any();
+    let command = if abort {
+        Shutdown::Abort
+    } else {
+        let save = match kani::any::<u8>() % 3 {
+            0 => ShutdownSave::ServerDefault,
+            1 => ShutdownSave::Save,
+            _ => ShutdownSave::NoSave,
+        };
+        Shutdown::Stop {
+            save,
+            now: kani::any(),
+            force: kani::any(),
+        }
+    };
+    let signal = match kani::any::<u8>() % 3 {
+        0 => ShutdownSignal::ClosedAfterDispatch,
+        1 => ShutdownSignal::Ok,
+        _ => ShutdownSignal::Other,
+    };
+    let outcome = shutdown_outcome(command, signal);
+    assert_eq!(
+        outcome == Some(ShutdownOutcome::Aborted),
+        abort && signal == ShutdownSignal::Ok
+    );
+    assert_eq!(
+        outcome == Some(ShutdownOutcome::Unconfirmed),
+        !abort && signal == ShutdownSignal::ClosedAfterDispatch
+    );
+    kani::cover!(outcome == Some(ShutdownOutcome::Aborted));
+    kani::cover!(outcome == Some(ShutdownOutcome::Unconfirmed));
+    kani::cover!(abort && signal == ShutdownSignal::ClosedAfterDispatch && outcome.is_none());
+    kani::cover!(!abort && signal == ShutdownSignal::Ok && outcome.is_none());
+    kani::cover!(signal == ShutdownSignal::Other && outcome.is_none());
 }

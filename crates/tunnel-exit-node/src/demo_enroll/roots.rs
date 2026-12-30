@@ -6,8 +6,8 @@
 //! deployment helper.  CSR fingerprints are computed over the complete DER
 //! SubjectPublicKeyInfo, matching the relay's approval path.
 
+use aws_lc_rs::digest::{SHA256, digest};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ring::digest::{SHA256, digest};
 use rustls::pki_types::{CertificateSigningRequestDer, pem::PemObject};
 use x509_parser::{
     certification_request::X509CertificationRequest, parse_x509_certificate, prelude::FromDer,

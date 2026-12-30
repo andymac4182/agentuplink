@@ -1,6 +1,6 @@
 [workspace]
 # Run the patched protocol tests independently of the product feature graph.
-exclude = ["vendor/quinn-proto"]
+exclude = ["vendor/quinn-proto", "vendor/h3"]
 members = [
     "crates/mesh-cache",
     "crates/mesh-cache-distributed",
@@ -177,6 +177,7 @@ zstd = { version = "0.14.6", default-features = false, features = ["no_asm"] }
 
 # Share one cryptographic backend. The TLS listeners explicitly require
 # TLS 1.3. The managed Redis client can also negotiate TLS 1.2.
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }

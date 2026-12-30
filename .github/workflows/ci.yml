@@ -247,6 +247,9 @@ jobs:
           python3 -I -B scripts/test_relay_fleet_transport.py
       - name: Check formatting
         run: cargo +1.100.1 fmt --all -- --check
+      - name: Check crypto providers across all locked workspaces
+        if: runner.os == 'Linux'
+        run: python3 scripts/check-crypto-provider.py
       - name: Check vendored Quinn flow control
         if: runner.os == 'Linux'
         run: >-

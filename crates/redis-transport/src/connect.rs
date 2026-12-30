@@ -283,12 +283,65 @@ impl<S: AsyncRead + AsyncWrite + Unpin, I> Verified<S, I> {
         self.end(End::Reset, deadline).await
     }
 
+    /// Send one [SHUTDOWN](https://redis.io/docs/latest/commands/shutdown/)
+    /// or SHUTDOWN ABORT and retire this connection on every path.
+    ///
+    /// A normal stop has no acknowledgement. Connection loss after dispatch
+    /// gives [`ShutdownOutcome::Unconfirmed`](crate::ShutdownOutcome::Unconfirmed), even if the server did stop.
+    /// Check the server independently before making a recovery decision.
+    /// A complete Redis error stays answered. No command is retried.
+    pub async fn shutdown(
+        mut self,
+        command: crate::Shutdown,
+        deadline: Instant,
+    ) -> Result<crate::ShutdownOutcome, Error> {
+        use crate::mode_contract::{Shutdown, ShutdownSave, ShutdownSignal, shutdown_outcome};
+
+        let mut request = Request::new("SHUTDOWN");
+        match command {
+            Shutdown::Abort => request = request.arg("ABORT"),
+            Shutdown::Stop { save, now, force } => {
+                request = match save {
+                    ShutdownSave::ServerDefault => request,
+                    ShutdownSave::Save => request.arg("SAVE"),
+                    ShutdownSave::NoSave => request.arg("NOSAVE"),
+                };
+                if now {
+                    request = request.arg("NOW");
+                }
+                if force {
+                    request = request.arg("FORCE");
+                }
+            }
+        }
+        let result = self
+            .line
+            .run(request, Place::Refused, deadline, Stage::Reply)
+            .await;
+        let signal = match &result {
+            Ok(reply) if matches!(reply.value(), Value::Status(b"OK")) => ShutdownSignal::Ok,
+            Err(error) if error.sent() == Sent::Unknown && matches!(error.kind(), Kind::Closed) => {
+                ShutdownSignal::ClosedAfterDispatch
+            }
+            _ => ShutdownSignal::Other,
+        };
+        shutdown_outcome(command, signal).ok_or_else(|| {
+            result.err().unwrap_or_else(|| {
+                Error::new(
+                    Kind::Protocol(Violation::Framing),
+                    Stage::Reply,
+                    Sent::Unknown,
+                )
+            })
+        })
+    }
+
     async fn end(mut self, command: End, deadline: Instant) -> Result<(), Error> {
         let (verb, status) = match command {
             End::Quit => ("QUIT", b"OK".as_slice()),
             End::Reset => ("RESET", b"RESET".as_slice()),
         };
-        // Only the two fixed terminal commands bypass the usual place check.
+        // Only the fixed terminal command chosen above bypasses the place check.
         // This method owns the line until it drops, even if canceled.
         let reply = self
             .line

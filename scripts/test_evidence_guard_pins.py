@@ -22,9 +22,15 @@ Exit codes: 0 pass, non-zero on the first failed case.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
+import os
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPTS.parent
@@ -82,7 +88,60 @@ def row(body: str) -> str:
     return f"| M8-01 | [x] Pin stable ACP v1. | verified local | m8c1 worker | {body} | — |"
 
 
+def check_history_batch() -> None:
+    """Keep unknown objects distinct from real commits on a sibling branch."""
+    # Never let an inherited GIT_DIR or hook environment redirect fixture writes.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    with tempfile.TemporaryDirectory() as tmp, patch.object(guard, "REPO_ROOT", tmp), \
+            patch.dict(os.environ, env, clear=True):
+        def git(*args: str) -> str:
+            result = guard.git(*args, stdin="")
+            check(result.returncode == 0, f"history fixture failed: {result.stderr}")
+            return result.stdout.strip()
+
+        git("init", "--bare", "-q")
+        git("config", "user.name", "Fixture")
+        git("config", "user.email", "fixture@example.invalid")
+        tree = git("mktree")
+        parent = git("commit-tree", tree, "-m", "parent")
+        head = git("commit-tree", tree, "-p", parent, "-m", "current")
+        sibling = git("commit-tree", tree, "-p", parent, "-m", "sibling")
+        git("update-ref", "HEAD", head)
+        expected = {
+            parent[:9]: True, head: True, sibling[:12]: False,
+            sibling: False, tree: None, UNRECORDED: None,
+        }
+        with patch.object(guard, "git", wraps=guard.git) as commands:
+            check(guard.commit_ancestry(set(expected)) == expected, "incorrect history verdicts")
+            check(commands.call_count == 2, "expected one resolution and one history pass")
+        git("update-ref", "HEAD", sibling)
+        check(guard.commit_ancestry({head, sibling}) == {head: False, sibling: True},
+              "a new scan reused stale ancestry after HEAD changed")
+
+    def reply(line: str, code: int = 0) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess([], code, stdout=line, stderr="")
+
+    valid = reply(f"{head} commit {UNRECORDED}")
+    for responses in (
+        [reply("", 1)],
+        [reply("")],
+        [reply("bad output"), reply(head)],
+        [reply(f"{head} commit wrong-token"), reply(head)],
+        [valid, reply("", 1)],
+        [valid, reply("")],
+    ):
+        with patch.object(guard, "git", side_effect=responses), contextlib.redirect_stderr(io.StringIO()):
+            try:
+                guard.commit_ancestry({UNRECORDED})
+            except SystemExit as error:
+                check(error.code == 2, "invalid Git responses must be environment errors")
+            else:
+                check(False, "missing or malformed Git output passed the evidence gate")
+
+
 def main() -> int:
+    check_history_batch()
     real_sources = (REPO_ROOT / "docs" / "sources.md").read_text(encoding="utf-8")
     pins = guard.recorded_upstream_pins(real_sources)
 

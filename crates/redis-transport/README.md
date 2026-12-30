@@ -59,7 +59,7 @@ CLIENT NO-TOUCH, and caller-owned SCRIPT DEBUG sessions.
 | RESP2 replies | Status (`+`), error (`-`), signed integer (`:`), bulk (`$`, including null), and array (`*`, including null and nesting). Binary bulk data is retained in place. Pub/Sub frames and MONITOR records use the same bounded scanner. | RESP3 markers, including its push marker (`>`), fail the scanner. Pub/Sub arrays are accepted only by an exclusive verified connection and must match one channel, pattern or shard frame shape. MONITOR accepts only its complete `+OK` startup acknowledgement and subsequent RESP2 status records. There is no RESP3 map, set, attribute, boolean, double, big-number or blob-error reader. |
 | Shared command families | String and key/expiry operations; hashes, lists, sets, sorted sets, bit and geospatial operations; non-blocking stream reads; scripts and one-reply server, ACL, publish, and installed module commands (JSON, Bloom, Search and vector families). | The command is still the server's responsibility. Module availability, authorization and server version determine which verbs succeed. One top-level reply per command is required. |
 | Leased command families | `WATCH`/`MULTI`/`EXEC`, blocking list and sorted-set reads, `XREAD`/`XREADGROUP` with `BLOCK`, plus `WAIT` and `WAITAOF`. Several commands in a request stay ordered on that caller's connection. | A connection returns to the pool only after every reply is read and no transaction remains open. Cancellation or an unsolicited reply discards it. |
-| Connection setup | `AUTH`, `SELECT`, `CLIENT SETNAME`/`SETINFO`, and `HELLO 2` are available before sharing through `Fresh::setup`; `Login` performs its configured authentication and database selection first. | Setup commands are refused after sharing or leasing. `HELLO 3` remains refused. |
+| Connection setup | `AUTH`, `SELECT`, `CLIENT SETNAME`/`SETINFO`, and both `HELLO` and `HELLO 2` are available before sharing through `Fresh::setup`; `Login` performs its configured authentication and database selection first. | Setup commands are refused after sharing or leasing. `HELLO 3` remains refused. |
 | Extra-response or connection modes | `PUBLISH` stays on the shared lane because it returns one count. Separately verified `PubSub` connections support mixed channel, pattern and shard subscriptions. Separately verified `Monitor` and `ReplyControl` connections support Redis MONITOR and `CLIENT REPLY` respectively. `SYNC` and `PSYNC` use the dedicated verified replication reader. `Exclusive` provides typed `CLIENT NO-EVICT` and `CLIENT NO-TOUCH` ON/OFF methods. These APIs are bounded and pull-based or one-shot. | Pub/Sub channel and pattern acknowledgements report their combined subscription count; shard acknowledgements report only shard channels. An empty unsubscribe sends the actual no-argument family command and checks Redis's null-name acknowledgement when that family is empty. In Redis Cluster, every shard channel in one `SSUBSCRIBE` call must hash to the same slot. Server errors such as `CROSSSLOT` are returned without redirect or retry, and the exclusive stream is retired. Pub/Sub, MONITOR, replication and reply-control streams have no internal queue, reconnect or replay; Pub/Sub also has no resubscribe path. MONITOR, Pub/Sub modes, replication commands, CLIENT TRACKING/CACHING, CLIENT NO-EVICT/NO-TOUCH and `CLIENT REPLY` remain refused on generic shared and leased requests. `ReplyControl` accepts `CLIENT REPLY ON` only with exact `+OK`; `OFF` has no reply, and `SKIP` and its immediately following command both have no reply. Replyless outcomes are typed as unconfirmed. A suppressed or skipped command retires its exclusive socket after the write. `Verified::reset` and `Verified::quit` each consume an exclusive socket after one exact acknowledgement. `ASKING`, `READONLY` and `READWRITE` are available only through `Factory::connect_exclusive`: ASKING requires exact `+OK` then one validated command on the same socket and deadline, and the mode changes return their exact replies. CLIENT NO-EVICT and CLIENT NO-TOUCH accept only the typed `ClientMode::On` or `ClientMode::Off`; Redis errors remain answered, and a cancelled or uncertain exchange retires the socket without replay. |
 | Topology and retries | A caller can use one selected Redis endpoint. Each error says whether dispatch was absent, unknown or answered; automatic retry is opt-in for safe reads, with a single same-connection `NOSCRIPT` fallback for prepared scripts. | No cluster/Sentinel discovery or redirect routing. An unknown write outcome is never replayed automatically. |
 
@@ -108,6 +108,29 @@ ordinary exclusive requests are refused so callers must use `eval_debug` for
 exactly one bounded EVAL/EVALSHA or send `SCRIPT DEBUG NO` first. Shared and
 leased requests still refuse SCRIPT DEBUG.
 
+The [Redis HELLO command](https://redis.io/docs/latest/commands/hello/) can
+inspect a fresh RESP2 connection without selecting a protocol. An empty
+argument differs from an omitted argument. Only an omitted protocol or the
+single byte `2` may use this setup path. Both forms are refused on
+shared and leased sockets.
+
+### Terminal commands and routing evidence
+
+A generic shared or leased request refuses `SHUTDOWN`, including in a
+pipeline. Use `Verified::shutdown` with an explicit `Shutdown::Stop` or
+`Shutdown::Abort`. The connection is consumed even on cancellation.
+[Redis closes the socket on shutdown](https://redis.io/docs/latest/commands/shutdown/).
+The client returns `ShutdownOutcome::Unconfirmed` for a close after dispatch.
+Check server state through an independent supervisor. Only an exact `+OK` to
+`ABORT` yields `Aborted`. A complete Redis error remains answered, and a
+timeout before dispatch remains unsent. No outcome triggers a replay.
+
+The owned `every_command_of_this_redis_has_a_place` test reads `COMMAND`
+and checks both individual and pipelined placement for each top-level verb
+and its nested subcommands. On servers advertising `COMMAND LIST` it requires
+the two inventories to match. This checks routing without executing arbitrary
+administrative commands. Separate cases exercise the actual protocol modes.
+
 ## Caller-owned Lua debugging
 
 `SCRIPT DEBUG YES` starts forked debugging: Redis runs the session in a child
@@ -142,19 +165,19 @@ Wire references: the [SCRIPT DEBUG command documentation](https://redis.io/docs/
 
 Official wire references: [CLIENT TRACKING](https://redis.io/docs/latest/commands/client-tracking/), [CLIENT CACHING](https://redis.io/docs/latest/commands/client-caching/), [CLIENT ID](https://redis.io/docs/latest/commands/client-id/), [CLIENT NO-EVICT](https://redis.io/docs/latest/commands/client-no-evict/), [CLIENT NO-TOUCH](https://redis.io/docs/latest/commands/client-no-touch/), and [client-side caching](https://redis.io/docs/latest/develop/reference/client-side-caching/).
 
-The prior maintained supervised trial on Redis 8.10.3 passed 29 cases,
-including mixed-family Pub/Sub, MONITOR, terminal commands, reply modes,
-replication, tracking and Cluster connection modes. The later owned Redis
-8.10.3 run passed 35 cases, adding bounded NO-EVICT/NO-TOUCH and all tracking
-modes. The Lua debugger has synthetic and supervised trial cases.
-See the [formal inventory](../../formal/workspace/redis-transport/README.md).
+The [supervised macOS trial](../../docs/testing.md#maintained-transport-trial-result)
+at `575574744` passed 36 live selections on Redis 8.10.3. A separate run
+passed all 35 cases in the `real` test binary, including the routing
+inventory and terminal shutdown. These selections overlap. The server
+advertised 301 top-level commands and 148 subcommands. The classifier
+checked all 449 routes individually and in pipelines. This count describes
+routing coverage, not 449 executed administrative operations.
 
-The [pinned redis-rs corpus](../../tests/redis-transport-contract/upstream/README.md)
-maps broader command families and exclusions by source assertion. Both
-pinned corpora passed 222 full checks, nine fixture checks, 255 Transport
-crate checks and 78 baseline probes each on Linux aarch64 with Redis 8.10.3
-and its modules. This run covered the replication acknowledgement change.
-See the [RESP2 tracker](../../docs/tasks.md#shared-mesh-and-performance).
+Each [Linux source audit](../../tests/redis-transport-contract/upstream/README.md#maintained-transport-evidence)
+passed all 511 mapped Transport rows. Separate [Lean and Kani checks](../../formal/workspace/redis-transport/README.md)
+covered 59 named theorems and 40 production-linked harnesses with 145
+reached covers. The contracts test the specified bounds and transitions.
+They do not prove server behavior across versions or deployments.
 
 The crate has a Rust 1.95 minimum. Repository qualification uses locked
 dependencies on Rust 1.100.1. Live Redis cases use an opt-in disposable

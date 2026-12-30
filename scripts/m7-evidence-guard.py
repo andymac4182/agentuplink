@@ -213,9 +213,10 @@ def known_gates() -> "set[str]":
     return gates
 
 
-def git(*args: str) -> "subprocess.CompletedProcess[str]":
+def git(*args: str, stdin: "str | None" = None) -> "subprocess.CompletedProcess[str]":
     return subprocess.run(
         ["git", "-C", REPO_ROOT, *args],
+        input=stdin,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -223,22 +224,36 @@ def git(*args: str) -> "subprocess.CompletedProcess[str]":
     )
 
 
-_commit_cache: "dict[str, bool | None]" = {}
-
-
-def commit_ancestry(token: str) -> "bool | None":
-    """Return True if token is a commit ancestor of HEAD, False if it is a real
-    commit but NOT an ancestor, or None if git does not resolve it to a commit."""
-    if token in _commit_cache:
-        return _commit_cache[token]
-    resolved = git("rev-parse", "--verify", "--quiet", f"{token}^{{commit}}")
-    if resolved.returncode != 0 or not resolved.stdout.strip():
-        _commit_cache[token] = None
-        return None
-    is_ancestor = git("merge-base", "--is-ancestor", token, "HEAD")
-    verdict = is_ancestor.returncode == 0
-    _commit_cache[token] = verdict
-    return verdict
+def commit_ancestry(tokens: "set[str]") -> "dict[str, bool | None]":
+    """Resolve short names against all objects, then check reachability once."""
+    if not tokens:
+        return {}
+    # A prefix that only appears unique inside HEAD might also name an
+    # unrelated object. Let Git resolve it before consulting the history.
+    ordered = sorted(tokens)
+    queries = [f"{token}^{{commit}}" for token in ordered]
+    resolved = git(
+        "cat-file", "--buffer", "--batch-check=%(objectname) %(objecttype) %(rest)",
+        stdin="".join(f"{query} {token}\n" for query, token in zip(queries, ordered)),
+    )
+    replies = resolved.stdout.splitlines()
+    if resolved.returncode or len(replies) != len(ordered):
+        die("Git did not resolve the complete set of evidence citations")
+    history = git("rev-list", "HEAD")
+    if history.returncode or not history.stdout.strip():
+        die("Git could not enumerate the ancestors of HEAD")
+    reachable = set(history.stdout.splitlines())
+    verdicts: "dict[str, bool | None]" = {}
+    for token, query, reply in zip(ordered, queries, replies):
+        if reply in (f"{query} missing", f"{query} ambiguous"):
+            verdicts[token] = None
+            continue
+        fields = reply.split()
+        if (len(fields) != 3 or fields[1:] != ["commit", token]
+                or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", fields[0])):
+            die(f"unexpected Git response for citation {token}")
+        verdicts[token] = fields[0] in reachable
+    return verdicts
 
 
 def is_table_row(line: str) -> bool:
@@ -618,13 +633,13 @@ def row_findings(
 
 def scan(gates: "set[str]", pins: "set[str]", verbose: bool) -> "list[str]":
     findings: "list[str]" = []
-    rows_scanned = 0
     gate_citations = 0
     hash_citations = 0
     pin_citations = 0
     tables_seen = 0
     shape_rows = 0
     shape_findings = 0
+    verified = []
     for path in DOCS:
         rel = os.path.relpath(path, REPO_ROOT)
         text = read_text(path)
@@ -653,14 +668,19 @@ def scan(gates: "set[str]", pins: "set[str]", verbose: bool) -> "list[str]":
                 continue
             if not row_is_verified(line, index, exact):
                 continue
-            rows_scanned += 1
-            row, gate_n, hash_n, pin_n = row_findings(
-                rel, lineno, line, gates, pins, commit_ancestry
-            )
-            findings.extend(row)
-            gate_citations += gate_n
-            hash_citations += hash_n
-            pin_citations += pin_n
+            verified.append((rel, lineno, line))
+    rows_scanned = len(verified)
+    ancestry = commit_ancestry({
+        match.group(1) for _, _, line in verified for match in HASH_RE.finditer(line)
+    })
+    for rel, lineno, line in verified:
+        row, gate_n, hash_n, pin_n = row_findings(
+            rel, lineno, line, gates, pins, ancestry.__getitem__
+        )
+        findings.extend(row)
+        gate_citations += gate_n
+        hash_citations += hash_n
+        pin_citations += pin_n
     # A scan that matched nothing is not a pass.  If the tables move, are
     # renamed or lose their separator rows, every rule in this guard silently
     # stops applying while the exit code stays 0 -- the failure mode M5-C11

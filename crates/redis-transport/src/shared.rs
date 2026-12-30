@@ -59,9 +59,10 @@ pub struct SharedConfig {
     /// Batches on their way at once.  With a second one Redis has work while
     /// the answer to the first travels.
     pub batches: usize,
-    /// The same for a Redis so far away that a batch travels much longer than
-    /// it is worked on.  The connection finds that out by itself, see
-    /// [`Distance`].
+    /// Maximum in-flight batches on a high-latency connection. The driver
+    /// increases the limit when batches are waiting and recent reply times
+    /// stay near their measured minimum. It reduces the limit as delays grow,
+    /// down to [`batches`](Self::batches).
     pub far_batches: usize,
     /// Most commands in a batch of more than one request.
     pub batch_commands: usize,
