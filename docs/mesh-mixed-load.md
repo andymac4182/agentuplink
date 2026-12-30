@@ -1,22 +1,17 @@
 # Small RPCs beside bulk relay traffic
 
-This report covers [#344 and #361](github-issue-acceptance.md#peer-transport):
-isolating short RPCs from bulk transfers, and measuring small-RPC p99 beside
-sustained and stalled bulk work.
+**The five-slot partition missed 27 performance checks.** Eight misses
+concerned RPC p99 latency and 19 concerned useful bulk throughput. The
+[RPC isolation and mixed-load trials](github-issue-acceptance.md#peer-transport)
+verified the response bytes and observed concurrent RPC and bulk work in
+every mixed holdout run. These local results leave performance acceptance open.
 
-**Result: diagnostic local evidence only.** The holdout rows are valid and
-byte-verified, and all mixed rows overlap RPC and bulk operations. The frozen
-policy still records 27 failed checks: 8 RPC p99 and 19 useful-throughput
-checks. This does not pass the performance acceptance for either issue.
+## Experiment design
 
-## Run shape and provenance
-
-The local loopback comparison has two transports, seven profiles, four
-counterbalanced repeats, and two runtime variants. That is 56 baseline/candidate
-pairs and 112 rows in each campaign. Baseline runs use `isolation=0`; candidate
-runs use `isolation=1`. Both variants use the same binary revision and binary
-digest, so this measures the opt-in runtime setting rather than two code
-revisions.
+The comparison uses two transports, seven profiles, four counterbalanced
+repeats and two runtime settings. Each campaign includes 56 pairs, or 112
+measurements. The same binary ran with `isolation=0` for the baseline and
+`isolation=1` for the candidate. Both campaigns predate FIFO handoff.
 
 | Setting | Value |
 | --- | --- |
@@ -24,7 +19,7 @@ revisions.
 | Binary SHA-256, both variants | `1324b317338761724a0dacaf9ab47f72c03b952b7eff52026f061eaa6bae4d29` |
 | Transport and link | HTTP/2 and HTTP/3 over local loopback |
 | Per-run window | 1.5 s warmup, 14 s measurement |
-| Connection and streams | one connection, five streams; two RPC slots and three bulk slots |
+| Connection and streams | one connection, five streams with two RPC slots and three bulk slots |
 | RPC load | concurrency 2, 256-byte request, 1,024-byte reply |
 | Bulk load | two workers, four 128 KiB segments |
 | Stalled-reader load | 125 ms pause on download profiles |
