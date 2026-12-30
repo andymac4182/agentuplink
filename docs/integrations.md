@@ -339,8 +339,11 @@ facade. Three wire-level facts from the first run against the real server:
 is `Transfer-Encoding: chunked` (M5-C22), and a stock client's `accept` is
 dropped at the ingress for this profile (M5-C26).
 
-- **Sessions** are keyed by the relay's opaque principal binding, so each
-  authenticated principal has its own input lease and capture identities.
+- **Sessions** are keyed by the relay's opaque principal binding. The
+  export keeps up to 64 principals. To admit another, it evicts the
+  unleased, inactive session whose last exchange finished earliest.
+  If all slots are in use or leased, the request gets `session_capacity`.
+  A returning evicted principal receives a fresh session ID.
 - **A request with no principal binding is refused**
   (`principal_binding_missing`, not retryable). It is never given a shared
   session.
@@ -355,7 +358,14 @@ dropped at the ingress for this profile (M5-C26).
   Both are answered from device state before the schema sees the body, and
   never reach the backend. An input operation never takes the lease itself:
   without it, input is refused with `lease_not_held`. The lease belongs to the
-  principal binding's session, and there is no idle expiry (M5-C29).
+  principal binding's session. The export checks for expiry before
+  admitting each request, including one from the current holder. After
+  five idle minutes it releases the grant through the device registry.
+  Until the last exchange finishes, the clock does not run. An input
+  cancelled in progress or reported as `unknown` may still affect the
+  target. The holder must reconcile the outcome and explicitly release
+  that lease (M5-C29). Reacquiring the same lease does not clear this
+  requirement. An idle expiry never retries input.
 - **The display scale** comes from a declared point space (`point_width`,
   `point_height`; M5-C19 option (b), applied by default pending owner
   confirmation). Each capture's ratio is derived from its own PNG, and a

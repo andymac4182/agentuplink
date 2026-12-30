@@ -56,3 +56,34 @@ theorem shutdown_is_terminal (n : Option Nat) (event : Event) :
   cases event <;> rfl
 
 end Supervisor
+
+namespace SessionRetention
+
+inductive Decision where
+  | keep
+  | releaseLease
+  | evictable (idleNs : Nat)
+
+def decideRetention (idle : Option Nat) (held ambiguous : Bool) : Decision :=
+  match idle with
+  | none => .keep
+  | some ns =>
+    if !held then .evictable ns
+    else if !ambiguous ∧ 300000000000 ≤ ns then .releaseLease
+    else .keep
+
+theorem active_is_protected (held ambiguous : Bool) :
+    decideRetention none held ambiguous = .keep := rfl
+
+theorem eviction_preserves_idle_time (idle : Option Nat) (held ambiguous : Bool) (elapsed : Nat) :
+    decideRetention idle held ambiguous = .evictable elapsed ↔
+      held = false ∧ idle = some elapsed := by
+  cases idle <;> cases held <;> cases ambiguous <;> simp [decideRetention]
+  split <;> simp
+
+theorem release_requires_completed_idle (idle : Option Nat) (held ambiguous : Bool) :
+    decideRetention idle held ambiguous = .releaseLease ↔
+      held = true ∧ ambiguous = false ∧ ∃ ns, idle = some ns ∧ 300000000000 ≤ ns := by
+  cases idle <;> cases held <;> cases ambiguous <;> simp [decideRetention]
+
+end SessionRetention

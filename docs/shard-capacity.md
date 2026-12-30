@@ -42,6 +42,30 @@ All 1,080 idle samples (30 seconds at 4 Hz per relay per cycle) showed
 The throughput requirement applies to the measured windows. Cold wake
 latency remains significant. This run covers direct owner traffic only.
 
+## Repeated wake regression
+
+Run the HTTP load test workflow with `suite=wake-fleet` to exercise a
+standalone relay on Linux loopback. A successful wake starts the new
+carrier's rotation interval. The regression test reproduced an expired
+deadline before the fix. The fleet logs retain scheduled-to-completion
+latency and separately report scheduling delay and dispatch-to-response
+duration. Their percentiles cannot be added.
+
+The [first run](https://github.com/andymac4182/agentuplink/actions/runs/52741077990)
+already included the rotation fix. Contiguous targeting concentrated work
+on one exit process at a time. Primer p99 scheduling delay reached 8.86 s.
+Two steady seconds missed 1,000 verified calls/s, reaching 833 at worst.
+
+The [interleaved run](https://github.com/andymac4182/agentuplink/actions/runs/52745375355)
+distributed the same offers across eight exit processes. It held 20,000
+exits, primed at 800 calls/s, then offered 1,250 calls/s with 384 callers
+for 70 seconds per cycle, trimming five seconds at each end. All 322,500
+calls verified. Cold p99 was 62.543, 61.555 and 45.376 ms. The minimum
+verified rates were 1,245, 1,245 and 1,247 calls/s. All three parked
+checks held one socket per exit and peak parked RSS was 442.3 MiB.
+This measures the combined configuration on a single runner. It does
+not isolate the rotation fix or certify the three-host AWS workload.
+
 ## December 29, 2026 AWS control and first full trial
 
 Attested release `8a1dcbc88d0a` ran on three `c7g.2xlarge` relay hosts in
