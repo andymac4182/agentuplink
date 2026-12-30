@@ -16,6 +16,8 @@ TOOLS="${ROOT}/scripts/m5-cua-demo.py"
 NONCE="$(openssl rand -hex 6)"
 HEAD="$(git -C "${ROOT}" rev-parse HEAD)"
 [ -z "$(git -C "${ROOT}" status --porcelain)" ] || { echo "refusing dirty source" >&2; exit 2; }
+# shellcheck source=scripts/m5-cua-recovery.sh
+source "${ROOT}/scripts/m5-cua-recovery.sh"
 VM="${CUA_VM:?name of the explicitly approved running synthetic Tart VM}"
 EXPECTED_GUEST_IP="${CUA_GUEST_IP:?approved Tart NAT address}"
 GD="${CUA_GUEST_WORKSPACE:?new guest-only workspace under /home/cua}"
@@ -59,15 +61,15 @@ for bin in tunnel-exit-node tunnel-deadman; do
 done
 
 mkdir -p "${OUT}"
-echo "nonce=${NONCE} head=${HEAD} m5-cua-demo start $(date +%Y-%m-%dT%H:%M:%S%z) vm=${VM} namespace=${NAMESPACE}" | tee "${OUT}/run.txt" >&2
+echo "nonce=${NONCE} head=${HEAD} m5-cua-demo start $(date +%Y-%m-%dT%H:%M:%S%z) vm=${VM} namespace=${NAMESPACE} m5_c23_recovery=${M5_C23_RECOVERY}" | tee "${OUT}/run.txt" >&2
 
 CLEANUP=()
 stop_host_jobs() {
-  local pid remaining attempt
+  local pid remaining
   # Catch a signal between starting a child and registering its normal cleanup.
   # These jobs belong to this script, never another terminal or host service.
   for pid in $(jobs -pr); do kill -TERM "${pid}" 2>/dev/null || true; done
-  for attempt in $(seq 1 20); do
+  for _ in $(seq 1 20); do
     remaining="$(jobs -pr)"
     [ -n "${remaining}" ] || break
     sleep 0.1
@@ -202,7 +204,7 @@ owners="$(lsof -nP -iTCP:16398 -sTCP:LISTEN -t | sort -u)"
 [ "${owners}" = "${REDIS_PID}" ] || die "Redis port ownership mismatch"
 
 # ---- synthetic PKI and identity issuer (host, in WORK/secrets) -------------
-S="${WORK}/secrets"; mkdir -m 700 -p "${S}"
+S="${WORK}/secrets"; mkdir -m 700 "${S}"
 openssl req -x509 -newkey ML-DSA-65 -nodes -days 1 -subj "/CN=m5-cua-demo synthetic direct server CA" \
   -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
   -keyout "${S}/server-ca-key.pem" -out "${S}/server-ca.pem" 2>/dev/null
@@ -310,6 +312,7 @@ text = open(sys.argv[1]).read()
 text = re.sub(r'(?m)^relay_url = .*$', 'relay_url = "wss://${RELAY_HOST}:${GUEST_PORT}/v1/tunnel/control"', text)
 start = text.index("[exports.")
 end = text.index("\n\n", start)
+backend_args = ', "native", "--m5-c23-test-nonce", "${NONCE}"' if "${M5_C23_RECOVERY}" == "1" else ""
 export = '''[exports."${SERVICE}"]
 type = "http-forward"
 
@@ -321,14 +324,14 @@ operations = ["describe", "capture", "screen_info", "cursor_position", "click", 
 
 [exports."${SERVICE}".cua.backend]
 command = "${GD}/cua-backend-supervised.sh"
-args = ["${GD}/workspace/backend.address"]
+args = ["${GD}/workspace/backend.address"''' + backend_args + ''']
 workspace = "${GD}/workspace"
 address_file = "${GD}/workspace/backend.address"
 env = { PATH = "/usr/local/bin:/usr/bin:/bin", HOME = "/home/cua" }
 startup_seconds = 90'''
 sys.stdout.write(text[:start] + export + text[end:])
 EOF
-gexec sudo -u cua ${GD}/tunnel-exit-node credentials create --config "${GD}/client.toml" --csr-out device.csr >&2
+gexec sudo -u cua "${GD}/tunnel-exit-node" credentials create --config "${GD}/client.toml" --csr-out device.csr >&2
 gexec sudo -u cua cat "${GD}/device.csr" >"${S}/device.csr"
 
 # ---- the issuer's step (host): sign the device CSR ---------------------------
@@ -336,7 +339,7 @@ printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=c
 openssl x509 -req -in "${S}/device.csr" -CA "${S}/device-ca.pem" -CAkey "${S}/device-ca-key.pem" \
   -CAcreateserial -days 1 -extfile "${S}/device-ext.cnf" -out "${S}/device-cert.pem" 2>/dev/null
 gexec_in sudo -u cua tee "${GD}/device-cert.pem" >/dev/null <"${S}/device-cert.pem"
-gexec sudo -u cua ${GD}/tunnel-exit-node credentials import --config "${GD}/client.toml" \
+gexec sudo -u cua "${GD}/tunnel-exit-node" credentials import --config "${GD}/client.toml" \
   --certificate device-cert.pem --server-ca "${GD}/server-ca.pem" >&2
 
 # ---- the operator's steps (host): provision and serve --------------------------
@@ -408,6 +411,9 @@ wait "${CONSUMER_PID}"
 consumer_exit=$?
 CONSUMER_PID=""
 set -e
+if [ "${M5_C23_RECOVERY}" = 1 ]; then
+  run_m5_c23_recovery "${GD}/workspace/backend.address"
+fi
 gexec sudo -u cua cat "${GD}/workspace/backend.address" >"${OUT}/backend.address"
 sleep 1
 gexec cat /tmp/cua-fixture/state.json >"${S}/state-after.json"
@@ -415,9 +421,9 @@ gexec sudo -u cua cat "${GD}/connect.log" | grep -v '^\s*$' >"${OUT}/connect.log
 grep -v 'token\|Bearer' "${WORK}/relay.log" >"${OUT}/relay.log" || true
 
 # ---- the verdict, from the application's own state file --------------------------
-python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${WORK}/fixture-state-before.json" "${S}/state-after.json" <<'EOF'
+python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${WORK}/fixture-state-before.json" "${S}/state-after.json" "${C23_VERDICT_PATH:-}" <<'EOF'
 import json, sys
-out, text, consumer_exit = sys.argv[1], sys.argv[2], int(sys.argv[3])
+out, text, consumer_exit, c23_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[6]
 before = json.load(open(sys.argv[4]))
 after = json.load(open(sys.argv[5]))
 consumer = json.load(open(f"{out}/consumer.json"))
@@ -436,6 +442,11 @@ verdict["ok"] = (consumer_exit == 0 and verdict["clicks_after"] == verdict["clic
                  and verdict["stale_click"] == "capture_superseded"
                  and consumer.get("post_release_click") == "lease_not_held"
                  and consumer.get("lease") == "answered_locally" and consumer.get("release") == "answered_locally")
+if c23_path:
+    with open(c23_path) as recovery_file:
+        c23 = json.load(recovery_file)
+    verdict["m5_c23_recovery"] = c23
+    verdict["ok"] = verdict["ok"] and c23.get("ok") is True
 json.dump(verdict, open(f"{out}/verdict.json", "w"), indent=2, sort_keys=True)
 # Typed text is never kept, even synthetic: replace it with its length and
 # digest once the verdict has compared it.

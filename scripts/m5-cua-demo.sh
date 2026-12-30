@@ -31,11 +31,14 @@
 # listener and exit-node certificate roots use ML-DSA-65. The host consumer and
 # Redis TLS fixtures use separate classical RSA certificates for curl/Python.
 set -euo pipefail
+umask 077
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TART="${TART:-tart}"
 VM_SCRIPT="${ROOT}/scripts/m5-cua-vm.sh"
 TOOLS="${ROOT}/scripts/m5-cua-demo.py"
+# shellcheck source=scripts/m5-cua-recovery.sh
+source "${ROOT}/scripts/m5-cua-recovery.sh"
 NONCE="$(openssl rand -hex 6)"
 HEAD="$(git -C "${ROOT}" rev-parse --short HEAD)$(git -C "${ROOT}" diff --quiet || echo +dirty)"
 VM="cua-demo-${NONCE}"
@@ -80,6 +83,10 @@ echo "nonce=${NONCE} head=${HEAD} m5-cua-demo start $(date +%Y-%m-%dT%H:%M:%S%z)
 CLEANUP=()
 on_exit() {
   local i
+  if [ -n "${CONSUMER_PID:-}" ]; then
+    kill "${CONSUMER_PID}" 2>/dev/null || true
+    wait "${CONSUMER_PID}" 2>/dev/null || true
+  fi
   for ((i = ${#CLEANUP[@]} - 1; i >= 0; i--)); do ( eval "${CLEANUP[i]}" ) || true; done
 }
 trap on_exit EXIT
@@ -109,7 +116,7 @@ gexec sudo bash /opt/cua-fixture/guest-manifest.sh >"${OUT}/manifest.json"
 gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-before.json"
 
 # ---- synthetic PKI and identity issuer (host, in WORK/secrets) -------------
-S="${WORK}/secrets"; mkdir -m 700 -p "${S}"
+S="${WORK}/secrets"; mkdir -m 700 "${S}"
 openssl req -x509 -newkey ML-DSA-65 -nodes -days 1 -subj "/CN=m5-cua-demo synthetic direct server CA" \
   -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
   -keyout "${S}/server-ca-key.pem" -out "${S}/server-ca.pem" 2>/dev/null
@@ -207,6 +214,7 @@ text = open(sys.argv[1]).read()
 text = re.sub(r'(?m)^relay_url = .*$', 'relay_url = "wss://${RELAY_HOST}:${GUEST_PORT}/v1/tunnel/control"', text)
 start = text.index("[exports.")
 end = text.index("\n\n", start)
+backend_args = ', "native", "--m5-c23-test-nonce", "${NONCE}"' if "${M5_C23_RECOVERY}" == "1" else ""
 export = '''[exports."${SERVICE}"]
 type = "http-forward"
 
@@ -218,7 +226,7 @@ operations = ["describe", "capture", "screen_info", "cursor_position", "click", 
 
 [exports."${SERVICE}".cua.backend]
 command = "/opt/cua-fixture/cua-backend-supervised.sh"
-args = ["/home/cua/cua-export/backend.address"]
+args = ["/home/cua/cua-export/backend.address"''' + backend_args + ''']
 workspace = "/home/cua/cua-export"
 address_file = "/home/cua/cua-export/backend.address"
 env = { PATH = "/usr/local/bin:/usr/bin:/bin", HOME = "/home/cua" }
@@ -271,8 +279,7 @@ case "${owner}" in 'users:(("sshd" '|'users:(("sshd-session" ') ;; *) false;; es
 log "guest 127.0.0.1:${GUEST_PORT} forwards to the relay's device listener over SSH"
 
 # ---- connect the device (guest), opted in to Lane B ----------------------------
-gexec sudo -u cua env AGENT_TUNNEL_CUA_LANE_B=1 TUNNEL_DEADMAN_BIN=/opt/agentuplink/bin/tunnel-deadman \
-  setsid bash -c "/opt/agentuplink/bin/tunnel-exit-node connect --config ${GD}/client.toml --json >${GD}/connect.log 2>&1 </dev/null &"
+gexec sudo -u cua bash -c "setsid bash -c 'echo \$\$ >${GD}/client.pid.tmp; mv ${GD}/client.pid.tmp ${GD}/client.pid; exec env AGENT_TUNNEL_CUA_LANE_B=1 TUNNEL_DEADMAN_BIN=/opt/agentuplink/bin/tunnel-deadman /opt/agentuplink/bin/tunnel-exit-node connect --config ${GD}/client.toml --json' >${GD}/connect.log 2>&1 </dev/null &"
 CLEANUP+=("${TART} exec ${VM} sudo pkill -u cua -f 'tunnel-exit-node connect' 2>/dev/null")
 for _ in $(seq 1 100); do
   gexec sudo -u cua grep -q '"ready"' "${GD}/connect.log" 2>/dev/null && break
@@ -290,6 +297,9 @@ python3 "${TOOLS}" consumer --consumer-port "${CONSUMER_PORT}" --device "${DEVIC
   --ca "${S}/consumer-ca.pem" --token-file "${S}/token" --state "${S}/state.json" --out "${OUT}" --text "${DEMO_TEXT}"
 consumer_exit=$?
 set -e
+if [ "${M5_C23_RECOVERY}" = 1 ]; then
+  run_m5_c23_recovery /home/cua/cua-export/backend.address
+fi
 sleep 1
 gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-after.json"
 gexec sudo -u cua cat "${GD}/connect.log" | grep -v '^\s*$' >"${OUT}/connect.log" || true
@@ -336,7 +346,7 @@ print(json.dumps({"button1_down": bool(mask & X.Button1Mask), "shift_mask": bool
 fi
 
 # ---- the verdict, from the application's own state file --------------------------
-python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" <<'EOF'
+python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" <<'EOF'
 import json, sys
 out, text, consumer_exit = sys.argv[1], sys.argv[2], int(sys.argv[3])
 before = json.load(open(f"{out}/fixture-state-before.json"))
@@ -355,6 +365,12 @@ verdict["ok"] = (consumer_exit == 0 and verdict["clicks_after"] == verdict["clic
                  and verdict["text_matches"] and verdict["markers_match_fixture"]
                  and verdict["unleased_click"] == "lease_not_held"
                  and verdict["stale_click"] == "capture_superseded")
+c23_path = sys.argv[4]
+if c23_path:
+    with open(c23_path) as recovery_file:
+        c23 = json.load(recovery_file)
+    verdict["m5_c23_recovery"] = c23
+    verdict["ok"] = verdict["ok"] and c23.get("ok") is True
 json.dump(verdict, open(f"{out}/verdict.json", "w"), indent=2, sort_keys=True)
 # Typed text is never kept, even synthetic: replace it with its length and
 # digest once the verdict has compared it.

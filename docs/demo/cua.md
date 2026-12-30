@@ -139,6 +139,23 @@ against the lockfile checksum. The clone downloads `rustup` and Rust
 2.41) was tried first. It is not recommended: its I/O through bind mounts
 stalled, and its glibc is newer than the guest's 2.39.
 
+### Exercise backend replacement in the guest
+
+Set `M5_C23_RECOVERY=1` on the demo command above to add the recovery
+check. The default stays off. The same switch works with the separate
+[reuse runner](../../scripts/m5-cua-demo-reuse.sh) under its existing
+approval and isolation requirements. Use a new evidence directory per run.
+
+The consumer acquires a lease and captures the fixture through the relay.
+A file scoped to this run asks the guest wrapper to stop its own child.
+The check requires a matching exit record, a new backend generation on
+a different loopback port, a closed old listener and an unchanged device
+process. It checks that the old lease and capture no longer work, acquires
+a fresh lease, and verifies the fixture markers again. The stale input
+request must be refused before dispatch. A missing or failed recovery
+verdict fails the demo. Inspect `m5-c23/verdict.json` alongside the ordinary
+fixture verdict. This covers one backend replacement on a live session.
+
 ## What the script does
 
 1. **Clones and boots** `cua-demo-<nonce>` from `cua-golden`, and waits until a
