@@ -516,6 +516,13 @@ def direct_measurement_observations(issue: str, side: str, source: dict, expecte
             pair[script] = canonical(native_profile)
             native_profile["environment"].pop("fixture_key_prefix")
             native_profile["redis_script"] = script
+        elif case == "mesh-bench-call":
+            # The RPC-only runner incorporates the repeat into its match ID.
+            # Budget repeated observations of an identical workload together.
+            # Pairing still checks the original match ID on each repeat.
+            mode = required_text(native_profile["environment"].get("mode"), f"{label}.environment.mode")
+            fingerprint = sha256(canonical(native_profile).encode("utf-8"))
+            case_key = f"{issue}/{case}/{mode}/profile={fingerprint}"
         validate_environment_machine(record, profile, label)
         values, _ = operation_metrics(record, measurement, label)
         observations.append({
