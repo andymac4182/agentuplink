@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
-use crate::contract::wire::{LinkCapabilities, ManagedEndpoint};
-use chrono::{DateTime, Utc};
+use crate::contract::{
+    time::iso,
+    wire::{LinkCapabilities, ManagedEndpoint},
+};
+use chrono::{DateTime, Duration, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 
 use super::{ATTEMPTS, Batch, Loaded, Records, StoreError, digest, encode};
@@ -11,6 +14,10 @@ use super::{ATTEMPTS, Batch, Loaded, Records, StoreError, digest, encode};
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Account {
     pub environments: BTreeMap<String, Environment>,
+    // The wire timestamp has millisecond precision. Keep its watermark after
+    // unlink so a same-tick relink cannot be mistaken for the removed link.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_through: Option<DateTime<Utc>>,
 }
 
 /// One active link.  An unlinked environment has no record.
@@ -84,6 +91,15 @@ pub struct LinkChange<'a> {
     pub machine: Option<String>,
     pub credential: Credential,
     pub now: DateTime<Utc>,
+    pub mode: LinkMode,
+}
+
+/// An ordinary link may create or replace a link. A renewal may update only
+/// the link generation whose timestamp the caller observed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum LinkMode {
+    Ordinary,
+    Renew { linked_at: DateTime<Utc> },
 }
 
 #[derive(Clone, Debug)]
@@ -95,6 +111,16 @@ pub enum LinkOutcome {
     },
     /// The account already links this id under another key.
     OtherKey,
+    /// A conditional renewal no longer names the active link generation.
+    LinkRemoved,
+}
+
+#[derive(Clone, Debug)]
+pub enum UnlinkOutcome {
+    Unlinked(Environment),
+    NotLinked,
+    /// The requested timestamp is absent or names an older link generation.
+    Stale,
 }
 
 impl Records {
@@ -183,6 +209,17 @@ impl Records {
             {
                 return Ok(LinkOutcome::OtherKey);
             }
+            if let LinkMode::Renew { linked_at } = change.mode
+                && !(existing
+                    .as_ref()
+                    .is_some_and(|existing| existing.linked_at == linked_at)
+                    && owner
+                        .value
+                        .as_ref()
+                        .is_some_and(|owner| owner.user_id == change.user_id))
+            {
+                return Ok(LinkOutcome::LinkRemoved);
+            }
             let mut batch = Batch::default();
             batch.unchanged_raw(&owner_key, owner.raw);
             batch.unchanged_raw(&account_key, loaded.raw);
@@ -206,6 +243,7 @@ impl Records {
                     && let Some(lost) = other.environments.remove(change.identity.environment_id)
                 {
                     hold_webhooks |= lost.hold_webhooks;
+                    other.linked_through = other.linked_through.max(Some(lost.linked_at));
                     self.forget_endpoint(&mut batch, lost.endpoint_key.as_deref());
                     batch.set_owned(&other_key, encode(&other)?);
                 }
@@ -224,6 +262,27 @@ impl Records {
                 })?;
                 batch.set_owned(&self.endpoint_key(endpoint_key), owner);
             }
+            let linked_at = match existing {
+                Some(link) => link.linked_at,
+                None => {
+                    let previous = account
+                        .environments
+                        .values()
+                        .map(|link| link.linked_at)
+                        .chain(account.linked_through)
+                        .max();
+                    match previous {
+                        Some(previous) => change.now.max(
+                            previous
+                                .trunc_subsecs(3)
+                                .checked_add_signed(Duration::milliseconds(1))
+                                .ok_or(StoreError::Corrupt("link timestamp"))?,
+                        ),
+                        None => change.now,
+                    }
+                }
+            };
+            account.linked_through = account.linked_through.max(Some(linked_at));
             let environment = Environment {
                 public_key: change.identity.public_key.to_owned(),
                 label: change.label.to_owned(),
@@ -231,7 +290,7 @@ impl Records {
                 notifications: change.capabilities.notifications_enabled,
                 live_activities: change.capabilities.live_activities_enabled,
                 hold_webhooks,
-                linked_at: existing.map_or(change.now, |existing| existing.linked_at),
+                linked_at,
                 updated_at: change.now,
                 endpoint_key: change.endpoint_key.map(str::to_owned),
                 machine: change.machine.clone(),
@@ -268,20 +327,29 @@ impl Records {
         }
     }
 
-    /// Remove a link and its credential.  `None` when there was
-    /// no link.
+    /// Remove a link and its credential. A conditional removal is `Stale`
+    /// when its timestamp no longer names the active generation.
     pub async fn unlink(
         &self,
         user_id: &str,
         environment_id: &str,
-    ) -> Result<Option<Environment>, StoreError> {
+        linked_at: Option<&str>,
+    ) -> Result<UnlinkOutcome, StoreError> {
         let account_key = self.account_key(user_id);
         for _ in 0..ATTEMPTS {
             let loaded = self.load_account(user_id).await?;
             let mut account = loaded.value.unwrap_or_default();
             let Some(link) = account.environments.remove(environment_id) else {
-                return Ok(None);
+                return Ok(if linked_at.is_some() {
+                    UnlinkOutcome::Stale
+                } else {
+                    UnlinkOutcome::NotLinked
+                });
             };
+            if linked_at.is_some_and(|expected| iso(link.linked_at) != expected) {
+                return Ok(UnlinkOutcome::Stale);
+            }
+            account.linked_through = account.linked_through.max(Some(link.linked_at));
             let identity = EnvironmentIdentity {
                 environment_id,
                 public_key: &link.public_key,
@@ -300,7 +368,7 @@ impl Records {
             }
             self.forget_endpoint(&mut batch, link.endpoint_key.as_deref());
             if self.commit(batch).await? {
-                return Ok(Some(link));
+                return Ok(UnlinkOutcome::Unlinked(link));
             }
         }
         Err(StoreError::Contended)
@@ -309,7 +377,7 @@ impl Records {
     /// Delete every link and phone of an account.
     pub async fn forget_account(&self, user_id: &str) -> Result<(), StoreError> {
         for environment in self.account(user_id).await?.environments.keys() {
-            self.unlink(user_id, environment).await?;
+            self.unlink(user_id, environment, None).await?;
         }
         for device in self.devices(user_id).await? {
             self.unregister_device(user_id, &device.device_id).await?;

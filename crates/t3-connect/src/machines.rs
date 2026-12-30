@@ -25,7 +25,7 @@ use tunnel_public::{
 use crate::{
     api::{Client, Failure, bearer, finish_machines},
     app::App,
-    contract::{activity::is_working, claims::SCOPE_CONNECT, error::ApiError},
+    contract::{activity::is_working, claims::SCOPE_CONNECT, error::ApiError, time::iso},
     link,
     records::{EnvironmentIdentity, EnvironmentOwner},
 };
@@ -322,7 +322,8 @@ async fn ended(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, Fai
         };
         // Someone may have linked another host under this id since.
         if runs_on(&app, identity).await == Some(said.machine) {
-            link::unlink(&app, &said.account, &said.environment).await?;
+            let linked_at = iso(environment.linked_at);
+            link::unlink(&app, &said.account, &said.environment, Some(&linked_at)).await?;
         }
     }
     Ok(StatusCode::NO_CONTENT.into_response())

@@ -121,10 +121,15 @@ pub struct LinkCapabilities {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct LinkRequest {
     pub proof: Text,
     #[serde(flatten)]
     pub capabilities: LinkCapabilities,
+    /// A host restart may renew its existing link, but cannot create a link
+    /// that a user removed. Absent and null retain ordinary linking behavior.
+    #[serde(default)]
+    pub renew_only: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -575,7 +580,12 @@ mod tests {
     fn a_descriptor_keeps_fields_this_server_does_not_know() {
         let raw = json!({
             "environmentId": "e", "label": "Laptop", "platform": {"os": "linux", "arch": "x64"},
-            "serverVersion": "1", "capabilities": {"somethingNew": true}, "later": 3
+            "serverVersion": "1", "capabilities": {
+                "connectSessionRenewal": true,
+                "gitHubIssueSummaries": true,
+                "guestShareList": true,
+                "somethingNew": true
+            }, "later": 3
         });
         let descriptor: Descriptor = serde_json::from_value(raw.clone()).unwrap();
         assert_eq!(descriptor.raw, raw);
@@ -583,6 +593,37 @@ mod tests {
         let mut missing = raw;
         missing.as_object_mut().unwrap().remove("capabilities");
         assert!(serde_json::from_value::<Descriptor>(missing).is_err());
+    }
+
+    #[test]
+    fn a_link_request_keeps_ordinary_linking_as_the_default() {
+        let capabilities = json!({
+            "proof": "p",
+            "notificationsEnabled": false,
+            "liveActivitiesEnabled": false,
+            "managedTunnelsEnabled": false
+        });
+        let ordinary: LinkRequest = serde_json::from_value(capabilities.clone()).unwrap();
+        assert_eq!(ordinary.renew_only, None);
+        let nullable: LinkRequest = serde_json::from_value(json!({
+            "proof": "p",
+            "notificationsEnabled": false,
+            "liveActivitiesEnabled": false,
+            "managedTunnelsEnabled": false,
+            "renewOnly": null
+        }))
+        .unwrap();
+        assert_eq!(nullable.renew_only, None);
+
+        let renewal: LinkRequest = serde_json::from_value(json!({
+            "proof": "p",
+            "notificationsEnabled": false,
+            "liveActivitiesEnabled": false,
+            "managedTunnelsEnabled": false,
+            "renewOnly": true
+        }))
+        .unwrap();
+        assert_eq!(renewal.renew_only, Some(true));
     }
 
     #[test]

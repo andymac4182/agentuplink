@@ -9,8 +9,8 @@ use std::ops::Deref;
 use tunnel_public::store::{ATTEMPTS, Batch, Loaded, Store, StoreError, digest, encode};
 
 pub use account::{
-    Account, Credential, Environment, EnvironmentIdentity, EnvironmentOwner, LinkChange,
-    LinkOutcome, TunnelOwner,
+    Account, Credential, Environment, EnvironmentIdentity, EnvironmentOwner, LinkChange, LinkMode,
+    LinkOutcome, TunnelOwner, UnlinkOutcome,
 };
 pub use activity::Device;
 pub use host_request::{CreateOutcome, HostRequest, NewHostRequest, TransitionOutcome};

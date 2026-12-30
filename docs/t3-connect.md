@@ -218,8 +218,15 @@ first.
 
 - **Link.** A signed-in client gets a challenge, a JWT of five minutes that
   names the account and the capabilities it asked for. The host signs it with
-  its Ed25519 key. The server checks both, records the environment and answers
-  with an endpoint, a credential for the host and a connector token.
+  its Ed25519 key. An ordinary link can create a missing record. A host restart
+  sends `renewOnly: true` and may update only the active link generation it
+  observed. If that link was removed or replaced, the server returns
+  `link_removed` and leaves the current account record alone. A successful
+  renewal keeps `linkedAt`; linking again after removal starts a new generation.
+  Redis keeps the last issued timestamp with the account, so a new link
+  gets a distinct wire value even after a same-millisecond removal.
+  The server answers with an endpoint, a credential for the host and a
+  connector token.
 - **Tunnel.** The host starts the exit node with the token, and it
   [joins](public-services.md#joining) as any device does.
 - **Connect.** A client exchanges its sign-in for a 30-minute token bound to its
@@ -228,8 +235,23 @@ first.
   that key, signed with the key it linked with. The client spends it at the
   host's public name. The server never holds a credential that works by itself.
 - **Status.** The same signed exchange, asking only whether the host is there.
-- **Unlink.** The address and its device are revoked in one step, and the
-  account's record of the machine is removed.
+  The host descriptor is forwarded as JSON, including capability fields this
+  relay does not interpret.
+- **Unlink.** Redis removes the account link and its ownership records with a
+  compare-and-set. A client may send the row's `linkedAt` as a conditional
+  generation fence. A stale value answers
+  `{ "ok": false }` and cannot remove a newer Redis link. A stale preflight
+  returns before endpoint cleanup. A conditional unlink captures the current
+  `PublicAddress`, removes the account link with the Redis CAS, then ends that
+  captured device ID. Device cleanup runs only after a successful CAS.
+  The catalog can reuse the same device ID when a fresh link reserves an
+  existing address by name. A relink between the successful CAS and device
+  cleanup can therefore inherit the captured ID and be ended.
+  `machines::unlinked` deletes `RunsOn` by identity, which can clear the
+  record of a concurrent machine join. Renewal reserves or ends its endpoint
+  before the account CAS, so a losing renewal can already have changed
+  endpoint state. Endpoint and machine cleanup still need generation fencing
+  across the Redis catalog and account records.
 - **Release and recovery.** A host that stops releases its tunnel, which
   revokes its device and frees its name. When it comes back it proves its key and gets
   the same name with a new token.

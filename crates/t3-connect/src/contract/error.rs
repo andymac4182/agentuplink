@@ -24,6 +24,7 @@ pub enum LinkProofReason {
     ChallengeInvalid,
     OriginNotAllowed,
     EnvironmentKeyMismatch,
+    LinkRemoved,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -172,6 +173,7 @@ impl ApiError {
                     LinkProofReason::ChallengeInvalid => "challenge_invalid",
                     LinkProofReason::OriginNotAllowed => "origin_not_allowed",
                     LinkProofReason::EnvironmentKeyMismatch => "environment_key_mismatch",
+                    LinkProofReason::LinkRemoved => "link_removed",
                 }}),
             ),
             Self::LinkLimit { max_tunnels } => (
@@ -328,6 +330,11 @@ mod tests {
             ApiError::LinkProofExpired.body("t"),
             json!({"_tag": "RelayEnvironmentLinkProofExpiredError",
                 "code": "environment_link_proof_expired", "traceId": "t"})
+        );
+        assert_eq!(
+            ApiError::LinkProofInvalid(LinkProofReason::LinkRemoved).body("t"),
+            json!({"_tag": "RelayEnvironmentLinkProofInvalidError",
+                "code": "environment_link_proof_invalid", "reason": "link_removed", "traceId": "t"})
         );
         let failed = ApiError::EndpointRequestFailed {
             failure: EndpointFailure::TunnelDown,

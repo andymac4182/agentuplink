@@ -29,7 +29,7 @@ concurrency:
 env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_INCREMENTAL: "0"
-  T3CODE_REF: ${{ github.event_name == 'schedule' && 'main' || '061f64d713a23e2c53474bda9917f735df4f348d' }}
+  T3CODE_REF: ${{ github.event_name == 'schedule' && 'main' || '6140f856e3c2c98db1cae436d0c2191d4276f806' }}
 
 jobs:
   verify:

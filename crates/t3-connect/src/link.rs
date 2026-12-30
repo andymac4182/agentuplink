@@ -11,6 +11,7 @@ use crate::contract::{
         TUNNEL_RECOVERY_TYP, decode_unverified, verify,
     },
     sha256,
+    time::iso,
     wire::{
         EndpointRuntime, LinkCapabilities, LinkResponse, ManagedEndpoint, Origin, ProviderKind,
         TunnelRecoveryResponse,
@@ -25,7 +26,10 @@ use tunnel_public::tenant::{Reserved, Wanted};
 use crate::{
     app::App,
     machines,
-    records::{Credential, EnvironmentIdentity, EnvironmentOwner, LinkChange, LinkOutcome},
+    records::{
+        Credential, EnvironmentIdentity, EnvironmentOwner, LinkChange, LinkMode, LinkOutcome,
+        UnlinkOutcome,
+    },
     tokens,
 };
 
@@ -81,6 +85,7 @@ pub(crate) async fn link(
     user_id: &str,
     proof: &str,
     wanted: LinkCapabilities,
+    renew_only: bool,
 ) -> Result<LinkResponse, ApiError> {
     let now = Utc::now();
     let issuer = &app.origin;
@@ -158,29 +163,51 @@ pub(crate) async fn link(
     } else {
         None
     };
+    let endpoint_key = app.endpoint_key(user_id, &proof.environment_id);
+    let renewal_address = if renew_only && origin.is_none() {
+        app.named_address(&endpoint_key).await?
+    } else {
+        None
+    };
     let present = app
         .store
         .environment(user_id, &proof.environment_id)
         .await?;
-    if present.is_some_and(|link| link.public_key != public_key) {
+    if present
+        .as_ref()
+        .is_some_and(|link| link.public_key != public_key)
+    {
         return Err(refused(LinkProofReason::EnvironmentKeyMismatch));
     }
+    let mode = if renew_only {
+        let Some(existing) = &present else {
+            return Err(refused(LinkProofReason::LinkRemoved));
+        };
+        LinkMode::Renew {
+            linked_at: existing.linked_at,
+        }
+    } else {
+        LinkMode::Ordinary
+    };
 
-    let endpoint_key = app.endpoint_key(user_id, &proof.environment_id);
-    // First what may be refused, then what cannot be taken back.
     let (address, endpoint) = match origin {
         Some(origin) => (
             Some(reserve(app, user_id, &endpoint_key, origin).await?),
             app.endpoint(&endpoint_key)?,
         ),
         None => {
-            app.end_named(&endpoint_key).await?;
+            if let Some(address) = renewal_address {
+                app.end(address.device_id).await?;
+            } else if !renew_only {
+                app.end_named(&endpoint_key).await?;
+            }
             (None, proof.endpoint.clone())
         }
     };
     // The machine leaves the account it was linked to.  Its address there
     // ends before the record of it does, so that nothing is left behind.
-    if let Some(owner) = app.store.environment_owner(&identity.digest()).await?
+    if !renew_only
+        && let Some(owner) = app.store.environment_owner(&identity.digest()).await?
         && owner.user_id != user_id
     {
         app.end_named(&app.endpoint_key(&owner.user_id, &owner.environment_id))
@@ -199,6 +226,7 @@ pub(crate) async fn link(
             machine: machines::runs_on(app, identity).await,
             credential: stored,
             now,
+            mode,
         })
         .await?;
     let environment = match outcome {
@@ -214,6 +242,7 @@ pub(crate) async fn link(
             environment
         }
         LinkOutcome::OtherKey => return Err(refused(LinkProofReason::EnvironmentKeyMismatch)),
+        LinkOutcome::LinkRemoved => return Err(refused(LinkProofReason::LinkRemoved)),
     };
     Ok(LinkResponse {
         ok: true,
@@ -229,25 +258,58 @@ pub(crate) async fn link(
     })
 }
 
-/// Unlink an environment.  `false` when it was not linked.
+/// Unlink an environment. A conditional unlink captures its current tunnel,
+/// removes the link with the account CAS, then ends that captured device only
+/// when the CAS succeeds.
 pub(crate) async fn unlink(
     app: &App,
     user_id: &str,
     environment_id: &str,
+    linked_at: Option<&str>,
 ) -> Result<bool, ApiError> {
     let endpoint_key = app.endpoint_key(user_id, environment_id);
-    app.end_named(&endpoint_key).await?;
-    let unlinked = app.store.unlink(user_id, environment_id).await?;
-    // The host may have asked for its address back in between.
-    app.end_named(&endpoint_key).await?;
-    if let Some(environment) = &unlinked {
-        let identity = EnvironmentIdentity {
-            environment_id,
-            public_key: &environment.public_key,
-        };
-        machines::unlinked(app, identity).await?;
+    let captured_address = if let Some(expected) = linked_at {
+        let current = app.store.environment(user_id, environment_id).await?;
+        if !current
+            .as_ref()
+            .is_some_and(|environment| iso(environment.linked_at) == expected)
+        {
+            return Ok(false);
+        }
+        app.named_address(&endpoint_key).await?
+    } else {
+        // Keep the legacy unlink's endpoint and cleanup ordering intact.
+        app.end_named(&endpoint_key).await?;
+        None
+    };
+    match app.store.unlink(user_id, environment_id, linked_at).await? {
+        UnlinkOutcome::Unlinked(environment) => {
+            if let Some(address) = captured_address {
+                // Do not resolve the name again after the account CAS: a
+                // relink may already have installed a successor under it.
+                app.end(address.device_id).await?;
+            } else if linked_at.is_none() {
+                // The host may have asked for its address back in between.
+                app.end_named(&endpoint_key).await?;
+            }
+            let identity = EnvironmentIdentity {
+                environment_id,
+                public_key: &environment.public_key,
+            };
+            machines::unlinked(app, identity).await?;
+            Ok(true)
+        }
+        UnlinkOutcome::NotLinked => {
+            if linked_at.is_none() {
+                // Keep cleanup for the unconditional legacy unlink path.
+                app.end_named(&endpoint_key).await?;
+            }
+            Ok(false)
+        }
+        // A relink can win after the preflight read. The store leaves it and
+        // the captured endpoint in place.
+        UnlinkOutcome::Stale => Ok(false),
     }
-    Ok(unlinked.is_some())
 }
 
 /// What the host starts its connector with.  T3 Code reads the endpoint key

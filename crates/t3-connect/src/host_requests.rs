@@ -300,7 +300,7 @@ pub(crate) async fn link(
         })
         .await?;
     moved(outcome, now)?;
-    link::link(app, &approver, proof, wanted).await
+    link::link(app, &approver, proof, wanted, false).await
 }
 
 pub(crate) async fn list(app: &App, user_id: &str) -> Result<Vec<HostRequestRecord>, ApiError> {

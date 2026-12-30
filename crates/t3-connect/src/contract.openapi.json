@@ -1487,6 +1487,17 @@
          },
          "managedTunnelsEnabled": {
           "type": "boolean"
+         },
+         "renewOnly": {
+          "anyOf": [
+           {
+            "type": "boolean",
+            "description": "Set by a host that links itself again on restart. The relay refuses when the account no longer has the link, so a restart cannot undo a removal."
+           },
+           {
+            "type": "null"
+           }
+          ]
          }
         },
         "required": [
@@ -1626,6 +1637,14 @@
        "type": "string"
       },
       "required": true
+     },
+     {
+      "name": "linkedAt",
+      "in": "query",
+      "schema": {
+       "type": "string"
+      },
+      "required": false
      }
     ],
     "security": [
@@ -3303,6 +3322,9 @@
                 "accessTokenRenewal": {
                  "type": "boolean"
                 },
+                "connectSessionRenewal": {
+                 "type": "boolean"
+                },
                 "sessionKeyPairing": {
                  "type": "boolean"
                 },
@@ -3654,7 +3676,13 @@
                 "issueLinkedThreads": {
                  "type": "boolean"
                 },
+                "guestShareList": {
+                 "type": "boolean"
+                },
                 "reviewFileGroups": {
+                 "type": "boolean"
+                },
+                "gitHubIssueSummaries": {
                  "type": "boolean"
                 },
                 "gitLabIssueSummaries": {
@@ -6054,7 +6082,8 @@
        "challenge_invalid",
        "origin_not_allowed",
        "endpoint_not_secure",
-       "environment_key_mismatch"
+       "environment_key_mismatch",
+       "link_removed"
       ]
      },
      "traceId": {

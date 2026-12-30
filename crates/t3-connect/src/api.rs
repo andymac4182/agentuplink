@@ -19,7 +19,7 @@ use crate::contract::{
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, State},
+    extract::{DefaultBodyLimit, Extension, FromRequestParts, Path, Query, State},
     middleware::{Next, from_fn},
     response::{IntoResponse, Json, Response},
     routing::{any, delete, get, post},
@@ -630,16 +630,32 @@ async fn link_environment(
     Payload(request): Payload<LinkRequest>,
 ) -> ApiResult<impl Serialize> {
     Ok(Json(
-        link::link(&app, &user_id, &request.proof, request.capabilities).await?,
+        link::link(
+            &app,
+            &user_id,
+            &request.proof,
+            request.capabilities,
+            request.renew_only == Some(true),
+        )
+        .await?,
     ))
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct UnlinkQuery {
+    #[serde(default)]
+    linked_at: Option<String>,
 }
 
 async fn unlink_environment(
     State(app): AppState,
     User(user_id): User,
     Path(environment_id): Path<String>,
+    Query(query): Query<UnlinkQuery>,
 ) -> ApiResult<Value> {
-    let unlinked = link::unlink(&app, &user_id, &environment_id).await?;
+    let unlinked =
+        link::unlink(&app, &user_id, &environment_id, query.linked_at.as_deref()).await?;
     Ok(Json(json!({ "ok": unlinked })))
 }
 

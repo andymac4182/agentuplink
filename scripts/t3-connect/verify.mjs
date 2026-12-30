@@ -163,6 +163,15 @@ try {
   });
 
   await step("an unlinked host is gone", async () => {
+    const id = host.environmentId;
+    const route = new URL(`/v1/client/environment-links/${encodeURIComponent(id)}`, stack.relayUrl);
+    route.searchParams.set("linkedAt", "1970-01-01T00:00:00.000Z");
+    const stale = await stack.browser().send(route.href, "DELETE", {
+      authorization: `Bearer ${host.session}`,
+    });
+    assert.equal(stale.status, 200);
+    assert.deepEqual(JSON.parse(stale.body), { ok: false });
+    assert.ok((await client("list")).some((link) => link.environmentId === id));
     await client("unlink", host.environmentId);
     assert.deepEqual(await client("list"), []);
     await assert.rejects(client("connect", host.environmentId));

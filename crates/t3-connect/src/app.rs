@@ -2,6 +2,7 @@
 
 use std::{ops::Deref, sync::Arc};
 
+use tunnel_catalog::PublicAddress;
 use tunnel_public::{Tenant, jwt::SigningKey};
 
 use crate::{
@@ -79,15 +80,22 @@ impl App {
 
     /// End the address of this name with its device.
     pub(crate) async fn end_named(&self, endpoint_key: &str) -> Result<(), ApiError> {
-        let address = self
-            .tunnels
-            .catalog()
-            .public_address_named(self.id, endpoint_key)
-            .await
-            .map_err(tunnel_public::identity::AccessError::from)?;
-        if let Some(address) = address {
+        if let Some(address) = self.named_address(endpoint_key).await? {
             self.end(address.device_id).await?;
         }
         Ok(())
+    }
+
+    /// Capture the exact device that currently owns this name.
+    pub(crate) async fn named_address(
+        &self,
+        endpoint_key: &str,
+    ) -> Result<Option<PublicAddress>, ApiError> {
+        self.tunnels
+            .catalog()
+            .public_address_named(self.id, endpoint_key)
+            .await
+            .map_err(tunnel_public::identity::AccessError::from)
+            .map_err(ApiError::from)
     }
 }

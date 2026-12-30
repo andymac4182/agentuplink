@@ -3,12 +3,13 @@
 
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use serde_json::json;
+use t3_connect::contract::time::iso;
 use t3_connect::contract::wire::{
     AgentActivityState, HostRequestStatus, LinkCapabilities, ManagedEndpoint, ReportedHost,
 };
 use t3_connect::records::{
-    CreateOutcome, Credential, EnvironmentIdentity, LinkChange, LinkOutcome, NewHostRequest,
-    Records, TransitionOutcome,
+    CreateOutcome, Credential, EnvironmentIdentity, LinkChange, LinkMode, LinkOutcome,
+    NewHostRequest, Records, TransitionOutcome, UnlinkOutcome,
 };
 use tunnel_public::{Store, StoreTls};
 use uuid::Uuid;
@@ -38,6 +39,16 @@ const LAPTOP: Host = Host {
 };
 
 async fn link(store: &Records, user: &str, host: &Host) -> LinkOutcome {
+    link_at(store, user, host, LinkMode::Ordinary, now()).await
+}
+
+async fn link_at(
+    store: &Records,
+    user: &str,
+    host: &Host,
+    mode: LinkMode,
+    at: DateTime<Utc>,
+) -> LinkOutcome {
     let endpoint = ManagedEndpoint::for_hostname(&format!("{}.example.test", host.endpoint_key))
         .expect("endpoint");
     store
@@ -57,10 +68,255 @@ async fn link(store: &Records, user: &str, host: &Host) -> LinkOutcome {
             endpoint_key: Some(host.endpoint_key),
             machine: None,
             credential: Credential(format!("credential of {user}")),
-            now: now(),
+            now: at,
+            mode,
         })
         .await
         .expect("link")
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn ordinary_linking_creates_an_absent_environment() {
+    let store = store().await;
+    let at = now();
+    let LinkOutcome::Linked { environment, .. } =
+        link_at(&store, "ann", &LAPTOP, LinkMode::Ordinary, at).await
+    else {
+        panic!("ordinary linking creates the environment");
+    };
+    assert_eq!(environment.linked_at, at);
+    assert_eq!(
+        store
+            .environment("ann", LAPTOP.environment_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .public_key,
+        LAPTOP.public_key
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_current_renewal_keeps_the_link_generation() {
+    let store = store().await;
+    let linked_at = now();
+    let LinkOutcome::Linked {
+        environment: first, ..
+    } = link_at(&store, "ann", &LAPTOP, LinkMode::Ordinary, linked_at).await
+    else {
+        panic!("ordinary linking creates the environment");
+    };
+    let renewed_at = linked_at + Duration::seconds(1);
+    let LinkOutcome::Linked {
+        environment: renewed,
+        ..
+    } = link_at(
+        &store,
+        "ann",
+        &LAPTOP,
+        LinkMode::Renew {
+            linked_at: first.linked_at,
+        },
+        renewed_at,
+    )
+    .await
+    else {
+        panic!("the current link generation renews");
+    };
+    assert_eq!(renewed.linked_at, first.linked_at);
+    assert_eq!(renewed.updated_at, renewed_at);
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn renewal_after_removal_does_not_recreate_the_link() {
+    let store = store().await;
+    let linked_at = now();
+    let LinkOutcome::Linked { environment, .. } =
+        link_at(&store, "ann", &LAPTOP, LinkMode::Ordinary, linked_at).await
+    else {
+        panic!("ordinary linking creates the environment");
+    };
+    assert!(matches!(
+        store
+            .unlink("ann", LAPTOP.environment_id, None)
+            .await
+            .unwrap(),
+        UnlinkOutcome::Unlinked(_)
+    ));
+
+    let outcome = link_at(
+        &store,
+        "ann",
+        &LAPTOP,
+        LinkMode::Renew {
+            linked_at: environment.linked_at,
+        },
+        linked_at + Duration::seconds(1),
+    )
+    .await;
+    assert!(matches!(outcome, LinkOutcome::LinkRemoved));
+    assert!(
+        store
+            .environment("ann", LAPTOP.environment_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn a_renewal_racing_unlink_cannot_leave_the_link_present() {
+    let store = store().await;
+    let linked_at = now();
+    let LinkOutcome::Linked { environment, .. } =
+        link_at(&store, "ann", &LAPTOP, LinkMode::Ordinary, linked_at).await
+    else {
+        panic!("ordinary linking creates the environment");
+    };
+    let expected = iso(environment.linked_at);
+    let renewal_expected = environment.linked_at;
+    let start = std::sync::Arc::new(tokio::sync::Barrier::new(3));
+
+    let renewal_store = store.clone();
+    let renewal_start = start.clone();
+    let renewal = tokio::spawn(async move {
+        renewal_start.wait().await;
+        link_at(
+            &renewal_store,
+            "ann",
+            &LAPTOP,
+            LinkMode::Renew {
+                linked_at: renewal_expected,
+            },
+            linked_at + Duration::seconds(1),
+        )
+        .await
+    });
+    let unlink_store = store.clone();
+    let unlink_start = start.clone();
+    let unlink = tokio::spawn(async move {
+        unlink_start.wait().await;
+        unlink_store
+            .unlink("ann", LAPTOP.environment_id, Some(&expected))
+            .await
+    });
+
+    start.wait().await;
+    let (renewal, unlinked) = tokio::join!(renewal, unlink);
+    let renewal = renewal.expect("renewal task");
+    assert!(matches!(
+        renewal,
+        LinkOutcome::Linked { .. } | LinkOutcome::LinkRemoved
+    ));
+    assert!(matches!(
+        unlinked.expect("unlink task").expect("unlink store"),
+        UnlinkOutcome::Unlinked(_)
+    ));
+    assert!(
+        store
+            .environment("ann", LAPTOP.environment_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn stale_renewal_cannot_replace_a_same_key_relink() {
+    let store = store().await;
+    let linked_at = now();
+    let LinkOutcome::Linked {
+        environment: removed,
+        ..
+    } = link_at(&store, "ann", &LAPTOP, LinkMode::Ordinary, linked_at).await
+    else {
+        panic!("ordinary linking creates the environment");
+    };
+    assert!(matches!(
+        store
+            .unlink("ann", LAPTOP.environment_id, None)
+            .await
+            .unwrap(),
+        UnlinkOutcome::Unlinked(_)
+    ));
+    let relinked_at = linked_at;
+    let LinkOutcome::Linked {
+        environment: relinked,
+        ..
+    } = link_at(&store, "ann", &LAPTOP, LinkMode::Ordinary, relinked_at).await
+    else {
+        panic!("ordinary linking can add the environment again");
+    };
+
+    let outcome = link_at(
+        &store,
+        "ann",
+        &LAPTOP,
+        LinkMode::Renew {
+            linked_at: removed.linked_at,
+        },
+        relinked_at + Duration::seconds(1),
+    )
+    .await;
+    assert!(matches!(outcome, LinkOutcome::LinkRemoved));
+    let current = store
+        .environment("ann", LAPTOP.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(iso(removed.linked_at), iso(relinked.linked_at));
+    assert_eq!(current.linked_at, relinked.linked_at);
+    assert_eq!(current.updated_at, relinked.updated_at);
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn stale_unlink_does_not_remove_a_same_key_relink() {
+    let store = store().await;
+    let linked_at = now();
+    let LinkOutcome::Linked {
+        environment: removed,
+        ..
+    } = link_at(&store, "ann", &LAPTOP, LinkMode::Ordinary, linked_at).await
+    else {
+        panic!("ordinary linking creates the environment");
+    };
+    assert!(matches!(
+        store
+            .unlink("ann", LAPTOP.environment_id, None)
+            .await
+            .unwrap(),
+        UnlinkOutcome::Unlinked(_)
+    ));
+    let relinked_at = linked_at + Duration::seconds(1);
+    let LinkOutcome::Linked {
+        environment: relinked,
+        ..
+    } = link_at(&store, "ann", &LAPTOP, LinkMode::Ordinary, relinked_at).await
+    else {
+        panic!("ordinary linking can add the environment again");
+    };
+
+    let expected = iso(removed.linked_at);
+    assert!(matches!(
+        store
+            .unlink("ann", LAPTOP.environment_id, Some(&expected))
+            .await
+            .unwrap(),
+        UnlinkOutcome::Stale
+    ));
+    let current = store
+        .environment("ann", LAPTOP.environment_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.linked_at, relinked.linked_at);
+    assert_eq!(current.updated_at, relinked.updated_at);
 }
 
 #[tokio::test]
@@ -74,8 +330,14 @@ async fn a_name_leads_to_its_environment_until_it_is_unlinked() {
         assert_eq!(owner.user_id, "ann");
         assert_eq!(environment.label, "Laptop");
     }
-    assert!(store.unlink("ann", "env-1").await.unwrap().is_some());
-    assert!(store.unlink("ann", "env-1").await.unwrap().is_none());
+    assert!(matches!(
+        store.unlink("ann", "env-1", None).await.unwrap(),
+        UnlinkOutcome::Unlinked(_)
+    ));
+    assert!(matches!(
+        store.unlink("ann", "env-1", None).await.unwrap(),
+        UnlinkOutcome::NotLinked
+    ));
     assert!(at(LAPTOP.endpoint_key).await.unwrap().is_none());
 }
 
@@ -363,7 +625,10 @@ async fn an_environment_edit_retries_on_a_concurrent_link() {
     let account = store.account("ann").await.unwrap();
     assert_eq!(account.environments["env-1"].label, "Laptop!");
     assert_eq!(account.environments["env-2"].public_key, other.public_key);
-    assert!(store.unlink("ann", "env-1").await.unwrap().is_some());
+    assert!(matches!(
+        store.unlink("ann", "env-1", None).await.unwrap(),
+        UnlinkOutcome::Unlinked(_)
+    ));
     assert!(store.environment("ann", "env-2").await.unwrap().is_some());
 }
 
