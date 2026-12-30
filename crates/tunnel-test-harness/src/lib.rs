@@ -50,6 +50,8 @@ pub mod peer_frames;
 pub mod production_cluster;
 pub mod protected_proxy;
 #[cfg(unix)]
+pub mod redis_cluster_local;
+#[cfg(unix)]
 pub mod redis_lane_restart;
 #[cfg(unix)]
 pub mod redis_restart;

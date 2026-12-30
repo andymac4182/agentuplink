@@ -15,7 +15,10 @@ use std::sync::Arc;
 use std::{net::SocketAddr, time::Duration};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsConnector;
-use tunnel_catalog::{ApprovedJwk, Catalog, OidcConfig, OidcVerifier, RedisCatalog};
+use tunnel_catalog::{
+    ApprovedJwk, Catalog, OidcConfig, OidcVerifier, RedisCatalog, RedisClusterConfig,
+    RedisTlsOptions,
+};
 use tunnel_core::RotationConfig;
 use tunnel_relay::{
     ListenerSocketOptions, Relay, RelayLimits, RelayOptions, RelaySnapshot, RunningRelay,
@@ -28,6 +31,10 @@ const FIXTURE_DEPLOYMENT_INCARNATION: &str = "m1-local";
 pub struct HarnessOptions {
     pub redis_url: Option<String>,
     pub namespace_prefix: Option<String>,
+    /// Optional Redis Cluster profile used only by the native local acceptance fixture.
+    pub redis_cluster: Option<RedisClusterConfig>,
+    /// TLS trust and optional client identity for the Redis Cluster fixture.
+    pub redis_tls: Option<RedisTlsOptions>,
     /// Effective data-carrier rotation policy used by the production relay.
     /// M1 callers can keep the defaults; M2 acceptance overrides this with an
     /// accelerated policy while preserving the same real runtime path.
@@ -122,6 +129,8 @@ impl Default for HarnessOptions {
         Self {
             redis_url: None,
             namespace_prefix: Some("m1-fixture".to_owned()),
+            redis_cluster: None,
+            redis_tls: None,
             rotation: RotationConfig::default(),
             shared_device_uuid: false,
             shared_fixture_identity: None,
@@ -137,9 +146,14 @@ impl Default for HarnessOptions {
 
 impl HarnessOptions {
     pub fn from_env() -> Result<Self> {
+        let cluster_profile = crate::redis_cluster_local::profile_from_env()?;
         Ok(Self {
             redis_url: std::env::var("TEST_REDIS_URL").ok(),
             namespace_prefix: std::env::var("TUNNEL_TEST_REDIS_NAMESPACE_PREFIX").ok(),
+            redis_cluster: cluster_profile
+                .as_ref()
+                .map(|profile| profile.cluster.clone()),
+            redis_tls: cluster_profile.map(|profile| profile.tls),
             ..Self::default()
         })
     }
@@ -225,11 +239,15 @@ impl Harness {
     pub async fn start(options: HarnessOptions) -> Result<RunningHarness> {
         // Open Redis first so a missing or unavailable dependency fails
         // before any test can accidentally report fixture-only success.
-        let redis = RedisLease::open(RedisLeaseOptions {
+        let redis_options = RedisLeaseOptions {
             redis_url: options.redis_url,
             namespace_prefix: options.namespace_prefix,
-        })
-        .await?;
+        };
+        let redis = if options.redis_cluster.is_some() {
+            RedisLease::new_for_owned_cluster_fixture(redis_options)?
+        } else {
+            RedisLease::open(redis_options).await?
+        };
         let pki = match FixturePki::new() {
             Ok(pki) => pki,
             Err(error) => {
@@ -264,26 +282,63 @@ impl Harness {
             return Err(with_redis_cleanup(error, redis.close().await));
         }
         let namespace = redis.namespace().to_owned();
-        let catalog = match RedisCatalog::connect_for_recovery(
-            &redis_url,
-            &namespace,
-            FIXTURE_DEPLOYMENT_INCARNATION,
-        )
-        .await
-        {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                let error =
-                    HarnessError::Redis(format!("connecting production Redis catalog: {error}"));
+        let catalog = if let Some(cluster) = options.redis_cluster.as_ref() {
+            let mut catalog = match RedisCatalog::connect_cluster_staged(
+                &redis_url,
+                &namespace,
+                options.redis_tls.clone(),
+                cluster,
+            )
+            .await
+            {
+                Ok(catalog) => catalog,
+                Err(error) => {
+                    let error = HarnessError::Redis(format!(
+                        "connecting production Redis Cluster catalog: {error}"
+                    ));
+                    return Err(with_redis_cleanup(error, redis.close().await));
+                }
+            };
+            if let Err(error) =
+                catalog.configure_deployment_incarnation(FIXTURE_DEPLOYMENT_INCARNATION)
+            {
+                let error = HarnessError::Redis(format!(
+                    "configuring Redis Cluster fixture incarnation: {error}"
+                ));
                 return Err(with_redis_cleanup(error, redis.close().await));
             }
+            if let Err(error) = catalog.activate_first_deployment_incarnation().await {
+                let error = HarnessError::Redis(format!(
+                    "bootstrapping Redis Cluster fixture authority: {error}"
+                ));
+                return Err(with_redis_cleanup(error, redis.close().await));
+            }
+            catalog
+        } else {
+            let catalog = match RedisCatalog::connect_for_recovery(
+                &redis_url,
+                &namespace,
+                FIXTURE_DEPLOYMENT_INCARNATION,
+            )
+            .await
+            {
+                Ok(catalog) => catalog,
+                Err(error) => {
+                    let error = HarnessError::Redis(format!(
+                        "connecting production Redis catalog: {error}"
+                    ));
+                    return Err(with_redis_cleanup(error, redis.close().await));
+                }
+            };
+            // A fresh, isolated fixture is an explicit bootstrap operation. Normal
+            // relay startup may only verify existing authority metadata.
+            if let Err(error) = catalog.activate_deployment_incarnation().await {
+                let error =
+                    HarnessError::Redis(format!("bootstrapping fixture authority: {error}"));
+                return Err(with_redis_cleanup(error, redis.close().await));
+            }
+            catalog
         };
-        // A fresh, isolated fixture is an explicit bootstrap operation. Normal
-        // relay startup may only verify existing authority metadata.
-        if let Err(error) = catalog.activate_deployment_incarnation().await {
-            let error = HarnessError::Redis(format!("bootstrapping fixture authority: {error}"));
-            return Err(with_redis_cleanup(error, redis.close().await));
-        }
         let mut fixture = match topology.catalog_fixture(&oidc) {
             Ok(fixture) => fixture,
             Err(error) => return Err(with_redis_cleanup(error, redis.close().await)),

@@ -55,6 +55,29 @@ impl std::fmt::Debug for RedisLease {
 }
 
 impl RedisLease {
+    /// Create a namespace token for a wholly owned, disposable Redis Cluster.
+    /// The test driver tears down every node after the acceptance run, so this
+    /// path does not create a marker or attempt non-cluster `SCAN` cleanup.
+    pub fn new_for_owned_cluster_fixture(options: RedisLeaseOptions) -> Result<Self> {
+        let redis_url = options
+            .redis_url
+            .or_else(|| std::env::var("TEST_REDIS_URL").ok())
+            .filter(|url| !url.trim().is_empty())
+            .ok_or_else(|| HarnessError::MissingRedisUrl {
+                env_var: "TEST_REDIS_URL",
+                guidance: "The owned Redis Cluster fixture must set TEST_REDIS_URL to its loopback rediss:// endpoint.".to_owned(),
+            })?;
+        Ok(Self {
+            client: None,
+            namespace: make_namespace_name(
+                options.namespace_prefix.as_deref().unwrap_or("m1-fixture"),
+                Uuid::new_v4(),
+            ),
+            redis_url,
+            run_id: Uuid::new_v4(),
+        })
+    }
+
     /// Connect to Redis, verify the service, and reserve a unique marker key.
     pub async fn open(options: RedisLeaseOptions) -> Result<Self> {
         let redis_url = options
