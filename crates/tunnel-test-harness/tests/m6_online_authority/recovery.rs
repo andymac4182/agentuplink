@@ -446,11 +446,26 @@ impl OperatorChannel {
             .shutdown_allow_unused()
             .await
             .map_err(|_| "operator Redis TLS proxy cleanup")?;
-        require(
-            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok(),
-            "operator Redis TLS listener survived cleanup",
-        )
+        wait_for_operator_port_release(port).await
     }
+}
+
+// As with the serving listeners, joining the task and being able to bind
+// its port are separate checks. Retry only a busy address on the exact port.
+async fn wait_for_operator_port_release(port: u16) -> GateResult {
+    timeout(Duration::from_secs(3), async {
+        loop {
+            match std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    sleep(Duration::from_millis(50)).await;
+                }
+                Err(_) => return Err("operator Redis TLS listener rebind failed"),
+            }
+        }
+    })
+    .await
+    .map_err(|_| "operator Redis TLS listener survived cleanup")?
 }
 
 fn candidate_configs(
@@ -1437,6 +1452,27 @@ async fn online_authority_three_relay_cli_recovery_preserves_reconciled_revocati
         .and(cleanup)
         .and(operator_cleanup)
         .expect("actual three-relay operator recovery drill");
+}
+
+#[tokio::test(start_paused = true)]
+async fn operator_cleanup_requires_the_exact_listener_to_be_released_within_the_bound() {
+    let held = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("operator port");
+    let port = held.local_addr().expect("operator address").port();
+    assert_eq!(
+        wait_for_operator_port_release(port).await,
+        Err("operator Redis TLS listener survived cleanup")
+    );
+
+    let release = wait_for_operator_port_release(port);
+    tokio::pin!(release);
+    assert!(
+        timeout(Duration::from_millis(1), &mut release)
+            .await
+            .is_err()
+    );
+    drop(held);
+    release.await.expect("the next bind observes release");
+    std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("probe released the same port");
 }
 
 #[test]

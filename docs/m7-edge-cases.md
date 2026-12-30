@@ -1056,3 +1056,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-30T19:15:05+10:00 — At `7ef93c60c` [CAT-409](tasks.md#redis-cluster-catalog-partitions) passed both stock profiles and real slot transfer, failover and recovery on a six-node loopback TLS Redis 8.10.3 cluster. The independent Valkey and full M7 runs remain open.
 
 - 2026-12-30T19:24:46+10:00 — Reopened EC-064 for [M7-I11](m7-task-tests.md#m7-i11). The 2026-09-10T10:50:38+10:00 completion covered the one-connection H3 analogue, including colliding IDs and same-SPKI binding changes. At `7ef93c60c` both shared-pool cases failed before customer admission because the synthetic issuers differed. Preserve the owner comparison and repeat the suite with v2 context.
+
+- 2026-12-30T19:33:45+10:00 — At `759818025` all 12 [M7-I11](m7-task-tests.md#m7-i11) synthetic H3 cases passed, including two EC-064 caller mismatches refused before worker admission. The configuration rejection and full M7 rerun are outstanding.
