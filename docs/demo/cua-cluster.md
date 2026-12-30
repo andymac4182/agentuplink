@@ -141,6 +141,9 @@ The additional payload-free artifacts are:
 - `fixture-state-after-revocation.json`: redacted fixture state, which must
   remain equal to the state after the second normal exchange.
 
-The new subcase has not been run against a guest or live Redis by its
-implementation change. These files are required evidence for a future live
-M5-C05 verification; offline validator tests alone do not close the row.
+The disposable Linux guest passed this drill with the relay and harness at
+`15c9b7351` and the guest executable at `55c2d04aa`. Redis confirmed the
+same owner through generation 2. Relay B and relay A matched 16 completed requests before
+rotation and 23 after rotation. The former holder received HTTP 404. The
+second principal acquired and released a fresh lease on the same target in
+1,407 ms. The guest backend process and fixture state stayed stable.
