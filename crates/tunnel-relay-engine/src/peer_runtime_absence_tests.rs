@@ -116,6 +116,25 @@ impl AbsenceFixture {
             .expect("peer listener result");
     }
 
+    /// A request on a still-pooled link reaches the fixture's empty binding
+    /// table. Wait for the client to observe the close before testing a dial.
+    async fn wait_for_pool_close(&self) {
+        let client = self.runtime.client_for_test();
+        timeout(Duration::from_secs(5), async {
+            while client
+                .pool_stats()
+                .await
+                .pooled_connections
+                .iter()
+                .any(|connection| !connection.closed)
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the listener closes its connections");
+    }
+
     /// One pass against a stopped listener.  The probe must have failed
     /// without an answer the prober can type: a deadline, or the untyped
     /// QUIC error a closed or refused connection produces.
@@ -683,17 +702,7 @@ async fn a_request_that_finds_nobody_was_not_sent() {
     let mut fixture = AbsenceFixture::ready().await;
     let binding = destination_binding(&fixture.h3.target);
     fixture.stop_peer_listener().await;
-    timeout(Duration::from_secs(5), async {
-        let client = &fixture.runtime.client_for_test();
-        let open = |stats: tunnel_transport::PeerPoolStats| {
-            stats.pooled_connections.iter().any(|one| !one.closed)
-        };
-        while open(client.pool_stats().await) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the listener closes its connections");
+    fixture.wait_for_pool_close().await;
     let (nobody, _) = open_to_destination(&fixture, &binding, "nobody").await;
     assert!(
         matches!(nobody, Err(PeerRuntimeError::NotReached(_))),
@@ -782,27 +791,28 @@ async fn mpath07_a_failed_request_excuses_a_peer_that_announced_its_stop() {
                 .await;
         }
         fixture.stop_peer_listener().await;
-        // Many callers find out together, once the pooled connection that the
-        // stopped listener closed is gone.  Until then a call ends at the
-        // fixture's empty bindings, which says nothing about the route.
+        fixture.wait_for_pool_close().await;
         let label = format!("{marker:?} {beacon_gone}");
-        timeout(Duration::from_secs(5), async {
-            loop {
-                let calls = (0..8).map(|_| open_to_destination(&fixture, &binding, "mpath07"));
-                let results = futures_util::future::join_all(calls).await;
-                if results.iter().any(|(result, _)| {
-                    matches!(
-                        result,
-                        Err(PeerRuntimeError::Transport(_) | PeerRuntimeError::NotReached(_))
-                    )
-                }) {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
+        // One concurrent wave must discover the failure. A silent UDP port
+        // can consume the client's entire handshake timeout before it does.
+        let handshake = fixture.runtime.client_for_test().limits().handshake_timeout;
+        let calls = (0..8).map(|_| open_to_destination(&fixture, &binding, "mpath07"));
+        let results = timeout(
+            handshake + Duration::from_secs(2),
+            futures_util::future::join_all(calls),
+        )
         .await
-        .expect("a call to the stopped listener failed on the wire");
+        .unwrap_or_else(|_| panic!("{label}: calls did not settle after the dial deadline"));
+        assert!(results.iter().all(|(result, _)| result.is_err()), "{label}");
+        assert!(
+            results.iter().any(|(result, _)| {
+                matches!(
+                    result,
+                    Err(PeerRuntimeError::Transport(_) | PeerRuntimeError::NotReached(_))
+                )
+            }),
+            "{label}: no failure on the wire: {results:?}"
+        );
         let waited = timeout(Duration::from_secs(2), async {
             while !(fixture.is_ready() && fixture.state() == PeerProbeState::Absent) {
                 tokio::time::sleep(Duration::from_millis(2)).await;
