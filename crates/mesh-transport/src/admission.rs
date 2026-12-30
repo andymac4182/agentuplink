@@ -17,7 +17,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use mesh_http::{LimitExceeded, SharedByteBudget, SharedByteLimit};
+use mesh_http::{BodyBudget, BodyDirection, LimitExceeded, SharedByteBudget, SharedByteLimit};
 use thiserror::Error;
 use tokio::{
     sync::Notify,
@@ -645,7 +645,7 @@ impl AdmissionBudget {
     ) -> Result<AdmissionReservation, AdmissionError> {
         self.scope.reserve_pair(resource, amount)?;
         Ok(AdmissionReservation {
-            budget: self.clone(),
+            budget: Some(self.clone()),
             resource,
             amount,
         })
@@ -678,7 +678,7 @@ impl AdmissionBudget {
         // charge without decrementing it between handshake and binding.
         reservation.global = None;
         Ok(AdmissionReservation {
-            budget: self.clone(),
+            budget: Some(self.clone()),
             resource: reservation.resource,
             amount: reservation.amount,
         })
@@ -768,7 +768,8 @@ impl SharedByteLimit for PeerScope {
 /// capacity exactly once.
 #[must_use]
 pub struct AdmissionReservation {
-    budget: AdmissionBudget,
+    // Only empty during transfer into the two non-cloneable directions.
+    budget: Option<AdmissionBudget>,
     resource: AdmissionResource,
     amount: usize,
 }
@@ -823,11 +824,11 @@ impl AdmissionReservation {
     /// sub-resources so a stream cannot drift to a different peer budget.
     #[must_use]
     pub const fn budget(&self) -> &AdmissionBudget {
-        &self.budget
+        self.budget.as_ref().expect("live admission reservation")
     }
 
     pub(crate) fn shared_byte_budget(&self) -> SharedByteBudget {
-        self.budget.shared_byte_budget()
+        self.budget().shared_byte_budget()
     }
 
     /// Resource represented by this reservation.
@@ -855,7 +856,71 @@ impl fmt::Debug for AdmissionReservation {
 
 impl Drop for AdmissionReservation {
     fn drop(&mut self) {
-        self.budget.scope.release_pair(self.resource, self.amount);
+        if let Some(budget) = &self.budget {
+            budget.scope.release_pair(self.resource, self.amount);
+        }
+    }
+}
+
+/// Only the second body direction to finish returns the active stream
+/// charge. Retained body bytes have their own independent charge.
+#[must_use]
+pub(crate) struct StreamDirection {
+    body: BodyDirection,
+    stream: Option<AdmissionBudget>,
+}
+
+impl StreamDirection {
+    pub(crate) fn pair(
+        connection: Arc<AtomicUsize>,
+        max_stream: usize,
+        max_connection: usize,
+        max_chunk: usize,
+        mut admission: Option<AdmissionReservation>,
+    ) -> (Self, Self) {
+        if let Some(reservation) = &admission {
+            assert_eq!(reservation.resource, AdmissionResource::ActiveStreams);
+            assert_eq!(reservation.amount, 1);
+        }
+        let (send, recv) = BodyDirection::pair_with_shared_bytes(
+            connection,
+            max_stream,
+            max_connection,
+            max_chunk,
+            admission
+                .as_ref()
+                .map(AdmissionReservation::shared_byte_budget),
+        );
+        // Complete all fallible work before taking over the charge. Only
+        // these two directions can consume this body's shared finish flag.
+        let first = admission.as_ref().map(|r| r.budget().clone());
+        let second = admission.as_mut().and_then(|r| r.budget.take());
+        (
+            Self {
+                body: send,
+                stream: first,
+            },
+            Self {
+                body: recv,
+                stream: second,
+            },
+        )
+    }
+
+    pub(crate) fn budget(&self) -> &Arc<BodyBudget> {
+        self.body.budget()
+    }
+
+    pub(crate) fn finish(self) -> bool {
+        if !self.body.finish() {
+            return false;
+        }
+        if let Some(stream) = self.stream {
+            stream
+                .scope
+                .release_pair(AdmissionResource::ActiveStreams, 1);
+        }
+        true
     }
 }
 

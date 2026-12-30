@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T17:14:38+10:00
+Last updated: 2026-12-30T17:19:22+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6811,3 +6811,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T17:07:20+10:00 | PERF-HOST-34 | verified (all 18 Linux windows and receipts) | The first trial stopped during control setup. The [second trial](https://github.com/andymac4182/agentuplink/actions/runs/52692887677/job/163078671988) completed six orders. `python3 -IB scripts/peer_cost_summary.py --revisions < docs/benchmarks/peer-revisions-20261230.jsonl` checked all 1,080 seconds, populations, digests and costs. `a786da414` returned at least 11,972 verified echoes/s with no errors. `python3 -IB scripts/test_peer_cost_summary.py` passed 14 tests. See the [full counts and cost changes](peer-connection-cost.md#admission-results-on-30-december-2026-utc). |
 | 2026-12-30T17:14:37+10:00 | PERF-HOST-41 | component validation | All 133 enabled mesh-transport release tests passed plus the explicit 20,000-scope timing test. Clippy passed for the library and tests. On macOS arm64, 16 alternating pairs showed median reductions of 54.32% for stream reservations plus shared byte handles and 55.34% for 1 KiB charges. Inline peer state fell from 296 to 200 bytes before contention. The combined HTTP/3 workload remains to run. |
 | 2026-12-30T17:14:38+10:00 | PERF-HOST-42 | new scope | Reuse the body direction lifetime for shared active streams. An admitted stream allocates a second Arc to release the active reservation. Measure the full stream pair, preserve byte charges independently of stream slots, validate both finish orders, cancellation, simultaneous drops, invalid input and unwind, and run the paired HTTP/3 comparison with PERF-HOST-41. |
+| 2026-12-30T17:19:22+10:00 | PERF-HOST-42 | stream ownership validation | The second body direction now returns local and shared capacity. All 135 enabled release library tests passed. Seven race, ownership and cancellation tests passed 200 consecutive rounds with two threads. The paired experiment measured empty and 1 KiB streams, pending comparison with the actual HTTP/3 client and server. |
