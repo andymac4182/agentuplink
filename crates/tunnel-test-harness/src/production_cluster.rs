@@ -8258,8 +8258,9 @@ async fn open_consumer_stream_target(
 
 fn connect_failure_to_harness(error: StreamConnectFailure) -> HarnessError {
     match error {
-        StreamConnectFailure::Status { status, .. } => HarnessError::Http(format!(
-            "authorized consumer was rejected with HTTP status {status}"
+        StreamConnectFailure::Status { status, body } => HarnessError::Http(format!(
+            "authorized consumer was rejected with HTTP status {status} ({})",
+            redacted_admission_failure(body.as_deref())
         )),
         StreamConnectFailure::Harness(error) => error,
     }
@@ -9010,6 +9011,24 @@ mod tests {
             Some(br#"{"code":"RESOURCE_EXHAUSTED","execution":"not_dispatched"}"#)
         ));
         assert!(!is_partition_admission_response(500, Some(owner_not_ready)));
+    }
+
+    #[test]
+    fn consumer_refusals_retain_only_the_status_and_known_admission_fields() {
+        let failure = super::StreamConnectFailure::Status {
+            status: 503,
+            body: Some(
+                br#"{"code":"PEER_UNAVAILABLE","execution":"not_dispatched","extra":"private"}"#
+                    .to_vec(),
+            ),
+        };
+        let super::HarnessError::Http(message) = super::connect_failure_to_harness(failure) else {
+            panic!("missing consumer refusal");
+        };
+        assert_eq!(
+            message,
+            "authorized consumer was rejected with HTTP status 503 (code=PEER_UNAVAILABLE,execution=not_dispatched)"
+        );
     }
 
     #[test]

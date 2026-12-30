@@ -462,7 +462,7 @@ pub(super) async fn race_exact_owner_scope(
         inputs.token,
         contested.id,
         inputs.contested_service,
-        b"tenant-race-winner",
+        "winner",
         inputs.contested_canary,
     )
     .await
@@ -499,7 +499,7 @@ pub(super) async fn race_exact_owner_scope(
         inputs.same_identifier_token,
         inputs.same_identifier_owner.token.device_id,
         inputs.same_identifier_service,
-        b"tenant-race-same-identifier",
+        "same-identifier",
         inputs.same_identifier_canary,
     )
     .await?;
@@ -540,7 +540,7 @@ pub(super) async fn race_exact_owner_scope(
             inputs.token,
             sibling.id,
             inputs.sibling_service,
-            b"tenant-race-sibling",
+            "sibling",
             inputs.sibling_canary,
         )
         .await?;
@@ -667,7 +667,7 @@ pub(super) async fn race_exact_owner_scope(
         inputs.token,
         contested.id,
         inputs.contested_service,
-        b"tenant-race-successor",
+        "successor",
         inputs.contested_canary,
     )
     .await?;
@@ -772,7 +772,7 @@ async fn probe_exact_canary(
     token: &str,
     device_id: Uuid,
     service_id: Uuid,
-    record: &[u8],
+    phase: &'static str,
     expected_canary: &str,
 ) -> Result<bool> {
     let ingress = consumer_addr_other_than(cluster, owner_node)?;
@@ -784,9 +784,15 @@ async fn probe_exact_canary(
         service_id,
         STARTUP_TIMEOUT,
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        HarnessError::Process(format!(
+            "tenant race {phase} admission to owner {owner_node} failed: {error}"
+        ))
+    })?;
+    let record = format!("tenant-race-{phase}");
     let matched = stream
-        .round_trip(record, expected_canary.as_bytes())
+        .round_trip(record.as_bytes(), expected_canary.as_bytes())
         .await
         .is_ok();
     let _ = stream.close().await;
