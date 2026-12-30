@@ -1090,3 +1090,7 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-31T00:33:13+10:00 — On `db71fca58` the unchanged [three-relay recovery drill](tasks.md#redis-cluster-catalog-partitions) passed within the second M7 run. It preserved both revocations, rejected approval replay and released the old listeners. The remaining M7 checks are in progress.
 
 - 2026-12-31T00:42:53+10:00 — New scope for [M7-C06-INT](m7-task-tests.md#m7-c06-int) alongside EC-019. The configured replacement fixture must drain even when a peer does not acknowledge its first packet. The new regression reproduced the two-second timeout and passed with the relay's transport settings on the probe. The full M7 rerun is pending.
+
+- 2026-12-31T00:52:59+10:00 — At `e69f77d9a` both [multi-primary catalog runs](tasks.md#redis-cluster-catalog-partitions) passed on six local TLS nodes per engine. The [protected ingress checks](tasks.md#deployment-identity-extensions) passed for direct CloudFront and the two-hop CloudFront and RFC 9440 profiles. These checks supplement the full M7 run.
+
+- 2026-12-31T01:04:06+10:00 — The [external verifier example](caller-verification.md#test-a-verifier-in-another-language) adds wire-format coverage to [IDP-405 and IDP-406](tasks.md#deployment-identity-extensions). It uses placeholder values and the delegated echo route. TCP ingress and the private relay schema are unchanged.

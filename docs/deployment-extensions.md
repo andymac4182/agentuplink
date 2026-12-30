@@ -15,7 +15,9 @@ the number of Redis primaries or relay peers.
 For example, a deployment using ASAP and User Context Tokens can keep its
 key discovery, replay decisions and delegation checks in its verifier. The
 relay checks the resulting identity and permissions against the current
-catalog. The exit broker only authorizes the gateway handshake.
+catalog. Use the [sample JSON exchange](caller-verification.md#test-a-verifier-in-another-language)
+to check a verifier in any language. The exit broker only authorizes the
+gateway handshake.
 
 **Upgrading a relay cluster.** Move all peers together, including peers
 that use only OIDC. [Private request schema version 2](caller-auth.md#remote-owners-and-credential-handling)

@@ -1,0 +1,45 @@
+{
+  "at_unix_seconds": 1800000000,
+  "request": {
+    "version": 1,
+    "request_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "route": "streaming",
+    "operation": "echo:invoke",
+    "is_upgrade": true,
+    "mode": "bearer",
+    "kind": "delegated",
+    "mechanism": "asap",
+    "audience": "relay.example",
+    "credential": "synthetic",
+    "user_context": "context"
+  },
+  "success": {
+    "version": 1,
+    "request_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "accepted": true,
+    "mode": "bearer",
+    "mechanism": "asap",
+    "audience": "relay.example",
+    "actor": {
+      "issuer": "workload.example",
+      "subject": "workload.example",
+      "not_before": 1799999995,
+      "expires_at": 1800000055,
+      "scopes": ["echo:invoke", "http:invoke"]
+    },
+    "user": {
+      "issuer": "people.example",
+      "subject": "user-1",
+      "not_before": 1799999998,
+      "expires_at": 1800000030,
+      "scopes": ["echo:invoke"],
+      "audience": "relay.example",
+      "delegated_by": "workload.example"
+    }
+  },
+  "denial": {
+    "version": 1,
+    "request_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "accepted": false
+  }
+}

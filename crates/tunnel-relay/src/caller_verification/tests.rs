@@ -225,6 +225,48 @@ fn actor_and_delegation_must_both_be_current_and_authorized() {
 }
 
 #[tokio::test]
+async fn documented_verifier_exchange_matches_the_stock_delegated_route() {
+    let example: serde_json::Value =
+        serde_json::from_str(include_str!("../../../../examples/caller-verifier-v1.json")).unwrap();
+    let file =
+        crate::ServeFile::parse(include_str!("../../../../examples/caller-relay.toml")).unwrap();
+    let cfg = file.config.caller_verification.unwrap();
+    let policy = cfg
+        .policy
+        .iter()
+        .find(|p| p.routes.iter().any(|route| route == "streaming"))
+        .unwrap();
+    let mut req = request(policy);
+    req.audience = &cfg.audience;
+    req.mode = cfg.mode;
+    req.request_id = serde_json::from_value(example["request"]["request_id"].clone()).unwrap();
+    let now = DateTime::from_timestamp(example["at_unix_seconds"].as_i64().unwrap(), 0).unwrap();
+    let local = config();
+    let endpoint = Endpoint::bind(&local);
+    // The file shows two alternative decisions for the same fixed request.
+    for field in ["success", "denial"] {
+        let serve = async {
+            let (mut socket, bytes) = endpoint.receive().await;
+            let frame: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(frame, example["request"]);
+            let response = serde_json::to_vec(&example[field]).unwrap();
+            socket.write_u32(response.len() as u32).await.unwrap();
+            socket.write_all(&response).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(exchange(&local, &req), serve);
+        if field == "denial" {
+            assert_eq!(result.err(), Some(Refusal::Rejected));
+            continue;
+        }
+        let verified = policy.check(&req, result.unwrap(), None, now).unwrap();
+        assert_eq!(verified.actor.subject, SERVICE);
+        assert_eq!(verified.user.unwrap().subject, "user-1");
+        assert_eq!(verified.scopes, BTreeSet::from([ECHO.into()]));
+        assert_eq!(verified.expires_at.timestamp(), now.timestamp() + 30);
+    }
+}
+
+#[tokio::test]
 async fn only_a_bound_denial_is_a_verifier_rejection() {
     let cfg = config();
     let endpoint = Endpoint::bind(&cfg);

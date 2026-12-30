@@ -203,6 +203,32 @@ On cancellation or timeout it closes the socket. A one-use credential may
 have been consumed even when no reply arrived. Obtain a fresh credential
 for a new attempt.
 
+### Test a verifier in another language
+
+[Download the version 1 JSON example](../examples/caller-verifier-v1.json)
+for a delegated echo upgrade. It contains three separate messages and a
+fixed clock. Only send the individual messages over the socket.
+
+1. In a local test, set your verifier's clock to `at_unix_seconds` and use
+   a stub that recognizes the two synthetic inputs. The values `synthetic`
+   and `context` are placeholders. Never accept them in a live verifier.
+2. Encode `request` as UTF-8 JSON, prefix the **byte count** as a four-byte
+   big-endian integer and send the frame. The relay has already removed
+   the `Bearer ` prefix. Compare your framed reply with `success` as JSON.
+   The service can invoke HTTP, but the user and route only allow echo.
+   The effective permission is `echo:invoke` and it expires after 30 seconds.
+3. On a separate connection, use a fresh request ID and have the stub
+   decline the user context. Expect `denial` with that same fresh ID.
+   A real verifier must authenticate both inputs and enforce its replay
+   policy even when the service alone could access a different route.
+
+The relay checks the example with a local Unix socket and the shipped
+route policy. Run it without Redis or any signing keys.
+
+```sh
+cargo test --locked -p tunnel-relay --lib documented_verifier_exchange
+```
+
 ### Service bearer
 
 In `mode = "bearer"` pass the original credential to the local verifier.
