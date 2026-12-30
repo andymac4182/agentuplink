@@ -1022,6 +1022,23 @@ def crate_version(name: str) -> str:
     return version
 
 
+def consumer_source(target_dir: Path, fixture: Fixture) -> Path:
+    """Keep one source file per profile under the gate's single-writer lock."""
+    directory = target_dir / ".boundary-consumers"
+    directory.mkdir(exist_ok=True)
+    path = directory / f"{fixture.name}.rs"
+    if directory.is_symlink() or path.is_symlink():
+        raise GateError(f"expected a regular consumer source in {target_dir}")
+    source = fixture.source.encode("utf-8")
+    if not path.exists() or path.read_bytes() != source:
+        # Never truncate an existing file in a restored target. Even after
+        # interruption the next run compares the bytes, never just a stamp.
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as pending:
+            pending.write(source)
+        os.replace(pending.name, path)
+    return path
+
+
 def check_fixture(
     fixture: Fixture,
     seed: set[tuple[str, str, str | None, str | None]],
@@ -1034,9 +1051,20 @@ def check_fixture(
 ) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix=fixture.name + "-") as directory:
         root = Path(directory)
-        (root / "src").mkdir()
-        (root / "Cargo.toml").write_text(manifest(fixture), encoding="utf-8")
-        (root / "src" / "main.rs").write_text(fixture.source, encoding="utf-8")
+        package = manifest(fixture)
+        if compile_fixture:
+            # A new copy of src/main.rs forces Cargo to rebuild even when
+            # the source is identical. Keep only that input stable. Each
+            # independent manifest and normalized lock is still disposable.
+            source_path = consumer_source(target_dir, fixture)
+            package += (
+                f'\n[[bin]]\nname = {json.dumps(fixture.name)}\n'
+                f'path = {json.dumps(str(source_path))}\n'
+            )
+        else:
+            (root / "src").mkdir()
+            (root / "src" / "main.rs").write_text(fixture.source, encoding="utf-8")
+        (root / "Cargo.toml").write_text(package, encoding="utf-8")
         shutil.copy2(LOCK, root / "Cargo.lock")
         # Cargo runs outside ROOT for the consumer. Rustup would otherwise
         # ignore the workspace pin and silently pick the host default.
@@ -1261,8 +1289,20 @@ def persistent_target_context(target: str | None, cargo: str, toolchain: str) ->
 @contextmanager
 def persistent_target(path: Path, context: dict[str, object]):
     """Lock a caller-selected target and record its build context."""
-    path = path.expanduser().resolve()
-    path.mkdir(parents=True, exist_ok=True)
+    path = path.expanduser()
+    if path.is_symlink() and not path.is_dir():
+        raise GateError("Cargo target must be a directory")
+    path = path.resolve()
+    try:
+        path.mkdir(parents=True)
+    except FileExistsError:
+        if not path.is_dir():
+            raise GateError(f"Cargo target is not a directory: {path}") from None
+    else:
+        # Cargo normally tags directories it creates. Only mark targets
+        # created here, never a caller's pre-existing directory or cache.
+        with (path / "CACHEDIR.TAG").open("x", encoding="ascii") as tag:
+            tag.write("Signature: 8a477f597d28d172789f06886806bc55\n")
     lock_path = path / TARGET_LOCK
 
     with lock_path.open("a+b") as lock_file:
@@ -1432,13 +1472,12 @@ def main(argv: list[str]) -> int:
     # Preserve the original throwaway target for the general gate. The mesh
     # MSRV lane accepts an owned target so it can reuse a warm local build.
     if args.target_dir:
-        target_dir = args.target_dir.expanduser().resolve()
+        target_dir = args.target_dir.expanduser().absolute()
         if args.compile:
             context = persistent_target_context(args.target, args.cargo, toolchain)
             with persistent_target(target_dir, context) as target_dir:
                 run_selected(target_dir)
         else:
-            target_dir.mkdir(parents=True, exist_ok=True)
             run_selected(target_dir)
     else:
         with tempfile.TemporaryDirectory(prefix="m0-20-cargo-target-") as temporary_target:
