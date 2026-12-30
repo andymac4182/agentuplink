@@ -27,9 +27,12 @@ def per_link(one, many):
     }
 
 
-def compare(rows):
-    if not rows or len(rows) % 4:
+def compare(rows, *, expected_keys=None):
+    if not rows or len(rows) % 4 or any(not isinstance(r, dict) for r in rows):
         raise ValueError("expected complete four-process pairs")
+    tagged = any("cpus" in r or ("pair" in r and r.get("memory_metric") == "rss") for r in rows)
+    if tagged or expected_keys is not None:
+        check_event_controls(rows, expected_keys)
     # The original untagged format always used macOS physical footprint.
     metrics = {row.get("memory_metric", "footprint") for row in rows}
     if metrics not in ({"footprint"}, {"rss"}):
@@ -117,33 +120,79 @@ def revision_metrics(row, *, layout="default"):
     return metrics
 
 
-def report_events(rows):
-    """Match four alternating pairs by layout, executable and workload."""
+def event_keys(rows):
+    """Require four alternating pairs and one executable per layout."""
     if len(rows) != 8 or any(not isinstance(r, dict) or r.get("incomplete")
                              or r.get("passed") is not True for r in rows):
         raise ValueError("expected eight passing event windows")
-    layouts = ("default", "compact")
-    hashes = [r.get("sha256") for r in rows[:2]]
-    if (not all(isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h) for h in hashes)
-            or hashes[0] == hashes[1]):
+    builds = [(r.get("binary"), r.get("sha256")) for r in rows[:2]]
+    if (not all(isinstance(b, str) and b and isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h)
+                for b, h in builds) or builds[0][1] == builds[1][1]):
         raise ValueError("expected distinct default and compact binary digests")
+    keys = []
+    for i, row in enumerate(rows):
+        pair = i // 2 + 1
+        index = i % 2 if pair % 2 else 1 - i % 2
+        expected = (pair, ("default", "compact")[index], *builds[index])
+        if event_key(row) != expected:
+            raise ValueError(f"mismatched layout, pair or build in pair {pair}")
+        keys.append(expected)
+    return keys
+
+
+def event_key(row):
+    if type(row.get("pair")) is not int:
+        raise ValueError("invalid event pair number")
+    return row["pair"], row.get("layout"), row.get("binary"), row.get("sha256")
+
+
+def check_event_controls(rows, expected_keys):
+    """Bind the uncapped one-link and 256-link runs to each capacity window."""
+    if len(rows) != 16:
+        raise ValueError("expected 16 event throughput samples")
+    if expected_keys is None:
+        expected_keys = event_keys(rows[::2])
+    cpus = rows[0].get("cpus")
+    if (not isinstance(cpus, list) or len(cpus) != 2
+            or any(type(n) is not int for n in cpus) or not 0 <= cpus[0] < cpus[1]):
+        raise ValueError("expected two ordered Linux CPU IDs")
+    for i, row in enumerate(rows):
+        if (event_key(row) != expected_keys[i // 2] or row.get("cpus") != cpus
+                or any(type(n) is not int for n in row["cpus"])
+                or row.get("test", "connection_cost") != "connection_cost"
+                or row.get("tokio_worker_threads_env") != "2"
+                or row.get("passed") is not True or row.get("incomplete")):
+            raise ValueError(f"mismatched event throughput sample {i + 1}")
+        links, operations = (1, 50_000) if i % 2 == 0 else (256, 128_000)
+        uncapped_metrics(row, links, operations)
+
+
+def report_events(rows, uncapped=None):
+    """Validate both result sets before printing either table."""
+    keys = event_keys(rows)
+    layouts = ("default", "compact")
     pairs = []
     for pair in range(1, 5):
         group = rows[2 * (pair - 1):2 * pair]
         if pair % 2 == 0:
             group.reverse()
-        for row, digest in zip(group, hashes):
-            if (type(row.get("pair")) is not int or row["pair"] != pair
-                    or row.get("sha256") != digest):
-                raise ValueError(f"mismatched pair or build in pair {pair}")
         pairs.append(tuple(revision_metrics(row, layout=layout) for row, layout in zip(group, layouts)))
+    controls = compare(uncapped, expected_keys=keys) if uncapped is not None else None
     report(pairs, layouts)
+    if controls is not None:
+        report(controls, layouts)
 
 
 def saturation_metrics(row):
     """Validate one uncapped peer run on the fixed 256-link workload."""
-    if (row["test"] != "connection_cost" or row["layout"] != "default"
-            or row["links"] != 256 or row["operations"] != 128_000
+    if row["test"] != "connection_cost" or row["layout"] != "default":
+        raise ValueError("expected the default uncapped peer test")
+    return uncapped_metrics(row, 256, 128_000)
+
+
+def uncapped_metrics(row, links, operations):
+    if (type(row["links"]) is not int or type(row["operations"]) is not int
+            or row["links"] != links or row["operations"] != operations
             or row["idle_seconds"] != 6 or row["memory_metric"] != "rss"
             or not math.isfinite(row["seconds"]) or row["seconds"] <= 0):
         raise ValueError("inconsistent saturation workload")
@@ -153,7 +202,7 @@ def saturation_metrics(row):
     if any(not math.isclose(row[key], expected) for key, expected in costs.items()):
         raise ValueError("inconsistent saturation rate or CPU cost")
     for phase in ("idle", "active"):
-        if row[f"{phase}_samples"] < 3:
+        if type(row[f"{phase}_samples"]) is not int or row[f"{phase}_samples"] < 3:
             raise ValueError("insufficient process samples")
         costs[f"{phase}_rss_kib"] = row[f"{phase}_rss_kib"]
         costs[f"{phase}_cpu_cores"] = row[f"{phase}_cpu_cores"]
@@ -162,13 +211,15 @@ def saturation_metrics(row):
     return costs
 
 
-def report_revisions(rows, metrics=revision_metrics):
-    """Pair a candidate with both controls within each run order."""
+def revision_columns(rows, metrics):
     if len(rows) != 18 or any(not isinstance(r, dict) or r.get("incomplete")
                               or r.get("passed") is not True for r in rows):
         raise ValueError("expected 18 passing windows")
     revisions = [r["revision"] for r in rows[:3]]
     hashes = [r["sha256"] for r in rows[:3]]
+    binaries = [r["binary"] for r in rows[:3]]
+    if not all(isinstance(name, str) and name for name in binaries):
+        raise ValueError("missing revision binary")
     for values, size in ((revisions, 40), (hashes, 64)):
         if len(set(values)) != 3 or not all(re.fullmatch(f"[0-9a-f]{{{size}}}", v) for v in values):
             raise ValueError("expected three distinct revisions and binary digests")
@@ -176,11 +227,29 @@ def report_revisions(rows, metrics=revision_metrics):
     for order, sequence in enumerate(itertools.permutations(range(3)), 1):
         for position, index in enumerate(sequence, 1):
             row = rows[3 * (order - 1) + position - 1]
-            if (row["order"], row["position"], row["revision"], row["sha256"]) != (
-                    order, position, revisions[index], hashes[index]):
+            if (type(row["order"]) is not int or type(row["position"]) is not int
+                    or (row["order"], row["position"], row["revision"], row["sha256"], row["binary"]) !=
+                    (order, position, revisions[index], hashes[index], binaries[index])):
                 raise ValueError(f"mismatched order or build in group {order}, position {position}")
             columns[index].append(metrics(row))
-    names = [rev[:9] for rev in revisions]
+    return list(zip(revisions, hashes, binaries)), columns
+
+
+def report_revisions(rows, metrics=revision_metrics, *, uncapped=None):
+    """Compare all six orders and require the same builds in both measurements."""
+    builds, columns = revision_columns(rows, metrics)
+    tables = [columns]
+    if uncapped is not None:
+        controls, costs = revision_columns(uncapped, saturation_metrics)
+        if controls != builds:
+            raise ValueError("saturation builds differ from the fixed-rate builds")
+        tables.append(costs)
+    names = [rev[:9] for rev, _, _ in builds]
+    for table in tables:
+        print_revision_metrics(names, table)
+
+
+def print_revision_metrics(names, columns):
     print("metric", *names, f"vs {names[0]}", f"vs {names[1]}", sep=",")
     for key in columns[0][0]:
         values = [[r[key] for r in column] for column in columns]
@@ -197,15 +266,19 @@ def report_revisions(rows, metrics=revision_metrics):
 if __name__ == "__main__":
     try:
         rows = [json.loads(line) for line in sys.stdin]
-        if sys.argv[1:] == ["--revisions"]:
-            report_revisions(rows)
-        elif sys.argv[1:] == ["--events"]:
-            report_events(rows)
+        modes = {"--revisions": report_revisions, "--events": report_events}
+        if len(sys.argv) in (2, 3) and sys.argv[1] in modes:
+            controls = None
+            if len(sys.argv) == 3:
+                with open(sys.argv[2], encoding="utf-8") as stream:
+                    controls = [json.loads(line) for line in stream]
+            modes[sys.argv[1]](rows, uncapped=controls)
         elif sys.argv[1:] == ["--saturation"]:
             report_revisions(rows, saturation_metrics)
         elif not sys.argv[1:]:
             report(compare(rows))
         else:
-            sys.exit("usage: peer_cost_summary.py [--events | --revisions | --saturation] < samples.jsonl")
-    except (KeyError, TypeError, ValueError, OverflowError) as error:
+            sys.exit("usage: peer_cost_summary.py "
+                     "[--events [file] | --revisions [file] | --saturation] < samples.jsonl")
+    except (KeyError, TypeError, ValueError, OverflowError, OSError) as error:
         sys.exit(f"Invalid paired input: {error}")

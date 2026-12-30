@@ -129,6 +129,5 @@ with a median of −0.85%. These trials do not establish a peak-rate win.
 
 ```sh
 dir=docs/benchmarks/pool-20261230
-python3 -IB scripts/peer_cost_summary.py --revisions < "$dir/peer-fleet.jsonl"
-python3 -IB scripts/peer_cost_summary.py --saturation < "$dir/peer-saturation.jsonl"
+python3 -IB scripts/peer_cost_summary.py --revisions "$dir/peer-saturation.jsonl" < "$dir/peer-fleet.jsonl"
 ```
