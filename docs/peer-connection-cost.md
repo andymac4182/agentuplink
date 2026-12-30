@@ -39,6 +39,30 @@ phase includes task creation and completion. Handshakes are outside both
 phases. Do not extrapolate these results to a relay fleet, WAN, a mounted
 filesystem or a full exit session.
 
+## Paired comparisons on Linux
+
+Use the same release fixtures, alternating order and one-link controls
+as on macOS. This also works with the mount-rs 9P
+`protocol_integration` executable. Keep the workload identical across
+both binaries. The 9P fixture requests the root attributes and the peer
+fixture echoes 1 KiB. Each uses two Tokio workers.
+
+```sh
+python3 -IB scripts/peer-connection-cost.py --links 128 --rounds 2000 --repeats 4 \
+  /path/to/before /path/to/after > paired.jsonl
+python3 -IB scripts/peer_cost_summary.py < paired.jsonl
+```
+
+Linux uses process ticks and resident pages from `/proc/<pid>/stat`.
+The report labels the incremental memory values as RSS. Small or idle
+CPU deltas can fall below tick resolution. Compare within one OS and
+one host. The reporter rejects a mixture of RSS and physical footprint,
+failed runs, mismatched workload sizes and changes in the worker setting
+or idle interval. It still accepts the original macOS footprint files.
+For each metric the paired percentage summarizes changes within each
+repetition, so it can differ from a ratio of the two medians. Capacity
+runs measure the whole process, with no one-link subtraction.
+
 ## Local results on 29 December 2026
 
 Compared the transport at `3da05ece` with the code in `a2f68f41` on

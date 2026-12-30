@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T10:36:22+10:00
+Last updated: 2026-12-30T10:54:03+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2118,6 +2118,7 @@ cargo test --workspace --locked
 | PERF-HOST-13 | [ ] Release the busy data socket future on the first check after a short burst. | in progress | Codex | Keep the existing 500 ms minimum idle time, protect continuous writes, draining, rotation and Ping handling. Verify with paused time and live socket tests. | — |
 | PERF-HOST-14 | [ ] Share each immutable SDK carrier identity across its queued events. | in progress | Codex | Remove the connection ID allocation on every frame. Preserve comparisons by generation and ID, rotation and stale event rejection. Measure event size and check recovery tests. | — |
 | PERF-HOST-15 | [ ] Measure multiple independent relay processes on one physical host. | in progress | Codex | Use one request clock and disjoint client sets. Require coverage in the same full seconds, with per-process readiness, Redis and CPU evidence. Keep single-relay results separate. | — |
+| PERF-HOST-16 | [ ] Compare paired Linux 9P and HTTP/3 connection costs under a fixed workload. | in progress | Codex | Reuse the alternating one-link controls on Linux, distinguish resident memory from macOS footprint and reject mixed measurements. Exercise reporting and repeat the 9P comparison on an isolated host. | — |
 
 ### Idle connections on the relay
 
@@ -6646,3 +6647,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T10:26:45+10:00 | PERF-HOST-12 | telemetry smoke | A local disposable TLS Redis trial with 64 WebSocket exits accounted for 1,400/1,400 verified POSTs. INFO reported 391,944 µs in the two script counters during the sample, including maintenance and drain. The scripts passed on Python 3.9, 3.11 and 3.14. This is an instrumentation check only. |
 | 2026-12-30T10:26:45+10:00 | PERF-HOST-15 | new scope | Measure multiple independent relay processes on one physical host. Use one request clock and disjoint client sets. Require coverage in the same full seconds, with per-process readiness, Redis and CPU evidence. Keep single-relay results separate. |
 | 2026-12-30T10:36:22+10:00 | PERF-HOST-15 | implementation | Added --host-relays with one clock, disjoint devices, per-relay session checks and total process costs. All 25 fleet sampler tests passed on Python 3.9, 3.11 and 3.14. Rust, live process and single-host acceptance runs remain. |
+| 2026-12-30T10:50:29+10:00 | PERF-HOST-16 | new scope | Compare paired Linux 9P and HTTP/3 connection costs under a fixed workload. Reuse the alternating one-link controls on Linux, distinguish resident memory from macOS footprint and reject mixed measurements. Exercise reporting and repeat the 9P comparison on an isolated host. |
+| 2026-12-30T10:54:03+10:00 | PERF-HOST-16 | implementation | Added paired Linux RSS sampling and metadata checks. All six summary tests passed on Python 3.9, 3.11 and 3.14. The original macOS JSONL produced identical CSV. Four more 9P pairs with metadata verified the measured population and successful process exits. Linux reproduction pending. |
