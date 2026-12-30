@@ -27,7 +27,7 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{Catalog, SharedCatalog};
 use tunnel_core::RotationConfig;
-use tunnel_exit_node::ConnectOptions;
+use tunnel_exit_node::{ConnectOptions, DeviceAuth};
 use tunnel_relay::{
     ListenerSocketOptions, ProtectedProxyOptions, Relay, RelayOptions, RunningRelay,
     ViewerCertificateFormat,
@@ -72,7 +72,7 @@ pub async fn verify() -> Result<()> {
     match (result, cleanup) {
         (Ok(()), Ok(())) => {
             println!(
-                "protected-proxy acceptance passed: two_hop_tls=true real_exit_echo=true data_rotation=true reconnect=true cloudfront=true rfc9440=true missing_viewer=true spoofed_header=true expired_viewer=true mismatched_credential=true revoked_credential=true untrusted_last_hop=true direct_origin_blocked=true"
+                "protected-proxy acceptance passed: two_hop_tls=true real_exit_echo=true data_rotation=true reconnect=true cloudfront=true rfc9440=true matching_key_proof=true proof_mismatch_refused=true missing_viewer=true spoofed_header=true expired_viewer=true mismatched_credential=true revoked_credential=true untrusted_last_hop=true direct_origin_blocked=true"
             );
             Ok(())
         }
@@ -105,6 +105,7 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         &origin_server,
         &gateway_client,
         ViewerCertificateFormat::CloudFront,
+        false,
     )
     .await?;
     let gateway = ProtectedGateway::start(
@@ -134,8 +135,8 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         device.id,
         service_id,
         &canary,
-        edge.local_addr(),
-        relay.consumer_addr,
+        (edge.local_addr(), relay.consumer_addr),
+        DeviceAuth::Mtls,
     )
     .await?;
     run_reconnect_flow(
@@ -158,6 +159,7 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         &origin_server,
         &gateway_client,
         ViewerCertificateFormat::Rfc9440,
+        false,
     )
     .await?;
     let rfc_gateway = ProtectedGateway::start(
@@ -250,6 +252,94 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
     )
     .await?;
     mismatch_edge.shutdown().await?;
+
+    // The real viewer proves the enrolled credential. If a gateway supplies
+    // a different valid leaf for that same device UUID, the relay must reject
+    // the proof before accepting a control session or consuming any ticket.
+    let dual = start_protected_relay(
+        harness,
+        &origin_server,
+        &gateway_client,
+        ViewerCertificateFormat::Rfc9440,
+        true,
+    )
+    .await?;
+    let dual_gateway = ProtectedGateway::start(
+        harness,
+        &origin_server,
+        dual.device_addr,
+        &gateway_client,
+        &harness.pki.peer_ca.certificate_pem,
+    )
+    .await?;
+    let dual_edge = SyntheticCloudFront::open_with_format(
+        harness,
+        dual_gateway.local_addr(),
+        &edge_chain,
+        &edge_client.private_key_pem,
+        ViewerCertificateFormat::Rfc9440,
+    )
+    .await?;
+    cloudfront::probe_rejected(
+        dual_edge.local_addr(),
+        viewer_tls.clone(),
+        false,
+        None,
+        Some(http::StatusCode::UPGRADE_REQUIRED),
+    )
+    .await?;
+    cloudfront::run_connected_flow(
+        harness,
+        &rotation,
+        device.id,
+        service_id,
+        &canary,
+        (dual_edge.local_addr(), dual.consumer_addr),
+        DeviceAuth::MtlsAndKeyProof,
+    )
+    .await?;
+    dual_edge.shutdown().await?;
+    let changed_leaf = SyntheticCloudFront::open_with_mode(
+        harness,
+        dual_gateway.local_addr(),
+        &edge_chain,
+        &edge_client.private_key_pem,
+        HeaderMode::Mismatched,
+        Some(mismatched.certificate_der.clone()),
+        ViewerCertificateFormat::Rfc9440,
+    )
+    .await?;
+    let mut profile = cloudfront::write_client_profile(
+        harness,
+        device.id,
+        service_id,
+        &canary,
+        changed_leaf.local_addr(),
+        rotation.clone(),
+    )?;
+    profile.config.connection.device_auth = DeviceAuth::MtlsAndKeyProof;
+    let mut exit = timeout(
+        STARTUP_TIMEOUT,
+        tunnel_exit_node::connect(ConnectOptions::new(profile.config)),
+    )
+    .await
+    .map_err(|_| HarnessError::Timeout("dual proof startup timed out".into()))?
+    .map_err(|_| HarnessError::Process("dual proof client setup failed".into()))?;
+    let refusal = timeout(STARTUP_TIMEOUT, exit.wait_ready()).await;
+    let _ = timeout(CLEANUP_TIMEOUT, exit.stop()).await;
+    changed_leaf.shutdown().await?;
+    dual_gateway.shutdown().await?;
+    cloudfront::shutdown_relay(dual, "protected proxy dual proof shutdown").await?;
+    if !matches!(
+        refusal,
+        Ok(Err(tunnel_exit_node::ClientError::Credential(
+            tunnel_exit_node::credentials::CredentialError::RelayRefusedKeyProof,
+        )))
+    ) {
+        return Err(HarnessError::Process(
+            "expected an explicit proof mismatch refusal".into(),
+        ));
+    }
 
     // Revocation is read from the authoritative Redis catalog, after a
     // previously valid viewer assertion and WebSocket upgrade.
@@ -376,6 +466,7 @@ async fn start_protected_relay(
     server: &crate::CertificateMaterial,
     final_hop: &crate::CertificateMaterial,
     certificate_format: ViewerCertificateFormat,
+    require_proof: bool,
 ) -> Result<RunningRelay> {
     let consumer_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -402,12 +493,19 @@ async fn start_protected_relay(
     .map_err(|error| HarnessError::Pki(format!("protected-proxy final-hop TLS: {error}")))?;
     let pin = tunnel_transport::spki_sha256_from_der(&final_hop.certificate_der)
         .map_err(|error| HarnessError::Pki(format!("protected-proxy final-hop SPKI: {error}")))?;
-    let protected_proxy = ProtectedProxyOptions::new(
-        harness.pki.device_ca.certificate_pem.as_bytes(),
-        harness.pki.peer_ca.certificate_pem.as_bytes(),
-        vec![pin],
-        certificate_format,
-    )
+    let viewer_ca = harness.pki.device_ca.certificate_pem.as_bytes();
+    let peer_ca = harness.pki.peer_ca.certificate_pem.as_bytes();
+    let protected_proxy = if require_proof {
+        ProtectedProxyOptions::new_with_key_proof(
+            viewer_ca,
+            peer_ca,
+            vec![pin],
+            certificate_format,
+            &["localhost".into()],
+        )
+    } else {
+        ProtectedProxyOptions::new(viewer_ca, peer_ca, vec![pin], certificate_format)
+    }
     .map_err(|error| HarnessError::InvalidInput(format!("protected-proxy options: {error}")))?;
     let catalog: SharedCatalog = Arc::new(harness.production_catalog()?);
     let mut options = RelayOptions::new(harness.production_oidc_verifier()?);
@@ -485,10 +583,7 @@ async fn run_reconnect_flow(
     )?;
     let mut handle = timeout(
         STARTUP_TIMEOUT,
-        tunnel_exit_node::connect(ConnectOptions {
-            config: profile.config,
-            cancellation: CancellationToken::new(),
-        }),
+        tunnel_exit_node::connect(ConnectOptions::new(profile.config)),
     )
     .await
     .map_err(|_| {
@@ -585,10 +680,7 @@ async fn run_nonready_exit_attempt(
     )?;
     let mut handle = timeout(
         STARTUP_TIMEOUT,
-        tunnel_exit_node::connect(ConnectOptions {
-            config: profile.config,
-            cancellation: CancellationToken::new(),
-        }),
+        tunnel_exit_node::connect(ConnectOptions::new(profile.config)),
     )
     .await
     .map_err(|_| HarnessError::Timeout(format!("{label} protected-proxy connect timed out")))?

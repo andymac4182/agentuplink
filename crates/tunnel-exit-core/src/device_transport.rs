@@ -191,7 +191,7 @@ impl From<Arc<rustls::ClientConfig>> for DeviceTransport {
 
 impl DeviceTransport {
     /// Build a transport from a validated [`SessionConfig`], a pre-built
-    /// `rustls::ClientConfig`, and (for [`DeviceAuth::KeyProof`]) the device's
+    /// `rustls::ClientConfig`, and (for either protocol proof mode) the device's
     /// key-proof signing material.
     pub fn from_session_config(
         config: &SessionConfig,
@@ -240,7 +240,14 @@ impl DeviceTransport {
                 gateway_credential_provider: None,
                 gateway_credential_scope: None,
             }),
-            DeviceAuth::KeyProof => {
+            DeviceAuth::KeyProof | DeviceAuth::MtlsAndKeyProof => {
+                if config.connection.device_auth == DeviceAuth::MtlsAndKeyProof
+                    && !tls.client_auth_cert_resolver.has_certs()
+                {
+                    return Err(ClientError::Invalid(
+                        "mtls-and-key-proof requires a TLS device certificate",
+                    ));
+                }
                 let material = key_proof.ok_or(ClientError::Invalid(
                     "key-proof transport requires key-proof signing material",
                 ))?;

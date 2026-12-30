@@ -19,6 +19,9 @@ pub struct ProtectedProxyConfig {
     pub last_hop_spki_sha256: Vec<String>,
     /// Encoding used by the viewer certificate assertion headers.
     pub viewer_certificate_format: ViewerCertificateFormat,
+    /// Require a protocol proof for one of these public hostnames, in
+    /// addition to viewer mTLS. An explicit empty array is invalid.
+    pub key_proof_relay_hostnames: Option<Vec<String>>,
 }
 
 impl ProtectedProxyConfig {
@@ -65,6 +68,20 @@ impl ServeConfig {
                 "protected_proxy.last_hop_client_ca must name a separate proxy client CA bundle",
             ));
         }
+        if config
+            .key_proof_relay_hostnames
+            .as_ref()
+            .is_some_and(|names| {
+                !(1..=crate::MAX_KEY_PROOF_HOSTNAMES).contains(&names.len())
+                    || names.iter().any(|name| {
+                        tunnel_protocol::device_proof::normalize_relay_hostname(name).is_none()
+                    })
+            })
+        {
+            return Err(ConfigError::Invalid(
+                "protected_proxy.key_proof_relay_hostnames requires 1..=16 host names without ports",
+            ));
+        }
         config.pins().map(Some)
     }
 
@@ -84,14 +101,23 @@ impl ServeConfig {
             ConfigError::Invalid("cannot read protected proxy last-hop client CA bundle")
         })?;
         ensure_separate_trust_roots(&viewer_ca, &last_hop_ca)?;
-        ProtectedProxyOptions::new(
-            &viewer_ca,
-            &last_hop_ca,
-            pins,
-            config.viewer_certificate_format,
-        )
+        match &config.key_proof_relay_hostnames {
+            Some(names) => ProtectedProxyOptions::new_with_key_proof(
+                &viewer_ca,
+                &last_hop_ca,
+                pins,
+                config.viewer_certificate_format,
+                names,
+            ),
+            None => ProtectedProxyOptions::new(
+                &viewer_ca,
+                &last_hop_ca,
+                pins,
+                config.viewer_certificate_format,
+            ),
+        }
         .map(Some)
-        .map_err(|_| ConfigError::Invalid("invalid protected proxy device/viewer CA bundle"))
+        .map_err(|_| ConfigError::Invalid("invalid protected proxy device trust or proof policy"))
     }
 }
 

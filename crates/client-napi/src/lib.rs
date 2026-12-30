@@ -556,17 +556,19 @@ impl Client {
         // CloudFront exception and the embedded key-proof transport.
         let auth = config.connection.device_auth;
         match auth {
-            DeviceAuth::Mtls => credentials::load_client_config_for_profile(&config),
+            DeviceAuth::Mtls | DeviceAuth::MtlsAndKeyProof => {
+                credentials::load_client_config_for_profile(&config)
+            }
             DeviceAuth::KeyProof => credentials::load_key_proof_client_config_for_profile(&config),
         }
         .map(|_| ())
         .map_err(|_| {
-            let roots = if auth == DeviceAuth::Mtls && !config.is_cloudfront_compatibility_profile()
-            {
-                tunnel_identity::require_ml_dsa_65_root_certificates(ca)
-            } else {
-                tunnel_identity::require_root_certificates(ca)
-            };
+            let roots =
+                if auth != DeviceAuth::KeyProof && !config.is_cloudfront_compatibility_profile() {
+                    tunnel_identity::require_ml_dsa_65_root_certificates(ca)
+                } else {
+                    tunnel_identity::require_root_certificates(ca)
+                };
             if roots.is_err() {
                 preflight_error("SERVER_CA_INVALID")
             } else {

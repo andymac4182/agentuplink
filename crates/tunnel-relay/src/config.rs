@@ -2562,6 +2562,38 @@ consumer_tls_private_key = "consumer-key.pem"
     }
 
     #[test]
+    fn protected_proxy_key_proof_requires_an_explicit_bounded_destination() {
+        let example = include_str!("../../../examples/protected-proxy-relay.toml");
+        for name in ["rfc9440", "cloudfront"] {
+            let base = example.replace("\"rfc9440\"", &format!("\"{name}\""));
+            let single = ServeConfig::parse(&base).unwrap();
+            assert!(
+                single
+                    .protected_proxy
+                    .unwrap()
+                    .key_proof_relay_hostnames
+                    .is_none()
+            );
+            let with = |hosts: &str| {
+                ServeConfig::parse(&format!("{base}\nkey_proof_relay_hostnames = {hosts}\n"))
+            };
+            let dual = with("[\"relay.example.test\"]").unwrap();
+            assert_eq!(
+                dual.protected_proxy
+                    .unwrap()
+                    .key_proof_relay_hostnames
+                    .unwrap(),
+                ["relay.example.test"]
+            );
+            for malformed in ["[]", "[\"\"]", "[\"relay.example.test:443\"]", "[\"*\"]"] {
+                assert!(with(malformed).is_err());
+            }
+            let many = vec!["\"relay.example.test\""; crate::MAX_KEY_PROOF_HOSTNAMES + 1].join(",");
+            assert!(with(&format!("[{many}]")).is_err());
+        }
+    }
+
+    #[test]
     fn protected_proxy_rejects_bad_pins_modes_and_shared_ca_path() {
         let pin = format!("\"{}\"", "ad".repeat(32));
         let valid = protected_proxy_profile(&pin, "cloudfront");

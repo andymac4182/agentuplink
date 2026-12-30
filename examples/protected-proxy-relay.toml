@@ -29,3 +29,7 @@ last_hop_spki_sha256 = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456
 # Choose "rfc9440" for RFC 9440 byte sequences or "cloudfront" for the
 # exact percent escapes produced by CloudFront passthrough.
 viewer_certificate_format = "rfc9440"
+# Optional second proof for ML-DSA-65 deployments. Pair with the exit's
+# [connection] device_auth = "mtls-and-key-proof" and configure the public
+# hostname the exit actually dials. Omit to use viewer mTLS alone.
+# key_proof_relay_hostnames = ["relay.example.test"]

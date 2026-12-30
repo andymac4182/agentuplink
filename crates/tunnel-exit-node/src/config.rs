@@ -1306,6 +1306,17 @@ device_canary = "fixture-one"
         ))
         .expect("key-proof profile");
         assert!(!key_proof.is_cloudfront_compatibility_profile());
+
+        let dual = RuntimeConfig::parse(&format!(
+            "{}\n[connection]\ndevice_auth = \"mtls-and-key-proof\"\n",
+            valid_toml().replace(
+                "relay.example.test/v1/tunnel/control",
+                "abc.cloudfront.net/v1/tunnel/control",
+            )
+        ))
+        .expect("combined viewer and key proof profile");
+        assert_eq!(dual.connection.device_auth, DeviceAuth::MtlsAndKeyProof);
+        assert!(!dual.is_cloudfront_compatibility_profile());
     }
 
     #[test]

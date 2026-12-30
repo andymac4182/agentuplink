@@ -179,12 +179,14 @@ impl PendingProof {
         socket: &mut WebSocket,
         role: DeviceProofRole,
         attachment_ticket: Option<&str>,
+        viewer: Option<&TlsIdentity>,
     ) -> Option<(TlsIdentity, OwnedSemaphorePermit)> {
         prove_device(
             socket,
             &self.config,
             role,
             attachment_ticket,
+            viewer,
             (&self.admission, self.overlap),
         )
         .await
@@ -511,6 +513,7 @@ async fn prove_device(
     config: &DeviceKeyProofConfig,
     role: DeviceProofRole,
     attachment_ticket: Option<&str>,
+    viewer: Option<&TlsIdentity>,
     (admission, overlap): (&Arc<Semaphore>, usize),
 ) -> Option<(TlsIdentity, OwnedSemaphorePermit)> {
     let stage = match role {
@@ -528,6 +531,16 @@ async fn prove_device(
     let outcome = match receive_proof(socket, deadline).await {
         Ok(proof) => challenge
             .verify(config, role, attachment_ticket, &proof, SystemTime::now())
+            // Check before acknowledging the proof, reserving device capacity
+            // or consuming an attachment ticket. A valid key for another
+            // certificate (even for the same device ID) is insufficient.
+            .and_then(|identity| {
+                if viewer.is_some_and(|expected| expected != &identity) {
+                    Err(ProofRefusal::DeviceMismatch)
+                } else {
+                    Ok(identity)
+                }
+            })
             .map_err(|refusal| (refusal, proof.connector_id.clone()))
             .and_then(|identity| {
                 // The device is authenticated: only now does it take a

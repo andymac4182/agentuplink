@@ -178,6 +178,10 @@ pub enum DeviceAuth {
     /// presents no client certificate.
     #[serde(rename = "key-proof")]
     KeyProof,
+    /// Authenticate the edge with viewer mTLS and prove possession of the
+    /// same device credential to the relay on each upgraded WebSocket.
+    #[serde(rename = "mtls-and-key-proof")]
+    MtlsAndKeyProof,
 }
 
 /// The physical device-to-relay transport selected by `[connection]`.
@@ -235,7 +239,7 @@ pub struct ConnectionConfig {
     /// The state behind [`Self::tcp_start`]. Never part of a profile document.
     #[serde(skip)]
     pub tcp_start_state: TcpStartState,
-    /// `"mtls"` (default) or `"key-proof"`.
+    /// `"mtls"` (default), `"key-proof"` or `"mtls-and-key-proof"`.
     pub device_auth: DeviceAuth,
     /// An HTTP proxy to reach the relay through, `http://host:port`. The
     /// client sends `CONNECT` and runs TLS to the relay inside the tunnel, so

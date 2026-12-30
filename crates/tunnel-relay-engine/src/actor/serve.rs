@@ -1361,7 +1361,10 @@ impl Relay {
         );
         let device_key_proof = match &listeners {
             PublicListeners::Embedded(embedded) => Some(embedded.device_key_proof.clone()),
-            PublicListeners::Sockets { .. } => None,
+            PublicListeners::Sockets { .. } => listener_options
+                .protected_proxy
+                .as_ref()
+                .and_then(|proxy| proxy.key_proof.clone()),
         };
         let (device_router, masque_handler) = http::device_router_and_masque(
             handle.clone(),

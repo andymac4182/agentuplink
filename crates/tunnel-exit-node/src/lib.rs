@@ -207,7 +207,7 @@ fn build_device_transport(
             tunnel_exit_core::DeviceTransport::from_session_config(session_config, tls, None)
                 .map_err(ClientError::from)
         }
-        DeviceAuth::KeyProof => {
+        DeviceAuth::KeyProof | DeviceAuth::MtlsAndKeyProof => {
             let credentials =
                 pinned_or_read(&config.credentials).map_err(ClientError::Credential)?;
             let chain = credentials
@@ -218,8 +218,13 @@ fn build_device_transport(
                 .map_err(ClientError::Credential)?;
             let mut pinned = config.credentials.clone();
             pinned.pinned = Some(credentials);
-            let tls =
-                load_embedded_key_proof_client_config(&pinned).map_err(ClientError::Credential)?;
+            // Use one snapshot for both proofs, including during renewal.
+            let tls = if config.connection.device_auth == DeviceAuth::MtlsAndKeyProof {
+                credentials::load_direct_device_client_config(&pinned)
+            } else {
+                load_embedded_key_proof_client_config(&pinned)
+            }
+            .map_err(ClientError::Credential)?;
             tunnel_exit_core::DeviceTransport::from_session_config(
                 session_config,
                 tls,

@@ -203,8 +203,8 @@ async fn run_valid_flow(
             device_id,
             service_id,
             canary,
-            proxy.local_addr(),
-            relay.consumer_addr,
+            (proxy.local_addr(), relay.consumer_addr),
+            tunnel_exit_node::DeviceAuth::Mtls,
         ),
     )
     .await
@@ -236,10 +236,10 @@ pub(crate) async fn run_connected_flow(
     device_id: Uuid,
     service_id: Uuid,
     canary: &str,
-    proxy_addr: SocketAddr,
-    consumer_addr: SocketAddr,
+    (proxy_addr, consumer_addr): (SocketAddr, SocketAddr),
+    device_auth: tunnel_exit_node::DeviceAuth,
 ) -> Result<()> {
-    let profile = write_client_profile(
+    let mut profile = write_client_profile(
         harness,
         device_id,
         service_id,
@@ -247,6 +247,7 @@ pub(crate) async fn run_connected_flow(
         proxy_addr,
         rotation.clone(),
     )?;
+    profile.config.connection.device_auth = device_auth;
     let cancellation = CancellationToken::new();
     let mut handle = timeout(
         STARTUP_TIMEOUT,
@@ -376,6 +377,7 @@ pub(crate) async fn run_revoked_exit_attempt(
         tunnel_exit_node::connect(ConnectOptions {
             config: profile.config,
             cancellation: cancellation.clone(),
+            gateway_credential_provider: None,
         }),
     )
     .await

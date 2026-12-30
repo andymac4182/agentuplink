@@ -86,10 +86,41 @@ consumer listener and private HTTP/3 peer listener keep their own trust
 settings. With no `[protected_proxy]`, direct device mTLS and embedded
 key-proof defaults are unchanged.
 
+## Require proof at both the edge and relay
+
+For deployments with ML-DSA-65 device and server identities, the relay can
+require the exit to sign a fresh challenge after every upgrade. Add the
+following line inside the relay's existing `[protected_proxy]` table.
+
+```toml
+key_proof_relay_hostnames = ["relay.example.test"]
+```
+
+Use one to sixteen public hostnames without ports. These are the names
+the exit dials. They come from operator configuration. The relay never
+derives them from an HTTP host header.
+
+On the exit, set the matching WebSocket mode.
+
+```toml
+[connection]
+transport = "websocket"
+device_auth = "mtls-and-key-proof"
+```
+
+The exit pins a single credential snapshot for both proofs. The gateways
+must preserve the WebSocket subprotocol and subsequent challenge frames.
+The relay matches the proof's verified identity, public key, serial number
+and validity window to this request's viewer identity before acknowledging
+the proof or consuming a data ticket. A missing proof, a different key for
+the same device ID, or a replacement socket offering only mTLS is refused.
+Omitting the relay setting keeps viewer-only admission. This option does
+not enable the classical CloudFront credential exception.
+
 ## Local acceptance
 
-The fixture uses synthetic certificates, loopback TLS proxies, a real exit
-process, the relay's Redis catalog and synthetic echo data. It does not need a
+The fixture uses synthetic certificates, loopback TLS proxies, a real Rust
+exit client, the relay's Redis catalog and synthetic echo data. It does not need a
 CloudFront distribution or other private CDN account. Point it at a disposable
 Redis instance, then run:
 
@@ -101,4 +132,5 @@ TEST_REDIS_URL=redis://127.0.0.1:6379/15 cargo run --locked -p tunnel-test-harne
 The gate covers both header formats, header replacement, missing/malformed,
 expired and unregistered viewer credentials, catalog revocation, an untrusted
 or unpinned final hop, direct-origin refusal, real echo, a data rotation and a
-gateway cut followed by exit reconnect.
+gateway cut followed by exit reconnect. It also exercises the optional dual
+proof across rotation and refuses a different credential for the same device.

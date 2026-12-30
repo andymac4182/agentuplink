@@ -34,6 +34,7 @@ pub struct ProtectedProxyOptions {
     pub(crate) viewer: Arc<KeyProofVerifier>,
     pub(crate) pins: Arc<[SpkiSha256]>,
     pub(crate) certificate_format: ViewerCertificateFormat,
+    pub(crate) key_proof: Option<crate::DeviceKeyProofConfig>,
 }
 
 impl ProtectedProxyOptions {
@@ -70,7 +71,35 @@ impl ProtectedProxyOptions {
             viewer: Arc::new(viewer),
             pins: pins.into(),
             certificate_format,
+            key_proof: None,
         })
+    }
+
+    /// Require protocol proof of the same credential as the viewer certificate
+    /// on every control, data and replacement WebSocket. Both verifiers use
+    /// the supplied device roots. Only ML-DSA-65 device profiles qualify.
+    ///
+    /// # Errors
+    /// Refuses invalid proxy trust, device authorities or proof hostnames.
+    pub fn new_with_key_proof(
+        viewer_ca_pem: &[u8],
+        last_hop_client_ca_pem: &[u8],
+        pins: Vec<SpkiSha256>,
+        certificate_format: ViewerCertificateFormat,
+        relay_hostnames: &[String],
+    ) -> Result<Self, OptionsError> {
+        let mut options = Self::new(
+            viewer_ca_pem,
+            last_hop_client_ca_pem,
+            pins,
+            certificate_format,
+        )?;
+        options.key_proof = Some(
+            crate::DeviceKeyProofConfig::new(viewer_ca_pem, relay_hostnames).map_err(|_| {
+                OptionsError::Invalid("invalid protected proxy key proof configuration")
+            })?,
+        );
+        Ok(options)
     }
 
     /// One pin, or two different ones while the final-hop key is replaced.
