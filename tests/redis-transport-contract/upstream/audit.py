@@ -381,6 +381,9 @@ def roster(target, program):
         check_fixture(ignored, target, module, LIVE_FIXTURE)
     if target == "upstream":
         check_client(names, ignored, program.features)
+    if target == "wave_3c_regressions":
+        require(ignored == {"issue_390_cancelled_incr_does_not_change_real_redis"},
+                "wave_3c_regressions: unexpected live test selection")
     return names, ignored
 
 
@@ -426,9 +429,9 @@ def probes(output):
     return PROBE_NAMES.copy()
 
 
-def transport_options():
+def transport_options(targets=TRANSPORT):
     options = ["-p", "redis-transport", "--lib"]
-    for target in sorted(TRANSPORT - {"redis_transport"}):
+    for target in sorted(targets - {"redis_transport"}):
         options.extend(["--test", target])
     return options
 

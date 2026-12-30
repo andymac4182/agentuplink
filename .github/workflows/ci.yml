@@ -286,6 +286,9 @@ jobs:
           python3 -I -B scripts/test_mesh_mixed_load.py
           python3 -I -B scripts/test_mesh_mixed_report.py
           python3 -I -B scripts/test_mesh_performance_gate.py
+      - name: Check supervised RESP2 case selection and cleanup
+        if: runner.os == 'Linux'
+        run: python3 -I -B -m unittest discover -s tests/redis-transport-contract/upstream -p 'test_*.py'
       - name: Verify mesh release manifest reproducibility
         if: runner.os == 'Linux'
         run: |
