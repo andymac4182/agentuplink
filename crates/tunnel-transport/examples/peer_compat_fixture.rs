@@ -268,8 +268,7 @@ async fn reply(
     stream: PeerServerStream,
     bytes: Vec<u8>,
 ) -> Result<(), tunnel_transport::PeerTransportError> {
-    let (mut send, mut recv) = stream.split();
-    recv.cancel();
+    let (mut send, _finished) = stream.split();
     send.send_response(Response::new(())).await?;
     send.send_chunked(&bytes).await?;
     send.finish().await
@@ -329,19 +328,29 @@ async fn serve(args: Args) -> Result<(), String> {
         let held = handler_held.clone();
         async move {
             match request.uri().path() {
-                "/status" => {
-                    reply(
-                        stream,
-                        count.load(Ordering::SeqCst).to_string().into_bytes(),
-                    )
-                    .await
-                }
-                "/mutate" | "/hold-mutate" => {
-                    if request.uri().path() == "/hold-mutate" {
-                        held.notify_one();
-                        sleep(Duration::from_millis(hold_ms)).await;
+                "/status" | "/mutate" | "/hold-mutate" => {
+                    // All three control calls are empty. Wait for request FIN
+                    // before applying an effect or sending a reply. Cancelling
+                    // this half can reset an HTTP/2 stream still finishing.
+                    let mut stream = stream;
+                    while let Some(chunk) = stream.recv_chunk().await? {
+                        let observed = chunk.into_bytes().len();
+                        if observed != 0 {
+                            return Err(tunnel_transport::PeerTransportError::BodyTooLarge {
+                                observed,
+                                maximum: 0,
+                            });
+                        }
                     }
-                    let value = count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let value = if request.uri().path() == "/status" {
+                        count.load(Ordering::SeqCst)
+                    } else {
+                        if request.uri().path() == "/hold-mutate" {
+                            held.notify_one();
+                            sleep(Duration::from_millis(hold_ms)).await;
+                        }
+                        count.fetch_add(1, Ordering::SeqCst) + 1
+                    };
                     reply(stream, value.to_string().into_bytes()).await
                 }
                 "/hold" => {
