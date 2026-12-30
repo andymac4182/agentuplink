@@ -38,6 +38,13 @@ const raised = async (run: () => Promise<unknown>): Promise<Error> => {
 };
 
 describe('the methods a shell calls', () => {
+  it('rejects a failure record limit that would remove the per-execution bound', async () => {
+    const { remote } = await wire({}, {}, () => {});
+    for (const maxOperationFailures of [Infinity, NaN, 0.5, -1, MAX_OPERATION_FAILURES + 1]) {
+      assert.throws(() => new TunnelJustBashFilesystem({ remote, maxOperationFailures }), RangeError);
+    }
+  });
+
   it('reads text and bytes, and a text read never goes through a byte round trip', async () => {
     const binary = new Uint8Array([0, 1, 2, 250, 255]);
     const { fs } = await mount({ 'notes.txt': 'hello', 'blob.bin': binary });

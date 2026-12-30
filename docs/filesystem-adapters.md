@@ -194,11 +194,49 @@ Tunnel references cannot be resolved by unrelated model providers. To send a fil
 
 ### Live directory tools
 
-**Implemented 2026-09-25 (task row M4-63), first option only.** `createFilesystemTools({ remote })` on `@agent-tunnel/client/ai-sdk` returns `list_directory`, `read_file` (at most `maxReadBytes`, default 64 KiB, with `truncated` measured by reading one byte past the bound), `stat` and — only when the descriptor is writable and advertises `writeFile` — `write_file` (exclusive by default, at most `maxWriteBytes`, refused before dispatch above it). Input schemas are Standard Schema v1 objects with a JSON Schema converter, so `ai` is imported by type only; failures are returned as `{ ok: false, code, outcome, retrySafe }` and only a cancellation is re-thrown. `retrySafe` is `true` for a read that is `not_started` or `failed`, but for `write_file` only when `not_started`, because `failed` on a mutation means "at least this much" (see [filesystem-api.md](filesystem-api.md)). The `files-sdk/ai-sdk` factories and the `bash-tool` wrapper below remain unimplemented. It runs against a real relay and device in [docs/demo/adapters.md](demo/adapters.md).
+**Native tools (M4-63, implemented 2026-09-25).** `createFilesystemTools({ remote })` on `@agent-tunnel/client/ai-sdk` returns `list_directory`, `read_file` (at most `maxReadBytes`, default 64 KiB, with `truncated` measured by reading one byte past the bound), `stat` and — only when the descriptor is writable and advertises `writeFile` — `write_file` (exclusive by default, at most `maxWriteBytes`, refused before dispatch above it). Input schemas are Standard Schema v1 objects with a JSON Schema converter, so `ai` is imported by type only; failures are returned as `{ ok: false, code, outcome, retrySafe }` and only a cancellation is re-thrown. `retrySafe` is `true` for a read that is `not_started` or `failed`, but for `write_file` only when `not_started`, because `failed` on a mutation means "at least this much" (see [filesystem-api.md](filesystem-api.md)). It runs against a real relay and device in [docs/demo/adapters.md](demo/adapters.md).
 
 Provide bounded `read`, `list`, `write` and other granted tools over the shared client, with input schemas and abort propagation. Tool outputs carry explicit `outcome` for partial/unknown mutations and byte/truncation metadata. Credentials, endpoint, user and export are closed-over trusted context; the model cannot choose them.
 
-Alternatively use the supported individual factories from `files-sdk/ai-sdk` over the Files adapter, filtering unsupported URL and ungranted write tools. Bound actual received content, not only a pre-read `head`. Or wrap the just-bash instance with `bash-tool`, preserving structured operation failures and limiting output. Its inspected hydration/text wrapper can UTF-8-decode binary data and fully buffer files; disable automatic initial uploads and do not certify it for binary streaming.
+### Filtered Files SDK AI tools and bash-tool
+
+Applications import the optional factories from the pinned peers and pass
+them to `@agent-tunnel/client/ai-sdk`. Core package imports work without them.
+
+`createFilesSdkAiTools({ remote, files, factories, maxDownloadBytes, readOnly })`
+requires a `Files` instance backed by the same grant-bound `remote`. Supply
+the individual factories from `files-sdk/ai-sdk`. The returned tools depend
+on the operations in the descriptor.
+
+| Tool | Required operations | Needs a writable grant |
+| --- | --- | --- |
+| `listFiles` | `stat`, `readDirectory` | No |
+| `getFileMetadata` | `stat` | No |
+| `downloadFile` | `stat`, `readStream` | No |
+| `uploadFile` | `writeStream` | Yes |
+| `deleteFile` | `stat`, `remove` | Yes |
+| `copyFile` | `copy`, `readStream`, `writeStream` | Yes |
+
+A read-only adapter or `readOnly: true` omits all write tools. No grant
+exposes URL tools. Uploads refuse metadata, cache control and content type
+before I/O. Downloads default to at most 64 KiB. The configured ceiling must
+fit both the descriptor's buffered-file limit and the 10 MiB schema limit.
+The inclusive range requests one extra byte to detect growth after the
+metadata checks. The executor counts received bytes and cancels the stream
+on overflow. Text uses UTF-8 and `binary: true` returns base64.
+
+`createTunnelBashTool({ remote, Bash, createBashTool, maxOperationFailures })`
+exposes only `bash` and leaves network, JavaScript and Python disabled.
+Each overlapping command gets its own shell and `TunnelJustBashFilesystem`
+over the shared connection. Sequential commands reuse the primary shell.
+Read `operationFailures` on the result or on `BashToolExecutionError`.
+The default queue holds 64 records. A smaller limit, including zero, still
+counts every excess record in `dropped`. Each output stream retains up to
+30,000 characters plus a truncation notice. Use a binary file API when
+the bytes must round-trip.
+
+The M4-69 tests run the pinned packages against synthetic loopback files.
+The live relay and device demo is a separate check.
 
 AI SDK's `Experimental_SandboxSession` and `@ai-sdk/sandbox-just-bash` are a separate exact-version integration gate. They include process methods as well as files, have buffering caveats, and the inspected package uses a different just-bash major version. Do not claim this endpoint can be passed directly to them. If prioritized, use remote filesystem operations plus a local simulated Bash for `run`/`spawn`; native remote process execution remains outside this API.
 

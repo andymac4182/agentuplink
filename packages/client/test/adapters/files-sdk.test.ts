@@ -172,6 +172,25 @@ describe('objects over a real socket', () => {
     assert.ok(wired.connection.received.some((message) => message.kind === 'Tread'));
   });
 
+  it('honors cancellation after download metadata and before the deferred body', async () => {
+    const { adapter, wired } = await adapterOver({ 'notes.txt': 'content' });
+    for (const options of [{}, { range: { start: 0, end: 3 } }]) {
+      const controller = new AbortController();
+      const file = await adapter.download('notes.txt', { ...options, signal: controller.signal });
+      const before = wired.connection.received.length;
+      controller.abort();
+      const reader = file.stream().getReader();
+      try {
+        const error = await failure(() => reader.read());
+        assert.equal(error.aborted, true);
+        assert.equal(upstreamWouldRetry(error), false);
+      } finally {
+        reader.releaseLock();
+      }
+      assert.equal(wired.connection.received.length, before, 'cancellation prevents the body request');
+    }
+  });
+
   it("downloads an inclusive range, which is not slice's", async () => {
     const { adapter } = await adapterOver({ 'notes.txt': 'abcdefghij' });
     const whole = await adapter.download('notes.txt');

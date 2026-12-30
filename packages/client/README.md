@@ -161,9 +161,11 @@ UNAUTHENTICATED`, while a grant revision that moved between discovery and
 upgrade is surfaced as `409 CAPABILITIES_CHANGED`. The client does not retry or
 reconnect either case.
 
-So are the four frameworks — `files-sdk` 3.2.2, `@mastra/core` 1.89.0,
-`just-bash` 3.6.4, `ai` 7.1.7 and `@ai-sdk/provider` 4.0.41 — as exact dev
-**and** peer dependencies. `typecheck` is where the adapters are checked against
+The client pins `files-sdk` 3.2.2, `@mastra/core` 1.89.0, `just-bash` 3.6.4,
+`ai` 7.1.7, `@ai-sdk/provider` 4.0.41, `bash-tool` 1.3.19 and `zod` 4.6.7
+as development dependencies and optional peers. Applications can supply
+the pinned factories to [filter Files SDK tools or wrap Bash](../../docs/filesystem-adapters.md#filtered-files-sdk-ai-tools-and-bash-tool).
+The core client loads without those packages. `typecheck` is where the adapters are checked against
 their own declarations, which is the contract compilation
 [`docs/testing.md`](../../docs/testing.md) asks for: every adapter source imports
 the upstream types and is annotated with the upstream interface, with no `any`,

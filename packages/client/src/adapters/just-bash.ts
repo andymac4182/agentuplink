@@ -139,7 +139,7 @@ export interface DrainedFailures {
 export interface TunnelJustBashFilesystemOptions {
   remote: RemoteFilesystem;
   /**
-   * The per-execution record bound. Defaults to `MAX_OPERATION_FAILURES`.
+   * The record bound must be a whole number from zero to `MAX_OPERATION_FAILURES` (default).
    *
    * Configurable because the bound is the behaviour under test and the
    * consumer-side tag quota is 64 as well — so reaching the default by running
@@ -161,6 +161,9 @@ export class TunnelJustBashFilesystem implements IFileSystem {
   constructor(options: TunnelJustBashFilesystemOptions) {
     this.remote = options.remote;
     this.maxFailures = options.maxOperationFailures ?? MAX_OPERATION_FAILURES;
+    if (!Number.isSafeInteger(this.maxFailures) || this.maxFailures < 0 || this.maxFailures > MAX_OPERATION_FAILURES) {
+      throw new RangeError(`maxOperationFailures must be an integer from 0 to ${MAX_OPERATION_FAILURES}`);
+    }
     this.bounds = {
       maxPathBytes: options.remote.descriptor.limits.maxPathBytes,
       maxPathComponents: options.remote.descriptor.limits.maxPathComponents,
