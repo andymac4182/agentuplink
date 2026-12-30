@@ -43,7 +43,16 @@ accounting alive after the stream and connection have gone away. The last
 buffer owner returns bytes through the transport's reservation counters,
 waking waiters on both scopes. A stream derives its byte policy from its
 own admission reservation. Closing the stream releases its slot even if
-the application still holds bytes.
+the application still holds bytes. On the send path the charge travels
+with the actual buffer. An HTTP/2 driver may accept DATA before draining
+it to the socket. Both request and response bodies remain charged during
+that interval, even after the send future returns. Budgeted HTTP/2 writes
+share a per-sender queue window of one maximum chunk. Multiple smaller
+writes can fill the window. A full window waits for the driver's last DATA
+slice to drop, using the same absolute deadline as the write. Returning
+capacity wakes that sender only after releasing the body charge.
+An aggregate budget refusal still returns immediately after queue admission
+and leaves the stream open.
 
 Admission waits use the caller's absolute deadline. A capacity refusal is
 `AdmissionError` at the admission API and identifies peer or global scope. A
@@ -146,6 +155,16 @@ A waiting operation owns a queued-work charge and releases it on admission,
 cancellation or timeout. Hold the returned reservation until the stream
 finishes. When transferring ownership with `into_parts`, retain both the
 ordinary stream reservation and the class permit for that lifetime.
+
+Each class hands out newly available slots in FIFO order among registered
+waiters. A new caller must take the same turn before it can claim capacity.
+Cancelling the first waiter or reaching its deadline passes the turn to
+the next one. The one-permit semaphore orders these attempts. The separate
+class counter enforces the configured capacity, including limits larger
+than the semaphore's own permit range. This ordering covers class admission
+only. Network delivery and the peer and global limits still affect when a
+stream finishes.
+
 `usage()` exposes two fixed sets of counters for saturation, refusals,
 deadlines, cancellation and queue delay. No route or payload determines
 the class.
@@ -158,7 +177,7 @@ and timeout, cancellation, rollback, carrier-race high-water tracking,
 authenticated inbound identity, shared inbound HTTP/3/TCP byte accounting,
 stream return and retained-byte return. The formal workspace models the pure
 capacity decision and class limits with Kani and Lean. Before the rebase,
-`1a365df7e` (same transport sources as `3d8913df2`) passed 21 shared HTTP,
+`1a365df7e` (same transport sources as `e4bb5301b`) passed 21 shared HTTP,
 113 shared transport and 134 relay transport
 unit tests. All 49 carrier tests, 12 automated stall cases and the live
 `PeerRuntime` forwarded HTTP round trip passed. Four manual stall probes

@@ -55,6 +55,24 @@ its last answer is in. If it does not pass, the lane keeps what it has and says
 so. If an answer of ours cannot be read, that lane goes back by itself, logs it
 once and stays there until someone sets it again.
 
+## Reading lane diagnostics
+
+`RedisCatalog::transport_diagnostics()` reads the two maintenance and four
+authorization lanes without sending a Redis command. For each lane, check
+the selected carrier, whether a verified connection is present, whether
+a reconnect is in flight and the cumulative number of reconnect attempts.
+The catalog lane owns reconnect and verifies the primary and run binding
+before accepting the connection. Work retains its original deadline.
+
+A connected `redis-transport` lane also reports the current connection's
+queue and recovery counters. These reset with the connection. An absent
+snapshot means the lane is disconnected or on redis-rs. Use
+`returned_to_redis_rs` to distinguish an automatic fallback after a
+protocol error from an operator's explicit rollback. The snapshots omit
+keys, endpoints, credentials and payloads. They do not establish that a
+write with a lost reply committed. Never replay such a write on the basis
+of a subsequent successful reconnect.
+
 ## Order
 
 1. **The adapter, used by nothing.** The lane's own tests run with both kinds:
