@@ -11,6 +11,9 @@ theorems = [
     "CarrierBackoff.long_recovery_resets",
     "CarrierBackoff.short_recovery_keeps_backoff",
     "PeerAdmission.accepted_reservation_is_nonzero_bounded",
+    "PeerAdmission.refused_peer_preserves_both_counters",
+    "PeerAdmission.refused_global_preserves_other_charges",
+    "PeerAdmission.accepted_pair_is_bounded",
     "PeerAdmission.zero_reservation_is_rejected",
     "PeerAdmission.over_limit_reservation_is_rejected",
     "PeerSilence.progress_resets_suspicion",
@@ -28,6 +31,7 @@ theorems = [
 ]
 
 [harnesses]
+peer_then_global_rolls_back_only_its_own_charge = 5
 carrier_retry_backoff_is_capped_and_does_not_shrink = 2
 recovered_carrier_failure_resets_only_after_the_cap = 2
 initial_suspicion_waits_for_notice_and_round_trips = 2

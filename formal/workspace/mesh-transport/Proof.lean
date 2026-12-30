@@ -105,6 +105,63 @@ theorem over_limit_reservation_is_rejected
     nextUsed used requested maximum = none := by
   simp [nextUsed, Nat.ne_of_gt nonzero, Nat.not_le_of_gt over]
 
+-- The current request can encounter a competing peer reservation before
+-- the global decision. The final release subtracts only the original amount.
+def reservePair (peer total amount peerLimit globalLimit other : Nat) :
+    Bool × Nat × Nat :=
+  match nextUsed peer amount peerLimit with
+  | none => (false, peer, total)
+  | some charged =>
+    let held := (nextUsed charged other peerLimit).getD charged
+    match nextUsed total amount globalLimit with
+    | none => (false, held - amount, total)
+    | some accepted => (true, held, accepted)
+
+theorem refused_peer_preserves_both_counters
+    (peer total amount peerLimit globalLimit other : Nat)
+    (refused : nextUsed peer amount peerLimit = none) :
+    reservePair peer total amount peerLimit globalLimit other = (false, peer, total) := by
+  simp [reservePair, refused]
+
+theorem refused_global_preserves_other_charges
+    (peer total amount peerLimit globalLimit other charged : Nat)
+    (peerOK : nextUsed peer amount peerLimit = some charged)
+    (globalFull : nextUsed total amount globalLimit = none) :
+    reservePair peer total amount peerLimit globalLimit other =
+      (false, peer + (if (nextUsed charged other peerLimit).isSome then other else 0), total) := by
+  obtain ⟨_, amountEq, _⟩ := accepted_reservation_is_nonzero_bounded _ _ _ _ peerOK
+  cases concurrent : nextUsed charged other peerLimit with
+  | none =>
+    simp [reservePair, peerOK, globalFull, concurrent]
+    omega
+  | some next =>
+    obtain ⟨_, nextEq, _⟩ := accepted_reservation_is_nonzero_bounded _ _ _ _ concurrent
+    simp [reservePair, peerOK, globalFull, concurrent]
+    omega
+
+theorem accepted_pair_is_bounded
+    (peer total amount peerLimit globalLimit other finalPeer finalTotal : Nat)
+    (ok : reservePair peer total amount peerLimit globalLimit other =
+        (true, finalPeer, finalTotal)) :
+    0 < amount ∧ peer + amount ≤ finalPeer ∧ finalPeer ≤ peerLimit ∧
+      finalTotal = total + amount ∧ finalTotal ≤ globalLimit := by
+  cases peerOK : nextUsed peer amount peerLimit with
+  | none => simp [reservePair, peerOK] at ok
+  | some charged =>
+    cases globalOK : nextUsed total amount globalLimit with
+    | none => simp [reservePair, peerOK, globalOK] at ok
+    | some accepted =>
+      have globalFacts := accepted_reservation_is_nonzero_bounded _ _ _ _ globalOK
+      have peerFacts := accepted_reservation_is_nonzero_bounded _ _ _ _ peerOK
+      cases concurrent : nextUsed charged other peerLimit with
+      | none =>
+        simp [reservePair, peerOK, globalOK, concurrent] at ok
+        omega
+      | some next =>
+        have otherFacts := accepted_reservation_is_nonzero_bounded _ _ _ _ concurrent
+        simp [reservePair, peerOK, globalOK, concurrent] at ok
+        omega
+
 end PeerAdmission
 
 namespace PeerIsolation
