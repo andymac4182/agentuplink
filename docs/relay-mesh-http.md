@@ -307,6 +307,8 @@ What this does not show:
 
 ## Verified call measurement
 
+See the [matched concurrency sweep](mesh-measurements.md#forwarded-peer-calls) for HTTP/2 and HTTP/3 queue delay, latency and useful throughput at one to eight callers.
+
 For a small closed-loop measurement, build `mesh_bench`, generate two
 synthetic peer identities and start the server on a free loopback UDP
 port. Pass the same certificate directory to the client. For example,

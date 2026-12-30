@@ -1,6 +1,6 @@
-# Cache and coordination measurements
+# Peer, cache and coordination measurements
 
-These runs used [source 2e9ad5f3c](https://github.com/andymac4182/agentuplink/commit/2e9ad5f3c9e078524728932d6fdd0cc854c4dd10)
+The cache, coordination, hedge and crash runs used [source 2e9ad5f3c](https://github.com/andymac4182/agentuplink/commit/2e9ad5f3c9e078524728932d6fdd0cc854c4dd10)
 on macOS 27.0 arm64, ten logical cores, Rust 1.95.0, the unoptimized dev
 profile with debug information and incremental compilation disabled, and
 Redis 8.10.3 for the Redis cases. Other builds used the same host. The
@@ -159,12 +159,110 @@ for trial in 1 2 3 4 5 6 7 8 9 10; do
 done
 ```
 
+## Forwarded peer calls
+
+At eight callers, the reserved bulk slots sat idle. The partition limited
+RPCs to four active streams on each connection, while the shared pool
+reached eight. Median queue p99 rose from 0.038 to 28.687 ms on HTTP/2 and
+from 0.031 to 29.456 ms on HTTP/3. Both carriers had lower median throughput
+with the partition at this load. At lower concurrency the ordering varied.
+Builds were running on the same host. This comparison changes the revision
+and enables isolation together. See the [same-binary experiment](mesh-mixed-load.md)
+for a separate comparison of the setting.
+
+The [64 raw windows](evidence/mesh/rpc-load.jsonl.gz) contain 341,822
+verified requests and replies, or 437,532,160 useful bytes. Every call
+made one attempt. There were zero errors, rejections, refusals, retries,
+duplicate attempts, corrupt responses and timeouts. Wire bytes are unknown.
+Each trial measured six seconds of closed-loop submissions after 1.5 s of
+warmup. Latency runs from submission through verification, including
+admission delay. The nested measurement counts only calls submitted
+during the window, including 240 that finished during the bounded drain.
+Warmup submissions receive no credit. Every trial reached the requested
+number of in-flight callers and stayed below the operation cap.
+
+The shared pool used `6f607d5ecfc482344cdd5b4e80449d9aab465a07` (baseline).
+The partition used `40f8da48b008c4d8ee2e28caefbf1e852d1e9d66` (candidate).
+Both used identical benchmark and measurement sources with the default
+relay adapter, two workers, one reused loopback connection, eight streams,
+8,192 queue entries and an 8 MiB connection body limit. The partition
+reserved four streams per class. Each request carried 256 bytes and each
+response 1,024. No link impairment was configured. The runner at
+`ef4e87f0eb057e3569cc74c7602dfe3870a83ea2` recorded the binary hashes and
+alternated which variant ran first. The host was an Apple M1 Pro with
+ten logical cores and 16 GiB of memory, macOS 27.0 arm64 and Rust 1.100.1.
+
+Counts sum four repeats. Rates and quantiles are medians of the four
+per-window values. Parentheses give the rate range. Worst latency,
+peak active streams and peak queue depth are maxima. Both latency and
+queue delay use nearest rank with at least 100 samples per window.
+
+| Peer | Callers | Build | Calls | Calls/s (range) | MiB/s | p50 ms | p95 ms | p99 ms | Worst ms | Queue p99 ms | Peak active / queued |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| H2 | 1 | baseline | 10598 | 405.1 (385.7–570.5) | 0.49 | 1.096 | 7.718 | 22.586 | 126.357 | 0.037 | 1 / 0 |
+| H2 | 1 | candidate | 11784 | 437.3 (288.5–800.8) | 0.53 | 1.168 | 6.698 | 20.254 | 128.859 | 0.069 | 1 / 0 |
+| H2 | 2 | baseline | 20234 | 844.4 (710.0–973.5) | 1.03 | 1.640 | 6.471 | 13.933 | 77.886 | 0.045 | 2 / 0 |
+| H2 | 2 | candidate | 19127 | 732.6 (597.0–1125.7) | 0.89 | 1.764 | 7.943 | 18.189 | 95.426 | 0.091 | 2 / 1 |
+| H2 | 4 | baseline | 26874 | 1031.1 (881.7–1535.2) | 1.26 | 2.315 | 11.221 | 23.073 | 146.996 | 0.052 | 4 / 0 |
+| H2 | 4 | candidate | 36226 | 1467.0 (693.7–2410.0) | 1.79 | 1.852 | 8.778 | 18.153 | 138.689 | 0.054 | 4 / 2 |
+| H2 | 8 | baseline | 42442 | 1637.8 (1161.8–2636.2) | 2.00 | 3.148 | 15.024 | 29.282 | 154.937 | 0.038 | 8 / 0 |
+| H2 | 8 | candidate | 23881 | 952.3 (907.0–1168.5) | 1.16 | 5.318 | 23.188 | 48.649 | 215.779 | 28.687 | 4 / 8 |
+| H3 | 1 | baseline | 6953 | 284.2 (242.0–348.5) | 0.35 | 2.374 | 9.747 | 20.872 | 139.822 | 0.036 | 1 / 0 |
+| H3 | 1 | candidate | 6186 | 262.4 (182.8–323.3) | 0.32 | 2.504 | 10.815 | 28.942 | 110.717 | 0.143 | 1 / 0 |
+| H3 | 2 | baseline | 12031 | 481.7 (405.5–636.3) | 0.59 | 2.670 | 11.454 | 26.594 | 119.264 | 0.048 | 2 / 0 |
+| H3 | 2 | candidate | 14903 | 613.7 (418.2–838.3) | 0.75 | 2.206 | 9.277 | 17.425 | 120.950 | 0.074 | 2 / 1 |
+| H3 | 4 | baseline | 24343 | 887.8 (730.7–1550.8) | 1.08 | 2.915 | 12.424 | 21.998 | 85.531 | 0.029 | 4 / 0 |
+| H3 | 4 | candidate | 26884 | 940.3 (683.3–1916.7) | 1.15 | 2.849 | 13.154 | 26.722 | 88.856 | 0.039 | 4 / 3 |
+| H3 | 8 | baseline | 27485 | 1036.5 (571.7–1936.2) | 1.27 | 5.380 | 20.453 | 44.347 | 194.366 | 0.031 | 8 / 0 |
+| H3 | 8 | candidate | 31871 | 800.1 (652.7–3059.0) | 0.98 | 7.141 | 25.958 | 49.480 | 148.343 | 29.456 | 4 / 8 |
+
+### Reproduce the paired sweep
+
+In a clean checkout at each binary revision, run the build below and save
+the absolute executable paths as `before_binary` and `after_binary`.
+Use separate target directories for the two checkouts.
+
+```sh
+CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
+  cargo +1.100.1 build --locked -p tunnel-transport --example mesh_bench
+printf '%s/mesh_bench\n' "$(cd "${CARGO_TARGET_DIR:-target}/debug/examples" && pwd)"
+```
+
+In the clean runner checkout, use a new directory outside the repository.
+The runner starts and stops each synthetic peer pair. Calibration mode
+validates the raw measurements without assigning a release threshold.
+
+```sh
+before=6f607d5ecfc482344cdd5b4e80449d9aab465a07
+after=40f8da48b008c4d8ee2e28caefbf1e852d1e9d66
+out="$(mktemp -d)"
+for c in 1 2 4 8; do
+  mkdir "$out/c$c"
+  python3.14 -I -B scripts/mesh-mixed-load.py --link loopback --profile rpc-only \
+    --baseline-revision "$before" --candidate-revision "$after" \
+    --baseline-binary "$before_binary" --candidate-binary "$after_binary" \
+    --baseline-out "$out/c$c/baseline.jsonl" --candidate-out "$out/c$c/candidate.jsonl" \
+    --toolchain rustc-1.100.1 --streams 8 --rpc-slots 4 --bulk-slots 4 --workers 2 \
+    --call-c "$c" --call-in 256 --call-out 1024 --rounds 4 --warm-ms 1500 \
+    --duration-s 6 --seed 741 --min-samples 100 --calibration-only > "$out/c$c.log" || exit 1
+  cat "$out/c$c/baseline.jsonl" "$out/c$c/candidate.jsonl" >> "$out/rpc-load.jsonl"
+done
+```
+
+Use `loads[0].measurement.measurement` for the verified numerator, raw
+nanosecond samples and queue distribution. Compare the same mode, round,
+concurrency and `match_id` across variants. Run
+`cargo +1.95.0 test --locked -p mesh-test-support --lib measurement::tests`
+for the known quantile, insufficient samples, delayed reader, retries,
+duplicate attempts, corrupt replies and failure accounting fixtures.
+
 ## Check the records
 
 Each digest is SHA-256 over the uncompressed JSONL bytes.
 
 | Record | SHA-256 |
 | --- | --- |
+| Forwarded peer calls | `9d664f531608cce93e51eead3248079a325a50cdbff2a08a16db099eaaa7b13f` |
 | Redis load | `27573526f472cb194fc37f2978a7fead265ca9c41d4acf885fdfd87b346f0f2f` |
 | Hedge | `b620b7d4ed717582cfe0d51c7a7d9e6a37965fe6dafd9e5f9802eb1a41a4050a` |
 | Crash | `663bbeb7fea997060f80292fa66734d632f9c5258b4d5e4f7329f51499265037` |
