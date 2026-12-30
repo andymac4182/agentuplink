@@ -35,12 +35,28 @@ The manifest is part of the receipt: its digest is included in the report. Profi
 
 ### Native result records
 
-The gate reads the runner's native rows rather than treating a precomputed comparison summary as samples:
+The gate reads native samples and recomputes the measured values. A summary row alone cannot establish a result.
 
-- **#349 and #350**: schema-1 measurement JSONL rows. Each selected row must identify the full pinned revision, toolchain, features, scenario, load configuration, variant, match ID and repeat. `samples_ns` must contain one latency observation per verified operation and its p99 must match the raw sample set. Throughput is recomputed from verified operations/useful bytes and elapsed time.
+For #349 and #350, supply schema-1 measurement rows with the full revision, toolchain, features, scenario, load, variant, match ID and repeat. Include one raw latency sample per verified operation. The gate recomputes p99, verified operations per second and useful bytes per second. The sample minimum must agree with the declared load. If both metrics use the same input file, each issue receives its own counts and the overall totals count each file digest and line only once.
+
+The Redis cache and coordination driver runs both `direct_eval` and `prepared_evalsha` at **each** revision. Keep both records for each scenario, match and repeat, even when a script is slower. The gate pairs each script with itself across revisions. It checks the dedicated loopback fixture, the rejected corrupt-payload control, and the exact useful byte count. The two scripts within a repeat must use the same key prefix. Across processes only the validated PID prefix may vary. The keyspace, address including port, queue limits and remaining profile must match. Both raw prefixes stay in the paired result.
+
 - **#351**: allocation `ScenarioRecord` rows. Exactly the five shared cache/peer/coordination scenarios are required. The gate checks offered/completed/success/failure totals, required fixtures, cleanup, all allocation repeat vectors, repeated payload work, and that the row is not a synthetic negative-control run. The native runner reports allocation count, requested bytes and peak extra live bytes as per-scenario medians; those values stay one summary observation per scenario. Its raw per-repeat allocation and peak arrays remain in the raw result. The gate does not duplicate a summary value to manufacture repeat-level samples.
 - **#352**: CPU `ScenarioRecord` rows for the same five scenarios. The gate checks verified operations against the repeat denominator, every CPU repeat total/cost, the measured retired-instructions unit and a non-empty counter identity. Unsupported counters and synthetic negative-control runs are rejected.
-- **#361**: mesh-bench outer JSONL rows with nested schema-1 verified call measurements and a concurrent `bulk` phase. The gate checks pinned revision, phase, settings, link, rate, MTU, call verification, bulk progress and errors. Call latency/throughput use verified call operations. Continuous bulk work is compared by bytes per second. `mesh-bench` does not report terminal completion or per-stream verification for its long-lived bulk streams, so the output records those two counters as `null` and reports configured offered streams, transferred bytes and errors separately. It does not invent a stream-completion count.
+For #361 use the mixed profiles from [the native runner](../scripts/mesh-mixed-load.py).
+The gate reconstructs the phase and counterbalanced match from the workload settings.
+It runs the same checks as the workload driver, including one dial, real overlap,
+zero refusals and timeouts, and fully verified request and reply lengths. Keep
+the explicit null rate and MTU for unshaped loopback. Supply both values for
+shaped links. The checker uses each repeat's match ID to compare the two sides
+and groups repeats of the same mode, link, phase and client for the budget.
+
+RPC throughput counts verified calls completed inside the timed window.
+Latency follows submissions through drain, so the two counts may differ.
+The runner reconciles them with the warmup and drain counters. Bulk
+throughput counts only complete exchanges whose request and reply byte
+totals match the specified direction and size. The configured concurrency
+is a workload parameter. The measured exchange count is reported separately.
 
 Across each baseline/candidate pair, the gate requires equal toolchain, feature set, environment, scenario, fixtures, seed, load model, offered rate, concurrency, warmup, duration, timeout, payload, connection count/reuse, measurement limits, topology, link, connection limits and queue limits. Match IDs and repeat keys must pair exactly. For #361 the phase/settings, network rate and MTU are included in the comparison profile. If a runner does not record a condition needed for the comparison, add it to the manifest context; do not infer it from a different sample.
 
@@ -90,12 +106,24 @@ Exit status `0` means all portable checks, every per-case budget, and all negati
 
 `performance.json` uses schema `1`, gate `mesh-performance`, full baseline/candidate commits, a single overall status, and a `metrics` object with `tail_latency`, `verified_throughput`, `allocations`, `cpu` and `mixed_workload`. Each metric has `status`, `direction`, normalized `candidate`, `baseline`, `budget` and per-case `comparisons`. For #381, each normalized budget is `1`: lower-is-better metrics report the worst field/repeat as a fraction of its limit; higher-is-better metrics report the weakest field/repeat as a fraction of its floor. A metric passes only if every case and every field passes.
 
-The report also contains distinct `portable_correctness`, baseline and candidate operation counters, per-issue counters, mixed bulk stream/byte/error accounting, exact input hashes, review metadata and negative-control results. Timeouts, rejections, refusals and errors reconcile with failed operations; the separate refusal count cannot exceed rejections. Baseline and candidate counts are both visible. The #381 contract can therefore require zero candidate timeouts/refusals/errors without losing the detailed counts.
+The report also contains distinct `portable_correctness`, baseline and candidate operation counters, per-issue counters, mixed bulk exchange, byte, refusal, timeout and error counts, exact input hashes, review metadata and negative-control results. Timeouts, rejections, refusals and errors reconcile with failed operations; the separate refusal count cannot exceed rejections. Baseline and candidate counts are both visible. The #381 contract can therefore require zero candidate timeouts/refusals/errors without losing the detailed counts.
 
 `benchmark.jsonl` contains one paired row per matched sample. Each row retains both original JSON records plus their matched profile and counters. Every top-level row is tagged with the candidate's full commit, `source_clean: true`, and a non-empty variant, and `raw_results_sha256` in `performance.json` binds the exact output bytes. These fields match the existing candidate-release manifest check.
 
-The report records four controls: a passing comparison, a deliberately out-of-budget metric sample, a changed-context sample and a removed repeat. The controls must report `passed`, `rejected`, `rejected`, `rejected` respectively for the release gate to pass. The Python tests create temporary synthetic artifacts and Git commits to exercise these controls. Those fixtures are test inputs only; they are not actual measurements or evidence of a reviewed budget, host performance, or release readiness.
+The gate runs a passing sample exactly at the limits and deliberately
+crosses one field at a time across all five metrics. It also changes a
+comparison profile and removes a repeat. The controls test the decision
+rules independently of the measured result. A failing measurement still
+blocks promotion when every control behaves as expected.
 
-## Current evidence boundary
+## Local checks and outstanding release evidence
 
-No real measurement artifacts or budget approval are checked in with this gate. The implementation and synthetic controls validate parsing, pairing, accounting and output shape only. An owner must supply real #349–352 and #361 artifacts from both pinned revisions, record matching host/context data, inspect the measured baseline, and create the reviewed budget before the gate can produce a meaningful performance verdict.
+The local script tests exercise the comparison and the #381 reader together.
+The real Redis driver at `0d360c80f` and `40f8da48b` produced 32 measurements
+with 37,544 verified operations and zero failures on one disposable server.
+The two revisions also supplied five allocation scenarios and 25 CPU
+observations each. Separately, 48 earlier mixed calibration rows passed
+the workload and accounting checks. These inputs exercise the parsers.
+A release verdict requires a single matched campaign for the selected
+baseline and candidate, reviewed host limits and the corresponding
+integration report.
