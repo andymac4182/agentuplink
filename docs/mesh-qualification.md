@@ -626,8 +626,24 @@ forwarded them on healing without dropping bytes. Both paths reported no
 remaining buffers or workers. The fixture distinguishes held bytes from
 discarded datagrams and counts partition drops separately from profile loss
 and teardown. The 12 automated stall tests and two delay tests passed.
-Four opt-in stall probes were excluded. Proving that a stale owner stays
-fenced after healing still requires a Redis-backed multi-relay run.
+Four opt-in stall probes were excluded.
+
+The [integrated run at `90ab47180`](evidence/mesh/integration-90ab47180.json)
+rechecked setup, held TCP traffic, a cut after dispatch, and the owner
+boundary against disposable Redis. The two TCP directions held 50 and 32
+bytes. Both resumed with zero dropped bytes. QUIC forwarded 121 and 106
+datagrams and dropped 3 and 22 respectively. A new call succeeded in
+6.51 ms with two active connections. The replacement identity succeeded
+in 7.64 ms with one connection and the retired identity was rejected.
+Both fault fixtures finished with zero buffered work and zero workers.
+
+Ownership is checked by a separate production scenario in the same gate.
+`one_way_recovery_and_owner_fencing` runs `verify-m7-owner-lease-expiry`.
+It blocks both directions of the Redis proxy so a stranded relay cannot
+renew or release its lease. A direct observer sees expiry. After recovery
+a fresh owner must claim a higher epoch and the old token cannot remove
+the successor. This exercises the authoritative ownership boundary
+separately from the one-way carrier faults.
 
 ## Cache cancellation qualification (#360)
 

@@ -247,3 +247,28 @@ python3.14 -I -B scripts/test_mesh_integration_gate.py
 The controls use synthetic records and temporary repositories. A real
 decision still requires all 43 results from the same candidate, the named
 previous peer and the live fixtures above.
+
+## Local decision at `90ab47180`
+
+All 43 required rows passed on macOS arm64 with Rust 1.100.1 at
+2026-12-30T17:36:01+10:00. The [sanitized result](evidence/mesh/integration-90ab47180.json)
+binds the complete candidate and prior `1b1c6975b` revisions to the
+`peer-compat-fixture` profile. The 25 wire cases include both directions and
+the same-version controls. Seven supervised scenario rows and 11 Cargo rows
+cover the integrated paths. The latter ran 30 named tests, including the
+explicitly selected Redis and M7 tests. All ten coverage groups passed.
+The unsupported carrier was refused before dispatch. Removing a required
+case from the inventory also produced a rejection.
+
+With a candidate relay alongside two prior relays, the rolling fixture
+checked traffic in both directions. Six traffic exits answered 93 calls.
+Ten authorized service calls reached the selected owners. No denied call
+reached an owner. All three prior relays were restored, each confirmed the
+default catalog path and all child processes were reaped.
+
+The summary includes the SHA-256 digests of the private JSONL and rolling
+report. It omits process output and local paths. Release qualification
+still consumes the original gate files and must rerun for a changed
+candidate, including later stream admission changes. This run covers
+local integration only. The workspace, performance and distribution
+checks have independent decisions.

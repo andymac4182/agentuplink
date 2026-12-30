@@ -458,11 +458,13 @@ workspace test or doctest target. After the private-target setup, run
 fixture_trial timeout -k 10s 300s python3 -B "$U/trial.py" offline-transport
 ```
 
-This stage selects the six Transport fixture and stream binaries by name,
-runs the Transport side of the standalone contract, checks the 78 probe
-rows and repeats the four offline supervisor and TLS cases. Run the other
-Transport integration targets through the workspace test gate. The live
-review requirement still applies.
+The offline trial selects the library and all 13 integration binaries with
+scripted cases, including monitor, connection owner and the #390–402
+regressions. It checks that the live INCR regression is still ignored
+before dispatch. The all-live `mesh_redis_acceptance` binary has its own
+Redis gate. This broader local selection does not change the upstream
+source mapping. The trial also runs the Transport side of the standalone
+contract and checks the 78 probe rows.
 
 The runner repeats the four Transport checks for close, parent loss,
 exit attribution and TLS cancellation three times each. The Python
@@ -624,8 +626,12 @@ fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live
 ```
 
 Use the maintained Transport-only selection for a current root workspace
-trial after clearance. It runs 13 Transport contracts, 20 Transport
-`real` tests, two TLS tests and one Cluster connection-mode test.
+trial after clearance. It runs 13 Transport contracts, 22 Transport
+`real` tests, two TLS tests and one Cluster connection-mode test. These
+38 selections span two crates and differ from the per-server matrix below.
+The [cancelled INCR case](../crates/redis-transport/tests/real.rs) waits
+for publication to the owner while holding its only reply slot. A second
+verified connection checks the value before release and after shutdown.
 
 ```sh
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live-transport
@@ -665,10 +671,20 @@ done
 
 #### RESP2 server matrix
 
-On 2026-12-30 the same Linux aarch64 `real` binary passed all 36 tests
-on each of five server versions. It was built with Rust 1.100.1 at
-`861720b54`, with the same crate sources as `59b605d3e`. Each isolated run
-used the selected server executable as `redis-server` on PATH, a private
+On 2026-12-30 a single Linux aarch64 test binary built with Rust 1.100.1
+at `ed5e433a6` passed all 37 cases on each server below. The 185 results
+include the [cancelled increment](../crates/redis-transport/tests/real.rs).
+A retained reply blocks admission while the caller cancels a queued write.
+An independent socket checks that the key stays absent. A later read on
+the original lane and another check after shutdown catch delayed writes.
+The test binary had SHA-256
+`10900d104198db1380cdbc13ae3120e4fe30744bfce5780b35cc99219093d1f5` in all five runs.
+Each run checked fixture cleanup.
+
+The previous run at `861720b54` used the same crate sources as
+`59b605d3e` and passed 36 cases on each server before this test joined
+the supervised fixture. Each isolated run used the selected server
+executable as `redis-server` on PATH, a private
 temporary filesystem and only loopback networking. To repeat the suite
 with one trusted server, use a disposable environment with TLS support
 and run the following from the workspace root.
@@ -682,8 +698,8 @@ The routing test checks every name advertised by `COMMAND` both on its
 own and in a pipeline. The counts include explicit refusals for
 socket-scoped commands. This exercise classifies requests without
 executing arbitrary commands from the server inventory. The other tests
-exercise selected operations over real sockets. The 180 results are five
-runs of one suite, including fixture controls.
+exercise selected operations over real sockets. Each run includes fixture
+controls, so the result count does not represent distinct commands.
 
 | Server | Commands | Subcommands | Pipeline placements | Server image SHA-256 |
 | --- | ---: | ---: | ---: | --- |
@@ -715,6 +731,14 @@ The fixture checks the signature, saved key, snapshot boundary, online
 acknowledgement where required, subsequent changes and partial resumption.
 
 #### Maintained Transport trial result
+
+On the crate sources in `ed5e433a6`, Rust 1.100.1 on macOS arm64 passed
+all 383 crate tests with ignored cases included and strict all-target
+Clippy. The supervised Redis 8.10.3 trial passed 413 offline executions,
+78 probe rows and 38 live selections. The live selections included 13
+upstream contracts, 22 real-server cases, two TLS cases and a Cluster
+case. These overlap the crate tests. The fixture cleanup checks and
+40 Python controls passed.
 
 At `575574744`, Rust 1.100.1 on macOS arm64 passed the 351 selected
 offline checks, 78 probes, 37 Python controls and all 36 live selections

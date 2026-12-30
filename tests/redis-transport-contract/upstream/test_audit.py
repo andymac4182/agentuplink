@@ -408,10 +408,49 @@ class CaseIsolation(unittest.TestCase):
                 trial.contracts("live")
             self.assertEqual(run.call_count, phase + 1)
 
+    def test_offline_plan_includes_each_transport_binary_with_scripted_checks(self):
+        # The separate acceptance binary consists entirely of live Redis tests.
+        test_dir = Path(__file__).resolve().parents[3] / "crates/redis-transport/tests"
+        expected = {p.stem for p in test_dir.glob("*.rs")} - {"mesh_redis_acceptance"}
+        self.assertTrue({"monitor", "owner", "wave_3c_regressions"} <= expected)
+        with patch.object(audit, "suite") as suite:
+            trial.transport_offline_suites()
+        options, targets = suite.call_args.args
+        self.assertEqual(suite.call_args.kwargs["mode"], "offline")
+        self.assertEqual(set(suite.call_args.kwargs["selected"]), targets)
+        self.assertEqual(targets, expected | {"redis_transport"})
+        self.assertIn("--lib", options)
+        self.assertEqual({options[i + 1] for i, flag in enumerate(options) if flag == "--test"}, expected)
+        self.assertTrue({"monitor", "owner", "wave_3c_regressions"}.isdisjoint(audit.TRANSPORT))
+
+    def test_offline_plan_rejects_a_live_increment_that_lost_its_ignore(self):
+        live = "issue_390_cancelled_incr_does_not_change_real_redis"
+        with patch.object(audit, "suite") as selection:
+            trial.transport_offline_suites()
+        real = selection.call_args.kwargs["selected"]["real"]
+        names = trial.fixture("disposable", audit.FIXTURE) | {audit.TLS_GUARD, live}
+        ignored = trial.fixture("disposable", audit.LIVE_FIXTURE)
+        with patch.object(audit, "binaries", return_value={"real": object()}), \
+                patch.object(audit, "listed", side_effect=[names, ignored]), \
+                patch.object(audit, "run_cases") as run, \
+                self.assertRaisesRegex(ValueError, "unreviewed offline"):
+            audit.suite([], {"real"}, mode="offline", selected={"real": real})
+        run.assert_not_called()
+
+    def test_offline_twin_contract_uses_the_disposable_roster(self):
+        with patch.object(trial, "transport_offline_suites"), patch.object(trial, "contracts"), \
+                patch.object(trial, "twin_doctests"), patch.object(trial, "repeat_offline"), \
+                patch.object(audit, "suite") as suite:
+            trial.offline()
+        self.assertEqual(suite.call_args.kwargs["selected"]["redis"],
+                         trial.fixture("disposable", audit.OFFLINE_FIXTURE)
+                         | {"coalesced_tail_is_processed_without_a_follow_up_read"})
+
     def test_current_live_plan_selects_transport_connection_modes(self):
         with patch.object(audit, "suite") as suite:
             trial.live_transport()
         contract, supervised, cluster = suite.call_args_list
+        self.assertEqual(len(contract.kwargs["selected"]["upstream"]), 13)
         self.assertIn("transport", contract.args[0])
         self.assertEqual(contract.kwargs["mode"], "live")
         self.assertEqual(set(supervised.args[1]), {"real", "upstream_tls"})
@@ -432,7 +471,8 @@ class CaseIsolation(unittest.TestCase):
         self.assertIn("exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all", cases["real"])
         self.assertIn("every_command_of_this_redis_has_a_place", cases["real"])
         self.assertIn("exclusive_resp2_valkey_client_modes_are_socket_scoped", cases["real"])
-        self.assertEqual(sum(map(len, cases.values())), 23)
+        self.assertIn("issue_390_cancelled_incr_does_not_change_real_redis", cases["real"])
+        self.assertEqual(sum(map(len, cases.values())), 24)
         self.assertEqual(cluster.kwargs["selected"], {
             "cluster_modes": {"asking_readonly_and_readwrite_work_on_an_owned_cluster_node"},
         })

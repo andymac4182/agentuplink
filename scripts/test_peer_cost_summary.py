@@ -111,6 +111,42 @@ class RevisionCostTests(unittest.TestCase):
         self.assertIn("setup_seconds,14.236,39.552,14.430,+1.18%,-63.44%", lines)
         self.assertIn("cpu_us_per_operation,107.234,112.068,110.572,+3.35%,-1.10%", lines)
 
+    def test_shared_stream_results_account_for_every_offer(self):
+        archive = Path(__file__).resolve().parents[1] / "docs/benchmarks/peer-optimized-20261230.jsonl"
+        rows = [json.loads(line) for line in archive.read_text().splitlines()]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            summary["report_revisions"](rows)
+        lines = output.getvalue().splitlines()
+        self.assertIn("cpu_us_per_operation,107.610,110.851,109.989,+2.05%,-0.15%", lines)
+        candidate = [r for r in rows if r["revision"].startswith("15a9b1ae7")]
+        self.assertEqual(len(candidate), 6)
+        self.assertEqual(min(min(r["completed_per_second"]) for r in candidate), 11_743)
+        self.assertEqual(sum(r["operations"] for r in candidate), 4_319_907)
+        self.assertEqual(sum(r["unsent"] for r in candidate), 19)
+        self.assertEqual(sum(r["answered_after_window"] for r in candidate), 74)
+
+    def test_uncapped_report_checks_distinct_workload_and_cpu_cost(self):
+        rows = [dict(row, test="connection_cost", links=256, operations=128000,
+                     seconds=8, idle_seconds=6, memory_metric="rss", active_cpu_cores=2,
+                     operations_per_second=16000, cpu_us_per_operation=125) for row in self.rows]
+        report = summary["report_revisions"]
+        metrics = summary["saturation_metrics"]
+        output = io.StringIO()
+        with redirect_stdout(output):
+            report(rows, metrics)
+        self.assertIn("cpu_us_per_operation,125.000,125.000,125.000,+0.00%,+0.00%", output.getvalue())
+        self.assertNotIn("minimum_rps", output.getvalue())
+        for field, value in (("links", 255), ("operations", 127999), ("seconds", 0),
+                             ("active_samples", 2), ("active_cpu_cores", 3), ("idle_rss_kib", -1),
+                             ("operations_per_second", 15999), ("sha256", rows[0]["sha256"])):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                report([rows[0], dict(rows[1], **{field: value})] + rows[2:], metrics)
+        with self.assertRaises(ValueError):
+            report(rows)
+        with self.assertRaises(ValueError):
+            report(self.rows, metrics)
+
     def test_missing_failure_and_mixed_builds_produce_no_summary(self):
         for rows in (self.rows[:-1], self.rows[:4] + [None] + self.rows[5:],
                      self.rows[3:6] + self.rows[:3] + self.rows[6:]):
@@ -135,6 +171,32 @@ events = runpy.run_path(str(Path(__file__).with_name('peer_event_cost.py')))
 
 
 class PeerEventCostTests(unittest.TestCase):
+    def test_saturation_binds_same_named_images_to_revision_and_position(self):
+        from unittest.mock import patch
+
+        versions = {Path(s, "peer_stalls"): s for s in ("original", "certificates", "candidate")}
+        hashes = {path: "hash-" + rev for path, rev in versions.items()}
+        schedule = list(events["revision_schedule"](versions))
+        samples = [dict(binary=str(path), links=256, operations=128000) for path, _ in schedule]
+
+        def read(rows):
+            log = "".join(json.dumps(row) + "\n" for row in rows)
+            with patch("subprocess.check_output", return_value=log) as run:
+                result = list(events["saturation_rows"](versions, hashes))
+                self.assertEqual(run.call_args.args[0][-3:], list(versions))
+                return result
+
+        rows = read(samples)
+        self.assertEqual(len(rows), 18)
+        for row, (path, tags) in zip(rows, schedule, strict=True):
+            self.assertEqual(row, dict(binary=path.name, links=256, operations=128000,
+                                       sha256=hashes[path], test="connection_cost", **tags))
+        for bad in (samples[:-1], samples + samples[:1], samples[::-1],
+                    [dict(samples[0], operations=127999)] + samples[1:],
+                    [dict(samples[0], links=128)] + samples[1:]):
+            with self.assertRaises(ValueError):
+                read(bad)
+
     def test_incomplete_setup_keeps_its_position_and_fails_after_all_windows(self):
         import subprocess
         from unittest.mock import patch

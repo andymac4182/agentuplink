@@ -29,9 +29,9 @@ on:
         type: boolean
         default: false
       peer_baseline:
-        description: In peer-revisions, compare against the original transport and this admission implementation
+        description: In peer-revisions, choose an admission baseline or the builds before and after removing redundant certificates
         type: choice
-        options: [initial, partitioned]
+        options: [initial, partitioned, certificates]
         default: initial
       generator_workers:
         description: HTTP/2 generator threads for the capacity suite, sharing one concurrency limit
@@ -90,18 +90,21 @@ jobs:
             node --version
             printf '```\n\n'
           } >> "$GITHUB_STEP_SUMMARY"
-      - name: Check out the pre-admission HTTP/3 control
+      - name: Check out the first HTTP/3 control
         if: inputs.suite == 'peer-revisions'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: a2f0d530cf1a8f1ee0090abd8156ad8fc2108e57
+          ref: ${{ inputs.peer_baseline == 'certificates' && '97631650688bfcc89241330cdc5aa527d497cb2d' || 'a2f0d530cf1a8f1ee0090abd8156ad8fc2108e57' }}
           path: peer-before
           persist-credentials: false
-      - name: Check out the selected admission implementation
+      - name: Check out the second HTTP/3 control
         if: inputs.suite == 'peer-revisions'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.peer_baseline == 'partitioned' && 'a786da4146ffb380c093b9b2693cbfa4de35c9e9' || '2a40311b3a19e618478e17183bde8bcd6bc95543' }}
+          ref: >-
+            ${{ inputs.peer_baseline == 'certificates' && 'b889d36aa7b5f279d0d99f6eda174a24b92f5320' ||
+                inputs.peer_baseline == 'partitioned' && 'a786da4146ffb380c093b9b2693cbfa4de35c9e9' ||
+                '2a40311b3a19e618478e17183bde8bcd6bc95543' }}
           path: peer-admission
           persist-credentials: false
       - name: Verify one host with 20,000 HTTP/3 peers
@@ -111,15 +114,24 @@ jobs:
           TOKIO_WORKER_THREADS: '4'
           PEER_RPS: '12000'
           COMPARE_PEER_EVENTS: ${{ inputs.compare_peer_events }}
+          PEER_BASELINE: ${{ inputs.peer_baseline }}
         run: |
           set -euo pipefail
           export LD_LIBRARY_PATH="$RUNNER_TEMP/agent-uplink-openssl/3.5.10/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           ulimit -Sn "$(ulimit -Hn)"
           mkdir -p "$RUNNER_TEMP/http-load"
           if [[ "$SUITE" == peer-revisions ]]; then
-            python3 -IB scripts/peer_event_cost.py --revisions peer-before peer-admission \
+            extra=()
+            if [[ "$PEER_BASELINE" == certificates ]]; then
+              extra=(--saturation "$RUNNER_TEMP/http-load/peer-saturation.jsonl")
+            fi
+            python3 -IB scripts/peer_event_cost.py --revisions peer-before peer-admission "${extra[@]}" \
               | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
             python3 -IB scripts/peer_cost_summary.py --revisions < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
+            if [[ "$PEER_BASELINE" == certificates ]]; then
+              cat "$RUNNER_TEMP/http-load/peer-saturation.jsonl"
+              python3 -IB scripts/peer_cost_summary.py --saturation < "$RUNNER_TEMP/http-load/peer-saturation.jsonl"
+            fi
             exit 0
           fi
           if [[ "$COMPARE_PEER_EVENTS" == true ]]; then
@@ -335,6 +347,7 @@ jobs:
             ${{ runner.temp }}/http-load/round-trips/serial-*/report.json
             ${{ runner.temp }}/http-load/round-trips/serial-*/report.html
             ${{ runner.temp }}/http-load/peer-fleet.jsonl
+            ${{ runner.temp }}/http-load/peer-saturation.jsonl
             ${{ runner.temp }}/http-load/relay-fleet.jsonl
             ${{ runner.temp }}/http-load/caller/direct.jsonl
             ${{ runner.temp }}/http-load/sockets/transport.txt

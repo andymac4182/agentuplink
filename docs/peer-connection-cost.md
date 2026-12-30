@@ -343,10 +343,14 @@ The threshold remains 10,000 verified responses in every full second.
 
 ### Compare peer admission at 20,000 links
 
-Select `peer-revisions` in the **HTTP load test** workflow. It builds
-the original transport (`a2f0d530c`), an admission baseline and the
-selected commit before starting any measurements. The `peer_baseline`
-input selects `initial` (`2a40311b3`) or `partitioned` (`a786da414`).
+Select `peer-revisions` in the **HTTP load test** workflow. It builds two
+baselines and the selected commit before starting any measurements.
+With `peer_baseline=initial` or `partitioned`, the first build is the
+original transport (`a2f0d530c`). The second is the initial admission
+implementation (`2a40311b3`) or the partitioned version (`a786da414`).
+With `peer_baseline=certificates`, the first two builds are the transport
+before (`976316506`) and after (`b889d36aa`) shortening the certificate
+chain sent by each peer.
 To run locally, pass the first two clean checkout paths from the third
 checkout on a Linux host with enough RAM for both endpoints.
 
@@ -361,6 +365,18 @@ Each process dials eight connections at a time, checks every link,
 observes 12 idle seconds, warms up for five seconds and offers 12,000
 requests/s for 60 seconds. The setup time includes the initial echo
 on each link. Compare revisions within each order to limit time drift.
+
+The `certificates` comparison also passes
+`--saturation peer-saturation.jsonl` to the driver. After the capacity
+test passes, the driver reuses the three executables for all six orders
+of the uncapped `connection_cost` test. Each fresh process uses two
+workers, 256 links, six idle seconds and 500 echoes per link. The
+separate file records the revision, executable hash, position, memory
+and CPU costs, and uncapped rate. This measures throughput changes that
+the fixed offer can hide. Only the 20,000-link runs qualify a host.
+Use `python3 -IB scripts/peer_cost_summary.py --saturation < peer-saturation.jsonl`
+to compare the uncapped Linux runs. Memory here is process RSS for both
+endpoints, including fixed costs.
 
 A setup timeout can leave no request samples. The driver records an
 `incomplete` row with its position, revision, sampler exit code and last
@@ -457,6 +473,46 @@ measurements exclude sockets, TLS, the relay and the catalog.
 ```sh
 cargo test --release --locked -p mesh-transport --lib measure_admitted_stream_pairs \
   -- --ignored --nocapture --test-threads=1
+```
+
+#### Waiting and stream ownership on Linux
+
+The [second comparison](https://github.com/andymac4182/agentuplink/actions/runs/52702950902/job/163106515742)
+used `peer_baseline=partitioned` and four workers. All
+[18 windows](benchmarks/peer-optimized-20261230.jsonl) passed. Each
+held 20,000 authenticated HTTP/3 links, with one TLS identity on each
+side. The counts exclude late replies. These are loopback 1 KiB echoes
+and measure both endpoints in the same process.
+
+| Revision | Verified in 360 s | Slowest second | Unsent | After cutoff | Errors |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Original, `a2f0d530c` | 4,319,922 | 11,923 | 37 | 41 | 0 |
+| Partitioned, `a786da414` | 4,319,929 | 11,749 | 41 | 30 | 0 |
+| Lazy wait lists and shared stream lifetime, `15a9b1ae7` | 4,319,907 | 11,743 | 19 | 74 | 0 |
+
+The first three columns are medians of six measurements. The last two
+are medians of the percentage changes within each order. Each control
+was rebuilt and measured again on this runner.
+
+| Metric | Original | Partitioned | `15a9b1ae7` | vs original | vs partitioned |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All 20,000 links ready (s) | 13.902 | 14.219 | 13.896 | +0.38% | −1.14% |
+| Idle RSS per pair (KiB) | 144.17 | 144.85 | 144.65 | +0.36% | −0.08% |
+| Active RSS per pair (KiB) | 154.68 | 155.14 | 155.08 | +0.27% | −0.03% |
+| Idle CPU per pair per second (µs) | 17.12 | 16.68 | 17.30 | +0.32% | +3.52% |
+| Active CPU per pair per second (µs) | 64.57 | 66.51 | 65.99 | +2.05% | −0.14% |
+| CPU per verified reply (µs) | 107.61 | 110.85 | 109.99 | +2.05% | −0.15% |
+| Scheduled latency p50 (µs) | 1,203 | 1,211.5 | 1,228.5 | +1.92% | +1.25% |
+| Scheduled latency p99 (µs) | 2,508 | 2,527.5 | 2,559 | +2.25% | +1.17% |
+
+Idle RSS fell in all six pairs against the partitioned version. CPU
+per reply fell in three pairs and rose in three. The isolated savings
+above had little effect on end-to-end CPU at this rate. The original
+transport lacked shared admission limits and used less CPU in every
+pair. The timings also include other changes between the listed commits.
+
+```sh
+python3 -IB scripts/peer_cost_summary.py --revisions < docs/benchmarks/peer-optimized-20261230.jsonl
 ```
 
 ### Compare QUIC queue layouts

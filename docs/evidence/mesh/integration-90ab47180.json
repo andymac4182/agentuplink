@@ -1,0 +1,422 @@
+{
+  "candidate_commit": "90ab47180ddcdc322899f1dc5d73cd85c7d47453",
+  "cases": [
+    {
+      "case_id": "compat:admitted-mutation-drains-during-one-peer-replacement",
+      "coverage": "rolling_rollback",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:admitted-read-drains-during-one-peer-replacement",
+      "coverage": "rolling_rollback",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:baseline-client-to-candidate-server",
+      "coverage": "prior_to_candidate",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:baseline-client-to-candidate-server-http1-plain",
+      "coverage": "prior_to_candidate",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:baseline-client-to-candidate-server-http3",
+      "coverage": "prior_to_candidate",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:baseline-mutation-count-after-rollback-is-zero",
+      "coverage": "rolling_rollback",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:baseline-mutation-count-before-refusal",
+      "coverage": "dispatch_certainty",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:baseline-mutation-count-control",
+      "coverage": "mixed_version_matrix",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:baseline-mutation-count-is-one",
+      "coverage": "mixed_version_matrix",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:baseline-same-version-control",
+      "coverage": "mixed_version_matrix",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:baseline-same-version-control-http1-plain",
+      "coverage": "mixed_version_matrix",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:baseline-same-version-control-http3",
+      "coverage": "mixed_version_matrix",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:baseline-serves-new-streams-after-rollback",
+      "coverage": "rolling_rollback",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:candidate-client-to-baseline-server",
+      "coverage": "candidate_to_prior",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:candidate-client-to-baseline-server-http1-plain",
+      "coverage": "candidate_to_prior",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:candidate-client-to-baseline-server-http3",
+      "coverage": "candidate_to_prior",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:candidate-mutation-count-after-replacement-is-zero",
+      "coverage": "rolling_rollback",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:candidate-mutation-count-control",
+      "coverage": "mixed_version_matrix",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:candidate-mutation-count-is-one",
+      "coverage": "mixed_version_matrix",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:candidate-only-carrier-refused-by-baseline",
+      "coverage": "dispatch_certainty",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:candidate-same-version-control",
+      "coverage": "mixed_version_matrix",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:candidate-same-version-control-http1-plain",
+      "coverage": "mixed_version_matrix",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:candidate-same-version-control-http3",
+      "coverage": "mixed_version_matrix",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:candidate-serves-new-streams-after-replacement",
+      "coverage": "rolling_rollback",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "compat:refused-mutation-was-not-dispatched",
+      "coverage": "dispatch_certainty",
+      "source_kind": "mesh-compat-qualify",
+      "status": "passed"
+    },
+    {
+      "case_id": "dispatch-certainty",
+      "coverage": "dispatch_certainty",
+      "source_kind": "cargo-test",
+      "status": "passed",
+      "tests": [
+        "admission_before_dispatch",
+        "owner_loss_after_effect"
+      ]
+    },
+    {
+      "case_id": "identity-isolation",
+      "coverage": "identity_isolation",
+      "failure_count": 0,
+      "scenario": "authenticated-identity-isolation",
+      "source_kind": "mesh-qualify",
+      "status": "passed",
+      "success_count": 20
+    },
+    {
+      "case_id": "issue-348-coordination",
+      "coverage": "coordination",
+      "failure_count": 0,
+      "scenario": "coordination-model",
+      "source_kind": "mesh-qualify",
+      "status": "passed",
+      "success_count": 77
+    },
+    {
+      "case_id": "issue-353-fault",
+      "coverage": "fault_cases",
+      "source_kind": "cargo-test",
+      "status": "passed",
+      "tests": [
+        "origin_amplification_qualification_reports_memory_controls",
+        "origin_amplification_qualification_reports_redis_controls"
+      ]
+    },
+    {
+      "case_id": "issue-354-fault",
+      "coverage": "fault_cases",
+      "failure_count": 0,
+      "scenario": "paired-hedge-qualification",
+      "source_kind": "mesh-qualify",
+      "status": "passed",
+      "success_count": 384
+    },
+    {
+      "case_id": "issue-355-fault",
+      "coverage": "fault_cases",
+      "source_kind": "cargo-test",
+      "status": "passed",
+      "tests": [
+        "redis_owner_outage_qualification_reports_bounded_recovery"
+      ]
+    },
+    {
+      "case_id": "issue-356-fault",
+      "coverage": "fault_cases",
+      "failure_count": 0,
+      "scenario": "redis-restart",
+      "source_kind": "mesh-qualify",
+      "status": "passed",
+      "success_count": 23
+    },
+    {
+      "case_id": "issue-357-fault",
+      "coverage": "fault_cases",
+      "source_kind": "cargo-test",
+      "status": "passed",
+      "tests": [
+        "abrupt_peer_process_crash_recovers_bounded_work"
+      ]
+    },
+    {
+      "case_id": "issue-358-fault",
+      "coverage": "fault_cases",
+      "failure_count": 0,
+      "scenario": "peer-identity-rotation-both",
+      "source_kind": "mesh-qualify",
+      "status": "passed",
+      "success_count": 20
+    },
+    {
+      "case_id": "issue-359-fault",
+      "coverage": "fault_cases",
+      "source_kind": "cargo-test",
+      "status": "passed",
+      "tests": [
+        "a_transport_that_stops_after_its_handshake_is_not_chosen",
+        "asymmetric_tcp_directions_hold_independently_and_heal",
+        "a_cut_after_dispatch_is_not_replayed_on_another_carrier",
+        "one_way_recovery_and_owner_fencing"
+      ]
+    },
+    {
+      "case_id": "issue-360-fault",
+      "coverage": "fault_cases",
+      "source_kind": "cargo-test",
+      "status": "passed",
+      "tests": [
+        "http2_cache_transfer_cancellation_qualification",
+        "http3_cache_transfer_cancellation_qualification"
+      ]
+    },
+    {
+      "case_id": "issue-363-corrupt-cache",
+      "coverage": "fault_cases",
+      "source_kind": "cargo-test",
+      "status": "passed",
+      "tests": [
+        "corruption::corruption_qualification_joins_faults_fallback_cleanup_and_restart"
+      ]
+    },
+    {
+      "case_id": "issue-364-budget-pressure",
+      "coverage": "fault_cases",
+      "source_kind": "cargo-test",
+      "status": "passed",
+      "tests": [
+        "shared_memory_and_disk_pressure_emits_a_reproducible_report"
+      ]
+    },
+    {
+      "case_id": "issue-370-composed-cache",
+      "coverage": "fault_cases",
+      "failure_count": 0,
+      "scenario": "complete-cache-stack",
+      "source_kind": "mesh-qualify",
+      "status": "passed",
+      "success_count": 46
+    },
+    {
+      "case_id": "issue-371-relay-forwarding",
+      "coverage": "dispatch_certainty",
+      "source_kind": "cargo-test",
+      "status": "passed",
+      "tests": [
+        "production_forwarding",
+        "pin_withdrawal_during_rotation",
+        "cancellation_under_pressure",
+        "a_list_reaches_each_relay_over_the_first_transport_that_works",
+        "quic_that_never_gets_to_http3_is_not_chosen",
+        "a_replaced_key_is_used_for_new_requests_while_old_ones_finish",
+        "withdrawing_a_key_ends_its_streams_at_once",
+        "a_write_that_is_dropped_part_way_ends_its_own_stream_alone"
+      ]
+    },
+    {
+      "case_id": "issue-372-opt-in-catalog",
+      "coverage": "coordination",
+      "source_kind": "cargo-test",
+      "status": "passed",
+      "tests": [
+        "default_and_opt_in_catalogs_share_the_authoritative_namespace",
+        "lanes_change_to_the_transport_and_back_and_no_caller_fails",
+        "m7_severed_redis_lanes_fail_once_then_reconnect_to_the_same_primary",
+        "one_lost_group_reply_requires_readback_for_every_renewal_without_replay",
+        "one_malformed_group_reply_cannot_confirm_or_reject_any_renewal",
+        "a_batch_of_claims_with_lost_replies_is_unknown_to_every_caller",
+        "restart::redis_transport_switch_survives_restart_and_returns_to_default"
+      ]
+    },
+    {
+      "case_id": "ownership-fencing",
+      "coverage": "ownership_fencing",
+      "failure_count": 0,
+      "scenario": "redis-restart",
+      "source_kind": "mesh-qualify",
+      "status": "passed",
+      "success_count": 23
+    },
+    {
+      "case_id": "payload-integrity",
+      "coverage": "payload_integrity",
+      "source_kind": "cargo-test",
+      "status": "passed",
+      "tests": [
+        "http3_large_reference_peer_disk_qualification"
+      ]
+    }
+  ],
+  "completed_at": "2026-12-30T17:36:01+10:00",
+  "coverage": {
+    "candidate_to_prior": "passed",
+    "coordination": "passed",
+    "dispatch_certainty": "passed",
+    "fault_cases": "passed",
+    "identity_isolation": "passed",
+    "mixed_version_matrix": "passed",
+    "ownership_fencing": "passed",
+    "payload_integrity": "passed",
+    "prior_to_candidate": "passed",
+    "rolling_rollback": "passed"
+  },
+  "directional_observations": {
+    "MESH_ASYMMETRIC_RECOVERY": {
+      "active_connections": 2,
+      "active_workers_after_cleanup": 0,
+      "buffered_after_cleanup": 0,
+      "ingress_to_owner_dropped": 3,
+      "ingress_to_owner_forwarded": 121,
+      "owner_to_ingress_dropped": 22,
+      "owner_to_ingress_forwarded": 106,
+      "recovery_ms": 6.51
+    },
+    "MESH_ASYMMETRIC_TCP": {
+      "active_workers_after_cleanup": 0,
+      "buffered_after_cleanup": 0,
+      "reply_blocked_bytes": 32,
+      "reply_dropped_bytes": 0,
+      "reply_forwarded_bytes": 16089,
+      "request_blocked_bytes": 50,
+      "request_dropped_bytes": 0,
+      "request_forwarded_bytes": 16240
+    },
+    "MESH_IDENTITY_RECOVERY": {
+      "active_connections": 1,
+      "recovery_ms": 7.64
+    }
+  },
+  "feature_set": [
+    "peer-compat-fixture"
+  ],
+  "negative_controls": {
+    "incompatible_peer": "rejected",
+    "missing_result": "rejected"
+  },
+  "previous_commit": "1b1c6975bbc033f16440bd6552bf8f170c7e2607",
+  "raw_result_count": 43,
+  "raw_results_sha256": "e100b51dfb4c7e799967a1048ea51cce0ab3926c9ca488ba86acff5f569256ce",
+  "rolling": {
+    "admitted_receipts": 10,
+    "answered_per_traffic_exit": [
+      12,
+      18,
+      19,
+      18,
+      13,
+      13
+    ],
+    "candidate_relays": 1,
+    "denied_receipts": 0,
+    "prior_relays": 2,
+    "prior_relays_after_rollback": 3,
+    "relays": 3,
+    "report_sha256": "60321e6c00fbc2dfb9b74b8cb92df9597f0ccff7f7618177f0864a304ce192b0",
+    "return_to_off_confirmed_for_every_relay": true,
+    "same_disposable_redis": true,
+    "teardown": {
+      "authority_reaped": true,
+      "disposable_redis_reaped": true,
+      "relay_children_reaped": 3
+    }
+  },
+  "schema": 1,
+  "scope": "local-integration-summary",
+  "source_counts": {
+    "cargo-test": 11,
+    "mesh-compat-qualify": 25,
+    "mesh-qualify": 7
+  },
+  "status": "passed",
+  "test_invocations": 30,
+  "tested_peer_commits": [
+    "90ab47180ddcdc322899f1dc5d73cd85c7d47453",
+    "1b1c6975bbc033f16440bd6552bf8f170c7e2607"
+  ]
+}

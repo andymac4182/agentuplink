@@ -426,9 +426,9 @@ def probes(output):
     return PROBE_NAMES.copy()
 
 
-def transport_options():
+def transport_options(targets=TRANSPORT):
     options = ["-p", "redis-transport", "--lib"]
-    for target in sorted(TRANSPORT - {"redis_transport"}):
+    for target in sorted(targets - {"redis_transport"}):
         options.extend(["--test", target])
     return options
 

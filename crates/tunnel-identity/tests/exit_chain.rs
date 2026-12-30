@@ -1,8 +1,8 @@
 //! Which certificates an exit sends, and that a relay admits it with them.
 //!
-//! A new exit leaves the authority's own certificate out. An old one sends
-//! every certificate of its file, as the loader for a PEM key still does. The
-//! relay's side is the same for both and is not changed.
+//! Both direct client loaders and the relay omit their own authority's
+//! self-signed root. Use the compatibility loader to exercise a legacy
+//! client that presents the complete chain from the file.
 
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ use rustls::{
     ClientConfig, ClientConnection, ServerConfig, ServerConnection, pki_types::ServerName,
 };
 use tunnel_identity::{
+    TlsConfigError, load_client_config_from_pem_with_alpn,
     load_direct_device_client_config_from_pem_with_alpn,
     load_direct_device_client_config_from_signing_key_with_alpn,
     load_direct_device_server_config_from_pem_with_alpn,
@@ -76,9 +77,11 @@ fn leaf(above: &Authority, server: bool) -> (String, String) {
 /// The relay, which trusts `root` alone.
 fn relay(root: &Authority) -> (Arc<ServerConfig>, String) {
     let own = authority("relay", None);
-    let (certificate, key) = leaf(&own, true);
+    let rollover = authority("relay", Some(&own));
+    let (certificate, key) = leaf(&rollover, true);
+    let chain = certificate + &rollover.certificate.pem() + &own.certificate.pem();
     let config = load_direct_device_server_config_from_pem_with_alpn(
-        certificate.as_bytes(),
+        chain.as_bytes(),
         key.as_bytes(),
         root.certificate.pem().as_bytes(),
         ALPN,
@@ -98,8 +101,18 @@ fn new_exit(chain: &str, key: &str, relay_ca: &str) -> Arc<ClientConfig> {
     .expect("new exit")
 }
 
-fn old_exit(chain: &str, key: &str, relay_ca: &str) -> Arc<ClientConfig> {
+fn pem_exit(chain: &str, key: &str, relay_ca: &str) -> Arc<ClientConfig> {
     load_direct_device_client_config_from_pem_with_alpn(
+        chain.as_bytes(),
+        key.as_bytes(),
+        relay_ca.as_bytes(),
+        ALPN,
+    )
+    .expect("direct PEM exit")
+}
+
+fn old_exit(chain: &str, key: &str, relay_ca: &str) -> Arc<ClientConfig> {
+    load_client_config_from_pem_with_alpn(
         chain.as_bytes(),
         key.as_bytes(),
         relay_ca.as_bytes(),
@@ -134,6 +147,9 @@ fn admitted(relay: &Arc<ServerConfig>, exit: Arc<ClientConfig>) -> Result<usize,
                 .expect("the exit trusts the relay");
         }
         if !relay.is_handshaking() && !exit.is_handshaking() {
+            // Keep the same-name rollover certificate the client needs.
+            let presented = exit.peer_certificates().expect("server certificates");
+            assert_eq!(presented.len(), 2, "relay leaf and rollover issuer");
             let chain = relay.peer_certificates().expect("an exit has certificates");
             let identity = tunnel_identity::parse_leaf_identity(chain).expect("identity");
             assert!(identity.role().is_device());
@@ -141,6 +157,38 @@ fn admitted(relay: &Arc<ServerConfig>, exit: Arc<ClientConfig>) -> Result<usize,
         }
     }
     panic!("the handshake doesn't end");
+}
+
+#[test]
+fn even_an_omitted_root_must_meet_the_local_certificate_policy() {
+    let trusted = authority("root", None);
+    let ca = trusted.certificate.pem();
+    let classical = authority_params("classical")
+        .self_signed(&KeyPair::generate().expect("classical key"))
+        .expect("classical root")
+        .pem();
+    let (leaf_pem, key) = leaf(&trusted, true);
+    let chain = leaf_pem + &classical;
+    assert!(matches!(
+        load_direct_device_server_config_from_pem_with_alpn(
+            chain.as_bytes(),
+            key.as_bytes(),
+            ca.as_bytes(),
+            ALPN,
+        ),
+        Err(TlsConfigError::CertificatePolicy(_))
+    ));
+    let (leaf_pem, key) = leaf(&trusted, false);
+    let chain = leaf_pem + &classical;
+    assert!(matches!(
+        load_direct_device_client_config_from_pem_with_alpn(
+            chain.as_bytes(),
+            key.as_bytes(),
+            ca.as_bytes(),
+            ALPN,
+        ),
+        Err(TlsConfigError::CertificatePolicy(_))
+    ));
 }
 
 #[test]
@@ -179,6 +227,8 @@ fn an_exit_gets_in_with_every_kind_of_authority() {
         let chain = certificate + &behind.concat();
         let new = admitted(&relay, new_exit(&chain, &key, &relay_ca));
         assert_eq!(new, Ok(sent), "a new exit, {what}");
+        let pem = admitted(&relay, pem_exit(&chain, &key, &relay_ca));
+        assert_eq!(pem, Ok(sent), "a PEM exit, {what}");
         let old = admitted(&relay, old_exit(&chain, &key, &relay_ca));
         assert_eq!(old, Ok(1 + behind.len()), "an old exit, {what}");
     }
@@ -194,7 +244,7 @@ fn an_exit_of_another_authority_stays_out() {
     let (certificate, key) = leaf(&impostor, false);
     for behind in [&impostor, &root] {
         let chain = certificate.clone() + &behind.certificate.pem();
-        for exit in [new_exit, old_exit] {
+        for exit in [new_exit, pem_exit, old_exit] {
             let result = admitted(&relay, exit(&chain, &key, &relay_ca));
             assert!(result.is_err(), "{result:?}");
         }
@@ -203,7 +253,7 @@ fn an_exit_of_another_authority_stays_out() {
     let middle = authority("middle", Some(&root));
     let (certificate, key) = leaf(&middle, false);
     let chain = certificate + &root.certificate.pem();
-    for exit in [new_exit, old_exit] {
+    for exit in [new_exit, pem_exit, old_exit] {
         let result = admitted(&relay, exit(&chain, &key, &relay_ca));
         assert!(result.is_err(), "{result:?}");
     }

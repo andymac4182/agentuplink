@@ -99,13 +99,15 @@ def transport_offline_suites():
     # Unit tests and stream-only binaries run in full. Each
     # executable with a fixture must match its entire scripted roster.
     regular = fixture("disposable", audit.OFFLINE_FIXTURE)
-    audit.suite(audit.transport_options(), audit.TRANSPORT, mode="offline", selected={
-        "redis_transport": None, "connect": None, "lease": None, "shared": None,
-        "modes": None, "reply_control": None, "pubsub": None, "tracking": None,
+    # Local regressions belong in this trial without adding upstream source credit.
+    targets = audit.TRANSPORT | {"monitor", "owner", "wave_3c_regressions"}
+    selected = dict.fromkeys(targets)
+    selected.update({
         "cluster_modes": regular,
         "real": regular | {audit.TLS_GUARD},
         "upstream_tls": fixture("tls_disposable", audit.OFFLINE_FIXTURE),
     })
+    audit.suite(audit.transport_options(targets), targets, mode="offline", selected=selected)
 
 
 def offline_transport():
@@ -116,6 +118,7 @@ def offline_transport():
 
 def offline():
     transport_offline_suites()
+    regular = fixture("disposable", audit.OFFLINE_FIXTURE)
     audit.suite(["-p", "redis-twin"], audit.TWIN, mode="offline", selected={
         "redis_twin": None,
         "redis": regular | {"coalesced_tail_is_processed_without_a_follow_up_read"},
@@ -147,6 +150,7 @@ def transport_live_suites(extra_real=frozenset()):
 def live_transport():
     contracts("live", clients=(True,))
     transport_live_suites({
+        "issue_390_cancelled_incr_does_not_change_real_redis",
         "exclusive_resp2_subscriptions_deliver_binary_messages",
         "exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all",
         "every_command_of_this_redis_has_a_place",

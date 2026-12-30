@@ -24,7 +24,7 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
-use crate::admission_model::next_used;
+use crate::admission_model::{next_used, try_reserve_pair};
 
 /// A bounded resource accounted at both peer and global scope.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -611,12 +611,12 @@ impl PeerScope {
         }
         let peer_counter = self.peer.counter(resource);
         let global_counter = self.global.counter(resource);
-        peer_counter.reserve(amount, resource, AdmissionScope::Peer)?;
-        if let Err(error) = global_counter.reserve(amount, resource, AdmissionScope::Global) {
-            peer_counter.release(amount);
-            return Err(error);
-        }
-        Ok(())
+        try_reserve_pair(
+            amount,
+            |n| peer_counter.reserve(n, resource, AdmissionScope::Peer),
+            |n| global_counter.reserve(n, resource, AdmissionScope::Global),
+            |n| peer_counter.release(n),
+        )
     }
 
     fn release_pair(&self, resource: AdmissionResource, amount: usize) {

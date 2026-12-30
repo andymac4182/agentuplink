@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("mesh-performance-gate.py")
@@ -254,45 +255,83 @@ class MeshPerformanceGateTests(unittest.TestCase):
             "evidence": evidence,
         }
 
-    def mixed_row(self, side, revision):
-        scenario = "integrated_relay_mixed_call"
-        match_id = "match-361"
-        measurement = self.measurement(revision, side, "mesh-bench-call", match_id, 0, payload=24)
-        measurement["load"].update({"concurrency": 2, "connection_count": 1, "warmup_ms": 0,
-                                    "match_id": match_id, "variant": side})
-        measurement["measurement"]["latency"]["samples_ns"] = [2_000_000, 3_000_000, 4_000_000]
-        measurement["measurement"]["latency"].update({"sample_count": 3, "p99_ns": 4_000_000,
-                                                       "p50_ns": 3_000_000, "p95_ns": 4_000_000,
-                                                       "worst_ns": 4_000_000})
-        measurement["measurement"].update({"useful_bytes": 72, "useful_bytes_per_second": 72})
-        measurement["measurement"]["operations_per_second"] = 3
-        phase = (
-            f"call,c=2,dur=1,warm=0,in=8,out=16,min-samples=3,match={match_id},"
-            f"variant={side},repeat=0+bulk,dir=down,k=2,dur=1,warm=0"
-        )
-        bulk_bytes = 2000 if side == "baseline" else 2500
+    def mixed_row(self, side, revision, repeat=1):
+        profile, mode = "mixed-down", "h2"
+        settings = dict(call_c=2, call_in=8, call_out=16, warm_ms=0, duration_s=1,
+                        bulk_k=2, bulk_bytes=500, pause_ms=0, min_samples=3, repeat=repeat)
+        workload = dict(settings, streams=4, rpc_slots=2, bulk_slots=2, seed=741, workers=2)
+        match_id = GATE.MIXED["match_id"](mode, profile, repeat, workload)
+        phase = GATE.MIXED["phase_parts"](profile, side=side, match_id=match_id, **settings)
+        order = GATE.MIXED["counterbalanced_order"](repeat)
+        measurement = self.measurement(revision, side, "mesh-bench-call", match_id, repeat, payload=24)
+        measurement["load"].update(warmup_ms=0, match_id=match_id)
+        measurement["environment"]["mode"] = mode
+        bulk_done = 4 if side == "baseline" else 5
+        bulk_bytes = bulk_done * settings["bulk_bytes"]
+        common = dict(errors=0, elapsed_ns=1_000_000_000, timeouts=0, refusals=0,
+                      peak_charged_bytes=1024, peak_queue=1,
+                      queue_delay_total_ms=0.5, queue_delay_max_ms=0.25,
+                      warmup_completions=0, drained_completions=0)
         return {
-            "source_commit": revision,
-            "source_clean": True,
-            "variant": side,
-            "settings": "adapter=relay",
-            "link": "0:0",
-            "round": 0,
-            "client_node": 0,
-            "phase": phase,
-            "rate_mbit": 400,
-            "mtu": 1500,
+            "source_commit": revision, "revision": revision, "source_clean": True,
+            "variant": side, "mode": mode, "profile": profile, "isolation": GATE.MIXED["SIDES"][side],
+            "settings": "adapter=relay", "workload_settings": workload,
+            "match_id": match_id, "repeat": repeat, "round": repeat,
+            "pair_order": order, "trial_order": order.index(side),
+            "actual_dials": 1, "overlapped_operations": 2, "client_node": 0,
+            "connections_per_peer": 1, "streams_per_connection": 4, "rpc_slots": 2, "bulk_slots": 2,
+            "phase": phase, "link": "0:0", "rate_mbit": 400, "mtu": 1500,
             "loads": [
-                {"load": "call", "done": 3, "latency_samples": 3, "errors": 0,
-                 "bytes": 72, "elapsed_ns": 1_000_000_000,
-                 "verified_replies": 3, "verified_reply_bytes": 48,
-                 "verified_requests": 3, "verified_request_bytes": 24,
-                 "measurement": measurement},
-                {"load": "bulk", "done": 0, "latency_samples": 0, "errors": 0,
-                 "bytes": bulk_bytes, "elapsed_ns": 1_000_000_000,
-                 "mb_per_second": round(bulk_bytes / 1_000_000, 3)},
+                dict(common, load="call", done=3, latency_samples=3, bytes=72,
+                     verified_replies=3, verified_reply_bytes=48,
+                     verified_requests=3, verified_request_bytes=24,
+                     p50_ms=3.0, p95_ms=4.0, p99_ms=4.0, measurement=measurement),
+                dict(common, load="bulk", done=bulk_done, bytes=bulk_bytes,
+                     verified_requests=bulk_done, verified_replies=bulk_done,
+                     verified_request_bytes=0, verified_reply_bytes=bulk_bytes,
+                     mb_per_second=bulk_bytes / 1_000_000),
             ],
         }
+
+    def test_mixed_sample_requires_overlap_and_counts_only_verified_bulk_exchanges(self):
+        def read(rows):
+            source = {"rows": rows, "context": self.context("361"), "sha256": "1" * 64}
+            return GATE.mixed_observations("baseline", source, self.baseline, self.profile)
+
+        rows = [self.mixed_row("baseline", self.baseline, repeat) for repeat in (1, 2)]
+        checked, reasons = read(rows)
+        self.assertFalse(reasons)
+        self.assertEqual(checked[0]["case_key"], checked[1]["case_key"])
+        self.assertNotEqual(checked[0]["match_id"], checked[1]["match_id"])
+        self.assertEqual(checked[0]["bulk"]["verified_exchanges"], 4)
+        for change in (
+            lambda r: r.update(overlapped_operations=0),
+            lambda r: r.update(actual_dials=2),
+            lambda r: r.update(match_id="another-pair"),
+            lambda r: r.update(isolation=1),
+            lambda r: r.update(link="loopback"),
+            lambda r: r.update(phase=r["phase"] + ",k=4"),
+            lambda r: r["loads"][0].update(warmup_completions=2),
+            lambda r: r["loads"][1].update(verified_replies=0),
+            lambda r: r["loads"][1].update(verified_reply_bytes=1000),
+            lambda r: r["loads"][1].update(timeouts=1),
+            lambda r: r["loads"][1].update(refusals=1),
+        ):
+            row = self.mixed_row("baseline", self.baseline)
+            change(row)
+            with self.subTest(change=change), self.assertRaises(GATE.GateError):
+                read([row])
+
+    def test_mixed_throughput_counts_in_window_completions_and_latency_follows_drain(self):
+        row = self.mixed_row("baseline", self.baseline)
+        row.update(link="loopback", rate_mbit=None, mtu=None)
+        row["loads"][0].update(done=2, drained_completions=1, bytes=48, verified_requests=2,
+                               verified_replies=2, verified_request_bytes=16, verified_reply_bytes=32)
+        source = {"rows": [row], "context": self.context("361"), "sha256": "1" * 64}
+        checked, reasons = GATE.mixed_observations("baseline", source, self.baseline, self.profile)
+        self.assertEqual(reasons, [])
+        self.assertEqual(checked[0]["values"]["verified_operations_per_second"], 2)
+        self.assertEqual(checked[0]["counts"]["verified"], 3)
 
     def write_comparison(self, mutate=None):
         sources = {}
@@ -419,9 +458,7 @@ class MeshPerformanceGateTests(unittest.TestCase):
         self.assertEqual(report["candidate_counts"]["rejections"], 0)
         self.assertEqual(report["candidate_counts"]["refusals"], 0)
         self.assertEqual(report["candidate_counts"]["errors"], 0)
-        self.assertEqual(report["candidate_mixed_bulk"]["offered_streams"], 2)
-        self.assertIsNone(report["candidate_mixed_bulk"]["completed_streams"])
-        self.assertIsNone(report["candidate_mixed_bulk"]["verified_streams"])
+        self.assertEqual(report["candidate_mixed_bulk"]["verified_exchanges"], 5)
         self.assertEqual(report["candidate_mixed_bulk"]["transferred_bytes"], 2500)
         self.assertEqual(report["candidate_mixed_bulk"]["errors"], 0)
         self.assertEqual(report["negative_controls"], {
@@ -440,6 +477,121 @@ class MeshPerformanceGateTests(unittest.TestCase):
         checked, _ = RELEASE.check_performance(report_path, benchmark_path, self.repo, self.candidate)
         self.assertEqual(checked["status"], "passed")
 
+    def redis_records(self, revision, side):
+        rows = []
+        for case, operation in GATE.REDIS_WORKLOADS.items():
+            for script in sorted(GATE.REDIS_SCRIPTS):
+                row = self.measurement(revision, side, case, f"match-{case}", 0)
+                row["environment"].update(
+                    redis_address="127.0.0.1:64111",
+                    redis_keyspace="mesh-cache-load-qualification",
+                    fixture_key_prefix="p123" if side == "baseline" else "p345",
+                )
+                row["measurement"]["operation_class"] = operation
+                row["load"]["variant"] = script
+                row["fixtures"] = [
+                    {"name": name, "required": True, "status": "available"}
+                    for name in ("dedicated_loopback_redis", "known_size_negative_control")
+                ]
+                row["load"]["fixture_control"].update(
+                    redis_fixture="dedicated_loopback",
+                    same_length_corrupt_negative_control="rejected_before_run",
+                    known_size_bytes=str(row["load"]["payload_bytes"]),
+                )
+                rows.append(row)
+        return rows
+
+    def test_native_redis_scripts_pair_by_revision_without_rewriting_raw_results(self):
+        def native(issue, side, rows):
+            if issue not in ("349", "350"):
+                return rows
+            return [*self.redis_records(rows[0]["revision"], side), rows[1]]
+
+        manifest = self.write_comparison(native)
+        for issue in ("349", "350"):
+            for entry in manifest["sources"][issue].values():
+                entry["context"]["workload_cases"]["integrated_cache"] = sorted(GATE.REDIS_WORKLOADS)
+        self.write(self.manifest_path, json.dumps(manifest))
+        status, report, raw = self.run_compare(self.write_budget())
+        self.assertEqual(status, 0)
+        RELEASE.check_performance(report, raw, self.repo, self.candidate)
+        pairs = [json.loads(line) for line in raw.read_text().splitlines()]
+        paired = [row for row in pairs if "redis_script" in row["measurement_profile"]]
+        self.assertEqual(len(paired), 8)
+        for row in paired:
+            profile = row["measurement_profile"]
+            self.assertNotIn("fixture_key_prefix", profile["environment"])
+            self.assertEqual(profile["environment"]["redis_address"], "127.0.0.1:64111")
+            for side, expected in [("baseline", "p123"), ("candidate", "p345")]:
+                original = row[side + "_raw"]
+                self.assertEqual(original["environment"]["fixture_key_prefix"], expected)
+                self.assertEqual(original["load"]["variant"], profile["redis_script"])
+
+    def test_native_redis_rejects_partial_mislabelled_and_incomparable_samples(self):
+        context = self.context("349")
+        context["workload_cases"]["integrated_cache"] = sorted(GATE.REDIS_WORKLOADS)
+
+        def observations(side, change=None):
+            rev = self.baseline if side == "baseline" else self.candidate
+            rows = self.redis_records(rev, side)
+            if change:
+                change(rows)
+            rows.append(self.measurement(rev, side, "integrated_relay_call", "rpc", 0))
+            source = {"rows": rows, "context": context, "sha256": "0" * 64}
+            return GATE.direct_measurement_observations("349", side, source, rev, self.profile)[0]
+
+        for change in (
+            lambda r: r.pop(),
+            lambda r: r[0]["load"].update(variant="baseline"),
+            lambda r: r[0]["measurement"].update(operation_class="unverified"),
+            lambda r: r[0]["load"].update(repeat=99),
+            lambda r: r[0]["load"].update(payload_bytes=2),
+            lambda r: r[0]["load"].update(warmup_ms=0),
+            lambda r: r[0]["load"].update(minimum_latency_samples=100),
+            lambda r: r[0]["measurement"].update(useful_bytes=999),
+            lambda r: r[0]["fixtures"].pop(),
+            lambda r: r[0]["load"]["fixture_control"].update(same_length_corrupt_negative_control="skipped"),
+            lambda r: r[0]["environment"].update(fixture_key_prefix="p987"),
+            lambda r: r[0]["environment"].update(variant="candidate"),
+            lambda r: r[0]["load"]["fixture_control"].update(redis_fixture="shared"),
+            lambda r: r[0]["environment"].update(redis_address="192.0.2.1:6379"),
+            lambda r: r[0]["environment"].update(redis_keyspace="other"),
+            lambda r: r[0]["environment"].update(fixture_key_prefix="shared"),
+        ):
+            with self.subTest(change=change), self.assertRaises(GATE.GateError):
+                observations("baseline", change)
+
+        def other_port(rows):
+            for row in rows:
+                row["environment"]["redis_address"] = "127.0.0.1:64112"
+
+        with self.assertRaisesRegex(GATE.GateError, "incomparable"):
+            GATE.compare_observation_profiles(
+                observations("baseline"), observations("candidate", other_port), "349"
+            )
+
+    def test_controls_exercise_each_field_even_when_a_later_metric_misses_regressions(self):
+        budget = json.loads(self.write_budget().read_text())
+        grouped, reasons = GATE.read_observations(*GATE.load_input_manifest(self.manifest_path))
+        metrics = GATE.build_metric_report(GATE.metric_observations(grouped), budget, reasons)
+        decide = GATE.metric_case_result
+        mutations = set()
+
+        def broken_comparison(metric, key, base, candidate, case):
+            result = decide(metric, key, base, candidate, case)
+            for name, field in result["fields"].items():
+                if field["status"] == "failed":
+                    mutations.add((metric, name))
+                    if name == "bulk_bytes_per_second":
+                        result["status"] = "passed"
+            return result
+
+        with patch.object(GATE, "metric_case_result", broken_comparison):
+            controls = GATE.run_controls(metrics, grouped, budget)
+        expected = {(m, f) for m in GATE.METRICS for f in metrics[m]["comparisons"][0]["fields"]}
+        self.assertEqual(mutations, expected)
+        self.assertNotEqual(controls["deliberately_regressed"], "rejected")
+
     def test_deliberately_tight_budget_reports_a_regression(self):
         budget = self.write_budget(too_tight=True)
         status, report_path, _ = self.run_compare(budget, "regressed")
@@ -447,6 +599,8 @@ class MeshPerformanceGateTests(unittest.TestCase):
         report = json.loads(report_path.read_text(encoding="utf-8"))
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["metrics"]["tail_latency"]["status"], "failed")
+        self.assertEqual(report["negative_controls"]["passing"], "passed")
+        self.assertEqual(report["negative_controls"]["deliberately_regressed"], "rejected")
         self.assertTrue(any(case["status"] == "failed"
                             for case in report["metrics"]["tail_latency"]["comparisons"]))
 
@@ -461,6 +615,17 @@ class MeshPerformanceGateTests(unittest.TestCase):
         self.manifest = self.write_comparison(mutate)
         with self.assertRaisesRegex(GATE.GateError, "incomparable"):
             GATE.read_observations(*GATE.load_input_manifest(self.manifest_path))
+
+    def test_one_artifact_used_for_two_metrics_contributes_once_to_grand_totals(self):
+        for side in ("baseline", "candidate"):
+            self.manifest["sources"]["350"][side] = self.manifest["sources"]["349"][side]
+        self.write(self.manifest_path, json.dumps(self.manifest))
+        grouped, reasons = GATE.read_observations(*GATE.load_input_manifest(self.manifest_path))
+        self.assertFalse(reasons)
+        grand, per_issue = GATE.count_totals(grouped, "candidate")
+        self.assertEqual(per_issue["349"]["verified"], 6)
+        self.assertEqual(per_issue["350"]["verified"], 6)
+        self.assertEqual(grand["verified"], 6 + 5 * 6 * 2 + 3)
 
     def test_missing_shared_scenario_blocks(self):
         def mutate(issue, side, rows):

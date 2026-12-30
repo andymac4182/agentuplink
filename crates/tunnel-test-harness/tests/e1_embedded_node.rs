@@ -1265,6 +1265,7 @@ impl Deployment {
     async fn wait_host(&mut self, index: usize) -> Gate {
         let deadline = Instant::now() + STEP;
         loop {
+            check_authority(self.authority.as_mut().ok_or("authority")?).await?;
             let host = &mut self.hosts[index];
             let process = host.process.as_mut().ok_or("host not started")?;
             if let Some(status) = process.try_wait().map_err(|error| error.to_string())? {
@@ -2323,6 +2324,78 @@ async fn wait_owner(
     fail(format!("{label}: owner did not settle; last {last:?}"))
 }
 
+// An authority exit during a rolling restart otherwise looks like an
+// individual host timing out on membership. Emit only fixed diagnostics
+// and numeric timings, never arbitrary child output in the CI failure.
+fn authority_diagnostic(stderr: &[u8]) -> String {
+    let log = String::from_utf8_lossy(stderr);
+    let rounds = log
+        .lines()
+        .filter(|line| *line == "authority_publication_confirmed")
+        .count();
+    let mut fields = vec![format!("confirmed_rounds={rounds}")];
+    for line in log.lines().rev().take(8) {
+        match line {
+            "tunnel-authority: authority persistence failed closed"
+            | "tunnel-authority: authority accept failed"
+            | "tunnel-authority: authority connection task failed"
+            | "tunnel-authority: publisher task failed"
+            | "tunnel-authority: Redis run differs from independent durable approval; recovery required"
+            | "tunnel-authority: membership publication conflict; independent authority state review required" =>
+            {
+                fields.push(line.to_owned());
+            }
+            _ => {}
+        }
+        if let Some(rest) = line.strip_prefix("authority_state_failure ") {
+            fields.push("authority_state_failure".to_owned());
+            for field in rest.split_whitespace().take(16) {
+                let safe = match field.split_once('=') {
+                    Some(("operation", "readiness" | "reserve" | "confirm" | "checkpoint"))
+                    | Some(("cause", "state_write" | "timeout" | "worker_lost"))
+                    | Some(("worker", "pending" | "lost" | "state_write_failed" | "returned")) => {
+                        true
+                    }
+                    Some((
+                        "elapsed_ms"
+                        | "budget_ms"
+                        | "spawn_to_start_ms"
+                        | "worker_ms"
+                        | "completion_scheduling_ms"
+                        | "load_ms"
+                        | "file_write_ms"
+                        | "file_sync_ms"
+                        | "recheck_ms"
+                        | "rename_ms"
+                        | "parent_sync_ms",
+                        value,
+                    )) => value.len() <= 10 && value.parse::<u32>().is_ok(),
+                    _ => false,
+                };
+                if safe {
+                    fields.push(field.to_owned());
+                }
+            }
+            break;
+        }
+    }
+    fields.join(" ")
+}
+
+async fn check_authority(authority: &mut ManagedProcess) -> Gate {
+    if let Some(status) = authority
+        .try_wait_with_output()
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return fail(format!(
+            "checkpoint authority exited {status}, {}",
+            authority_diagnostic(&authority.stderr())
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
 async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
     // Authority first, then all three hosts at once: required peer routes
@@ -2331,15 +2404,11 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
         let authority = deployment.authority.as_mut().ok_or("authority")?;
         let deadline = Instant::now() + PROCESS_BOUND;
         while !String::from_utf8_lossy(&authority.stderr()).contains("authority_started") {
-            if authority
-                .try_wait()
-                .map_err(|error| error.to_string())?
-                .is_some()
-                || Instant::now() > deadline
-            {
+            check_authority(authority).await?;
+            if Instant::now() > deadline {
                 return fail(format!(
                     "authority did not start: {}",
-                    String::from_utf8_lossy(&authority.stderr())
+                    authority_diagnostic(&authority.stderr())
                 ));
             }
             sleep(Duration::from_millis(50)).await;
@@ -3110,6 +3179,32 @@ fn a_native_panic_line_is_found_in_either_part_of_a_stream() {
     assert_eq!(found.len(), 2, "{found:?}");
     assert!(found[0].starts_with("host-1: thread 'tokio-runtime-worker' panicked at"));
     assert!(found[1].starts_with("device: thread 'main' panicked at"));
+}
+
+#[tokio::test]
+async fn a_dead_authority_reports_its_own_failure_before_the_host_deadline() {
+    let spec = ProcessSpec::new("/bin/sh").arg("-c").arg(
+        "echo authority_publication_confirmed >&2
+         echo authority_state_failure operation=confirm cause=timeout elapsed_ms=1002 budget_ms=1000 worker=returned file_sync_ms=998 private=hidden load_ms=hidden >&2
+         echo tunnel-authority: authority persistence failed closed >&2
+         exit 1",
+    );
+    let mut process = ManagedProcess::spawn("authority-exit", spec).await.unwrap();
+    let error = timeout(PROCESS_BOUND, async {
+        loop {
+            if let Err(error) = check_authority(&mut process).await {
+                break error;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(error.contains("checkpoint authority exited"));
+    assert!(error.contains("confirmed_rounds=1"));
+    assert!(error.contains("persistence failed closed"));
+    assert!(error.contains("operation=confirm cause=timeout elapsed_ms=1002 budget_ms=1000 worker=returned file_sync_ms=998"));
+    assert!(!error.contains("hidden"));
 }
 
 /// Task row E1-29: the evidence directory holds no line that carries a

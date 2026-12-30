@@ -116,7 +116,29 @@ def revision_metrics(row):
     return metrics
 
 
-def report_revisions(rows):
+def saturation_metrics(row):
+    """Validate one uncapped peer run on the fixed 256-link workload."""
+    if (row["test"] != "connection_cost" or row["layout"] != "default"
+            or row["links"] != 256 or row["operations"] != 128_000
+            or row["idle_seconds"] != 6 or row["memory_metric"] != "rss"
+            or not math.isfinite(row["seconds"]) or row["seconds"] <= 0):
+        raise ValueError("inconsistent saturation workload")
+    rate = row["operations"] / row["seconds"]
+    costs = {"operations_per_second": rate,
+             "cpu_us_per_operation": row["active_cpu_cores"] * 1e6 / rate}
+    if any(not math.isclose(row[key], expected) for key, expected in costs.items()):
+        raise ValueError("inconsistent saturation rate or CPU cost")
+    for phase in ("idle", "active"):
+        if row[f"{phase}_samples"] < 3:
+            raise ValueError("insufficient process samples")
+        costs[f"{phase}_rss_kib"] = row[f"{phase}_rss_kib"]
+        costs[f"{phase}_cpu_cores"] = row[f"{phase}_cpu_cores"]
+    if not all(math.isfinite(v) and v >= 0 for v in costs.values()):
+        raise ValueError("non-finite or negative saturation metric")
+    return costs
+
+
+def report_revisions(rows, metrics=revision_metrics):
     """Pair a candidate with both controls within each run order."""
     if len(rows) != 18 or any(not isinstance(r, dict) or r.get("incomplete")
                               or r.get("passed") is not True for r in rows):
@@ -133,7 +155,7 @@ def report_revisions(rows):
             if (row["order"], row["position"], row["revision"], row["sha256"]) != (
                     order, position, revisions[index], hashes[index]):
                 raise ValueError(f"mismatched order or build in group {order}, position {position}")
-            columns[index].append(revision_metrics(row))
+            columns[index].append(metrics(row))
     names = [rev[:9] for rev in revisions]
     print("metric", *names, f"vs {names[0]}", f"vs {names[1]}", sep=",")
     for key in columns[0][0]:
@@ -153,9 +175,11 @@ if __name__ == "__main__":
         rows = [json.loads(line) for line in sys.stdin]
         if sys.argv[1:] == ["--revisions"]:
             report_revisions(rows)
+        elif sys.argv[1:] == ["--saturation"]:
+            report_revisions(rows, saturation_metrics)
         elif not sys.argv[1:]:
             report(compare(rows))
         else:
-            sys.exit("usage: peer_cost_summary.py [--revisions] < samples.jsonl")
+            sys.exit("usage: peer_cost_summary.py [--revisions | --saturation] < samples.jsonl")
     except (KeyError, TypeError, ValueError, OverflowError) as error:
         sys.exit(f"Invalid paired input: {error}")

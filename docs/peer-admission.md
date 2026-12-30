@@ -190,8 +190,8 @@ Source tests exercise peer isolation, same-name distinct relays, alternate
 routes to one relay, replacement accounting, global exhaustion, deadline wake
 and timeout, cancellation, rollback, carrier-race high-water tracking,
 authenticated inbound identity, shared inbound HTTP/3/TCP byte accounting,
-stream return and retained-byte return. The formal workspace models the pure
-capacity decision and class limits with Kani and Lean. Before the rebase,
+stream return and retained-byte return. The formal workspace checks the
+capacity decision, the reservation order and class limits with Kani and Lean. Before the rebase,
 `1a365df7e` (same transport sources as `cd0f9a356`) passed 21 shared HTTP,
 113 shared transport and 134 relay transport
 unit tests. All 49 carrier tests, 12 automated stall cases and the live
@@ -206,3 +206,15 @@ The [HTTP body](../formal/workspace/mesh-http/README.md) and
 native body tests bring the shared HTTP count to 23 and exercise the same
 bounded cases with dynamic dispatch. Full workspace and M7 acceptance
 remain separate gates.
+
+
+### Paired reservation verification
+
+The [transport proof suite](../formal/workspace/mesh-transport/README.md#shared-admission-arithmetic)
+checked 27 Lean theorems, 12 Kani harnesses and 36 reachable cover
+properties after the paired admission update. In particular, one peer
+can still hold an unrelated reservation when the provisional charge is
+returned after a global refusal. Both the missing-release and short-release
+controls failed as expected. The Rust 1.95 build without default features
+passed 131 library tests and strict Clippy. Two manual release-mode timing
+probes were excluded from this run.
