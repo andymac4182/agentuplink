@@ -16,7 +16,7 @@ use super::*;
 use crate::http::gated_catalog::{GatedCatalog, OWNERS};
 use crate::{
     actor::SessionKey,
-    http::{ECHO_STREAM_SUBPROTOCOL, consumer_router_with_peer_and_barriers},
+    http::{ECHO_STREAM_SUBPROTOCOL, consumer_router_with_caller_auth_and_peer_and_barriers},
     http_forward_diagnostics::OwnerRecords,
 };
 use futures_util::StreamExt as _;
@@ -71,6 +71,11 @@ fn owner_exports() -> crate::http::forward::HttpForwardExports {
 enum OwnerAnswers {
     /// As in production.
     AtOnce,
+    /// Exercise independent ingress and owner policies over real peer TLS.
+    CallerPolicies {
+        ingress: Arc<tunnel_catalog::CallerAuth>,
+        owner: Arc<tunnel_catalog::CallerAuth>,
+    },
     /// Only after it has read the exchange's first record, with a refusal.
     AfterTheRequest(mpsc::UnboundedSender<Option<PeerRecord>>),
     /// Never.  Counts the requests.
@@ -90,6 +95,10 @@ impl<H: PeerIngressHandler> PeerIngressHandler for Answering<H> {
     fn handle(&self, request: InboundPeerRequest) -> PeerIngressHandlerFuture {
         match self.answers.clone() {
             OwnerAnswers::AtOnce | OwnerAnswers::WithoutConsumers(_) | OwnerAnswers::Held(_) => {
+                self.inner.handle(request)
+            }
+            OwnerAnswers::CallerPolicies { .. } => {
+                peer_exit_wait_tests::caller::check_envelope(&request);
                 self.inner.handle(request)
             }
             OwnerAnswers::AfterTheRequest(first) => Box::pin(async move {
@@ -120,7 +129,7 @@ struct TwoRelays {
     router: axum::Router,
     address: SocketAddr,
     token: String,
-    oidc: Arc<OidcVerifier>,
+    caller_auth: Arc<tunnel_catalog::CallerAuth>,
 }
 
 impl TwoRelays {
@@ -139,6 +148,10 @@ impl TwoRelays {
         answers: OwnerAnswers,
     ) -> Self {
         let silent = matches!(answers, OwnerAnswers::Never(_));
+        let ingress_auth = match &answers {
+            OwnerAnswers::CallerPolicies { ingress, .. } => Some(Arc::clone(ingress)),
+            _ => None,
+        };
         // Set once, by the one handler factory call the fixture makes.
         let oidc_slot: Arc<OnceLock<Arc<OidcVerifier>>> = Arc::default();
         let slot = Arc::clone(&oidc_slot);
@@ -161,15 +174,18 @@ impl TwoRelays {
                     }
                     _ => catalog,
                 };
-                let production_handler =
-                    super::super::super::peer_ingress_handler_with_http_forward(
-                        handle,
-                        catalog,
-                        oidc,
-                        DESTINATION_NODE.to_owned(),
-                        DESTINATION_BOOT.to_owned(),
-                        Some(owner_exports()),
-                    );
+                let owner_auth = match &answers {
+                    OwnerAnswers::CallerPolicies { owner, .. } => Arc::clone(owner),
+                    _ => Arc::new(tunnel_catalog::CallerAuth::oidc(oidc).expect("owner policy")),
+                };
+                let production_handler = super::super::super::peer_ingress_handler_with_caller_auth(
+                    handle,
+                    catalog,
+                    owner_auth,
+                    DESTINATION_NODE.to_owned(),
+                    DESTINATION_BOOT.to_owned(),
+                    Some(owner_exports()),
+                );
                 runtime.server_handler(RecordingHandler {
                     inner: Answering {
                         inner: production_handler,
@@ -270,7 +286,10 @@ impl TwoRelays {
 
         // The ingress relay: its own actor, the shared catalog, and the
         // fixture's runtime as its peer path to the owner.
-        let mut options = RelayOptions::new(Arc::clone(&oidc));
+        let caller_auth = ingress_auth.unwrap_or_else(|| {
+            Arc::new(tunnel_catalog::CallerAuth::oidc(oidc).expect("ingress policy"))
+        });
+        let mut options = RelayOptions::new_with_caller_auth(Arc::clone(&caller_auth));
         options.node_id = SOURCE_NODE.to_owned();
         options.boot_id = SOURCE_BOOT.to_owned();
         options.deployment_incarnation = DEPLOYMENT_INCARNATION.to_owned();
@@ -281,10 +300,10 @@ impl TwoRelays {
         }
         let limits = options.limits.clone();
         let ingress = RelayHandle::spawn(options, fixture.catalog.clone());
-        let router = consumer_router_with_peer_and_barriers(
+        let router = consumer_router_with_caller_auth_and_peer_and_barriers(
             ingress.clone(),
             fixture.catalog.clone(),
-            Arc::clone(&oidc),
+            Arc::clone(&caller_auth),
             limits,
             Some(Arc::clone(&fixture.runtime)),
             None,
@@ -328,7 +347,7 @@ impl TwoRelays {
             router,
             address,
             token,
-            oidc,
+            caller_auth,
         }
     }
 
@@ -407,6 +426,13 @@ impl TwoRelays {
 
     /// Open a consumer echo stream on the ingress.
     async fn echo_stream(&self) -> tokio_tungstenite::WebSocketStream<TcpStream> {
+        self.echo_stream_with_context(None).await
+    }
+
+    async fn echo_stream_with_context(
+        &self,
+        context: Option<&'static str>,
+    ) -> tokio_tungstenite::WebSocketStream<TcpStream> {
         let mut request = format!(
             "ws://{}/v1/devices/{}/services/{}/stream",
             self.address,
@@ -416,6 +442,9 @@ impl TwoRelays {
         .into_client_request()
         .expect("client request");
         let headers = request.headers_mut();
+        if let Some(context) = context {
+            headers.insert("user-context", HeaderValue::from_static(context));
+        }
         headers.insert(
             "Authorization",
             HeaderValue::from_str(&format!("Bearer {}", self.token)).expect("header"),
