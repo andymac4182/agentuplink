@@ -310,10 +310,22 @@ impl TestTlsTerminator {
         )
         .expect("synthetic TLS terminator config");
         let acceptor = TlsAcceptor::from(server_config);
-        let listener = TokioTcpListener::bind(self.address)
-            .await
-            .expect("bind synthetic TLS terminator");
+        // Some platforms configure only one loopback address. Never require
+        // root or change the host's network interfaces for this fixture.
+        let listener = match TokioTcpListener::bind(self.address).await {
+            Ok(listener) => listener,
+            Err(error)
+                if self.address.port() == 0
+                    && error.kind() == std::io::ErrorKind::AddrNotAvailable =>
+            {
+                TokioTcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind loopback TLS terminator")
+            }
+            Err(error) => panic!("bind synthetic TLS terminator: {error}"),
+        };
         self.address = listener.local_addr().expect("terminator address");
+        let source = SocketAddr::new(self.address.ip(), 0);
         let upstream = self.upstream;
         let stop = tokio_util::sync::CancellationToken::new();
         let serve_stop = stop.clone();
@@ -331,7 +343,7 @@ impl TestTlsTerminator {
                                 Ok(socket) => socket,
                                 Err(_) => return,
                             };
-                            if socket.bind("127.0.0.2:0".parse().expect("proxy source")) .is_err() {
+                            if socket.bind(source).is_err() {
                                 return;
                             }
                             let Ok(mut origin) = socket.connect(upstream).await else { return; };
@@ -1278,16 +1290,11 @@ async fn provision_and_serve_with(
         &client_toml,
         "relay_url",
         &format!(
-            "\"wss://{}:{}/v1/tunnel/control\"",
+            "\"wss://{}/v1/tunnel/control\"",
             if options.proxy_terminated {
-                "127.0.0.2"
+                consumer
             } else {
-                "127.0.0.1"
-            },
-            if options.proxy_terminated {
-                consumer.port()
-            } else {
-                device_listener.port()
+                device_listener
             }
         ),
     );
@@ -1373,8 +1380,9 @@ async fn provision_and_serve_with(
     // for every process).  These gates assert the owner record's boot, so
     // they configure a known one, which a relay without `[cluster]` accepts.
     let proxy_table = proxy_origin.map_or_else(String::new, |origin| {
+        let proxy_ip = consumer.ip();
         format!(
-            "\n[proxy_terminated]\nbind = \"{origin}\"\nrelay_hostnames = [\"127.0.0.2\"]\ntrusted_proxy_cidrs = [\"127.0.0.2/32\"]\n"
+            "\n[proxy_terminated]\nbind = \"{origin}\"\nrelay_hostnames = [\"{proxy_ip}\"]\ntrusted_proxy_cidrs = [\"{proxy_ip}/32\"]\n"
         )
     });
     relay_toml = format!(

@@ -89,6 +89,20 @@ async fn m7_proxy_terminated_stock_process_provisions_echo_and_recovers() {
     // The origin is reachable only from the configured proxy source. A
     // direct loopback client reaches TCP but is closed before HTTP dispatch.
     let origin = fixture.proxy_origin.expect("configured origin socket");
+    // Without a second loopback address the proxy and the direct client
+    // have the same source. Exercise exactly the same rejection with a
+    // different allowlist before starting the positive control.
+    let single_loopback = fixture.consumer.ip() == origin.ip();
+    if single_loopback {
+        m6c65_stop_relay(&mut fixture.relay);
+        let mut untrusted: toml::Table =
+            toml::from_str(&fs::read_to_string(&fixture.relay_config).unwrap()).unwrap();
+        untrusted["proxy_terminated"]["trusted_proxy_cidrs"] =
+            toml::Value::try_from(["127.0.0.2/32"]).unwrap();
+        let path = fixture.work.join("deny-source.toml");
+        fs::write(&path, toml::to_string(&untrusted).unwrap()).unwrap();
+        (fixture.relay, fixture.relay_log) = start_serve(&fixture.relay_bin, &path);
+    }
     let mut direct = TcpStream::connect(origin)
         .await
         .expect("connect directly to protected origin");
@@ -101,6 +115,10 @@ async fn m7_proxy_terminated_stock_process_provisions_echo_and_recovers() {
     .expect("direct origin refusal is bounded")
     .expect("direct origin read");
     assert_eq!(eof, 0, "untrusted origin source received an HTTP response");
+    if single_loopback {
+        m6c65_stop_relay(&mut fixture.relay);
+        (fixture.relay, fixture.relay_log) = start_serve(&fixture.relay_bin, &fixture.relay_config);
+    }
 
     let token = access_token(&fixture.issuer_key, &fixture.subject);
     let client_log = fixture.work.join("proxy-device-connect.log");

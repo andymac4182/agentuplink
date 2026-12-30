@@ -332,7 +332,7 @@ async fn upgrade(
     timeout(STEP_DEADLINE, async {
         let tcp = TcpStream::connect(f.consumer).await.unwrap();
         let socket = TlsConnector::from(Arc::new(tls.clone()))
-            .connect("127.0.0.1".try_into().unwrap(), tcp)
+            .connect(f.consumer.ip().to_string().try_into().unwrap(), tcp)
             .await
             .expect("consumer TLS handshake");
         let mut request = format!("wss://{}{}", f.consumer, path(f, "stream"))
@@ -428,6 +428,56 @@ fn assert_redacted(f: &Provisioned, device: &Device, secrets: &[&str]) {
             "credential appeared in diagnostics or catalog"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires TEST_REDIS_URL and fresh binaries, see scripts/verify-caller-auth.sh"]
+async fn proxy_terminated_key_proof_and_verified_callers_share_one_stock_origin() {
+    let dir = verifier_directory();
+    let socket = dir.0.join("verify.sock");
+    let mut f = provision_and_serve_with(
+        "caller-origin",
+        None,
+        ServiceKind::Echo,
+        ProvisionOptions {
+            caller: Some((socket.clone(), rustix::process::geteuid().as_raw())),
+            proxy_terminated: true,
+            skip_stage_cases: true,
+            ..ProvisionOptions::default()
+        },
+    )
+    .await;
+    let verifier = Example::launch(&dir.0, &socket, None).await;
+    let context = verifier.credential("user_context", "credential");
+    let user = add_user(&f, PERSON, "user-1");
+    grant(&f, user);
+    let device = Device::start(&f);
+    wait_for_device(&device).await;
+    let service = verifier.token();
+    assert_eq!(call(&f, &service, &[], false).await, 200);
+    let tls = consumer_tls(&f.pki.ca_pem).unwrap();
+    let assertion = verifier.credential("proxy", "credential");
+    // A reverse proxy permitted to reach the origin has no authority to
+    // assert a service identity or redeem a gateway reference by itself.
+    assert!(matches!(
+        call(&f, assertion, &[("x-forwarded-user", "staff-1")], false).await,
+        401 | 403
+    ));
+    assert!(matches!(
+        upgrade(&f, &verifier.token(), &[], &tls).await,
+        Err(401 | 403)
+    ));
+    let delegated = verifier.token();
+    let mut stream = upgrade(&f, &delegated, &[("User-Context", context)], &tls)
+        .await
+        .expect("verified upgrade through the same proxy as the device");
+    ws_echo(&mut stream).await;
+    drop(stream);
+    m6c65_stop_relay(&mut f.relay);
+    let secrets = [&*service, &*delegated, context, assertion];
+    assert_redacted(&f, &device, &secrets);
+    verifier.check_log(&secrets);
+    println!("caller-origin ok");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
