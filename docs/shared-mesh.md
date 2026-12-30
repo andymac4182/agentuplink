@@ -174,10 +174,10 @@ and HTTP/3. The HTTP/3-only and combined profiles resolved 56 and 63 IDs
 respectively. With host normal, build and dev edges included, the HTTP/3-only
 test owner resolves 68 distinct packages on Rust 1.100.1. Running the
 same fixture from `tunnel-transport` would select its 163-package test
-graph. The matched resource and transfer comparison against the relay's
-HTTP/3 adapter now has a `mesh_bench` mode for both adapters and common
-request/reply verification. It has not been built or measured yet, so the
-resource and transfer comparison remains open.
+graph. The [HTTP/3 loopback comparison](relay-mesh-http.md#http3-loopback-comparison)
+covers verified transfers, latency, CPU and memory across the standalone
+adapter, relay facade and earlier relay revision. Its six counterbalanced
+rounds per comparison used the same peer and body limits.
 
 ## Peer connection pool
 

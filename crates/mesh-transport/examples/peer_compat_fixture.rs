@@ -48,15 +48,16 @@ struct Args {
 impl Args {
     fn parse(values: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let values: Vec<_> = values.into_iter().collect();
-        if values.len() % 2 != 0 {
+        let (pairs, remainder) = values.as_chunks::<2>();
+        if !remainder.is_empty() {
             return Err("arguments must be --name value pairs".to_owned());
         }
         let mut parsed = BTreeMap::new();
-        for pair in values.chunks_exact(2) {
-            let Some(name) = pair[0].strip_prefix("--") else {
-                return Err(format!("expected an option name, got {}", pair[0]));
+        for [option, value] in pairs {
+            let Some(name) = option.strip_prefix("--") else {
+                return Err(format!("expected an option name, got {option}"));
             };
-            if parsed.insert(name.to_owned(), pair[1].clone()).is_some() {
+            if parsed.insert(name.to_owned(), value.clone()).is_some() {
                 return Err(format!("duplicate option --{name}"));
             }
         }
@@ -750,6 +751,16 @@ async fn main() -> std::process::ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixture_arguments_require_unique_complete_option_pairs() {
+        let parse = |args: &[&str]| Args::parse(args.iter().map(|arg| (*arg).to_owned()));
+        let args = parse(&["--one", "a", "--two", "b"]).unwrap();
+        assert_eq!(args.required("two").unwrap(), "b");
+        assert!(parse(&["--one", "a", "--two"]).is_err());
+        assert!(parse(&["--one", "a", "--one", "b"]).is_err());
+        assert!(parse(&["one", "a"]).is_err());
+    }
 
     #[test]
     fn replies_obey_the_lower_limit_in_either_direction() {

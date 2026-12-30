@@ -412,6 +412,69 @@ all four server processes, and checked that their UDP ports could be bound
 again. The loopback test verifies successful transfers. The controlled
 Linux namespace resource comparison remains pending.
 
+### HTTP/3 loopback comparison
+
+The standalone adapter and the relay facade at `40f8da48b` each completed
+six rounds of authenticated calls, downloads and uploads. A second run
+compared the relay at that revision with `0e96d6190`. Each pair ran in both
+orders three times. Across the two runs, the clients verified all 1,798
+operations and 2,387,804,160 request and reply bytes. No operation failed.
+
+The table reports medians of the six per-round results on a shared 10-core
+macOS arm64 host running Darwin 27.0.0. The locked Rust 1.100.1 development
+build used no debug info or incremental compilation. MB/s counts decimal
+megabytes. CPU includes both processes from startup through teardown divided
+by completed operations, including setup and warmup costs. RSS shows the
+client and server peaks separately in MiB. The two processes can peak at
+different times.
+
+| Comparison | Work | Path | MB/s | p50 ms | p99 ms | CPU ms/op | Peak RSS client / server |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Adapters | Call | Standalone | 36.23 | 109.59 | 223.83 | 59.80 | 14.91 / 17.73 |
+| Adapters | Call | Relay | 32.17 | 121.29 | 270.62 | 60.43 | 15.16 / 18.12 |
+| Adapters | Download | Standalone | 40.51 | 111.61 | 134.34 | 181.23 | 14.00 / 14.91 |
+| Adapters | Download | Relay | 37.41 | 112.32 | 146.90 | 184.17 | 14.86 / 15.95 |
+| Adapters | Upload | Standalone | 30.06 | 35.38 | 52.12 | 69.94 | 14.10 / 12.75 |
+| Adapters | Upload | Relay | 30.92 | 36.89 | 41.48 | 71.01 | 15.02 / 13.27 |
+| Relay revisions | Call | `0e96d6190` | 32.17 | 128.15 | 203.75 | 58.36 | 14.85 / 17.37 |
+| Relay revisions | Call | `40f8da48b` | 34.33 | 124.01 | 200.92 | 58.71 | 15.76 / 18.63 |
+| Relay revisions | Download | `0e96d6190` | 32.91 | 127.72 | 170.12 | 187.69 | 14.38 / 15.43 |
+| Relay revisions | Download | `40f8da48b` | 30.78 | 144.88 | 189.69 | 189.46 | 14.55 / 15.73 |
+| Relay revisions | Upload | `0e96d6190` | 19.16 | 52.26 | 82.66 | 72.38 | 14.62 / 12.83 |
+| Relay revisions | Upload | `40f8da48b` | 21.35 | 48.78 | 78.07 | 67.15 | 14.95 / 13.27 |
+
+All pairs used one connection per peer, 128 streams, a 256 KiB stream
+body budget, 8 MiB per connection, 10 seconds for setup and a 60-second
+operation deadline. Calls used concurrency four with a 32 KiB request,
+a 1 MiB reply, 500 ms warmup and two measured seconds. Each transfer
+phase comprised six 4 MiB downloads or six 1 MiB uploads. With only six
+samples per transfer phase the nearest-rank p99 is the slowest transfer
+in that phase. Download rates between relay revisions overlapped at
+25.98–46.62 and 23.40–40.99 MB/s. The table supports local transfer and
+resource comparisons. It cannot establish a throughput gain, a production
+tail bound or equivalence on a shaped network.
+
+The raw [adapter pairs](evidence/mesh/http3-adapters.jsonl.gz) and
+[relay pairs](evidence/mesh/http3-revisions.jsonl.gz) include exact commits,
+binary hashes, phase settings, operation and byte counts, and process
+resource measurements. To reproduce, build `mesh_bench` with the same
+profile in each clean checkout. Run the following in the candidate
+checkout, setting `PREVIOUS_BINARY` to the earlier executable and
+`CARGO_TARGET_DIR` to this checkout's target.
+
+```sh
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+cargo +1.100.1 build --locked -p tunnel-transport --example mesh_bench
+bench="$CARGO_TARGET_DIR/debug/examples/mesh_bench"
+out="$(mktemp -d)"
+python3.14 -I -B scripts/mesh-loopback.py --binary "$bench" \
+  --revision "$(git rev-parse HEAD)" --rounds 6 --out "$out/adapters.jsonl"
+python3.14 -I -B scripts/mesh-loopback.py --binary "$bench" \
+  --revision "$(git rev-parse HEAD)" --rounds 6 --out "$out/revisions.jsonl" \
+  --baseline-binary "$PREVIOUS_BINARY" \
+  --baseline-revision 0e96d6190fa24db961583f4b53ab3154465c9cfd
+```
+
 ## Comparing the relay carriers
 
 Use `http1`, `http2` and `http3` for relay comparisons. Each client warms a
