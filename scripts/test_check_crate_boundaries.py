@@ -2,12 +2,12 @@
 
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 import runpy
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import tomllib
 import unittest
 
 
@@ -45,36 +45,35 @@ class PersistentTargetTests(unittest.TestCase):
             with persistent_target(root / "new", {}):
                 self.assertEqual(tag.read_text(encoding="utf-8"), "custom")
 
-    def test_reuse_preserves_mtime_and_source_edits_replace_only_one_profile(self):
-        first, second = GATE["MESH_FIXTURES"][:2]
-        source = GATE["consumer_source"]
-        with TemporaryDirectory() as directory:
-            with persistent_target(Path(directory), {}) as target:
-                a = source(target, first)
-                b = source(target, second)
-                os.utime(a, (1, 1))
-                os.utime(b, (1, 1))
-                self.assertEqual(source(target, first).stat().st_mtime, 1)
-                edited = replace(first, source=first.source + "\n// changed\n")
-                self.assertEqual(source(target, edited), a)
-                self.assertEqual(a.read_text(encoding="utf-8"), edited.source)
-                self.assertGreater(a.stat().st_mtime, 1)
-                self.assertEqual(source(target, second).stat().st_mtime, 1)
-                self.assertEqual(source(target, first).read_text(encoding="utf-8"), first.source)
+    def test_consumer_manifests_use_stable_inputs_outside_the_target(self):
+        root = GATE["ROOT"]
+        for fixture in (*GATE["FIXTURES"], *GATE["MESH_FIXTURES"]):
+            with self.subTest(name=fixture.name):
+                manifest = GATE["manifest"](fixture)
+                binary, = tomllib.loads(manifest)["bin"]
+                self.assertEqual(binary["name"], fixture.name)
+                source = Path(binary["path"])
+                self.assertEqual(source, fixture.source)
+                self.assertTrue(source.is_absolute())
+                self.assertTrue(
+                    source.is_relative_to(GATE["CONSUMERS"])
+                    or source.is_relative_to(root / "crates")
+                )
+                self.assertIn("fn main(", source.read_text(encoding="utf-8"))
+                self.assertEqual(manifest, GATE["manifest"](fixture))
 
-    @unittest.skipIf(os.name == "nt", "local symlink controls")
-    def test_restored_target_cannot_redirect_a_consumer_source(self):
+    def test_missing_source_names_the_affected_consumer(self):
+        first = GATE["MESH_FIXTURES"][0]
         with TemporaryDirectory() as directory:
-            root = Path(directory)
-            with persistent_target(root / "cache", {}) as target:
-                (target / ".boundary-consumers").symlink_to(root, target_is_directory=True)
-                with self.assertRaises(GATE["GateError"]):
-                    GATE["consumer_source"](target, GATE["MESH_FIXTURES"][0])
+            missing = replace(first, source=Path(directory) / "missing.rs")
+            with self.assertRaisesRegex(GATE["GateError"], first.name):
+                GATE["manifest"](missing)
 
     def test_active_writer_blocks_a_second_process(self):
         program = """
 from pathlib import Path
 import runpy
+import tomllib
 import sys
 
 gate = runpy.run_path(sys.argv[1])

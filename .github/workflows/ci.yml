@@ -314,7 +314,7 @@ jobs:
           path: ${{ runner.temp }}/mesh-consumer-msrv-target
           # A change to the dependency graph can still reuse compatible units.
           # Cargo checks all profiles on a hit, a prefix restore or a miss.
-          key: mesh-msrv-1.95.0-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_INCREMENTAL }}-${{ hashFiles('.cargo/config.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'scripts/check-crate-boundaries.py', 'crates/**/Cargo.toml', 'vendor/**/Cargo.toml') }}
+          key: mesh-msrv-1.95.0-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_INCREMENTAL }}-${{ hashFiles('.cargo/config.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'scripts/check-crate-boundaries.py', 'scripts/crate-consumers/*.rs', 'crates/mesh-*/examples/*.rs', 'crates/**/Cargo.toml', 'vendor/**/Cargo.toml') }}
           restore-keys: mesh-msrv-1.95.0-v2-${{ runner.os }}-${{ runner.arch }}-${{ env.CARGO_PROFILE_DEV_DEBUG }}-${{ env.CARGO_INCREMENTAL }}-${{ hashFiles('.cargo/config.toml') }}-
       - name: Qualify standalone mesh consumers on Rust 1.95.0
         if: runner.os == 'Linux'

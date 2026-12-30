@@ -329,12 +329,22 @@ are observations from two hosted runs.
 
 ### Reusing consumer sources
 
-The checker now keeps one Rust source file per profile in the target.
-It compares the bytes before each build and replaces only changed files.
-Every invocation still creates independent temporary Cargo manifests and
-offline lockfiles, checks normal dependency edges and runs the authenticated
+Each consumer uses a checked-in [Rust input](../scripts/crate-consumers)
+or one of the public crate examples. Profiles that exercise the same API
+share the source file. Each generated manifest names that file as its
+binary and has its own offline lock resolution. Only Cargo outputs and
+the writer metadata go into the build directory. Reclaiming a target
+between dependency inspection and compilation can require a rebuild,
+but it cannot remove the source file.
+
+Both matrices still check normal dependency edges and run the authenticated
 HTTP/2 exchange. The checker tags a new target as a cache so Cargo can
 clean it. Existing directories keep their original cache policy.
+
+The earlier measurements below used stable copies in the target. On a
+shared Mac, the target manager later reclaimed a copy while the cluster
+consumer was being checked. The failed check reported a missing binary
+source. This is why the gate now reads Rust directly from the checkout.
 
 The [per-command results](evidence/mesh/consumer-builds-169b9c4bf.json)
 cover all 14 profiles and the extra HTTP/2 run on the sources at
