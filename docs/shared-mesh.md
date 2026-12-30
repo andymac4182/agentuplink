@@ -297,11 +297,20 @@ The timing covers the Cargo commands in the report. The two target
 writer and context controls passed, and Rust 1.100.1 passed the 14
 graph-only boundary profiles.
 
-Linux CI restores a dedicated Rust 1.95.0 consumer target keyed by runner
-architecture, the lockfile, manifests and build configuration. Every run
-still executes the locked checks. Only a successful main push saves the
-compiled target. The qualification logs report reused and rebuilt Cargo
-units for both cache hits and misses.
+On Linux, the general consumer checks use the Rust 1.100.1 workspace
+target after Clippy finishes. Each consumer still gets its own manifest,
+offline lock resolution and dependency tree. To measure local reuse, run
+`python3 -P scripts/check-crate-boundaries.py --compile --target-dir target --report-build-states`
+after the workspace checks finish.
+
+The Rust 1.95.0 job uses a separate target. Its cache key includes the OS,
+architecture, debug and incremental settings, Cargo configuration, lockfile,
+manifests and fixture script. A change to the last three inputs allows a
+prefix restore under the same compiler and build settings. Cargo then
+checks every profile and runs the HTTP/2 smoke test. The gateway examples
+use the same dedicated target in sequence. Only a push to main that passes
+those checks can save a new exact entry. The job logs report reused and
+rebuilt units on hits, partial restores and misses.
 
 At `9ff60d93`, the 15 Cargo commands for 14 standalone profiles took
 39.26 s on a local macOS arm64 target following an all-feature test build.
