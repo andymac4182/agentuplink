@@ -12,6 +12,13 @@ redis_namespace = "caller-example"
 deployment_incarnation = "caller-1"
 node_id = "relay-1"
 
+# Keep the data rotation policy in sync with the exit profile. A gateway
+# credential refresh does not change these session deadlines.
+[rotation]
+interval_seconds = 300
+handshake_timeout_seconds = 10
+overlap_seconds = 30
+
 # No OIDC provider. Omitted routes are denied. A mixed listener must
 # explicitly set oidc_routes below and provide the top-level OIDC settings.
 [caller_verification]
