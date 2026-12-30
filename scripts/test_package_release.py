@@ -41,6 +41,15 @@ WINDOWS_EXAMPLES = ["examples/m1-client.toml"]
 
 
 class PackagingTests(unittest.TestCase):
+    def test_arm_linux_relay_uses_the_qualified_allocator_only_on_that_target(self):
+        for target in BUILT_TARGETS:
+            expected = ["tunnel-exit-node/masque"]
+            if target == "aarch64-unknown-linux-gnu":
+                self.assertIn("tunnel-relay", binaries_for(target))
+                expected.append("tunnel-relay/alloc-jemalloc")
+            self.assertEqual(package_release.release_features(target).split(","), expected)
+
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

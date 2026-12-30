@@ -236,7 +236,20 @@ impl SessionFixture {
     }
 
     async fn start_features(park_seconds: u64, advertise_park: bool, advertise_lazy: bool) -> Self {
-        let (fixture, device_id, tenant_id, _, spki, _) = shared_device_fixture();
+        Self::with_identity(park_seconds, advertise_park, advertise_lazy, None).await
+    }
+
+    async fn with_identity(
+        park_seconds: u64,
+        advertise_park: bool,
+        advertise_lazy: bool,
+        identity: Option<&TlsIdentity>,
+    ) -> Self {
+        let (mut fixture, device_id, tenant_id, _, mut spki, _) = shared_device_fixture();
+        if let Some(identity) = identity {
+            spki = identity.spki_sha256().to_hex();
+            fixture.credentials[0].spki_fingerprint = spki.clone();
+        }
         let catalog = Arc::new(MemoryCatalog::new());
         catalog.seed_fixture(&fixture).await.expect("seed");
         let mut options = RelayOptions::new(oidc());
@@ -954,7 +967,25 @@ async fn lazy_session_starts_parked_without_an_initial_ticket() {
 
 #[tokio::test]
 async fn lazy_session_wakes_reparks_and_keeps_generation_watermark() {
-    let mut session = SessionFixture::start_lazy(1).await;
+    exercise_lazy_wake(None).await;
+}
+
+#[tokio::test]
+async fn direct_wake_checks_identity_and_rejects_ticket_reuse() {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+    params.subject_alt_names.push(rcgen::SanType::URI(
+        format!("urn:agent-tunnel:device:{}", Uuid::from_u128(21))
+            .try_into()
+            .unwrap(),
+    ));
+    let cert = params.self_signed(&key).unwrap();
+    let identity = tunnel_transport::leaf_identity_from_der(cert.der()).unwrap();
+    exercise_lazy_wake(Some(identity)).await;
+}
+
+async fn exercise_lazy_wake(identity: Option<TlsIdentity>) {
+    let mut session = SessionFixture::with_identity(1, true, true, identity.as_ref()).await;
     let _ = drain_control(&mut session.control_rx);
     assert_eq!(session.attached_sockets().await, 1);
 
@@ -988,17 +1019,37 @@ async fn lazy_session_wakes_reparks_and_keeps_generation_watermark() {
         panic!("expected DATA_WAKE");
     };
     assert!(wake.generation >= 2);
-    let data_identity = session
-        .catalog
-        .resolve_device(&session.spki, Utc::now())
-        .await
-        .expect("resolve")
-        .expect("identity");
-    let data = session
-        .handle
-        .attach_forwarded_data(data_identity, session.spki.clone(), wake.attachment_ticket)
-        .await
-        .expect("wake attach");
+    let data = if let Some(identity) = identity {
+        let data = session
+            .handle
+            .attach_data(
+                identity.clone(),
+                wake.attachment_ticket.clone(),
+                DataPath::WebSocket,
+            )
+            .await
+            .expect("direct wake");
+        assert!(matches!(
+            session
+                .handle
+                .attach_data(identity, wake.attachment_ticket, DataPath::WebSocket)
+                .await,
+            Err(RelayError::Unauthorized)
+        ));
+        data
+    } else {
+        let data_identity = session
+            .catalog
+            .resolve_device(&session.spki, Utc::now())
+            .await
+            .expect("resolve")
+            .expect("identity");
+        session
+            .handle
+            .attach_forwarded_data(data_identity, session.spki.clone(), wake.attachment_ticket)
+            .await
+            .expect("wake attach")
+    };
     session.data_rx = data.rx;
     session.carrier = data.carrier;
     let registration = open.await.expect("join").expect("echo admitted after wake");

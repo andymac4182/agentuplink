@@ -79,6 +79,10 @@ def arguments():
     parser.add_argument("--target-rps", type=int, help="require this many verified calls in each measured second")
     parser.add_argument("--trim-seconds", type=int, default=0,
                         help="with --target-rps, drop this many offered seconds from each end")
+    parser.add_argument("--park-cycles", type=int, default=0,
+                        help="repeat load and verify parked RSS on the same relay")
+    parser.add_argument("--park-seconds", type=int, default=120, help="idle park timer for --park-cycles")
+    parser.add_argument("--parked-limit-mib", type=int, default=900, help="maximum sampled parked RSS")
     parser.add_argument("--prime-rps", type=int, default=0,
                         help="before measuring, cycle through every exit to open lazy data carriers at this rate")
     parser.add_argument("--spread", choices=["both", "many", "few"],
@@ -120,6 +124,14 @@ def arguments():
     parser.add_argument("--out", type=Path, help="also write the lines here")
     parser.add_argument("--log", type=Path, help="keep what the programs print here")
     options = parser.parse_args()
+    if options.park_cycles:
+        if (options.park_cycles < 1 or not 1 <= options.park_seconds <= 86400 or options.parked_limit_mib < 1
+                or options.idle < 1 or options.host_relays != 1 or options.steps != "1"
+                or not options.target_rps or not options.ws or options.h2 or options.h3 or options.t3
+                or options.embedded or "idle_data_park_seconds" in options.settings):
+            parser.error("--park-cycles requires one standalone WebSocket fleet, --target-rps, "
+                         "positive durations and memory limit, and manages idle_data_park_seconds")
+        options.settings += f"\nidle_data_park_seconds = {options.park_seconds}"
     if options.private and options.t3:
         parser.error("--private cannot be used with T3 exits")
     if options.embedded and not options.private:
@@ -819,6 +831,27 @@ class Fleet:
         self.report("idle", seconds=self.options.idle, relay_samples=samples, exits=after, lost=after["losses"] - counted["losses"],
                     **self.compare(before, self.snapshot()))
 
+    def check_parked(self, cycle, baseline):
+        # Let the last call drain and the park handshake finish before sampling.
+        time.sleep(self.options.park_seconds + 30)
+        rss = []
+        with self.observe() as samples:
+            for _ in range(self.options.idle * 4):
+                rss.append(usage(self.relay.pid)["mib"])
+                time.sleep(0.25)
+        exits = self.counts()
+        expected = self.options.ws
+        passed = (self.relay.poll() is None and exits == baseline and exits["ready"] == expected
+                  and exits["connects"] == expected and not exits["losses"] and not exits["ended"]
+                  and samples["ready"] and samples["max_gap_seconds"] <= 1
+                  and samples["min_sessions"] == samples["max_sessions"] == expected
+                  and samples["min_sockets"] == samples["max_sockets"] == expected
+                  and 0 < min(rss) <= max(rss) <= self.options.parked_limit_mib)
+        self.report("parked", cycle=cycle, passed=passed, exits=exits, relay_samples=samples,
+                    max_rss_mib=max(rss), limit_mib=self.options.parked_limit_mib)
+        if not passed:
+            raise SystemExit("parked relay exceeded memory or lost fleet stability")
+
     def prime(self, held):
         """Start every lazy data carrier before the sustained measurement."""
         rate = self.options.prime_rps
@@ -1252,8 +1285,12 @@ def main():
             if options.target_rps is not None and not whole:
                 raise SystemExit("the entire requested fleet did not connect")
             fleet.idle()
-            fleet.prime(held)
-            fleet.call(held)
+            baseline = fleet.counts() if options.park_cycles else None
+            for cycle in range(1, (options.park_cycles or 1) + 1):
+                fleet.prime(held)
+                fleet.call(held)
+                if options.park_cycles:
+                    fleet.check_parked(cycle, baseline)
             if not whole:
                 break
         for what in filter(None, options.faults.split(",")):
