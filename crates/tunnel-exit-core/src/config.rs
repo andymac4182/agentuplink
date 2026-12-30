@@ -174,8 +174,7 @@ pub enum DeviceAuth {
     Mtls,
     /// In the protocol, after the WebSocket upgrade: the device signs the
     /// relay's single-use challenge. For a relay behind a TLS-terminating
-    /// proxy, which a client certificate cannot reach. The TLS handshake then
-    /// presents no client certificate.
+    /// proxy. TLS can independently authenticate a viewer to the proxy.
     #[serde(rename = "key-proof")]
     KeyProof,
     /// Authenticate the edge with viewer mTLS and prove possession of the

@@ -1,5 +1,10 @@
 # Protected viewer ingress through a TLS gateway
 
+If only the gateway needs the viewer identity, use a
+[separate viewer certificate](gateway-credentials.md#separate-viewer-certificate)
+with a key-proof relay. Use the configuration below when the relay must
+authenticate the device from the viewer certificate forwarded by the edge.
+
 Use `[protected_proxy]` when an edge terminates viewer TLS and a trusted
 gateway or sidecar makes the final TLS connection to the stock relay. The
 profile keeps the viewer certificate and the actual final-hop connection in

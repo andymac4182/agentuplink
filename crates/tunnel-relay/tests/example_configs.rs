@@ -73,6 +73,7 @@ const CLASSIFIED_EXAMPLES: &[(&str, ExampleParser)] = &[
     ("public-relay.toml", ExampleParser::RelayServe),
     ("public-t3-connect-tenant.toml", ExampleParser::PublicTenant),
     ("public-tenant.toml", ExampleParser::PublicTenant),
+    ("viewer-mtls-client.toml", ExampleParser::Client),
 ];
 
 fn examples_dir() -> PathBuf {

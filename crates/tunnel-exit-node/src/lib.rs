@@ -46,8 +46,7 @@ pub(crate) use tunnel_exit_core::stream_body;
 pub use config::FsExportSettings;
 use config::{ExportKind, RuntimeConfig};
 use credentials::{
-    CredentialError, load_client_config_for_profile, load_embedded_key_proof_client_config,
-    pinned_or_read,
+    CredentialError, load_client_config_for_profile, load_key_proof_tls, pinned_or_read,
 };
 pub use http_proxy::HttpProxyConfig;
 use std::{
@@ -64,7 +63,7 @@ pub use config::{
     CuaBackendSettings, CuaExportSettings, DEFAULT_SUPERVISOR_SOCKET_NAME, DeviceAuth,
     DeviceKeyPolicy, ExportConfig as LocalExport, ExportKind as LocalExportKind, LimitsConfig,
     ReconnectConfig, RuntimeConfig as ConnectConfig, RuntimeConfigError, SupervisorConfig,
-    TcpStartState,
+    TcpStartState, ViewerMtlsConfig,
 };
 pub use credentials::{CsrOutput, ImportedCredential};
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
@@ -220,11 +219,16 @@ fn build_device_transport(
                 .map_err(ClientError::Credential)?;
             let mut pinned = config.credentials.clone();
             pinned.pinned = Some(credentials);
-            // Use one snapshot for both proofs, including during renewal.
+            // Only the dual device proof mode uses the same key at both
+            // layers. An optional viewer identity is local to the TLS leg.
             let tls = if config.connection.device_auth == DeviceAuth::MtlsAndKeyProof {
                 credentials::load_direct_device_client_config(&pinned)
             } else {
-                load_embedded_key_proof_client_config(&pinned)
+                load_key_proof_tls(
+                    &pinned,
+                    config.viewer_mtls.as_ref(),
+                    std::time::SystemTime::now(),
+                )
             }
             .map_err(ClientError::Credential)?;
             tunnel_exit_core::DeviceTransport::from_session_config(
@@ -243,7 +247,7 @@ pub async fn connect_with_http_handlers(
     options: ConnectOptions,
     handlers: http_forward::HttpHandlers,
 ) -> Result<ConnectionHandle, ClientError> {
-    connect_and_note_hello(options, handlers, &AtomicBool::new(false)).await
+    connect_and_note_hello(options, handlers, &AtomicBool::new(false), None).await
 }
 
 /// [`connect_with_http_handlers`], setting `hello_sent` just before the HELLO
@@ -252,13 +256,17 @@ pub(crate) async fn connect_and_note_hello(
     options: ConnectOptions,
     handlers: http_forward::HttpHandlers,
     hello_sent: &AtomicBool,
+    pinned_viewer_transport: Option<&tunnel_exit_core::DeviceTransport>,
 ) -> Result<ConnectionHandle, ClientError> {
     options.config.validate()?;
     if options.cancellation.is_cancelled() {
         return Err(ClientError::Cancelled);
     }
     let session_config = options.config.to_session_config();
-    let mut transport = build_device_transport(&options.config, &session_config)?;
+    let mut transport = match pinned_viewer_transport {
+        Some(transport) => transport.clone(),
+        None => build_device_transport(&options.config, &session_config)?,
+    };
     let credential_provider: Option<Arc<dyn GatewayCredentialProvider>> = match (
         options.config.gateway_credential_file.as_ref(),
         options.gateway_credential_provider,
@@ -299,7 +307,7 @@ pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, Client
     let handlers = http_forward::HttpHandlers::new()
         .with_proxy_exports(&options.config)
         .map_err(|error| ClientError::Config(config::RuntimeConfigError::Invalid(error)))?;
-    connect_and_note_hello(options, handlers, &AtomicBool::new(false)).await
+    connect_and_note_hello(options, handlers, &AtomicBool::new(false), None).await
 }
 
 /// The fixed message of a key-proof handshake refused for the TLS version.

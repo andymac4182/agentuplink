@@ -22,6 +22,17 @@ run(async () => {
     const wrongKey = createDeviceCsr(other).privateKeyPem
     const differentProfile = current.profileToml.replace(/^device_id = ".*"$/m, `device_id = "${other}"`)
     assert.notEqual(differentProfile, current.profileToml)
+    // The device's in-memory PEM is valid. Neither entry point may let
+    // profile text opt the Node host into loading a second file identity.
+    for (const profileToml of [
+      `gateway_credential_file = "/unused/${marker}"\n${current.profileToml}`,
+      `${current.profileToml}\n[viewer_mtls]\nclient_certificate = "viewer.pem"\nclient_key = "${marker}"\n`,
+    ]) {
+      const replacement = { ...current, profileToml }
+      assert.throws(() => startClient(replacement), (error) =>
+        error.code === 'INVALID_CONFIG' && /in-memory Node client/.test(error.message) && !error.message.includes(marker))
+      assert.throws(() => client.preflightCredentials(replacement), { code: 'INVALID_CONFIG' })
+    }
     for (const [patch, expected] of [
       [{ reconnect: 'no' }, 'INVALID_CONFIG'],
       [{ privateKeyPem: wrongKey }, 'CERTIFICATE_KEY_MISMATCH'],

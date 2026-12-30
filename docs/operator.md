@@ -2026,6 +2026,7 @@ New since 69a34bf1:
 | exit node | `exports.ID.proxy.options.connect` | Open connections to where a caller says, as far as the device's owner allows (`connect_policies`). |
 | exit node | `gateway_credential_file` | Read an origin-bound credential from an owner-only broker file before each device WebSocket handshake. |
 | exit node | `limits.http_open_renew` | Offer to keep a permission offer fresh for 30 seconds after a call, with one small message a second. |
+| exit node | `viewer_mtls` | Present a separate client certificate to the WebSocket gateway and prove the device key to the relay. |
 | relay | `caller_verification` | Optional verification of service, delegated and staff credentials. |
 | relay | `cluster.even_out_per_second` | How many exits a second this relay may let go to other relays while it holds more than a quarter above the average of all relays (task row M7-C269). |
 | relay | `cluster.leave_seconds` | How long this relay may take, when it is told to stop, to let its exits go to other relays first (task row M7-C266). |

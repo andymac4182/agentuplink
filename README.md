@@ -71,6 +71,9 @@ ElastiCache and current P-256 hardware providers.
 For a reverse proxy, service credentials, delegated users or a sharded
 catalog, start with [Deploying behind a gateway](docs/deployment-extensions.md).
 It shows which profiles work together and how to try them locally.
+An exit can [present a separate client certificate](docs/gateway-credentials.md#separate-viewer-certificate)
+to a gateway that accepts P-256 and still prove its ML-DSA-65 device key
+to the relay without a service or staff token.
 
 For a viewer TLS terminator followed by a trusted gateway or sidecar, see the
 [protected proxy ingress guide](docs/protected-proxy.md). It documents the

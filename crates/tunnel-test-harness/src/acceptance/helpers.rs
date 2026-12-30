@@ -182,6 +182,7 @@ pub(crate) fn write_device_profile(
         device_id: device_id.to_string(),
         relay_url: format!("wss://localhost:{}/v1/tunnel/control", relay_addr.port()),
         gateway_credential_file: None,
+        viewer_mtls: None,
         credentials: CredentialConfig {
             client_certificate: certificate_path.clone(),
             client_key: key_path.clone(),

@@ -10,7 +10,7 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fmt, fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 pub use tunnel_exit_core::config::{
@@ -50,6 +50,11 @@ pub struct RuntimeConfig {
     /// is read separately for each device WebSocket handshake.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gateway_credential_file: Option<PathBuf>,
+    /// Separate viewer-facing client identity for a TLS-terminating gateway.
+    /// Device authentication remains the protocol key proof from
+    /// `credentials`; this certificate is only presented on the viewer hop.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub viewer_mtls: Option<ViewerMtlsConfig>,
     /// Local client certificate and private key plus the relay trust bundle.
     pub credentials: CredentialConfig,
     /// Local exports by service identifier.
@@ -98,9 +103,22 @@ impl RuntimeConfig {
     }
 
     /// Load and validate a runtime configuration file.
+    ///
+    /// With `[viewer_mtls]`, resolve both pairs from this file's parent so
+    /// that an embedded host can use the result directly. Existing profiles
+    /// retain their caller-controlled [`RuntimeConfig::resolve_relative_to`].
     pub fn load(path: impl AsRef<Path>) -> Result<Self, RuntimeConfigError> {
+        let path = path.as_ref();
         let input = fs::read_to_string(path)?;
-        Self::parse(&input)
+        let config = Self::parse(&input)?;
+        if config.viewer_mtls.is_none() {
+            return Ok(config);
+        }
+        let file = std::path::absolute(path)?;
+        let config = config.resolve_relative_to(file.parent().unwrap_or_else(|| Path::new(".")));
+        // Relative and absolute paths can now name the same credential.
+        config.validate()?;
+        Ok(config)
     }
 
     /// Validate the semantic configuration contract.
@@ -213,6 +231,49 @@ impl RuntimeConfig {
             return Err(RuntimeConfigError::Invalid(
                 "connection.transport requires the non-default masque feature",
             ));
+        }
+
+        if let Some(viewer_mtls) = &self.viewer_mtls {
+            if self.connection.transport != ConnectionTransport::WebSocket
+                || self.connection.device_auth != DeviceAuth::KeyProof
+            {
+                return Err(RuntimeConfigError::Invalid(
+                    "viewer_mtls requires connection.transport = \"websocket\" and connection.device_auth = \"key-proof\"",
+                ));
+            }
+            if viewer_mtls.client_certificate.as_os_str().is_empty() {
+                return Err(RuntimeConfigError::Invalid(
+                    "viewer_mtls.client_certificate path must not be empty",
+                ));
+            }
+            if viewer_mtls.client_key.as_os_str().is_empty() {
+                return Err(RuntimeConfigError::Invalid(
+                    "viewer_mtls.client_key path must not be empty",
+                ));
+            }
+            if paths_alias(&viewer_mtls.client_certificate, &viewer_mtls.client_key)
+                || [
+                    &self.credentials.client_certificate,
+                    &self.credentials.client_key,
+                    &self.credentials.server_ca,
+                ]
+                .into_iter()
+                .any(|device_path| {
+                    paths_alias(&viewer_mtls.client_certificate, device_path)
+                        || paths_alias(&viewer_mtls.client_key, device_path)
+                })
+                || self
+                    .gateway_credential_file
+                    .as_ref()
+                    .is_some_and(|gateway_path| {
+                        paths_alias(&viewer_mtls.client_certificate, gateway_path)
+                            || paths_alias(&viewer_mtls.client_key, gateway_path)
+                    })
+            {
+                return Err(RuntimeConfigError::Invalid(
+                    "viewer_mtls certificate and key must be separate from each other, device credentials, and gateway_credential_file",
+                ));
+            }
         }
 
         if let Some(path) = &self.gateway_credential_file {
@@ -436,18 +497,29 @@ impl RuntimeConfig {
         }
     }
 
-    /// Resolve relative credential paths against the directory containing the
-    /// configuration file.  Absolute paths are preserved.
+    /// Resolve relative credential and supervisor paths against the directory
+    /// containing the configuration file. Absolute paths are preserved. With
+    /// `[viewer_mtls]`, the base is absolute so a later resolution stays
+    /// idempotent; profiles without it keep their existing path behavior.
     #[must_use]
     pub fn resolve_relative_to(&self, base: impl AsRef<Path>) -> Self {
         let base = base.as_ref();
+        let resolved_base = if self.viewer_mtls.is_some() {
+            absolute_base(base)
+        } else {
+            base.to_owned()
+        };
         let mut resolved = self.clone();
-        resolved.credentials = self.credentials.resolve_relative_to(base);
+        resolved.credentials = self.credentials.resolve_relative_to(&resolved_base);
+        resolved.viewer_mtls = self
+            .viewer_mtls
+            .as_ref()
+            .map(|viewer_mtls| viewer_mtls.resolve_relative_to(&resolved_base));
         resolved.supervisor.ipc_path = self.supervisor.ipc_path.as_ref().map(|path| {
             if path.is_absolute() {
                 path.clone()
             } else {
-                base.join(path)
+                resolved_base.join(path)
             }
         });
         resolved
@@ -558,6 +630,7 @@ impl Default for RuntimeConfig {
             device_id: "my-device".to_owned(),
             relay_url: "wss://relay.example.invalid/v1/tunnel/control".to_owned(),
             gateway_credential_file: None,
+            viewer_mtls: None,
             credentials: CredentialConfig::default(),
             exports,
             limits: LimitsConfig::default(),
@@ -567,6 +640,79 @@ impl Default for RuntimeConfig {
             connection: ConnectionConfig::default(),
         }
     }
+}
+
+/// Viewer-facing client identity for a TLS-terminating gateway.
+///
+/// These paths are independent of [`CredentialConfig`], which holds the
+/// device identity used by protocol key proof and the relay trust bundle.
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewerMtlsConfig {
+    /// Client certificate chain presented to the first TLS terminator.
+    pub client_certificate: PathBuf,
+    /// Private key corresponding to `client_certificate`.
+    pub client_key: PathBuf,
+}
+
+impl fmt::Debug for ViewerMtlsConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ViewerMtlsConfig")
+            .field("client_certificate", &"[redacted]")
+            .field("client_key", &"[redacted]")
+            .finish()
+    }
+}
+
+impl ViewerMtlsConfig {
+    fn resolve_relative_to(&self, base: &Path) -> Self {
+        let resolve = |path: &Path| {
+            if path.is_absolute() {
+                path.to_owned()
+            } else {
+                base.join(path)
+            }
+        };
+        Self {
+            client_certificate: resolve(&self.client_certificate),
+            client_key: resolve(&self.client_key),
+        }
+    }
+}
+
+fn absolute_base(base: &Path) -> PathBuf {
+    if base.is_absolute() {
+        return base.to_owned();
+    }
+    std::env::current_dir().map_or_else(|_| base.to_owned(), |cwd| cwd.join(base))
+}
+
+fn paths_alias(left: &Path, right: &Path) -> bool {
+    lexical_path(left) == lexical_path(right)
+}
+
+fn lexical_path(path: &Path) -> PathBuf {
+    let mut components = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(components.last(), Some(Component::Normal(_))) {
+                    components.pop();
+                } else if !path.is_absolute() {
+                    components.push(Component::ParentDir);
+                }
+            }
+            component => components.push(component),
+        }
+    }
+    components
+        .into_iter()
+        .fold(PathBuf::new(), |mut normalized, component| {
+            normalized.push(component.as_os_str());
+            normalized
+        })
 }
 
 /// Where the device private key is held and how it is loaded.
@@ -961,6 +1107,10 @@ struct RawRuntimeConfig {
     /// before each device WebSocket handshake.
     #[serde(default)]
     gateway_credential_file: Option<PathBuf>,
+    /// Present a separate client certificate to the WebSocket gateway and
+    /// prove the device key to the relay.
+    #[serde(default)]
+    viewer_mtls: Option<ViewerMtlsConfig>,
     #[serde(default)]
     credentials: Option<RawCredentialConfig>,
     #[serde(
@@ -1052,6 +1202,7 @@ impl TryFrom<RawRuntimeConfig> for RuntimeConfig {
             device_id: raw.device_id,
             relay_url,
             gateway_credential_file: raw.gateway_credential_file,
+            viewer_mtls: raw.viewer_mtls,
             credentials,
             exports,
             limits: raw.limits,
@@ -1231,15 +1382,227 @@ device_canary = "fixture-one"
 "#
     }
 
+    fn viewer_mtls_toml(certificate: &str, key: &str, connection: &str) -> String {
+        format!(
+            "{}\n[connection]\n{connection}\n\n[viewer_mtls]\nclient_certificate = {certificate:?}\nclient_key = {key:?}\n",
+            valid_toml()
+        )
+    }
+
     #[test]
     fn parses_flat_fixture_configuration() {
         let config = RuntimeConfig::parse(valid_toml()).expect("valid runtime configuration");
         assert_eq!(config.device_id, "fixture-one");
         assert_eq!(config.connection.transport, ConnectionTransport::WebSocket);
+        assert_eq!(config.viewer_mtls, None);
         assert_eq!(config.credentials.key_policy, DeviceKeyPolicy::Software);
         assert_eq!(
             config.exports["echo"].device_canary.as_deref(),
             Some("fixture-one")
+        );
+    }
+
+    #[test]
+    fn viewer_mtls_is_optional_strict_and_serializes_only_file_paths() {
+        let absent = RuntimeConfig::parse(valid_toml()).expect("profile without viewer mTLS");
+        assert!(absent.viewer_mtls.is_none());
+        assert!(
+            !toml::to_string(&absent)
+                .expect("serialize profile without viewer mTLS")
+                .contains("viewer_mtls")
+        );
+
+        let input = viewer_mtls_toml(
+            "viewer-chain.pem",
+            "viewer-key.pem",
+            "transport = \"websocket\"\ndevice_auth = \"key-proof\"",
+        );
+        let config = RuntimeConfig::parse(&input).expect("valid viewer mTLS profile");
+        assert_eq!(
+            config.viewer_mtls,
+            Some(ViewerMtlsConfig {
+                client_certificate: PathBuf::from("viewer-chain.pem"),
+                client_key: PathBuf::from("viewer-key.pem"),
+            })
+        );
+
+        let serialized = toml::to_string(&config).expect("serialize viewer profile");
+        assert!(serialized.contains("[viewer_mtls]"));
+        assert!(serialized.contains("client_certificate = \"viewer-chain.pem\""));
+        assert!(serialized.contains("client_key = \"viewer-key.pem\""));
+        assert_eq!(
+            RuntimeConfig::parse(&serialized)
+                .expect("deserialize serialized viewer profile")
+                .viewer_mtls,
+            config.viewer_mtls
+        );
+        assert!(!format!("{config:?}").contains("viewer-chain.pem"));
+        assert!(!format!("{config:?}").contains("viewer-key.pem"));
+    }
+
+    #[test]
+    fn viewer_mtls_rejects_partial_empty_and_unknown_fields() {
+        let partial = format!(
+            "{}\n[connection]\ntransport = \"websocket\"\ndevice_auth = \"key-proof\"\n\n[viewer_mtls]\nclient_certificate = \"viewer.pem\"\n",
+            valid_toml()
+        );
+        assert!(RuntimeConfig::parse(&partial).is_err());
+
+        for (certificate, key) in [("", "viewer-key.pem"), ("viewer-chain.pem", "")] {
+            let input = viewer_mtls_toml(
+                certificate,
+                key,
+                "transport = \"websocket\"\ndevice_auth = \"key-proof\"",
+            );
+            assert!(RuntimeConfig::parse(&input).is_err());
+        }
+
+        let unknown = format!(
+            "{}\n[connection]\ntransport = \"websocket\"\ndevice_auth = \"key-proof\"\n\n[viewer_mtls]\nclient_certificate = \"viewer.pem\"\nclient_key = \"viewer-key.pem\"\nprivate_key = \"alias.pem\"\n",
+            valid_toml()
+        );
+        assert!(RuntimeConfig::parse(&unknown).is_err());
+
+        let alias = format!("viewer_certificate = \"viewer.pem\"\n{}", valid_toml());
+        assert!(RuntimeConfig::parse(&alias).is_err());
+    }
+
+    #[test]
+    fn viewer_mtls_requires_unambiguous_websocket_key_proof_profile() {
+        for device_auth in ["mtls", "mtls-and-key-proof"] {
+            let input = viewer_mtls_toml(
+                "viewer-chain.pem",
+                "viewer-key.pem",
+                &format!("transport = \"websocket\"\ndevice_auth = \"{device_auth}\""),
+            );
+            assert!(RuntimeConfig::parse(&input).is_err(), "{device_auth}");
+        }
+
+        for transport in ["masque", "masque-h2", "auto"] {
+            let input = viewer_mtls_toml(
+                "viewer-chain.pem",
+                "viewer-key.pem",
+                &format!("transport = \"{transport}\"\ndevice_auth = \"key-proof\""),
+            );
+            assert!(RuntimeConfig::parse(&input).is_err(), "{transport}");
+        }
+    }
+
+    #[test]
+    fn viewer_mtls_rejects_aliases_of_device_and_gateway_paths() {
+        for (certificate, key) in [
+            ("./client.pem", "viewer-key.pem"),
+            ("viewer-chain.pem", "client-key.pem"),
+            ("viewer-chain.pem", "ca.pem"),
+            ("same.pem", "./same.pem"),
+        ] {
+            let input = viewer_mtls_toml(
+                certificate,
+                key,
+                "transport = \"websocket\"\ndevice_auth = \"key-proof\"",
+            );
+            assert!(
+                RuntimeConfig::parse(&input).is_err(),
+                "{certificate}, {key}"
+            );
+        }
+
+        let gateway_alias = format!(
+            "gateway_credential_file = \"/run/user/1000/agentuplink/gateway.json\"\n{}",
+            viewer_mtls_toml(
+                "/run/user/1000/agentuplink/gateway.json",
+                "viewer-key.pem",
+                "transport = \"websocket\"\ndevice_auth = \"key-proof\"",
+            )
+        );
+        assert!(RuntimeConfig::parse(&gateway_alias).is_err());
+    }
+
+    #[test]
+    fn viewer_mtls_paths_resolve_from_profile_once_without_changing_absent_behavior() {
+        let input = viewer_mtls_toml(
+            "viewer-chain.pem",
+            "viewer-key.pem",
+            "transport = \"websocket\"\ndevice_auth = \"key-proof\"",
+        );
+        let parsed = RuntimeConfig::parse(&input).expect("parse relative viewer paths");
+        let relative_base = Path::new("fixture-profiles/client");
+        let resolved = parsed.resolve_relative_to(relative_base);
+        let expected_base = absolute_base(relative_base);
+        assert_eq!(
+            resolved
+                .viewer_mtls
+                .as_ref()
+                .expect("viewer config")
+                .client_certificate,
+            expected_base.join("viewer-chain.pem")
+        );
+        assert_eq!(
+            resolved
+                .viewer_mtls
+                .as_ref()
+                .expect("viewer config")
+                .client_key,
+            expected_base.join("viewer-key.pem")
+        );
+        assert_eq!(
+            resolved.credentials.client_certificate,
+            expected_base.join("client.pem")
+        );
+        assert_eq!(
+            resolved.resolve_relative_to(relative_base).credentials,
+            resolved.credentials
+        );
+        assert_eq!(
+            resolved.resolve_relative_to(relative_base).viewer_mtls,
+            resolved.viewer_mtls
+        );
+
+        let directory = tempfile::tempdir().expect("profile directory");
+        let profile_path = directory.path().join("client.toml");
+        fs::write(&profile_path, input).expect("write profile fixture");
+        let loaded =
+            RuntimeConfig::load(&profile_path).expect("load profile-relative viewer paths");
+        assert_eq!(
+            loaded
+                .viewer_mtls
+                .as_ref()
+                .expect("viewer config")
+                .client_certificate,
+            directory.path().join("viewer-chain.pem")
+        );
+        assert_eq!(
+            loaded
+                .viewer_mtls
+                .as_ref()
+                .expect("viewer config")
+                .client_key,
+            directory.path().join("viewer-key.pem")
+        );
+        assert_eq!(
+            loaded.resolve_relative_to(directory.path()).viewer_mtls,
+            loaded.viewer_mtls
+        );
+        assert_eq!(
+            loaded.credentials.client_certificate,
+            directory.path().join("client.pem")
+        );
+        assert_eq!(loaded.resolve_relative_to(directory.path()), loaded);
+
+        let without_viewer_path = directory.path().join("without-viewer.toml");
+        fs::write(&without_viewer_path, valid_toml()).expect("write ordinary profile");
+        let without_viewer =
+            RuntimeConfig::load(&without_viewer_path).expect("load profile without viewer mTLS");
+        assert_eq!(
+            without_viewer.credentials.client_certificate,
+            Path::new("client.pem")
+        );
+        assert_eq!(
+            without_viewer
+                .resolve_relative_to("relative-base")
+                .credentials
+                .client_certificate,
+            Path::new("relative-base/client.pem")
         );
     }
 

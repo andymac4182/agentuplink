@@ -396,6 +396,7 @@ jobs:
             # relay examples are validated on the Linux and macOS jobs.
             exit 0
           fi
+          cargo +1.100.1 run --locked -p tunnel-exit-node -- config check --config examples/viewer-mtls-client.toml
           # Dry-run every runnable serving example with the ServeConfig that
           # `serve --config` itself constructs. Without this step an example that
           # fails relay startup ships green.
@@ -544,6 +545,8 @@ jobs:
         run: sh scripts/m7-proxy-terminated-verify.sh
       - name: Verify service, delegated, staff and OIDC routes and gateway renewal
         run: sh scripts/verify-caller-auth.sh
+      - name: Verify independent gateway client certificates and device proofs
+        run: sh scripts/verify-viewer-mtls.sh
 
   # M1-04: the M1 real-socket acceptance on the second advertised CI operating
   # system.  macOS runners have no service containers and no Docker, so Redis

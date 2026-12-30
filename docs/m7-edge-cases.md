@@ -700,6 +700,11 @@ have different jobs. A verified user still needs an active catalog binding,
 a current grant and the correct owner. No provider may change a stream's
 identity or extend its original expiry during forwarding or rotation.
 The opt-in profiles add coverage beyond the historical 98-row gate.
+[IDP-411](tasks.md#deployment-identity-extensions) covers an independent
+viewer TLS identity at the gateway. The relay still verifies the device
+challenge and the data ticket. Check the gateway's leaf and SNI on both
+sockets, replacement and reconnect. Reject an untrusted gateway, a missing
+or wrong viewer, an invalid device proof and a cross-origin candidate.
 [IDP-404-INT](tasks.md#deployment-identity-extensions) also changes the default
 peer envelope, so EC-008 must pass again with schema version 2.
 
@@ -1063,3 +1068,11 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-30T20:15:28+10:00 — M7-C17-INT adds [synthetic replay coverage](m7-task-tests.md#m7-c17-int) for IN-11 and OG-08 after a send raced an early refusal on `600f9b172`. A reset or timeout no longer qualifies as a replay refusal. The historical incident and chaos scopes are unchanged.
 
 - 2026-12-30T21:20:10+10:00 — [EC-008 and EC-064](tasks.md#deployment-identity-extensions) have fresh component evidence on `c61855798` from the independent owner and expiry gates and all 12 shared H3 RPC tests. A stale v1 diagnostic marker assertion has been replaced by identity and permission exclusion checks on the verified context. Full checks remain open.
+
+- 2026-12-30T21:36:33+10:00 — New IDP-411 coverage for [viewer TLS and independent device proof](tasks.md#deployment-identity-extensions). Require origin isolation and preserved control and data admission across rotation and reconnect. The existing viewer-as-device and plain key-proof paths remain regression requirements.
+
+- 2026-12-30T21:59:46+10:00 — IDP-411 implementation on the `f27dff871` working tree passed the initial direct and proxy scope case and four loopback gateway cases. The [additional identity checks](#deployment-identity-extensions) and full regression run remain open.
+
+- 2026-12-30T22:13:08+10:00 — IDP-411 and IDP-407-INT add startup and preflight coverage at the in-memory Node client boundary. The native Rust client exercises a real echo with the example read from another working directory. Run the Node and CLI scenarios before closing either row.
+
+- 2026-12-30T22:26:17+10:00 — IDP-411 passed seven live TLS cases with the shipped CLI and embedded key-proof relay on macOS, alongside ten local configuration, credential, origin and expiry checks. The wider M7 rerun remains open.

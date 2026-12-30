@@ -62,6 +62,8 @@ use tunnel_relay::{
 };
 use tunnel_test_harness::{DeviceFixture, FixturePki, FixtureTopology, OidcFixture};
 
+#[path = "e1_key_proof_client/viewer_mtls.rs"]
+mod viewer_mtls;
 #[path = "e1_key_proof_client/warm.rs"]
 mod warm;
 
@@ -513,6 +515,7 @@ async fn assert_gateway_and_forwarded_heads(
         if let Wire::Head {
             request_line,
             gateway_header_count,
+            ..
         } = seen.wire
             && seen.from_device
             && request_line.starts_with("GET /tunnel/v1/tunnel/")
@@ -623,25 +626,21 @@ async fn origin_scoped_gateway_credentials_cover_pair_rotation_and_reconnect() {
         .expect("relay shutdown");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn gateway_broker_survives_supervised_reconnect_and_refuses_a_second_source() {
-    use tunnel_exit_node::supervisor::{
-        self, Cause, Event, Observer, OfflineStop, Resilience, SupervisorIpcMode,
-        SupervisorOptions, TokenStop,
-    };
+struct Sessions(watch::Sender<Option<String>>);
 
-    struct Sessions(watch::Sender<Option<String>>);
-    impl Observer for Sessions {
-        fn event(&mut self, event: Event<'_>) {
-            if let Event::Ready { session_id, .. } = event {
-                self.0.send_replace(Some(session_id.to_owned()));
-            }
+impl tunnel_exit_node::supervisor::Observer for Sessions {
+    fn event(&mut self, event: tunnel_exit_node::supervisor::Event<'_>) {
+        if let tunnel_exit_node::supervisor::Event::Ready { session_id, .. } = event {
+            self.0.send_replace(Some(session_id.to_owned()));
         }
     }
+}
 
-    let mut gateway = deploy_gateway(&["localhost"], |_| {}).await;
-    let (provider, _issued) = SyntheticGatewayProvider::new(None, false, false);
-    let options = |config| SupervisorOptions {
+fn supervised_options(config: ConnectConfig) -> tunnel_exit_node::supervisor::SupervisorOptions {
+    use tunnel_exit_node::supervisor::{
+        OfflineStop, Resilience, SupervisorIpcMode, SupervisorOptions,
+    };
+    SupervisorOptions {
         config,
         reconnect: true,
         cua_opt_in: false,
@@ -650,7 +649,14 @@ async fn gateway_broker_survives_supervised_reconnect_and_refuses_a_second_sourc
         owner_busy_startup_grace: true,
         resilience: Resilience::Published,
         reconnect_now: Default::default(),
-    };
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_broker_survives_supervised_reconnect_and_refuses_a_second_source() {
+    use tunnel_exit_node::supervisor::{self, Cause, TokenStop};
+    let mut gateway = deploy_gateway(&["localhost"], |_| {}).await;
+    let (provider, _issued) = SyntheticGatewayProvider::new(None, false, false);
     let cancel = tokio_util::sync::CancellationToken::new();
     let mut stop = TokenStop::new(cancel.clone());
     let (events, mut ready) = watch::channel(None);
@@ -659,7 +665,7 @@ async fn gateway_broker_survives_supervised_reconnect_and_refuses_a_second_sourc
     let mut ambiguous = config.clone();
     ambiguous.gateway_credential_file = Some("/nonexistent/gateway.json".into());
     let error = supervisor::run_with_gateway_credential_provider(
-        options(ambiguous),
+        supervised_options(ambiguous),
         provider.clone(),
         &mut stop,
         &mut sessions,
@@ -671,7 +677,7 @@ async fn gateway_broker_survives_supervised_reconnect_and_refuses_a_second_sourc
     assert_eq!(provider.calls(), 0);
 
     let supervisor = supervisor::run_with_gateway_credential_provider(
-        options(config),
+        supervised_options(config),
         provider.clone(),
         &mut stop,
         &mut sessions,
@@ -1228,6 +1234,7 @@ enum Wire {
     Head {
         request_line: String,
         gateway_header_count: usize,
+        authorization_header_count: usize,
     },
     Ping,
     Pong,
@@ -1258,13 +1265,20 @@ impl WireParser {
             let head_text = String::from_utf8_lossy(&head);
             let mut lines = head_text.split("\r\n");
             let request_line = lines.next().unwrap_or_default().to_owned();
-            let gateway_header_count = lines
-                .filter_map(|line| line.split_once(':').map(|(name, _)| name))
-                .filter(|name| name.eq_ignore_ascii_case("x-agent-uplink-gateway-credential"))
-                .count();
+            let mut gateway_header_count = 0;
+            let mut authorization_header_count = 0;
+            for name in lines.filter_map(|line| line.split_once(':').map(|(name, _)| name)) {
+                if name.eq_ignore_ascii_case("x-agent-uplink-gateway-credential") {
+                    gateway_header_count += 1;
+                }
+                if name.eq_ignore_ascii_case("authorization") {
+                    authorization_header_count += 1;
+                }
+            }
             seen.push(Wire::Head {
                 request_line,
                 gateway_header_count,
+                authorization_header_count,
             });
             self.head_done = true;
         }

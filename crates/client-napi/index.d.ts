@@ -1,5 +1,9 @@
 export interface ClientOptions {
-  /** The client profile in the TOML `tunnel-exit-node` reads. Its `[credentials]` paths are not read. */
+  /**
+   * The client profile in the TOML `tunnel-exit-node` reads. Its `[credentials]`
+   * paths are ignored. File-based `[viewer_mtls]` and `gateway_credential_file`
+   * are refused at startup and preflight.
+   */
   profileToml: string
   /** Device certificate chain, PEM. */
   certificatePem: string

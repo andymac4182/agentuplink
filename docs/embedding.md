@@ -23,6 +23,12 @@ the opt-in callback or owner-only broker file described in
 scoped to the device WSS routes and is independent of the device mTLS or
 key-proof identity and the relay's data attachment ticket.
 
+For a gateway that requests its own client certificate, the CLI and Rust
+exit can use [a separate viewer pair](gateway-credentials.md#separate-viewer-certificate).
+The Node client takes its device key in memory and rejects both file-based
+options, `[viewer_mtls]` and `gateway_credential_file`. The embedded Node
+relay needs no viewer key or chain.
+
 ## The deployment this is for
 
 - Your Node server owns the public HTTP server and its routes. The relay opens **no** public listener; Node forwards tunnel traffic into it.

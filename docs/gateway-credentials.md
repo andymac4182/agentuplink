@@ -1,13 +1,98 @@
-# Brokered gateway credentials for Rust exits
+# Gateway credentials for Rust exits
 
-This guide describes the opt-in credential layer for `tunnel-exit-node` and
-Rust hosts using `tunnel_exit_node::connect`. It lets a TLS-terminating HTTPS
-gateway authenticate a short-lived service or staff credential while the
-device continues to authenticate to the relay with mTLS or protocol key proof.
-The gateway credential does not replace either device proof or the data
-attachment ticket.
+An exit can authenticate to a TLS-terminating gateway with a separate client
+certificate, a brokered service or staff credential, or both. The relay still
+checks device identity and the one-use ticket on every data attachment.
 
-## Security boundary
+## Separate viewer certificate
+
+Use [this exit profile](../examples/viewer-mtls-client.toml) when the
+gateway accepts a conventional TLS client certificate such as P-256 and
+the embedded relay or [single HTTP origin](proxy-terminated-deployment.md)
+requires an ML-DSA-65 device proof. The gateway must require and verify
+the viewer chain and authorize its identity on each TLS connection.
+Terminate the viewer identity there. Remove incoming identity assertions
+and forward the WebSocket subprotocol and data ticket over the protected
+origin connection. The relay needs no viewer certificate header.
+
+```toml
+[connection]
+transport = "websocket"
+device_auth = "key-proof"
+
+[viewer_mtls]
+client_certificate = "credentials/viewer-cert-chain.pem"
+client_key = "credentials/viewer-key.pem"
+```
+
+Keep the normal `[credentials]` entries. The device signs fresh challenges
+with its own key. Its `server_ca` bundle verifies the gateway's TLS server
+certificate for the host in `relay_url`. For DNS names that host also
+provides SNI. The viewer issuer belongs in the gateway's client trust
+store. Adding it to the exit's server roots would expand server trust.
+The [protected proxy profile](protected-proxy.md) serves a different use
+case where the relay checks the forwarded device certificate itself.
+
+The CLI and Rust host load a leaf-first PEM chain (up to 256 KiB) and
+one matching, unencrypted PEM key (up to 16 KiB). Use a regular file owned
+by the exit's effective user, mode `0400` or `0600`, in a private directory.
+Symlinks for the key and platforms without Unix ownership checks fail
+closed. Use separate files and keys for the viewer and device. The exit
+checks the chain's validity window and key match before connecting.
+The gateway enforces issuer, usage, expiry and revocation on each handshake.
+The Node binding takes device credentials in memory and rejects both the
+viewer profile and the broker file. Use the Rust host or CLI for these
+options.
+
+With this table present, `ConnectConfig::load` resolves both sets of paths
+from the profile. A host parsing a TOML string should call
+`resolve_relative_to` with its profile directory. A Rust host constructing
+an exit directly can also install the pair before connecting.
+
+```rust
+use tunnel_exit_node::{ConnectConfig, ConnectOptions, ViewerMtlsConfig};
+
+fn exit_options(mut config: ConnectConfig) -> ConnectOptions {
+    config.connection.device_auth = tunnel_exit_node::DeviceAuth::KeyProof;
+    config.connection.transport = tunnel_exit_node::ConnectionTransport::WebSocket;
+    config.viewer_mtls = Some(ViewerMtlsConfig {
+        client_certificate: "/etc/uplink/viewer-chain.pem".into(),
+        client_key: "/etc/uplink/viewer-key.pem".into(),
+    });
+    ConnectOptions::new(config)
+}
+```
+
+The exit checks the exact WSS origin and control or data path before
+contacting a proxy, dialing a candidate or asking a broker. The same
+restriction applies to replacements, recovery and reconnect. Export
+traffic uses its own connections. No viewer secret goes in a URL, header
+or export. No broker is needed. Configure one only if the gateway also
+requires a token.
+
+### Migration and renewal
+
+1. Provision a viewer certificate for each exit and install its issuer at
+   the gateway. Keep the old admission route available during the rollout.
+2. Upgrade exit binaries before adding the table. Run `tunnel-exit-node
+   config check --config client.toml` for syntax and `tunnel-exit-node
+   doctor --config client.toml --json` for local credentials. Check
+   `result.viewer_mtls` and `result.expiry.viewer_certificate.expires_at_unix`.
+   Neither check establishes gateway authorization.
+3. Restart a canary exit. Confirm both sockets, an echo, a data rotation
+   and a reconnect. Remove the old broker setting for certificate-only
+   clients once the gateway accepts them without a token. Enforce viewer
+   mTLS for the remaining exits after migrating them.
+4. Monitor the earliest expiry in each chain independently. Stage a new
+   viewer pair in a separate directory, update both paths together and
+   restart the supervisor before expiry. It pins both identities across
+   reconnects. Device credential renewal leaves the viewer pair untouched.
+   An expired pair may prevent a new connection even while an old socket
+   is alive. Overlap viewer trust until all exits have switched, then
+   retire the previous credential. To roll back, restore the earlier
+   working gateway policy and matching profile and restart the exit.
+
+## Brokered credentials
 
 The exit sends the credential in the fixed
 `X-Agent-Uplink-Gateway-Credential` header on a device WebSocket upgrade. It
@@ -192,6 +277,17 @@ exercises pairing and echo, credential renewal on data rotation and reconnect,
 gateway stripping before the relay, provider outage, expiry, explicit denial
 and cancellation. The fixture records the origin, path, socket role, header
 counts and a synthetic sequence number. It discards the credential value.
+The `viewer_mtls` tests use a loopback TLS gateway, independent P-256 and
+ML-DSA-65 keys and an embedded relay. They cover both sockets, rotation,
+reconnect, independent server trust, viewer refusal, device refusal and
+origin isolation. One case removes the viewer files before cutting the
+connection and checks that the reconnect uses the pinned viewer identity
+and fresh broker values.
+
+The stock CLI case loads the [example](../examples/viewer-mtls-client.toml)
+from another working directory, checks key permissions and certificate
+expiry reporting, echoes through both authenticated sockets and stops
+through local supervisor IPC.
 
 Run the focused fixtures and the workspace checks on an isolated qualification
 host:
@@ -199,6 +295,7 @@ host:
 ```sh
 cargo test --locked -p tunnel-exit-core -p tunnel-exit-node gateway_
 cargo test --locked -p tunnel-test-harness --test e1_key_proof_client gateway_
+sh scripts/verify-viewer-mtls.sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked

@@ -2059,6 +2059,7 @@ async fn connect_proxies(
         device_id: device.id.to_string(),
         relay_url: format!("wss://localhost:{}/v1/tunnel/control", edge_addr.port()),
         gateway_credential_file: None,
+        viewer_mtls: None,
         credentials: CredentialConfig {
             client_certificate: certificate,
             client_key: key,

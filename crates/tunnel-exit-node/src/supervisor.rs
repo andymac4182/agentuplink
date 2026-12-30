@@ -112,6 +112,9 @@ struct SessionInputs {
     // Host opt-in, including the CLI's AGENT_TUNNEL_CUA_LANE_B setting.
     cua_opt_in: bool,
     gateway: Option<Arc<dyn GatewayCredentialProvider>>,
+    // Just like the device pair, a viewer pair changes only on restart.
+    // Reconnects use the same validated TLS identity and origin constraint.
+    viewer_transport: Option<tunnel_exit_core::DeviceTransport>,
 }
 
 async fn run_inner<S: StopSource, O: Observer>(
@@ -136,8 +139,21 @@ async fn run_inner<S: StopSource, O: Observer>(
         disconnect: publisher.disconnect.take(),
     };
     // M0-07: after the profile lock, before the first attempt.
-    let result = match pin_credentials(&mut config, observer) {
-        Ok(()) => {
+    let pinned = pin_credentials(&mut config, observer).and_then(|()| {
+        config
+            .viewer_mtls
+            .as_ref()
+            .map(|_| {
+                config
+                    .validate()
+                    .map_err(|error| SupervisorError::from_client(ClientError::Config(error)))?;
+                crate::build_device_transport(&config, &config.to_session_config())
+                    .map_err(SupervisorError::from_client)
+            })
+            .transpose()
+    });
+    let result = match pinned {
+        Ok(viewer_transport) => {
             run_supervised(
                 &config,
                 &mut stop,
@@ -151,6 +167,7 @@ async fn run_inner<S: StopSource, O: Observer>(
                 &SessionInputs {
                     cua_opt_in,
                     gateway,
+                    viewer_transport,
                 },
             )
             .await
@@ -1807,7 +1824,12 @@ async fn run_one_session<S: StopSource, O: Observer>(
         gateway_credential_provider: inputs.gateway.clone(),
     };
     let hello_sent = AtomicBool::new(false);
-    let connect = crate::connect_and_note_hello(options, handlers, &hello_sent);
+    let connect = crate::connect_and_note_hello(
+        options,
+        handlers,
+        &hello_sent,
+        inputs.viewer_transport.as_ref(),
+    );
     tokio::pin!(connect);
     // `biased`, connect first: when the attempt completes in the same poll
     // as a stop request, the session **is** ready (`connect_m2` published

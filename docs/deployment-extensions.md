@@ -10,6 +10,7 @@ the number of Redis primaries or relay peers.
 | --- | --- | --- |
 | Verify a service bearer, delegated user context or staff credential | Implement the [local verifier protocol](caller-verification.md#implement-a-local-verifier) over a Unix socket | Implement [`CallerIdentityProvider::verify`](caller-auth.md#embedding-a-verifier) and pass the route policies to `RelayOptions::new_with_caller_auth` |
 | Authenticate the exit to a gateway on every socket | Have an external broker refresh an [owner-only file](gateway-credentials.md#owner-only-broker-file) | Implement [`GatewayCredentialProvider::issue`](gateway-credentials.md#host-callback) and register it on `ConnectOptions` or the reconnect supervisor |
+| Require a gateway client certificate without a bearer | Start with the [viewer mTLS exit profile](../examples/viewer-mtls-client.toml) | Set [`ConnectConfig.viewer_mtls`](gateway-credentials.md#separate-viewer-certificate) and keep the device key proof |
 
 For example, a deployment using ASAP and User Context Tokens can keep its
 key discovery, replay decisions and delegation checks in its verifier. The
@@ -101,8 +102,14 @@ origin cannot provide that client certificate.
 
 ## Connect through an authenticating gateway
 
-If a gateway authenticates the exit before upgrading the connection, use
-the [exit credential broker](gateway-credentials.md). A host callback or
+If the gateway accepts a P-256 certificate and the relay requires ML-DSA-65,
+use a [separate viewer certificate](gateway-credentials.md#separate-viewer-certificate).
+The gateway verifies the TLS client and forwards the upgrade to an embedded
+relay or the single HTTP origin. The relay independently challenges the
+device. This path needs no staff or service token.
+
+For a gateway that checks a short-lived token, use the
+[exit credential broker](gateway-credentials.md). A host callback or
 private broker file supplies a fresh, origin-bound credential for control,
 data, replacement and reconnect handshakes. The gateway consumes its own
 header. Preserve the relay's separate data attachment ticket and device
@@ -138,6 +145,7 @@ export TUNNEL_CATALOG_REDIS_URL="$TEST_REDIS_URL"
 sh scripts/verify-caller-auth.sh
 sh scripts/m7-proxy-terminated-verify.sh
 cargo test --locked -p tunnel-test-harness --test e1_key_proof_client gateway_
+sh scripts/verify-viewer-mtls.sh
 cargo run --locked -p tunnel-test-harness -- verify-protected-proxy
 ```
 

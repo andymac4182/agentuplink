@@ -6,6 +6,7 @@
 //! separately supplied server CA bundle.
 
 use crate::config::{CredentialConfig, DeviceKeyPolicy, RuntimeConfig};
+mod viewer_mtls;
 use rcgen::{CertificateParams, DnType, KeyPair, SignatureAlgorithm};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::{CertifiedKey, SigningKey};
@@ -657,12 +658,23 @@ pub fn load_key_proof_client_config(
 pub fn load_embedded_key_proof_client_config(
     credentials: &CredentialConfig,
 ) -> Result<std::sync::Arc<rustls::ClientConfig>, CredentialError> {
+    load_key_proof_tls(credentials, None, std::time::SystemTime::now())
+}
+
+pub(crate) fn load_key_proof_tls(
+    credentials: &CredentialConfig,
+    viewer: Option<&crate::ViewerMtlsConfig>,
+    now: std::time::SystemTime,
+) -> Result<std::sync::Arc<rustls::ClientConfig>, CredentialError> {
     let pinned = pinned_or_read(credentials)?;
     let chain = pinned.certificate_chain()?;
     tunnel_identity::validate_ml_dsa_65_certificate_chain(&chain)
         .map_err(|error| CredentialError::CertificateRefused(error.to_string()))?;
     pinned.direct_key_proof_signer()?;
     verify_certificate_signing_key(&chain, std::sync::Arc::clone(&pinned.signing_key))?;
+    if let Some(viewer) = viewer {
+        return viewer_mtls::client_config(viewer, &chain[0], pinned.server_ca_pem(), now);
+    }
     tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(
         pinned.server_ca_pem(),
         &[b"http/1.1"],
@@ -673,10 +685,37 @@ pub fn load_embedded_key_proof_client_config(
 /// Build the direct key-proof TLS configuration selected by a complete
 /// runtime profile. Key-proof profiles are never CloudFront mTLS profiles;
 /// their server TLS roots stay generic while the inner proof is ML-DSA-65.
+/// A configured viewer pair authenticates only the configured WSS gateway.
+/// Use the exit's scoped transport to connect with that pair.
 pub fn load_key_proof_client_config_for_profile(
     config: &RuntimeConfig,
 ) -> Result<std::sync::Arc<rustls::ClientConfig>, CredentialError> {
-    load_embedded_key_proof_client_config(&config.credentials)
+    if config.viewer_mtls.is_some() {
+        config
+            .validate()
+            .map_err(|_| CredentialError::Tls("invalid viewer mTLS profile".into()))?;
+    }
+    load_key_proof_tls(
+        &config.credentials,
+        config.viewer_mtls.as_ref(),
+        std::time::SystemTime::now(),
+    )
+}
+
+/// Offline check of the gateway pair, device proof and server trust for
+/// profiles with viewer mTLS. Does not contact the gateway or any issuer.
+pub fn check_viewer_mtls(
+    config: &RuntimeConfig,
+    now: std::time::SystemTime,
+) -> Result<(), CredentialError> {
+    config
+        .validate()
+        .map_err(|_| CredentialError::Tls("invalid viewer mTLS profile".into()))?;
+    let viewer = config
+        .viewer_mtls
+        .as_ref()
+        .ok_or_else(|| CredentialError::Tls("missing viewer mTLS profile".into()))?;
+    load_key_proof_tls(&config.credentials, Some(viewer), now).map(drop)
 }
 
 /// The bytes of a profile's certificate chain, key material and server trust,

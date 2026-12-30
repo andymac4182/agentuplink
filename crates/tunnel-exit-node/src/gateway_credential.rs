@@ -53,12 +53,10 @@ impl FileGatewayCredentialProvider {
         &self,
         expected_origin: &str,
     ) -> Result<GatewayCredential, GatewayCredentialError> {
-        use std::os::unix::fs::MetadataExt;
-
         let before = tokio::fs::symlink_metadata(&self.path)
             .await
             .map_err(|_| GatewayCredentialError::Unavailable)?;
-        if before.file_type().is_symlink() || !owner_only(&before) {
+        if !owner_only(&before) {
             return Err(GatewayCredentialError::Invalid);
         }
         let mut options = tokio::fs::OpenOptions::new();
@@ -79,14 +77,7 @@ impl FileGatewayCredentialProvider {
         let after = tokio::fs::symlink_metadata(&self.path)
             .await
             .map_err(|_| GatewayCredentialError::Unavailable)?;
-        if after.file_type().is_symlink()
-            || !owner_only(&opened)
-            || !owner_only(&after)
-            || before.dev() != opened.dev()
-            || before.ino() != opened.ino()
-            || after.dev() != opened.dev()
-            || after.ino() != opened.ino()
-        {
+        if !same_owner_only_file(&before, &opened, &after) {
             return Err(GatewayCredentialError::Invalid);
         }
 
@@ -136,7 +127,7 @@ struct BrokerValue {
 }
 
 #[cfg(unix)]
-fn owner_only(metadata: &std::fs::Metadata) -> bool {
+pub(crate) fn owner_only(metadata: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     let mode = metadata.mode();
     metadata.is_file()
@@ -144,6 +135,21 @@ fn owner_only(metadata: &std::fs::Metadata) -> bool {
         && mode & 0o177 == 0
         && mode & 0o400 != 0
         && mode & 0o7000 == 0
+}
+
+/// Compare both no-follow path lookups with the open descriptor. A symlink
+/// is never a regular file, even when its target has the right permissions.
+#[cfg(unix)]
+pub(crate) fn same_owner_only_file(
+    before: &std::fs::Metadata,
+    opened: &std::fs::Metadata,
+    after: &std::fs::Metadata,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    owner_only(opened)
+        && [before, after].into_iter().all(|entry| {
+            owner_only(entry) && entry.dev() == opened.dev() && entry.ino() == opened.ino()
+        })
 }
 
 #[cfg(test)]

@@ -1392,6 +1392,7 @@ pub(crate) fn write_client_profile_with_certificate(
         device_id: device_id.to_string(),
         relay_url: format!("wss://localhost:{}/v1/tunnel/control", proxy_addr.port()),
         gateway_credential_file: None,
+        viewer_mtls: None,
         credentials: tunnel_exit_node::CredentialConfig {
             client_certificate: certificate_path.clone(),
             client_key: key_path.clone(),

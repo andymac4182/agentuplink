@@ -28,6 +28,13 @@ address. The terminator forwards the WebSocket subprotocol and bytes without
 rewriting the key-proof transcript. Both the control socket and each
 replacement data socket prove the device key against a fresh relay challenge.
 
+If the proxy also requires a client certificate, give the exit a separate
+[`[viewer_mtls]` pair](gateway-credentials.md#separate-viewer-certificate).
+The proxy verifies this certificate on each TLS connection and strips
+incoming identity assertions. A proxy can accept P-256 for that check
+while the relay verifies an ML-DSA-65 device proof. The HTTP origin
+requires neither a forwarded certificate nor a gateway token.
+
 The Redis endpoint is supplied through the owner-only `redis_url_path` file.
 That file contains one `rediss://` URL with the active primary hostname and
 port. Mount or render it at deployment time from the endpoint settings and
