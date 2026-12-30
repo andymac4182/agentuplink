@@ -1073,13 +1073,12 @@ where
         let mut block = BytesMut::with_capacity(Header::USUAL_BLOCK);
 
         let trailers = Header::trailer(trailers);
-        let mem_size =
-            qpack::encode_fields(&mut block, trailers.iter()).map_err(|_e| {
-                self.handle_connection_error_on_stream(InternalConnectionError {
-                    code: Code::H3_INTERNAL_ERROR,
-                    message: "Failed to encode trailers".to_string(),
-                })
-            })?;
+        let mem_size = qpack::encode_fields(&mut block, trailers.iter()).map_err(|_e| {
+            self.handle_connection_error_on_stream(InternalConnectionError {
+                code: Code::H3_INTERNAL_ERROR,
+                message: "Failed to encode trailers".to_string(),
+            })
+        })?;
 
         let max_mem_size = self.settings().max_field_section_size;
 
