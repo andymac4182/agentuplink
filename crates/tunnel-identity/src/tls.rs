@@ -841,6 +841,7 @@ pub fn load_direct_device_server_config_from_pem(
 }
 
 /// Build a strict direct device mTLS server configuration with explicit ALPN.
+/// Check the entire configured chain, then omit self-signed roots on the wire.
 pub fn load_direct_device_server_config_from_pem_with_alpn(
     certificate_pem: &[u8],
     private_key_pem: &[u8],
@@ -860,7 +861,7 @@ pub fn load_direct_device_server_config_from_pem_with_alpn(
             client_ca_pem,
             provider,
         )?)
-        .with_single_cert(certificate_chain, private_key)
+        .with_single_cert(without_own_roots(certificate_chain), private_key)
         .map_err(TlsConfigError::Rustls)?;
     config.alpn_protocols = alpn_protocols
         .iter()
@@ -967,6 +968,7 @@ pub fn load_direct_device_client_config_from_pem(
 }
 
 /// Build a strict direct device mTLS client configuration with explicit ALPN.
+/// Present the same chain as the signing-key loader.
 pub fn load_direct_device_client_config_from_pem_with_alpn(
     certificate_pem: &[u8],
     private_key_pem: &[u8],
@@ -985,7 +987,7 @@ pub fn load_direct_device_client_config_from_pem_with_alpn(
         .map_err(TlsConfigError::Rustls)?;
     require_ml_dsa_65_signing_key(signing_key.as_ref())?;
     build_client_config_with_signing_key(
-        certificate_chain,
+        without_own_roots(certificate_chain),
         signing_key,
         roots,
         provider,
@@ -1022,7 +1024,9 @@ pub fn load_direct_device_client_config_from_signing_key_with_alpn(
 /// root has 5.5 KiB, and a relay's TLS state keeps a copy of the client's
 /// chain as long as the connection lives. A certificate that only has its own
 /// name as issuer stays: it can lead from an authority's old key to its new one.
-fn without_own_roots(chain: Vec<CertificateDer<'static>>) -> Vec<CertificateDer<'static>> {
+pub(crate) fn without_own_roots(
+    chain: Vec<CertificateDer<'static>>,
+) -> Vec<CertificateDer<'static>> {
     let mut place = 0_usize;
     chain
         .into_iter()

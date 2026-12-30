@@ -15,7 +15,7 @@ use crate::tls::{
     SpkiSha256, TlsConfigError, TlsIdentity, aws_lc_rs_provider, disable_server_resumption,
     hybrid_only_provider, parse_certificates, parse_leaf_identity, parse_private_key,
     require_ml_dsa_65_client_ca_with_provider, require_ml_dsa_65_root_certificates,
-    validate_ml_dsa_65_certificate_chain,
+    validate_ml_dsa_65_certificate_chain, without_own_roots,
 };
 
 /// Why a candidate peer identity was refused before it could be staged.
@@ -99,19 +99,22 @@ impl StagedPeerIdentity {
             .key_provider
             .load_private_key(key)
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
-        let certified = CertifiedKey::new(chain.clone(), signing_key);
+        let mut certified = CertifiedKey::new(chain, signing_key);
         // Strict: an "unknown" consistency result is refused as well.  A
         // staged identity that cannot prove key/certificate agreement would
         // fail at the first handshake instead of here.
         certified
             .keys_match()
             .map_err(|_| PeerIdentityError::KeyMismatch)?;
-        let identity = parse_leaf_identity(&chain)
+        let identity = parse_leaf_identity(&certified.cert)
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
         if !identity.role().is_peer() {
             return Err(PeerIdentityError::NotPeerRole);
         }
-        verify_against_peer_ca(&chain, peer_ca_pem, &provider)?;
+        // Only shorten the wire representation after every check has
+        // seen the original chain, including the operator's CA check.
+        verify_against_peer_ca(&certified.cert, peer_ca_pem, &provider)?;
+        certified.cert = without_own_roots(certified.cert);
         Ok(Self {
             certified: Arc::new(certified),
             identity,
@@ -172,17 +175,20 @@ impl PeerCredential {
         // The startup diagnostic keeps the wording `with_single_cert` produced
         // ("rustls configuration error: ...KeyMismatch..."), which operators
         // and the M7 deployment failure gate already match on.
-        let certified = CertifiedKey::from_der(chain.clone(), key, &aws_lc_rs_provider())
+        let mut certified = CertifiedKey::from_der(chain, key, &aws_lc_rs_provider())
             .map_err(|error| PeerIdentityError::StartupConfiguration(format!("{error:?}")))?;
-        let leaf = chain
+        let leaf = certified
+            .cert
             .first()
             .ok_or_else(|| PeerIdentityError::Unusable("empty certificate chain".into()))?;
         let spki = crate::tls::spki_sha256_from_der(leaf.as_ref())
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
+        let identity = parse_leaf_identity(&certified.cert).ok();
+        certified.cert = without_own_roots(certified.cert);
         Ok(Self {
             resolver: certified.into(),
             spki,
-            identity: parse_leaf_identity(&chain).ok(),
+            identity,
         })
     }
 
@@ -440,6 +446,28 @@ mod tests {
             .negotiated_key_exchange_group()
             .map(|group| group.name())
             .ok_or_else(|| "no negotiated key exchange group".to_owned())
+    }
+
+    #[test]
+    fn startup_and_staged_credentials_present_the_same_leaf_without_the_root() {
+        let (ca, issuer) = authority();
+        let material = peer_material(&issuer, "owner");
+        let leaf = parse_certificates(material.certificate_pem.as_bytes(), "leaf").unwrap();
+        let chain = material.certificate_pem + &ca;
+        let key = material.private_key_pem.as_bytes();
+        let first = PeerCredential::from_pem_at_startup(chain.as_bytes(), key).unwrap();
+        let staged = StagedPeerIdentity::from_pem(chain.as_bytes(), key, ca.as_bytes()).unwrap();
+        assert_eq!(first.spki_sha256(), staged.spki_sha256());
+        for credential in [first, PeerCredential::from(staged)] {
+            let offered = ResolvesClientCert::resolve(credential.resolver(), &[], &[]).unwrap();
+            assert_eq!(offered.cert.len(), 1);
+            assert_eq!(offered.cert, leaf);
+        }
+        let (other_ca, _) = authority();
+        assert!(matches!(
+            StagedPeerIdentity::from_pem(chain.as_bytes(), key, other_ca.as_bytes()),
+            Err(PeerIdentityError::Untrusted(_))
+        ));
     }
 
     #[test]
