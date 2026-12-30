@@ -2,7 +2,13 @@
 //! travels with its queued request and survives driver lookahead. The consumer
 //! returns it only after staging or dropping that request. No other code can
 //! publish into this lane's channel.
-use crate::Error;
+use crate::{
+    Error,
+    capacity_word::{
+        self, BYTES, CLOSED, COUNT, Decision, INLINE, ITEM, QUEUE_WAIT, SLOT, SLOT_WAIT, SLOTS,
+        WAITING,
+    },
+};
 use atomic_waker::AtomicWaker;
 use std::sync::{
     Arc,
@@ -12,20 +18,6 @@ use tokio::{
     sync::Semaphore,
     time::{Instant, timeout_at},
 };
-
-// 32 bits of waiting bytes, 17 bits of queued requests, 12 bits of active
-// callers and three signal bits. Larger configured caller windows use the
-// same FIFO with an exact side counter. No configuration or limit is rounded.
-const BYTES: u64 = u32::MAX as u64;
-const ITEM: u64 = 1 << 32;
-const COUNT: u64 = ((1 << 17) - 1) << 32;
-const SLOT: u64 = 1 << 49;
-const SLOTS: u64 = ((1 << 12) - 1) << 49;
-const INLINE: u64 = SLOTS / SLOT;
-const QUEUE_WAIT: u64 = 1 << 61;
-const SLOT_WAIT: u64 = 1 << 62;
-const WAITING: u64 = QUEUE_WAIT | SLOT_WAIT;
-const CLOSED: u64 = 1 << 63;
 
 pub(crate) struct Capacity {
     used: AtomicU64,
@@ -201,28 +193,30 @@ impl Capacity {
 
     #[inline]
     fn commit(&self, n: u64, head: bool, slot: u64) -> Result<u64, Error> {
-        let amount = if n == 0 { 0 } else { ITEM + n };
         let mut seen = self.used.load(Ordering::Acquire);
         loop {
-            if seen & CLOSED != 0 {
-                return Err(Error::NotDispatched);
-            }
-            if (!head && seen & WAITING != 0)
-                || (n != 0 && (seen & COUNT >= self.items || (seen & BYTES) + n > self.bytes))
-            {
-                return Ok(QUEUE_WAIT);
-            }
-            if (seen & SLOTS) / SLOT >= self.callers {
-                return Ok(SLOT_WAIT);
-            }
-            match self.used.compare_exchange_weak(
+            match capacity_word::commit_word(
                 seen,
-                seen + amount + slot,
-                Ordering::AcqRel,
-                Ordering::Acquire,
+                n,
+                self.bytes,
+                self.items,
+                self.callers,
+                head,
+                slot,
             ) {
-                Ok(_) => return Ok(0),
-                Err(actual) => seen = actual,
+                Decision::Closed => return Err(Error::NotDispatched),
+                Decision::Wait(need) => return Ok(need),
+                Decision::Grant(next) => {
+                    match self.used.compare_exchange_weak(
+                        seen,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => return Ok(0),
+                        Err(actual) => seen = actual,
+                    }
+                }
             }
         }
     }

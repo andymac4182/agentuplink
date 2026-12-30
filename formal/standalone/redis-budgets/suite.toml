@@ -1,0 +1,13 @@
+theorems = [
+  "RedisBudgets.zero_heap_ceiling_checks_the_worst_repeat",
+  "RedisBudgets.cpu_ceiling_uses_the_median",
+  "RedisBudgets.positive_heap_ceiling_uses_the_median",
+  "RedisBudgets.exact_allowance_is_inclusive",
+  "RedisBudgets.above_allowance_is_rejected",
+  "RedisBudgets.normalized_allowance_uses_complete_batch_count",
+]
+source_check = false
+
+[harnesses]
+repeat_selection_matches_heap_and_cpu_meter_policy = 4
+batch_allowance_uses_count_divided_by_units = 3

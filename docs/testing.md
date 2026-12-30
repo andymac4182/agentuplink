@@ -342,10 +342,12 @@ runs also require independent review and explicit clearance.** The
 [fixture](#disposable-redis-startup), driver through `72d9d269` and client
 tests through `7279fcc9` are joined at `14840ac1` with main `4eaec5c4`.
 The [Transport-only results](#maintained-transport-trial-result) below
-cover both pinned source audits. The older two-client steps require a
-checkout containing the corresponding Twin targets.
+cover both pinned source audits. The combined trial also checks the
+experimental [Redis Twin](../crates/redis-twin/README.md) package through
+its own manifest and lockfile. It stays outside the application workspace.
 
-Start at the repository root in a fresh worktree with cached dependencies,
+Run this fixture procedure on Linux, starting at the repository root in a
+fresh checkout with cached dependencies,
 GNU `timeout`, Python 3.10+ and no existing `target`. Use the same shell
 and private target throughout one trial. The [review runner](../tests/redis-transport-contract/upstream/trial.py)
 selects binaries from Cargo's current JSON output. It checks the features,
@@ -368,6 +370,7 @@ unset TEST_REDIS_URL REDIS_URL TUNNEL_CATALOG_REDIS_URL REDIS_TWIN_TEST_ADDRESS
 unset REDIS_TEST_SUPERVISOR_ROLE REDIS_TEST_AUDIT_GROUP REDIS_CONTRACT_MODULES REDIS_CONTRACT_SEEDS
 mkdir -m 700 "$CARGO_TARGET_DIR"
 M=tests/redis-transport-contract/Cargo.toml
+T=crates/redis-twin/Cargo.toml
 U=tests/redis-transport-contract/upstream
 fixture_trial() {
   result=0
@@ -395,7 +398,7 @@ warm the target before the 30-second listing deadline. The second
 command runs just the two documentation examples.
 
 ```sh
-timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-twin --no-run
+timeout -k 5s 180s cargo test --offline --locked -j 1 --manifest-path "$T" --no-run
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" doctests
 ```
 
@@ -439,8 +442,11 @@ checks the identity on a successful reconnect with the same factory.
 ```sh
 cargo --offline --locked fmt --all -- --check
 cargo --offline --locked fmt --manifest-path "$M" --all -- --check
-timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-transport -p redis-twin --no-run
-timeout -k 5s 180s cargo clippy --offline --locked -j 1 -p redis-transport -p redis-twin --all-targets -- -D warnings
+cargo --offline --locked fmt --manifest-path "$T" --all -- --check
+timeout -k 5s 180s cargo test --offline --locked -j 1 -p redis-transport --no-run
+timeout -k 5s 180s cargo test --offline --locked -j 1 --manifest-path "$T" --no-run
+timeout -k 5s 180s cargo clippy --offline --locked -j 1 -p redis-transport --all-targets -- -D warnings
+timeout -k 5s 180s cargo clippy --offline --locked -j 1 --manifest-path "$T" --all-targets -- -D warnings
 for features in upstream-seeds upstream-seeds,transport; do
   timeout -k 5s 180s cargo test --offline --locked -j 1 --manifest-path "$M" --features "$features" --test upstream --no-run
   timeout -k 5s 180s cargo clippy --offline --locked -j 1 --manifest-path "$M" --features "$features" --all-targets -- -D warnings
@@ -449,10 +455,8 @@ fixture_trial timeout -k 5s 30s python3 -I -B -m unittest discover -f -s "$U" -p
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" offline
 ```
 
-For the current root workspace, use `offline-transport` for the maintained
-client. The historical two-client recipe above also refers to Twin, which
-is a dependency of the standalone contract fixture and has no root
-workspace test or doctest target. After the private-target setup, run
+To check only the maintained Transport client, use `offline-transport`
+in the same fixture environment.
 
 ```sh
 fixture_trial timeout -k 10s 300s python3 -B "$U/trial.py" offline-transport
@@ -625,8 +629,7 @@ no connection from the old factory, and ROLE must report the bridge port.
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live
 ```
 
-Use the maintained Transport-only selection for a current root workspace
-trial after clearance. It runs 13 Transport contracts, 22 Transport
+To exercise only Transport, use `live-transport` after clearance. It runs 13 Transport contracts, 22 Transport
 `real` tests, two TLS tests and one Cluster connection-mode test. These
 38 selections span two crates and differ from the per-server matrix below.
 The [cancelled INCR case](../crates/redis-transport/tests/real.rs) waits
@@ -637,13 +640,10 @@ verified connection checks the value before release and after shutdown.
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live-transport
 ```
 
-The historical two-client command above applies to a workspace with the
-Twin test target.
-
-The historical two-client stage selects 35 ignored cases. It covers 12 Transport and
-10 Twin contracts, six Transport `real` tests, two `upstream_tls` tests
-and all five live Twin crate tests. The non-ignored Twin suite runs in
-the offline stage. Stop here for a short trial. The separate
+The combined `live` stage selects cases from both contracts, Transport
+and the standalone Twin crate. The non-ignored Twin suite and its two
+documentation examples run in `offline`. Run `repeat-live` separately to
+exercise the repeated fault cases. Stop here for a short trial. The separate
 [repeated faults](#disposable-redis-startup) and the two full audits
 require their own clearance.
 
@@ -654,9 +654,10 @@ bounds each Cargo command to 180 seconds, runs the seeded Transport
 contract and the mapped Transport binaries serially with ignored tests
 included, and counts
 fixture checks separately. Inspect each TSV before cleanup. Each pin is
-an independent inventory. Twin mappings stay visible with a result of
-`not_run`. The historical two-client audit uses the same command without
-`--transport-only` in a checkout with the Twin target.
+an independent inventory. With `--transport-only`, Twin mappings stay
+visible with a result of `not_run`. Omit this flag to run both clients.
+The rows report local adaptations. Upstream test execution stays
+`not_run` in both modes.
 
 ```sh
 test -d "$REDIS_RS_ARCHIVE"

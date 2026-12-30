@@ -235,13 +235,37 @@ class CaseIsolation(unittest.TestCase):
         return (f"test {name} ... ok\n"
                 "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n")
 
-    def artifact(self, name="upstream", features=("upstream",)):
+    def artifact(self, name="upstream", features=("upstream",), *, manifest_path=None, kind=("test",)):
         path = self.root / (name + "-current")
         path.write_text("synthetic")
         path.chmod(0o700)
         return {"reason": "compiler-artifact", "profile": {"test": True},
-                "manifest_path": str(audit.MANIFEST), "features": list(features),
-                "target": {"name": name, "kind": ["test"]}, "executable": str(path)}
+                "manifest_path": str(manifest_path or audit.MANIFEST), "features": list(features),
+                "target": {"name": name, "kind": list(kind)}, "executable": str(path)}
+
+    def test_twin_binaries_require_the_standalone_manifest_and_default_features(self):
+        options = ["--manifest-path", str(audit.TWIN_MANIFEST), "--test", "redis"]
+        artifact = self.artifact("redis", (), manifest_path=audit.TWIN_MANIFEST)
+        with redirect_stderr(self.log), patch.object(audit, "cargo", return_value=json.dumps(artifact)) as run:
+            program, = audit.binaries(options, {"redis"}).values()
+        self.assertEqual(program.features, frozenset())
+        run.assert_called_once_with("test", *options, "--no-run", "--message-format=json")
+
+        for invalid in [["-p", "redis-twin", "--test", "redis"],
+                        ["--manifest-path", str(audit.MANIFEST), "--test", "redis"],
+                        [*options, "--features", "transport"]]:
+            with self.subTest(options=invalid), patch.object(audit, "cargo") as run, \
+                    self.assertRaisesRegex(ValueError, "standalone manifest|default feature"):
+                audit.binaries(invalid, {"redis"})
+            run.assert_not_called()
+
+        for changed in [dict(artifact, manifest_path=str(audit.MANIFEST)),
+                        dict(artifact, features=["transport"]),
+                        dict(artifact, target={"name": "redis", "kind": ["lib"]})]:
+            with self.subTest(artifact=changed), redirect_stderr(self.log), \
+                    patch.object(audit, "cargo", return_value=json.dumps(changed)), \
+                    self.assertRaises(ValueError):
+                audit.binaries(options, {"redis"})
 
     def test_one_invocation_and_result_for_each_selected_name(self):
         entry = self.artifact("shared", ())
@@ -268,6 +292,16 @@ class CaseIsolation(unittest.TestCase):
                     patch.object(audit, "run_cases") as run, self.assertRaises(ValueError):
                 audit.suite([], {"shared"}, mode="offline", selected={"shared": {"a"}})
             run.assert_not_called()
+
+    def test_strict_ignored_roster_fails_before_dispatch(self):
+        with patch.object(audit, "binaries", return_value={"shared": ["executable"]}), \
+                patch.object(audit, "listed", side_effect=[{"a", "b", "new_ignored_case"},
+                                                             {"b", "new_ignored_case"}]), \
+                patch.object(audit, "run_cases") as run, \
+                self.assertRaisesRegex(ValueError, "unreviewed ignored"):
+            audit.suite([], {"shared"}, mode="live", selected={"shared": {"b"}},
+                        strict_ignored={"shared": {"b"}})
+        run.assert_not_called()
 
     def test_misclassified_fixture_stops_before_the_first_case(self):
         for binary, module in audit.FIXTURE_MODULES.items():
@@ -445,6 +479,31 @@ class CaseIsolation(unittest.TestCase):
         self.assertEqual(suite.call_args.kwargs["selected"]["redis"],
                          trial.fixture("disposable", audit.OFFLINE_FIXTURE)
                          | {"coalesced_tail_is_processed_without_a_follow_up_read"})
+        self.assertEqual(suite.call_args.args[0], ["--manifest-path", str(audit.TWIN_MANIFEST)])
+        self.assertEqual(suite.call_args.kwargs["strict_ignored"],
+                         {"redis_twin": set(), "redis": trial.TWIN_LIVE})
+
+    def test_live_twin_selector_uses_standalone_manifest_and_exact_ignored_names(self):
+        with patch.object(trial, "contracts"), patch.object(trial, "transport_live_suites"), \
+                patch.object(audit, "suite") as suite:
+            trial.live()
+        options, targets = suite.call_args.args
+        self.assertEqual(options, ["--manifest-path", str(audit.TWIN_MANIFEST), "--test", "redis"])
+        self.assertEqual(targets, {"redis"})
+        self.assertEqual(suite.call_args.kwargs["selected"], {"redis": trial.TWIN_LIVE})
+        self.assertEqual(suite.call_args.kwargs["strict_ignored"], {"redis": trial.TWIN_LIVE})
+
+    def test_repeat_live_twin_selector_uses_standalone_manifest_and_exact_ignored_names(self):
+        with patch.object(audit, "suite") as suite:
+            trial.repeat_live()
+        twin_calls = [call for call in suite.call_args_list
+                      if call.args[0][:2] == ["--manifest-path", str(audit.TWIN_MANIFEST)]]
+        self.assertEqual(len(twin_calls), 3)
+        expected = trial.fixture("disposable", audit.LIVE_FIXTURE)
+        for call in twin_calls:
+            self.assertEqual(call.args[0], ["--manifest-path", str(audit.TWIN_MANIFEST), "--test", "redis"])
+            self.assertEqual(call.kwargs["selected"], {"redis": expected})
+            self.assertEqual(call.kwargs["strict_ignored"], {"redis": trial.TWIN_LIVE})
 
     def test_current_live_plan_selects_transport_connection_modes(self):
         with patch.object(audit, "suite") as suite:
@@ -517,7 +576,8 @@ class CaseIsolation(unittest.TestCase):
         with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=rustdoc) as run:
             trial.twin_doctests()
         commands = [c.args[0] for c in run.call_args_list]
-        docs = ["cargo", "test", "--locked", "--offline", "-j", "1", "-p", "redis-twin", "--doc", "--"]
+        docs = ["cargo", "test", "--locked", "--offline", "-j", "1",
+                "--manifest-path", str(audit.TWIN_MANIFEST), "--doc", "--"]
         self.assertEqual(commands, [[*docs, "--list", "--format=terse"],
                                     *[[*docs, "--test-threads=1", "--format=pretty", token]
                                       for token in ("11)", "27)")]])
@@ -532,7 +592,8 @@ class CaseIsolation(unittest.TestCase):
             run.assert_called_once()
 
     def test_doctest_filter_never_relaxes_result_or_cleanup_checks(self):
-        a, b = ("lib.rs - (line 11)", "lib.rs - (line 27)")
+        a, b = ("crates/redis-twin/src/lib.rs - (line 11)",
+                "crates/redis-twin/src/lib.rs - (line 27)")
         listing = f"{a}: test\n{b}: test\n"
         for output in ["test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out;\n",
                        self.ok("11)"), self.ok("other.rs - (line 11)"), self.ok(b),

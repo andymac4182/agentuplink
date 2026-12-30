@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from inventory import HERE, PIN, SOURCE_COLUMNS, SUPPLEMENT, TREES, collect_files, report, require, sources
 
 MANIFEST = HERE.parent / "Cargo.toml"
+TWIN_MANIFEST = MANIFEST.parents[2] / "crates/redis-twin/Cargo.toml"
 AUDIT_GROUP = "REDIS_TEST_AUDIT_GROUP"
 # These local checks have no matching upstream assertion. Require them
 # on each client without attaching them to source rows.
@@ -47,6 +48,7 @@ FIXTURE = OFFLINE_FIXTURE | LIVE_FIXTURE
 FIXTURE_MODULES = {"upstream": "server::disposable", "real": "disposable",
                    "upstream_tls": "tls_disposable", "redis": "disposable",
                    "cluster_modes": "disposable"}
+TWIN_TARGET_KINDS = {"redis_twin": ["lib"], "redis": ["test"]}
 TRANSPORT = {"redis_transport", "connect", "lease", "shared", "modes", "reply_control", "pubsub",
              "real", "upstream_tls", "cluster_modes", "tracking"}
 TWIN = {"redis_twin", "redis"}
@@ -293,6 +295,12 @@ def binaries(options, targets):
                 for name in options[i + 1].replace(",", " ").split()}
     if "upstream-seeds" in features:
         features.add("upstream")
+    if set(TWIN_TARGET_KINDS) & targets:
+        manifests = [options[i + 1] for i, flag in enumerate(options[:-1]) if flag == "--manifest-path"]
+        require(manifests == [str(TWIN_MANIFEST)] and not {"-p", "--package"} & set(options),
+                "Twin selectors must use its exact standalone manifest")
+        require(not features and "--all-features" not in options,
+                "Twin selectors must use the default feature set")
     output = cargo("test", *options, "--no-run", "--message-format=json")
     found = {}
     for line in output.splitlines():
@@ -308,6 +316,10 @@ def binaries(options, targets):
             require(entry.get("manifest_path") == str(MANIFEST) and entry["target"].get("kind") == ["test"]
                     and {"upstream"} <= features <= {"upstream", "upstream-seeds", "transport"},
                     "unexpected upstream test target")
+        if name in TWIN_TARGET_KINDS:
+            require(entry.get("manifest_path") == str(TWIN_MANIFEST)
+                    and entry["target"].get("kind") == TWIN_TARGET_KINDS[name],
+                    f"unexpected standalone Twin test target {name}")
         reported = entry.get("features")
         require(isinstance(reported, list) and all(isinstance(f, str) for f in reported)
                 and sorted(reported) == sorted(features),
@@ -384,15 +396,20 @@ def roster(target, program):
     return names, ignored
 
 
-def suite(options, targets, *, mode, selected=None):
+def suite(options, targets, *, mode, selected=None, strict_ignored=None):
     """Run one explicit slice of a fresh build, retaining the binary identity."""
     flags = {"offline": (), "live": ("--ignored",), "full": ("--include-ignored",)}[mode]
     programs = binaries(options, targets)
     if selected is not None:
         require(selected.keys() == programs.keys() and mode != "full", "incomplete binary selection")
+    if strict_ignored is not None:
+        require(strict_ignored.keys() <= programs.keys(), "incomplete ignored roster")
     results = {}
     for target, program in sorted(programs.items()):
         names, ignored = roster(target, program)
+        if strict_ignored is not None and target in strict_ignored:
+            require(ignored == strict_ignored[target],
+                    f"{target}: unreviewed ignored checks: {sorted(ignored ^ strict_ignored[target])}")
         available = {"offline": names - ignored, "live": ignored, "full": names}[mode]
         wanted = available if selected is None or selected[target] is None else selected[target]
         require(wanted <= available, f"{target}: missing or wrong mode: {sorted(wanted-available)}")

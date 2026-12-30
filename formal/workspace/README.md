@@ -1,6 +1,9 @@
 # Workspace formal verification
 
-The inventory reads workspace package manifests. For each checked crate,
+The inventory reads first-party Cargo manifests, including excluded packages
+and nested workspaces. Each package needs a workspace suite, a
+[standalone suite](../standalone/README.md) or the dedicated catalog suite.
+For each checked crate,
 the suite lists its precise theorem and harness inventory and documents
 which implementation is compiled, what gets modeled and what remains open.
 
@@ -12,19 +15,19 @@ python3 -I -B formal/workspace/verify.py --inventory --require-all
 
 Use Python 3.11 or later and the [pinned installer](../redis/catalog/README.md#combined-verification-after-a-solver-slot-is-reserved)
 for the solver directory. Pass `--crate NAME` to rerun an individual
-workspace suite. On a contended host, `--timeout-multiplier 6` gives
+workspace or standalone suite. On a contended host, `--timeout-multiplier 6` gives
 Lean and Kani six times their normal wall-clock allowance. It scales
 the existing per-suite limits without changing the theorem list, Kani
 checks, unwind bounds or cover requirements. The default is 1.
 
 The [catalog suite](../redis/catalog/README.md) has its own
-runner and source audit. The standard workspace run checks the workspace
-suites. CI runs both catalog phases with `--negative`. After the Rust and
+runner and source audit. The standard run checks the workspace and
+standalone suites. CI runs both catalog phases with `--negative`. After the Rust and
 Lean comparison, Kani first verifies the original source. It then checks
 each of the 20 deliberate changes in a private copy. Each one must fail
 at its designated assertion. A build failure or timeout cannot satisfy a
 control. Both phases use the same pinned solvers. The strict inventory
-command fails while any workspace crate is pending.
+command fails while any first-party crate is pending.
 
 `Proof.lean` describes a specification and proves named properties under
 Lean's standard axioms. The runner rejects additional axioms, including
@@ -48,6 +51,7 @@ exceptions and counterexample checks. Run the workspace controls without
 installing either solver.
 
 ```sh
+python3 -I -B formal/workspace/test_inventory.py
 python3 -I -B formal/workspace/test_reports.py
 ```
 

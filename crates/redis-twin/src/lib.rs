@@ -6,6 +6,7 @@
 
 mod cancel;
 mod capacity;
+mod capacity_word;
 mod deadlines;
 mod driver;
 mod handoff;

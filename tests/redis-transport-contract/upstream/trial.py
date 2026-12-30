@@ -62,6 +62,10 @@ TWIN_LIVE = fixture("disposable", audit.LIVE_FIXTURE) | {
 }
 
 
+def twin_options(*args):
+    return ["--manifest-path", str(audit.TWIN_MANIFEST), *args]
+
+
 def contracts(mode, clients=(False, True)):
     for transport in clients:
         options = ["--manifest-path", str(audit.MANIFEST)]
@@ -80,17 +84,18 @@ def contracts(mode, clients=(False, True)):
 
 
 def twin_doctests():
-    docs = ["cargo", "test", "--locked", "--offline", "-j", "1", "-p", "redis-twin", "--doc", "--"]
+    docs = ["cargo", "test", "--locked", "--offline", "-j", "1",
+            *twin_options("--doc", "--")]
     examples = audit.listed(docs)
     require(len(examples) == 2, "unexpected Twin doctest inventory")
     # Rustdoc can split a spaced --exact name and select zero tests. Check
     # both line suffixes against the complete listing before running either.
     filters = {}
     for name in sorted(examples):
-        match = re.search(r"\(line ([0-9]+\))$", name)
+        match = re.fullmatch(r"crates/redis-twin/src/lib\.rs - \(line ([1-9][0-9]*)\)", name)
         require(match and sum(match[1] in other for other in examples) == 1,
                 f"missing or ambiguous Twin doctest filter for {name}")
-        filters[name] = match[1]
+        filters[name] = f"{match[1]})"
     for name, token in filters.items():
         audit.run_case(docs, name, token)
 
@@ -119,10 +124,10 @@ def offline_transport():
 def offline():
     transport_offline_suites()
     regular = fixture("disposable", audit.OFFLINE_FIXTURE)
-    audit.suite(["-p", "redis-twin"], audit.TWIN, mode="offline", selected={
+    audit.suite(twin_options(), audit.TWIN, mode="offline", selected={
         "redis_twin": None,
         "redis": regular | {"coalesced_tail_is_processed_without_a_follow_up_read"},
-    })
+    }, strict_ignored={"redis_twin": set(), "redis": TWIN_LIVE})
     twin_doctests()
     contracts("offline")
     repeat_offline()
@@ -178,8 +183,8 @@ def live_transport():
 def live():
     contracts("live")
     transport_live_suites()
-    audit.suite(["-p", "redis-twin", "--test", "redis"], {"redis"},
-                mode="live", selected={"redis": TWIN_LIVE})
+    audit.suite(twin_options("--test", "redis"), {"redis"}, mode="live",
+                selected={"redis": TWIN_LIVE}, strict_ignored={"redis": TWIN_LIVE})
 
 
 def repeat_live():
@@ -192,8 +197,8 @@ def repeat_live():
     for _ in range(3):
         audit.suite(["-p", "redis-transport", "--test", "real"], {"real"},
                     mode="live", selected={"real": real})
-        audit.suite(["-p", "redis-twin", "--test", "redis"], {"redis"},
-                    mode="live", selected={"redis": shared})
+        audit.suite(twin_options("--test", "redis"), {"redis"}, mode="live",
+                    selected={"redis": shared}, strict_ignored={"redis": TWIN_LIVE})
 
 
 def unseeded_live():

@@ -54,7 +54,12 @@ URL and two stream checks. Only Twin has `runtime::excluded_verbs`.
 Both clients run the library checks, including the request, reply, wire
 and pool tests. Every case has a separate invocation and residue check.
 The [Twin doctest check](../../../docs/testing.md#coordinator-runner-check)
-uses unique whitespace-free filters and verifies full result names.
+uses the exact standalone Redis Twin manifest, unique whitespace-free line
+filters and full listed result names. The offline, live and repeat-live Twin
+selectors also use that manifest directly, check its artifact provenance and
+reject any change to the reviewed ignored-test roster. The repeat stage runs
+the three disposable fixture cases per pass; the short live stage runs all
+five ignored Twin cases. No root-workspace `-p redis-twin` selector is used.
 Other Rust cases keep `--exact`.
 The two scripted cleanup workers re-enter their test binary with a
 private directory and a held loopback port. They start no Redis and
@@ -249,8 +254,15 @@ its own binary channel, pattern, shard and mixed-family tests. A control
 socket subscription does not credit that API.
 
 Use the [private target setup](../../../docs/testing.md#redis-contract-fixture-review)
-and complete the cleared short trial first. To run all unseeded contracts
-and the Transport crate independently of the two source audits, use
+and complete the cleared short trial first. Redis Twin is a standalone
+package, so any direct preflight or test command must name its manifest. From
+the repository root, for example:
+
+```sh
+cargo test --locked --manifest-path crates/redis-twin/Cargo.toml --no-run
+```
+
+To run all unseeded contracts and the Transport crate independently of the two source audits, use
 
 ```sh
 export REDIS_CONTRACT_MODULES=/opt/homebrew/lib/redis/modules
@@ -383,7 +395,8 @@ does not establish server acceptance or measure elapsed time.
 Use the scratch directory from the inventory step and the module path
 from the local checks. Run these commands at the repository root.
 For the maintained workspace select `--transport-only` for each pin.
-A historical two-client result requires a checkout with both test targets.
+For the combined audit omit that flag. The runner uses the standalone
+Twin manifest and checks the identity of the resulting test executable.
 Use the [private target and wrapper](../../../docs/testing.md#redis-contract-fixture-review)
 with both the archive and module settings in the same shell.
 

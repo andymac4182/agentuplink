@@ -1,3 +1,5 @@
+mod admission;
+
 use std::{
     collections::BTreeMap,
     net::SocketAddr,
@@ -280,22 +282,30 @@ fn require_generation(
     credentials: &[&Credential],
     expected: Generation,
 ) -> FixtureResult<u64> {
-    let Some(revision) = scope.revision_if_allowed(identity) else {
-        return Err("authenticated peer is absent from the current trust scope".to_owned());
+    let revision = scope.revision_if_allowed(identity);
+    let actual_generation = if revision.is_some() {
+        credentials
+            .iter()
+            .find(|credential| credential.certificate.as_ref() == identity.leaf().as_ref())
+            .map(|credential| credential.generation)
+    } else {
+        None
     };
-    let actual = credentials
-        .iter()
-        .find(|credential| credential.certificate.as_ref() == identity.leaf().as_ref())
-        .map(|credential| credential.generation)
-        .ok_or_else(|| "authenticated peer has no synthetic generation label".to_owned())?;
-    if actual != expected {
-        return Err(format!(
+
+    match admission::admission_decision(revision, actual_generation, expected) {
+        admission::AdmissionDecision::Unapproved => {
+            Err("authenticated peer is absent from the current trust scope".to_owned())
+        }
+        admission::AdmissionDecision::MissingCredentialGeneration => {
+            Err("authenticated peer has no synthetic generation label".to_owned())
+        }
+        admission::AdmissionDecision::WrongGeneration(actual) => Err(format!(
             "expected authenticated generation {}, observed {}",
             expected.label(),
             actual.label()
-        ));
+        )),
+        admission::AdmissionDecision::Admitted { revision } => Ok(revision),
     }
-    Ok(revision)
 }
 
 fn require_refused(scope: &TrustScope, identity: &AuthenticatedIdentity) -> FixtureResult<()> {

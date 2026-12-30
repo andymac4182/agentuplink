@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+mod paired_order;
 
 #[path = "../../../../crates/tunnel-catalog/src/redis/batch.rs"]
 #[allow(dead_code)]
@@ -20,6 +21,7 @@ fn redis_timeout() -> redis::RedisError {
 }
 
 use bytes::{Buf, BytesMut};
+use paired_order::{paired_start, reverse_paired_round};
 use redis::{RedisError, aio::MultiplexedConnection};
 use redis_transport::{Request, Sent, Shared, SharedConfig, share_verified};
 use redis_twin::{
@@ -1259,7 +1261,7 @@ fn schedule(o: &Options, kinds: &[BackendKind], round: usize) -> Vec<Pass> {
                     mode,
                     callers: o.concurrency[index],
                 };
-                let first = (work * widths + index + pair) % eligible.len();
+                let first = paired_start(eligible.len(), work, widths, index, pair);
                 for &kind in eligible[first..].iter().chain(&eligible[..first]) {
                     plan.push(Pass {
                         kind,
@@ -1271,7 +1273,7 @@ fn schedule(o: &Options, kinds: &[BackendKind], round: usize) -> Vec<Pass> {
     }
     // Pairwise reversal also reverses each group of clients. Three rotations
     // and their reverses cover every three-client permutation in six rounds.
-    if round % 2 == 1 {
+    if reverse_paired_round(round) {
         plan.reverse();
     }
     plan

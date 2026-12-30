@@ -1,6 +1,9 @@
 //! The instrumented and uninstrumented builds are different executables.
 use std::time::Instant;
 
+#[path = "budget_policy.rs"]
+mod budget_policy;
+
 #[cfg(not(feature = "cpu"))]
 mod heap {
     use std::alloc::{GlobalAlloc, Layout, System};
@@ -329,33 +332,36 @@ impl Report {
             }
             let mut totals = samples.each_ref().map(|s| s.values[j]);
             totals.sort_unstable();
-            let median_total = totals[N / 2];
-            fields[j] = format!("{:.6}", median_total as f64 / count as f64);
             if let Some(Limit(a, r, b, l, i)) = limit {
                 let budget = [a, r, b, l, i][j];
-                // The CSV stays comparable across runs. A zero heap limit,
-                // even on one field of a mixed rule, applies to every repeat.
-                let strict = !CPU && budget == 0;
-                let checked = if strict { totals[N - 1] } else { median_total };
-                if u128::from(checked) > u128::from(budget) * (count / units) as u128 {
+                let decision =
+                    budget_policy::check_sorted_totals(totals, budget, count, units, CPU);
+                fields[j] = format!("{:.6}", decision.median_total as f64 / count as f64);
+                if decision.exceeded {
                     self.failures += 1;
                     verdict = "fail";
-                    let detail = if strict {
-                        let repeat =
-                            samples.iter().position(|s| s.values[j] == checked).unwrap() + 1;
+                    let detail = if decision.strict_zero {
+                        let repeat = samples
+                            .iter()
+                            .position(|s| s.values[j] == decision.checked_total)
+                            .unwrap()
+                            + 1;
                         format!(
-                            " (repeat {repeat}/{N}, total={checked}, median={})",
-                            fields[j]
+                            " (repeat {repeat}/{N}, total={}, median={})",
+                            decision.checked_total, fields[j]
                         )
                     } else {
                         String::new()
                     };
                     eprintln!(
                         "OVER BUDGET {driver}/{case}/{size} {name}={:.6} > {:.6} per {unit}{detail}",
-                        checked as f64 / count as f64,
+                        decision.checked_total as f64 / count as f64,
                         budget as f64 / units as f64
                     );
                 }
+            } else {
+                let median_total = totals[N / 2];
+                fields[j] = format!("{:.6}", median_total as f64 / count as f64);
             }
         }
         let mode = if CPU { "cpu" } else { "alloc" };
