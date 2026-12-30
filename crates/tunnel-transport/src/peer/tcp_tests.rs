@@ -201,6 +201,99 @@ async fn queued_h2_appears_before_or_after_a_pending_goaway() {
         .expect("pending H2 GOAWAY did not complete");
 }
 
+// Pin both local places to model ordinary opens between link checkout
+// and shared admission. If a classified waiter keeps the last shared
+// stream, neither side can make progress before its deadline.
+#[tokio::test]
+async fn classified_local_wait_returns_shared_stream_to_ordinary_opens() {
+    use super::super::PeerPolicyId;
+    use mesh_transport::isolation::{IsolationLimits, WorkClass};
+    use mesh_transport::pool::Dial;
+    use tokio::sync::Semaphore;
+
+    let (identity, pins) = peer();
+    let limits = PeerTransportLimits {
+        max_connections: 1,
+        max_streams_per_connection: 2,
+        ..PeerTransportLimits::default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (near, _far) = tokio::io::duplex(8192);
+    let sender = shared_h2::client_handshake(
+        near,
+        test_peer_identity(),
+        shared_http2_limits(&limits),
+        deadline,
+    )
+    .await
+    .unwrap()
+    .client;
+    let dial = Dial {
+        key: PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test")
+            .into_key(PeerPolicyId::unique()),
+        epoch: 0,
+        begin_with: 0,
+        peer_closes: false,
+        deadline,
+        permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+    };
+    let link = test_pool_link(dial, 1, identity, pins, sender, &limits);
+    link.configure_isolation(IsolationLimits::new(1, 1))
+        .unwrap();
+    let budget = link.connection_admission.budget();
+    let assert_usage = |active, queued| {
+        let usage = budget.usage();
+        for scope in [usage.peer, usage.global] {
+            assert_eq!(scope.active_streams.used, active);
+            assert_eq!(scope.queued_work.used, queued);
+        }
+    };
+    let local = link
+        .usage
+        .streams()
+        .clone()
+        .try_acquire_many_owned(2)
+        .unwrap();
+    let ordinary = budget
+        .try_reserve(AdmissionResource::ActiveStreams, 1)
+        .unwrap();
+    let start_bulk = || {
+        Box::pin(link.open_with_class_if_current(
+            http::Request::new(()),
+            WorkClass::Bulk,
+            deadline,
+            None,
+        ))
+    };
+    let mut wait = start_bulk();
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    assert_usage(1, 1);
+    let last = budget
+        .try_reserve(AdmissionResource::ActiveStreams, 1)
+        .unwrap();
+    assert_usage(2, 1);
+    drop(wait);
+    assert_usage(2, 0);
+    drop((last, ordinary));
+
+    // A second waiter must release its local permit on cancellation
+    // even when both shared places were taken before it woke.
+    let mut wait = start_bulk();
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    assert_usage(0, 1);
+    let full = budget
+        .try_reserve(AdmissionResource::ActiveStreams, 2)
+        .unwrap();
+    drop(local);
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    assert_eq!(link.usage.streams().available_permits(), 1);
+    assert_usage(2, 1);
+    drop(wait);
+    assert_eq!(link.usage.streams().available_permits(), 2);
+    drop(full);
+    assert_usage(0, 0);
+}
+
 #[tokio::test]
 async fn preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway() {
     use super::super::{PeerAdmission, PeerPolicyId, choice};
@@ -375,6 +468,7 @@ async fn check_queued_h2_goaway() {
             runs_over: PeerCarrier::Http2,
             _connection_permit: connection_permits.clone().try_acquire_owned().unwrap(),
             connection_admission,
+            isolation: std::sync::OnceLock::new(),
         };
         let probe = sender.clone();
         let phase = c.phase.clone();
@@ -482,6 +576,7 @@ fn test_pool_link(
         runs_over: PeerCarrier::Http2,
         _connection_permit: dial.permit,
         connection_admission,
+        isolation: std::sync::OnceLock::new(),
     })
 }
 

@@ -15,6 +15,7 @@ mod connection;
 mod drain;
 mod drain_state;
 mod pool;
+mod refusal;
 mod server;
 mod streams;
 mod tcp;

@@ -40,3 +40,19 @@ These checks cover the transition functions and report fields. They do not
 prove progress of network I/O, the Tokio notification order, or delivery of
 GOAWAY to the peer. The [listener tests](../../../crates/tunnel-transport/src/peer/tests.rs)
 exercise the watch channel, refusal during shutdown and task supervision.
+
+## Request refusal during a body write
+
+Each opened request pairs its two halves with one
+[response record](../../../crates/tunnel-transport/src/peer/refusal.rs).
+Only a typed refusal from the first read of that request's response head
+can refine a later generic write failure. A successful head, an untyped
+read failure or a cancelled read settles the record without a refusal.
+Local cancellation keeps its own write outcome.
+
+Lean proves that the first head remains final through any number of
+later observations. Kani runs the production record with two arbitrary
+observations on one stream, one on a sibling and both cancellation modes.
+It checks the writer before the first read and after each publication.
+The harness fixes the order of atomic operations. Carrier and stream tests
+cover the mapping between protocol errors and these observations.

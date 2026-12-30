@@ -185,7 +185,7 @@ pub struct PeerTransportLimits {
     pub congestion: PeerCongestion,
     /// How long a client stays with a carrier that is not the first of its
     /// list before it tries the ones before it again
-    /// ([`PeerClient::with_carriers`]). Each further try waits twice as long,
+    /// ([`PeerClient::with_carriers`](crate::PeerClient::with_carriers)). Each further try waits twice as long,
     /// up to twenty times this.
     pub preferred_carrier_retry: Duration,
     /// Give a peer that acknowledges nothing up long before the liveness
@@ -626,7 +626,7 @@ impl PeerDestination {
 
     /// Scope this destination by its canonical relay identity for pooling and
     /// peer-wide admission. Production routing passes the `node_id` from its
-    /// [`tunnel_cluster::membership::VerifiedPeerBinding`]. This value is a
+    /// `tunnel_cluster::membership::VerifiedPeerBinding`. This value is a
     /// resource identity only; it does not establish or change authorization,
     /// TLS verification, or pin checks.
     #[must_use]
@@ -762,7 +762,7 @@ impl VerifyPinSnapshot for PeerPinSnapshot {
 ///
 /// Updates publish a bounded watch revision.  Existing connections observe
 /// revocation and close themselves; callers can invoke
-/// [`PeerClient::refresh_pins`] or [`PeerClient::close_peer`] when they need a
+/// [`PeerClient::refresh_pins`](crate::PeerClient::refresh_pins) or [`PeerClient::close_peer`](crate::PeerClient::close_peer) when they need a
 /// joined cleanup point.  Replacing with an empty iterator is supported and
 /// deliberately fails closed.  Certificate expiry is also a caller concern:
 /// the membership coordinator must remove expired keys (or publish an empty
@@ -966,7 +966,7 @@ pub enum PeerTransportError {
     /// closed it.  Nothing further is sent on the stream; whether the peer
     /// had already acted on an earlier request body is the caller's
     /// ordinary unknown-outcome question.  The peer sees an application
-    /// close with reason [`LOCAL_IDENTITY_RETIRED_REASON`].
+    /// close with reason [`LOCAL_IDENTITY_RETIRED_REASON`](crate::LOCAL_IDENTITY_RETIRED_REASON).
     #[error(
         "peer connection closed: this relay retired the local identity it was established under"
     )]

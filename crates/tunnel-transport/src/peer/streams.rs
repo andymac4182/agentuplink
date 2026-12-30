@@ -6,11 +6,13 @@ use bytes::Bytes;
 use http::Response;
 use mesh_http::{Body, ReceivedChunk};
 use mesh_transport::flow::StreamLease;
+use mesh_transport::isolation::IsolationPermit;
 use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     ClientConnection, PeerBodyChunk, PeerTransportError,
+    refusal::{Refusal, RefusalEvidence},
     wire::{BodySender, ClientRx, ClientTx, ServerRx, ServerTx},
 };
 
@@ -319,26 +321,71 @@ pub struct PeerClientStream {
     recv: PeerClientRecv,
 }
 
+/// State owned by the two halves of one request. Received chunks keep only
+/// their byte credit, so they cannot extend the class permit's lifetime.
+struct ClientStreamState {
+    connection: Arc<ClientConnection>,
+    refusal: RefusalEvidence,
+    _isolation: Option<IsolationPermit>,
+}
+
+impl ClientStreamState {
+    fn idle_timeout(&self) -> Duration {
+        self.connection.limits.idle_timeout
+    }
+}
+
+impl RefusalEvidence {
+    fn observe_response_head<T>(&self, result: &Result<T, PeerTransportError>) {
+        self.observe(match result {
+            Err(PeerTransportError::Capacity) => Some(Refusal::Capacity),
+            Err(PeerTransportError::GoAway) => Some(Refusal::GoAway),
+            _ => None,
+        });
+    }
+
+    fn classify_send(
+        &self,
+        result: Result<(), PeerTransportError>,
+        locally_cancelled: bool,
+    ) -> (Result<(), PeerTransportError>, bool) {
+        match result {
+            Err(PeerTransportError::H3(error)) => {
+                match self.after_failed_write(locally_cancelled) {
+                    Some(Refusal::Capacity) => (Err(PeerTransportError::Capacity), true),
+                    Some(Refusal::GoAway) => (Err(PeerTransportError::GoAway), true),
+                    None => (Err(PeerTransportError::H3(error)), false),
+                }
+            }
+            result => (result, false),
+        }
+    }
+}
+
 impl PeerClientStream {
     pub(super) fn new(
         send: ClientTx,
         recv: ClientRx,
         budgets: (StreamLease, StreamLease),
         connection: Arc<ClientConnection>,
-        idle_timeout: Duration,
+        isolation: Option<IsolationPermit>,
     ) -> Self {
+        let state = Arc::new(ClientStreamState {
+            connection,
+            refusal: RefusalEvidence::default(),
+            _isolation: isolation,
+        });
         Self {
             send: PeerClientSend {
                 inner: send,
                 budget: budgets.0,
-                _connection: connection.clone(),
-                idle_timeout,
+                state: Arc::clone(&state),
+                locally_cancelled: false,
             },
             recv: PeerClientRecv {
                 inner: recv,
                 budget: budgets.1,
-                _connection: connection,
-                idle_timeout,
+                state,
             },
         }
     }
@@ -405,18 +452,40 @@ impl PeerClientStream {
 pub struct PeerClientSend {
     inner: ClientTx,
     budget: StreamLease,
-    _connection: Arc<ClientConnection>,
-    idle_timeout: Duration,
+    state: Arc<ClientStreamState>,
+    locally_cancelled: bool,
 }
 
 impl PeerClientSend {
+    fn observe_result(
+        &self,
+        result: Result<(), PeerTransportError>,
+    ) -> Result<(), PeerTransportError> {
+        let (result, refusal_observed) = self
+            .state
+            .refusal
+            .classify_send(result, self.locally_cancelled);
+        if refusal_observed {
+            // The receive half already ran connection-level classification
+            // when it delivered this refusal. Keep that same-stream evidence
+            // from being overwritten by a later connection state change.
+            result
+        } else {
+            self.state.connection.observe_stream_result(result)
+        }
+    }
+
     /// Send one bounded request body chunk.
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
         let result = self
             .inner
-            .send_chunk_until(&self.budget, Instant::now() + self.idle_timeout, chunk)
+            .send_chunk_until(
+                &self.budget,
+                Instant::now() + self.state.idle_timeout(),
+                chunk,
+            )
             .await;
-        self._connection.observe_stream_result(result)
+        self.observe_result(result)
     }
 
     /// Send one logical body as bounded HTTP/3 body chunks.
@@ -424,7 +493,7 @@ impl PeerClientSend {
     /// The bytes remain one application payload; only the HTTP/3 body
     /// representation is fragmented at the configured transport limit.
     pub async fn send_chunked(&mut self, bytes: &[u8]) -> Result<(), PeerTransportError> {
-        self.send_chunked_until(bytes, Instant::now() + self.idle_timeout)
+        self.send_chunked_until(bytes, Instant::now() + self.state.idle_timeout())
             .await
     }
 
@@ -458,7 +527,7 @@ impl PeerClientSend {
             .inner
             .send_body_until(&self.budget, deadline, body)
             .await;
-        self._connection.observe_stream_result(result)
+        self.observe_result(result)
     }
 
     /// Send one already bounded request body chunk.
@@ -471,18 +540,19 @@ impl PeerClientSend {
 
     /// Finish the request body.
     pub async fn finish(&mut self) -> Result<(), PeerTransportError> {
-        let result = match timeout(self.idle_timeout, self.inner.finish()).await {
+        let result = match timeout(self.state.idle_timeout(), self.inner.finish()).await {
             Ok(result) => result,
             Err(_) => {
-                self.inner.cancel();
+                self.cancel();
                 Err(PeerTransportError::Timeout)
             }
         };
-        self._connection.observe_stream_result(result)
+        self.observe_result(result)
     }
 
     /// Cancel the request direction.
     pub fn cancel(&mut self) {
+        self.locally_cancelled = true;
         self.inner.cancel();
     }
 }
@@ -491,33 +561,50 @@ impl PeerClientSend {
 pub struct PeerClientRecv {
     inner: ClientRx,
     budget: StreamLease,
-    _connection: Arc<ClientConnection>,
-    idle_timeout: Duration,
+    state: Arc<ClientStreamState>,
 }
 
 impl PeerClientRecv {
+    fn observe_result<T>(
+        &self,
+        result: Result<T, PeerTransportError>,
+    ) -> Result<T, PeerTransportError> {
+        self.state.connection.observe_stream_result(result)
+    }
+
+    fn observe_response_result<T>(
+        &self,
+        result: Result<T, PeerTransportError>,
+    ) -> Result<T, PeerTransportError> {
+        let result = self.observe_result(result);
+        // Only a typed failure before response headers proves non-dispatch;
+        // a reset while reading an admitted response body does not.
+        self.state.refusal.observe_response_head(&result);
+        result
+    }
+
     /// The configured peer idle bound applied to each read of this stream.
     #[must_use]
     pub fn idle_timeout(&self) -> Duration {
-        self.idle_timeout
+        self.state.idle_timeout()
     }
 
     /// Receive response headers before request-end.
     pub async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
-        let waiting = timeout(self.idle_timeout, self.inner.recv_response());
-        let result = match self._connection.unless_silent(waiting).await {
+        let waiting = timeout(self.state.idle_timeout(), self.inner.recv_response());
+        let result = match self.state.connection.unless_silent(waiting).await {
             Some(Ok(result)) => result,
             ended => {
                 self.inner.cancel();
                 Err(ended.map_or(PeerTransportError::Silent, |_| PeerTransportError::Timeout))
             }
         };
-        self._connection.observe_stream_result(result)
+        self.observe_response_result(result)
     }
 
     /// Receive one bounded response body chunk.
     pub async fn recv_chunk(&mut self) -> Result<Option<PeerBodyChunk>, PeerTransportError> {
-        self.recv_chunk_until(Instant::now() + self.idle_timeout)
+        self.recv_chunk_until(Instant::now() + self.state.idle_timeout())
             .await
     }
 
@@ -525,7 +612,7 @@ impl PeerClientRecv {
     /// The inline charge lasts until the chunk is dropped or handed off.
     /// Use [`ReceivedChunk::into_shared`] to keep the charge across clones.
     pub async fn recv_owned_chunk(&mut self) -> Result<Option<ReceivedChunk>, PeerTransportError> {
-        self.recv_owned_chunk_until(Instant::now() + self.idle_timeout)
+        self.recv_owned_chunk_until(Instant::now() + self.state.idle_timeout())
             .await
     }
 
@@ -555,11 +642,14 @@ impl PeerClientRecv {
         deadline: Instant,
     ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
         let result = self.inner.recv_chunk_until(&self.budget, deadline).await;
-        self._connection.observe_stream_result(result)
+        self.observe_result(result)
     }
 
     /// Ask the peer to stop sending the response body.
     pub fn cancel(&mut self) {
+        self.state
+            .refusal
+            .observe_response_head(&Err::<(), _>(PeerTransportError::Cancelled));
         self.inner.cancel();
     }
 }
@@ -567,3 +657,108 @@ impl PeerClientRecv {
 #[cfg(test)]
 #[path = "outbound_tests.rs"]
 mod outbound_tests;
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    #[test]
+    fn body_write_error_uses_only_an_already_observed_same_stream_refusal() {
+        let refusal = RefusalEvidence::default();
+        let (before_refusal, observed) = refusal.classify_send(
+            Err(PeerTransportError::H3("inactive stream".to_owned())),
+            false,
+        );
+        assert!(!observed);
+        assert!(matches!(before_refusal, Err(PeerTransportError::H3(_))));
+
+        refusal.observe_response_head(&Err::<(), PeerTransportError>(PeerTransportError::GoAway));
+        let (after_refusal, observed) = refusal.classify_send(
+            Err(PeerTransportError::H3("inactive stream".to_owned())),
+            false,
+        );
+        assert!(observed);
+        assert!(matches!(after_refusal, Err(PeerTransportError::GoAway)));
+
+        let capacity_refusal = RefusalEvidence::default();
+        capacity_refusal
+            .observe_response_head(&Err::<(), PeerTransportError>(PeerTransportError::Capacity));
+        let (after_capacity, observed) = capacity_refusal.classify_send(
+            Err(PeerTransportError::H3("inactive stream".to_owned())),
+            false,
+        );
+        assert!(observed);
+        assert!(matches!(after_capacity, Err(PeerTransportError::Capacity)));
+    }
+
+    #[test]
+    fn later_refusal_cannot_replace_a_response_or_local_read_end() {
+        for head in [
+            Ok(()),
+            Err(PeerTransportError::Cancelled),
+            Err(PeerTransportError::Timeout),
+            Err(PeerTransportError::H3("response ended".to_owned())),
+        ] {
+            let stream = RefusalEvidence::default();
+            let other = RefusalEvidence::default();
+            stream.observe_response_head(&head);
+            stream.observe_response_head(&Err::<(), _>(PeerTransportError::Capacity));
+            other.observe_response_head(&Err::<(), _>(PeerTransportError::GoAway));
+            let send_error = || Err::<(), _>(PeerTransportError::H3("closed".to_owned()));
+            assert!(matches!(
+                stream.classify_send(send_error(), false),
+                (Err(PeerTransportError::H3(_)), false)
+            ));
+            assert!(matches!(
+                other.classify_send(send_error(), false),
+                (Err(PeerTransportError::GoAway), true)
+            ));
+        }
+    }
+
+    #[test]
+    fn refusal_evidence_preserves_capacity_and_operation_failures() {
+        let refusal = RefusalEvidence::default();
+        refusal.observe_response_head(&Err::<(), PeerTransportError>(PeerTransportError::GoAway));
+
+        assert!(matches!(
+            refusal
+                .classify_send(Err(PeerTransportError::Capacity), false)
+                .0,
+            Err(PeerTransportError::Capacity)
+        ));
+        assert!(matches!(
+            refusal
+                .classify_send(Err(PeerTransportError::Timeout), false)
+                .0,
+            Err(PeerTransportError::Timeout)
+        ));
+        assert!(matches!(
+            refusal
+                .classify_send(Err(PeerTransportError::Cancelled), false)
+                .0,
+            Err(PeerTransportError::Cancelled)
+        ));
+        assert!(matches!(
+            refusal
+                .classify_send(
+                    Err(PeerTransportError::ChunkTooLarge {
+                        observed: 2,
+                        maximum: 1,
+                    }),
+                    false,
+                )
+                .0,
+            Err(PeerTransportError::ChunkTooLarge {
+                observed: 2,
+                maximum: 1,
+            })
+        ));
+        assert!(matches!(
+            refusal
+                .classify_send(Err(PeerTransportError::H3("local reset".to_owned())), true,)
+                .0,
+            Err(PeerTransportError::H3(_))
+        ));
+    }
+}
