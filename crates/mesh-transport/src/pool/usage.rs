@@ -18,12 +18,19 @@ use tokio::{
 /// No checkout or open is admitted after that.
 const EVICTED: u64 = u64::MAX;
 
+// Every checkout owns an Arc to Counters, so the high bit is free.
+// The release and registration race on this one word. Only a checkout
+// that kept an eviction task waiting needs to wake it on drop.
+const EVICTION_WAITING: usize = 1 << (usize::BITS - 1);
+
 #[derive(Debug, Default)]
 struct Counters {
     /// Checkouts and opens; [`EVICTED`] once claimed.
     uses: AtomicU64,
-    /// Handles that callers currently hold.
+    /// Number of outstanding checkouts, plus the idle waiter flag.
     handles: AtomicUsize,
+    /// Wake an eviction task parked behind the last checkout.
+    released: Notify,
     retired: AtomicBool,
     drained: AtomicBool,
     retirement: Notify,
@@ -118,7 +125,7 @@ impl LinkUsage {
     /// Handles to the link that callers currently hold.
     #[must_use]
     pub fn handles(&self) -> usize {
-        self.counters.handles.load(Ordering::Acquire)
+        self.counters.handles.load(Ordering::Acquire) & !EVICTION_WAITING
     }
 
     /// Count one request open. `false` when idle eviction has already claimed
@@ -197,9 +204,17 @@ impl Drop for LinkLease {
         if self
             .shared
             .take()
-            .is_none_or(|group| Arc::into_inner(group).is_some())
+            .is_some_and(|group| Arc::into_inner(group).is_none())
         {
-            self.counters.handles.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        if self.counters.handles.fetch_sub(1, Ordering::AcqRel) == (EVICTION_WAITING | 1) {
+            // A new checkout that parks before the clear also receives
+            // this broadcast. One parking later sets the flag afresh.
+            self.counters
+                .handles
+                .fetch_and(!EVICTION_WAITING, Ordering::AcqRel);
+            self.counters.released.notify_waiters();
         }
     }
 }
@@ -237,22 +252,39 @@ impl IdleEviction {
     /// Resolve once the link is claimed. No checkout hands it out after that,
     /// so close it without waiting for anything else.
     ///
+    /// A held checkout cannot be evicted. Wait for its last owner to
+    /// leave, then sample normally while a stream may still be active.
     /// Keep one future for the life of the link. A new one starts a new idle
     /// period.
     pub async fn claimed(self) {
         let mut mark = None;
-        let mut next = Instant::now();
         loop {
-            tokio::time::sleep_until(next).await;
+            if self.usage.handles() != 0 {
+                mark = None;
+                let counters = &self.usage.counters;
+                // Subscribe before publishing the flag. If the last
+                // release has already won, sample the link again now.
+                let released = counters.released.notified();
+                if counters
+                    .handles
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+                        (count & !EVICTION_WAITING != 0).then_some(count | EVICTION_WAITING)
+                    })
+                    .is_ok()
+                {
+                    released.await;
+                }
+                continue;
+            }
             let now = Instant::now();
             if self.claim_if_idle(&mut mark, now) {
                 return;
             }
-            next = self.next_sample(mark, now);
+            tokio::time::sleep_until(self.next_sample(mark, now)).await;
         }
     }
 
-    /// How often the link is sampled. A use is therefore noticed within one
+    /// How often a link without a checkout is sampled. A use is therefore noticed within one
     /// interval, and eviction happens between one and one and a quarter idle
     /// timeouts after the last use, never earlier.
     fn sample_interval(&self) -> Duration {
@@ -366,6 +398,70 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn held_links_sleep_until_the_last_checkout_even_across_reacquisition() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let usage = eviction.usage.clone();
+        let lease = LinkLease::checkout(&usage).unwrap();
+        let last = lease.clone();
+        let other = LinkLease::checkout(&usage).unwrap();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = polls.clone();
+        let task = tokio::spawn(async move {
+            let mut claimed = std::pin::pin!(eviction.claimed());
+            std::future::poll_fn(|cx| {
+                count.fetch_add(1, Ordering::Relaxed);
+                claimed.as_mut().poll(cx)
+            })
+            .await;
+            Instant::now()
+        });
+        // On a paused runtime each sleep lets all ready tasks run first.
+        tokio::time::sleep(idle * 3).await;
+        assert_eq!(usage.handles(), 2);
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+        drop((lease, other));
+        tokio::time::sleep(idle).await;
+        assert_eq!(usage.handles(), 1);
+        assert_eq!(polls.load(Ordering::Relaxed), 1);
+
+        // The last drop wakes the owner. Reacquire before it can sample.
+        drop(last);
+        let successor = LinkLease::checkout(&usage).unwrap();
+        tokio::time::sleep(idle * 3).await;
+        assert_eq!(polls.load(Ordering::Relaxed), 2);
+        assert_eq!(usage.handles(), 1);
+        drop(successor);
+        let released = Instant::now();
+        let claimed = tokio::time::timeout(idle * 2, task).await.unwrap().unwrap();
+        let after = claimed.duration_since(released);
+        assert!((idle..=idle * 5 / 4).contains(&after), "{after:?}");
+        assert!(LinkLease::checkout(&usage).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_outliving_the_last_lease_gets_a_full_idle_period() {
+        let idle = Duration::from_secs(60);
+        let eviction = fixture(idle);
+        let usage = eviction.usage.clone();
+        let lease = LinkLease::checkout(&usage).unwrap();
+        let permit = usage.streams().acquire().await.unwrap();
+        let mut claim = Box::pin(eviction.claimed());
+        let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(claim.as_mut().poll(&mut ctx).is_pending());
+        drop(lease);
+        assert!(
+            tokio::time::timeout(idle * 2 + idle / 10, claim.as_mut())
+                .await
+                .is_err()
+        );
+        drop(permit);
+        let released = Instant::now();
+        tokio::time::timeout(idle * 2, claim).await.unwrap();
+        assert!((idle..=idle * 5 / 4).contains(&released.elapsed()));
+    }
+
     #[derive(Default)]
     struct Wakes(AtomicUsize);
 
@@ -385,6 +481,25 @@ mod tests {
         fn count(&self) -> usize {
             self.0.load(Ordering::Relaxed)
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn last_release_wakes_a_replacement_after_a_parked_eviction_was_cancelled() {
+        let eviction = fixture(Duration::from_secs(60));
+        let lease = LinkLease::checkout(&eviction.usage).unwrap();
+        let cancelled = Arc::<Wakes>::default();
+        let mut old = Box::pin(eviction.clone().claimed());
+        cancelled.poll_pending(old.as_mut());
+        drop(old);
+        let active = Arc::<Wakes>::default();
+        let mut replacement = Box::pin(eviction.claimed());
+        active.poll_pending(replacement.as_mut());
+        drop(lease);
+        assert_eq!(cancelled.count(), 0);
+        assert_eq!(active.count(), 1);
+        tokio::time::timeout(Duration::from_secs(90), replacement)
+            .await
+            .unwrap();
     }
 
     #[tokio::test(start_paused = true)]

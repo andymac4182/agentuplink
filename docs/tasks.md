@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T20:27:32+10:00
+Last updated: 2026-12-30T20:28:49+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6884,3 +6884,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T20:16:06+10:00 | PERF-HOST-46 | verified (paired full-population and uncapped HTTP/3 runs) | [Run one](https://github.com/andymac4182/agentuplink/actions/runs/52715450285/job/163147804397) and [run two](https://github.com/andymac4182/agentuplink/actions/runs/52721695983/job/163168840579) passed all six orders with matching executable digests between loads. Recomputed `peer_cost_summary.py --revisions` and `--saturation` on all four archived files and checked the macOS control pairs. See [counts, memory and latency](peer-connection-cost.md#peer-certificates-and-waiting-for-a-stream-30-december-2026-utc). |
 | 2026-12-30T20:16:06+10:00 | PERF-HOST-53 | new scope | Park idle eviction behind live handles and share retirement storage. Without traffic, a held link is sampled four times per minute. Keep the 1 to 1.25 idle-timeout bound after release and preserve permit, cancellation and retirement ordering. Check both transports and repeat the full-population comparison. |
 | 2026-12-30T20:27:32+10:00 | PERF-HOST-53 | Share retirement state | Replace the per-link watch channel and separate retirement allocation with two permanent flags and a broadcast alongside the existing counters. Verify registration before retirement, late observers, cancellation and wake delivery. |
+| 2026-12-30T20:28:49+10:00 | PERF-HOST-53 | Park checked-out links | Set a waiting bit while handles are held. The last owner wakes waiters, which recheck both handles and permits. Include cancellation, reacquisition and a stream that outlives its last handle. |
