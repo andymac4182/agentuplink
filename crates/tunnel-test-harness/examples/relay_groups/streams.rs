@@ -192,15 +192,22 @@ impl Front {
     }
 
     async fn connect(&self, which: usize) -> Result<client::SendRequest<Body>, String> {
+        let relay = match self {
+            Self::Exits { targets, .. } => targets.any().ok_or("no relay")?,
+            Self::Machines { .. } => which,
+        };
+        self.connect_at(relay, which).await
+    }
+
+    async fn connect_at(
+        &self,
+        relay: usize,
+        which: usize,
+    ) -> Result<client::SendRequest<Body>, String> {
         let (address, name, tls) = match self {
-            Self::Exits {
-                relays,
-                targets,
-                tls,
-                ..
-            } => {
-                let relay = targets.any().ok_or("no relay")?;
-                (relays[relay], "localhost".to_owned(), tls)
+            Self::Exits { relays, tls, .. } => {
+                let address = *relays.get(relay).ok_or("no relay")?;
+                (address, "localhost".to_owned(), tls)
             }
             Self::Machines { port, names, tls } => {
                 let address = SocketAddr::from(([127, 0, 0, 1], *port));
@@ -228,16 +235,29 @@ impl Front {
     }
 
     fn request(&self, which: usize, method: Method, path: &str) -> http::request::Builder {
+        self.request_as(which, method, path, None)
+    }
+
+    fn request_as(
+        &self,
+        which: usize,
+        method: Method,
+        path: &str,
+        token: Option<&str>,
+    ) -> http::request::Builder {
         let request = Request::builder().method(method).uri(path);
         match self {
             Self::Exits {
                 exits,
                 service,
-                token,
+                token: default_token,
                 ..
             } => request
                 .header(header::HOST, "localhost")
-                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", token.unwrap_or(default_token.as_str())),
+                )
                 .header("x-service-id", service)
                 .header(
                     "x-exit-node-id",
@@ -249,6 +269,66 @@ impl Front {
             }
         }
     }
+}
+
+/// Send one authenticated request through an explicitly selected relay and
+/// require the synthetic origin to echo the exact path.  The caller chooses a
+/// relay different from the exit's recorded owner to exercise peer routing.
+pub async fn probe_admitted(front: &Front, ingress: usize, exit: usize) -> Result<(), String> {
+    let path = format!("/mixed-relay-acceptance/{}", uuid::Uuid::new_v4().simple());
+    let mut sender = front.connect_at(ingress, exit).await?;
+    let request = front
+        .request(exit, Method::GET, &path)
+        .body(full(""))
+        .map_err(|error| error.to_string())?;
+    let answer = sender
+        .send_request(request)
+        .await
+        .map_err(|_| "admitted request ended before an HTTP response".to_owned())?;
+    if answer.status() != StatusCode::OK {
+        return Err(format!(
+            "admitted request returned HTTP {}",
+            answer.status().as_u16()
+        ));
+    }
+    let body = answer
+        .into_body()
+        .collect()
+        .await
+        .map_err(|_| "admitted response body was cut".to_owned())?
+        .to_bytes();
+    if body.as_ref() != path.as_bytes() {
+        return Err("admitted request did not return the synthetic echo".to_owned());
+    }
+    Ok(())
+}
+
+/// Use a valid tenant identity without a grant and require the catalog-backed
+/// admission path to refuse the operation before it reaches the echo origin.
+pub async fn probe_denied(
+    front: &Front,
+    ingress: usize,
+    exit: usize,
+    token: &str,
+) -> Result<u16, String> {
+    let path = format!("/mixed-relay-denied/{}", uuid::Uuid::new_v4().simple());
+    let mut sender = front.connect_at(ingress, exit).await?;
+    let request = front
+        .request_as(exit, Method::GET, &path, Some(token))
+        .body(full(""))
+        .map_err(|error| error.to_string())?;
+    let answer = sender
+        .send_request(request)
+        .await
+        .map_err(|_| "denied request ended before an HTTP response".to_owned())?;
+    let status = answer.status().as_u16();
+    if !matches!(status, 403 | 404) {
+        return Err(format!(
+            "ungranted tenant member returned unexpected HTTP {status}"
+        ));
+    }
+    let _ = answer.into_body().collect().await;
+    Ok(status)
 }
 
 /// One thing done, or a WebSocket that opened, failed to or was cut.
