@@ -691,6 +691,17 @@ process-lifecycle, Redis-authority, adapter, or clean-artifact row. Until then,
 the M7 status remains in progress and the source inventory's incidents and open
 gates remain release blockers.
 
+## Deployment identity extensions
+
+[IDP-405, IDP-406 and IDP-408](tasks.md#deployment-identity-extensions)
+extend EC-001, EC-007 and EC-008 for opt-in ingress profiles. A proxy's
+connection identity, a service actor, a delegated user and an enrolled device
+have different jobs. A verified user still needs an active catalog binding,
+a current grant and the correct owner. No provider may change a stream's
+identity or extend its original expiry during forwarding or rotation.
+These additional checks are pending and separate from the historical
+98-row gate.
+
 ## Completion history
 
 Append events chronologically with their verification/change time, stable case
@@ -994,3 +1005,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-30T05:01:56+10:00 — Re-verified EC-019 from [M7-C275](tasks.md) after the pin-admission and preferred-replacement changes. The previous completion was 2026-12-17T04:41:00+10:00. [Peer carrier qualification](shared-mesh.md#peer-carrier-retirement-and-live-trust-qualification).
 
 - 2026-12-30T05:30:00+10:00 — [MESH-CANCEL-01 and MESH-CANCEL-02](tasks.md) verify queued admission, staged transfer and flow-control cancellation on H2 and H3. The sibling and resource-reclamation witnesses supplement EC-051 and EC-052. [Joined cache cancellation](mesh-qualification.md#cache-cancellation-qualification-360).
+
+- 2026-12-30T10:19:58+10:00 — Added [IDP-405, IDP-406 and IDP-408](tasks.md#deployment-identity-extensions) as new scope for EC-001, EC-007 and EC-008. Authentication, tenant isolation, proxy evidence and expiry require new acceptance runs. No new verification claimed.
