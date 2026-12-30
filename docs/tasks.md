@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T16:26:33+10:00
+Last updated: 2026-12-30T16:38:11+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2155,6 +2155,8 @@ cargo test --workspace --locked
 | PERF-HOST-36 | [ ] Keep the owner-lease negative cases aligned with their bounded diagnostics. | in progress | Codex | The macOS run at 59ed1f40e expected the old C17 one-way labels. Require the current, distinct validator messages for the blocked reply count, dispatch count, recovery bound and three evidence flags. Preserve every rejection and the shared CLI exit check. | — |
 | PERF-HOST-37 | [ ] Finish the real QUIC handshake at both ends of the no-SETTINGS control. | in progress | Codex | The macOS run at 59ed1f40e closed the client before the bare QUIC listener observed completion. Keep the real listener, ten-second bound and zero peer SETTINGS, and repeat the carrier test. | — |
 | PERF-HOST-38 | [ ] Restore the session creation delivery mutation in the ACP guard suite. | in progress | Codex | The full Python anchor sweep on top of 169b9c4bf cannot find the M8-C3 session/new success arm. Update its exact match to the current bridge and retain the same missing-result mutation. Rerun the guard sweep, the original ACP export tests and the selected mutation. | — |
+| PERF-HOST-39 | [ ] Keep the exact MCP streaming call in scope across all three rotations. | in progress | Codex | On macOS with a private AOF Redis, verify-m3-mcp-cloud-client at 394fab83c lost the HTTP 2025 stream 60 before its first required rotation. Only unrelated streams 61 and 62 remained. Identify the actual call, preserve the full three-rotation gate and all 48 ordered events, and repeat the real three-relay run. | — |
+| PERF-HOST-40 | [ ] Keep the shared HTTP byte-budget proof tied to both constructors. | in progress | Codex | The hosted workspace proof at a786da414 rejected the changed shared_constructor source digest. Check the extraction, model and negative controls against the real Arc-backed constructor. Audit every workspace source check and rerun the affected proofs. | — |
 
 ### Idle connections on the relay
 
@@ -6790,3 +6792,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T16:10:50+10:00 | MESH-INTEGRATION-01 | verification in progress | At `40f8da48b` the combined gate rejected test output mixed into result lines and two mismatched Redis evidence selectors. A direct M7 production rerun received HTTP 503 after three concurrent membership saves took 3.16–3.23 s, exceeding the persistence deadline. The runtime withdrew admission. Keep that deadline and repeat on `169b9c4bf` with serialization and the corrected selectors. |
 | 2026-12-30T16:18:49+10:00 | PERF-HOST-35 | diagnosis | At a786da414 the fifth isolated repeat on the macOS Redis fixture returned HTTP 503 without the busy marker for the empty-ticket case. Distinguish a lookup error, device unavailable and connection limit using bounded diagnostic fields. Keep the busy and all-client assertions mandatory. |
 | 2026-12-30T16:26:33+10:00 | PERF-HOST-34 | incomplete comparison | The first run at a786da414 reached 15,000 peers on 2a40311b3 and timed out before reporting a window. Preserve the failed slot and sampler exit status, run the remaining positions, reject the comparison and distinguish incomplete setup from a measured throughput failure. Test the full schedule with an interrupted second process. |
+| 2026-12-30T16:29:13+10:00 | PERF-HOST-39 | new scope | Keep the exact MCP streaming call in scope across all three rotations. On macOS with a private AOF Redis, verify-m3-mcp-cloud-client at 394fab83c lost the HTTP 2025 stream 60 before its first required rotation. Only unrelated streams 61 and 62 remained. Identify the actual call, preserve the full three-rotation gate and all 48 ordered events, and repeat the real three-relay run. |
+| 2026-12-30T16:38:11+10:00 | PERF-HOST-40 | new scope | Keep the shared HTTP byte-budget proof tied to both constructors. The hosted workspace proof at a786da414 rejected the changed shared_constructor source digest. Check the extraction, model and negative controls against the real Arc-backed constructor. Audit every workspace source check and rerun the affected proofs. |
