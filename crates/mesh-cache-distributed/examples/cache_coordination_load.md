@@ -93,7 +93,7 @@ driver does not retry those logical operations.
 The known-size control uses the requested payload length and seed. Before
 opening Redis connections, it accepts an exact copy and rejects a one-byte
 mutation with the same length. `fixture_control` records this control on every
-raw record. No benchmark result is embedded in the source or documentation.
+raw record. See the [measured Redis runs](../../../docs/mesh-measurements.md#cache-reads-and-coordinated-fills) for the matched settings and raw records.
 
 If the required Redis fixture cannot be connected or its preflight operation
 cannot be verified, the example writes failed schema-compatible records and
