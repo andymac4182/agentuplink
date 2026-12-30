@@ -16,6 +16,7 @@ from types import MappingProxyType
 ROOT = Path(__file__).resolve().parent.parent
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 RELEASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+API_TOOLCHAIN = "1.95.0"
 PACKAGE_GROUPS = ("libraries", "compatibility")
 PROTOCOL_PATCHES = frozenset(("h3", "h3-quinn", "quinn-proto"))
 REQUIRED_PROFILE_SPECS = MappingProxyType({
@@ -342,23 +343,64 @@ def checked_profile_defaults(profiles, package_manifests):
     return default_features
 
 
-def compatibility_profile_mode(name, package):
-    required = REQUIRED_PROFILE_SPECS.get(name)
-    if required is not None:
-        if required[0] != package:
-            return None
-        _, features, defaults = required
-        mode = "default" if defaults else "features" if features else "minimal"
-        return package, mode, features
-    for suffix, mode in (("-default", "default"), ("-minimal", "minimal"), ("-all-features", "all")):
-        if name == f"{package}{suffix}":
-            return package, mode, ()
-    return None
+def check_package_continuity(previous_packages, packages):
+    if previous_packages.keys() != packages.keys():
+        raise ValueError(
+            "the supported package inventory changed. "
+            "Package additions or removals need an explicit distribution decision"
+        )
+
+
+def feature_sets(package_manifests):
+    return {name: set(manifest.get("features", {})) for name, manifest in package_manifests.items()}
+
+
+def compatibility_matrix(features, baseline):
+    """Describe every semver invocation from the committed package manifests."""
+    matrix = {}
+
+    def add(name, package, *, defaults=False, explicit=(), all_features=False):
+        if package not in features:
+            raise ValueError(f"required consumer-profile package is missing: {package}")
+        if defaults:
+            flags = ["--default-features"]
+        elif all_features:
+            flags = ["--all-features"]
+        else:
+            flags = ["--only-explicit-features"]
+            if explicit:
+                flags.extend(["--features", ",".join(explicit)])
+        matrix[name] = {
+            "name": name,
+            "package": package,
+            "features": list(explicit),
+            "default_features": defaults,
+            "dependencies": [],
+            "target": "host",
+            "baseline_commit": baseline,
+            "command": [
+                f"+{API_TOOLCHAIN}", "semver-checks", "check-release",
+                "--manifest-path", f"crates/{package}/Cargo.toml",
+                "--package", package, "--baseline-rev", baseline, "--verbose", *flags,
+            ],
+        }
+
+    for name, (package, explicit, defaults) in REQUIRED_PROFILE_SPECS.items():
+        add(name, package, defaults=defaults, explicit=explicit)
+    for package in sorted(features):
+        # The cache's default and minimal consumers already exercise both modes.
+        if package != "mesh-cache":
+            add(f"{package}-default", package, defaults=True)
+            if features[package] or package == "mesh-transport":
+                add(f"{package}-minimal", package)
+        if features[package] or package in {"mesh-cache", "mesh-transport"}:
+            add(f"{package}-all-features", package, all_features=True)
+    return matrix
 
 
 def checked_compatibility(
     data, repository, commit, previous_commit, manifest_digest, lock_digest,
-    previous_packages, packages, patches, reader=None,
+    previous_packages, packages, patches, package_manifests, reader=None,
 ):
     report = json.loads(data)
     tool = report.get("tool") if isinstance(report, dict) else None
@@ -371,17 +413,19 @@ def checked_compatibility(
     ):
         raise ValueError("compatibility evidence must identify cargo-semver-checks 0.52.0")
     if (
-        report["schema"] != 2
+        type(report["schema"]) is not int
+        or report["schema"] != 2
         or report["candidate"]["commit"] != commit
         or report["baseline"]["commit"] != previous_commit
         or report["baseline"]["commit"] == commit
         or report["workspace_manifest_sha256"] != manifest_digest
         or report["workspace_lock_sha256"] != lock_digest
-        or report["toolchain"] != "1.95.0"
+        or report["toolchain"] != API_TOOLCHAIN
+        or report["rustc"] != f"rustc {API_TOOLCHAIN}"
         or report["compile"] is not True
         or report["status"] != "passed"
-        or report["pending_profiles"]
-        or report["required_profiles_missing"]
+        or report["pending_profiles"] != []
+        or report["required_profiles_missing"] != []
     ):
         raise ValueError("compatibility needs a successful Rust 1.95 source comparison against the reviewed baseline")
 
@@ -410,7 +454,8 @@ def checked_compatibility(
         raise ValueError("committed baseline review needs an explicit timestamp with seconds") from error
     if (
         review.get("sha256") != sha256(review_data)
-        or review_document.get("schema") != 1
+        or type(review_document.get("schema")) is not int
+        or review_document["schema"] != 1
         or review_document.get("decision") != "approved"
         or review_document.get("baseline_commit") != previous_commit
         or not isinstance(reviewers, list)
@@ -438,56 +483,30 @@ def checked_compatibility(
     for path, tested_digest in hashes.items():
         if actual_digests[path] != tested_digest:
             raise ValueError(f"compatibility evidence tested different source at {path}")
+    matrix = compatibility_matrix(feature_sets(package_manifests), previous_commit)
     profiles = {}
-    checked_packages = set()
     for profile in report["profiles"]:
+        if not isinstance(profile, dict) or not isinstance(profile.get("name"), str):
+            raise ValueError("compatibility evidence has an unnamed profile")
         name = profile["name"]
-        package = profile.get("package")
-        command = profile.get("command")
-        profile_mode = compatibility_profile_mode(name, package)
-        mode = profile_mode[1] if profile_mode is not None else None
-        requested_features = list(profile_mode[2]) if profile_mode is not None else []
-        profile_flags = {
-            "default": ["--default-features"],
-            "minimal": ["--only-explicit-features"],
-            "all": ["--all-features"],
-            "features": ["--only-explicit-features", "--features", ",".join(requested_features)],
-        }.get(mode)
-        expected_command = [
-            "+1.95.0", "semver-checks", "check-release",
-            "--manifest-path", f"crates/{package}/Cargo.toml",
-            "--package", package,
-            "--baseline-rev", previous_commit,
-            "--verbose",
-            *(profile_flags or []),
-        ]
-        valid_command = (
-            isinstance(command, list)
-            and all(isinstance(part, str) for part in command)
-            and mode is not None
-            and command == expected_command
-        )
+        expected = matrix.get(name)
         if (
-            name in profiles
-            or package not in packages
-            or not valid_command
-            or profile.get("features") != requested_features
-            or profile.get("default_features") is not (mode == "default")
-            or profile.get("target") != "host"
-            or profile["compile"] is not True
-            or profile["status"] != "passed"
-            or profile.get("baseline_commit") != previous_commit
-            or profile.get("exit_code") != 0
+            expected is None
+            or name in profiles
+            or any(profile.get(key) != value for key, value in expected.items())
+            or profile.get("default_features") is not expected["default_features"]
+            or profile.get("compile") is not True
+            or profile.get("status") != "passed"
+            or type(profile.get("exit_code")) is not int
+            or profile["exit_code"] != 0
         ):
             raise ValueError(f"invalid or incomplete compatibility profile {name}")
-        checked_packages.add(package)
         profiles[name] = {
-            key: profile[key] for key in ("features", "default_features", "dependencies", "target")
+            key: expected[key] for key in ("features", "default_features", "dependencies", "target")
         }
-    if not REQUIRED_PROFILE_NAMES.issubset(profiles):
-        raise ValueError("compatibility evidence is missing required consumer profiles")
-    if checked_packages != set(packages):
-        raise ValueError("compatibility evidence is missing a supported shared crate")
+    missing = matrix.keys() - profiles.keys()
+    if missing:
+        raise ValueError(f"compatibility evidence is missing source profiles: {sorted(missing)}")
 
     expected_breaks = {
         name for name, package in packages.items()
@@ -558,6 +577,7 @@ def manifest_for(args):
     previous_packages = previous_source["packages"]
     previous_patches = previous_source["patches"]
     packages = candidate_source["packages"]
+    check_package_continuity(previous_packages, packages)
     patches = candidate_source["patches"]
     root_digest = candidate_source["manifest_sha256"]
     lock_digest = candidate_source["lock_sha256"]
@@ -565,7 +585,7 @@ def manifest_for(args):
     benchmark_data = args.benchmark.read_bytes()
     compatibility = checked_compatibility(
         compatibility_data, args.repository, candidate, previous, root_digest, lock_digest,
-        previous_packages, packages, patches, reader,
+        previous_packages, packages, patches, candidate_source["package_manifests"], reader,
     )
     checked_profile_defaults(compatibility["profiles"], candidate_source["package_manifests"])
     samples = checked_benchmark(benchmark_data, candidate)
@@ -611,9 +631,11 @@ def main():
     args = parser.parse_args()
     try:
         document = manifest_for(args)
+        # Comparing decoded dicts would treat true, 1 and 1.0 as the same value.
+        rendered = json.dumps(document, sort_keys=True, indent=2, allow_nan=False)
         if args.check is None:
-            print(json.dumps(document, sort_keys=True, indent=2, ensure_ascii=True))
-        elif json.loads(args.check.read_bytes()) != document:
+            print(rendered)
+        elif json.dumps(json.loads(args.check.read_bytes()), sort_keys=True, indent=2, allow_nan=False) != rendered:
             raise ValueError("the manifest differs from the verified source or evidence")
     except (KeyError, OSError, TypeError, ValueError, subprocess.CalledProcessError) as error:
         if isinstance(error, subprocess.CalledProcessError):

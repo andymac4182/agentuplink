@@ -134,6 +134,35 @@ exit 0
         result = subprocess.run(command, capture_output=True, text=True, env=environment)
         return result, json.loads(output.read_text())
 
+    def test_manifest_consumes_the_driver_report_and_requires_new_feature_profiles(self):
+        self.candidate(notes="Synthetic release notes.")
+        self.package("mesh-redis", features="\n[features]\noptional = []\n")
+        candidate = self.commit("add an optional consumer feature")
+        result, report = self.check(candidate)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        names = {item["name"] for item in report["profiles"]}
+        self.assertEqual(len(names), 14)
+        self.assertTrue({"mesh-redis-default", "mesh-redis-minimal", "mesh-redis-all-features"} <= names)
+        benchmark = self.root / "benchmark.jsonl"
+        benchmark.write_text(json.dumps({
+            "source_commit": candidate, "source_clean": True, "variant": "synthetic",
+        }))
+        comparison = self.root / "compatibility.json"
+        command = [
+            sys.executable, SCRIPT.with_name("mesh-release-manifest.py"), "--repository", self.source,
+            "--release", "test-2", "--candidate", candidate, "--previous-release", "test-1",
+            "--previous-commit", self.baseline, "--notes", self.notes_path,
+            "--compatibility", comparison, "--benchmark", benchmark,
+        ]
+        release = subprocess.run(command, capture_output=True, text=True)
+        self.assertEqual(release.returncode, 0, release.stderr)
+        self.assertEqual(set(json.loads(release.stdout)["compatibility"]["profiles"]), names)
+        report["profiles"] = [p for p in report["profiles"] if p["name"] != "mesh-redis-minimal"]
+        comparison.write_text(json.dumps(report))
+        rejected = subprocess.run(command, capture_output=True, text=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("mesh-redis-minimal", rejected.stderr)
+
     def test_additive_fixture_and_explicit_baseline_invocation(self):
         candidate = self.candidate()
         result, report = self.check(candidate)
