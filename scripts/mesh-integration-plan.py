@@ -60,18 +60,72 @@ SCENARIO_CASES = {
 
 
 CARGO_CASES = {
+    "issue-353-fault": {
+        "cargo_features": ["coordination", "redis"],
+        "manifest": "crates/mesh-cache-distributed/Cargo.toml",
+        "test_target": "coordination",
+        "tests": [
+            {
+                "test_name": "origin_amplification_qualification_reports_memory_controls",
+                "ignored": False,
+            },
+            {
+                "test_name": "origin_amplification_qualification_reports_redis_controls",
+                "ignored": True,
+            },
+        ],
+        "timeout_ms": 300_000,
+    },
     "issue-355-fault": {
         "cargo_features": ["coordination"],
         "manifest": "crates/mesh-cache-distributed/Cargo.toml",
         "test_target": "redis_outage_qualification",
-        "test_name": "redis_owner_outage_qualification_reports_bounded_recovery",
+        "tests": [
+            {
+                "test_name": "redis_owner_outage_qualification_reports_bounded_recovery",
+                "ignored": False,
+            }
+        ],
+        "timeout_ms": 300_000,
+    },
+    "issue-357-fault": {
+        "cargo_features": ["coordination", "redis"],
+        "manifest": "crates/mesh-cache-distributed/Cargo.toml",
+        "test_target": "process_peer_crash_qualification",
+        "tests": [
+            {
+                "test_name": "abrupt_peer_process_crash_recovers_bounded_work",
+                "ignored": True,
+            }
+        ],
+        "timeout_ms": 300_000,
+    },
+    "issue-360-fault": {
+        "cargo_features": ["cache-cancellation-qualification"],
+        "manifest": "crates/mesh-transport/Cargo.toml",
+        "test_target": "cache_cancellation_qualification",
+        "tests": [
+            {
+                "test_name": "http2_cache_transfer_cancellation_qualification",
+                "ignored": False,
+            },
+            {
+                "test_name": "http3_cache_transfer_cancellation_qualification",
+                "ignored": False,
+            },
+        ],
         "timeout_ms": 300_000,
     },
     "issue-363-corrupt-cache": {
         "cargo_features": ["disk"],
         "manifest": "crates/mesh-cache-distributed/Cargo.toml",
         "test_target": "engine",
-        "test_name": "corruption::corruption_qualification_joins_faults_fallback_cleanup_and_restart",
+        "tests": [
+            {
+                "test_name": "corruption::corruption_qualification_joins_faults_fallback_cleanup_and_restart",
+                "ignored": False,
+            }
+        ],
         "timeout_ms": 300_000,
     },
     "issue-364-budget-pressure": {
@@ -80,37 +134,35 @@ CARGO_CASES = {
         "cargo_features": ["disk", "pending", "store", "tables", "turn"],
         "manifest": "crates/mesh-cache/Cargo.toml",
         "test_target": "pressure_qualification",
-        "test_name": "shared_memory_and_disk_pressure_emits_a_reproducible_report",
+        "tests": [
+            {
+                "test_name": "shared_memory_and_disk_pressure_emits_a_reproducible_report",
+                "ignored": False,
+            }
+        ],
         "timeout_ms": 300_000,
     },
     "payload-integrity": {
         "cargo_features": ["cache-cancellation-qualification"],
         "manifest": "crates/mesh-transport/Cargo.toml",
         "test_target": "cache_cancellation_qualification",
-        "test_name": "http3_large_reference_peer_disk_qualification",
+        "tests": [
+            {
+                "test_name": "http3_large_reference_peer_disk_qualification",
+                "ignored": False,
+            }
+        ],
         "timeout_ms": 300_000,
     },
 }
 
 
 BLOCKED_CASES = {
-    "issue-353-fault": (
-        "The required receipt combines the memory and ignored Redis cold-read cases. "
-        "The gate runs one exact test per case and no shared qualification adapter "
-        "aggregates both backends. Add a fixed adapter that verifies both 100-reader "
-        "runs, one origin fill per backend, zero remaining owners, and cleanup."
-    ),
     "issue-354-fault": (
         "The authentic hedge receipt is the custom mesh measurement output, which "
         "the gate does not accept as a mesh-qualify record or exact Cargo test. Add "
         "a fixed adapter that validates the paired first-byte and midstream cases, "
         "verified operations, discarded bytes, cancellation, and cleanup."
-    ),
-    "issue-357-fault": (
-        "The real process-crash test is explicitly ignored. The current gate rejects "
-        "--ignored even with --exact, and no mesh-qualify adapter wraps that test. "
-        "Add a narrowly allow-listed exact ignored-test mode or a fixed qualification "
-        "adapter; do not select a non-crash cache test."
     ),
     "issue-358-fault": (
         "The authentic two-carrier identity-rotation fixture is a standalone cargo "
@@ -123,12 +175,6 @@ BLOCKED_CASES = {
         "and its Redis-backed stale-owner fencing clause remains open. Add a fixed "
         "qualification adapter covering both loss directions, healing, stale-owner "
         "refusal, exact side-effect counts, and resource cleanup."
-    ),
-    "issue-360-fault": (
-        "The real cancellation qualification is split across separate H2 and H3 "
-        "exact tests. The gate accepts one test per case. Add a fixed adapter that "
-        "runs both carriers and preserves each cancellation, sibling-progress, "
-        "winner-only promotion, and resource-ledger result."
     ),
     "issue-371-relay-forwarding": (
         "The production multi-relay forwarding test in the pinned tree is ignored, "
@@ -179,11 +225,10 @@ def profile_features(values):
     return sorted(values)
 
 
-def cargo_case(case_id, spec, features):
+def cargo_test_argv(spec, test):
     cargo_features = spec["cargo_features"]
     argv = [
         "cargo",
-        "+1.100.1",
         "test",
         "--locked",
         "--no-default-features",
@@ -197,19 +242,36 @@ def cargo_case(case_id, spec, features):
             "--test",
             spec["test_target"],
             "--",
-            "--exact",
-            spec["test_name"],
+            "--nocapture",
         ]
     )
+    if test["ignored"]:
+        argv.append("--ignored")
+    argv.extend(["--exact", test["test_name"]])
+    return argv
+
+
+def cargo_invocation(spec, test):
     return {
+        "argv": cargo_test_argv(spec, test),
+        "test_name": test["test_name"],
+        "timeout_ms": spec["timeout_ms"],
+    }
+
+
+def cargo_case(case_id, spec, features):
+    invocations = [cargo_invocation(spec, test) for test in spec["tests"]]
+    case = {
         "case_id": case_id,
         "kind": "cargo-test",
         "feature_set": features,
-        "cargo_features": cargo_features,
-        "argv": argv,
-        "test_name": spec["test_name"],
-        "timeout_ms": spec["timeout_ms"],
+        "cargo_features": spec["cargo_features"],
     }
+    if len(invocations) == 1:
+        case.update(invocations[0])
+    else:
+        case["test_invocations"] = invocations
+    return case
 
 
 def build_plan(features, report_dir, output_file):

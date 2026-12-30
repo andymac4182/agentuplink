@@ -9,7 +9,9 @@ passed by itself.
 """
 
 import argparse
+import base64
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -25,11 +27,26 @@ ROOT = Path(__file__).resolve().parent.parent
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 FEATURE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}")
 SCENARIO = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
-TEST_NAME = re.compile(r"[A-Za-z0-9_:.-]{1,256}")
 TEST_LINE = re.compile(r"^test ([^\s]+) \.\.\. (ok|FAILED|ignored)$")
 TEST_SUMMARY = re.compile(
-    r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;"
+    r"^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored; "
+    r"(\d+) measured; (\d+) filtered out; finished in [0-9]+(?:\.[0-9]+)?s$"
 )
+
+
+def load_cargo_registry():
+    registry_path = ROOT / "scripts" / "mesh-integration-plan.py"
+    spec = importlib.util.spec_from_file_location("mesh_integration_plan_registry", registry_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load the fixed Cargo test registry")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+PLAN_REGISTRY = load_cargo_registry()
+CARGO_CASES = PLAN_REGISTRY.CARGO_CASES
+cargo_test_argv = PLAN_REGISTRY.cargo_test_argv
 
 
 CASE_COVERAGE = {
@@ -336,6 +353,8 @@ def validate_plan(plan, plan_file, feature_set):
             fail(f"{case_id} has a different candidate feature_set")
         kind = item.get("kind")
         if kind == "mesh-qualify":
+            if case_id in CARGO_CASES:
+                fail(f"{case_id} requires its fixed Cargo test adapter")
             if set(item) != {
                 "case_id",
                 "kind",
@@ -360,32 +379,78 @@ def validate_plan(plan, plan_file, feature_set):
                 }
             )
         elif kind == "cargo-test":
-            if set(item) != {
-                "case_id",
-                "kind",
-                "feature_set",
-                "cargo_features",
-                "argv",
-                "test_name",
-                "timeout_ms",
-            }:
-                fail(f"{case_id} has unsupported cargo-test plan fields")
+            spec = CARGO_CASES.get(case_id)
+            if spec is None:
+                fail(f"{case_id} has no fixed Cargo test adapter")
             cargo_features = optional_features(item.get("cargo_features"), f"{case_id} cargo_features")
-            argv = item.get("argv")
-            test_name = item.get("test_name")
-            timeout_ms = item.get("timeout_ms")
-            if (
-                not isinstance(argv, list)
-                or len(argv) < 4
-                or any(not isinstance(argument, str) or not argument or "\x00" in argument for argument in argv)
+            if cargo_features != spec["cargo_features"]:
+                fail(f"{case_id} Cargo features differ from its fixed test registry")
+
+            expected_tests = spec["tests"]
+            case_fields = {"case_id", "kind", "feature_set", "cargo_features"}
+            if len(expected_tests) == 1:
+                if set(item) != case_fields | {"argv", "test_name", "timeout_ms"}:
+                    fail(f"{case_id} has unsupported cargo-test plan fields")
+                invocations = [
+                    {
+                        "argv": item.get("argv"),
+                        "test_name": item.get("test_name"),
+                        "timeout_ms": item.get("timeout_ms"),
+                    }
+                ]
+            else:
+                if set(item) != case_fields | {"test_invocations"}:
+                    fail(f"{case_id} has unsupported paired cargo-test plan fields")
+                invocations = item.get("test_invocations")
+                if not isinstance(invocations, list):
+                    fail(f"{case_id} must contain its ordered fixed test invocations")
+            if len(invocations) != len(expected_tests):
+                fail(f"{case_id} does not contain the exact number of fixed test invocations")
+
+            for index, (invocation, expected_test) in enumerate(
+                zip(invocations, expected_tests, strict=True), 1
             ):
-                fail(f"{case_id} argv must be a non-empty argument array")
-            if not isinstance(test_name, str) or not TEST_NAME.fullmatch(test_name):
-                fail(f"{case_id} must name one exact Rust test")
-            if isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int) or not 1 <= timeout_ms <= 3_600_000:
-                fail(f"{case_id} timeout_ms must be between 1 and 3600000")
-            validate_cargo_argv(argv, cargo_features, test_name, case_id)
-            validated.append({**item, "cargo_features": cargo_features})
+                invocation_label = f"{case_id} test invocation {index}"
+                if not isinstance(invocation, dict) or set(invocation) != {
+                    "argv",
+                    "test_name",
+                    "timeout_ms",
+                }:
+                    fail(f"{invocation_label} has unsupported fields")
+                if invocation.get("test_name") != expected_test["test_name"]:
+                    fail(f"{invocation_label} does not match the fixed ordered test identity")
+                if invocation.get("timeout_ms") != spec["timeout_ms"]:
+                    fail(f"{invocation_label} has a changed timeout")
+                argv = invocation.get("argv")
+                if (
+                    not isinstance(argv, list)
+                    or any(
+                        not isinstance(argument, str) or not argument or "\x00" in argument
+                        for argument in argv
+                    )
+                ):
+                    fail(f"{invocation_label} argv must be a non-empty argument array")
+                expected_argv = cargo_test_argv(spec, expected_test)
+                if argv != expected_argv:
+                    fail(
+                        f"{invocation_label} command does not match its fixed test identity, "
+                        "features, source, and ignored-test policy"
+                    )
+                validate_cargo_argv(
+                    argv,
+                    cargo_features,
+                    expected_test["test_name"],
+                    case_id,
+                    ignored=expected_test["ignored"],
+                )
+
+            validated.append(
+                {
+                    **item,
+                    "cargo_features": cargo_features,
+                    "test_invocations": invocations,
+                }
+            )
         else:
             fail(f"{case_id} kind must be mesh-qualify or cargo-test")
     missing = set(CASE_COVERAGE) - seen
@@ -394,7 +459,7 @@ def validate_plan(plan, plan_file, feature_set):
     return validated
 
 
-def validate_cargo_argv(argv, expected_features, test_name, case_id):
+def validate_cargo_argv(argv, expected_features, test_name, case_id, *, ignored=False):
     if argv[0] != "cargo":
         fail(f"{case_id} must use the Cargo executable resolved from PATH")
     try:
@@ -425,10 +490,13 @@ def validate_cargo_argv(argv, expected_features, test_name, case_id):
     if sorted(parsed_features) != expected_features:
         fail(f"{case_id} Cargo feature flags do not match cargo_features")
     positional = [argument for argument in test_args if not argument.startswith("-")]
-    if test_args.count("--exact") != 1 or positional != [test_name]:
+    expected_test_args = ["--nocapture"] + (
+        ["--ignored"] if ignored else []
+    ) + ["--exact", test_name]
+    if test_args != expected_test_args or positional != [test_name]:
         fail(f"{case_id} Cargo command must run only the exact test {test_name}")
-    if "--list" in test_args or "--ignored" in test_args:
-        fail(f"{case_id} Cargo command cannot list or silently skip its required test")
+    if "--ignored" in test_args and not ignored:
+        fail(f"{case_id} Cargo command cannot opt into an unapproved ignored test")
 
 
 def validate_qualification_record(row, scenario, candidate, scenario_features, case_id):
@@ -498,17 +566,16 @@ def validate_qualification_record(row, scenario, candidate, scenario_features, c
     return errors
 
 
-def cargo_test_record(case, repository, candidate, previous, profile_features):
+def cargo_invocation_record(invocation, repository, resolved_cargo):
     started = time.monotonic()
     timed_out = False
     process_started = True
     stdout_bytes = b""
     stderr_bytes = b""
-    resolved_cargo = shutil.which("cargo")
     try:
         if resolved_cargo is None:
             raise OSError("cargo was not found on PATH")
-        command = [resolved_cargo, *case["argv"][1:]]
+        command = [resolved_cargo, *invocation["argv"][1:]]
         process = subprocess.Popen(
             command,
             cwd=repository,
@@ -517,7 +584,9 @@ def cargo_test_record(case, repository, candidate, previous, profile_features):
             start_new_session=(os.name == "posix"),
         )
         try:
-            stdout_bytes, stderr_bytes = process.communicate(timeout=case["timeout_ms"] / 1000)
+            stdout_bytes, stderr_bytes = process.communicate(
+                timeout=invocation["timeout_ms"] / 1000
+            )
         except subprocess.TimeoutExpired as error:
             timed_out = True
             stdout_bytes = error.stdout or b""
@@ -537,47 +606,157 @@ def cargo_test_record(case, repository, candidate, previous, profile_features):
     observed_lines = []
     observed_tests = []
     summaries = []
+    malformed_test_lines = []
     for line in stdout.splitlines():
-        match = TEST_LINE.fullmatch(line.strip())
-        if match:
-            observed_lines.append(line)
-            observed_tests.append({"name": match.group(1), "result": match.group(2)})
-        if TEST_SUMMARY.match(line.strip()):
+        stripped = line.strip()
+        summary_match = TEST_SUMMARY.match(stripped)
+        if summary_match:
             summaries.append(line)
+        elif stripped.startswith("test "):
+            match = TEST_LINE.fullmatch(stripped)
+            if match:
+                observed_lines.append(line)
+                observed_tests.append({"name": match.group(1), "result": match.group(2)})
+            else:
+                malformed_test_lines.append(line)
+    expected_tests = [{"name": invocation["test_name"], "result": "ok"}]
+    summary_matches = [TEST_SUMMARY.match(line.strip()) for line in summaries]
+    summary_passed = (
+        len(summaries) == 1
+        and summary_matches[0].groups()[:4] == ("ok", "1", "0", "0")
+    )
     passed = (
         not timed_out
         and returncode == 0
-        and observed_tests == [{"name": case["test_name"], "result": "ok"}]
-        and len(summaries) == 1
-        and TEST_SUMMARY.match(summaries[0].strip()).groups()[:4] == ("ok", "1", "0", "0")
+        and observed_tests == expected_tests
+        and not malformed_test_lines
+        and summary_passed
     )
     source = {
-        "kind": "cargo-test",
-        "planned_command": case["argv"],
-        "command": [resolved_cargo, *case["argv"][1:]] if resolved_cargo else case["argv"],
-        "test_name": case["test_name"],
-        "cargo_features": case["cargo_features"],
-        "timeout_ms": case["timeout_ms"],
+        "test_name": invocation["test_name"],
+        "planned_command": invocation["argv"],
+        "command": (
+            [resolved_cargo, *invocation["argv"][1:]]
+            if resolved_cargo
+            else invocation["argv"]
+        ),
+        "ignored_opt_in": "--ignored" in invocation["argv"],
+        "timeout_ms": invocation["timeout_ms"],
         "timed_out": timed_out,
         "process_started": process_started,
         "process_exited": returncode is not None,
         "exit_status": returncode,
         "duration_ms": duration_ms,
+        "stdout_base64": base64.b64encode(stdout_bytes).decode("ascii"),
+        "stderr_base64": base64.b64encode(stderr_bytes).decode("ascii"),
         "stdout_sha256": sha256(stdout_bytes),
         "stderr_sha256": sha256(stderr_bytes),
         "observed_test_lines": observed_lines,
         "observed_tests": observed_tests,
         "test_summary_lines": summaries,
+        "malformed_test_lines": malformed_test_lines,
+        "status": "passed" if passed else "failed",
     }
     errors = []
     if timed_out:
         errors.append("Cargo test timed out")
     if returncode != 0:
         errors.append(f"Cargo test exited with status {returncode}")
-    if observed_tests != [{"name": case["test_name"], "result": "ok"}]:
-        errors.append("Cargo output did not contain exactly one passing exact test")
-    if len(summaries) != 1 or not summaries or TEST_SUMMARY.match(summaries[0].strip()).groups()[:4] != ("ok", "1", "0", "0"):
+    if observed_tests != expected_tests:
+        errors.append("Cargo output did not contain exactly the expected passing test")
+    if malformed_test_lines:
+        errors.append("Cargo output contained malformed or extra test lines")
+    if not summary_passed:
         errors.append("Cargo output did not contain one passing test summary")
+    source["failure"] = "; ".join(errors) if errors else None
+    return source
+
+
+def cargo_test_record(case, repository, candidate, previous, profile_features):
+    started = time.monotonic()
+    resolved_cargo = shutil.which("cargo")
+    invocations = case.get("test_invocations")
+    if invocations is None:
+        invocations = [
+            {
+                "argv": case["argv"],
+                "test_name": case["test_name"],
+                "timeout_ms": case["timeout_ms"],
+            }
+        ]
+    invocation_records = [
+        cargo_invocation_record(invocation, repository, resolved_cargo)
+        for invocation in invocations
+    ]
+    duration_ms = int((time.monotonic() - started) * 1000)
+    passed = bool(invocation_records) and all(
+        invocation["status"] == "passed" for invocation in invocation_records
+    )
+    stdout_bytes = b"".join(
+        base64.b64decode(invocation["stdout_base64"])
+        for invocation in invocation_records
+    )
+    stderr_bytes = b"".join(
+        base64.b64decode(invocation["stderr_base64"])
+        for invocation in invocation_records
+    )
+    source = {
+        "kind": "cargo-test",
+        "cargo_features": case["cargo_features"],
+        "timed_out": any(invocation["timed_out"] for invocation in invocation_records),
+        "process_started": all(invocation["process_started"] for invocation in invocation_records),
+        "process_exited": all(invocation["process_exited"] for invocation in invocation_records),
+        "duration_ms": duration_ms,
+        "stdout_sha256": sha256(stdout_bytes),
+        "stderr_sha256": sha256(stderr_bytes),
+        "observed_test_lines": [
+            line
+            for invocation in invocation_records
+            for line in invocation["observed_test_lines"]
+        ],
+        "observed_tests": [
+            observed
+            for invocation in invocation_records
+            for observed in invocation["observed_tests"]
+        ],
+        "test_summary_lines": [
+            line
+            for invocation in invocation_records
+            for line in invocation["test_summary_lines"]
+        ],
+        "test_invocations": invocation_records,
+    }
+    if len(invocation_records) == 1:
+        invocation = invocation_records[0]
+        source.update(
+            {
+                "planned_command": invocation["planned_command"],
+                "command": invocation["command"],
+                "test_name": invocation["test_name"],
+                "timeout_ms": invocation["timeout_ms"],
+                "exit_status": invocation["exit_status"],
+            }
+        )
+    else:
+        source.update(
+            {
+                "planned_command": [
+                    invocation["planned_command"] for invocation in invocation_records
+                ],
+                "command": [invocation["command"] for invocation in invocation_records],
+                "test_names": [
+                    invocation["test_name"] for invocation in invocation_records
+                ],
+                "exit_statuses": [
+                    invocation["exit_status"] for invocation in invocation_records
+                ],
+            }
+        )
+    errors = [
+        f"{invocation['test_name']}: {invocation['failure']}"
+        for invocation in invocation_records
+        if invocation["failure"]
+    ]
     return {
         "case_id": case["case_id"],
         "candidate_commit": candidate,

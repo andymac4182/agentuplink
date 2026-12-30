@@ -162,6 +162,29 @@ def passing_case_rows():
     ]
 
 
+def complete_plan(plan_file):
+    cases = []
+    for case_id in sorted(gate.CASE_COVERAGE):
+        if case_id in gate.CARGO_CASES:
+            cases.append(
+                gate.PLAN_REGISTRY.cargo_case(
+                    case_id, gate.CARGO_CASES[case_id], PROFILE_FEATURES.copy()
+                )
+            )
+        else:
+            cases.append(
+                {
+                    "case_id": case_id,
+                    "kind": "mesh-qualify",
+                    "feature_set": PROFILE_FEATURES.copy(),
+                    "scenario_features": [],
+                    "report": "unused.jsonl",
+                    "scenario": case_id,
+                }
+            )
+    return {"schema": 1, "cases": cases}
+
+
 class MeshIntegrationGateTests(unittest.TestCase):
     def test_required_scope_maps_to_release_consumer_coverage(self):
         self.assertEqual(
@@ -225,20 +248,7 @@ class MeshIntegrationGateTests(unittest.TestCase):
     def test_plan_requires_all_known_scopes_and_rejects_duplicate_or_missing_case(self):
         with tempfile.TemporaryDirectory() as temporary:
             plan_file = Path(temporary) / "plan.json"
-            plan = {
-                "schema": 1,
-                "cases": [
-                    {
-                        "case_id": case_id,
-                        "kind": "mesh-qualify",
-                        "feature_set": PROFILE_FEATURES.copy(),
-                        "scenario_features": [],
-                        "report": "unused.jsonl",
-                        "scenario": case_id,
-                    }
-                    for case_id in sorted(gate.CASE_COVERAGE)
-                ],
-            }
+            plan = complete_plan(plan_file)
             validated = gate.validate_plan(plan, plan_file, PROFILE_FEATURES)
             self.assertEqual(len(validated), len(gate.CASE_COVERAGE))
             duplicate = copy.deepcopy(plan)
@@ -278,6 +288,96 @@ class MeshIntegrationGateTests(unittest.TestCase):
         ]
         with self.assertRaisesRegex(gate.GateError, "feature flags do not match"):
             gate.validate_cargo_argv(command, ["redis"], "cache::test", "issue-348-coordination")
+
+    def test_fixed_fault_plan_rejects_substitution_order_feature_source_and_ignored_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plan_file = Path(temporary) / "plan.json"
+            base = complete_plan(plan_file)
+
+            mesh_substitution = copy.deepcopy(base)
+            case = next(
+                item for item in mesh_substitution["cases"]
+                if item["case_id"] == "issue-357-fault"
+            )
+            case.clear()
+            case.update(
+                {
+                    "case_id": "issue-357-fault",
+                    "kind": "mesh-qualify",
+                    "feature_set": PROFILE_FEATURES.copy(),
+                    "scenario_features": [],
+                    "report": "unused.jsonl",
+                    "scenario": "redis-restart",
+                }
+            )
+            with self.assertRaisesRegex(gate.GateError, "fixed Cargo test adapter"):
+                gate.validate_plan(mesh_substitution, plan_file, PROFILE_FEATURES)
+
+            reordered = copy.deepcopy(base)
+            case = next(
+                item for item in reordered["cases"]
+                if item["case_id"] == "issue-360-fault"
+            )
+            case["test_invocations"].reverse()
+            with self.assertRaisesRegex(gate.GateError, "ordered test identity"):
+                gate.validate_plan(reordered, plan_file, PROFILE_FEATURES)
+
+            substitutions = (
+                ("issue-353-fault", 0, "origin_amplification_qualification_reports_redis_controls"),
+                ("issue-357-fault", 0, "peer_process_child_entrypoint"),
+                ("issue-360-fault", 1, "http3_large_reference_peer_disk_qualification"),
+            )
+            for case_id, invocation_index, replacement in substitutions:
+                with self.subTest(case_id=case_id, replacement=replacement):
+                    changed = copy.deepcopy(base)
+                    case = next(
+                        item for item in changed["cases"]
+                        if item["case_id"] == case_id
+                    )
+                    if "test_invocations" in case:
+                        case["test_invocations"][invocation_index]["test_name"] = replacement
+                    else:
+                        case["test_name"] = replacement
+                    with self.assertRaisesRegex(gate.GateError, "ordered test identity"):
+                        gate.validate_plan(changed, plan_file, PROFILE_FEATURES)
+
+            altered_features = copy.deepcopy(base)
+            case = next(
+                item for item in altered_features["cases"]
+                if item["case_id"] == "issue-353-fault"
+            )
+            case["cargo_features"] = ["coordination"]
+            with self.assertRaisesRegex(gate.GateError, "fixed test registry"):
+                gate.validate_plan(altered_features, plan_file, PROFILE_FEATURES)
+
+            wrong_source = copy.deepcopy(base)
+            case = next(
+                item for item in wrong_source["cases"]
+                if item["case_id"] == "issue-353-fault"
+            )
+            argv = case["test_invocations"][0]["argv"]
+            argv[argv.index("--manifest-path") + 1] = "crates/mesh-cache/Cargo.toml"
+            with self.assertRaisesRegex(gate.GateError, "fixed test identity, features, source"):
+                gate.validate_plan(wrong_source, plan_file, PROFILE_FEATURES)
+
+            unapproved_ignored = copy.deepcopy(base)
+            case = next(
+                item for item in unapproved_ignored["cases"]
+                if item["case_id"] == "issue-360-fault"
+            )
+            argv = case["test_invocations"][0]["argv"]
+            argv.insert(argv.index("--exact"), "--ignored")
+            with self.assertRaisesRegex(gate.GateError, "fixed test identity, features, source"):
+                gate.validate_plan(unapproved_ignored, plan_file, PROFILE_FEATURES)
+
+            missing_required_ignored = copy.deepcopy(base)
+            case = next(
+                item for item in missing_required_ignored["cases"]
+                if item["case_id"] == "issue-357-fault"
+            )
+            case["argv"].remove("--ignored")
+            with self.assertRaisesRegex(gate.GateError, "fixed test identity, features, source"):
+                gate.validate_plan(missing_required_ignored, plan_file, PROFILE_FEATURES)
 
     def test_cargo_adapter_runs_and_parses_one_exact_passing_test(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -382,6 +482,121 @@ class MeshIntegrationGateTests(unittest.TestCase):
                 record = gate.cargo_test_record(case, Path(temporary), CANDIDATE, PREVIOUS, PROFILE_FEATURES)
             self.assertEqual(record["status"], "failed")
             self.assertTrue(record["source_record"]["timed_out"])
+
+    def test_ordered_cargo_pairs_run_every_exact_test_and_preserve_raw_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            executable = root / "cargo"
+            run_log = root / "runs.txt"
+            executable.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, sys\n"
+                "args = sys.argv[1:]\n"
+                "name = args[args.index('--exact') + 1]\n"
+                "with open(os.environ['RUN_LOG'], 'a', encoding='utf-8') as output:\n"
+                "    output.write(name + '\\n')\n"
+                "print(f'test {name} ... ok')\n"
+                "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s')\n",
+                encoding="utf-8",
+            )
+            executable.chmod(0o755)
+
+            for case_id, expected_names in (
+                (
+                    "issue-353-fault",
+                    [
+                        "origin_amplification_qualification_reports_memory_controls",
+                        "origin_amplification_qualification_reports_redis_controls",
+                    ],
+                ),
+                (
+                    "issue-360-fault",
+                    [
+                        "http2_cache_transfer_cancellation_qualification",
+                        "http3_cache_transfer_cancellation_qualification",
+                    ],
+                ),
+            ):
+                case = gate.PLAN_REGISTRY.cargo_case(
+                    case_id, gate.CARGO_CASES[case_id], PROFILE_FEATURES.copy()
+                )
+                with (
+                    patch.object(gate.shutil, "which", return_value=str(executable)),
+                    patch.dict(gate.os.environ, {"RUN_LOG": str(run_log)}),
+                ):
+                    record = gate.cargo_test_record(
+                        case, root, CANDIDATE, PREVIOUS, PROFILE_FEATURES
+                    )
+                self.assertEqual(record["status"], "passed")
+                self.assertEqual(record["source_record"]["test_names"], expected_names)
+                self.assertEqual(
+                    [item["test_name"] for item in record["source_record"]["test_invocations"]],
+                    expected_names,
+                )
+                for item in record["source_record"]["test_invocations"]:
+                    expected_raw = (
+                        f"test {item['test_name']} ... ok\n"
+                        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                        "0 filtered out; finished in 0.01s\n"
+                    ).encode()
+                    self.assertEqual(
+                        gate.base64.b64decode(item["stdout_base64"]), expected_raw
+                    )
+                self.assertEqual(
+                    run_log.read_text(encoding="utf-8").splitlines(), expected_names
+                )
+                run_log.unlink()
+
+            redis_case = gate.PLAN_REGISTRY.cargo_case(
+                "issue-353-fault",
+                gate.CARGO_CASES["issue-353-fault"],
+                PROFILE_FEATURES.copy(),
+            )
+            self.assertNotIn("--ignored", redis_case["test_invocations"][0]["argv"])
+            self.assertIn("--ignored", redis_case["test_invocations"][1]["argv"])
+
+    def test_cargo_adapter_rejects_missing_extra_failed_and_still_ignored_output(self):
+        modes = {
+            "missing": (
+                "print('test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s')\n"
+            ),
+            "extra": (
+                "print('test expected::case ... ok')\n"
+                "print('test extra::case ... ok')\n"
+                "print('test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s')\n"
+            ),
+            "failed": (
+                "print('test expected::case ... FAILED')\n"
+                "print('test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s')\n"
+            ),
+            "still-ignored": (
+                "print('test expected::case ... ignored')\n"
+                "print('test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s')\n"
+            ),
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            executable = root / "cargo"
+            case = {
+                "case_id": "issue-348-coordination",
+                "argv": ["cargo", "test", "--locked", "--no-default-features", "--", "--exact", "expected::case"],
+                "test_name": "expected::case",
+                "cargo_features": [],
+                "timeout_ms": 10000,
+            }
+            for mode, output_code in modes.items():
+                with self.subTest(mode=mode):
+                    executable.write_text(
+                        "#!/usr/bin/env python3\n" + output_code, encoding="utf-8"
+                    )
+                    executable.chmod(0o755)
+                    with patch.object(
+                        gate.shutil, "which", return_value=str(executable)
+                    ):
+                        record = gate.cargo_test_record(
+                            case, root, CANDIDATE, PREVIOUS, PROFILE_FEATURES
+                        )
+                    self.assertEqual(record["status"], "failed")
 
     def test_mesh_report_duplicate_scenario_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -545,43 +760,54 @@ class MeshIntegrationGateTests(unittest.TestCase):
 
             evidence = root / "inputs"
             evidence.mkdir()
-            qualification_path = evidence / "qualification.jsonl"
-            qualification_path.write_text(
-                "\n".join(
-                    json.dumps(qualification_record(case_id, revision=candidate, features=[]))
-                    for case_id in sorted(gate.CASE_COVERAGE)
-                ) + "\n",
-                encoding="utf-8",
-            )
-            plan = {
-                "schema": 1,
-                "cases": [
-                    {
-                        "case_id": case_id,
-                        "kind": "mesh-qualify",
-                        "feature_set": PROFILE_FEATURES.copy(),
-                        "scenario_features": [],
-                        "report": qualification_path.name,
-                        "scenario": case_id,
-                    }
-                    for case_id in sorted(gate.CASE_COVERAGE)
-                ],
-            }
             plan_path = evidence / "plan.json"
+            plan = complete_plan(plan_path)
+            for case in plan["cases"]:
+                if case["kind"] != "mesh-qualify":
+                    continue
+                spec = gate.PLAN_REGISTRY.SCENARIO_CASES.get(case["case_id"], {})
+                scenario = spec.get("scenario", case["case_id"])
+                scenario_features = spec.get("scenario_features", [])
+                qualification_path = evidence / f"{case['case_id']}.jsonl"
+                row = qualification_record(
+                    scenario,
+                    revision=candidate,
+                    features=scenario_features,
+                )
+                row["evidence"]["case_id"] = case["case_id"]
+                case["scenario"] = scenario
+                case["scenario_features"] = scenario_features
+                case["report"] = qualification_path.name
+                qualification_path.write_text(
+                    json.dumps(row) + "\n",
+                    encoding="utf-8",
+                )
             plan_path.write_text(json.dumps(plan), encoding="utf-8")
             compatibility_path = evidence / "compat.jsonl"
             compatibility_path.write_text(json.dumps(compatibility_report(candidate, previous)) + "\n", encoding="utf-8")
             output_dir = root / "output"
+            fake_cargo = root / "fake-cargo"
+            fake_cargo.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "name = args[args.index('--exact') + 1]\n"
+                "print(f'test {name} ... ok')\n"
+                "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s')\n",
+                encoding="utf-8",
+            )
+            fake_cargo.chmod(0o755)
 
-            result = gate.main([
-                "--repository", str(repository),
-                "--candidate", candidate,
-                "--previous-commit", previous,
-                "--feature", PROFILE_FEATURES[0],
-                "--plan", str(plan_path),
-                "--compat-report", str(compatibility_path),
-                "--output-dir", str(output_dir),
-            ])
+            with patch.object(gate.shutil, "which", return_value=str(fake_cargo)):
+                result = gate.main([
+                    "--repository", str(repository),
+                    "--candidate", candidate,
+                    "--previous-commit", previous,
+                    "--feature", PROFILE_FEATURES[0],
+                    "--plan", str(plan_path),
+                    "--compat-report", str(compatibility_path),
+                    "--output-dir", str(output_dir),
+                ])
             self.assertEqual(result, 0)
             self.assertEqual(json.loads((output_dir / "integration.json").read_text())["status"], "passed")
             consumer_spec = importlib.util.spec_from_file_location(
