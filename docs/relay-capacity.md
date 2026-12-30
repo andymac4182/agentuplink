@@ -558,3 +558,27 @@ For each completed call the relay used 850 µs of CPU, the exit workers
 527 µs and Redis 223 µs. The relay actor was busy for 40% of the sample.
 These totals include background work and the cost of running both sides
 on the runner. They describe this saturated workload only.
+
+### Measure several independent relays on one host
+
+For deployments partitioned by client population, add `--host-relays 4`
+to the private, embedded, WebSocket command above. The default is one.
+`--ws`, `--rate`, `--callers`, `--prime-rps` and the offered and required
+request rates apply to the host. Split exits and callers evenly between
+1 to 32 processes. Each relay has its own TLS Redis, credentials,
+listeners and worker processes. Set `--relay-workers` per relay and
+`--exit-workers` per exit process. All run on the same machine.
+
+One caller process connects to all relays before starting a single
+monotonic clock. Successive offers alternate between relays and cycle
+through each relay's destinations. The caller rejects duplicate device
+IDs across catalogs. It bins verified replies by their completion times
+on that clock. Each relay must hold its assigned population throughout
+the same measurement, even if the host total stays constant. The
+`relay_samples.by_relay` and `by_relay` arrays preserve individual
+session, queue, Redis and process measurements. Host CPU comes from
+one interval. Per-exit costs include all relay processes.
+
+This mode measures independently addressed populations. Routing between
+relays, shared authorization stores, failover and front-end load balancing
+need separate tests. Report the relay count alongside any host result.

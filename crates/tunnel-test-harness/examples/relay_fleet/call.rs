@@ -69,10 +69,31 @@ struct Load {
     expected: Bytes,
     rate: f64,
     total: u64,
-    next: AtomicU64,
+    schedule: Schedule,
     started: Instant,
     http1: Arc<rustls::ClientConfig>,
     http2: Arc<rustls::ClientConfig>,
+}
+
+/// One host-wide sequence of due times and receipts, striped over relays.
+/// A slow relay cannot donate its offers to a faster one.
+struct Schedule {
+    next: AtomicU64,
+    stride: u64,
+}
+
+impl Schedule {
+    fn new(relay: u32, relays: u32) -> Self {
+        Self {
+            next: AtomicU64::new(relay.into()),
+            stride: relays.into(),
+        }
+    }
+
+    fn offer(&self, total: u64, targets: usize) -> Option<(u64, usize)> {
+        let index = self.next.fetch_add(self.stride, Ordering::Relaxed);
+        (index < total).then(|| (index, (index / self.stride % targets as u64) as usize))
+    }
 }
 
 #[derive(Default)]
@@ -245,17 +266,12 @@ async fn connect_http2(
 
 async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
     let mut results = Results::default();
-    loop {
-        let index = load.next.fetch_add(1, Ordering::Relaxed);
-        if index >= load.total {
-            return results;
-        }
+    while let Some((index, slot)) = load.schedule.offer(load.total, load.targets.len()) {
         #[expect(clippy::cast_precision_loss, reason = "far fewer than 2^52 requests")]
         let due = load.started + Duration::from_secs_f64(index as f64 / load.rate);
         if Instant::now() < due {
             tokio::time::sleep_until(due).await;
         }
-        let slot = (index % load.targets.len() as u64) as usize;
         let target = &load.targets[slot];
         let asked = tokio::time::timeout(TIMEOUT, caller.ask(&load, target, index + 1)).await;
         results.record(
@@ -289,6 +305,7 @@ async fn caller(load: Arc<Load>, mut caller: Caller) -> Results {
             (caller.public, caller.own) = (None, None);
         }
     }
+    results
 }
 
 /// A caller only needs the destination. Read old fixtures without a
@@ -331,9 +348,15 @@ fn targets(arguments: &Arguments) -> Result<Vec<Target>, Failure> {
             break;
         }
     }
-    // A slot is only proof of client coverage if no device appears twice.
-    let mut unique = HashSet::with_capacity(all.len());
-    for target in &all {
+    distinct(&all)?;
+    Ok(all)
+}
+
+// A slot is only proof of coverage if no device appears twice, including
+// across the independent catalogs in a multi-relay run.
+fn distinct<'a>(targets: impl IntoIterator<Item = &'a Target>) -> Result<(), Failure> {
+    let mut unique = HashSet::new();
+    for target in targets {
         let name = match target {
             Target::Own(device, _) => device,
             Target::Public(host) => host,
@@ -342,7 +365,26 @@ fn targets(arguments: &Arguments) -> Result<Vec<Target>, Failure> {
             return Err("duplicate destination in fleet".into());
         }
     }
-    Ok(all)
+    Ok(())
+}
+
+fn relay_arguments(arguments: &Arguments, relay: u32, relays: u32) -> Result<Arguments, Failure> {
+    let mut each = Arguments {
+        directory: arguments.directory.clone(),
+        values: arguments.values.clone(),
+    };
+    if relays > 1 {
+        each.directory.push(format!("relay-{relay}"));
+        for kind in Kind::ALL {
+            let count = arguments.get(kind.name(), 0_u32)?;
+            if !count.is_multiple_of(relays) {
+                return Err("each exit population must divide evenly over relays".into());
+            }
+            each.values
+                .insert(kind.name().into(), (count / relays).to_string());
+        }
+    }
+    Ok(each)
 }
 
 pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
@@ -357,51 +399,77 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     if !(8..=origin::LARGEST).contains(&down) {
         return Err("down must be between 8 bytes and 16 MiB".into());
     }
-    let ca = std::fs::read(arguments.directory.join("public-ca.pem"))?;
-    let tls = |protocol: &[u8]| {
-        tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(&ca, &[protocol])
-            .map_err(|error| error.to_string())
-    };
     let trim = arguments.get("trim-seconds", 0_u32)?;
     if trim > (seconds - 1) / 2 {
         return Err("no measured seconds after trimming".into());
     }
-    let targets = targets(arguments)?;
-    let fleet = arguments.fleet()?;
-    let mut authorization = header::HeaderValue::from_str(&format!("Bearer {}", fleet.token))?;
-    authorization.set_sensitive(true);
-    let load = Arc::new(Load {
-        fleet,
-        authorization,
-        verified: (0..targets.len()).map(|_| AtomicBool::new(false)).collect(),
-        measured: u64::from(trim)..u64::from(seconds - trim),
-        targets,
-        up: origin::payload(up),
-        down,
-        expected: origin::payload(down - 8),
-        rate: rate.into(),
-        total: u64::from(rate) * u64::from(seconds),
-        next: AtomicU64::new(0),
-        started: Instant::now() + Duration::from_secs(1),
-        http1: tls(b"http/1.1")?,
-        http2: tls(b"h2")?,
-    });
-    if load.targets.is_empty() {
-        return Err("no exits to call".into());
+    let relays = arguments.get("host-relays", 1_u32)?;
+    if !(1..=32).contains(&relays) || !callers.is_multiple_of(relays as usize) {
+        return Err("need 1 to 32 relays and equal caller counts".into());
     }
-    let mut running = Vec::with_capacity(callers);
-    let mut shared = None;
-    let owns = load.targets.iter().any(|it| matches!(it, Target::Own(..)));
-    for index in 0..callers {
-        if owns && index % PER_CONNECTION == 0 {
-            shared = Some(connect_http2(&load, index / PER_CONNECTION).await?);
-        }
-        let one = Caller {
-            index,
-            public: None,
-            own: shared.clone(),
+    let total = u64::from(rate) * u64::from(seconds);
+    let mut prepared = Vec::new();
+    for relay in 0..relays {
+        let each = relay_arguments(arguments, relay, relays)?;
+        let arguments = &each;
+        let ca = std::fs::read(arguments.directory.join("public-ca.pem"))?;
+        let tls = |protocol: &[u8]| {
+            tunnel_identity::load_server_auth_client_config_from_pem_with_alpn(&ca, &[protocol])
+                .map_err(|error| error.to_string())
         };
-        running.push(tokio::spawn(caller(load.clone(), one)));
+        let targets = targets(arguments)?;
+        let fleet = arguments.fleet()?;
+        let mut authorization = header::HeaderValue::from_str(&format!("Bearer {}", fleet.token))?;
+        authorization.set_sensitive(true);
+        let load = Load {
+            fleet,
+            authorization,
+            verified: (0..targets.len()).map(|_| AtomicBool::new(false)).collect(),
+            measured: u64::from(trim)..u64::from(seconds - trim),
+            targets,
+            up: origin::payload(up),
+            down,
+            expected: origin::payload(down - 8),
+            rate: rate.into(),
+            total,
+            schedule: Schedule::new(relay, relays),
+            started: Instant::now(),
+            http1: tls(b"http/1.1")?,
+            http2: tls(b"h2")?,
+        };
+        if load.targets.is_empty() {
+            return Err("no exits to call".into());
+        }
+        let mut connections = Vec::new();
+        let mut shared = None;
+        let owns = load.targets.iter().any(|it| matches!(it, Target::Own(..)));
+        for index in 0..(callers / relays as usize) {
+            if owns && index % PER_CONNECTION == 0 {
+                shared = Some(connect_http2(&load, index / PER_CONNECTION).await?);
+            }
+            let one = Caller {
+                index,
+                public: None,
+                own: shared.clone(),
+            };
+            connections.push(one);
+        }
+        prepared.push((load, connections));
+    }
+    if relays > 1 {
+        distinct(prepared.iter().flat_map(|(load, _)| &load.targets))?;
+    }
+    // Prepare and connect every caller before fixing one common clock.
+    let started = Instant::now() + Duration::from_secs(1);
+    let mut running = Vec::with_capacity(callers);
+    let mut loads = Vec::new();
+    for (mut load, connections) in prepared {
+        load.started = started;
+        let load = Arc::new(load);
+        for one in connections {
+            running.push(tokio::spawn(caller(load.clone(), one)));
+        }
+        loads.push(load);
     }
     let mut results = Results::default();
     for one in running {
@@ -432,13 +500,15 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
     println!(
         "{}",
         json!({
-            "targets": load.targets.len(),
-            "verified_targets": load.verified.iter().filter(|seen| seen.load(Ordering::Relaxed)).count(),
+            "host_relays": relays,
+            "targets": loads.iter().map(|load| load.targets.len()).sum::<usize>(),
+            "verified_targets": loads.iter().flat_map(|load| &load.verified)
+                .filter(|seen| seen.load(Ordering::Relaxed)).count(),
             "trim_seconds": trim,
             "rate": rate,
             "up": up,
-            "down": load.down,
-            "asked": load.total,
+            "down": down,
+            "asked": total,
             "answered": results.micros.len(),
             "failures": results.failures,
             "seconds": results.elapsed.as_secs_f64(),
@@ -455,6 +525,39 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relay_schedules_partition_one_clock_and_cycle_every_destination() {
+        let mut global = Vec::new();
+        for relay in 0..4 {
+            let schedule = Schedule::new(relay, 4);
+            let mut local = Vec::new();
+            while let Some((index, slot)) = schedule.offer(23, 3) {
+                assert_eq!(index % 4, u64::from(relay));
+                global.push(index);
+                local.push(slot);
+            }
+            assert_eq!(&local[..5], &[0, 1, 2, 0, 1]);
+        }
+        global.sort_unstable();
+        assert_eq!(global, (0..23).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn relay_directories_split_evenly_and_share_no_device() -> Result<(), Failure> {
+        let args = Arguments {
+            directory: "host".into(),
+            values: [("ws".to_owned(), "20000".to_owned())].into(),
+        };
+        let each = relay_arguments(&args, 3, 4)?;
+        assert_eq!(each.directory, args.directory.join("relay-3"));
+        assert_eq!(each.get("ws", 0_u32)?, 5000);
+        assert!(relay_arguments(&args, 0, 3).is_err());
+        let first = [Target::Own("same".into(), "one".into())];
+        let second = [Target::Own("same".into(), "two".into())];
+        assert!(distinct(first.iter().chain(&second)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn caller_checks_distinct_devices_and_never_needs_their_credentials() -> Result<(), Failure> {

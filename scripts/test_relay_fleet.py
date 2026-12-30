@@ -77,6 +77,46 @@ class Capacity(unittest.TestCase):
             with self.subTest(changes=changes), patch.dict(self.metrics, changes):
                 self.assertFalse(self.check_capacity()["passed"])
 
+    def test_every_relay_must_hold_its_own_population(self):
+        self.options.host_relays = 2
+        first = dict(self.metrics, min_sessions=10000, max_sessions=10000,
+                     min_sockets=10000, max_sockets=20000)
+        second = dict(first, max_gap_seconds=0.8)
+        self.result["host_relays"] = 2
+        self.assertFalse(self.check_capacity()["passed"])  # only aggregate metrics
+        self.result["relay_samples"] = script["host_summary"]([first, second], 10000)
+        self.assertTrue(self.check_capacity()["passed"])
+        with patch.dict(self.result, host_relays=1):
+            self.assertFalse(self.check_capacity()["passed"])
+        second.update(max_gap_seconds=1.1)
+        self.result["relay_samples"] = script["host_summary"]([first, second], 10000)
+        self.assertFalse(self.check_capacity()["passed"])
+        first.update(min_sessions=9999, max_sessions=9999)
+        second.update(min_sessions=10001, max_sessions=10001, max_gap_seconds=0.5)
+        summary = script["host_summary"]([first, second], 10000)
+        self.assertEqual(summary["min_sessions"], 20000)
+        self.assertEqual(summary["max_sessions"], 20000)
+        self.result["relay_samples"] = summary
+        self.assertFalse(self.check_capacity()["passed"])
+        with self.assertRaises(ValueError):
+            script["host_summary"]([], 10000)
+
+    def test_host_cpu_covers_one_interval_and_incomplete_totals_are_unknown(self):
+        row = dict(sample_seconds=10, relay_mib=80, relay_footprint_mib=None, exits_footprint_mib=None,
+                   relay_files=31, redis_mib=10, exits_mib=20, redis_script_us=888,
+                   relay_cores=3, redis_cores=0.25, exits_cores=1, computer_cores=16)
+        other = dict(row, sample_seconds=8, relay_cores=2, redis_script_us=None)
+        result = script["host_usage"]([row, other], 12, dict(computer_cores=16, stolen_cores=None))
+        self.assertEqual(result["computer_cores"], 16)
+        self.assertEqual(result["relay_files"], 62)
+        self.assertEqual(result["relay_mib"], 160)
+        self.assertEqual(result["relay_cores"], round((30 + 16) / 12, 6))
+        self.assertEqual(result["redis_cores"], 0.375)
+        self.assertEqual(result["exits_cores"], 1.5)
+        self.assertIsNone(result["redis_script_us"])
+        self.assertIsNone(result["relay_footprint_mib"])
+        self.assertEqual(result["by_relay"], [row, other])
+
     def test_priming_requires_a_complete_verified_sweep_including_drain(self):
         with tempfile.TemporaryDirectory() as directory:
             self.options.prime_rps = 800
@@ -234,6 +274,36 @@ class Runner(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name)
+
+    def test_host_relays_partition_fixtures_workers_and_ports(self):
+        args = ("--ws", "20000", "--target-rps", "10000", "--private", "--embedded",
+                "--calls", "12000x256/256", "--rate", "403", "--host-relays", "4", "--callers", "256", "--loopback-ports")
+        for more in (("--host-relays", "0"), ("--host-relays", "33"), ("--ws", "19999"),
+                     ("--callers", "255"), ("--rate", "3"), ("--steps", "0.5,1"),
+                     ("--faults", "relay-pause:5"), ("--hostile", "ignore"), ("--redis-ms", "3")):
+            with self.subTest(more=more), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(*args, *more)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            options("--host-relays", "4", "--ws", "20000", "--calls", "12000x256/256", "--target-rps", "10000")
+        host = script["RelayHost"](options(*args), self.path)
+        self.assertEqual(sum(f.options.rate for f in host.fleets), 403)
+        self.assertEqual([f.options.ws for f in host.fleets], [5000] * 4)
+        self.assertEqual([f.port_offset for f in host.fleets], [0, 5000, 10000, 15000])
+        self.assertEqual([f.directory.name for f in host.fleets], [f"relay-{i}" for i in range(4)])
+        self.assertEqual(len({f.logs for f in host.fleets}), 4)
+        self.assertEqual(host.program("call")[-2:], ["--host-relays", 4])
+        for fleet in host.fleets:
+            fleet.relay = Mock()
+            fleet.relay.poll.return_value = None
+            fleet.grow = Mock(return_value=True)
+            fleet.stop = Mock()
+        host.fleets[-1].grow.return_value = False
+        with patch.object(host, "report"):
+            self.assertFalse(host.grow(dict(ws=20000), dict(ws=0)))
+        host.stop()
+        for fleet in host.fleets:
+            fleet.grow.assert_called_once_with(dict(ws=5000), dict(ws=0))
+            fleet.stop.assert_called_once_with()
 
     def test_reject_incompatible_options(self):
         for args in (("--relay-workers", "0"), ("--exit-workers", "-1"), ("--private", "--t3", "1"), ("--embedded",), ("--loopback-ports", "--ws", "1"),
