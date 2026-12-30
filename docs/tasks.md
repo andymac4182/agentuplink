@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T10:10:13+10:00
+Last updated: 2026-12-30T10:26:45+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2115,6 +2115,9 @@ cargo test --workspace --locked
 | PERF-HOST-10 | [ ] Avoid unnecessary HTTP SDK actor round trips. | in progress | Codex | Register the first reader when the actor accepts an exchange. Preserve read credits, watcher delivery, errors, resets and actor retirement. Test real exchanges and cancellation. | — |
 | PERF-HOST-11 | [ ] Reduce relay ACK work and allocation on the uncontended path. | in progress | Codex | Keep ordered handling of owed credit, resets and queue limits. Verify writer barriers, flushes, cancellation and rotation. | — |
 | PERF-HOST-12 | [ ] Separate Redis execution time from network and scheduling costs. | in progress | Codex | Record EVAL and EVALSHA elapsed microseconds without double-counting nested Redis commands. Check malformed or reset counters. | — |
+| PERF-HOST-13 | [ ] Release the busy data socket future on the first check after a short burst. | in progress | Codex | Keep the existing 500 ms minimum idle time, protect continuous writes, draining, rotation and Ping handling. Verify with paused time and live socket tests. | — |
+| PERF-HOST-14 | [ ] Share each immutable SDK carrier identity across its queued events. | in progress | Codex | Remove the connection ID allocation on every frame. Preserve comparisons by generation and ID, rotation and stale event rejection. Measure event size and check recovery tests. | — |
+| PERF-HOST-15 | [ ] Measure multiple independent relay processes on one physical host. | in progress | Codex | Use one request clock and disjoint client sets. Require coverage in the same full seconds, with per-process readiness, Redis and CPU evidence. Keep single-relay results separate. | — |
 
 ### Idle connections on the relay
 
@@ -6638,3 +6641,7 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T10:10:13+10:00 | PERF-HOST-01 | hosted relay baseline | At `5fa05858`, the [four-core relay run](https://github.com/andymac4182/agentuplink/actions/runs/52636669421/job/162888029077) kept all 20,000 SDK exits and eventually answered all 840,000 calls. The middle minute fell to 1,884/s with 2,397/s on average. The [process costs and backlog](relay-capacity.md#first-measured-relay-run) require further work. |
 | 2026-12-30T10:10:13+10:00 | PERF-HOST-07 | batch proof input | The catalog audit rejected the new source digest. Reviewed the owned adapter against the previous pin and compared all 9,249 extracted bytes, identical. Updated the full source pin while keeping the historical checks. The local audit checked 60 synthetic reports, 15 harnesses, 43 coverage sites and 20 mutations. Hosted proof execution and real Redis acceptance are pending. |
 | 2026-12-30T10:10:13+10:00 | PERF-HOST-05 | lint | The macOS Rust job reported unnecessary parentheses on the combined final-write pattern. Removed the parentheses and checked the file with Rust 1.100.1 rustfmt. Workspace Clippy still required. |
+| 2026-12-30T10:15:06+10:00 | PERF-HOST-13 | new scope | Release the busy data socket future on the first check after a short burst. Keep the existing 500 ms minimum idle time, protect continuous writes, draining, rotation and Ping handling. Verify with paused time and live socket tests. |
+| 2026-12-30T10:19:55+10:00 | PERF-HOST-14 | new scope | Share each immutable SDK carrier identity across its queued events. Remove the connection ID allocation on every frame. Preserve comparisons by generation and ID, rotation and stale event rejection. Measure event size and check recovery tests. |
+| 2026-12-30T10:26:45+10:00 | PERF-HOST-12 | telemetry smoke | A local disposable TLS Redis trial with 64 WebSocket exits accounted for 1,400/1,400 verified POSTs. INFO reported 391,944 µs in the two script counters during the sample, including maintenance and drain. The scripts passed on Python 3.9, 3.11 and 3.14. This is an instrumentation check only. |
+| 2026-12-30T10:26:45+10:00 | PERF-HOST-15 | new scope | Measure multiple independent relay processes on one physical host. Use one request clock and disjoint client sets. Require coverage in the same full seconds, with per-process readiness, Redis and CPU evidence. Keep single-relay results separate. |

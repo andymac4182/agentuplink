@@ -25,6 +25,8 @@ On Linux, to count what Redis saves, and to give the disk a speed:
 
 Each step prints one line of JSON. docs/relay-capacity.md says what they mean.
 On macOS relay_peak_mib, relay_waited and stolen_cores are unavailable (null).
+redis_script_us covers all EVAL and EVALSHA work during the sample, including
+maintenance. Unavailable or reset counters have null rates.
 """
 
 import argparse
@@ -232,6 +234,82 @@ def check_transport_changes(log, requested):
     return len(confirmed)
 
 
+def redis_info(info, saves=0):
+    """Keep the two script counters separate so one reset cannot hide behind the other."""
+    def number(value):
+        if value and len(value) <= 20 and value.isascii() and value.isdecimal():
+            return int(value)
+        return None
+
+    values, ran, elapsed = {}, {}, {}
+    stats = False
+    for line in info.splitlines():
+        if line == "# Commandstats":
+            stats = True
+        name, _, value = line.partition(":")
+        if not name.startswith("cmdstat_"):
+            values[name] = value
+            continue
+        stats = True
+        command = name[8:]
+        fields = {}
+        for field in value.split(","):
+            key, _, data = field.partition("=")
+            fields[key] = number(data) if key not in fields else None
+        ran[command] = fields.get("calls") if command not in ran else None
+        if command in ("eval", "evalsha"):
+            elapsed[command] = fields.get("usec") if command not in elapsed else None
+
+    return dict(run_id=values.get("run_id"), saves=saves, commands=number(values.get("total_commands_processed")),
+                bytes_in=number(values.get("total_net_input_bytes")),
+                bytes_out=number(values.get("total_net_output_bytes")),
+                used=number(values.get("used_memory")), ran=ran if stats else None, elapsed=elapsed,
+                aof=number(values.get("aof_current_size")), rewrites=values.get("aof_rewrites"),
+                rewriting=values.get("aof_rewrite_in_progress") == "1", base=values.get("aof_base_size"))
+
+
+def redis_rates(before, after, seconds):
+    """Missing INFO or a restarted Redis cannot give a reliable delta."""
+    def rate(name, divisor=1):
+        first, last = before[name], after[name]
+        if first is None or last is None or last < first or before["run_id"] != after["run_id"]:
+            return None
+        return round((last - first) / divisor / seconds)
+
+    # An AOF rewrite can shrink the file, or finish between samples while
+    # subsequent writes make the file larger than it was at the start.
+    rewritten = (before["rewriting"] or after["rewriting"] or before["rewrites"] != after["rewrites"]
+                 or before["base"] != after["base"])
+    result = dict(redis_mib=None if after["used"] is None else round(after["used"] / 2**20),
+                  redis_commands_per_second=rate("commands"), redis_kib_in_per_second=rate("bytes_in", 1024),
+                  redis_kib_out_per_second=rate("bytes_out", 1024), redis_saves_per_second=rate("saves"),
+                  redis_aof_kib_per_second=None if rewritten else rate("aof", 1024),
+                  redis_ran_per_second=None, redis_scripts_per_second=None, redis_script_us=None,
+                  redis_script_us_per_second=None, redis_us_per_script=None)
+    if result["redis_commands_per_second"] is None or before["ran"] is None or after["ran"] is None:
+        return result
+    counts = {}
+    for name in sorted(before["ran"].keys() | after["ran"].keys()):
+        first, last = before["ran"].get(name, 0), after["ran"].get(name)
+        if first is None or last is None or last < first:
+            return result
+        counts[name] = last - first
+    result["redis_ran_per_second"] = {name: each for name, count in counts.items() if (each := round(count / seconds))}
+    # EVAL and EVALSHA already include time spent executing nested commands.
+    calls = counts.get("eval", 0) + counts.get("evalsha", 0)
+    result["redis_scripts_per_second"] = round(calls / seconds)
+    micros = 0
+    for name in ("eval", "evalsha"):
+        first, last = before["elapsed"].get(name, 0), after["elapsed"].get(name, 0)
+        count = counts.get(name, 0)
+        if first is None or last is None or last < first or (not count and last != first):
+            return result
+        micros += last - first
+    result.update(redis_script_us=micros, redis_script_us_per_second=round(micros / seconds, 3),
+                  redis_us_per_script=round(micros / calls, 3) if calls else None)
+    return result
+
+
 def relay_metrics(port):
     """The independent relay view, always through a private loopback listener."""
     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=3)) as httpd:
@@ -409,6 +487,8 @@ class Fleet:
                 for process in ("relay", "exits", "redis"):
                     micros = values[f"{process}_cores"] * values["sample_seconds"] * 1e6
                     values[f"{process}_cpu_us_per_answer"] = round(micros / values["answered"], 3)
+                if values.get("redis_script_us") is not None:
+                    values["redis_script_us_per_answer"] = round(values["redis_script_us"] / values["answered"], 3)
         line = json.dumps({"step": step, **values})
         print(line, flush=True)
         if self.options.out:
@@ -481,28 +561,16 @@ class Fleet:
                 stream = sock.makefile("rb")
                 head = stream.readline().strip()
                 if head[:1] == b"$":
-                    return stream.read(int(head[1:])).decode()
+                    # A partial INFO reply could look like an idle command.
+                    size = int(head[1:])
+                    payload = stream.read(size) if size > 0 else b""
+                    return payload.decode() if len(payload) == size else ""
                 return head[1:].decode()
         except OSError:
             return ""
 
     def redis_counters(self):
-        info = self.redis_command("INFO", "everything")
-        values = dict(line.split(":", 1) for line in info.splitlines() if ":" in line and line[0] != "#")
-        # Redis counts what a script runs beside the script itself.
-        ran = {name[8:]: int(value.split("calls=")[1].split(",")[0])
-               for name, value in values.items() if name.startswith("cmdstat_")}
-        return {
-            "commands": int(values["total_commands_processed"]),
-            "scripts": sum(ran.get(name, 0) for name in ("eval", "evalsha")),
-            "kib_in": int(values["total_net_input_bytes"]) / 1024,
-            "kib_out": int(values["total_net_output_bytes"]) / 1024,
-            # Everything since the start: Redis does not rewrite the file here.
-            "aof_kib": int(values.get("aof_current_size", 0)) / 1024,
-            "saves": self.saves(),
-            "mib": int(values["used_memory"]) / 2**20,
-            "ran": ran,
-        }
+        return redis_info(self.redis_command("INFO", "everything"), self.saves())
 
     def saves(self):
         """How often Redis waited for the disk, if a library counts it (--saves)."""
@@ -662,13 +730,7 @@ class Fleet:
             "stolen_cores": optional_rate("computer", 1),
             "relay_files": after["relay"]["files"],
             "redis_cores": rate("redis"),
-            "redis_mib": round(after["counters"]["mib"]),
-            **{f"redis_{name}_per_second": round(
-                (after["counters"][name] - before["counters"][name]) / seconds)
-               for name in ("commands", "scripts", "kib_in", "kib_out", "aof_kib", "saves")},
-            "redis_ran_per_second": {
-                name: each for name, count in sorted(after["counters"]["ran"].items())
-                if (each := round((count - before["counters"]["ran"].get(name, 0)) / seconds))},
+            **redis_rates(before["counters"], after["counters"], seconds),
             "exits_cores": rate("exits"),
             "exits_mib": round(after["exits"]["mib"]),
         }
