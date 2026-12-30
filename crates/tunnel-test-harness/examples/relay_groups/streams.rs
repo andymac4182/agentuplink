@@ -274,7 +274,7 @@ impl Front {
 /// Send one authenticated request through an explicitly selected relay and
 /// require the synthetic origin to echo the exact path.  The caller chooses a
 /// relay different from the exit's recorded owner to exercise peer routing.
-pub async fn probe_admitted(front: &Front, ingress: usize, exit: usize) -> Result<(), String> {
+pub async fn probe_admitted(front: &Front, ingress: usize, exit: usize) -> Result<String, String> {
     let path = format!("/mixed-relay-acceptance/{}", uuid::Uuid::new_v4().simple());
     let mut sender = front.connect_at(ingress, exit).await?;
     let request = front
@@ -300,7 +300,7 @@ pub async fn probe_admitted(front: &Front, ingress: usize, exit: usize) -> Resul
     if body.as_ref() != path.as_bytes() {
         return Err("admitted request did not return the synthetic echo".to_owned());
     }
-    Ok(())
+    Ok(path)
 }
 
 /// Use a valid tenant identity without a grant and require the catalog-backed
@@ -310,7 +310,7 @@ pub async fn probe_denied(
     ingress: usize,
     exit: usize,
     token: &str,
-) -> Result<u16, String> {
+) -> Result<(String, u16), String> {
     let path = format!("/mixed-relay-denied/{}", uuid::Uuid::new_v4().simple());
     let mut sender = front.connect_at(ingress, exit).await?;
     let request = front
@@ -328,7 +328,7 @@ pub async fn probe_denied(
         ));
     }
     let _ = answer.into_body().collect().await;
-    Ok(status)
+    Ok((path, status))
 }
 
 /// One thing done, or a WebSocket that opened, failed to or was cut.

@@ -6,7 +6,9 @@ candidate source commits, plus the already-built `relay_groups` harness and
 `tunnel-authority` helper. This script never builds, starts Docker, or contacts
 an external service. The harness creates one disposable loopback Redis and a
 three-relay mTLS cluster, then checks default/off, maintenance and
-authorization Redis lanes over an admitted and a catalog-denied operation.
+authorization Redis lanes in both directions, then restores the prior binary.
+The relay SHA-256 values must come from the named locked builds. Local
+ancestry and binary identity checks cannot establish build provenance.
 
 Example (replace the binary paths and SHA-256 values with the local artifacts):
 
@@ -17,7 +19,7 @@ Example (replace the binary paths and SHA-256 values with the local artifacts):
     --prior-commit 1b1c6975bbc033f16440bd6552bf8f170c7e2607 \\
     --prior-sha256 <64-hex-sha256> \\
     --candidate-relay /tmp/candidate/tunnel-relay \\
-    --candidate-commit 0e96d6190fa24db961583f4b53ab3154465c9cfd \\
+    --candidate-commit "$(git rev-parse HEAD)" \\
     --candidate-sha256 <64-hex-sha256>
 """
 
@@ -36,16 +38,14 @@ import tempfile
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-PRIOR_COMMIT = "1b1c6975bbc033f16440bd6552bf8f170c7e2607"
-CANDIDATE_COMMIT = "0e96d6190fa24db961583f4b53ab3154465c9cfd"
 COMMIT = re.compile(r"^[0-9a-f]{40}$")
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 EXPECTED_LANES = (
-    "default_before_roll",
-    "default_mixed_versions",
-    "maintenance",
-    "authorization",
-    "returned_to_default_off",
+    ("default_before_roll", "prior_to_prior"),
+    *((phase, route)
+      for phase in ("default_mixed_versions", "maintenance", "authorization", "returned_to_default_off")
+      for route in ("prior_to_candidate", "candidate_to_prior")),
+    ("prior_after_rollback", "prior_to_prior"),
 )
 
 
@@ -91,8 +91,8 @@ def verify_relay_hashes(
 
 
 def check_commit_revisions(prior: str, candidate: str) -> None:
-    if prior != PRIOR_COMMIT or candidate != CANDIDATE_COMMIT:
-        raise ValueError("source pins must match this acceptance's prior and candidate commits")
+    if not COMMIT.fullmatch(prior) or not COMMIT.fullmatch(candidate):
+        raise ValueError("expected two full source commits")
     if prior == candidate:
         raise ValueError("prior and candidate source pins must differ")
     for revision in (prior, candidate):
@@ -184,51 +184,54 @@ def command_for(pins: dict[str, Any], work: Path) -> list[str]:
     ]
 
 
-def acceptance_event(stdout: str, event: str) -> dict[str, Any]:
+def validate_acceptance(stdout: str) -> dict[str, Any]:
+    required = ("mixed_version_acceptance", "mixed_version_teardown")
+    events = []
     for line in stdout.splitlines():
         try:
             record = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if record.get("event") == event and isinstance(record.get("facts"), dict):
-            return record["facts"]
-    raise ValueError(f"relay_groups did not emit the {event} acceptance event")
-
-
-def validate_acceptance(stdout: str) -> dict[str, Any]:
-    evidence = acceptance_event(stdout, "mixed_version_acceptance")
-    lanes = evidence.get("lanes")
-    if not evidence.get("same_disposable_redis"):
-        raise ValueError("acceptance did not confirm one shared disposable Redis")
-    if (
-        evidence.get("prior_relays") != 2
-        or evidence.get("candidate_relays") != 1
-        or evidence.get("relays") != 3
+        if isinstance(record, dict) and record.get("event") in required:
+            events.append(record)
+    if tuple(r["event"] for r in events) != required or not all(
+        isinstance(r.get("facts"), dict) for r in events
     ):
-        raise ValueError("acceptance did not keep two prior relays and one candidate active")
-    if not evidence.get("return_to_off_confirmed_for_every_relay"):
+        raise ValueError("expected one acceptance and one teardown event in order")
+    evidence, teardown = (event["facts"] for event in events)
+    if evidence.get("same_disposable_redis") is not True:
+        raise ValueError("acceptance did not confirm one shared disposable Redis")
+    expected_counts = {
+        "relays": 3, "prior_relays": 2, "candidate_relays": 1,
+        "prior_relays_after_rollback": 3,
+        "admitted_receipts": len(EXPECTED_LANES), "denied_receipts": 0,
+    }
+    for name, expected in expected_counts.items():
+        if type(evidence.get(name)) is not int or evidence[name] != expected:
+            raise ValueError(f"incorrect {name}, expected {expected}")
+    if evidence.get("return_to_off_confirmed_for_every_relay") is not True:
         raise ValueError("acceptance did not confirm every relay returned to Redis off")
-    if not isinstance(lanes, list):
-        raise ValueError("acceptance did not report lane evidence")
-    by_phase = {item.get("phase"): item for item in lanes if isinstance(item, dict)}
-    if tuple(by_phase) != EXPECTED_LANES:
-        raise ValueError(f"lane order differs from {EXPECTED_LANES!r}: {tuple(by_phase)!r}")
-    for phase in EXPECTED_LANES:
-        probe = by_phase[phase]
-        if probe.get("cross_relay") is not True:
-            raise ValueError(f"{phase} did not route across relays")
-        if phase == "default_before_roll":
-            if probe.get("cross_version") is not False:
-                raise ValueError("the prior-version baseline was not isolated")
-        elif probe.get("cross_version") is not True:
-            raise ValueError(f"{phase} did not route across relay versions")
-        if probe.get("denied_status") not in (403, 404):
+    lanes = evidence.get("lanes")
+    if (not isinstance(lanes, list) or not all(isinstance(item, dict) for item in lanes)
+            or tuple((item.get("phase"), item.get("route")) for item in lanes) != EXPECTED_LANES):
+        raise ValueError("mixed relay lane order or routing directions differ")
+    for probe in lanes:
+        phase, route = probe["phase"], probe["route"]
+        ingress, owner, device = (probe.get(k) for k in ("ingress_relay", "owner_relay", "exit"))
+        if (any(type(i) is not int or i not in range(3) for i in (ingress, owner))
+                or ingress == owner or type(device) is not int or device not in range(6)):
+            raise ValueError(f"{phase} did not route a real fixture exit across two relays")
+        # The rolling harness replaces exactly the first relay.
+        if ((route == "candidate_to_prior" and ingress != 0)
+                or (route == "prior_to_candidate" and owner != 0)):
+            raise ValueError(f"{phase} did not cross the named version boundary")
+        if type(probe.get("denied_status")) is not int or probe["denied_status"] not in (403, 404):
             raise ValueError(f"{phase} did not deny the ungranted operation")
-    teardown = acceptance_event(stdout, "mixed_version_teardown")
-    if teardown.get("relay_children_reaped") != 3:
-        raise ValueError("relay process teardown was incomplete")
-    if teardown.get("authority_reaped") is not True or teardown.get("disposable_redis_reaped") is not True:
-        raise ValueError("authority or disposable Redis remained after teardown")
+    if (type(teardown.get("relay_children_reaped")) is not int
+            or teardown["relay_children_reaped"] != 3
+            or teardown.get("authority_reaped") is not True
+            or teardown.get("disposable_redis_reaped") is not True):
+        raise ValueError("fixture teardown was incomplete")
     return evidence
 
 
@@ -253,6 +256,12 @@ def run(options: argparse.Namespace) -> int:
     pins = verify_binaries(options)
     with tempfile.TemporaryDirectory(prefix="agent-uplink-mixed-relay-") as temporary:
         work = Path(temporary)
+        build_pins = {
+            name: {key: pins[name][key] for key in ("commit", "sha256")}
+            for name in ("prior", "candidate")
+        }
+        for tool in ("authority", "harness"):
+            build_pins[tool] = {"sha256": digest(Path(pins[tool]))}
         command = command_for(pins, work)
         process = subprocess.Popen(
             command,
@@ -280,11 +289,15 @@ def run(options: argparse.Namespace) -> int:
                 sys.stderr.write(stderr)
             raise RuntimeError(f"relay_groups exited with status {process.returncode}")
         evidence = validate_acceptance(stdout)
+        for item, pin in build_pins.items():
+            binary = pins[item]["path"] if item in ("prior", "candidate") else pins[item]
+            if digest(Path(binary)) != pin["sha256"]:
+                raise ValueError(f"{item} binary changed during the acceptance")
         print(
             json.dumps(
                 {
                     "result": "passed",
-                    "pins": pins,
+                    "pins": build_pins,
                     "acceptance": evidence,
                 },
                 sort_keys=True,

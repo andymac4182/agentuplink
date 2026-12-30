@@ -1,16 +1,14 @@
 use std::{
     collections::BTreeMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
 use serde_json::json;
 use tokio::{sync::mpsc, task::JoinHandle, time::sleep};
 use tokio_util::sync::CancellationToken;
-use tunnel_catalog::Catalog;
 use tunnel_test_harness::{FixturePki, OidcFixture};
 
 use super::{
@@ -24,6 +22,9 @@ use super::{
 };
 
 pub type Outcome<T = ()> = Result<T, String>;
+
+#[path = "mixed.rs"]
+mod mixed;
 
 #[path = "shard.rs"]
 pub(super) mod shard;
@@ -168,11 +169,15 @@ impl Options {
             && (options.stop != "roll"
                 || options.groups != 1
                 || options.relays < 2
+                || options.first_binaries == options.binaries
+                || options.placement != Placement::Fixed
+                || options.exits < options.relays
+                || options.witness.is_empty()
                 || options.roll_count == 0
                 || options.roll_count >= options.relays)
         {
             return Err(
-                "mixed-version acceptance requires one rolling group and leaves both versions running"
+                "mixed-version acceptance requires one group, two binary sets, fixed exits for every relay, a witness and a partial roll"
                     .to_owned(),
             );
         }
@@ -502,7 +507,8 @@ struct Mark {
 async fn update(
     group: &mut Group,
     relay: usize,
-    options: &Options,
+    binaries: &Path,
+    ready_seconds: u64,
     front: &mut Balancers<'_>,
     start: Instant,
 ) -> Outcome<Mark> {
@@ -531,9 +537,9 @@ async fn update(
     }
     let mut retries = 0;
     let ended = now();
-    group.relays[relay].binaries.clone_from(&options.binaries);
+    binaries.clone_into(&mut group.relays[relay].binaries);
     group.start_relay(relay)?;
-    let limit = now() + options.ready_seconds * 1_000;
+    let limit = now() + ready_seconds * 1_000;
     loop {
         let answer = metrics(&group.relays[relay]).await;
         if answer.is_some_and(|it| value(&it, "tunnel_relay_ready") >= 1.0) {
@@ -635,103 +641,6 @@ async fn join_until(deadline: tokio::time::Instant, tasks: &mut [JoinHandle<()>]
             false
         }
     }
-}
-
-struct MixedProbe {
-    phase: &'static str,
-    ingress: usize,
-    owner: usize,
-    cross_version: bool,
-    exit: usize,
-    denied_status: u16,
-}
-
-async fn mixed_probe(
-    phase: &'static str,
-    group: &Group,
-    targets: &Arc<Targets>,
-    exits: &[Arc<Exit>],
-    tls: &Arc<rustls::ClientConfig>,
-    candidate_binaries: &PathBuf,
-    candidate_count: usize,
-) -> Outcome<MixedProbe> {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        for (exit_index, exit) in exits.iter().enumerate() {
-            let claim = group
-                .catalog
-                .current_owner(group.tenant, exit.device, Utc::now())
-                .await
-                .map_err(|error| format!("reading owner for mixed-version probe: {error}"))?;
-            let Some(claim) = claim else { continue };
-            let Some(owner_index) = group
-                .relays
-                .iter()
-                .position(|relay| relay.name == claim.token.node_id)
-            else {
-                continue;
-            };
-            let ingress_index = if candidate_count == 0 {
-                (owner_index + 1) % group.relays.len()
-            } else if group.relays[owner_index].binaries.as_path() == candidate_binaries.as_path() {
-                group
-                    .relays
-                    .iter()
-                    .position(|relay| relay.binaries.as_path() != candidate_binaries.as_path())
-                    .ok_or("mixed-version probe has no prior relay")?
-            } else {
-                group
-                    .relays
-                    .iter()
-                    .position(|relay| relay.binaries.as_path() == candidate_binaries.as_path())
-                    .ok_or("mixed-version probe has no candidate relay")?
-            };
-            if ingress_index == owner_index {
-                return Err("mixed-version probe selected an owner-local ingress".to_owned());
-            }
-            let cross_version =
-                group.relays[ingress_index].binaries != group.relays[owner_index].binaries;
-            if candidate_count > 0 && !cross_version {
-                return Err("mixed-version probe did not cross the version boundary".to_owned());
-            }
-            let front = Front::Exits {
-                relays: group.relays.iter().map(|relay| relay.consumer).collect(),
-                targets: targets.clone(),
-                exits: exits.to_vec(),
-                service: group.service.to_string(),
-                token: group.token.clone(),
-                tls: tls.clone(),
-            };
-            streams::probe_admitted(&front, ingress_index, exit_index).await?;
-            let denied_status =
-                streams::probe_denied(&front, ingress_index, exit_index, &group.ungranted_token)
-                    .await?;
-            return Ok(MixedProbe {
-                phase,
-                ingress: ingress_index,
-                owner: owner_index,
-                cross_version,
-                exit: exit_index,
-                denied_status,
-            });
-        }
-        if Instant::now() >= deadline {
-            return Err("no live exit owner for mixed-version probe".to_owned());
-        }
-        sleep(Duration::from_millis(100)).await;
-    }
-}
-
-fn mixed_probe_json(probe: &MixedProbe) -> serde_json::Value {
-    json!({
-        "phase": probe.phase,
-        "ingress_relay": probe.ingress,
-        "owner_relay": probe.owner,
-        "exit": probe.exit,
-        "cross_relay": probe.ingress != probe.owner,
-        "cross_version": probe.cross_version,
-        "denied_status": probe.denied_status,
-    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1152,6 +1061,7 @@ pub async fn run() -> Outcome {
         None => None,
     };
     let mut marks = Vec::new();
+    let mut probes = mixed::Probes::default();
     let mut failures = Vec::new();
     if options.stop == "script" {
         let watched = script::watch_owners(&groups[0], &all_exits[0], &witness);
@@ -1172,24 +1082,29 @@ pub async fn run() -> Outcome {
             public: all_public.first().cloned(),
             holders: holders.iter_mut().take(1).flatten().collect(),
         };
-        let mut mixed_probes = Vec::new();
+        let fixture = mixed::Fixture {
+            targets: &all_targets[0],
+            exits: &all_exits[0],
+            tls: &tls,
+            candidate: &options.binaries,
+        };
         if options.mixed_version_acceptance {
-            mixed_probes.push(
-                mixed_probe(
-                    "default_before_roll",
-                    &groups[0],
-                    &all_targets[0],
-                    &all_exits[0],
-                    &tls,
-                    &options.binaries,
-                    0,
-                )
-                .await?,
-            );
+            probes
+                .prior_only(&fixture, &groups[0], "default_before_roll")
+                .await?;
         }
         for relay in 0..options.roll_count {
             let group = &mut groups[0];
-            match update(group, relay, &options, &mut front, start).await {
+            match update(
+                group,
+                relay,
+                &options.binaries,
+                options.ready_seconds,
+                &mut front,
+                start,
+            )
+            .await
+            {
                 Ok(mark) => marks.push(mark),
                 Err(error) => {
                     // Keep the failure and collect the last in-flight outcomes.
@@ -1199,77 +1114,25 @@ pub async fn run() -> Outcome {
             }
             sleep(Duration::from_secs(options.between)).await;
         }
-        if options.mixed_version_acceptance {
+        if options.mixed_version_acceptance && failures.is_empty() {
             let group = &mut groups[0];
-            let candidate_count = group
-                .relays
-                .iter()
-                .filter(|relay| relay.binaries.as_path() == options.binaries.as_path())
-                .count();
-            if candidate_count != options.roll_count {
-                return Err(format!(
-                    "expected {} candidate relays after the partial roll, found {candidate_count}",
-                    options.roll_count
-                ));
-            }
-            let prior_count = group.relays.len() - candidate_count;
-            mixed_probes.push(
-                mixed_probe(
-                    "default_mixed_versions",
-                    group,
-                    &all_targets[0],
-                    &all_exits[0],
-                    &tls,
-                    &options.binaries,
-                    candidate_count,
-                )
-                .await?,
-            );
-            for mode in ["maintenance", "authorization"] {
-                group.set_all_redis_transport(Some(mode)).await?;
-                if mode == "maintenance" {
-                    // Device checks and owner renewals run on a 500 ms
-                    // maintenance tick; keep that lane selected for a tick.
-                    sleep(Duration::from_secs(1)).await;
-                }
-                mixed_probes.push(
-                    mixed_probe(
-                        mode,
+            probes.mixed(&fixture, group, options.roll_count).await?;
+            for relay in (0..options.roll_count).rev() {
+                marks.push(
+                    update(
                         group,
-                        &all_targets[0],
-                        &all_exits[0],
-                        &tls,
-                        &options.binaries,
-                        candidate_count,
+                        relay,
+                        &options.first_binaries,
+                        options.ready_seconds,
+                        &mut front,
+                        start,
                     )
                     .await?,
                 );
             }
-            group.set_all_redis_transport(None).await?;
-            mixed_probes.push(
-                mixed_probe(
-                    "returned_to_default_off",
-                    group,
-                    &all_targets[0],
-                    &all_exits[0],
-                    &tls,
-                    &options.binaries,
-                    candidate_count,
-                )
-                .await?,
-            );
-            group.assert_redis_transport_logs_clean()?;
-            say(
-                "mixed_version_acceptance",
-                json!({
-                    "same_disposable_redis": true,
-                    "prior_relays": prior_count,
-                    "candidate_relays": candidate_count,
-                    "relays": group.relays.len(),
-                    "lanes": mixed_probes.iter().map(mixed_probe_json).collect::<Vec<_>>(),
-                    "return_to_off_confirmed_for_every_relay": true,
-                }),
-            );
+            probes
+                .prior_only(&fixture, group, "prior_after_rollback")
+                .await?;
         }
     } else if options.stop != "none" {
         match options.stop.as_str() {
@@ -1369,7 +1232,7 @@ pub async fn run() -> Outcome {
         let results = futures_util::future::join_all(stops).await;
         failures.extend(results.into_iter().filter_map(Result::err));
     }
-    let (receipts, result) = log.finish(deadline).await;
+    let (mut receipts, result) = log.finish(deadline).await;
     if let Err(error) = result {
         if options.stop != "roll" {
             return Err(error);
@@ -1464,6 +1327,9 @@ pub async fn run() -> Outcome {
             );
         }
     }
+    if options.mixed_version_acceptance {
+        probes.reconcile(&mut receipts)?;
+    }
     let service = streams::service_receipts(
         receipts,
         &samples,
@@ -1518,6 +1384,10 @@ pub async fn run() -> Outcome {
             group.stop();
             group.assert_stopped()?;
         }
+        say(
+            "mixed_version_acceptance",
+            probes.evidence(options.relays, options.roll_count),
+        );
         say(
             "mixed_version_teardown",
             json!({
