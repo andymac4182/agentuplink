@@ -578,6 +578,18 @@ impl Wire {
         // Nothing is to answer over UDP there, and a TCP port given out alone
         // now and then has the number of the server's UDP port.
         let (_, listener) = at_one_port().await?;
+        Self::with_listener(server, listener)
+    }
+
+    async fn paired(tcp: SocketAddr, udp: SocketAddr) -> TestResult<(Self, Datagrams)> {
+        let (socket, listener) = at_one_port().await?;
+        Ok((
+            Self::with_listener(tcp, listener)?,
+            Datagrams::with_socket(socket, udp)?,
+        ))
+    }
+
+    fn with_listener(server: SocketAddr, listener: TcpListener) -> TestResult<Self> {
         let address = listener.local_addr()?;
         let (record, seen) = watch::channel(Vec::new());
         let cut = Arc::new(AtomicBool::new(false));
@@ -722,8 +734,12 @@ struct Datagrams {
 
 impl Datagrams {
     async fn on(address: SocketAddr, server: SocketAddr) -> TestResult<Self> {
-        let socket = UdpSocket::bind(address).await?.into_std()?;
-        let ingress = SocketAddr::new(address.ip(), 0);
+        Self::with_socket(UdpSocket::bind(address).await?, server)
+    }
+
+    fn with_socket(socket: UdpSocket, server: SocketAddr) -> TestResult<Self> {
+        let ingress = SocketAddr::new(socket.local_addr()?.ip(), 0);
+        let socket = socket.into_std()?;
         Ok(Self {
             path: peer_delay::start_on(ingress, server, socket, Profile::Delay(0)),
         })
@@ -2305,8 +2321,7 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
         ..PeerTransportLimits::default()
     };
     let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
-    let wire = Wire::before(server.tcp).await?;
-    let datagrams = Datagrams::on(wire.address, server.udp).await?;
+    let (wire, datagrams) = Wire::paired(server.tcp, server.udp).await?;
     datagrams.set_blocked(Direction::IngressToOwner, true);
     let list = [PeerCarrier::Http3, PeerCarrier::Http2];
     let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits, &list)?;
@@ -2388,8 +2403,7 @@ async fn a_cut_after_dispatch_is_not_replayed_on_another_carrier() -> TestResult
     };
     let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
     let healthy = Server::start(&pki, &c, pins(&[&a]), limits.clone(), &TCP).await?;
-    let wire = Wire::before(server.tcp).await?;
-    let datagrams = Datagrams::on(wire.address, server.udp).await?;
+    let (wire, datagrams) = Wire::paired(server.tcp, server.udp).await?;
     let carriers = [PeerCarrier::Http3, PeerCarrier::Http2];
     let approved = pins(&[&b, &c]);
     let (client, identity) = client_of_list(&pki, &a, approved.clone(), limits.clone(), &carriers)?;
@@ -2478,15 +2492,32 @@ async fn a_cut_after_dispatch_is_not_replayed_on_another_carrier() -> TestResult
     let replacement_addresses = [server.udp, server.tcp];
     server.stop().await?;
     approved.replace([replacement.pin, c.pin])?;
-    let replacement_server = Server::start_on(
-        replacement_addresses,
-        &pki,
-        &replacement,
-        pins(&[&a]),
-        limits.clone(),
-        &TCP,
-    )
-    .await?;
+    // Quinn's endpoint driver may still own the UDP socket after the
+    // serving task exits. Reuse the exact pair, with no fallback port.
+    let replacement_server = timeout(PATIENCE, async {
+        loop {
+            match Server::start_on(
+                replacement_addresses,
+                &pki,
+                &replacement,
+                pins(&[&a]),
+                limits.clone(),
+                &TCP,
+            )
+            .await
+            {
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::AddrInUse) =>
+                {
+                    sleep(Duration::from_millis(10)).await;
+                }
+                other => return other,
+            }
+        }
+    })
+    .await??;
     let (recovered_client, _) = client_of_list(&pki, &a, approved.clone(), limits, &carriers)?;
     let replacement_recovery = Instant::now();
     assert_eq!(
@@ -2581,23 +2612,35 @@ async fn asymmetric_tcp_directions_hold_independently_and_heal() -> TestResult {
             .status(),
         StatusCode::OK
     );
-    in_flight.finish().await?;
-    while in_flight.recv_chunk().await?.is_some() {}
 
     // A new request cannot reach the handler while A-to-B is held. Healing
     // that direction forwards the buffered stream exactly once.
     server.release.send_replace(false);
     let mut held_request =
         timeout(PATIENCE, client.open(destination.clone(), post("/count"))).await??;
-    sleep(Duration::from_millis(100)).await;
+    held_request.finish().await?;
+    timeout(PATIENCE, async {
+        while wire.stats().request_buffered_bytes == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
     assert_eq!(server.counted.load(Ordering::SeqCst), 1);
-    assert!(wire.stats().request_buffered_bytes > 0);
     wire.requests_cut.store(false, Ordering::Release);
+    // The original request FIN must also cross the held direction. Do
+    // not wait for its echo's EOF until forwarding has resumed.
+    in_flight.finish().await?;
+    assert!(timeout(PATIENCE, in_flight.recv_chunk()).await??.is_none());
     assert_eq!(
         timeout(PATIENCE, held_request.recv_response())
             .await??
             .status(),
         StatusCode::OK
+    );
+    assert!(
+        timeout(PATIENCE, held_request.recv_chunk())
+            .await??
+            .is_none()
     );
     assert_eq!(server.counted.load(Ordering::SeqCst), 2);
 
@@ -2607,9 +2650,15 @@ async fn asymmetric_tcp_directions_hold_independently_and_heal() -> TestResult {
     let mut held_reply = timeout(PATIENCE, client.open(destination, post("/count-held"))).await??;
     timeout(PATIENCE, server.held.notified()).await?;
     assert_eq!(server.counted.load(Ordering::SeqCst), 3);
+    held_reply.finish().await?;
     wire.replies_cut.store(true, Ordering::Release);
     server.release.send_replace(true);
-    sleep(Duration::from_millis(100)).await;
+    timeout(PATIENCE, async {
+        while wire.stats().reply_buffered_bytes == 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
     let held_stats = wire.stats();
     assert!(held_stats.reply_blocked_bytes > 0);
     assert!(held_stats.reply_buffered_bytes > 0);
@@ -2620,6 +2669,7 @@ async fn asymmetric_tcp_directions_hold_independently_and_heal() -> TestResult {
             .status(),
         StatusCode::OK
     );
+    assert!(timeout(PATIENCE, held_reply.recv_chunk()).await??.is_none());
     assert_eq!(server.counted.load(Ordering::SeqCst), 3);
 
     client.shutdown().await?;
