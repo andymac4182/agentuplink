@@ -1,0 +1,18 @@
+[package]
+name = "mesh-gateway-cache-fixture"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95"
+publish = false
+
+[workspace]
+resolver = "3"
+
+[dependencies]
+bytes = "1"
+mesh-cache-distributed = { git = "__AGENTUPLINK_GIT__", rev = "__AGENTUPLINK_REV__", default-features = false, features = ["coordination"] }
+mesh-coordination = { git = "__AGENTUPLINK_GIT__", rev = "__AGENTUPLINK_REV__" }
+tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
