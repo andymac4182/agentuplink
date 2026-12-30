@@ -1424,8 +1424,8 @@ CASES_C4: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 EXPORT_SUPERVISOR,
-                "            return BackendEndpoint::new(address).map_err(StartError::Endpoint);",
-                "            return Ok(BackendEndpoint::new(address).unwrap_or_else(|_| {\n                BackendEndpoint::new(std::net::SocketAddr::from(([127, 0, 0, 1], 1)))\n                    .expect(\"loopback\")\n            }));",
+                "    Some(BackendEndpoint::new(address))",
+                "    Some(Ok(BackendEndpoint::new(address).unwrap_or_else(|_| {\n        BackendEndpoint::new(std::net::SocketAddr::from(([127, 0, 0, 1], 1)))\n            .expect(\"loopback\")\n    })))",
             )
         ],
         False,
@@ -2634,7 +2634,7 @@ WITNESSES: dict[tuple[str, str], frozenset[str]] = {
     ('m5c4', 'nothing but probe evidence permits an operation to be dispatched'): frozenset({'health::tests::nothing_but_working_permits_a_dispatch', 'health::tests::running_and_working_are_different_questions'}),
     ('m5c4', 'only an OS-gated read-only operation may stand as a health probe'): frozenset({'health::tests::a_non_probe_that_was_never_dispatched_is_still_reported_as_not_a_probe'}),
     ('m5c4', 'stopping a backend invalidates as much as restarting one'): frozenset({'supervisor::tests::a_restart_invalidates_the_lease_and_the_captures_before_the_new_backend_exists', 'supervisor::tests::a_restart_whose_new_backend_fails_has_still_invalidated', 'supervisor::tests::stopping_a_backend_that_already_died_still_invalidates'}),
-    ('m5c4', 'the address a backend publishes goes through the loopback check'): frozenset({'supervisor::tests::a_backend_that_publishes_a_routable_address_is_refused_and_killed', 'supervisor::tests::a_wildcard_bind_is_refused_by_name'}),
+    ('m5c4', 'the address a backend publishes goes through the loopback check'): frozenset({'supervisor::tests::a_reaped_childs_non_loopback_publication_keeps_the_endpoint_error', 'supervisor::tests::a_backend_that_publishes_a_routable_address_is_refused_and_killed', 'supervisor::tests::a_wildcard_bind_is_refused_by_name'}),
     ('m5c4', "the detaching descendant really does leave the backend's process group"): frozenset({'a_setsid_descendant_of_the_backend_escapes_even_with_the_sentinel_armed'}),
     ('m5c4', 'the effect journal records what the backend was asked to do'): frozenset({'a_restart_mid_operation_is_unknown_and_the_click_does_not_land_twice', 'the_journal_records_the_same_effects_the_in_memory_ledger_does', 'the_same_restart_is_only_named_a_restart_by_a_dispatcher_that_watches'}),
     ('m5c4', "the in-group helper really is in the supervised backend's group"): frozenset({'a_sigkilled_supervisor_still_kills_the_backends_group', 'an_orderly_shutdown_stands_the_sentinel_down_instead_of_firing_it', 'the_group_kill_reaches_the_backends_in_group_helper', 'without_a_sentinel_a_sigkilled_supervisor_leaks_the_backends_group'}),
