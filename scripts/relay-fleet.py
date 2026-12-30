@@ -68,6 +68,8 @@ def arguments():
     parser.add_argument("--steps", default="1", help="fractions of the fleet to measure at, like 0.25,0.5,1")
     parser.add_argument("--rate", type=int, default=100, help="exits started per second, all kinds together")
     parser.add_argument("--per-process", type=int, default=2500, help="exits in one process")
+    parser.add_argument("--interleave-workers", action="store_true",
+                        help="cycle across exit processes instead of calling each process's exits in a burst")
     parser.add_argument("--idle", type=int, default=20, help="seconds to measure without calls")
     parser.add_argument("--calls", default="", help="calls like 1000x256/256 as rate x up/down, comma separated")
     parser.add_argument("--call-seconds", type=int, default=20,
@@ -141,6 +143,8 @@ def arguments():
         parser.error("--trim-seconds needs --target-rps")
     if any(n is not None and n < 1 for n in (options.relay_workers, options.exit_workers)):
         parser.error("worker counts must be positive")
+    if options.interleave_workers and (not options.target_rps or "," in options.steps or options.per_process < 1):
+        parser.error("--interleave-workers needs one full capacity step and positive --per-process")
     if not 1 <= options.host_relays <= 32:
         parser.error("--host-relays must be between 1 and 32")
     if options.host_relays > 1:
@@ -423,6 +427,8 @@ def capacity(result, held, before, after, minimum, complete, rate, options):
     misses = []
     if result.get("host_relays", 1) != options.host_relays:
         misses.append("caller used the wrong number of relays")
+    if result.get("worker_span", 0) != (options.per_process if options.interleave_workers else 0):
+        misses.append("caller used the wrong destination order")
     if result.get("rate") != rate or result.get("asked") != requested:
         misses.append("offered load differs from requested schedule")
     if result.get("answered") != requested or sum(bins) + drain != requested or result.get("failures") != {}:
@@ -477,7 +483,10 @@ class Fleet:
         return child
 
     def program(self, *words, **more):
-        return [self.options.program, words[0], "--dir", self.directory, *words[1:]]
+        command = [self.options.program, words[0], "--dir", self.directory, *words[1:]]
+        if words[0] == "call" and self.options.interleave_workers:
+            command.extend(["--worker-span", self.options.per_process])
+        return command
 
     def run(self, *words):
         done = subprocess.run([str(it) for it in self.program(*words)], capture_output=True, text=True)
@@ -795,6 +804,7 @@ class Fleet:
         # The sender is round-robin. Full success for at least one complete
         # sweep proves coverage even when the last few calls finish in drain.
         passed = (result.get("host_relays", 1) == self.options.host_relays
+                  and result.get("worker_span", 0) == (self.options.per_process if self.options.interleave_workers else 0)
                   and result["targets"] == clients and result["asked"] == result["answered"] == seconds * rate
                   and not result["failures"] and complete and minimum == clients
                   and before == after and not after["ended"])
@@ -1192,7 +1202,8 @@ def main():
     try:
         fleet = (RelayHost if options.host_relays > 1 else Fleet)(options, directory)
         fleet.report("start", files_each=files, cores=os.cpu_count(), private=options.private, embedded=options.embedded,
-                     loopback_ports=options.loopback_ports,
+                     loopback_ports=options.loopback_ports, per_process=options.per_process,
+                     interleave_workers=options.interleave_workers,
                      relay_workers=options.relay_workers, exit_workers=options.exit_workers,
                      inherited_workers=os.environ.get("TOKIO_WORKER_THREADS"),
                      **{kind: getattr(options, kind) for kind in KINDS})

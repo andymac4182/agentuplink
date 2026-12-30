@@ -51,6 +51,16 @@ class Capacity(unittest.TestCase):
         self.assertEqual(result["verified"], 745002)
         self.assertEqual(result["verified_rps"], 745002 / 60)
 
+    def test_interleaving_requires_the_caller_to_confirm_the_worker_size(self):
+        self.options.interleave_workers = True
+        self.assertFalse(self.check_capacity()["passed"])
+        self.result["worker_span"] = self.options.per_process - 1
+        self.assertFalse(self.check_capacity()["passed"])
+        self.result["worker_span"] = self.options.per_process
+        self.assertTrue(self.check_capacity()["passed"])
+        self.options.interleave_workers = False
+        self.assertFalse(self.check_capacity()["passed"])
+
     def test_drain_and_faster_seconds_cannot_cover_a_miss(self):
         self.result["completed_per_second"][15] = 0
         self.result["answered_after_window"] += 12500
@@ -306,6 +316,16 @@ class Runner(unittest.TestCase):
         for fleet in host.fleets:
             fleet.grow.assert_called_once_with(dict(ws=5000), dict(ws=0))
             fleet.stop.assert_called_once_with()
+
+    def test_interleaving_applies_only_to_calls_in_a_single_fleet_step(self):
+        args = ("--ws", "50", "--target-rps", "100", "--calls", "150x8/8", "--interleave-workers")
+        for more in (("--steps", "0.5,1"), ("--per-process", "0")):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(*args, *more)
+        fleet = Fleet(options(*args, "--per-process", "17"), self.path)
+        self.assertEqual(fleet.program("call")[-2:], ["--worker-span", 17])
+        self.assertNotIn("--worker-span", fleet.program("exits"))
+        self.assertNotIn("--worker-span", fleet.program("prepare"))
 
     def test_reject_incompatible_options(self):
         for args in (("--relay-workers", "0"), ("--exit-workers", "-1"), ("--private", "--t3", "1"), ("--embedded",), ("--loopback-ports", "--ws", "1"),

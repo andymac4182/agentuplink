@@ -333,12 +333,26 @@ fn destinations(arguments: &Arguments, kind: Kind, count: usize) -> Result<Vec<T
     Ok(rows)
 }
 
+/// Each process holds a contiguous slice of the manifest. Visit the first
+/// exit of each slice, then the second, including a short final slice. This
+/// permutation happens before scheduling and never changes the offered rate.
+fn interleave<T>(rows: Vec<T>, span: usize) -> Vec<T> {
+    if span == 0 || span >= rows.len() {
+        return rows;
+    }
+    let mut indexed: Vec<_> = rows.into_iter().enumerate().collect();
+    indexed.sort_unstable_by_key(|(index, _)| (index % span, *index));
+    indexed.into_iter().map(|(_, row)| row).collect()
+}
+
 /// So many exits of each kind, taken in turn.
 fn targets(arguments: &Arguments) -> Result<Vec<Target>, Failure> {
     let mut kinds = Vec::new();
+    let span = arguments.get("worker-span", 0_usize)?;
     for kind in Kind::ALL {
         let count: usize = arguments.get(kind.name(), 0)?;
-        kinds.push(destinations(arguments, kind, count)?.into_iter());
+        let rows = destinations(arguments, kind, count)?;
+        kinds.push(interleave(rows, span).into_iter());
     }
     let mut all = Vec::new();
     loop {
@@ -501,6 +515,7 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
         "{}",
         json!({
             "host_relays": relays,
+            "worker_span": arguments.get("worker-span", 0_usize)?,
             "targets": loads.iter().map(|load| load.targets.len()).sum::<usize>(),
             "verified_targets": loads.iter().flat_map(|load| &load.verified)
                 .filter(|seen| seen.load(Ordering::Relaxed)).count(),
@@ -525,6 +540,17 @@ pub async fn run(arguments: &Arguments) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interleaving_visits_every_worker_before_repeating_and_keeps_short_tails() {
+        let rows: Vec<_> = (0..8).collect();
+        assert_eq!(interleave(rows.clone(), 3), [0, 3, 6, 1, 4, 7, 2, 5]);
+        assert_eq!(interleave(rows.clone(), 4), [0, 4, 1, 5, 2, 6, 3, 7]);
+        for span in [0, 1, 8, usize::MAX] {
+            assert_eq!(interleave(rows.clone(), span), rows);
+        }
+        assert!(interleave(Vec::<u8>::new(), 3).is_empty());
+    }
 
     #[test]
     fn relay_schedules_partition_one_clock_and_cycle_every_destination() {
