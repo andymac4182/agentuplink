@@ -44,7 +44,10 @@ struct AbsenceFixture {
 impl AbsenceFixture {
     /// A source relay that has proven its one required route.
     async fn ready() -> Self {
-        let h3 = H3Fixture::new(ProbeMode::Runtime, 2).await;
+        Self::with_live_peer(H3Fixture::new(ProbeMode::Runtime, 2).await).await
+    }
+
+    async fn with_live_peer(h3: H3Fixture) -> Self {
         let beacons = SwitchableBeacons::new();
         let runtime = Arc::new(
             PeerRuntime::clone(&h3.client_runtime)
@@ -777,7 +780,16 @@ async fn mpath07_a_failed_request_excuses_a_peer_that_announced_its_stop() {
         (None, false, false),
     ];
     let cases = cases.map(|(marker, beacon_gone, excused)| async move {
-        let mut fixture = AbsenceFixture::ready().await;
+        // These five peers initialize together. Allow the live controls
+        // a full probe budget. Only the stopped listener should fail.
+        let h3 = H3Fixture::new_with_limits(
+            ProbeMode::Runtime,
+            2,
+            PEER_PROBE_TIMEOUT,
+            PEER_PROBE_TIMEOUT * 2,
+        )
+        .await;
+        let mut fixture = AbsenceFixture::with_live_peer(h3).await;
         fixture.publish_destination_beacon().await;
         fixture.pass().await.expect("control: the peer answers");
         let binding = destination_binding(&fixture.h3.target);

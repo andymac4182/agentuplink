@@ -730,6 +730,7 @@ impl H3Fixture {
                 .expect("probe destination address"),
             self.target.server_name(),
         )
+        .with_peer_id(self.target.node_id())
     }
 
     fn health_request() -> Request<()> {
@@ -807,6 +808,15 @@ async fn real_h3_probe_accepts_authenticated_empty_eof() {
         "empty authenticated probe failed: {result:?}"
     );
     assert!(fixture.client_readiness.is_ready());
+    assert!(
+        fixture
+            .client_runtime
+            .client_for_test()
+            .pool_stats_for(&fixture.destination())
+            .await
+            .is_some(),
+        "probe must warm the pool entry used for requests to this node"
+    );
     fixture.shutdown().await;
 }
 
