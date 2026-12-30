@@ -40,7 +40,7 @@ const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in eac
 as many WebSockets, to exits and to machines)] [--first-binaries DIRECTORY (what runs before `--stop roll`)] \
 [--holder PROGRAM (this one of another version, for the processes)] [--between 10 (seconds after each relay)] \
 [--websockets no|yes (through exits, which older versions refuse)] \
-[--roll-count N (relays replaced by --stop roll)] [--mixed-version-acceptance true (default, both opt-in lanes, denial, off and teardown)] \
+[--roll-count N (relays replaced by --stop roll)] [--mixed-version-acceptance true (same placement, final exit per relay reserved for probes)] \
 [--shard-samples true --seconds N --target-exits-per-host 20000 --target-rps-per-host 1000]";
 
 pub struct Options {
@@ -83,6 +83,16 @@ pub struct Options {
 impl Options {
     pub(super) fn shard_samples(&self) -> bool {
         self.shard.is_some()
+    }
+
+    // Keep the measured callers on the load balancer. Only the version
+    // probes need a known owner after a particular relay comes back.
+    fn traffic_exits(&self) -> usize {
+        if self.mixed_version_acceptance {
+            self.exits - self.relays
+        } else {
+            self.exits
+        }
     }
 
     fn read() -> Outcome<Self> {
@@ -170,14 +180,17 @@ impl Options {
                 || options.groups != 1
                 || options.relays < 2
                 || options.first_binaries == options.binaries
-                || options.placement != Placement::Fixed
-                || options.exits < options.relays
+                || options.placement != Placement::Same
+                || options.processes != 0
+                || options.held != 0
+                || options.rps == 0
+                || options.exits <= options.relays
                 || options.witness.is_empty()
                 || options.roll_count == 0
                 || options.roll_count >= options.relays)
         {
             return Err(
-                "mixed-version acceptance requires one group, two binary sets, fixed exits for every relay, a witness and a partial roll"
+                "mixed-version acceptance requires one group, two binary sets, same placement, in-process traffic and one extra probe exit per relay, a witness and a partial roll"
                     .to_owned(),
             );
         }
@@ -748,7 +761,17 @@ pub async fn run() -> Outcome {
     for group in &groups {
         let devices = group.relays.iter().map(|relay| relay.device).collect();
         let targets = Targets::new(devices, options.shares.clone(), witness.clone());
-        let ports = if options.processes == 0 {
+        let ports = if options.mixed_version_acceptance {
+            let mut ports = exits::balancers(
+                &targets,
+                &options.transport,
+                options.placement,
+                options.traffic_exits(),
+            )
+            .await?;
+            ports.extend(group.relays.iter().map(|relay| relay.device.port()));
+            ports
+        } else if options.processes == 0 {
             exits::balancers(
                 &targets,
                 &options.transport,
@@ -909,7 +932,7 @@ pub async fn run() -> Outcome {
     };
     let caller_exits: Vec<Arc<[Arc<Exit>]>> = all_exits
         .iter()
-        .map(|exits| Arc::from(exits.as_slice()))
+        .map(|exits| Arc::from(&exits[..options.traffic_exits()]))
         .collect();
     let recorder =
         recorder.map(|(config, origin)| (config.trial(&options, start, &all_exits[0]), origin));
@@ -981,7 +1004,7 @@ pub async fn run() -> Outcome {
             let mut fronts = vec![Front::Exits {
                 relays: group.relays.iter().map(|relay| relay.consumer).collect(),
                 targets: all_targets[index].clone(),
-                exits: all_exits[index].clone(),
+                exits: caller_exits[index].to_vec(),
                 service: group.service.to_string(),
                 token: group.token.clone(),
                 tls: tls.clone(),
@@ -1386,7 +1409,11 @@ pub async fn run() -> Outcome {
         }
         say(
             "mixed_version_acceptance",
-            probes.evidence(options.relays, options.roll_count),
+            probes.evidence(
+                options.relays,
+                options.roll_count,
+                mixed::traffic_receipts(&samples, stopped, options.traffic_exits())?,
+            ),
         );
         say(
             "mixed_version_teardown",
@@ -1524,6 +1551,43 @@ mod tests {
         let counts = rolling_forward_outcomes(&calls[..1], steady, &mut failures);
         assert_eq!(counts["all"], 0);
         assert_eq!(failures, ["missing forward calls"]);
+    }
+
+    #[test]
+    fn mixed_roll_reserves_probe_exits_without_pinning_ordinary_callers() {
+        let parse = |placement: &str, total: &str, processes: &str| {
+            Options::parse(
+                [
+                    "--stop",
+                    "roll",
+                    "--roll-count",
+                    "1",
+                    "--rps",
+                    "3",
+                    "--relays",
+                    "3",
+                    "--exits",
+                    total,
+                    "--placement",
+                    placement,
+                    "--processes",
+                    processes,
+                    "--witness",
+                    "witness",
+                    "--first-binaries",
+                    "previous",
+                    "--mixed-version-acceptance",
+                    "true",
+                ]
+                .into_iter()
+                .map(String::from),
+            )
+        };
+        let options = parse("same", "9", "0").unwrap();
+        assert_eq!(options.traffic_exits(), 6);
+        assert!(parse("fixed", "9", "0").is_err());
+        assert!(parse("same", "3", "0").is_err());
+        assert!(parse("same", "9", "1").is_err());
     }
 
     #[test]

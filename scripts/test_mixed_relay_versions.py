@@ -17,6 +17,7 @@ def stdout_for(phases, *, prior=2, candidate=1, teardown=True, redis=True):
         "candidate_relays": candidate,
         "relays": 3,
         "return_to_off_confirmed_for_every_relay": True,
+        "answered_per_traffic_exit": [9, 8, 14, 13, 18, 19],
         "admitted_receipts": 10,
         "denied_receipts": 0,
         "prior_relays_after_rollback": 3,
@@ -26,7 +27,7 @@ def stdout_for(phases, *, prior=2, candidate=1, teardown=True, redis=True):
                 "route": route,
                 "owner_relay": 0 if route == "prior_to_candidate" else 1,
                 "ingress_relay": 1 if route == "prior_to_candidate" else 0,
-                "exit": 3,
+                "exit": 6 if route == "prior_to_candidate" else 7,
                 "denied_status": 403,
             }
             for phase, route in phases
@@ -58,6 +59,8 @@ class MixedRelayVersions(unittest.TestCase):
             command = script["command_for"](pins, root)
         self.assertEqual(command[command.index("--cluster-settings") + 1], "leave_seconds = 20")
         self.assertEqual(command[command.index("--rps") + 1], "3")
+        self.assertEqual(command[command.index("--placement") + 1], "same")
+        self.assertEqual(command[command.index("--exits") + 1], "9")
         self.assertEqual(command[command.index("--stop") + 1], "roll")
         self.assertEqual(command[command.index("--mixed-version-acceptance") + 1], "true")
 
@@ -128,6 +131,11 @@ class MixedRelayVersions(unittest.TestCase):
             lambda row: row["lanes"][1].update(ingress_relay=0),
             lambda row: row["lanes"][2].update(ingress_relay=2),
             lambda row: row["lanes"][2].update(exit=6),
+            lambda row: row["lanes"][1].update(exit=0),
+            lambda row: row.pop("answered_per_traffic_exit"),
+            lambda row: row.update(answered_per_traffic_exit=[1] * 5),
+            lambda row: row.update(answered_per_traffic_exit=[1] * 5 + [0]),
+            lambda row: row.update(answered_per_traffic_exit=[1] * 5 + [True]),
             lambda row: row["lanes"][1].update(route="candidate_to_prior"),
             lambda row: row.update(admitted_receipts=9),
             lambda row: row.update(denied_receipts=1),

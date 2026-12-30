@@ -351,6 +351,24 @@ class MeshIntegrationFixtureTests(unittest.TestCase):
         errors = fixtures.case_evidence_errors(row, "issue-358-fault", CANDIDATE)
         self.assertTrue(any("http3 identity scratch cleanup" in error for error in errors))
 
+    def test_hedge_delay_and_primary_order_use_the_operation_clock(self):
+        scenario = "first-byte-stall"
+        for primary, alternate, failure in (
+            (2_000_000, 40_000_000, None),
+            (2_000_000, 39_999_999, "the 40 ms hedge"),
+            (42_000_000, 41_000_000, "the primary"),
+        ):
+            with self.subTest(primary=primary, alternate=alternate):
+                observation = hedge_observation(scenario, "hedged", 0)
+                observation["operations"][0].update(
+                    primary_start_ns=primary, alternate_start_ns=alternate
+                )
+                errors = fixtures._hedge_observation_errors(observation, scenario, "hedged", 0)
+                if failure:
+                    self.assertEqual(errors, [f"hedge operation 0 started before {failure}"])
+                else:
+                    self.assertEqual(errors, [])
+
     def test_fast_winner_preserves_the_configured_hedge_limit(self):
         scenario = "fast-primary-control"
         observation = hedge_observation(scenario, "hedged", 0)

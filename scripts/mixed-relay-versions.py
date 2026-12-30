@@ -5,7 +5,8 @@ The caller supplies already-built `tunnel-relay` binaries from the prior and
 candidate source commits, plus the already-built `relay_groups` harness and
 `tunnel-authority` helper. This script never builds, starts Docker, or contacts
 an external service. The harness creates one disposable loopback Redis and a
-three-relay mTLS cluster, then checks default/off, maintenance and
+three-relay mTLS cluster. Six load-balanced exits carry continuous calls.
+One additional fixed exit per relay checks default/off, maintenance and
 authorization Redis lanes in both directions, then restores the prior binary.
 Build both relays with tunnel-relay/rolling-update and the fleet harness
 with the matching relay and exit-node features. The 20-second departure
@@ -159,7 +160,7 @@ def command_for(pins: dict[str, Any], work: Path) -> list[str]:
         "--relays",
         "3",
         "--exits",
-        "6",
+        "9",
         "--rps",
         "3",
         "--seconds",
@@ -167,7 +168,7 @@ def command_for(pins: dict[str, Any], work: Path) -> list[str]:
         "--between",
         "0",
         "--placement",
-        "fixed",
+        "same",
         "--stop",
         "roll",
         "--cluster-settings",
@@ -221,6 +222,10 @@ def validate_acceptance_facts(evidence: dict[str, Any], teardown: dict[str, Any]
     for name, expected in expected_counts.items():
         if type(evidence.get(name)) is not int or evidence[name] != expected:
             raise ValueError(f"incorrect {name}, expected {expected}")
+    traffic = evidence.get("answered_per_traffic_exit")
+    if (not isinstance(traffic, list) or len(traffic) != 6
+            or any(type(count) is not int or count <= 0 for count in traffic)):
+        raise ValueError("expected answered traffic on all six load-balanced exits")
     if evidence.get("return_to_off_confirmed_for_every_relay") is not True:
         raise ValueError("acceptance did not confirm every relay returned to Redis off")
     lanes = evidence.get("lanes")
@@ -231,7 +236,7 @@ def validate_acceptance_facts(evidence: dict[str, Any], teardown: dict[str, Any]
         phase, route = probe["phase"], probe["route"]
         ingress, owner, device = (probe.get(k) for k in ("ingress_relay", "owner_relay", "exit"))
         if (any(type(i) is not int or i not in range(3) for i in (ingress, owner))
-                or ingress == owner or type(device) is not int or device not in range(6)):
+                or ingress == owner or type(device) is not int or device != 6 + owner):
             raise ValueError(f"{phase} did not route a real fixture exit across two relays")
         # The rolling harness replaces exactly the first relay.
         if ((route == "candidate_to_prior" and ingress != 0)

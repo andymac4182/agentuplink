@@ -528,7 +528,11 @@ def _hedge_observation_errors(record, scenario, variant, repeat):
         if starts_alternate:
             if not _is_int(alternate_start) or not _is_int(primary_start):
                 errors.append(f"hedge operation {operation_id} has no alternate start")
-            elif alternate_start < primary_start + 40_000_000:
+            # Both peer timestamps use request submission as zero. The
+            # scheduler arms its timer before the primary task is polled.
+            elif alternate_start < primary_start:
+                errors.append(f"hedge operation {operation_id} started before the primary")
+            elif alternate_start < 40_000_000:
                 errors.append(f"hedge operation {operation_id} started before the 40 ms hedge")
         elif alternate_start is not None:
             errors.append(f"hedge operation {operation_id} unexpectedly started an alternate")
