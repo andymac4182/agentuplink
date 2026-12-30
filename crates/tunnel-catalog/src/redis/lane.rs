@@ -1380,7 +1380,7 @@ impl LaneActor {
 }
 
 fn increment_saturating(counter: &AtomicU64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+    let _ = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         value.checked_add(1)
     });
 }
