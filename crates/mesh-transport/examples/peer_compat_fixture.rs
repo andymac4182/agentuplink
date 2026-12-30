@@ -304,7 +304,7 @@ async fn serve_connection(
     loop {
         let pending = tokio::select! {
             biased;
-            _ = drain.wait_for(|closing| *closing) => {
+            _ = async { let _ = drain.wait_for(|closing| *closing).await; } => {
                 server
                     .graceful_shutdown(0)
                     .await
