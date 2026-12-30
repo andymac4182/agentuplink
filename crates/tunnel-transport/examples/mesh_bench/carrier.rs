@@ -682,7 +682,8 @@ pub struct Client {
     peer: SocketAddr,
     tls: Option<tokio_rustls::TlsConnector>,
     pool: Pool,
-    pub dials: AtomicUsize,
+    tcp_dials: AtomicUsize,
+    quic_endpoint: Option<quinn::Endpoint>,
 }
 
 pub struct ActiveStream(Arc<AtomicUsize>);
@@ -709,6 +710,7 @@ impl Client {
             .then(|| pem.tls(alpn))
             .transpose()?
             .map(|(_, client)| tokio_rustls::TlsConnector::from(Arc::new(client)));
+        let mut quic_endpoint = None;
         let pool = if tuning.adapter == "standalone" {
             let (_, client_config) = pem.tls(b"h3")?;
             let tls = standalone_h3::ClientTls::new(
@@ -732,6 +734,7 @@ impl Client {
                     let config = tuning.client_config(&pem, &limits)?;
                     let mut endpoint = endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?;
                     endpoint.set_default_client_config(config);
+                    quic_endpoint = Some(endpoint.clone());
                     Pool::H3(
                         PeerClient::new_with_pin_provider(endpoint, pem.pins()?, limits)?,
                         PeerDestination::new(peer, "localhost"),
@@ -781,6 +784,7 @@ impl Client {
                     let config = tuning.client_config(&pem, &limits)?;
                     let mut endpoint = endpoint(None, ([0, 0, 0, 0], 0).into(), &tuning)?;
                     endpoint.set_default_client_config(config);
+                    quic_endpoint = Some(endpoint.clone());
                     Pool::H3(
                         PeerClient::new_with_pin_provider(endpoint, pem.pins()?, limits)?
                             .with_carriers(
@@ -797,12 +801,23 @@ impl Client {
             peer,
             tls,
             pool,
-            dials: AtomicUsize::new(0),
+            tcp_dials: AtomicUsize::new(0),
+            quic_endpoint,
         })
     }
 
+    /// Count the physical handshakes, independent of configured pool size.
+    pub fn dials(&self) -> u64 {
+        let quic = match &self.pool {
+            Pool::Standalone(client) => Some(&client.endpoint),
+            _ => self.quic_endpoint.as_ref(),
+        };
+        self.tcp_dials.load(Ordering::Relaxed) as u64
+            + quic.map_or(0, |endpoint| endpoint.stats().outgoing_handshakes)
+    }
+
     async fn tcp(&self) -> Result<Box<dyn Io>, Error> {
-        self.dials.fetch_add(1, Ordering::Relaxed);
+        self.tcp_dials.fetch_add(1, Ordering::Relaxed);
         let stream = TcpStream::connect(self.peer).await?;
         stream.set_nodelay(self.tuning.nodelay)?;
         Ok(match &self.tls {

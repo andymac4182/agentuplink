@@ -1,6 +1,10 @@
 //! What the two relays do: the owner's answers, the ingress's load, and the
 //! measurements.
 
+mod admitted;
+mod measured;
+
+use mesh_transport::isolation::WorkClass;
 use std::{
     collections::{BTreeMap, HashMap},
     fmt::Write as _,
@@ -15,13 +19,13 @@ use bytes::Bytes;
 use mesh_test_support::{
     measurement::{
         LoadModel, LogicalOperation, MAX_MEASUREMENT_OPERATIONS, MeasurementCollector,
-        MeasurementPlan, MeasurementRecord, OperationOutcome, compare_matched,
+        MeasurementPlan, MeasurementRecord, compare_matched,
     },
     qualification::{FixtureAvailability, FixtureRecord, RunMetadata},
 };
 use tokio::{
     task::JoinSet,
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep, sleep_until},
 };
 
 use crate::{
@@ -261,6 +265,9 @@ struct Outcome {
     delays: Vec<u32>,
     bytes: u64,
     errors: u64,
+    refusals: u64,
+    timeouts: u64,
+    admission_json: Option<String>,
     first_error: Option<String>,
     verified_replies: u64,
     verified_reply_bytes: u64,
@@ -287,6 +294,8 @@ impl Outcome {
         self.delays.extend(other.delays);
         self.bytes += other.bytes;
         self.errors += other.errors;
+        self.refusals += other.refusals;
+        self.timeouts += other.timeouts;
         self.verified_replies += other.verified_replies;
         self.verified_reply_bytes += other.verified_reply_bytes;
         self.verified_requests += other.verified_requests;
@@ -313,32 +322,8 @@ impl Outcome {
         self.verified_request_bytes += input_bytes as u64;
     }
 
-    fn record_call(
-        &mut self,
-        id: u64,
-        submitted_at: Instant,
-        completed_at: Instant,
-        outcome: OperationOutcome,
-        useful_bytes: u64,
-        corrupt_responses: u32,
-    ) {
-        self.measurement_operations.push(LogicalOperation {
-            id,
-            submitted_at: submitted_at.into_std(),
-            completed_at: completed_at.into_std(),
-            queue_delay: None,
-            outcome,
-            attempts: 1,
-            retries: 0,
-            duplicate_attempts: 0,
-            corrupt_responses,
-            attempted_wire_bytes: None,
-            useful_bytes,
-        });
-    }
-
     fn json(mut self, name: &str, window: Window, measurement: Option<String>) -> String {
-        let done = if name == "call" {
+        let done = if name == "call" || self.admission_json.is_some() {
             self.call_completions
         } else {
             self.delays.len() as u64
@@ -376,6 +361,9 @@ impl Outcome {
         );
         if let Some(error) = &self.first_error {
             let _ = write!(text, ",\"error\":\"{error}\"");
+        }
+        if let Some(fields) = self.admission_json {
+            text.push_str(&fields);
         }
         if let Some(measurement) = measurement {
             let _ = write!(text, ",\"measurement\":{measurement}");
@@ -465,9 +453,20 @@ fn call_measurement(
         .get("variant")
         .cloned()
         .unwrap_or_else(|| "unpaired".to_owned());
+    let bulk = phase.contains_key("bytes") && phase.contains_key("dir");
     let plan = MeasurementPlan {
-        scenario: "mesh-bench-call".to_owned(),
-        operation_class: "forwarded_peer_call".to_owned(),
+        scenario: if bulk {
+            "mesh-bench-bulk"
+        } else {
+            "mesh-bench-call"
+        }
+        .to_owned(),
+        operation_class: if bulk {
+            "forwarded_peer_bulk"
+        } else {
+            "forwarded_peer_call"
+        }
+        .to_owned(),
         load: LoadModel::ClosedLoop { concurrency },
         warmup,
         duration,
@@ -694,6 +693,27 @@ async fn call<const VERIFY_PAYLOAD: bool>(
     output: u64,
     wait_for_head: bool,
 ) -> Result<u64, Error> {
+    call_with_pause::<VERIFY_PAYLOAD>(
+        client,
+        bodies,
+        path,
+        input,
+        output,
+        wait_for_head,
+        Duration::ZERO,
+    )
+    .await
+}
+
+async fn call_with_pause<const VERIFY_PAYLOAD: bool>(
+    client: &Client,
+    bodies: &Bodies,
+    path: &str,
+    input: usize,
+    output: u64,
+    wait_for_head: bool,
+    pause: Duration,
+) -> Result<u64, Error> {
     let mut exchange = client.open(path).await?;
     exchange.send.send(bodies.envelope.clone()).await?;
     if wait_for_head {
@@ -708,6 +728,9 @@ async fn call<const VERIFY_PAYLOAD: bool>(
     exchange.send.finish().await?;
     if !wait_for_head {
         exchange.receive.head().await?;
+    }
+    if !pause.is_zero() {
+        sleep(pause).await;
     }
     let mut received = 0;
     while let Some(part) = exchange.receive.receive().await? {
@@ -857,106 +880,6 @@ async fn calls(
     while let Some(done) = tasks.join_next().await {
         outcome.merge(done.expect("a call task"));
     }
-    outcome
-}
-
-async fn calls_measured(
-    client: Arc<Client>,
-    bodies: Arc<Bodies>,
-    options: HashMap<String, String>,
-    window: Window,
-    route: &str,
-    recording: Arc<CallRecorder>,
-) -> Outcome {
-    let input = number(&options, "in", 256) as usize;
-    let output = number(&options, "out", 1_024);
-    let wait = number(&options, "wait", 1) == 1;
-    let path = Arc::new(format!("{route}?in={input}&out={output}"));
-    let mut tasks = JoinSet::new();
-    for _ in 0..number(&options, "c", 32) {
-        let (client, bodies, path, recording) = (
-            client.clone(),
-            bodies.clone(),
-            path.clone(),
-            recording.clone(),
-        );
-        tasks.spawn(async move {
-            let mut outcome = Outcome::default();
-            while Instant::now() < window.end {
-                let submitted_at = Instant::now();
-                if submitted_at >= window.end {
-                    break;
-                }
-                let id = if window.holds(submitted_at) {
-                    let Some(id) = recording.start() else {
-                        break;
-                    };
-                    Some(id)
-                } else {
-                    None
-                };
-                let (response, failed_outcome, corrupt_responses) = match timeout(
-                    MAX_MEASURED_CALL_TIMEOUT,
-                    call::<true>(&client, &bodies, &path, input, output, wait),
-                )
-                .await
-                {
-                    Ok(Ok(useful_bytes)) => (Ok(useful_bytes), OperationOutcome::Error, 0),
-                    Ok(Err(error)) if error.as_ref().downcast_ref::<ReplyMismatch>().is_some() => {
-                        (Err(error), OperationOutcome::CorruptResponse, 1)
-                    }
-                    Ok(Err(error)) => (Err(error), OperationOutcome::Error, 0),
-                    Err(_) => (
-                        Err("measured call exceeded the 60-second operation bound".into()),
-                        OperationOutcome::TimedOut,
-                        0,
-                    ),
-                };
-                match response {
-                    Ok(useful_bytes) => {
-                        let completed_at = Instant::now();
-                        if window.holds(completed_at) {
-                            outcome.verified_call(input, output);
-                        }
-                        outcome.call_finished(window, submitted_at, completed_at, useful_bytes);
-                        if let Some(id) = id {
-                            outcome.record_call(
-                                id,
-                                submitted_at,
-                                completed_at,
-                                OperationOutcome::Verified,
-                                useful_bytes,
-                                0,
-                            );
-                            recording.finish();
-                        }
-                    }
-                    Err(error) => {
-                        let completed_at = Instant::now();
-                        outcome.failed(&error);
-                        if let Some(id) = id {
-                            outcome.record_call(
-                                id,
-                                submitted_at,
-                                completed_at,
-                                failed_outcome,
-                                0,
-                                corrupt_responses,
-                            );
-                            recording.finish();
-                        }
-                        sleep(Duration::from_millis(5)).await;
-                    }
-                }
-            }
-            outcome
-        });
-    }
-    let mut outcome = Outcome::default();
-    while let Some(done) = tasks.join_next().await {
-        outcome.merge(done.expect("a measured call task"));
-    }
-    outcome.peak_in_flight = recording.peak_in_flight.load(Ordering::Relaxed);
     outcome
 }
 
@@ -1191,6 +1114,7 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
     }
     let mut matched_records = Vec::new();
     for (phase_index, phase) in phases.iter().enumerate() {
+        let admission = admitted::Phase::from_options(options, &mode, clients.len(), phase)?;
         let seconds = phase
             .split('+')
             .map(|load| number(&parse(load), "dur", 5))
@@ -1217,9 +1141,14 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             (0..load_count).map(|_| None).collect();
         for (index, load) in phase.split('+').enumerate() {
             let name = load.split(',').next().unwrap_or("").trim().to_owned();
-            let values = parse(load);
+            let mut values = parse(load);
             let route = call_path(&mode, &name, &values)?;
-            let recording = if measure && name == "call" {
+            let recording = if measure && (name == "call" || admission.is_some()) {
+                let (class, pause) = if name == "bulk" {
+                    (WorkClass::Bulk, admitted::bulk_config(&mut values)?)
+                } else {
+                    (WorkClass::Rpc, Duration::ZERO)
+                };
                 let measurement = call_measurement(
                     options,
                     &values,
@@ -1229,7 +1158,14 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
                     warmup,
                     duration,
                 )?;
-                let recording = measurement.recorder.clone();
+                let recording = Arc::new(measured::Measured::new(
+                    class,
+                    route,
+                    &values,
+                    pause,
+                    admission.clone(),
+                    measurement.recorder.clone(),
+                )?);
                 measurements[index] = Some(measurement);
                 Some(recording)
             } else {
@@ -1243,15 +1179,11 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
                 let recording = recording.clone();
                 loads.spawn(async move {
                     let (outcome, window) = match name.as_str() {
-                        "call" => {
-                            let outcome = if let Some(recording) = recording {
-                                calls_measured(client, bodies, values, window, route, recording)
-                                    .await
-                            } else {
-                                calls(client, bodies, values, window, route).await
-                            };
-                            (outcome, window)
+                        "call" | "bulk" if recording.is_some() => {
+                            let plan = recording.expect("measured load");
+                            (plan.run(client, bodies, window).await, window)
                         }
+                        "call" => (calls(client, bodies, values, window, route).await, window),
                         "bulk" => (bulk(client, bodies, values, window).await, window),
                         "echo" => (echo(client, values, window).await, window),
                         "transfer" => transfer(client, bodies, values, route).await,
@@ -1305,6 +1237,21 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             tcp_memory_kib(),
             udp_memory_kib(),
         );
+        let dials = clients.iter().map(|client| client.dials()).sum::<u64>();
+        let phase_metrics = if let Some(phase) = &admission {
+            let operations = |class: &str| {
+                results
+                    .iter()
+                    .flatten()
+                    .find(|(name, _, _)| name == class)
+                    .map(|(_, result, _)| result.measurement_operations.as_slice())
+                    .unwrap_or_default()
+            };
+            let overlap = admitted::overlap_count(operations("call"), operations("bulk"), window);
+            Some(phase.report(dials, overlap)?)
+        } else {
+            None
+        };
         let mut load_json = Vec::new();
         for (index, result) in results.into_iter().enumerate() {
             let Some((name, mut outcome, measured_window)) = result else {
@@ -1312,6 +1259,18 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             };
             let measurement = if let Some(measurement) = measurements[index].take() {
                 let operations = std::mem::take(&mut outcome.measurement_operations);
+                if let Some(phase) = &admission {
+                    let class = if name == "call" {
+                        WorkClass::Rpc
+                    } else {
+                        WorkClass::Bulk
+                    };
+                    outcome.admission_json = Some(phase.metrics(class).json(
+                        &operations,
+                        outcome.refusals,
+                        outcome.timeouts,
+                    ));
+                }
                 Some(finish_call_measurement(
                     measurement,
                     operations,
@@ -1368,12 +1327,14 @@ pub async fn run(options: &Options, phases: &[String]) -> Result<(), Error> {
             OPERATION.as_millis(),
             peer_defaults.handshake_timeout.as_millis(),
             resource_json,
-            clients
-                .iter()
-                .map(|client| client.dials.load(Ordering::Relaxed))
-                .sum::<usize>(),
+            dials,
             loads
         );
+        if let Some(fields) = phase_metrics {
+            row.pop();
+            row.push_str(&fields);
+            row.push('}');
+        }
         if measure && phase_index + 1 == phases.len() {
             let (comparisons, errors) = matched_comparisons(std::mem::take(&mut matched_records));
             append_json_array_field(&mut row, "matched_comparisons", &comparisons);

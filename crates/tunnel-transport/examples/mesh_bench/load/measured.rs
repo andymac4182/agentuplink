@@ -1,0 +1,195 @@
+//! Repeated, finite, fully validated calls for the closed-loop collector.
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use mesh_test_support::measurement::{LogicalOperation, OperationOutcome};
+use mesh_transport::isolation::WorkClass;
+use tokio::{
+    task::JoinSet,
+    time::{Instant, sleep, timeout_at},
+};
+
+use super::{
+    Bodies, CallRecorder, Client, Error, MAX_MEASURED_CALL_TIMEOUT, Outcome, ReplyMismatch, Window,
+    admitted, call_with_pause, number,
+};
+
+pub(super) struct Measured {
+    callers: u64,
+    class: WorkClass,
+    input: usize,
+    output: u64,
+    charge: usize,
+    wait: bool,
+    pause: Duration,
+    path: String,
+    admission: Option<Arc<admitted::Phase>>,
+    recorder: Arc<CallRecorder>,
+}
+
+struct Attempt {
+    result: Result<u64, Error>,
+    outcome: OperationOutcome,
+    queue_delay: Option<Duration>,
+    attempts: u32,
+}
+
+impl Measured {
+    pub(super) fn new(
+        class: WorkClass,
+        route: &str,
+        values: &HashMap<String, String>,
+        pause: Duration,
+        admission: Option<Arc<admitted::Phase>>,
+        recorder: Arc<CallRecorder>,
+    ) -> Result<Self, Error> {
+        let input = usize::try_from(number(values, "in", 256))?;
+        let output = number(values, "out", 1024);
+        Ok(Self {
+            callers: number(values, "c", 32),
+            class,
+            input,
+            output,
+            pause,
+            admission,
+            recorder,
+            charge: admitted::charge(input, output)?,
+            wait: number(values, "wait", 1) == 1,
+            path: format!("{route}?in={input}&out={output}"),
+        })
+    }
+
+    async fn perform(&self, client: &Client, bodies: &Bodies, submitted: Instant) -> Attempt {
+        let deadline = submitted + MAX_MEASURED_CALL_TIMEOUT;
+        let permit = match admitted::admit(
+            self.admission.as_deref(),
+            self.class,
+            self.charge,
+            submitted,
+            deadline,
+        )
+        .await
+        {
+            Ok(permit) => permit,
+            Err(error) => {
+                return Attempt {
+                    outcome: admitted::refusal(&error),
+                    result: Err(error.into()),
+                    queue_delay: Some(submitted.elapsed()),
+                    attempts: 0,
+                };
+            }
+        };
+        let queue_delay = permit.queued;
+        let response = timeout_at(
+            deadline,
+            call_with_pause::<true>(
+                client,
+                bodies,
+                &self.path,
+                self.input,
+                self.output,
+                self.wait,
+                self.pause,
+            ),
+        )
+        .await;
+        drop(permit);
+        let (result, outcome) = match response {
+            Ok(Ok(bytes)) => (Ok(bytes), OperationOutcome::Verified),
+            Ok(Err(error)) if error.as_ref().downcast_ref::<ReplyMismatch>().is_some() => {
+                (Err(error), OperationOutcome::CorruptResponse)
+            }
+            Ok(Err(error)) => (Err(error), OperationOutcome::Error),
+            Err(_) => (
+                Err("measured operation exceeded its deadline".into()),
+                OperationOutcome::TimedOut,
+            ),
+        };
+        Attempt {
+            result,
+            outcome,
+            queue_delay,
+            attempts: 1,
+        }
+    }
+
+    async fn worker(&self, client: &Client, bodies: &Bodies, window: Window) -> Outcome {
+        let mut outcome = Outcome::default();
+        loop {
+            let submitted_at = Instant::now();
+            if submitted_at >= window.end {
+                break;
+            }
+            let id = if window.holds(submitted_at) {
+                let Some(id) = self.recorder.start() else {
+                    break;
+                };
+                Some(id)
+            } else {
+                None
+            };
+            let attempt = self.perform(client, bodies, submitted_at).await;
+            let completed_at = Instant::now();
+            let useful_bytes = match &attempt.result {
+                Ok(bytes) => {
+                    if window.holds(completed_at) {
+                        outcome.verified_call(self.input, self.output);
+                    }
+                    outcome.call_finished(window, submitted_at, completed_at, *bytes);
+                    *bytes
+                }
+                Err(error) => {
+                    outcome.failed(error);
+                    outcome.refusals += u64::from(attempt.outcome == OperationOutcome::Rejected);
+                    outcome.timeouts += u64::from(attempt.outcome == OperationOutcome::TimedOut);
+                    0
+                }
+            };
+            if let Some(id) = id {
+                outcome.measurement_operations.push(LogicalOperation {
+                    id,
+                    submitted_at: submitted_at.into_std(),
+                    completed_at: completed_at.into_std(),
+                    queue_delay: attempt.queue_delay,
+                    outcome: attempt.outcome,
+                    attempts: attempt.attempts,
+                    retries: 0,
+                    duplicate_attempts: 0,
+                    corrupt_responses: u32::from(
+                        attempt.outcome == OperationOutcome::CorruptResponse,
+                    ),
+                    attempted_wire_bytes: None,
+                    useful_bytes,
+                });
+                self.recorder.finish();
+            }
+            if attempt.result.is_err() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+        outcome
+    }
+
+    pub(super) async fn run(
+        self: Arc<Self>,
+        client: Arc<Client>,
+        bodies: Arc<Bodies>,
+        window: Window,
+    ) -> Outcome {
+        let mut tasks = JoinSet::new();
+        for _ in 0..self.callers {
+            let (client, bodies, plan) = (client.clone(), bodies.clone(), self.clone());
+            tasks.spawn(async move { plan.worker(&client, &bodies, window).await });
+        }
+        let mut outcome = Outcome::default();
+        while let Some(done) = tasks.join_next().await {
+            outcome.merge(done.expect("a measured exchange task"));
+        }
+        outcome.peak_in_flight = self.recorder.peak_in_flight.load(Ordering::Relaxed);
+        outcome
+    }
+}
