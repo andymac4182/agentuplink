@@ -2,12 +2,13 @@ use std::future::Future;
 
 use bytes::Bytes;
 use http::Response;
+use mesh_http::ReceivedChunk;
 use tokio::time::Instant as TokioInstant;
 use tunnel_cluster::peer_frame::{
     EncodedRecord, PeerFrameError, PeerRecord, PeerRecordDecoder, PeerRecordKind, StreamBudget,
 };
 use tunnel_transport::{
-    PeerBodyChunk, PeerClientRecv, PeerClientSend, PeerSendBody, PeerServerRecv, PeerServerSend,
+    PeerClientRecv, PeerClientSend, PeerSendBody, PeerServerRecv, PeerServerSend,
     PeerTransportError,
 };
 
@@ -94,14 +95,15 @@ pub(super) async fn within_admission<T>(
     }
 }
 
-/// A received chunk and how much of it is decoded.
+/// Own the transport charge until the last byte is decoded, including
+/// across cancelled waits. No other reader needs a shared reservation.
 pub(super) struct Unread {
-    chunk: PeerBodyChunk,
+    chunk: ReceivedChunk,
     decoded: usize,
 }
 
-impl From<PeerBodyChunk> for Unread {
-    fn from(chunk: PeerBodyChunk) -> Self {
+impl From<ReceivedChunk> for Unread {
+    fn from(chunk: ReceivedChunk) -> Self {
         Self { chunk, decoded: 0 }
     }
 }
@@ -118,17 +120,15 @@ pub(super) async fn decode_when_room(
     let Some(Unread { chunk, decoded }) = unread else {
         return Ok(None);
     };
-    let rest = &chunk.as_bytes()[*decoded..];
-    let part = decoder.first_record(rest);
+    let rest = &chunk.as_ref()[*decoded..];
     let budget = decoder.stream_budget().clone();
-    let decoding = budget.when_there_is_room(|| decoder.push(&rest[..part]));
-    let mut records = within_admission(decoding, deadline, admission_cancellation).await?;
+    let decoding = budget.when_there_is_room(|| decoder.push_first(rest));
+    let (part, record) = within_admission(decoding, deadline, admission_cancellation).await?;
     *decoded += part;
     if part == rest.len() {
         *unread = None;
     }
-    debug_assert!(records.len() <= 1);
-    Ok(records.pop())
+    Ok(record)
 }
 
 pub(super) async fn send_client_chunks(
@@ -325,11 +325,11 @@ pub(super) async fn recv_client_chunk(
     recv: &mut PeerClientRecv,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
     deadline: Option<tokio::time::Instant>,
-) -> Result<Option<tunnel_transport::PeerBodyChunk>, PeerRuntimeError> {
+) -> Result<Option<ReceivedChunk>, PeerRuntimeError> {
     let receive = async {
         match deadline {
-            Some(deadline) => recv.recv_chunk_until(deadline).await,
-            None => recv.recv_chunk().await,
+            Some(deadline) => recv.recv_owned_chunk_until(deadline).await,
+            None => recv.recv_owned_chunk().await,
         }
     };
     if let Some(admission_cancellation) = admission_cancellation {
@@ -365,11 +365,11 @@ pub(super) async fn recv_server_chunk(
     recv: &mut PeerServerRecv,
     admission_cancellation: Option<&PeerAdmissionCancellation>,
     deadline: Option<tokio::time::Instant>,
-) -> Result<Option<tunnel_transport::PeerBodyChunk>, PeerRuntimeError> {
+) -> Result<Option<ReceivedChunk>, PeerRuntimeError> {
     let receive = async {
         match deadline {
-            Some(deadline) => recv.recv_chunk_until(deadline).await,
-            None => recv.recv_chunk().await,
+            Some(deadline) => recv.recv_owned_chunk_until(deadline).await,
+            None => recv.recv_owned_chunk().await,
         }
     };
     if let Some(admission_cancellation) = admission_cancellation {
@@ -396,5 +396,63 @@ pub(super) async fn recv_server_chunk(
         result
     } else {
         receive.await.map_err(Into::into)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use mesh_http::BodyBudget;
+    use tunnel_cluster::peer_frame::{ConnectionBudget, TotalBytes};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_decode_keeps_the_unread_tail_and_its_transport_charge() {
+        let sender = ConnectionBudget::new().open_stream().unwrap();
+        let frame = |body: &[u8]| {
+            sender
+                .encode_parts(PeerRecordKind::ConsumerChunk, &[body])
+                .unwrap()
+                .wire()
+        };
+        let first = frame(b"first");
+        let second = frame(b"other");
+        let limit = TotalBytes::new(first.len());
+        let stream = ConnectionBudget::within(&limit).open_stream().unwrap();
+        let mut decoder = PeerRecordDecoder::new(stream);
+        let input = Bytes::from([first.as_ref(), second.as_ref()].concat());
+        let len = input.len();
+        let transport = BodyBudget::new(Default::default(), len, len, len);
+        let mut unread = Some(Unread::from(transport.receive_owned(input).unwrap()));
+        let deadline = TokioInstant::now() + Duration::from_secs(5);
+        let held = decode_when_room(&mut decoder, &mut unread, deadline, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(held.body(), b"first");
+        assert_eq!(limit.held(), len / 2);
+        {
+            let stalled = decode_when_room(&mut decoder, &mut unread, deadline, None);
+            tokio::pin!(stalled);
+            assert!(futures_util::poll!(stalled).is_pending());
+        }
+        assert_eq!(transport.stream_bytes(), len);
+        assert_eq!(transport.connection_bytes(), len);
+        assert_eq!(limit.held(), len / 2);
+        drop(held);
+        let tail = decode_when_room(&mut decoder, &mut unread, deadline, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tail.body(), b"other");
+        assert!(unread.is_none());
+        assert_eq!(transport.connection_bytes(), 0);
+        assert_eq!(transport.stream_bytes(), 0);
+        assert_eq!(limit.held(), len / 2);
+        drop(tail);
+        assert_eq!(limit.held(), 0);
+        decoder.finish().unwrap();
     }
 }

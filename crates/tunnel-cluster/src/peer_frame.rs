@@ -1619,6 +1619,32 @@ impl PeerRecordDecoder {
         Ok(output)
     }
 
+    /// Consume at most the first record, returning bytes consumed and the
+    /// completed record, if any. A full budget leaves all input retryable.
+    ///
+    /// A complete record at a boundary needs no batch plan, reservation
+    /// vector or output vector. Keep fragmented records on the same state
+    /// machine as [`Self::push`], including empty input and partial prefixes.
+    pub fn push_first(
+        &mut self,
+        input: &[u8],
+    ) -> Result<(usize, Option<PeerRecord>), PeerFrameError> {
+        if self.prefix_len == 0
+            && self.pending.is_none()
+            && let Some((prefix, rest)) = input.split_first_chunk::<PREFIX_LEN>()
+        {
+            let (kind, len) = parse_prefix(prefix)?;
+            if let Some(body) = rest.get(..len) {
+                let record = self.stream.record_from_slice(kind, body)?;
+                return Ok((PREFIX_LEN + len, Some(record)));
+            }
+        }
+        let part = self.first_record(input);
+        let mut records = self.push(&input[..part])?;
+        debug_assert!(records.len() <= 1);
+        Ok((part, records.pop()))
+    }
+
     /// How much of `input` belongs to its first record, new or in progress.
     ///
     /// Pushed one record at a time, input never needs room for more than the
@@ -1910,6 +1936,65 @@ mod tests {
                 decoder.push(&too_large),
                 Err(PeerFrameError::BodyTooLarge { .. })
             ));
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn push_first_stops_at_each_boundary_for_every_split() {
+        let examples: &[(PeerRecordKind, &[u8])] = &[
+            (PeerRecordKind::Keepalive, &[]),
+            (PeerRecordKind::CompleteDeviceData, &[1, 2, 255]),
+            (PeerRecordKind::CompleteControlText, "λ".as_bytes()),
+            (PeerRecordKind::ConsumerChunk, b"tail"),
+            (PeerRecordKind::Close, &[3, 232]),
+        ];
+        let wire: Vec<_> = examples
+            .iter()
+            .flat_map(|&(kind, body)| encoded(kind, body))
+            .collect();
+        for split in 0..=wire.len() {
+            let budget = ConnectionBudget::new();
+            let mut decoder = PeerRecordDecoder::new(budget.open_stream().unwrap());
+            let mut expected = examples.iter();
+            for mut input in [&wire[..split], &wire[split..]] {
+                while !input.is_empty() {
+                    let length = decoder.first_record(input);
+                    let (consumed, record) = decoder.push_first(input).unwrap();
+                    assert_eq!(consumed, length);
+                    assert!(consumed > 0);
+                    input = &input[consumed..];
+                    if let Some(record) = record {
+                        let &(kind, body) = expected.next().unwrap();
+                        assert_eq!((record.kind(), record.body()), (kind, body));
+                        assert_eq!(budget.reserved_bytes(), PREFIX_LEN + body.len());
+                    }
+                }
+            }
+            assert!(expected.next().is_none());
+            decoder.finish().unwrap();
+            assert_eq!(budget.reserved_bytes(), 0);
+        }
+    }
+
+    #[test]
+    fn push_first_matches_batch_validation_without_looking_past_a_valid_record() {
+        let good = encoded(PeerRecordKind::CompleteControlText, b"a");
+        let mut cases = vec![Vec::new()];
+        for (index, byte) in [(0, 1), (4, 255), (5, 1), (6, 1), (PREFIX_LEN, 255)] {
+            let mut bad = good.clone();
+            bad[index] = byte;
+            cases.push(bad);
+        }
+        let budget = ConnectionBudget::new();
+        let mut decoder = PeerRecordDecoder::new(budget.open_stream().unwrap());
+        for bad in cases {
+            let combined = [good.as_slice(), bad.as_slice()].concat();
+            let (len, record) = decoder.push_first(&combined).unwrap();
+            assert_eq!(len, good.len());
+            assert_eq!(record.unwrap().body(), b"a");
+            let error = decoder.push(&bad).unwrap_err();
+            assert_eq!(decoder.push_first(&bad).unwrap_err(), error);
             assert_eq!(budget.reserved_bytes(), 0);
         }
     }
