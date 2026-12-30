@@ -1,6 +1,7 @@
 """Offline staging checks using a synthetic committed candidate and Rustdoc tree."""
 
 import hashlib
+import importlib.util
 import json
 from copy import deepcopy
 from pathlib import Path
@@ -10,6 +11,11 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().with_name("stage-mesh-docs.py")
+MANIFEST_SPEC = importlib.util.spec_from_file_location(
+    "mesh_release_manifest_stage_test", SCRIPT.with_name("mesh-release-manifest.py")
+)
+MANIFEST = importlib.util.module_from_spec(MANIFEST_SPEC)
+MANIFEST_SPEC.loader.exec_module(MANIFEST)
 SOURCE_LINKS = (
     "docs/shared-mesh.md",
     "docs/reusable-crates.md",
@@ -29,21 +35,13 @@ SOURCE_LINKS = (
     "crates/mesh-transport/Cargo.toml",
 )
 PROFILE_CONFIGS = {
-    "mesh-cache-default-consumer": {
-        "features": [], "default_features": True, "dependencies": [], "target": "host",
-    },
-    "mesh-cache-minimal-consumer": {
-        "features": [], "default_features": False, "dependencies": [], "target": "host",
-    },
-    "mesh-transport-http2-consumer": {
-        "features": ["http2"], "default_features": False, "dependencies": [], "target": "host",
-    },
-    "mesh-transport-http3-consumer": {
-        "features": ["http3"], "default_features": False, "dependencies": [], "target": "host",
-    },
-    "mesh-transport-http2-http3-consumer": {
-        "features": ["http2", "http3"], "default_features": False, "dependencies": [], "target": "host",
-    },
+    name: {
+        "features": list(features),
+        "default_features": uses_defaults,
+        "dependencies": [],
+        "target": "host",
+    }
+    for name, (_, features, uses_defaults) in MANIFEST.REQUIRED_PROFILE_SPECS.items()
 }
 
 

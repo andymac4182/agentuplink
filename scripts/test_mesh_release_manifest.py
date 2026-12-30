@@ -1,6 +1,7 @@
 """Exercise mesh manifest generation and rejection from a clean consumer checkout."""
 
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -9,6 +10,9 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().with_name("mesh-release-manifest.py")
+MANIFEST_SPEC = importlib.util.spec_from_file_location("mesh_release_manifest_test", SCRIPT)
+MANIFEST = importlib.util.module_from_spec(MANIFEST_SPEC)
+MANIFEST_SPEC.loader.exec_module(MANIFEST)
 
 
 class MeshReleaseManifestTests(unittest.TestCase):
@@ -54,6 +58,7 @@ class MeshReleaseManifestTests(unittest.TestCase):
 name = "{name}"
 version = "0.1.0"
 rust-version = "1.95"
+publish = false
 ''')
         lock = self.write(self.source, "Cargo.lock", "version = 4\n")
         self.previous = self.commit()
@@ -240,6 +245,27 @@ rust-version = "1.95"
         self.assertIn("expected a full immutable Git commit", self.run_manifest(candidate="HEAD").stderr)
         self.previous = "0" * 40
         self.assertNotEqual(self.run_manifest().returncode, 0)
+
+    def test_publishable_mesh_package_is_rejected_from_source(self):
+        package = self.source / "crates/mesh-cache/Cargo.toml"
+        package.write_text(package.read_text(encoding="utf-8").replace("publish = false", "publish = true"), encoding="utf-8")
+        commit = self.commit()
+        with self.assertRaisesRegex(ValueError, "publish = false"):
+            MANIFEST.source_inventory(self.source, commit)
+
+    def test_committed_inventory_requires_the_complete_protocol_patch_set(self):
+        workspace = self.source / "Cargo.toml"
+        original = workspace.read_text(encoding="utf-8")
+        workspace.write_text(
+            original.replace(
+                'protocol-patches = ["h3", "h3-quinn", "quinn-proto"]',
+                'protocol-patches = ["h3", "h3-quinn"]',
+            ),
+            encoding="utf-8",
+        )
+        commit = self.commit()
+        with self.assertRaisesRegex(ValueError, "all coupled protocol patches"):
+            MANIFEST.source_inventory(self.source, commit)
 
 
 if __name__ == "__main__":

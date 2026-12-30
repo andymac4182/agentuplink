@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import hashlib
 from html import escape
 from html.parser import HTMLParser
+from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
@@ -23,6 +24,14 @@ FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 RELEASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 STAGE_PAGE_SCHEMA = "2"
 SELECTOR_SCHEMA = "2"
+MANIFEST_SPEC = spec_from_file_location(
+    "mesh_release_manifest", Path(__file__).with_name("mesh-release-manifest.py")
+)
+if MANIFEST_SPEC is None or MANIFEST_SPEC.loader is None:
+    raise RuntimeError("could not load the shared mesh release manifest implementation")
+MANIFEST_MODULE = module_from_spec(MANIFEST_SPEC)
+MANIFEST_SPEC.loader.exec_module(MANIFEST_MODULE)
+REQUIRED_PROFILE_SPECS = MANIFEST_MODULE.REQUIRED_PROFILE_SPECS
 SOURCE_LINKS = (
     ("Shared mesh guide", "docs/shared-mesh.md"),
     ("Reusable crate guide", "docs/reusable-crates.md"),
@@ -41,14 +50,7 @@ SOURCE_LINKS = (
     ("mesh-cache feature manifest", "crates/mesh-cache/Cargo.toml"),
     ("mesh-transport feature manifest", "crates/mesh-transport/Cargo.toml"),
 )
-REQUIRED_PROFILE_SPECS = {
-    "mesh-cache-default-consumer": ("mesh-cache", (), True),
-    "mesh-cache-minimal-consumer": ("mesh-cache", (), False),
-    "mesh-transport-http2-consumer": ("mesh-transport", ("http2",), False),
-    "mesh-transport-http3-consumer": ("mesh-transport", ("http3",), False),
-    "mesh-transport-http2-http3-consumer": ("mesh-transport", ("http2", "http3"), False),
-}
-REQUIRED_PROFILES = set(REQUIRED_PROFILE_SPECS)
+REQUIRED_PROFILES = MANIFEST_MODULE.REQUIRED_PROFILE_NAMES
 
 
 class StageError(ValueError):
@@ -77,64 +79,17 @@ def commit_id(repository, value):
     return value
 
 
-def committed_file(repository, commit, path):
-    return git(repository, "show", f"{commit}:{path}")
+def committed_file(repository, commit, path, reader=None):
+    reader = reader or MANIFEST_MODULE.RepositoryReader(repository)
+    return reader.committed_files(commit, (path,))[path]
 
 
-def committed_source_identities(repository, commit):
-    root_source = committed_file(repository, commit, "Cargo.toml")
-    root_manifest = tomllib.loads(root_source.decode("utf-8"))
-    workspace = root_manifest["workspace"]
-    inventory = workspace["metadata"]["mesh-libraries"]
-    members = set(workspace["members"])
-    packages = {}
-    for group in ("libraries", "compatibility"):
-        for name in inventory[group]:
-            path = f"crates/{name}"
-            if path not in members or name in packages:
-                raise StageError(f"invalid committed mesh package inventory entry {name}")
-            package = tomllib.loads(committed_file(repository, commit, f"{path}/Cargo.toml").decode("utf-8"))["package"]
-            if package.get("name") != name:
-                raise StageError(f"committed package identity does not match {path}")
-            publish = package.get("publish")
-            if isinstance(publish, dict) and publish.get("workspace") is True:
-                publish = workspace.get("package", {}).get("publish")
-            if publish is not False:
-                raise StageError(f"shared source package {name} must remain registry-free (publish = false)")
-            version = package.get("version")
-            rust_version = package.get("rust-version")
-            if not isinstance(version, str) or not isinstance(rust_version, str):
-                raise StageError(f"{name} needs an explicit version and minimum Rust version")
-            packages[name] = {
-                "group": group,
-                "version": version,
-                "rust_version": rust_version,
-                "tree": git(repository, "rev-parse", f"{commit}:{path}").decode().strip(),
-            }
-
-    expected = {Path(member).name for member in members if Path(member).name.startswith("mesh-")}
-    expected.update(("ninep-wire", "redis-transport"))
-    if set(packages) != expected - set(inventory["fixtures"]):
-        raise StageError("committed mesh package inventory is incomplete")
-
-    patches = {}
-    patch_names = set(inventory["protocol-patches"])
-    if patch_names != {"h3", "h3-quinn", "quinn-proto"}:
-        raise StageError("committed protocol patch inventory differs from the supported set")
-    for name in sorted(patch_names):
-        path = root_manifest["patch"]["crates-io"][name]["path"]
-        package = tomllib.loads(committed_file(repository, commit, f"{path}/Cargo.toml").decode("utf-8"))["package"]
-        if package.get("name") != name:
-            raise StageError(f"committed protocol patch {name} does not match {path}")
-        patches[name] = {
-            "path": path,
-            "version": package["version"],
-            "tree": git(repository, "rev-parse", f"{commit}:{path}").decode().strip(),
-        }
-    return packages, patches, root_source, root_manifest
+def committed_source_identities(repository, commit, reader=None):
+    snapshot = MANIFEST_MODULE.source_snapshot(repository, commit, reader)
+    return snapshot["packages"], snapshot["patches"], snapshot["manifest"], snapshot["root"]
 
 
-def validate_profiles(repository, candidate, profiles):
+def validate_profiles(repository, candidate, profiles, package_manifests=None, reader=None):
     if (
         not isinstance(profiles, dict)
         or not REQUIRED_PROFILES.issubset(profiles)
@@ -142,11 +97,18 @@ def validate_profiles(repository, candidate, profiles):
     ):
         raise StageError("release manifest lacks the required Rust 1.95 consumer profiles")
 
+    if package_manifests is None:
+        names = {spec[0] for spec in REQUIRED_PROFILE_SPECS.values()}
+        source_reader = reader or MANIFEST_MODULE.RepositoryReader(repository)
+        paths = {name: f"crates/{name}/Cargo.toml" for name in names}
+        committed = source_reader.committed_files(candidate, tuple(paths.values()))
+        package_manifests = {
+            name: tomllib.loads(committed[path].decode("utf-8")) for name, path in paths.items()
+        }
+
     default_features = {}
     for package_name in {spec[0] for spec in REQUIRED_PROFILE_SPECS.values()}:
-        package_manifest = tomllib.loads(
-            committed_file(repository, candidate, f"crates/{package_name}/Cargo.toml").decode("utf-8")
-        )
+        package_manifest = package_manifests[package_name]
         feature_table = package_manifest.get("features", {})
         if not isinstance(feature_table, dict):
             raise StageError(f"{package_name} has an invalid committed feature table")
@@ -159,9 +121,7 @@ def validate_profiles(repository, candidate, profiles):
 
     for name, (package_name, explicit_features, uses_defaults) in REQUIRED_PROFILE_SPECS.items():
         profile = profiles[name]
-        package_manifest = tomllib.loads(
-            committed_file(repository, candidate, f"crates/{package_name}/Cargo.toml").decode("utf-8")
-        )
+        package_manifest = package_manifests[package_name]
         feature_table = package_manifest.get("features", {})
         if any(feature not in feature_table for feature in explicit_features):
             raise StageError(f"required profile {name} names a feature absent from the candidate manifest")
@@ -176,7 +136,8 @@ def validate_profiles(repository, candidate, profiles):
     return default_features
 
 
-def validate_manifest(repository, data, require_current_sources=True):
+def validate_manifest(repository, data, require_current_sources=True, reader=None):
+    reader = reader or MANIFEST_MODULE.RepositoryReader(repository)
     try:
         manifest = json.loads(data)
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
@@ -186,15 +147,15 @@ def validate_manifest(repository, data, require_current_sources=True):
     release = manifest.get("release")
     if not isinstance(release, str) or not RELEASE_ID.fullmatch(release):
         raise StageError("release manifest has an invalid release identifier")
-    candidate = commit_id(repository, manifest.get("source_commit"))
+    candidate = reader.validate_commit(manifest.get("source_commit"))
     packages = manifest.get("packages")
     patches = manifest.get("protocol_patches")
     if not isinstance(packages, dict) or not isinstance(patches, dict):
         raise StageError("release manifest is missing package or protocol patch identities")
-    candidate_packages, candidate_patches, root_source, _ = committed_source_identities(
-        repository, candidate
-    )
-    if manifest.get("workspace_manifest_sha256") != hashlib.sha256(root_source).hexdigest():
+    candidate_source = MANIFEST_MODULE.source_snapshot(repository, candidate, reader)
+    candidate_packages = candidate_source["packages"]
+    candidate_patches = candidate_source["patches"]
+    if manifest.get("workspace_manifest_sha256") != candidate_source["manifest_sha256"]:
         raise StageError("release manifest workspace digest differs from the candidate")
     if set(packages) != set(candidate_packages) or set(patches) != set(candidate_patches):
         raise StageError("release manifest package or protocol patch set differs from the committed workspace")
@@ -205,15 +166,14 @@ def validate_manifest(repository, data, require_current_sources=True):
         if patches[name] != expected:
             raise StageError(f"release manifest protocol patch differs for {name}")
 
-    lock_digest = hashlib.sha256(committed_file(repository, candidate, "Cargo.lock")).hexdigest()
-    if manifest.get("workspace_lock_sha256") != lock_digest:
+    if manifest.get("workspace_lock_sha256") != candidate_source["lock_sha256"]:
         raise StageError("release manifest lock digest differs from the candidate")
 
     previous = manifest.get("previous")
     if not isinstance(previous, dict):
         raise StageError("release manifest must identify the previous supported release")
     previous_release = previous.get("release")
-    previous_commit = commit_id(repository, previous.get("source_commit"))
+    previous_commit = reader.validate_commit(previous.get("source_commit"))
     if (
         not isinstance(previous_release, str)
         or not RELEASE_ID.fullmatch(previous_release)
@@ -222,10 +182,12 @@ def validate_manifest(repository, data, require_current_sources=True):
     ):
         raise StageError("previous release identity must be distinct from the candidate")
     try:
-        git(repository, "merge-base", "--is-ancestor", previous_commit, candidate)
-    except StageError as error:
+        reader.is_ancestor(previous_commit, candidate)
+    except (StageError, subprocess.CalledProcessError) as error:
         raise StageError("previous supported release must be an ancestor of the candidate") from error
-    previous_packages, previous_patches, _, _ = committed_source_identities(repository, previous_commit)
+    previous_source = MANIFEST_MODULE.source_snapshot(repository, previous_commit, reader)
+    previous_packages = previous_source["packages"]
+    previous_patches = previous_source["patches"]
     if set(previous_packages) != set(candidate_packages):
         raise StageError("predecessor and candidate package inventories differ")
     if set(previous_patches) != set(candidate_patches):
@@ -240,7 +202,7 @@ def validate_manifest(repository, data, require_current_sources=True):
     note_path = notes["path"]
     if not note_path.startswith("docs/") or ".." in Path(note_path).parts:
         raise StageError("release notes must be a committed path under docs/")
-    note_data = committed_file(repository, candidate, note_path)
+    note_data = committed_file(repository, candidate, note_path, reader)
     if hashlib.sha256(note_data).hexdigest() != notes.get("sha256"):
         raise StageError("release notes digest differs from the candidate")
 
@@ -251,7 +213,9 @@ def validate_manifest(repository, data, require_current_sources=True):
         or not str(compatibility.get("toolchain", "")).startswith("rustc 1.95.0")
     ):
         raise StageError("release manifest lacks the required Rust 1.95 consumer profiles")
-    defaults = validate_profiles(repository, candidate, profiles)
+    defaults = validate_profiles(
+        repository, candidate, profiles, candidate_source["package_manifests"], reader
+    )
     benchmark = manifest.get("benchmark")
     if (
         not isinstance(benchmark, dict)
@@ -262,8 +226,7 @@ def validate_manifest(repository, data, require_current_sources=True):
         raise StageError("release manifest lacks candidate benchmark samples")
 
     if require_current_sources:
-        for _, path in SOURCE_LINKS:
-            committed_file(repository, candidate, path)
+        reader.committed_files(candidate, tuple(path for _, path in SOURCE_LINKS))
     return manifest, defaults
 
 
@@ -515,7 +478,7 @@ def verify_local_links(output):
                 raise StageError(f"broken local documentation anchor: {page.relative_to(output)}: {reference}")
 
 
-def verify_version_source_links(repository, page, manifest):
+def verify_version_source_links(repository, page, manifest, reader=None):
     commit = manifest["source_commit"]
     previous_commit = manifest["previous"]["source_commit"]
     repository_path = urlsplit(REPOSITORY_URL).path
@@ -523,6 +486,7 @@ def verify_version_source_links(repository, page, manifest):
     blob_prefix = f"{repository_path}/blob/"
     tree_prefix = f"{repository_path}/tree/"
     blob_links = 0
+    source_paths = []
     for reference, _ in content.references:
         parts = urlsplit(reference)
         if parts.netloc != "github.com":
@@ -535,7 +499,7 @@ def verify_version_source_links(repository, page, manifest):
             source_path = unquote(parts.path[len(expected_blob):])
             if not source_path or source_path.startswith("/") or ".." in Path(source_path).parts:
                 raise StageError(f"version source link has an invalid path: {page}: {reference}")
-            committed_file(repository, commit, source_path)
+            source_paths.append(source_path)
         elif parts.path.startswith(tree_prefix):
             expected_tree = f"{tree_prefix}{previous_commit}"
             if parts.path != expected_tree and not parts.path.startswith(f"{expected_tree}/"):
@@ -544,6 +508,7 @@ def verify_version_source_links(repository, page, manifest):
                 )
     if not blob_links:
         raise StageError(f"version page has no immutable source links: {page}")
+    (reader or MANIFEST_MODULE.RepositoryReader(repository)).committed_files(commit, source_paths)
 
 
 def release_dirs(output):
@@ -573,7 +538,8 @@ def release_dirs(output):
     return found
 
 
-def verify_stage(repository, output):
+def verify_stage(repository, output, reader=None):
+    reader = reader or MANIFEST_MODULE.RepositoryReader(repository)
     if not output.is_dir():
         raise StageError(f"staging output does not exist: {output}")
     releases = release_dirs(output)
@@ -607,11 +573,12 @@ def verify_stage(repository, output):
             repository,
             (directory / "release-manifest.json").read_bytes(),
             require_current_sources=False,
+            reader=reader,
         )
         if manifest["release"] != release:
             raise StageError(f"staged release identity differs from its directory: {directory}")
         version_page = directory / "index.html"
-        verify_version_source_links(repository, version_page, manifest)
+        verify_version_source_links(repository, version_page, manifest, reader)
         page_info = html_info(version_page)
         if page_info.stage_schema == STAGE_PAGE_SCHEMA:
             if version_page.read_text(encoding="utf-8") != render_version_page(manifest, feature_defaults):
@@ -631,7 +598,8 @@ def verify_stage(repository, output):
 
 
 def stage(repository, manifest_data, rustdoc, output):
-    manifest, feature_defaults = validate_manifest(repository, manifest_data)
+    reader = MANIFEST_MODULE.RepositoryReader(repository)
+    manifest, feature_defaults = validate_manifest(repository, manifest_data, reader=reader)
     candidate = manifest["source_commit"]
     head = git(repository, "rev-parse", "HEAD").decode().strip()
     if head != candidate:
@@ -647,7 +615,9 @@ def stage(repository, manifest_data, rustdoc, output):
 
     output.mkdir(parents=True, exist_ok=True)
     with staging_lock(output) as scratch:
-        return install_stage(repository, manifest_data, rustdoc, output, manifest, feature_defaults, scratch)
+        return install_stage(
+            repository, manifest_data, rustdoc, output, manifest, feature_defaults, scratch, reader
+        )
 
 
 @contextmanager
@@ -664,7 +634,7 @@ def staging_lock(output):
         lock.rmdir()
 
 
-def install_stage(repository, manifest_data, rustdoc, output, manifest, feature_defaults, scratch):
+def install_stage(repository, manifest_data, rustdoc, output, manifest, feature_defaults, scratch, reader=None):
     versions = output / "versions"
     versions.mkdir(exist_ok=True)
     release = manifest["release"]
@@ -694,7 +664,7 @@ def install_stage(repository, manifest_data, rustdoc, output, manifest, feature_
         selector_update.write_text(render_staging_page(release_dirs(output), release), encoding="utf-8")
         os.replace(selector_update, selector)
         try:
-            verify_stage(repository, output)
+            verify_stage(repository, output, reader)
         except BaseException:
             if previous_selector is None:
                 selector.unlink()
