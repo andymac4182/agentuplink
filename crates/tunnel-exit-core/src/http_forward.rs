@@ -307,6 +307,14 @@ pub trait ServiceRegistry: Send + Sync + std::fmt::Debug {
     fn exchange_diagnostics(&self) -> Option<DeviceHttpDiagnostics> {
         Some(self.diagnostics())
     }
+
+    /// Can any HTTP exchange completing in this session have an observer?
+    /// Return false only if `exchange_diagnostics` will always return
+    /// `None`. The default preserves late subscriptions and custom registries.
+    /// Failures, compression refusals and stream accounting are independent.
+    fn may_record_http_exchanges(&self) -> bool {
+        true
+    }
 }
 
 /// Standalone handler registry for custom devices depending directly on

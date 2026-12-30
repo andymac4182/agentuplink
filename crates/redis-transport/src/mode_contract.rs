@@ -1,5 +1,11 @@
 //! Pure connection-mode rules, shared with the bounded Kani harness.
 
+/// A fresh socket already speaks RESP2. With no protocol argument HELLO
+/// only inspects that connection. An empty bulk string is still an argument.
+pub(crate) fn hello_keeps_resp2(protocol: Option<&[u8]>) -> bool {
+    matches!(protocol, None | Some([b'2']))
+}
+
 /// The typed ON/OFF value for a connection-scoped CLIENT setting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientMode {
@@ -70,6 +76,63 @@ pub(crate) const fn advance_asking(phase: AskingPhase, event: AskingEvent) -> Op
             | AskingPhase::TargetInFlight,
             AskingEvent::Abort,
         ) => Some(AskingPhase::Retired),
+        _ => None,
+    }
+}
+
+/// Snapshot policy for a Redis shutdown request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownSave {
+    /// Use the server's configured persistence policy.
+    ServerDefault,
+    /// Request a final snapshot.
+    Save,
+    /// Skip the final snapshot.
+    NoSave,
+}
+
+/// One administrative request on a dedicated, verified connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shutdown {
+    /// Ask Redis to stop. The caller must check server state independently.
+    Stop {
+        /// Final snapshot policy.
+        save: ShutdownSave,
+        /// Do not wait for replicas to catch up.
+        now: bool,
+        /// Continue even when persistence would otherwise prevent shutdown.
+        force: bool,
+    },
+    /// Cancel a pending shutdown on the server.
+    Abort,
+}
+
+/// Evidence returned by a consumed shutdown connection.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShutdownOutcome {
+    /// The socket closed after dispatch. This also happens on transport loss.
+    Unconfirmed,
+    /// Redis acknowledged an explicit ABORT with +OK.
+    Aborted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShutdownSignal {
+    ClosedAfterDispatch,
+    Ok,
+    Other,
+}
+
+pub(crate) const fn shutdown_outcome(
+    request: Shutdown,
+    signal: ShutdownSignal,
+) -> Option<ShutdownOutcome> {
+    match (request, signal) {
+        (Shutdown::Stop { .. }, ShutdownSignal::ClosedAfterDispatch) => {
+            Some(ShutdownOutcome::Unconfirmed)
+        }
+        (Shutdown::Abort, ShutdownSignal::Ok) => Some(ShutdownOutcome::Aborted),
         _ => None,
     }
 }

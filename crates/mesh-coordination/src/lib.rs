@@ -388,9 +388,15 @@ pub trait LeaseBackend: Send + Sync {
 
 /// A holder's renewable advertisement for one object. Each `(object, holder)`
 /// pair maps to a private backend key, separate from the singleflight fill key.
-#[derive(Clone)]
 pub struct HolderAdvertisements<B: LeaseBackend + ?Sized> {
     backend: Arc<B>,
+}
+
+// Cloning the handle shares one backend, including a dynamic backend.
+impl<B: LeaseBackend + ?Sized> Clone for HolderAdvertisements<B> {
+    fn clone(&self) -> Self {
+        Self::new(Arc::clone(&self.backend))
+    }
 }
 
 impl<B: LeaseBackend + ?Sized> HolderAdvertisements<B> {

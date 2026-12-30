@@ -1,0 +1,170 @@
+# Cache and coordination measurements
+
+These runs used [source 2e9ad5f3c](https://github.com/andymac4182/agentuplink/commit/2e9ad5f3c9e078524728932d6fdd0cc854c4dd10)
+on macOS 27.0 arm64, ten logical cores, Rust 1.95.0, the unoptimized dev
+profile with debug information and incremental compilation disabled, and
+Redis 8.10.3 for the Redis cases. Other builds used the same host. The
+variation between repeats is large enough that these results should not
+set a release threshold or change a default.
+
+## Cache reads and coordinated fills
+
+[Download the raw Redis measurements](evidence/mesh/redis-load.jsonl.gz).
+The 48 measured windows verified 222,202 logical operations and 910,139,392
+useful bytes. Each request used a 4,096-byte seeded value. A cache read
+checked its exact bytes. A coordination operation acquired a lease,
+completed it and read back the fenced publication. Only a verified result
+earned payload credit. No trial reported an error, refusal, retry, corrupt
+reply, duplicate or timeout.
+
+Every row summarizes three 1.5-second windows after 500 ms of warmup each.
+The two implementations alternated which ran first. Both used a single
+disposable primary and two reusable connections with the same queue limits.
+Every trial reached the declared number of simultaneous requests, with no
+artificial delay. This establishes the offered concurrency. It cannot locate
+a Redis throughput ceiling. The adapter exposes neither the internal queue
+time nor wire bytes per request, so these fields are empty and unknown
+respectively.
+
+The operation count spans all three windows. Rates are medians with the
+full range in parentheses. Latencies are the median of the per-window
+nearest-rank quantiles, except for the worst column, which is the largest
+sample across all three. The clock runs from submission through verification.
+
+| Operation | Concurrent calls | Script | Operations | Operations/s (range) | MiB/s | p50 ms | p95 ms | p99 ms | Worst ms |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cache read | 1 | EVAL | 10352 | 1856.0 (1841.3–3204.0) | 7.25 | 0.229 | 1.722 | 5.022 | 103.723 |
+| Cache read | 1 | EVALSHA | 8816 | 1567.3 (1425.3–2884.7) | 6.12 | 0.209 | 2.138 | 6.560 | 53.973 |
+| Cache read | 2 | EVAL | 53690 | 8590.7 (6085.3–21117.3) | 33.56 | 0.071 | 0.610 | 2.851 | 101.005 |
+| Cache read | 2 | EVALSHA | 17432 | 3624.0 (3378.0–4619.3) | 14.16 | 0.219 | 1.691 | 5.287 | 35.937 |
+| Cache read | 4 | EVAL | 25254 | 6035.3 (3302.7–7498.0) | 23.58 | 0.208 | 2.075 | 6.317 | 163.447 |
+| Cache read | 4 | EVALSHA | 19125 | 3938.0 (3804.7–5007.3) | 15.38 | 0.221 | 2.729 | 11.007 | 155.397 |
+| Cache read | 8 | EVAL | 26588 | 5441.3 (4888.0–7396.0) | 21.26 | 0.618 | 4.999 | 12.406 | 115.781 |
+| Cache read | 8 | EVALSHA | 18544 | 4566.0 (3013.3–4783.3) | 17.84 | 0.528 | 6.032 | 26.498 | 139.018 |
+| Coordinated fill | 1 | EVAL | 2617 | 559.3 (413.3–772.0) | 2.18 | 0.874 | 4.867 | 15.334 | 96.814 |
+| Coordinated fill | 1 | EVALSHA | 1359 | 247.3 (200.0–458.7) | 0.97 | 1.144 | 15.507 | 32.844 | 146.475 |
+| Coordinated fill | 2 | EVAL | 5741 | 1080.7 (974.0–1772.7) | 4.22 | 0.680 | 6.821 | 21.059 | 99.186 |
+| Coordinated fill | 2 | EVALSHA | 3096 | 720.0 (529.3–814.7) | 2.81 | 1.611 | 8.208 | 19.854 | 59.372 |
+| Coordinated fill | 4 | EVAL | 5959 | 1350.0 (1112.7–1510.0) | 5.27 | 1.113 | 10.819 | 37.173 | 123.281 |
+| Coordinated fill | 4 | EVALSHA | 4244 | 964.0 (848.0–1017.3) | 3.77 | 1.992 | 13.365 | 29.537 | 132.523 |
+| Coordinated fill | 8 | EVAL | 12049 | 3044.0 (1238.7–3750.0) | 11.89 | 1.837 | 7.223 | 22.314 | 110.853 |
+| Coordinated fill | 8 | EVALSHA | 7336 | 1404.0 (833.3–2653.3) | 5.48 | 3.460 | 18.066 | 38.067 | 95.091 |
+
+Direct EVAL had the higher median throughput at all eight points in this
+run. An earlier full-window run on the same implementation reversed the
+ordering at some points. The raw per-window records preserve these host
+effects in the measured distribution. Two earlier exploratory trials with
+a 40,000-operation cap ended before the full window. They are excluded
+from the table.
+
+### Reproduce
+
+Use a disposable loopback Redis as described in the
+[driver guide](../crates/mesh-cache-distributed/examples/cache_coordination_load.md).
+Keep that process running through all four concurrency points. The example
+uses process-specific keys in a dedicated namespace and leaves a generation
+counter. The split invocations keep each run below the two-million-slot cap.
+
+```sh
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+export AGENT_UPLINK_REVISION="$(git rev-parse HEAD)"
+export AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)"
+export REDIS_TWIN_TEST_ADDRESS=127.0.0.1:16379
+out="$(mktemp -d)"
+for c in 1 2 4 8; do
+  cargo +1.95.0 run --locked -p mesh-cache-distributed \
+    --features coordination,redis --example cache_coordination_load -- \
+    --workload all --connections 2 --queue-commands 128 --queue-bytes 4194304 \
+    --payload-bytes 4096 --seed 741 --concurrency "$c" --max-operations 100000 \
+    --warmup-ms 500 --duration-ms 1500 --timeout-ms 10000 \
+    --minimum-samples 32 --repeats 3 --output "$out/load-$c.jsonl" || exit 1
+done
+cat "$out"/load-*.jsonl > "$out/redis-load.jsonl"
+```
+
+## Hedge latency and waste
+
+[Download the raw hedge measurements](evidence/mesh/hedge.jsonl.gz).
+The production peer scheduler and private staging verifier ran against
+controlled readers with seed 741, concurrency one and 4,096-byte values.
+The primary always started first. For the first-byte case the fixture
+delayed the primary by 120 ms. For the midstream case it delayed the first
+byte by 1 ms and stalled for 120 ms after the first 1,024 bytes. The hedge
+could start after 40 ms. Four matched pairs alternated order with 16
+operations per variant per pair. Each table row covers 64 completed reads
+and 262,144 useful bytes.
+
+| Primary | Hedge | Median p50 ms | Median p95 ms | Median alternate start ms | Attempts | Discarded bytes per read |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Fast | Off | 0.198 | 2.164 | — | 64 | 0 |
+| Fast | On | 0.170 | 3.491 | — | 64 | 0 |
+| First-byte stall | Off | 123.032 | 132.445 | — | 64 | 0 |
+| First-byte stall | On | 45.105 | 62.023 | 42.344 | 128 | 0 |
+| Midstream stall | Off | 126.917 | 155.100 | — | 64 | 0 |
+| Midstream stall | On | 45.812 | 66.584 | 42.683 | 128 | 1,024 |
+
+The alternate won all 128 hedged stall cases. The first-byte case paid
+for a second request without discarding payload. The midstream case
+discarded 65,536 bytes before cancellation. There were zero loser bytes
+after cancellation and zero origin calls. Each read used at most two
+attempts and two in-flight peers. Every stage was released, and the
+slowest verified read took less than 165 ms under a 300 ms read deadline.
+These byte counts cover synthetic payload, excluding protocol framing.
+
+With the same Rust and revision environment as above, run the following.
+
+```sh
+cargo +1.95.0 run --locked -p mesh-cache-distributed \
+  --features hedge-qualification --example hedge_qualification -- \
+  --seed 741 --rounds 4 --operations 16 --output "$out/hedge.jsonl"
+```
+
+## Abrupt peer loss
+
+[Read the ten process records](evidence/mesh/crash.jsonl).
+Each trial ran a private Redis, an unrelated healthy peer and two successive
+peer processes. Before killing the first child without a handshake, the
+fixture checked a 10-byte staged prefix, a waiting caller, and a live
+lease and advertisement with the expected generation. It reaped the
+unsuccessful child and attempted checkout on the old route before changing
+the route. Each replacement had a new process ID and a higher lease generation.
+
+| Event after initiating the kill | Minimum ms | Median ms | Maximum ms |
+| --- | ---: | ---: | ---: |
+| Transfer returned and pool observed loss | 0 | 0 | 2 |
+| New checkout rejected on the old route | 0 | 1 | 3 |
+| Lease and advertisement gone | 780 | 802.5 | 806 |
+| Replacement checkout | 793 | 815 | 850 |
+| Verified recovery | 809 | 831.5 | 881 |
+
+Times use whole milliseconds, so a zero can represent a sub-millisecond
+observation. The lease and advertisement TTLs were 800 ms from renewal,
+with 150 ms renewal intervals. The healthy control completed 1,117 requests
+without an error. Every trial discarded the partial stage, committed one
+verified replacement and observed exactly one uncertain completion. The
+caller reconciled by reading the publication, with zero origin calls or
+automatic replays. All listeners were reusable and stream capacity returned.
+
+The [process test](../crates/mesh-cache-distributed/tests/process_peer_crash_qualification.rs)
+starts and reaps its own fixtures with `redis-server` on `PATH`. Each output
+line tagged `MESH_PROCESS_CRASH_QUALIFICATION` contains one result. The
+published JSONL adds the revision and repeat number to each record.
+
+```sh
+for trial in 1 2 3 4 5 6 7 8 9 10; do
+  cargo +1.95.0 test --locked -p mesh-cache-distributed \
+    --features coordination,redis --test process_peer_crash_qualification -- \
+    --ignored --exact abrupt_peer_process_crash_recovers_bounded_work \
+    --nocapture --test-threads=1 || exit 1
+done
+```
+
+## Check the records
+
+Each digest is SHA-256 over the uncompressed JSONL bytes.
+
+| Record | SHA-256 |
+| --- | --- |
+| Redis load | `27573526f472cb194fc37f2978a7fead265ca9c41d4acf885fdfd87b346f0f2f` |
+| Hedge | `b620b7d4ed717582cfe0d51c7a7d9e6a37965fe6dafd9e5f9802eb1a41a4050a` |
+| Crash | `663bbeb7fea997060f80292fa66734d632f9c5258b4d5e4f7329f51499265037` |

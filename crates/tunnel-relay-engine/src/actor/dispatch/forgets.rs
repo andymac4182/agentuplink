@@ -86,12 +86,23 @@ impl RelayActor {
         stream_id: u64,
         sequence: u64,
     ) -> Result<(), &'static str> {
-        self.retry_owed_acks(key);
+        // Only this actor changes the debt, and the enqueue below never
+        // yields. With no backlog there is nothing to retry or supersede.
+        // An armed deadline alone still needs clearing before a new refusal.
+        let has_debt = self.session_for(key).is_some_and(|session| {
+            !session.late_resets.is_empty()
+                || !session.owed_acks.is_empty()
+                || session.flow_control_owed_deadline.is_armed()
+        });
+        if has_debt {
+            self.retry_owed_acks(key);
+        }
         match queue_flow_control(data_tx, budget, bytes) {
             Ok(()) => {
                 // A later cumulative ACK for the stream supersedes the owed
                 // one, whichever carrier took it (review of #199).
-                if let Some(session) = self.session_mut(key)
+                if has_debt
+                    && let Some(session) = self.session_mut(key)
                     && session
                         .owed_acks
                         .get(&stream_id)
@@ -275,6 +286,10 @@ impl RelayActor {
             );
         }
         if answered > 0 {
+            // A later ACK can now skip expire() on an empty queue.
+            if session.late_resets.is_empty() {
+                session.late_resets = Default::default();
+            }
             self.http_forward_diagnostics.record_late_resets(answered);
         }
     }

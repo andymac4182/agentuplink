@@ -287,6 +287,11 @@ replace the host-specific relay comparisons in
 
 ## Bounded workload measurements
 
+See the [matched cache, coordination and hedge results](mesh-measurements.md)
+for commands, per-window variation and raw samples. The
+[abrupt peer loss case](mesh-measurements.md#abrupt-peer-loss) also records
+the transfer, checkout and recovery observations for ten process failures.
+
 `mesh_test_support::measurement` adds a dependency-free collector for
 end-to-end measurements. Keep the concrete peer, cache and coordination
 workloads in their examples or test targets. Each workload supplies one

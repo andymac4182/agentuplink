@@ -48,6 +48,22 @@ use tokio_tungstenite::{WebSocketStream, accept_async};
 const TEST_OWNER_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 #[test]
+fn cloning_a_carrier_shares_storage_and_compares_the_complete_identity() {
+    let key = CarrierKey::new(8, "current");
+    let queued = key.clone();
+    assert!(Arc::ptr_eq(&key.0, &queued.0));
+    assert_eq!(size_of::<CarrierKey>(), size_of::<usize>());
+    let separate = CarrierKey::new(8, "current");
+    assert!(!Arc::ptr_eq(&key.0, &separate.0));
+    assert_eq!(queued, separate);
+    assert_ne!(queued, CarrierKey::new(7, "current"));
+    assert_ne!(queued, CarrierKey::new(8, "retired"));
+    assert!(queued.matches(8, "current"));
+    assert!(!queued.matches(7, "current"));
+    assert!(!queued.matches(8, "retired"));
+}
+
+#[test]
 fn actor_event_queue_item_size() {
     let queued = size_of::<ActorEvent>();
     let inline_failure = size_of::<(RotationAttemptIdentity, bool)>();

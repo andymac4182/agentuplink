@@ -81,45 +81,69 @@ it('validates operation timeout before dispatch, including the descriptor ceilin
   assert.equal(connection.received.length, before);
 });
 
-it('bounds aggregate timely reads by the explicit operation timeout', async (t) => {
-  const { remote, connection } = await connect(t, { file: new Uint8Array(2000) },
-    (request) => request.kind === 'Tread' ? 100 : 0);
-  await assert.rejects(remote.readFile('/file', { timeoutMs: 350 }),
+// Use the real loopback peer, but advance the operation and reply timers
+// together after each request. Stop at the deadline so an in-flight reply
+// cannot race ahead of the flush just because this process was descheduled.
+async function timedPeer(
+  t: TestContext, seed: Record<string, string | Uint8Array>, timeoutMs: number,
+  delays: Partial<Record<Message['kind'], number>>,
+) {
+  let remaining = timeoutMs;
+  const peer = await connect(t, seed, (request) => {
+    const wait = delays[request.kind] ?? 0;
+    if (wait === 0 || remaining === 0) return 0;
+    const elapsed = Math.min(remaining, wait);
+    remaining -= elapsed;
+    // connect() installs the reply timer after this policy returns.
+    queueMicrotask(() => t.mock.timers.tick(elapsed));
+    return wait;
+  });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  return peer;
+}
+
+it('bounds aggregate timely reads by the explicit operation timeout', { timeout: 10000 }, async (t) => {
+  const timeoutMs = 1750;
+  const { remote, connection } = await timedPeer(t, { file: new Uint8Array(2000) }, timeoutMs, { Tread: 500 });
+  await assert.rejects(remote.readFile('/file', { timeoutMs }),
     failure('DEADLINE_EXCEEDED', 'failed'));
-  const reads = connection.received.filter((m) => m.kind === 'Tread').length;
-  assert.ok(reads > 1 && reads < 9, `partial read sequence: ${reads}`);
+  assert.equal(connection.received.filter((m) => m.kind === 'Tread').length, 4);
   assert.equal(remote.budget.outstanding, 0);
   assert.equal((await remote.stat('/file')).size, 2000n);
 });
 
-it('uses the descriptor default when timeoutMs is omitted', async (t) => {
-  const { remote, connection } = await connect(t, { file: new Uint8Array(3000) },
-    (request) => request.kind === 'Tread' ? 150 : 0);
+it('uses the descriptor default when timeoutMs is omitted', { timeout: 10000 }, async (t) => {
+  const { remote, connection } = await timedPeer(t, { file: new Uint8Array(3000) }, 1000, { Tread: 150 });
   await assert.rejects(remote.readFile('/file'), failure('DEADLINE_EXCEEDED', 'failed'));
-  assert.ok(connection.received.filter((m) => m.kind === 'Tread').length < 13);
+  assert.equal(connection.received.filter((m) => m.kind === 'Tread').length, 7);
 });
 
-it('copy shares one budget between its lazy source and destination', async (t) => {
-  const { remote, provider, connection } = await connect(t, { source: new Uint8Array(2000).fill(7) },
-    (request) => request.kind === 'Tread' ? 180 : request.kind === 'Twrite' ? 10 : 0);
-  await assert.rejects(remote.copy('/source', '/destination', { timeoutMs: 450 }),
+it('copy shares one budget between its lazy source and destination', { timeout: 10000 }, async (t) => {
+  const timeoutMs = 2000;
+  const { remote, provider, connection } = await timedPeer(t, { source: new Uint8Array(2000).fill(7) },
+    timeoutMs, { Tread: 800, Twrite: 25 });
+  await assert.rejects(remote.copy('/source', '/destination', { timeoutMs }),
     failure('DEADLINE_EXCEEDED', 'partial', 490));
   assert.equal(provider.read('/destination')?.byteLength, 490);
+  assert.equal(connection.received.filter((m) => m.kind === 'Tread').length, 3);
   const writes = connection.received.filter((m) => m.kind === 'Twrite').length;
-  await delay(200);
+  t.mock.timers.tick(800);
+  // Round trip on the same connection after the delayed reply was due.
+  assert.equal((await remote.stat('/destination')).size, 490n);
   assert.equal(connection.received.filter((m) => m.kind === 'Twrite').length, writes);
 });
 
-it('nested recursive removal cannot restart the operation budget per child', async (t) => {
-  const { remote, provider, connection } = await connect(t,
-    { 'tree/a/one': '1', 'tree/b/two': '2', 'tree/c/three': '3' },
-    (request) => request.kind === 'Tgetattr' ? 100 : 0);
-  await assert.rejects(remote.remove('/tree', { recursive: true, timeoutMs: 450 }),
+it('nested recursive removal cannot restart the operation budget per child', { timeout: 10000 }, async (t) => {
+  const timeoutMs = 1800;
+  const { remote, provider, connection } = await timedPeer(t,
+    { 'tree/a/one': '1', 'tree/b/two': '2', 'tree/c/three': '3' }, timeoutMs, { Tgetattr: 400 });
+  await assert.rejects(remote.remove('/tree', { recursive: true, timeoutMs }),
     failure('DEADLINE_EXCEEDED', 'partial'));
   assert.equal(provider.has('/tree/a'), false);
   assert.equal(provider.has('/tree/c/three'), true);
   const before = connection.received.filter((m) => m.kind === 'Tunlinkat').length;
-  await delay(200);
+  t.mock.timers.tick(400);
+  await remote.stat('/tree/c/three');
   assert.equal(connection.received.filter((m) => m.kind === 'Tunlinkat').length, before);
 });
 
@@ -308,31 +332,36 @@ it('an original mutation reply before Rflush still wins with an operation deadli
 it('an unanswered walk keeps its fid until flush settlement and subsequent clunk', async (t) => {
   let first = true;
   let flush: Message | undefined;
+  let secondStat: Message | undefined;
   const { remote, connection } = await connect(t, { file: 'hello' }, (request, reply) => {
     if (request.kind === 'Twalk' && first) { first = false; return 'hold'; }
     if (request.kind === 'Tflush') { flush = reply; return 'hold'; }
-    if (request.kind === 'Tclunk') return 300;
+    if (request.kind === 'Tgetattr' && secondStat === undefined) { secondStat = reply; return 'hold'; }
     return 0;
-  });
+  }, { maxFids: 2 });
   await assert.rejects(remote.stat('/file', { timeoutMs: 150 }), failure('DEADLINE_EXCEEDED', 'failed'));
   await until(() => flush !== undefined);
   const original = connection.received.find((m) => m.kind === 'Twalk');
   assert.ok(original?.kind === 'Twalk');
   assert.equal(connection.received.filter((m) => m.kind === 'Tclunk').length, 0,
     'clunk must not race a walk that can still bind its fid');
-  const second = remote.stat('/file', { timeoutMs: 1000 });
-  await until(() => connection.received.filter((m) => m.kind === 'Twalk').length === 2);
+  const second = remote.stat('/file', { timeoutMs: 2000 });
+  await until(() => secondStat !== undefined);
   const next = connection.received.filter((m) => m.kind === 'Twalk')[1];
   assert.ok(next?.kind === 'Twalk');
   assert.notEqual(next.newfid, original.newfid, 'unacknowledged binding still owns its number');
   connection.send(flush!);
   await until(() => connection.received.some((m) => m.kind === 'Tclunk' && m.fid === original.newfid));
+  // The peer sent Rclunk first. Waiting for the second stat now proves this
+  // connection processed the clunk, regardless of scheduling or free-list order.
+  connection.send(secondStat!);
   assert.equal((await second).size, 5n);
-  await delay(350);
-  assert.equal((await remote.stat('/file')).size, 5n);
-  const latest = connection.received.filter((m) => m.kind === 'Twalk').at(-1);
-  assert.ok(latest?.kind === 'Twalk');
-  assert.equal(latest.newfid, original.newfid, 'confirmed clunk makes the number reusable');
+  const pair = await Promise.all([remote.stat('/file'), remote.stat('/file')]);
+  assert.deepEqual(pair.map((stat) => stat.size), [5n, 5n]);
+  const walks = connection.received.filter((m) => m.kind === 'Twalk');
+  assert.equal(walks.length, 4);
+  assert.deepEqual(new Set(walks.slice(2).map((m) => m.newfid)), new Set([original.newfid, next.newfid]),
+    'both confirmed clunks make their numbers reusable');
   assert.equal(remote.state, 'ready');
 });
 

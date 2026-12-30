@@ -103,6 +103,27 @@ class Decisions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unmapped transport checks"):
                 audit.audit([self.case], rows, True)
 
+    def test_transport_debugger_is_required_only_locally_and_never_linked(self):
+        (debugger,) = audit.TRANSPORT_LOCAL
+        self.assertIn(debugger, trial.TRANSPORT_LIVE)
+        probes = " ".join(sorted(audit.PROBE_NAMES))
+        rows = self.parse(f"12 | wire::check {probes} | = | Both clients verify the same reply.")
+        options = {"transport_local": audit.TRANSPORT_LOCAL}
+        checks = ({"wire::check"}, audit.PROBE_NAMES)
+        with patch.object(audit, "execute", return_value=checks):
+            with self.assertRaisesRegex(ValueError, "missing transport local checks"):
+                audit.audit([self.case], rows, True, **options)
+        transport = ({"wire::check", debugger}, audit.PROBE_NAMES)
+        with patch.object(audit, "execute", side_effect=[transport, checks]):
+            with redirect_stderr(StringIO()) as summary:
+                audit.audit([self.case], rows, True, **options)
+        self.assertIn("transport: 2 local tests passed (1 local-only)", summary.getvalue())
+        self.assertIn("twin: 1 local tests passed (0 local-only)", summary.getvalue())
+        for left, right in ((debugger, "wire::check"), ("wire::check", debugger)):
+            linked = self.parse(f"12 | {left} {probes} | {right} {probes} | Invalid attribution.")
+            with self.assertRaisesRegex(ValueError, "local-only checks linked"):
+                audit.audit([self.case], linked, False, **options)
+
     def test_transport_only_never_runs_or_credits_the_twin_mapping(self):
         both = " ".join(sorted(audit.PROBE_NAMES))
         rows = self.parse(f"12 | wire::check {both} | wire::legacy {both} | Client choices.")

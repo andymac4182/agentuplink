@@ -92,9 +92,9 @@ impl Active {
             .any(|name| name.as_slice() == target)
     }
 
-    fn insert(&mut self, family: PubSubMode, target: &[u8]) {
-        if !self.contains(family, target) {
-            self.family_mut(family).push(target.to_vec());
+    fn insert(&mut self, family: PubSubMode, target: Vec<u8>) {
+        if !self.contains(family, &target) {
+            self.family_mut(family).push(target);
         }
     }
 
@@ -226,7 +226,7 @@ pub(crate) fn transition(state: State, event: Event, maximum: usize) -> Option<S
             let (target, done) = pending.expected.accept(target)?;
             if let Some(target) = target {
                 match action {
-                    Action::Subscribe => active.insert(family, &target),
+                    Action::Subscribe => active.insert(family, target),
                     Action::Unsubscribe => active.remove(family, &target),
                 }
             }
@@ -258,24 +258,6 @@ fn begin(
         return None;
     }
 
-    let expected = match (action, targets.is_empty()) {
-        (Action::Subscribe, _) | (Action::Unsubscribe, false) => Expected::Ordered {
-            targets: targets.clone(),
-            next: 0,
-        },
-        (Action::Unsubscribe, true) => {
-            let active_family = active.family(family);
-            if active_family.is_empty() {
-                Expected::EmptyNull(true)
-            } else {
-                Expected::All(active_family.to_vec())
-            }
-        }
-    };
-    if expected.acknowledgements() > maximum {
-        return None;
-    }
-
     if action == Action::Subscribe {
         let mut additions = 0usize;
         for (at, target) in targets.iter().enumerate() {
@@ -288,6 +270,23 @@ fn begin(
         if !active.counts().admits(additions, maximum) {
             return None;
         }
+    }
+
+    let expected = match (action, targets.is_empty()) {
+        (Action::Subscribe, _) | (Action::Unsubscribe, false) => {
+            Expected::Ordered { targets, next: 0 }
+        }
+        (Action::Unsubscribe, true) => {
+            let active_family = active.family(family);
+            if active_family.is_empty() {
+                Expected::EmptyNull(true)
+            } else {
+                Expected::All(active_family.to_vec())
+            }
+        }
+    };
+    if expected.acknowledgements() > maximum {
+        return None;
     }
 
     Some(State::Selected {
@@ -610,6 +609,23 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn duplicate_targets_still_need_each_ack_but_charge_one_active_name() {
+        let family = PubSubMode::Patterns;
+        let mut state = State::Fresh;
+        for name in [b"a", b"b"] {
+            state = transition(state, begin(family, Action::Subscribe, &[name, name]), 2).unwrap();
+            let count = if name == b"a" { 1 } else { 2 };
+            for last in [false, true] {
+                state = transition(state, ack(family, Action::Subscribe, Some(name), count), 2)
+                    .unwrap();
+                assert!(matches!(&state, State::Selected { active, pending }
+                    if active.counts().patterns == count && pending.is_none() == last));
+            }
+        }
+        assert!(transition(state, begin(family, Action::Subscribe, &[b"c"]), 2).is_none());
     }
 
     #[test]

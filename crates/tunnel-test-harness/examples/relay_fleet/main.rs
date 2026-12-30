@@ -162,10 +162,11 @@ async fn main() -> Result<(), Failure> {
         if arguments.get("kind", Kind::WebSocket)? != Kind::WebSocket {
             return Err("--loopback-ports needs WebSocket exits".into());
         }
-        tunnel_exit_node::fleet_loopback::configure(
-            arguments.fleet()?.device_port,
-            arguments.get("from", 0_usize)?,
-        )?;
+        let first = arguments
+            .get("port-offset", 0_usize)?
+            .checked_add(arguments.get("from", 0_usize)?)
+            .ok_or("invalid worker port offset")?;
+        tunnel_exit_node::fleet_loopback::configure(arguments.fleet()?.device_port, first)?;
     }
     match command.as_str() {
         "prepare" => prepare::run(&arguments).await,

@@ -1332,6 +1332,41 @@ pub(super) fn serve_data(
 /// It is quiet after one to two of these.
 pub(super) const DATA_QUIET_AFTER: Duration = Duration::from_millis(500);
 
+/// Delay the first check slightly so a short exchange only wakes its socket
+/// once to release the busy future. For sustained traffic the timer still
+/// runs twice per second, without being reset on every frame.
+pub(super) struct DataActivity {
+    looks: tokio::time::Interval,
+    last: Option<tokio::time::Instant>,
+}
+
+impl DataActivity {
+    pub(super) fn new() -> Self {
+        let first = tokio::time::Instant::now() + DATA_QUIET_AFTER + DATA_QUIET_AFTER / 4;
+        let mut looks = tokio::time::interval_at(first, DATA_QUIET_AFTER);
+        looks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        Self { looks, last: None }
+    }
+
+    pub(super) fn record(&mut self) {
+        self.last = Some(tokio::time::Instant::now());
+    }
+
+    pub(super) fn quiet(&self) -> bool {
+        self.last.is_none()
+    }
+
+    pub(super) async fn check(&mut self) {
+        self.looks.tick().await;
+        if self
+            .last
+            .is_some_and(|last| last.elapsed() >= DATA_QUIET_AFTER)
+        {
+            self.last = None;
+        }
+    }
+}
+
 pub(super) struct DataSocketTask {
     pub(super) socket: masque::DeviceSocket,
     /// Goes with every frame, so it is shared and not copied.
@@ -1371,7 +1406,7 @@ pub(super) enum DataEvent {
     /// first polled, so a read that is waiting goes first; a check does the
     /// same for commands.
     Fill,
-    /// Another [`DATA_QUIET_AFTER`] has passed.
+    /// Recheck whether the socket can release its busy future.
     Look,
 }
 
@@ -1440,18 +1475,11 @@ impl DataSocketTask {
         // socket.
         let mut after_frames = None;
         // Keepalives alone don't keep the task busy.
-        let mut awake = false;
-        // Whether something has moved since the last look.
-        let mut moved = false;
-        let mut looks = tokio::time::interval_at(
-            tokio::time::Instant::now() + DATA_QUIET_AFTER,
-            DATA_QUIET_AFTER,
-        );
-        looks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut activity = DataActivity::new();
         loop {
             let event = match woken.take() {
                 Some(event) => event,
-                None if !awake
+                None if activity.quiet()
                     && warm_rests(warm.as_deref())
                     && after_batch.is_none()
                     && after_frames.is_none() =>
@@ -1478,14 +1506,11 @@ impl DataSocketTask {
                     {
                         DataEvent::Fill
                     }
-                    _ = looks.tick() => DataEvent::Look,
+                    () = activity.check() => DataEvent::Look,
                 },
             };
             match event {
-                DataEvent::Look => {
-                    awake = moved;
-                    moved = false;
-                }
+                DataEvent::Look => {}
                 DataEvent::Ended => {
                     let close = send_device_socket(socket, Message::Close(None));
                     *write_abandoned = !warm::within_limit(close).await;
@@ -1500,7 +1525,7 @@ impl DataSocketTask {
                         Some(Ok(Message::Binary(bytes)))
                             if bytes.len() <= tunnel_protocol::frame::MAX_FRAME_LEN =>
                         {
-                            (awake, moved) = (true, true);
+                            activity.record();
                             if let Some(warm) = warm.as_mut() {
                                 deliver(warm.inbound(&bytes), bytes).await;
                                 continue;
@@ -1551,7 +1576,7 @@ impl DataSocketTask {
                     }
                 }
                 DataEvent::Outbound(outbound) => {
-                    (awake, moved) = (true, true);
+                    activity.record();
                     // Both can be ready at once. Nothing that was queued counts
                     // any more, a barrier least of all: it would vouch for frames
                     // that were never written.

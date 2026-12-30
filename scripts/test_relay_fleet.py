@@ -77,6 +77,46 @@ class Capacity(unittest.TestCase):
             with self.subTest(changes=changes), patch.dict(self.metrics, changes):
                 self.assertFalse(self.check_capacity()["passed"])
 
+    def test_every_relay_must_hold_its_own_population(self):
+        self.options.host_relays = 2
+        first = dict(self.metrics, min_sessions=10000, max_sessions=10000,
+                     min_sockets=10000, max_sockets=20000)
+        second = dict(first, max_gap_seconds=0.8)
+        self.result["host_relays"] = 2
+        self.assertFalse(self.check_capacity()["passed"])  # only aggregate metrics
+        self.result["relay_samples"] = script["host_summary"]([first, second], 10000)
+        self.assertTrue(self.check_capacity()["passed"])
+        with patch.dict(self.result, host_relays=1):
+            self.assertFalse(self.check_capacity()["passed"])
+        second.update(max_gap_seconds=1.1)
+        self.result["relay_samples"] = script["host_summary"]([first, second], 10000)
+        self.assertFalse(self.check_capacity()["passed"])
+        first.update(min_sessions=9999, max_sessions=9999)
+        second.update(min_sessions=10001, max_sessions=10001, max_gap_seconds=0.5)
+        summary = script["host_summary"]([first, second], 10000)
+        self.assertEqual(summary["min_sessions"], 20000)
+        self.assertEqual(summary["max_sessions"], 20000)
+        self.result["relay_samples"] = summary
+        self.assertFalse(self.check_capacity()["passed"])
+        with self.assertRaises(ValueError):
+            script["host_summary"]([], 10000)
+
+    def test_host_cpu_covers_one_interval_and_incomplete_totals_are_unknown(self):
+        row = dict(sample_seconds=10, relay_mib=80, relay_footprint_mib=None, exits_footprint_mib=None,
+                   relay_files=31, redis_mib=10, exits_mib=20, redis_script_us=888,
+                   relay_cores=3, redis_cores=0.25, exits_cores=1, computer_cores=16)
+        other = dict(row, sample_seconds=8, relay_cores=2, redis_script_us=None)
+        result = script["host_usage"]([row, other], 12, dict(computer_cores=16, stolen_cores=None))
+        self.assertEqual(result["computer_cores"], 16)
+        self.assertEqual(result["relay_files"], 62)
+        self.assertEqual(result["relay_mib"], 160)
+        self.assertEqual(result["relay_cores"], round((30 + 16) / 12, 6))
+        self.assertEqual(result["redis_cores"], 0.375)
+        self.assertEqual(result["exits_cores"], 1.5)
+        self.assertIsNone(result["redis_script_us"])
+        self.assertIsNone(result["relay_footprint_mib"])
+        self.assertEqual(result["by_relay"], [row, other])
+
     def test_priming_requires_a_complete_verified_sweep_including_drain(self):
         with tempfile.TemporaryDirectory() as directory:
             self.options.prime_rps = 800
@@ -157,11 +197,113 @@ class RelayMetrics(unittest.TestCase):
                 script["relay_summary"](invalid)
 
 
+class RedisCounters(unittest.TestCase):
+    @staticmethod
+    def read(*commands, total=100, aof=1024, rewrites=0, rewriting=0, run="one"):
+        info = "\r\n".join([
+            f"run_id:{run}", f"total_commands_processed:{total}", "used_memory:1048576",
+            f"total_net_input_bytes:{total * 1024}", f"total_net_output_bytes:{total * 2048}",
+            f"aof_current_size:{aof}", f"aof_rewrites:{rewrites}", f"aof_rewrite_in_progress:{rewriting}",
+            "# Commandstats", *(f"cmdstat_{line}" for line in commands),
+        ])
+        return script["redis_info"](info)
+
+    def test_scripts_start_at_zero_and_exclude_nested_command_time(self):
+        before = self.read("get:calls=4,usec=24")
+        idle = script["redis_rates"](before, before, 2)
+        self.assertEqual(idle["redis_script_us"], 0)
+        self.assertIsNone(idle["redis_us_per_script"])
+        after = self.read("eval:calls=1,usec=10,usec_per_call=10.00",
+                          "evalsha:usec=23,calls=5,failed_calls=1",
+                          "get:calls=20,usec=50", total=122, aof=5120)
+        rates = script["redis_rates"](before, after, 2)
+        self.assertEqual(rates["redis_script_us"], 33)
+        self.assertEqual(rates["redis_script_us_per_second"], 16.5)
+        self.assertEqual(rates["redis_us_per_script"], 5.5)
+        self.assertEqual(rates["redis_scripts_per_second"], 3)
+        self.assertEqual(rates["redis_ran_per_second"]["get"], 8)
+        self.assertEqual(rates["redis_commands_per_second"], 11)
+        self.assertEqual(rates["redis_kib_in_per_second"], 11)
+        self.assertEqual(rates["redis_kib_out_per_second"], 22)
+        self.assertEqual(rates["redis_mib"], 1)
+        self.assertEqual(rates["redis_aof_kib_per_second"], 2)
+        more = self.read("eval:calls=1,usec=10", "evalsha:calls=6,usec=27", "get:calls=20,usec=50", total=123)
+        self.assertEqual(script["redis_rates"](after, more, 2)["redis_script_us"], 4)
+
+    def test_reset_of_one_script_is_not_masked_by_the_other(self):
+        first = "eval:calls=3,usec=20"
+        before = self.read(first)
+        for row in ("eval:calls=2,usec=21", "eval:calls=4,usec=19", "eval:calls=3,usec=21",
+                    "eval:calls=-1,usec=25", "eval:calls=4,usec=-1", "eval:calls=4,usec_per_call=6",
+                    "eval:failed_calls=5,usec=60", "eval:calls=4,usec=22,usec=23"):
+            with self.subTest(row=row):
+                after = self.read(row, "evalsha:calls=30,usec=1000", total=1000)
+                self.assertIsNone(script["redis_rates"](before, after, 2)["redis_script_us"])
+        for after in (self.read(first, first), self.read(first, run="two"), self.read(first, total=99), self.read(),
+                      script["redis_info"]("NOPERM command not allowed"),
+                      script["redis_info"]("total_commands_processed:150")):
+            with self.subTest(after=after):
+                rates = script["redis_rates"](before, after, 2)
+                self.assertIsNone(rates["redis_script_us"])
+                self.assertIsNone(rates["redis_us_per_script"])
+                self.assertIsNone(rates["redis_script_us_per_second"])
+
+    def test_missing_elapsed_preserves_call_counts_without_estimating_time(self):
+        rates = script["redis_rates"](self.read(), self.read("evalsha:calls=10", total=110), 2)
+        self.assertEqual(rates["redis_scripts_per_second"], 5)
+        self.assertIsNone(rates["redis_script_us"])
+
+    def test_truncated_info_is_not_an_idle_sample(self):
+        fleet = Mock(directory=Path("."), plan={"redis_port": 1})
+        context, sock = Mock(verify_flags=0), Mock()
+        context.wrap_socket.return_value = contextlib.nullcontext(sock)
+        prefix = b"total_commands_processed:100\r\n# Commandstats\r\n"
+        sock.makefile.return_value = io.BytesIO(b"$%d\r\n" % (len(prefix) + 40) + prefix)
+        with patch.object(ssl, "create_default_context", return_value=context), patch("socket.create_connection"):
+            self.assertEqual(Fleet.redis_command(fleet, "INFO", "everything"), "")
+
+    def test_rewritten_aof_has_no_inferred_append_rate(self):
+        for after in (self.read(aof=512), self.read(aof=4096, rewrites=1), self.read(aof=4096, rewriting=1)):
+            rates = script["redis_rates"](self.read(), after, 2)
+            self.assertIsNone(rates["redis_aof_kib_per_second"])
+            self.assertEqual(rates["redis_script_us"], 0)
+
+
 class Runner(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name)
+
+    def test_host_relays_partition_fixtures_workers_and_ports(self):
+        args = ("--ws", "20000", "--target-rps", "10000", "--private", "--embedded",
+                "--calls", "12000x256/256", "--rate", "403", "--host-relays", "4", "--callers", "256", "--loopback-ports")
+        for more in (("--host-relays", "0"), ("--host-relays", "33"), ("--ws", "19999"),
+                     ("--callers", "255"), ("--rate", "3"), ("--steps", "0.5,1"),
+                     ("--faults", "relay-pause:5"), ("--hostile", "ignore"), ("--redis-ms", "3")):
+            with self.subTest(more=more), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                options(*args, *more)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            options("--host-relays", "4", "--ws", "20000", "--calls", "12000x256/256", "--target-rps", "10000")
+        host = script["RelayHost"](options(*args), self.path)
+        self.assertEqual(sum(f.options.rate for f in host.fleets), 403)
+        self.assertEqual([f.options.ws for f in host.fleets], [5000] * 4)
+        self.assertEqual([f.port_offset for f in host.fleets], [0, 5000, 10000, 15000])
+        self.assertEqual([f.directory.name for f in host.fleets], [f"relay-{i}" for i in range(4)])
+        self.assertEqual(len({f.logs for f in host.fleets}), 4)
+        self.assertEqual(host.program("call")[-2:], ["--host-relays", 4])
+        for fleet in host.fleets:
+            fleet.relay = Mock()
+            fleet.relay.poll.return_value = None
+            fleet.grow = Mock(return_value=True)
+            fleet.stop = Mock()
+        host.fleets[-1].grow.return_value = False
+        with patch.object(host, "report"):
+            self.assertFalse(host.grow(dict(ws=20000), dict(ws=0)))
+        host.stop()
+        for fleet in host.fleets:
+            fleet.grow.assert_called_once_with(dict(ws=5000), dict(ws=0))
+            fleet.stop.assert_called_once_with()
 
     def test_reject_incompatible_options(self):
         for args in (("--relay-workers", "0"), ("--exit-workers", "-1"), ("--private", "--t3", "1"), ("--embedded",), ("--loopback-ports", "--ws", "1"),
@@ -243,7 +385,7 @@ class Runner(unittest.TestCase):
         samples = dict(min_sockets=40000, max_sockets=40000, max_gap_seconds=0.5, ready=True)
         data = dict(exits=dict(ready=20000), relay_samples=samples, relay_mib=1000, relay_cores=2,
                     relay_footprint_mib=1250, exits_cores=1, redis_cores=0.5, sample_seconds=72,
-                    asked=720000, answered=720000, failures={}, answered_after_window=250)
+                    asked=720000, answered=720000, failures={}, answered_after_window=250, redis_script_us=9000000)
         with contextlib.redirect_stdout(io.StringIO()) as out:
             fleet.report("calls", **data)
         row = json.loads(out.getvalue())
@@ -252,7 +394,11 @@ class Runner(unittest.TestCase):
         self.assertEqual(row["relay_cpu_us_per_device_socket_second"], 50.0)
         self.assertEqual(row["relay_cpu_us_per_answer"], 200.0)
         self.assertEqual(row["redis_cpu_us_per_answer"], 50.0)
+        self.assertEqual(row["redis_script_us_per_answer"], 12.5)
         self.assertEqual(row["exits_cpu_us_per_answer"], 100.0)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            fleet.report("calls", **dict(data, redis_script_us=None))
+        self.assertNotIn("redis_script_us_per_answer", json.loads(out.getvalue()))
         samples["min_sockets"] -= 1
         data["answered"] -= 1
         with contextlib.redirect_stdout(io.StringIO()) as out:
@@ -260,6 +406,7 @@ class Runner(unittest.TestCase):
         row = json.loads(out.getvalue())
         self.assertNotIn("relay_rss_kib_per_device_socket", row)
         self.assertNotIn("relay_cpu_us_per_answer", row)
+        self.assertNotIn("redis_script_us_per_answer", row)
 
     def test_fleet_uses_physical_paths_in_disposable_tls_config(self):
         root = self.path / "root"

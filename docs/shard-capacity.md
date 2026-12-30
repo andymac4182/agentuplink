@@ -107,7 +107,7 @@ request once. Separate tests
 verified 600 calls through peer relay forwarding and 600 through the
 load balancer. All three relays were healthy in each target group.
 
-The pinned release remains deployed on the existing demonstration stack.
+The demo ran this release until the December 30 rollout.
 The checksums, manifest commit and GitHub build attestation were verified
 for all five [release archives](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.52474551617.8a1dcbc88d0a).
 Its highest idle RSS sample, 388.86 MiB, was below the
@@ -175,7 +175,7 @@ verified restoration after an executable mismatch, a failed restart, and
 a service left running the old executable. The preflight did not restart
 the demo.
 
-The existing demo has wide HTTP windows and uses the default idle-socket
+Before the December 30 rollout, the demo had wide HTTP windows and used the default idle-socket
 policy. A separate preflight on that host validated the proposed
 120-second parking window, quiet TLS and a loopback-only metrics listener
 against the active configuration. The configuration digest and live relay
@@ -185,6 +185,82 @@ also verified restoration when the private metrics check failed. A separate
 rehearsal restored the checksummed backup after a failed public smoke test,
 verified the restored executables and readiness, and refused a rollback
 against a different deployed commit.
+
+## December 30, 2026 published release on AWS
+
+[CI](https://github.com/andymac4182/agentuplink/actions/runs/52609081529)
+and the [release workflow](https://github.com/andymac4182/agentuplink/actions/runs/52620573822)
+published [the pinned prerelease](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.52609081529.4b56bab5d656).
+The public demo in us-east-1 runs `4b56bab5d656`. The rollout verified the
+relay and both exit executables against the attested Linux arm64 archive.
+The rollback point is the checksummed backup of `8a1dcbc8`, including
+configuration and Redis state. The rollout retained the new release.
+The demo is a separate single-host deployment.
+
+A fresh temporary shard used the three-zone layout and worker types from
+the December 29 qualification. All three running relay hashes matched the
+demo release. Each used the same TLS Redis primary, quiet TLS and 120-second
+idle parking. Both load balancer target groups reported all three hosts
+healthy. Workers connected 160 exits/s each with zero startup errors.
+For 30 seconds all 120 samples per relay showed 20,000 sessions and
+20,000 sockets. Idle memory was below the 500–900 MiB planning estimate.
+
+The first trial opened data sockets at 800 calls/s for 25 seconds.
+All primer calls eventually verified, but 5,836–5,936 per worker finished
+after the primer window. The next load phase began with some data sockets
+still opening. Its per-second minima exceeded 1,000, but eight HTTP 504
+responses and three timeouts failed the zero-error requirement.
+
+A slower primer offered 400 calls/s for 50 seconds on each relay. The next
+two 60-second tests verified all 243,750 requests each, including warmup and
+drain. Neither passed the stricter worker lifetime check. One exit on C had
+reconnected about five minutes before the first window. On the next run,
+immediately replacing the workers incurred 983, 968 and 1,016 startup retries
+before all exits were ready. Those counters remained constant through the
+window. No ready exits dropped in that run.
+
+After these repeated loads, all 120 samples per host showed 20,000 sessions
+and 20,000 sockets starting 150 seconds after the measured window ended.
+Median RSS was still 939.9, 933.8 and 937.0 MiB. Parking succeeded, but
+memory exceeded the 900 MiB target. Retest repeated saturation and recovery
+before relying on that limit for host sizing.
+
+### Clean run with the published idle timer fix
+
+The workers stopped before each empty relay restarted. Both load balancer
+target groups returned to healthy and the running executable hashes matched
+the same archive again. All 60,000 exits connected in about 128 seconds
+with no retries. The 400 calls/s primer verified all 20,000 requests on
+each relay. After a 20-second gap, each worker offered 1,250 HTTP POSTs/s
+directly to the owning relay with 384 callers and 256 bytes in each
+direction. Each call required the expected status, body and origin receipt.
+
+The common 60 seconds began at 2026-12-30T00:12:53Z after five seconds of
+warmup. Every relay held exactly 20,000 sessions in 240 quarter-second
+samples. The strict check passed without a historical error allowance.
+Worker counters showed no losses, errors or ended exits. All 243,750 offers
+verified including warmup and drain. Separate routing checks on the same
+release verified 600 peer calls and 600 load balancer calls.
+
+| Zone | Lowest verified calls/s | Verified in window | p99 including warmup | Peak loaded RSS |
+| --- | ---: | ---: | ---: | ---: |
+| us-east-1a | 1,160 | 74,891 | 99.7 ms | 811.8 MiB |
+| us-east-1b | 1,153 | 74,895 | 98.4 ms | 808.7 MiB |
+| us-east-1c | 1,161 | 74,900 | 112.5 ms | 810.1 MiB |
+
+At 160 seconds after the measured window, the next 30 seconds showed
+20,000 sessions and 20,000 sockets in every sample. Median idle RSS was
+881.8, 880.5 and 877.5 MiB. This qualifies the warmed throughput profile
+on the pinned release. Cold starts and repeated-load memory remain open.
+The load workers used a benchmark harness with timing and reporting changes.
+The running relay was the published binary. These results do not establish
+capacity for the single-host demo or for later commits on main.
+
+CloudFormation deleted all three temporary stacks. The eight instances
+terminated, and checks found no remaining transfer bucket, state volumes
+or associated snapshots. After cleanup the demo reported the pinned commit
+and readiness. The guest flow verified both exits, group routing, token
+exchange, both Envoys and sign-out.
 
 ## Check a saved trial offline
 

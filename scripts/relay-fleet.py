@@ -25,11 +25,15 @@ On Linux, to count what Redis saves, and to give the disk a speed:
 
 Each step prints one line of JSON. docs/relay-capacity.md says what they mean.
 On macOS relay_peak_mib, relay_waited and stolen_cores are unavailable (null).
+redis_script_us covers all EVAL and EVALSHA work during the sample, including
+maintenance. Unavailable or reset counters have null rates.
 """
 
 import argparse
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import copy
 import datetime
 import http.client
 import json
@@ -92,6 +96,8 @@ def arguments():
                         help="calls per second to --few exits of each kind while a fault lasts")
     parser.add_argument("--redis-ms", type=float, default=0,
                         help="put Redis this many milliseconds away, there and back, for the relay alone")
+    parser.add_argument("--host-relays", type=int, default=1,
+                        help="independent local relay and Redis pairs sharing one caller clock (1 to 32)")
     parser.add_argument("--relay-workers", type=int, help="Tokio workers for the relay only")
     parser.add_argument("--exit-workers", type=int, help="Tokio workers per exit process")
     parser.add_argument("--relay-cores", type=int, default=0, help="let the relay have this many cores only")
@@ -135,6 +141,18 @@ def arguments():
         parser.error("--trim-seconds needs --target-rps")
     if any(n is not None and n < 1 for n in (options.relay_workers, options.exit_workers)):
         parser.error("worker counts must be positive")
+    if not 1 <= options.host_relays <= 32:
+        parser.error("--host-relays must be between 1 and 32")
+    if options.host_relays > 1:
+        if (not options.target_rps or not options.private or not options.embedded or options.device_host
+                or not options.ws or options.h2 or options.h3 or options.steps != "1"):
+            parser.error("multiple relays need one private embedded WebSocket capacity run on loopback")
+        if (options.hostile or options.drop or options.restart != "none" or options.faults or options.redis_ms
+                or options.relay_cores or options.saves):
+            parser.error("faults, affinity and disk simulation only work with a single relay")
+        if (options.rate < options.host_relays or options.per_process < 1 or options.callers < 1
+                or options.ws % options.host_relays or options.callers % options.host_relays):
+            parser.error("split exits and callers evenly and allow at least one join per second per relay")
     if options.relay_cores and not hasattr(os, "sched_setaffinity"):
         parser.error("--relay-cores needs CPU affinity support (Linux)")
     if options.saves and not sys.platform.startswith("linux"):
@@ -232,6 +250,82 @@ def check_transport_changes(log, requested):
     return len(confirmed)
 
 
+def redis_info(info, saves=0):
+    """Keep the two script counters separate so one reset cannot hide behind the other."""
+    def number(value):
+        if value and len(value) <= 20 and value.isascii() and value.isdecimal():
+            return int(value)
+        return None
+
+    values, ran, elapsed = {}, {}, {}
+    stats = False
+    for line in info.splitlines():
+        if line == "# Commandstats":
+            stats = True
+        name, _, value = line.partition(":")
+        if not name.startswith("cmdstat_"):
+            values[name] = value
+            continue
+        stats = True
+        command = name[8:]
+        fields = {}
+        for field in value.split(","):
+            key, _, data = field.partition("=")
+            fields[key] = number(data) if key not in fields else None
+        ran[command] = fields.get("calls") if command not in ran else None
+        if command in ("eval", "evalsha"):
+            elapsed[command] = fields.get("usec") if command not in elapsed else None
+
+    return dict(run_id=values.get("run_id"), saves=saves, commands=number(values.get("total_commands_processed")),
+                bytes_in=number(values.get("total_net_input_bytes")),
+                bytes_out=number(values.get("total_net_output_bytes")),
+                used=number(values.get("used_memory")), ran=ran if stats else None, elapsed=elapsed,
+                aof=number(values.get("aof_current_size")), rewrites=values.get("aof_rewrites"),
+                rewriting=values.get("aof_rewrite_in_progress") == "1", base=values.get("aof_base_size"))
+
+
+def redis_rates(before, after, seconds):
+    """Missing INFO or a restarted Redis cannot give a reliable delta."""
+    def rate(name, divisor=1):
+        first, last = before[name], after[name]
+        if first is None or last is None or last < first or before["run_id"] != after["run_id"]:
+            return None
+        return round((last - first) / divisor / seconds)
+
+    # An AOF rewrite can shrink the file, or finish between samples while
+    # subsequent writes make the file larger than it was at the start.
+    rewritten = (before["rewriting"] or after["rewriting"] or before["rewrites"] != after["rewrites"]
+                 or before["base"] != after["base"])
+    result = dict(redis_mib=None if after["used"] is None else round(after["used"] / 2**20),
+                  redis_commands_per_second=rate("commands"), redis_kib_in_per_second=rate("bytes_in", 1024),
+                  redis_kib_out_per_second=rate("bytes_out", 1024), redis_saves_per_second=rate("saves"),
+                  redis_aof_kib_per_second=None if rewritten else rate("aof", 1024),
+                  redis_ran_per_second=None, redis_scripts_per_second=None, redis_script_us=None,
+                  redis_script_us_per_second=None, redis_us_per_script=None)
+    if result["redis_commands_per_second"] is None or before["ran"] is None or after["ran"] is None:
+        return result
+    counts = {}
+    for name in sorted(before["ran"].keys() | after["ran"].keys()):
+        first, last = before["ran"].get(name, 0), after["ran"].get(name)
+        if first is None or last is None or last < first:
+            return result
+        counts[name] = last - first
+    result["redis_ran_per_second"] = {name: each for name, count in counts.items() if (each := round(count / seconds))}
+    # EVAL and EVALSHA already include time spent executing nested commands.
+    calls = counts.get("eval", 0) + counts.get("evalsha", 0)
+    result["redis_scripts_per_second"] = round(calls / seconds)
+    micros = 0
+    for name in ("eval", "evalsha"):
+        first, last = before["elapsed"].get(name, 0), after["elapsed"].get(name, 0)
+        count = counts.get(name, 0)
+        if first is None or last is None or last < first or (not count and last != first):
+            return result
+        micros += last - first
+    result.update(redis_script_us=micros, redis_script_us_per_second=round(micros / seconds, 3),
+                  redis_us_per_script=round(micros / calls, 3) if calls else None)
+    return result
+
+
 def relay_metrics(port):
     """The independent relay view, always through a private loopback listener."""
     with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=3)) as httpd:
@@ -327,6 +421,8 @@ def capacity(result, held, before, after, minimum, complete, rate, options):
     requested = seconds * rate
     clients = sum(held.values())
     misses = []
+    if result.get("host_relays", 1) != options.host_relays:
+        misses.append("caller used the wrong number of relays")
     if result.get("rate") != rate or result.get("asked") != requested:
         misses.append("offered load differs from requested schedule")
     if result.get("answered") != requested or sum(bins) + drain != requested or result.get("failures") != {}:
@@ -344,6 +440,8 @@ def capacity(result, held, before, after, minimum, complete, rate, options):
     if before["losses"] != after["losses"] or before["connects"] != after["connects"]:
         misses.append("session changed during calls")
     relay = result.get("relay_samples", {})
+    if options.host_relays > 1 and len(relay.get("by_relay", [])) != options.host_relays:
+        misses.append("missing per-relay samples")
     if (not relay.get("ready") or relay.get("min_sessions") != clients or relay.get("max_sessions") != clients
             or relay.get("max_gap_seconds", float("inf")) > 1):
         misses.append("relay lost readiness, live sessions or metrics coverage")
@@ -367,6 +465,7 @@ class Fleet:
         self.exits = []
         self.relay = None
         self.metrics_port = None
+        self.port_offset = 0
         self.exit_environment = EXITS_ENVIRONMENT.copy()
         if options.exit_workers:
             self.exit_environment["TOKIO_WORKER_THREADS"] = str(options.exit_workers)
@@ -409,6 +508,10 @@ class Fleet:
                 for process in ("relay", "exits", "redis"):
                     micros = values[f"{process}_cores"] * values["sample_seconds"] * 1e6
                     values[f"{process}_cpu_us_per_answer"] = round(micros / values["answered"], 3)
+                if values.get("redis_script_us") is not None:
+                    values["redis_script_us_per_answer"] = round(values["redis_script_us"] / values["answered"], 3)
+        if self.options.host_relays > 1:
+            values.setdefault("host_relays", self.options.host_relays)
         line = json.dumps({"step": step, **values})
         print(line, flush=True)
         if self.options.out:
@@ -481,28 +584,16 @@ class Fleet:
                 stream = sock.makefile("rb")
                 head = stream.readline().strip()
                 if head[:1] == b"$":
-                    return stream.read(int(head[1:])).decode()
+                    # A partial INFO reply could look like an idle command.
+                    size = int(head[1:])
+                    payload = stream.read(size) if size > 0 else b""
+                    return payload.decode() if len(payload) == size else ""
                 return head[1:].decode()
         except OSError:
             return ""
 
     def redis_counters(self):
-        info = self.redis_command("INFO", "everything")
-        values = dict(line.split(":", 1) for line in info.splitlines() if ":" in line and line[0] != "#")
-        # Redis counts what a script runs beside the script itself.
-        ran = {name[8:]: int(value.split("calls=")[1].split(",")[0])
-               for name, value in values.items() if name.startswith("cmdstat_")}
-        return {
-            "commands": int(values["total_commands_processed"]),
-            "scripts": sum(ran.get(name, 0) for name in ("eval", "evalsha")),
-            "kib_in": int(values["total_net_input_bytes"]) / 1024,
-            "kib_out": int(values["total_net_output_bytes"]) / 1024,
-            # Everything since the start: Redis does not rewrite the file here.
-            "aof_kib": int(values.get("aof_current_size", 0)) / 1024,
-            "saves": self.saves(),
-            "mib": int(values["used_memory"]) / 2**20,
-            "ran": ran,
-        }
+        return redis_info(self.redis_command("INFO", "everything"), self.saves())
 
     def saves(self):
         """How often Redis waited for the disk, if a library counts it (--saves)."""
@@ -605,6 +696,8 @@ class Fleet:
                 extra = ["--embedded", "true"] if self.options.embedded else []
                 if self.options.loopback_ports:
                     extra.extend(["--loopback-ports", "true"])
+                    if self.port_offset:
+                        extra.extend(["--port-offset", self.port_offset])
                 with open(path, "wb") as output:
                     child = self.spawn(f"exits-{kind}-{start}", self.program(
                         "exits", "--kind", kind, "--from", start, "--count", count, "--rate", rate, *extra),
@@ -662,20 +755,17 @@ class Fleet:
             "stolen_cores": optional_rate("computer", 1),
             "relay_files": after["relay"]["files"],
             "redis_cores": rate("redis"),
-            "redis_mib": round(after["counters"]["mib"]),
-            **{f"redis_{name}_per_second": round(
-                (after["counters"][name] - before["counters"][name]) / seconds)
-               for name in ("commands", "scripts", "kib_in", "kib_out", "aof_kib", "saves")},
-            "redis_ran_per_second": {
-                name: each for name, count in sorted(after["counters"]["ran"].items())
-                if (each := round((count - before["counters"]["ran"].get(name, 0)) / seconds))},
+            **redis_rates(before["counters"], after["counters"], seconds),
             "exits_cores": rate("exits"),
             "exits_mib": round(after["exits"]["mib"]),
         }
 
+    def observe(self):
+        return observe_relay(self.metrics_port)
+
     def idle(self):
         before, counted = self.snapshot(), self.counts()
-        with observe_relay(self.metrics_port) as samples:
+        with self.observe() as samples:
             time.sleep(self.options.idle)
         after = self.counts()
         self.report("idle", seconds=self.options.idle, relay_samples=samples, exits=after, lost=after["losses"] - counted["losses"],
@@ -698,7 +788,8 @@ class Fleet:
         after = self.counts()
         # The sender is round-robin. Full success for at least one complete
         # sweep proves coverage even when the last few calls finish in drain.
-        passed = (result["targets"] == clients and result["asked"] == result["answered"] == seconds * rate
+        passed = (result.get("host_relays", 1) == self.options.host_relays
+                  and result["targets"] == clients and result["asked"] == result["answered"] == seconds * rate
                   and not result["failures"] and complete and minimum == clients
                   and before == after and not after["ended"])
         self.report("primed", passed=passed, **result, exits=after)
@@ -718,7 +809,7 @@ class Fleet:
                 if not positions or len(positions) != len(self.exits):
                     raise SystemExit("missing exit sample before the calls")
                 words = [word for kind, count in counts.items() for word in (f"--{kind}", count)]
-                with observe_relay(self.metrics_port) as samples:
+                with self.observe() as samples:
                     result = json.loads(self.run("call", *words, "--rate", rate, "--up", up, "--down", down,
                                                  "--seconds", self.options.call_seconds,
                                                  "--trim-seconds", self.options.trim_seconds,
@@ -993,12 +1084,107 @@ return 'done'
             child.wait()
 
 
+def host_summary(summaries, expected):
+    """An intermittent loss in one relay cannot hide behind a surplus in another."""
+    if not summaries or expected < 1:
+        raise ValueError("no relay sessions to measure")
+    return dict(
+        ready=all(s["ready"] and s["min_sessions"] == s["max_sessions"] == expected for s in summaries),
+        max_gap_seconds=max(s["max_gap_seconds"] for s in summaries),
+        by_relay=summaries,
+        **{field: sum(s[field] for s in summaries)
+           for field in ("min_sessions", "max_sessions", "min_sockets", "max_sockets")},
+    )
+
+
+def host_usage(rows, seconds, host):
+    """Combine process totals. Sample host CPU once and keep the separate process costs."""
+    result = dict(sample_seconds=seconds, computer_cores=host["computer_cores"],
+                  stolen_cores=host["stolen_cores"], by_relay=rows)
+    for field in ("relay_mib", "relay_footprint_mib", "exits_footprint_mib", "relay_files",
+                  "redis_mib", "exits_mib", "redis_script_us"):
+        values = [r[field] for r in rows]
+        result[field] = sum(values) if None not in values else None
+    for process in ("relay", "redis", "exits"):
+        field = process + "_cores"
+        result[field] = round(sum(r[field] * r["sample_seconds"] for r in rows) / seconds, 6)
+    return result
+
+
+class RelayHost(Fleet):
+    """Independent catalogs on one host. No routing or failover between relays."""
+
+    def __init__(self, options, directory):
+        super().__init__(options, directory)
+        self.fleets = []
+        for index in range(options.host_relays):
+            child = copy.copy(options)
+            child.ws //= options.host_relays
+            child.rate = (options.rate + index) // options.host_relays
+            child.host_relays = 1
+            child.log = self.logs / f"relay-{index}"
+            child.out = None
+            folder = self.directory / f"relay-{index}"
+            folder.mkdir()
+            fleet = Fleet(child, folder)
+            fleet.port_offset = index * child.ws
+            self.fleets.append(fleet)
+
+    def prepare(self):
+        # Allocate and bind each listener before choosing the next set of ports.
+        for fleet in self.fleets:
+            fleet.prepare()
+        self.relay = self.fleets[0].relay
+
+    def grow(self, wanted, held):
+        started = time.monotonic()
+        each = {kind: count // len(self.fleets) for kind, count in wanted.items()}
+        with ThreadPoolExecutor(max_workers=len(self.fleets)) as pool:
+            ready = list(pool.map(lambda f: f.grow(each, held), self.fleets))
+        self.exits = [worker for f in self.fleets for worker in f.exits]
+        self.report("host_connected", wanted=sum(wanted.values()), took=round(time.monotonic() - started, 1),
+                    exits=self.counts())
+        return all(ready) and all(f.relay.poll() is None for f in self.fleets)
+
+    def program(self, *words, **more):
+        # Both prime and measured calls share one Rust process, one Instant
+        # and one rate for the entire machine.
+        return [*super().program(*words, **more), "--host-relays", len(self.fleets)]
+
+    @contextlib.contextmanager
+    def observe(self):
+        summary = {}
+        with contextlib.ExitStack() as stack:
+            samples = [stack.enter_context(observe_relay(f.metrics_port)) for f in self.fleets]
+            yield summary
+        summary.update(host_summary(samples, self.options.ws // len(self.fleets)))
+
+    def snapshot(self):
+        return [fleet.snapshot() for fleet in self.fleets]
+
+    @staticmethod
+    def compare(before, after):
+        rows = [Fleet.compare(a, b) for a, b in zip(before, after)]
+        seconds = after[-1]["at"] - before[0]["at"]
+        # Each snapshot includes whole-machine counters. Only take their
+        # outermost difference, even when multiple relay processes are busy.
+        first, last = before[0]["computer"], after[-1]["computer"]
+        host = dict(computer_cores=round((last[0] - first[0]) / seconds, 2),
+                    stolen_cores=round((last[1] - first[1]) / seconds, 2) if last[1] is not None else None)
+        return host_usage(rows, seconds, host)
+
+    def stop(self):
+        for fleet in self.fleets:
+            fleet.stop()
+
+
 def main():
     options = arguments()
     files = files_each()
     directory = Path(tempfile.mkdtemp(prefix="relay-fleet-"))
-    fleet = Fleet(options, directory)
+    fleet = None
     try:
+        fleet = (RelayHost if options.host_relays > 1 else Fleet)(options, directory)
         fleet.report("start", files_each=files, cores=os.cpu_count(), private=options.private, embedded=options.embedded,
                      loopback_ports=options.loopback_ports,
                      relay_workers=options.relay_workers, exit_workers=options.exit_workers,
@@ -1029,7 +1215,8 @@ def main():
             fleet.restart(held)
             fleet.idle()
     finally:
-        fleet.stop()
+        if fleet is not None:
+            fleet.stop()
         shutil.rmtree(directory)
 
 

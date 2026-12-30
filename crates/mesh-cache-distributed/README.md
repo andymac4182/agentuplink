@@ -206,6 +206,39 @@ cancellation and rejection paths. For larger coordinated transfers, use the
 opt-in reference adapter below with an application-owned immutable reference,
 trusted length and integrity data.
 
+### Slow-primary hedge qualification
+
+The opt-in `hedge_qualification` example compares the production `Engine`
+peer scheduler with speculative concurrency limited to one or two reads. Each
+replica response passes through `stream::verify_to_stage` into a private
+synthetic stage before the engine can return it. The fixture runs a fast-primary
+control, a first-byte-only stall, and a midstream-only stall. It uses no relay,
+Redis, sockets, or other live service.
+
+Each paired run keeps the same seed, payload, closed-loop load, deadlines, and
+stall profile while alternating whether the unhedged or hedged variant runs
+first. The JSONL output includes the raw #349 measurement records, matched
+latency comparisons, fault-schedule traces, per-operation start order and
+winner, logical payload bytes, peer payload bytes received before and after
+cancellation, origin calls, attempt and concurrency peaks, and stage cleanup
+counts. `attempted_wire_bytes` stays unknown because this fixture measures
+synthetic peer payload bytes rather than transport framing.
+
+Run the focused fixture with Rust 1.95.0 or newer:
+
+```sh
+AGENT_UPLINK_REVISION="$(git rev-parse HEAD)" \
+AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)" \
+cargo +1.95.0 run --locked -p mesh-cache-distributed \
+  --features hedge-qualification --example hedge_qualification -- \
+  --seed 741 --rounds 3 --operations 8 \
+  --output /tmp/mesh-hedge-354.jsonl
+```
+
+The output file contains every run and paired comparison as one JSON object
+per line. Increase `--rounds` or `--operations` for more samples; the fixture
+caps these values and the payload size so the run remains bounded.
+
 ### Coordinated large references
 
 Enable the coordination feature and use

@@ -46,7 +46,7 @@ def check(condition: bool, message: str) -> None:
 
 
 # A task's own row, or one of the Completion history.
-TASK_ROW = re.compile(r"\| ([A-Z][A-Z0-9]*-[A-Z]?[0-9]+[a-z]?) \|")
+TASK_ROW = re.compile(r"\| ([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)*-[A-Z]?[0-9]+[a-z]?) \|")
 HISTORY_ROW = re.compile(r"\| 20\d\d-\d\d-\d\dT")
 
 
@@ -410,6 +410,9 @@ def main() -> int:
     task = next(line for line in tasks.splitlines() if TASK_ROW.match(line))
     history = next(line for line in tasks.splitlines() if HISTORY_ROW.match(line))
     changed = task.replace(" | ", " | changed ", 1)
+    multipart = "| CACHE-RESP2-CLIENT-01 |"
+    check(doubled_rows(f"{multipart} one\n{multipart} two") == ["CACHE-RESP2-CLIENT-01"],
+          "different descriptions can still duplicate a multi-part task ID")
     for extra in (task, changed, history):
         check(
             len(doubled_rows(f"{tasks}\n{extra}\n")) == 1,

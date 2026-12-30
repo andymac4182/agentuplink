@@ -405,18 +405,32 @@ impl RecoveryTrigger {
 
 type M2SupervisorJoin = JoinHandle<Result<(), ClientError>>;
 
+/// The reader, writer and actor send the same immutable identity on every
+/// frame. Keep one copy per carrier, including during rotation. Comparisons
+/// still use both fields even when the keys were created independently.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-struct CarrierKey {
+struct CarrierKey(Arc<CarrierIdentity>);
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct CarrierIdentity {
     generation: u64,
     connection_id: String,
 }
 
+impl std::ops::Deref for CarrierKey {
+    type Target = CarrierIdentity;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl CarrierKey {
     fn new(generation: u64, connection_id: impl Into<String>) -> Self {
-        Self {
+        Self(Arc::new(CarrierIdentity {
             generation,
             connection_id: connection_id.into(),
-        }
+        }))
     }
 
     fn matches(&self, generation: u64, connection_id: &str) -> bool {

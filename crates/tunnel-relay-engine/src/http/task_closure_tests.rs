@@ -972,6 +972,35 @@ async fn a_socket_that_has_gone_quiet_still_sends_answers_and_ends() {
     let _ = handle.shutdown().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn one_idle_check_releases_a_short_data_burst_but_keeps_ongoing_work() {
+    use super::{DATA_QUIET_AFTER, DataActivity};
+    use tokio::time::{Instant, advance};
+
+    let start = Instant::now();
+    let mut burst = DataActivity::new();
+    assert!(burst.quiet());
+    burst.record();
+    advance(Duration::from_millis(80)).await;
+    burst.record();
+    assert!(!burst.quiet());
+    burst.check().await;
+    assert!(burst.quiet());
+    assert!(start.elapsed() >= DATA_QUIET_AFTER + Duration::from_millis(80));
+    assert!(start.elapsed() < DATA_QUIET_AFTER * 2);
+
+    let mut continuous = DataActivity::new();
+    continuous.record();
+    for _ in 0..3 {
+        advance(Duration::from_millis(300)).await;
+        continuous.record();
+        continuous.check().await;
+        assert!(!continuous.quiet());
+    }
+    continuous.check().await;
+    assert!(continuous.quiet());
+}
+
 /// A quiet socket's saving is lost without a sound when its task never leaves
 /// its busy half again, and a socket with work must not go to and fro.
 #[tokio::test]

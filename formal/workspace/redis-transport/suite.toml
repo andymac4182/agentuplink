@@ -32,6 +32,9 @@ theorems = [
     "RedisReplyControl.skip_requires_on_mode",
     "RedisReplyControl.cancellation_or_failure_closes_the_socket",
     "RedisModes.asking_target_iff_one",
+    "RedisModes.abort_requires_an_exact_ack",
+    "RedisModes.shutdown_closure_is_unconfirmed",
+    "RedisModes.hello_preserves_resp2",
     "RedisModes.client_settings_map_to_one_exact_command",
     "RedisReplication.accepted_snapshot_progress_is_within_limit",
     "RedisReplication.fixed_pull_respects_remaining_and_request",
@@ -96,3 +99,5 @@ script_debug_modes_preserve_their_persistence_semantics = 3
 script_debug_end_marker_requires_a_distinct_final_reply = 4
 script_debug_command_returns_to_output_only_after_one_write = 3
 script_debug_uncertainty_keeps_mode_and_exchange_phase = 3
+shutdown_connection_loss_never_confirms_an_abort = 5
+hello_accepts_only_current_or_explicit_resp2 = 5

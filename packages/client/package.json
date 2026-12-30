@@ -79,7 +79,7 @@
       "@modelcontextprotocol/server": "2.5.0"
     },
     "just-bash": {
-      "minimatch": "11.0.13"
+      "minimatch": "11.0.25"
     }
   },
   "devDependencies": {
@@ -90,7 +90,7 @@
     "ai": "7.1.7",
     "files-sdk": "3.2.2",
     "just-bash": "3.6.4",
-    "minimatch": "11.0.13",
+    "minimatch": "11.0.25",
     "typescript": "7.0.2",
     "zod": "4.6.7"
   }

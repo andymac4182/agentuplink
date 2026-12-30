@@ -157,8 +157,10 @@ async fn write_batch<S: Sink<Message> + Unpin>(
     let failed = |_| TaskClosureCause::WriteFailed;
     let (bytes, _charge) = first.into_parts();
     let mut size = bytes.len();
-    // Each frame counts as queued until all of them are written.
-    let mut charges = Vec::new();
+    // Each frame counts as queued through the flush. DATA followed by
+    // FIN needs just one more charge, so allocate only for longer batches.
+    let mut further_charges = Vec::new();
+    let mut second_charge = None;
     let mut after = None;
     socket
         .feed(Message::Binary(bytes.into()))
@@ -169,7 +171,11 @@ async fn write_batch<S: Sink<Message> + Unpin>(
             Ok(DataOutbound::Binary(next)) => {
                 let (bytes, charge) = next.into_parts();
                 size += bytes.len();
-                charges.push(charge);
+                if second_charge.is_none() {
+                    second_charge = Some(charge);
+                } else {
+                    further_charges.push(charge);
+                }
                 socket
                     .feed(Message::Binary(bytes.into()))
                     .await

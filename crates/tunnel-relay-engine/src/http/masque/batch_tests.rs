@@ -171,20 +171,25 @@ fn a_session_that_ends_within_a_batch_gets_none_of_it() {
 
 #[test]
 fn a_blocked_batch_counts_as_queued_until_it_is_written() {
-    let mut queue = Queue::new();
-    let mut socket = Socket {
-        blocked: true,
-        ..Socket::default()
-    };
-    for _ in 0..9 {
-        queue.put(vec![1; 60]);
+    // Exercise the inline pair, the first spill and a longer batch.
+    for frames in [2, 3, 10] {
+        let mut queue = Queue::new();
+        let mut socket = Socket {
+            blocked: true,
+            ..Socket::default()
+        };
+        for _ in 1..frames {
+            queue.put(vec![1; 60]);
+        }
+        let first = queue.frame(vec![1; 60]);
+        let budget = queue.budget.clone();
+        let ended = CancellationToken::new();
+        let mut write = Box::pin(write_batch(&mut socket, first, &mut queue.rx, &ended));
+        assert!(write.as_mut().now_or_never().is_none());
+        assert_eq!(budget.current(), frames * 60);
+        drop(write);
+        assert_eq!(socket.fed.len(), frames);
+        assert!(socket.flushed.is_empty());
+        assert_eq!(budget.current(), 0);
     }
-    let first = queue.frame(vec![1; 60]);
-    let budget = queue.budget.clone();
-    let ended = CancellationToken::new();
-    let mut write = Box::pin(write_batch(&mut socket, first, &mut queue.rx, &ended));
-    assert!(write.as_mut().now_or_never().is_none());
-    assert_eq!(budget.current(), 600);
-    drop(write);
-    assert_eq!(budget.current(), 0);
 }

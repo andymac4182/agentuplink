@@ -394,14 +394,14 @@ fn cancelled_reader_does_not_replace_a_fresh_parked_reader() {
 
 #[tokio::test]
 async fn cancelled_http_read_does_not_invent_window_credit() {
-    let (mut actor, key, mut carrier, _control) =
-        super::super::tests::test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
-    let mut stream = http_stream(Some(state().0));
-    let deadline = DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60))
-        .expect("live deadline");
-    stream.auth.deadline = deadline;
-    stream.auth.operation_deadline = deadline;
-    actor.streams.insert(1, stream);
+    let (mut actor, mut carrier, _control) = spilled_actor(0);
+    let (_, _requests) = start_test_post(&mut actor, false);
+    let http = actor.streams.get_mut(&1).unwrap().http.as_mut().unwrap();
+    let task = http.task.take().unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    assert!(http.reader.as_ref().unwrap().is_closed());
+    let key = actor.active.key.clone();
     actor
         .handle_frame(key, Frame::data(1, 1, 1, 1, 0, vec![7; 16]))
         .await
@@ -411,6 +411,11 @@ async fn cancelled_http_read_does_not_invent_window_credit() {
         .direction(Direction::RelayToConnector)
         .receive_credit();
 
+    actor
+        .serve_due_readers()
+        .await
+        .expect("cancelled first read");
+    assert!(actor.streams[&1].http.as_ref().unwrap().reader.is_none());
     let (reply, receiver) = oneshot::channel();
     drop(receiver);
     actor
@@ -955,6 +960,173 @@ async fn e1_28_a_refusal_during_an_http_response_is_a_lapse_in_either_order() {
         assert!(outcome.invalidated, "fin_first={fin_first}");
         assert_eq!(outcome.withheld, 0, "fin_first={fin_first}");
     }
+}
+
+/// A registry without a diagnostics consumer. Its error path must still
+/// send the report to the actor for the failure and refusal logs.
+#[derive(Debug)]
+struct Unobserved;
+
+impl ServiceRegistry for Unobserved {
+    fn http_export(&self, _: &str) -> Option<HttpExport> {
+        None
+    }
+
+    fn diagnostics(&self) -> crate::DeviceHttpDiagnostics {
+        panic!("unobserved history")
+    }
+
+    fn exchange_diagnostics(&self) -> Option<crate::DeviceHttpDiagnostics> {
+        None
+    }
+
+    fn may_record_http_exchanges(&self) -> bool {
+        false
+    }
+}
+
+fn start_test_post(actor: &mut M2Actor, fail: bool) -> (Vec<u8>, mpsc::Receiver<HttpActorRequest>) {
+    use crate::http_forward::{HttpHandlerError, HttpHandlerFuture};
+    use http_body_util::{BodyExt as _, Full};
+    use tunnel_http_forward as wire;
+
+    let mut request = wire::RequestPolicy::new(1_024).unwrap();
+    request.allow_route(wire::Method::Post, "/").unwrap();
+    request.allow_http_version(wire::HttpVersion::Http11);
+    let head = wire::RequestHead {
+        method: wire::Method::Post,
+        path: "/".into(),
+        query: String::new(),
+        http_version: wire::HttpVersion::Http11,
+        headers: Vec::new(),
+        body_length: Some(4),
+    };
+    let mut bytes = Vec::new();
+    wire::encode_request_head(&head, &request, &mut bytes).unwrap();
+    wire::encode_body(b"post", &mut bytes);
+    bytes.extend_from_slice(&wire::END_RECORD);
+    let handler =
+        move |request: http::Request<tunnel_http_bridge::ChannelBody>| -> HttpHandlerFuture {
+            Box::pin(async move {
+                let body = request.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body.as_ref(), b"post");
+                if fail {
+                    return Err(HttpHandlerError);
+                }
+                Ok(http::Response::new(
+                    Full::new(body).map_err(|never| match never {}).boxed(),
+                ))
+            })
+        };
+    let export = HttpExport {
+        profile: Arc::new(tunnel_http_bridge::Profile {
+            request,
+            response: wire::ResponsePolicy::new(1_024).unwrap(),
+        }),
+        config: tunnel_http_bridge::BridgeConfig::default(),
+        handler: Arc::new(handler),
+    };
+    let open = tunnel_protocol::Open::new(
+        "open",
+        "session",
+        1,
+        1,
+        "operation",
+        "service",
+        HTTP_FORWARD_OPERATION,
+        1_024,
+        1_024,
+    );
+    // Only this exchange holds senders, so the receiver closes once
+    // both pumps and any reporting have finished.
+    let (tx, rx) = mpsc::channel(1);
+    let previous = std::mem::replace(&mut actor.http_requests, tx);
+    let state = actor.start_http_exchange(&open, export, 1_024, 1_024);
+    actor.http_requests = previous;
+    assert!(state.reader.is_some(), "OPEN registers the first read");
+    actor.streams.get_mut(&1).unwrap().http = Some(state);
+    (bytes, rx)
+}
+
+#[tokio::test]
+async fn first_http_read_and_optional_success_report() {
+    for (observe, fail) in [(true, false), (false, false), (false, true)] {
+        let (mut actor, _carrier, _control) = spilled_actor(0);
+        if !observe {
+            actor.service_registry = Box::new(Unobserved);
+        }
+        let (bytes, mut requests) = start_test_post(&mut actor, fail);
+        let key = actor.active.key.clone();
+        actor
+            .handle_frame(key.clone(), Frame::data(1, 1, 1, 1, 0, bytes))
+            .await
+            .unwrap();
+        actor
+            .handle_frame(key, Frame::fin(1, 1, 1, 2, 0))
+            .await
+            .unwrap();
+        actor.serve_due_readers().await.unwrap();
+        // No actor request was serviced to deliver the whole POST.
+        assert!(
+            actor.streams[&1]
+                .http
+                .as_ref()
+                .unwrap()
+                .request
+                .fin_delivered()
+        );
+        let mut reports = 0;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(request) = requests.recv().await {
+                if let HttpActorRequest::Done { record, .. } = &request {
+                    reports += 1;
+                    assert_eq!(record.report.unwrap().error.is_some(), fail);
+                }
+                actor.handle_http_request(request).await.unwrap();
+            }
+        })
+        .await
+        .expect("exchange completes");
+        let state = actor.streams.get_mut(&1).unwrap().http.as_mut().unwrap();
+        state.task.take().unwrap().await.unwrap();
+        assert_eq!(reports, usize::from(observe || fail));
+        if !fail {
+            assert!(actor.streams[&1].output.fin());
+        }
+        if observe {
+            let records = actor.service_registry.diagnostics().snapshot();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].request_body_bytes, 4);
+            assert_eq!(records[0].request_body_high_water, 4);
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_http_read_waits_for_refresh_and_obeys_reset_before_dispatch() {
+    let (mut actor, _carrier, _control) = spilled_actor(0);
+    let (bytes, _requests) = start_test_post(&mut actor, false);
+    let len = bytes.len();
+    actor.http_dispatch_payload(1, bytes);
+    actor
+        .streams
+        .get_mut(&1)
+        .unwrap()
+        .auth
+        .transition(AuthEvent::Refresh)
+        .unwrap();
+    actor.serve_due_readers().await.unwrap();
+    let state = actor.streams[&1].http.as_ref().unwrap();
+    assert_eq!(state.buffered, len);
+    assert!(state.reader.is_some());
+    actor.http_abort(1, reset_reason::AUTHORIZATION_STALE);
+    let state = actor.streams[&1].http.as_ref().unwrap();
+    assert_eq!(state.buffered, 0);
+    assert!(state.reader.is_none());
+    assert_eq!(
+        state.request.reset_reason(),
+        Some(reset_reason::AUTHORIZATION_STALE)
+    );
 }
 
 /// One small call as the actor sees it: the request's DATA and FIN are
@@ -1981,6 +2153,7 @@ async fn a_reserved_call_is_claimed_only_after_its_checks_pass() {
         }
         actor.http_dispatch_payload(1, bytes);
         actor.http_dispatch_fin(1);
+        actor.serve_due_readers().await.expect("first read");
         let mut reported = None;
         let mut lapse = std::pin::pin!(tokio::time::sleep(Duration::from_millis(50)));
         let mut lapsed = case != "lapsed";

@@ -736,6 +736,81 @@ fn late_resets_answered(fixture: &LateFixture) -> u64 {
 }
 
 #[tokio::test]
+async fn a_new_ack_retries_a_late_reset_even_without_regular_ack_debt() {
+    let mut fixture = LateFixture::new("late-reset-before-new-ack");
+    let reset = cancelled_after_the_fin(&mut fixture).await;
+    let session = fixture.session_mut();
+    let tx = session.data_tx().expect("active carrier").clone();
+    let budget = session.queue_budget.clone();
+    let slots = tx
+        .try_reserve_many(tx.max_capacity())
+        .expect("empty carrier");
+    fixture.inbound(reset).await;
+    let session = fixture.session_mut();
+    assert_eq!(session.late_resets.owed(), Some((STREAM_A, 2)));
+    assert!(session.owed_acks.is_empty());
+    assert!(session.flow_control_owed_deadline.is_idle());
+    drop(slots);
+
+    let ack = Frame::ack(EPOCH, GENERATION, STREAM_B, 1)
+        .encode()
+        .expect("ACK");
+    fixture
+        .actor
+        .queue_ack_or_owe(&fixture.key, &tx, &budget, ack, GENERATION, STREAM_B, 1)
+        .expect("room for both ACKs");
+    assert_eq!(
+        acks(&fixture.drain_frames()),
+        [(STREAM_A, 2), (STREAM_B, 1)]
+    );
+    assert_eq!(late_resets_answered(&fixture), 1);
+    assert!(fixture.session_mut().late_resets.is_empty());
+}
+
+#[tokio::test]
+async fn a_first_refusal_gets_a_fresh_deadline_and_retries_before_the_next_ack() {
+    let mut fixture = LateFixture::new("fresh-ack-deadline");
+    let session = fixture.session_mut();
+    let tx = session.data_tx().expect("active carrier").clone();
+    let budget = session.queue_budget.clone();
+    let expired = Instant::now();
+    session.flow_control_owed_deadline.set(Some(expired));
+    let slots = tx
+        .try_reserve_many(tx.max_capacity())
+        .expect("empty carrier");
+    let ack = |sequence| {
+        Frame::ack(EPOCH, GENERATION, STREAM_B, sequence)
+            .encode()
+            .expect("ACK")
+    };
+    fixture
+        .actor
+        .queue_ack_or_owe(&fixture.key, &tx, &budget, ack(1), GENERATION, STREAM_B, 1)
+        .expect("deferred");
+    let session = fixture.session_mut();
+    assert_eq!(session.owed_acks[&STREAM_B].sequence, 1);
+    assert!(
+        session
+            .flow_control_owed_deadline
+            .deadline()
+            .is_some_and(|deadline| deadline > expired)
+    );
+    drop(slots);
+
+    fixture
+        .actor
+        .queue_ack_or_owe(&fixture.key, &tx, &budget, ack(2), GENERATION, STREAM_B, 2)
+        .expect("room for both ACKs");
+    assert_eq!(
+        acks(&fixture.drain_frames()),
+        [(STREAM_B, 1), (STREAM_B, 2)]
+    );
+    let session = fixture.session_mut();
+    assert!(session.owed_acks.is_empty());
+    assert!(session.flow_control_owed_deadline.is_idle());
+}
+
+#[tokio::test]
 async fn a_late_reset_behind_the_devices_fin_is_acknowledged_once() {
     let mut fixture = LateFixture::new("late-reset");
     let reset = cancelled_after_the_fin(&mut fixture).await;

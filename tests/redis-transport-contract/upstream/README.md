@@ -6,7 +6,7 @@ identifies redis-rs as a third-party library. Its
 points to [redis-rs/redis-rs](https://github.com/redis-rs/redis-rs).
 We reviewed [beae89b8](https://github.com/redis-rs/redis-rs/commit/beae89b8cf8880bb69520421cdba8a68344efda3),
 the public main tip on 2026-12-27 at 09:11 UTC. The reference package
-is redis-rs `2.0.0-rc.7`. The workspace lockfile still selects `1.8.5`.
+is redis-rs `2.0.0-rc.7`. The workspace lockfile selects `1.8.6`.
 The relay's defaults are unchanged. The review pin remains the default
 so a checkout containing only that commit still works. We also pinned
 [50ff1eb9](https://github.com/redis-rs/redis-rs/commit/50ff1eb9bc9fa41ea6282022769bb3693f592d79),
@@ -15,11 +15,28 @@ tree delta. Both manifests and notices are unchanged.
 The [source record](../../../docs/sources.md#redis-client-test-reference-2026-12-27)
 includes the manifest and both notice checksums.
 
-**Verification hold.** The last complete run was at `5513f5d9`. The
-supervised fixture and contract tests are now combined. Wait for follow-up
-review of the cleanup changes before running any live or ignored test or either
-`--run` audit. Use the [bounded offline checks and live plan](../../../docs/testing.md#redis-contract-fixture-review)
-for this integration.
+## Maintained Transport evidence
+
+On 2026-12-30 the two pinned audits ran independently on Linux aarch64 with
+Rust 1.100.1, Redis 8.10.3, RedisBloom, RedisJSON and Search. The Transport
+sources, audit runner and locked dependencies match `575574744`. The runner
+used disposable servers on loopback in a container without external networking.
+
+| redis-rs pin | Source rows | Transport adaptations passed | Excluded with a related check | Excluded without one |
+| --- | ---: | ---: | ---: | ---: |
+| `beae89b8` | 1,498 | 511 | 609 | 378 |
+| `50ff1eb9` | 1,500 | 511 | 611 | 378 |
+
+Each pin covered 399 test bodies and 112 supplemental rows. The 223 passing
+contract tests include nine fixture checks and two guard checks. The remaining
+212 include 12 local-only tests. The Lua debugger case is mandatory for
+Transport and earns no source credit. Each run also passed 294 counted
+Transport crate checks and 78 baseline probes. The two source inventories
+overlap. Do not add these counts together.
+
+The runner executed local adaptations. All upstream executions and Twin
+results remain unclaimed. See the [fixture and commands](../../../docs/testing.md#redis-contract-fixture-review)
+for the maintained scope and separate historical two-client procedure.
 
 ### Repeat the focused offline checks
 
@@ -227,7 +244,9 @@ A separate control socket can set up data that a client cannot create,
 or observe the effects of an operation. For example, it can configure
 stream deduplication before Twin issues XADD, or subscribe before the
 transport issues PUBLISH. Only commands exercised through the public
-client count in the mapping. Neither client exposes a subscription API.
+client count in the mapping. The dedicated Transport Pub/Sub API also has
+its own binary channel, pattern, shard and mixed-family tests. A control
+socket subscription does not credit that API.
 
 Use the [private target setup](../../../docs/testing.md#redis-contract-fixture-review)
 and complete the cleared short trial first. To run all unseeded contracts
@@ -311,7 +330,10 @@ SREM, ZREM, ZCOUNT, EXPIRE, PEXPIRE and TIME on both clients. They also
 verify leased WAIT and shared-lane refusal. WAITAOF runs on a Transport
 lease with persistence disabled and is refused by Twin. Redis has no
 replica in this fixture. The audit requires six local command tests and
-five local parser checks and rejects linking them to a source row.
+five local parser checks for both clients. Transport also has a mandatory
+[owned Lua debugger check](../tests/upstream/scripts.rs) for YES, SYNC and
+NO, including read-only evaluation. The audit rejects linking these local
+checks to any source row. Twin does not expose a debugger session.
 
 The [batch checks](../tests/upstream/runtime.rs) separate queue depth,
 concurrent batches and batch bytes. They construct both lanes with a
@@ -360,7 +382,8 @@ does not establish server acceptance or measure elapsed time.
 
 Use the scratch directory from the inventory step and the module path
 from the local checks. Run these commands at the repository root.
-Both `--run` invocations remain on hold pending independent review.
+For the maintained workspace select `--transport-only` for each pin.
+A historical two-client result requires a checkout with both test targets.
 Use the [private target and wrapper](../../../docs/testing.md#redis-contract-fixture-review)
 with both the archive and module settings in the same shell.
 
@@ -368,9 +391,9 @@ with both the archive and module settings in the same shell.
 M=tests/redis-transport-contract
 python3 -B -m unittest discover -f -s "$M/upstream" -p 'test_*.py'
 python3 -B "$M/upstream/audit.py" "$D/redis-rs" > "$D/mapping.tsv"
-fixture_trial timeout -k 10s 180s python3 -B "$U/audit.py" "$D/redis-rs" --run > "$D/results.tsv"
+fixture_trial timeout -k 10s 180s python3 -B "$U/audit.py" "$D/redis-rs" --run --transport-only > "$D/results.tsv"
 # After fetching the newer pin above
-fixture_trial timeout -k 10s 180s python3 -B "$U/audit.py" "$D/redis-rs" --revision "$REV" --run > "$D/new-results.tsv"
+fixture_trial timeout -k 10s 180s python3 -B "$U/audit.py" "$D/redis-rs" --revision "$REV" --run --transport-only > "$D/new-results.tsv"
 ```
 
 The first audit resolves every source location, rejects omissions and
@@ -475,8 +498,7 @@ The seed tests were not run.
 Both inventories and mappings matched `ef168563` byte for byte. Of 520
 mapped rows on each pin, this selection observed all linked checks for
 14 rows, some for 23 and none for 483. These counts use only this run.
-The full audits, live and ignored tests remain on hold for the combined
-fixtures. No workspace build, upstream execution or Kani run took place.
+This historical selection left the combined live fixtures and both full audits open. No workspace build, upstream execution or Kani run took place.
 
 ## Offline verification at ef168563
 
@@ -545,7 +567,7 @@ The [Twin fixture](../../../crates/redis-twin/README.md) now launches its
 own child. The [combined plan](../../../docs/testing.md#redis-contract-fixture-review)
 now runs Twin's two doctests and all crate cases in separate processes,
 with formatting and strict Clippy for both clients and both feature sets.
-The ignored cases remain on hold.
+That historical run left the combined ignored cases open.
 
 ## Explicit replication acknowledgements
 

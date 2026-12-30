@@ -5,8 +5,6 @@
 //! holds, is its user's to decide.  It never sends a command twice by itself,
 //! except a prepared script's source once after a complete top-level
 //! `NOSCRIPT`. Eligible scripts reserve that error for Redis.
-//!
-//! Nothing uses it yet.
 #![forbid(unsafe_code)]
 
 mod batch_reads;
@@ -47,7 +45,7 @@ pub use mget_snapshot::{
     Isolation, Member, Plan, Projected, SnapshotError, SnapshotLimits, SnapshotRead, encode_shared,
     execute_snapshot, plan, project, shared_cost, unshared_cost,
 };
-pub use mode_contract::ClientMode;
+pub use mode_contract::{ClientMode, Shutdown, ShutdownOutcome, ShutdownSave};
 pub use modes::Exclusive;
 pub use monitor::{Monitor, MonitorConfig, MonitorRecord};
 pub use owner::{Owner, OwnerConfig, OwnerStats, RetryPolicy};

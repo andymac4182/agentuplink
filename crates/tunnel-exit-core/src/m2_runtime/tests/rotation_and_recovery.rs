@@ -1634,7 +1634,7 @@ async fn successive_recovery_does_not_reuse_completed_episode_closures() {
     assert_eq!(second_recovery.begin, second_begin);
     assert_eq!(
         second_recovery.local_closed.closed_connection_ids,
-        vec![second_old_key.connection_id]
+        vec![second_old_key.connection_id.clone()]
     );
 }
 

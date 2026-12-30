@@ -9,9 +9,16 @@ import sys
 def per_link(one, many):
     """Subtract the matched control before combining samples across runs."""
     extra = many["links"] - 1
+    metric = many.get("memory_metric", "footprint")
+    unit = "RSS KiB/link" if metric == "rss" else "KiB/link"
+
+    def memory(phase):
+        field = f"{phase}_{metric}_kib"
+        return (many[field] - one[field]) / extra
+
     return {
-        "idle KiB/link": (many["idle_footprint_kib"] - one["idle_footprint_kib"]) / extra,
-        "active KiB/link": (many["active_footprint_kib"] - one["active_footprint_kib"]) / extra,
+        f"idle {unit}": memory("idle"),
+        f"active {unit}": memory("active"),
         "idle CPU us/s/link": (many["idle_cpu_cores"] - one["idle_cpu_cores"]) * 1e6 / extra,
         "active CPU us/echo": many["cpu_us_per_operation"],
         "echoes/s": many["operations_per_second"],
@@ -21,7 +28,15 @@ def per_link(one, many):
 def compare(rows):
     if not rows or len(rows) % 4:
         raise ValueError("expected complete four-process pairs")
+    # The original untagged format always used macOS physical footprint.
+    metrics = {row.get("memory_metric", "footprint") for row in rows}
+    if metrics not in ({"footprint"}, {"rss"}):
+        raise ValueError("expected one common memory metric (rss or footprint)")
+    if len({(row.get("tokio_worker_threads_env"), row.get("idle_seconds")) for row in rows}) != 1:
+        raise ValueError("mismatched worker settings or idle durations")
     for row in rows:
+        if row.get("passed", True) is not True:
+            raise ValueError("failed binary in paired costs")
         if any(type(row[k]) is not int or row[k] <= 0 for k in ("links", "operations")):
             raise ValueError("expected positive integer links and operations")
         if row["operations_per_second"] <= 0 or row["cpu_us_per_operation"] < 0:

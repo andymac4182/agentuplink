@@ -67,9 +67,9 @@ function probe(mode: 'split' | 'dedupe'): unknown {
 describe('just-bash minimatch override', () => {
   it('resolves the fixed matcher from just-bash and declares the consuming-root override', () => {
     const manifest = JSON.parse(readFileSync(bashRequire.resolve('minimatch/package.json'), 'utf8'));
-    assert.equal(manifest.version, '11.0.13');
+    assert.equal(manifest.version, '11.0.25');
     const root = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8'));
-    assert.deepEqual(root.overrides['just-bash'], { minimatch: '11.0.13' });
+    assert.deepEqual(root.overrides['just-bash'], { minimatch: '11.0.25' });
     assert.equal(root.peerDependencies['just-bash'], '3.6.4');
     assert.equal(root.devDependencies['just-bash'], '3.6.4');
     assert.equal(typeof matcher.minimatch, 'function');

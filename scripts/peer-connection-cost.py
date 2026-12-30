@@ -1,4 +1,4 @@
-"""Sample a release connection test on macOS or a sustained capacity trial on Linux. Output JSON lines."""
+"""Sample release connection costs or sustained capacity on macOS and Linux. Output JSON lines."""
 import argparse
 import itertools
 import json
@@ -77,7 +77,7 @@ def measure(binary, count, rounds, idle, *, capacity=None, seconds=None):
             match = re.search(r"cost (idle|warmup|active|done)", line)
             if match:
                 marks[match[1]] = time.monotonic()
-                if capacity and match[1] == "idle":
+                if match[1] == "idle":
                     links = re.search(r"links=(\d+)", line)
                     population = int(links[1]) if links else None
             if "cost done" in line:
@@ -90,13 +90,19 @@ def measure(binary, count, rounds, idle, *, capacity=None, seconds=None):
         status = proc.wait()
         if failures:
             raise RuntimeError("process sampling failed") from failures[0]
-        if (not {"idle", "active", "done"} <= marks.keys()
-                or (capacity and ("warmup" not in marks or population != count or duration != seconds))):
+        if (not {"idle", "active", "done"} <= marks.keys() or population != count
+                or (capacity and ("warmup" not in marks or duration != seconds))):
             raise RuntimeError(f"incomplete run of {binary}")
     result = dict(binary=binary, links=count, operations=completed,
                   seconds=duration, operations_per_second=completed / duration)
     if capacity:
         result.update(test=test, passed=status == 0)
+    else:
+        # Old paired files contain macOS physical footprint. Mark Linux
+        # explicitly so a missing footprint can never silently switch units.
+        result.update(memory_metric="footprint" if sys.platform == "darwin" else "rss",
+                      idle_seconds=idle, tokio_worker_threads_env=os.environ.get("TOKIO_WORKER_THREADS"),
+                      passed=status == 0)
     # The test joins in-flight operations before printing its final count.
     # Exclude that drain and the optional warmup from the CPU and RSS costs.
     idle_end = marks.get("warmup", marks["active"])
@@ -140,8 +146,8 @@ if __name__ == "__main__":
     parser.add_argument("--links", type=int)
     parser.add_argument("--rounds", type=int, default=500)
     args = parser.parse_args()
-    if sys.platform != "darwin" and not (sys.platform.startswith("linux") and args.capacity):
-        parser.error("paired physical footprint needs macOS. Linux supports --capacity")
+    if sys.platform != "darwin" and not sys.platform.startswith("linux"):
+        parser.error("process sampling requires Linux or macOS")
     if args.links is None:
         args.links = 20000 if args.capacity else 128
     if args.capacity:

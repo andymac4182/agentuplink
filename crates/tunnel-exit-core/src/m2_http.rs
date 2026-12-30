@@ -245,22 +245,23 @@ impl M2Actor {
         let response_capacity = response_limit.min(HANDOFF_CAPACITY);
         let (response_tx, response_rx, response_handoff) = channel(response_capacity);
         let sink = self.http_requests.clone();
+        // The inbound pump always starts with one read. Park it now so
+        // the first DATA or FIN can wake it in the same actor turn.
+        // serve_due_readers still checks the grant and accounts for credit.
+        let (first_read, pending) = oneshot::channel();
         let reader = DeviceReader {
             sink: sink.clone(),
             stream_id,
             signal,
-            pending: None,
+            pending: Some(pending),
             fin: false,
         };
         let writer = DeviceWriter {
             sink: sink.clone(),
             stream_id,
         };
-        // Set once: the bridge calls the handler at most once per exchange.
-        let body_stats: Arc<std::sync::OnceLock<Arc<QueueStats>>> =
-            Arc::new(std::sync::OnceLock::new());
-        let slot = Arc::clone(&body_stats);
-        let handler = Arc::clone(&export.handler);
+        let record_exchange = self.service_registry.may_record_http_exchanges();
+        let handler = export.handler;
         let service_id = open.service_id.clone();
         let pool_scope = open
             .metadata
@@ -282,6 +283,10 @@ impl M2Actor {
         // Boxed first: starting a task moves its future several times, and
         // this one is about 10 KB.
         let task = tokio::spawn(Box::pin(async move {
+            // Only the preparation callback sets this slot. It runs in
+            // this task and has finished by the time the join returns.
+            let mut body_stats: Option<Arc<QueueStats>> = None;
+            let slot = &mut body_stats;
             let serving = serve_prepared(
                 profile,
                 config,
@@ -292,7 +297,9 @@ impl M2Actor {
                     if let Some(scope) = pool_scope {
                         request.extensions_mut().insert(scope);
                     }
-                    let _ = slot.set(request.body().stats());
+                    if record_exchange {
+                        *slot = Some(request.body().stats());
+                    }
                     async move {
                         // Until these pass, nothing has run and the relay
                         // can be told so (task row M6-C821).
@@ -316,7 +323,12 @@ impl M2Actor {
                 pump_outbound(response_rx, writer),
                 pump_inbound(reader, request_tx),
             );
-            let request_body_high_water = body_stats.get().map_or(0, |stats| stats.high_water());
+            // HTTP retirement follows the ordered terminals. The actor
+            // needs a clean completion only for an exchange observer.
+            if !record_exchange && report.error.is_none() && report.body_zstd.is_none() {
+                return;
+            }
+            let request_body_high_water = body_stats.map_or(0, |stats| stats.high_water());
             let record = DeviceHttpExchangeRecord {
                 stream_id,
                 service_id,
@@ -335,6 +347,7 @@ impl M2Actor {
                 .await;
         }));
         let mut state = DeviceHttpState::new(notifier, receive_window, freeze, Some(task));
+        state.park_reader(first_read);
         state.response_limit = Some(response_limit);
         state.dispatch_grant = dispatch_grant;
         state

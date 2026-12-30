@@ -753,9 +753,15 @@ fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
             Place::Shared
         }
         b"AUTH" | b"SELECT" => Place::Setup,
-        b"HELLO" if next_is(&mut arguments, &["2"]) => Place::Setup,
-        b"ASKING" | b"HELLO" | b"MONITOR" | b"PSUBSCRIBE" | b"PSYNC" | b"PUNSUBSCRIBE"
-        | b"QUIT" | b"READONLY" | b"READWRITE" | b"REPLCONF" | b"RESET" | b"SSUBSCRIBE"
+        b"HELLO" => {
+            if crate::mode_contract::hello_keeps_resp2(arguments.next()) {
+                Place::Setup
+            } else {
+                Place::Refused
+            }
+        }
+        b"ASKING" | b"MONITOR" | b"PSUBSCRIBE" | b"PSYNC" | b"PUNSUBSCRIBE" | b"QUIT"
+        | b"READONLY" | b"READWRITE" | b"REPLCONF" | b"RESET" | b"SHUTDOWN" | b"SSUBSCRIBE"
         | b"SUBSCRIBE" | b"SUNSUBSCRIBE" | b"SYNC" | b"UNSUBSCRIBE" => Place::Refused,
         b"SCRIPT" if next_is(&mut arguments, &["DEBUG"]) => Place::Refused,
         b"CLIENT" => {
@@ -1207,6 +1213,9 @@ mod tests {
             (&["discard"], Place::Leased),
             (&["Quit"], Place::Refused),
             (&["reset"], Place::Refused),
+            (&["sHuTdOwN"], Place::Refused),
+            (&["SHUTDOWN", "ABORT"], Place::Refused),
+            (&["SHUTDOWN", "NOSAVE", "NOW", "FORCE"], Place::Refused),
             (&["ssubscribe", "x"], Place::Refused),
             (&["PSYNC", "?", "-1"], Place::Refused),
             (&["REPLCONF", "capa", "eof"], Place::Refused),
@@ -1249,7 +1258,10 @@ mod tests {
             (&["HELLO", "3"], Place::Refused),
             (&["HELLO", "2"], Place::Setup),
             (&["hello", "2", "AUTH", "user", "password"], Place::Setup),
-            (&["HELLO"], Place::Refused),
+            (&["HELLO"], Place::Setup),
+            (&["HELLO", ""], Place::Refused),
+            (&["HELLO", "02"], Place::Refused),
+            (&["HELLO", "AUTH", "user", "password"], Place::Refused),
             (&["a-longer-name-than-any"], Place::Shared),
             (&[""], Place::Shared),
         ] {

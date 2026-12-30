@@ -5,10 +5,9 @@ owns its acceptance criteria. Record the verified revision, command or
 hosted run, and any remaining criteria on the issue before closing it.
 The repository task tracker records local follow-ups and proof coverage.
 
-The 2026-12-30 GitHub inventory has 34 open issues after the shared cache and transport examples closed. The links
-below preserve the original baseline and its completed issues. Follow the
-recorded closure receipts and [the current GitHub issue list](https://github.com/andymac4182/agentuplink/issues?q=is%3Aissue%20is%3Aopen)
-for the live backlog.
+The links preserve the original baseline, subsequent scope and completed
+issues. For current status use the closure receipts below and the
+[live GitHub backlog](https://github.com/andymac4182/agentuplink/issues?q=is%3Aissue%20is%3Aopen).
 
 ## Workspace-wide acceptance
 
@@ -38,6 +37,16 @@ for the live backlog.
 - [#7 M7: HTTP/3 mTLS relay cluster and Redis public-key distribution](https://github.com/andymac4182/agentuplink/issues/7)
 - [#8 M8: ACP over HTTP to CLI-supervised desktop agents](https://github.com/andymac4182/agentuplink/issues/8)
 - [#9 CLI operations, lifecycle supervision and diagnostics](https://github.com/andymac4182/agentuplink/issues/9)
+
+## Deployment and caller identities
+
+- [#403 Run the stock relay behind an HTTPS reverse proxy](https://github.com/andymac4182/agentuplink/issues/403)
+- [#404 Share caller authentication across HTTP and WebSocket admission](https://github.com/andymac4182/agentuplink/issues/404)
+- [#405 Admit verified services and trusted proxy assertions](https://github.com/andymac4182/agentuplink/issues/405)
+- [#406 Preserve delegated user context alongside service or staff identity](https://github.com/andymac4182/agentuplink/issues/406)
+- [#407 Refresh gateway credentials on every device WebSocket handshake](https://github.com/andymac4182/agentuplink/issues/407)
+- [#408 Carry viewer mTLS through multiple trusted hops](https://github.com/andymac4182/agentuplink/issues/408)
+- [#409 Route the catalog over sharded Redis Cluster or cluster-mode Valkey](https://github.com/andymac4182/agentuplink/issues/409)
 
 ## Peer transport
 
@@ -106,6 +115,15 @@ for the live backlog.
 - [#389 Qualify shared peer transport in an HTTP/2-only gateway](https://github.com/andymac4182/agentuplink/issues/389)
 
 ## Verified closures
+
+- [#370](https://github.com/andymac4182/agentuplink/issues/370#issuecomment-8204676503)
+  passed 20 runs with 100 cold readers, a verified peer hit, disk recovery
+  during Redis loss and successful reconnect for both original owners.
+  [Reproduction and checks](../crates/mesh-cache-distributed/examples/README.md#complete-cache-stack-qualification).
+
+- [#369](https://github.com/andymac4182/agentuplink/issues/369#issuecomment-8202140626)
+  passed coordinated large-object staging, H2 and H3 transfer, cancellation
+  and budget recovery. [Reproduction and proof scope](mesh-qualification.md#coordinated-large-objects-369).
 
 - [#378](https://github.com/andymac4182/agentuplink/issues/378#issuecomment-8198076110)
   passed all six documented examples, 14 standalone Rust 1.95 profiles, and

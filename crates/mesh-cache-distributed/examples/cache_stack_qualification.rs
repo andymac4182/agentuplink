@@ -6,22 +6,36 @@
 //! independent managed Redis owners, production memory and disk stores, and a
 //! challenge authenticated peer adapter.
 
+#[path = "cache_stack_qualification/managed.rs"]
+mod managed;
+#[path = "cache_stack_qualification/peer.rs"]
+mod peer;
+#[path = "cache_stack_qualification/pressure.rs"]
+mod pressure;
+#[path = "cache_stack_qualification/reference.rs"]
+mod reference;
+
+use managed::{Outage, OutageOutcome, managed_owner, managed_store_round_trip};
+use peer::{
+    LoopbackPeers, PeerListener, PeerServerCounters, make_peer_backend, start_peer_listener, target,
+};
+use pressure::{DiskPressureOutcome, run_disk_pressure};
+use reference::{LargeReferenceOutcome, run_large_reference};
+
 use bytes::Bytes;
 use mesh_cache::{
     admission::TierBudget,
-    disk::{DiskError, DiskStore, DiskStoreConfig},
+    disk::{DiskStore, DiskStoreConfig},
     memory::{BudgetAdmission, MemoryStore},
 };
 use mesh_cache_distributed::{
     Hit, Observation, Store,
     coordination::{CacheCoordinator, ReplicaAdvertisementCoordinator},
     engine::{
-        AdvertisementRegistration, Engine, EngineConfig, HolderDiscoveryConfig,
-        HolderDiscoveryRequest, PeerBackend, ReplicaObjectMetadata,
+        AdvertisementRegistration, Engine, EngineConfig, HolderDiscoveryConfig, PeerBackend,
+        ReplicaObjectMetadata,
     },
     redis::RedisStore,
-    reference::{ReferenceConfig, ReferenceCoordinator, ReferenceMutationError, ReferenceStore},
-    stream::{Verified, Verifier},
 };
 use mesh_coordination::{LeaseToken, redis::RedisBackend};
 use mesh_test_support::{
@@ -31,30 +45,23 @@ use mesh_test_support::{
     },
     redis_process::RedisProcess,
 };
-use redis_transport::{
-    ConnectConfig, Dial, Error as RedisTransportError, Factory, Fresh, Login, Owner, OwnerConfig,
-    Request, Value, Verify,
-};
-use sha2::{Digest, Sha256};
+use redis_transport::Owner;
 use std::{
     collections::BTreeMap,
     io,
     net::SocketAddr,
-    path::{Path, PathBuf},
-    pin::Pin,
+    path::PathBuf,
     process::ExitCode,
     sync::{
-        Arc, OnceLock,
+        Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
     time::{Duration, Instant as StdInstant},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     runtime::Runtime,
-    sync::{Barrier, oneshot, watch},
+    sync::{Barrier, watch},
     task::JoinHandle,
     time::{self, Instant},
 };
@@ -65,22 +72,16 @@ tokio::task_local! {
 
 const CASE_NAME: &str = "complete-cache-stack";
 const READERS: usize = 100;
+const PEER_TIMEOUT: Duration = Duration::from_secs(2);
 const KEY: &[u8] = b"tenant/example/catalogue/v7";
 const VALUE: &[u8] = b"synthetic immutable catalogue bytes for the full cache stack";
 const VALUE_TTL: Duration = Duration::from_secs(120);
 const FILL_NAMESPACE: &str = "cache-stack-fill-v1";
 const REPLICA_NAMESPACE: &str = "cache-stack-replicas-v1";
-const AUTH_PROTOCOL: &[u8; 4] = b"MC01";
-const MAX_PEER_KEY_BYTES: usize = 4096;
-const MAX_PEER_VALUE_BYTES: usize = 1 << 20;
-const MAX_PEER_CONNECTIONS: usize = 32;
-const PEER_OPERATION_TIMEOUT: Duration = Duration::from_secs(3);
 const MEMORY_BYTES: usize = 256 * 1024;
 const MEMORY_ENTRIES: usize = 16;
 const DISK_BYTES: usize = 2 * 1024 * 1024;
 const DISK_ENTRIES: usize = 32;
-const LARGE_OBJECT_BYTES: usize = 128 * 1024;
-
 type MemoryTier = Arc<CountedStore<MemoryStore<BudgetAdmission>>>;
 type DiskTier = Arc<CountedStore<DiskStore>>;
 type StackEngine =
@@ -223,7 +224,7 @@ impl Scenario for CacheStackScenario {
         ScenarioDescriptor::new(
             CASE_NAME,
             Duration::from_secs(90),
-            "verified cache reads and cleanup checks",
+            "verified cache reads, Redis outage recovery and cleanup checks",
         )
         .requires("disposable loopback redis-server")
         .requires("authenticated loopback TCP")
@@ -379,133 +380,188 @@ impl Scenario for CacheStackScenario {
             .outcomes
             .as_ref()
             .ok_or_else(|| "stack workload did not produce outcome counters".to_owned())?;
-        let mut checks = BTreeMap::new();
-        checks.insert(
-            "all_100_cold_reads_verified".to_owned(),
-            outcomes.reader_successes == READERS,
-        );
-        checks.insert(
-            "each_cold_reader_reached_both_local_tiers".to_owned(),
-            self.cold_read_coverage.has_all_readers(READERS),
-        );
-        checks.insert(
-            "one_origin_attempt".to_owned(),
-            outcomes.origin_attempts == 1,
-        );
-        checks.insert(
-            "one_healthy_origin_fill".to_owned(),
-            outcomes.origin_fills == 1,
-        );
-        checks.insert(
-            "managed_redis_store_round_trip".to_owned(),
-            outcomes.managed_store_hit,
-        );
-        checks.insert(
-            "managed_redis_store_invalidation".to_owned(),
-            outcomes.managed_store_invalidated,
-        );
-        checks.insert("bad_peer_proof_rejected".to_owned(), outcomes.auth_rejected);
-        checks.insert(
-            "bad_peer_proof_rejection_counted_at_server".to_owned(),
-            outcomes.bad_proof_rejections > 0,
-        );
-        checks.insert(
-            "peer_replica_write_committed".to_owned(),
-            outcomes.replica_writes > 0,
-        );
-        checks.insert(
-            "peer_write_reached_both_production_tiers".to_owned(),
-            outcomes.replica_memory_puts > 0 && outcomes.replica_disk_puts > 0,
-        );
-        checks.insert(
-            "authenticated_peer_read_used_real_socket".to_owned(),
-            outcomes.peer_reads > 0
-                && outcomes.authenticated_peer_reads > 0
-                && outcomes.peer_server_reads > 0
-                && outcomes.peer_server_authentications > 0,
-        );
-        checks.insert("peer_hit_served_by_peer_tier".to_owned(), outcomes.peer_hit);
-        checks.insert(
-            "peer_hit_missed_both_local_tiers".to_owned(),
-            outcomes.peer_memory_misses > 0 && outcomes.peer_disk_misses > 0,
-        );
-        checks.insert(
-            "peer_hit_attributed_to_peer_memory_or_disk".to_owned(),
-            outcomes.peer_hits > 0 && outcomes.peer_serving_tier != "none",
-        );
-        checks.insert(
-            "peer_hit_did_not_read_origin".to_owned(),
-            outcomes.origin_unchanged_after_peer,
-        );
-        checks.insert(
-            "bounded_holder_discovery_found_replica".to_owned(),
-            outcomes.holder_hints > 0,
-        );
-        checks.insert(
-            "bounded_holder_discovery_was_invoked".to_owned(),
-            outcomes.holder_queries > 0,
-        );
-        checks.insert(
-            "replica_advertisement_path_was_invoked".to_owned(),
-            outcomes.advertisement_calls > 0,
-        );
-        checks.insert(
-            "corrupt_replica_rejected_and_publication_reused".to_owned(),
-            outcomes.corrupt_fallback,
-        );
-        checks.insert(
-            "corrupt_replica_did_not_trigger_origin".to_owned(),
-            outcomes.origin_unchanged_after_corrupt,
-        );
-        checks.insert(
-            "replica_restored_after_corruption_control".to_owned(),
-            outcomes.advertisement_restored,
-        );
-        checks.insert(
-            "corruption_control_invalidated_local_replica".to_owned(),
-            outcomes.replica_invalidations > 0,
-        );
-        checks.insert(
-            "replica_advertisement_withdrawn_on_worker_shutdown".to_owned(),
-            outcomes.advertisement_withdrawn_on_shutdown,
-        );
-        checks.insert(
-            "large_reference_path_verified".to_owned(),
-            outcomes.large_reference.verified,
-        );
-        checks.insert(
-            "large_reference_source_filled_once".to_owned(),
-            outcomes.large_reference.source_reads == 1,
-        );
-        checks.insert(
-            "large_reference_stage_budget_released".to_owned(),
-            outcomes.large_reference.stage_budget_available,
-        );
-        checks.insert(
-            "concurrent_disk_budget_rejects_and_recovers".to_owned(),
-            outcomes.disk_pressure.passed,
-        );
-        checks.insert(
-            "disk_hit_after_disk_store_reopen".to_owned(),
-            outcomes.disk_restart.disk_hit,
-        );
-        checks.insert(
-            "disk_hit_succeeded_with_redis_unavailable".to_owned(),
-            outcomes.disk_restart.redis_unavailable && outcomes.disk_restart.hit_returned,
-        );
-        checks.insert(
-            "disk_hit_missed_reopened_memory".to_owned(),
-            outcomes.disk_restart.memory_misses > 0,
-        );
-        checks.insert(
-            "disk_hit_skipped_peer_and_origin".to_owned(),
-            outcomes.disk_restart.peer_reads == 0 && outcomes.disk_restart.origin_unchanged,
-        );
-        checks.insert(
-            "composed_tier_budgets_remained_bounded".to_owned(),
-            outcomes.disk_restart.tier_budgets_bounded,
-        );
-        let failures = checks.values().filter(|passed| !**passed).count() as u64;
+        let checks = [
+            (
+                "all_100_cold_reads_verified",
+                outcomes.reader_successes == READERS,
+            ),
+            (
+                "each_cold_reader_reached_both_local_tiers",
+                self.cold_read_coverage.has_all_readers(READERS),
+            ),
+            ("peer_disk_reads_admitted", outcomes.peer_read_refusals == 0),
+            ("one_origin_attempt", outcomes.origin_attempts == 1),
+            ("one_healthy_origin_fill", outcomes.origin_fills == 1),
+            ("managed_redis_store_round_trip", outcomes.managed_store_hit),
+            (
+                "managed_redis_store_invalidation",
+                outcomes.managed_store_invalidated,
+            ),
+            (
+                "managed_redis_store_round_tripped_through_both_owners",
+                outcomes.managed_store_b_hit && outcomes.managed_store_b_invalidated,
+            ),
+            (
+                "independent_managed_owners_opened_connections",
+                outcomes
+                    .managed_owner_connections
+                    .iter()
+                    .all(|count| *count > 0),
+            ),
+            ("bad_peer_proof_rejected", outcomes.auth_rejected),
+            (
+                "bad_peer_proof_rejection_counted_at_server",
+                outcomes.bad_proof_rejections > 0,
+            ),
+            ("peer_replica_write_committed", outcomes.replica_writes > 0),
+            (
+                "peer_write_reached_both_production_tiers",
+                outcomes.replica_memory_puts > 0 && outcomes.replica_disk_puts > 0,
+            ),
+            (
+                "authenticated_peer_read_used_real_socket",
+                outcomes.peer_reads > 0
+                    && outcomes.authenticated_peer_reads > 0
+                    && outcomes.peer_server_reads == 1
+                    && outcomes.peer_server_authentications > 0,
+            ),
+            ("peer_hit_served_by_peer_tier", outcomes.peer_hit),
+            (
+                "peer_hit_missed_both_local_tiers",
+                outcomes.peer_memory_misses > 0 && outcomes.peer_disk_misses > 0,
+            ),
+            (
+                "peer_hit_attributed_to_peer_memory_or_disk",
+                outcomes.peer_hits > 0 && outcomes.peer_serving_tier != "none",
+            ),
+            (
+                "peer_hit_did_not_read_origin",
+                outcomes.origin_unchanged_after_peer,
+            ),
+            (
+                "bounded_holder_discovery_found_replica",
+                outcomes.holder_hints == 1,
+            ),
+            (
+                "bounded_holder_discovery_was_invoked",
+                outcomes.holder_queries == 1,
+            ),
+            (
+                "replica_advertisement_path_was_invoked",
+                outcomes.advertisement_calls > 0,
+            ),
+            (
+                "corrupt_replica_rejected_and_publication_reused",
+                outcomes.corrupt_fallback,
+            ),
+            (
+                "corrupt_peer_bytes_were_injected",
+                outcomes.corrupt_replica_seen,
+            ),
+            (
+                "corrupt_peer_socket_returned_a_hit",
+                outcomes.corrupt_peer_reads > 0 && outcomes.corrupt_peer_hits > 0,
+            ),
+            (
+                "corrupt_peer_fallback_missed_local_tiers",
+                outcomes.corrupt_local_memory_misses > 0 && outcomes.corrupt_local_disk_misses > 0,
+            ),
+            (
+                "corrupt_replica_did_not_trigger_origin",
+                outcomes.origin_unchanged_after_corrupt,
+            ),
+            (
+                "replica_restored_after_corruption_control",
+                outcomes.advertisement_restored,
+            ),
+            (
+                "corruption_control_invalidated_local_replica",
+                outcomes.replica_invalidations > 0,
+            ),
+            (
+                "replica_advertisement_withdrawn_on_worker_shutdown",
+                outcomes.advertisement_withdrawn_on_shutdown,
+            ),
+            (
+                "large_reference_path_verified",
+                outcomes.large_reference.verified,
+            ),
+            (
+                "large_reference_source_filled_once",
+                outcomes.large_reference.source_reads == 1,
+            ),
+            (
+                "large_reference_stage_budget_released",
+                outcomes.large_reference.stage_budget_available,
+            ),
+            (
+                "concurrent_disk_budget_rejects_and_recovers",
+                outcomes.disk_pressure.passed,
+            ),
+            (
+                "disk_pressure_observed_one_admission_and_one_rejection",
+                outcomes.disk_pressure.first_admissions == 1
+                    && outcomes.disk_pressure.rejections == 1,
+            ),
+            (
+                "disk_pressure_admitted_value_was_read",
+                outcomes.disk_pressure.admitted_value_hit,
+            ),
+            (
+                "disk_pressure_rejected_value_succeeded_after_release",
+                outcomes.disk_pressure.recovered_admission
+                    && outcomes.disk_pressure.recovered_value_hit,
+            ),
+            (
+                "disk_pressure_budget_released_after_close",
+                outcomes.disk_pressure.budget_released,
+            ),
+            (
+                "redis_command_failed_within_outage_deadline",
+                outcomes.disk_restart.outage.reads_failed && outcomes.disk_restart.outage.bounded,
+            ),
+            (
+                "owned_redis_restarted_after_outage",
+                outcomes.disk_restart.outage.restarted,
+            ),
+            (
+                "both_owners_reconnected_after_redis_restart",
+                outcomes.disk_restart.outage.both_recovered(),
+            ),
+            (
+                "managed_redis_store_round_trip_recovered",
+                outcomes.disk_restart.outage.round_trips,
+            ),
+            (
+                "disk_hit_after_disk_store_reopen",
+                outcomes.disk_restart.disk_hit,
+            ),
+            (
+                "disk_hit_succeeded_with_redis_unavailable",
+                outcomes.disk_restart.outage.unavailable && outcomes.disk_restart.hit_returned,
+            ),
+            (
+                "disk_hit_missed_reopened_memory",
+                outcomes.disk_restart.memory_misses > 0,
+            ),
+            (
+                "disk_hit_skipped_peer_and_origin",
+                outcomes.disk_restart.peer_reads == 0 && outcomes.disk_restart.origin_unchanged,
+            ),
+            (
+                "composed_tier_budgets_remained_bounded",
+                outcomes.disk_restart.tier_budgets_bounded,
+            ),
+        ];
+        let failed = checks
+            .iter()
+            .filter_map(|(name, passed)| (!passed).then_some(*name))
+            .collect::<Vec<_>>();
+        let failures = failed.len() as u64;
+        if !failed.is_empty() {
+            self.evidence
+                .insert("failed_checks".to_owned(), failed.join(","));
+        }
         Ok(Counts {
             successes: checks.len() as u64 - failures,
             failures,
@@ -534,8 +590,8 @@ impl Scenario for CacheStackScenario {
 }
 
 impl CacheStackScenario {
-    async fn run_stack(&mut self, context: &ScenarioContext) -> Result<Load, String> {
-        let owners = [
+    fn managed_owners(&self) -> Result<[Owner; 2], String> {
+        Ok([
             self.owners[0]
                 .as_ref()
                 .ok_or_else(|| "node A Redis owner is missing".to_owned())?
@@ -544,7 +600,11 @@ impl CacheStackScenario {
                 .as_ref()
                 .ok_or_else(|| "node B Redis owner is missing".to_owned())?
                 .clone(),
-        ];
+        ])
+    }
+
+    async fn run_stack(&mut self, context: &ScenarioContext) -> Result<Load, String> {
+        let owners = self.managed_owners()?;
         let engines = [
             Arc::clone(
                 self.nodes[0]
@@ -613,31 +673,36 @@ impl CacheStackScenario {
                 .load(Ordering::Acquire)
                 .saturating_sub(rejected_before);
 
-            let redis_store =
-                RedisStore::with_owner(owners[0].clone(), b"cache-stack-managed-store", 128, 1024)
-                    .map_err(|error| error.to_string())?;
-            redis_store
-                .put(
-                    b"managed-store-probe",
-                    b"synthetic redis store",
-                    Duration::from_secs(30),
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            let managed_store_hit = redis_store
-                .get(b"managed-store-probe")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_some_and(|hit| hit.value == b"synthetic redis store"[..]);
-            redis_store
-                .invalidate(b"managed-store-probe")
-                .await
-                .map_err(|error| error.to_string())?;
-            let managed_store_invalidated = redis_store
-                .get(b"managed-store-probe")
-                .await
-                .map_err(|error| error.to_string())?
-                .is_none();
+            let managed_store_a = RedisStore::with_owner(
+                owners[0].clone(),
+                b"cache-stack-managed-store-a",
+                128,
+                1024,
+            )
+            .map_err(|error| error.to_string())?;
+            let managed_store_b = RedisStore::with_owner(
+                owners[1].clone(),
+                b"cache-stack-managed-store-b",
+                128,
+                1024,
+            )
+            .map_err(|error| error.to_string())?;
+            let (store_a_result, store_b_result) = tokio::join!(
+                managed_store_round_trip(
+                    &managed_store_a,
+                    b"managed-store-probe-a",
+                    b"synthetic redis store owner a",
+                ),
+                managed_store_round_trip(
+                    &managed_store_b,
+                    b"managed-store-probe-b",
+                    b"synthetic redis store owner b",
+                ),
+            );
+            let (managed_store_hit, managed_store_invalidated) = store_a_result?;
+            let (managed_store_b_hit, managed_store_b_invalidated) = store_b_result?;
+            let managed_owner_connections =
+                [owners[0].stats().connections, owners[1].stats().connections];
 
             let barrier = Arc::new(Barrier::new(READERS + 1));
             let mut readers = Vec::with_capacity(READERS);
@@ -672,7 +737,7 @@ impl CacheStackScenario {
                     .await
                     .map_err(|_| "cold reader exceeded its bounded deadline".to_owned())?
                     .map_err(|error| format!("cold reader task failed: {error}"))??;
-                reader_successes += bool_count(result);
+                reader_successes += usize::from(result);
             }
 
             let _ = replication_release.send(true);
@@ -696,7 +761,6 @@ impl CacheStackScenario {
                 .writes
                 .load(Ordering::Acquire);
             let source_peer_stats = Arc::clone(&peer_clients[origin_owner].counters);
-            let holder_matches_before = source_peer_stats.holder_matches.load(Ordering::Acquire);
 
             let replica_token = *tokens
                 .get(&replica_id)
@@ -723,6 +787,15 @@ impl CacheStackScenario {
                 .map_err(|error| error.to_string())?;
             let memory_misses_before = leader_stores.memory.counters.misses.load(Ordering::Acquire);
             let disk_misses_before = leader_stores.disk.counters.misses.load(Ordering::Acquire);
+            // Count only the healthy read. Previous cold misses and later
+            // corrupt-peer traffic cannot stand in for a discovery or hit.
+            let replica_stats = server_stats
+                .get(&replica_id)
+                .ok_or("missing replica counters")?;
+            let auth_before = replica_stats.authenticated.load(Ordering::Acquire);
+            let server_reads_before = replica_stats.reads.load(Ordering::Acquire);
+            let holder_queries_before = source_peer_stats.holder_lookups.load(Ordering::Acquire);
+            let holder_matches_before = source_peer_stats.holder_matches.load(Ordering::Acquire);
             let peer_hits_before = source_peer_stats.hits.load(Ordering::Acquire);
             let peer_reads_before = source_peer_stats.reads.load(Ordering::Acquire);
             let authenticated_before = source_peer_stats
@@ -781,6 +854,18 @@ impl CacheStackScenario {
             };
             let origin_unchanged_after_peer =
                 origin.attempts.load(Ordering::Acquire) == origin_before_peer;
+            let peer_server_authentications = replica_stats
+                .authenticated
+                .load(Ordering::Acquire)
+                .saturating_sub(auth_before);
+            let peer_server_reads = replica_stats
+                .reads
+                .load(Ordering::Acquire)
+                .saturating_sub(server_reads_before);
+            let holder_queries = source_peer_stats
+                .holder_lookups
+                .load(Ordering::Acquire)
+                .saturating_sub(holder_queries_before);
             let holder_hints = source_peer_stats
                 .holder_matches
                 .load(Ordering::Acquire)
@@ -806,6 +891,12 @@ impl CacheStackScenario {
                 .put(KEY, b"bad synthetic peer bytes", VALUE_TTL)
                 .await
                 .map_err(|error| error.to_string())?;
+            let corrupt_replica_seen = replica_stores
+                .memory
+                .get(KEY)
+                .await
+                .map_err(|error| error.to_string())?
+                .is_some_and(|hit| hit.value == b"bad synthetic peer bytes"[..]);
             leader_stores
                 .memory
                 .invalidate(KEY)
@@ -816,6 +907,12 @@ impl CacheStackScenario {
                 .invalidate(KEY)
                 .await
                 .map_err(|error| error.to_string())?;
+            let corrupt_peer_reads_before = source_peer_stats.reads.load(Ordering::Acquire);
+            let corrupt_peer_hits_before = source_peer_stats.hits.load(Ordering::Acquire);
+            let corrupt_memory_misses_before =
+                leader_stores.memory.counters.misses.load(Ordering::Acquire);
+            let corrupt_disk_misses_before =
+                leader_stores.disk.counters.misses.load(Ordering::Acquire);
             let origin_before_corrupt = origin.attempts.load(Ordering::Acquire);
             let corrupt_fallback = engines[origin_owner]
                 .get_verified_with_metadata(
@@ -828,6 +925,26 @@ impl CacheStackScenario {
                 .is_some_and(|hit| hit.value == VALUE);
             let origin_unchanged_after_corrupt =
                 origin.attempts.load(Ordering::Acquire) == origin_before_corrupt;
+            let corrupt_peer_reads = source_peer_stats
+                .reads
+                .load(Ordering::Acquire)
+                .saturating_sub(corrupt_peer_reads_before);
+            let corrupt_peer_hits = source_peer_stats
+                .hits
+                .load(Ordering::Acquire)
+                .saturating_sub(corrupt_peer_hits_before);
+            let corrupt_local_memory_misses = leader_stores
+                .memory
+                .counters
+                .misses
+                .load(Ordering::Acquire)
+                .saturating_sub(corrupt_memory_misses_before);
+            let corrupt_local_disk_misses = leader_stores
+                .disk
+                .counters
+                .misses
+                .load(Ordering::Acquire)
+                .saturating_sub(corrupt_disk_misses_before);
             let good_hit = Hit {
                 value: Bytes::from_static(VALUE),
                 expires_at: Instant::now() + VALUE_TTL,
@@ -870,14 +987,6 @@ impl CacheStackScenario {
                 && restored_disk
                 && advertisement_present;
 
-            let peer_server_authentications: usize = server_stats
-                .values()
-                .map(|counters| counters.authenticated.load(Ordering::Acquire))
-                .sum();
-            let peer_server_reads: usize = server_stats
-                .values()
-                .map(|counters| counters.reads.load(Ordering::Acquire))
-                .sum();
             let replica_memory_puts = replica_stores.memory.counters.puts.load(Ordering::Acquire);
             let replica_disk_puts = replica_stores.disk.counters.puts.load(Ordering::Acquire);
             let replica_invalidations = replica_stores
@@ -890,16 +999,18 @@ impl CacheStackScenario {
                     .counters
                     .invalidations
                     .load(Ordering::Acquire);
-            let holder_queries = source_peer_stats.holder_lookups.load(Ordering::Acquire);
             let advertisement_calls = source_peer_stats.advertisements.load(Ordering::Acquire);
 
-            let large_reference = run_large_reference(&owners[0]).await?;
+            let large_reference = run_large_reference(&owners).await?;
             let disk_pressure = run_disk_pressure(&scratch.join("pressure")).await?;
 
             Ok::<_, String>(StackOutcomes {
                 reader_successes,
                 managed_store_hit,
                 managed_store_invalidated,
+                managed_store_b_hit,
+                managed_store_b_invalidated,
+                managed_owner_connections,
                 auth_rejected,
                 bad_proof_rejections,
                 origin_owner,
@@ -910,6 +1021,10 @@ impl CacheStackScenario {
                 peer_memory_misses,
                 peer_disk_misses,
                 peer_hits,
+                peer_read_refusals: server_stats
+                    .values()
+                    .map(|stats| stats.read_refusals.load(Ordering::Acquire))
+                    .sum(),
                 peer_reads,
                 authenticated_peer_reads,
                 peer_serving_tier: peer_serving_tier.to_owned(),
@@ -917,6 +1032,11 @@ impl CacheStackScenario {
                 holder_hints,
                 corrupt_fallback,
                 origin_unchanged_after_corrupt,
+                corrupt_replica_seen,
+                corrupt_peer_reads,
+                corrupt_peer_hits,
+                corrupt_local_memory_misses,
+                corrupt_local_disk_misses,
                 advertisement_restored,
                 advertisement_withdrawn_on_shutdown: false,
                 peer_server_authentications,
@@ -940,92 +1060,85 @@ impl CacheStackScenario {
             )
             .await?;
         let disk_restart = self
-            .reopen_replica_and_read_during_redis_outage(
+            .reopen_replica_and_qualify_redis_outage(
                 outcomes.origin_owner,
                 1 - outcomes.origin_owner,
             )
             .await?;
         outcomes.disk_restart = disk_restart;
         let elapsed = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        self.evidence.insert(
-            "cold_reader_tier_coverage".to_owned(),
-            format!(
-                "{}/{}",
-                self.cold_read_coverage.covered_readers(READERS),
-                READERS
-            ),
+        // Keep one of the supervisor's 16 evidence fields for failed_checks.
+        let outage = disk_restart.outage;
+        let pressure = &outcomes.disk_pressure;
+        self.evidence.extend(
+            [
+                (
+                    "cold_reader_tier_coverage",
+                    format!(
+                        "{}/{}",
+                        self.cold_read_coverage.covered_readers(READERS),
+                        READERS
+                    ),
+                ),
+                ("origin_attempts", outcomes.origin_attempts.to_string()),
+                ("origin_successful_fills", outcomes.origin_fills.to_string()),
+                ("origin_owner", outcomes.origin_owner.to_string()),
+                ("replica_write_commits", outcomes.replica_writes.to_string()),
+                ("peer_read_tier", outcomes.peer_serving_tier.clone()),
+                ("holder_hints", outcomes.holder_hints.to_string()),
+                ("corrupt_peer_hits", outcomes.corrupt_peer_hits.to_string()),
+                (
+                    "large_reference_source_reads",
+                    outcomes.large_reference.source_reads.to_string(),
+                ),
+                (
+                    "disk_pressure",
+                    format!(
+                        "admitted={} rejected={} winner={} retry_hit={} released={}",
+                        pressure.first_admissions,
+                        pressure.rejections,
+                        pressure.winning_store,
+                        pressure.recovered_value_hit,
+                        pressure.budget_released
+                    ),
+                ),
+                (
+                    "disk_hit_after_store_restart",
+                    disk_restart.disk_hit.to_string(),
+                ),
+                (
+                    "redis_unavailable_during_disk_hit",
+                    outage.unavailable.to_string(),
+                ),
+                (
+                    "peer_read_refusals",
+                    outcomes.peer_read_refusals.to_string(),
+                ),
+                (
+                    "redis_outage_ms",
+                    format!("read={} total={}", outage.read_ms, outage.outage_ms),
+                ),
+                (
+                    "managed_owners",
+                    format!(
+                        "recoveries={:?} new_connections={:?} round_trips={}",
+                        outage.recoveries, outage.new_connections, outage.round_trips
+                    ),
+                ),
+            ]
+            .map(|(k, v)| (k.to_owned(), v)),
         );
-        self.evidence.insert(
-            "cold_readers".to_owned(),
-            outcomes.reader_successes.to_string(),
-        );
-        self.evidence.insert(
-            "origin_attempts".to_owned(),
-            outcomes.origin_attempts.to_string(),
-        );
-        self.evidence.insert(
-            "origin_successful_fills".to_owned(),
-            outcomes.origin_fills.to_string(),
-        );
-        self.evidence
-            .insert("origin_owner".to_owned(), outcomes.origin_owner.to_string());
-        self.evidence.insert(
-            "replica_write_commits".to_owned(),
-            outcomes.replica_writes.to_string(),
-        );
-        self.evidence.insert(
-            "peer_read_tier".to_owned(),
-            outcomes.peer_serving_tier.clone(),
-        );
-        self.evidence
-            .insert("holder_hints".to_owned(), outcomes.holder_hints.to_string());
-        self.evidence.insert(
-            "large_reference_source_reads".to_owned(),
-            outcomes.large_reference.source_reads.to_string(),
-        );
-        self.evidence.insert(
-            "large_reference_stage_budget_available".to_owned(),
-            outcomes.large_reference.stage_budget_available.to_string(),
-        );
-        self.evidence.insert(
-            "pressure_first_admissions".to_owned(),
-            outcomes.disk_pressure.first_admissions.to_string(),
-        );
-        self.evidence.insert(
-            "pressure_rejections".to_owned(),
-            outcomes.disk_pressure.rejections.to_string(),
-        );
-        self.evidence.insert(
-            "disk_hit_after_store_restart".to_owned(),
-            disk_restart.disk_hit.to_string(),
-        );
-        self.evidence.insert(
-            "redis_unavailable_during_disk_hit".to_owned(),
-            disk_restart.redis_unavailable.to_string(),
-        );
-        self.evidence.insert(
-            "tier_budgets_within_limits".to_owned(),
-            disk_restart.tier_budgets_bounded.to_string(),
-        );
-        self.evidence.insert(
-            "reopened_memory_misses".to_owned(),
-            disk_restart.memory_misses.to_string(),
-        );
+        let completed = outcomes.reader_successes as u64;
         self.outcomes = Some(outcomes);
         Ok(Load {
             offered: READERS as u64,
-            completed: self
-                .outcomes
-                .as_ref()
-                .unwrap()
-                .reader_successes
-                .min(READERS) as u64,
+            completed,
             concurrency: READERS as u64,
             duration_ms: elapsed,
         })
     }
 
-    async fn reopen_replica_and_read_during_redis_outage(
+    async fn reopen_replica_and_qualify_redis_outage(
         &mut self,
         origin_owner: usize,
         replica_node: usize,
@@ -1161,25 +1274,14 @@ impl CacheStackScenario {
         let origin_before = self.origin.attempts.load(Ordering::Acquire);
 
         self.nodes[replica_node] = Some(node);
-        let address = self
-            .redis
-            .as_ref()
-            .ok_or_else(|| "owned Redis process is missing".to_owned())?
-            .address();
-        self.redis
-            .as_mut()
-            .ok_or_else(|| "owned Redis process is missing".to_owned())?
-            .stop()
-            .map_err(|error| format!("could not stop owned Redis for outage control: {error}"))?;
-        let redis_reaped = self
-            .redis
-            .as_ref()
-            .is_some_and(|redis| redis.pid().is_none());
-        let redis_connection_refused =
-            time::timeout(Duration::from_millis(250), TcpStream::connect(address))
-                .await
-                .is_ok_and(|result| result.is_err());
-        let redis_unavailable = redis_reaped && redis_connection_refused;
+        let owners = self.managed_owners()?;
+        let outage = Outage::begin(
+            self.redis
+                .as_mut()
+                .ok_or("owned Redis process is missing")?,
+            &owners,
+        )
+        .await?;
 
         let engine = Arc::clone(
             self.nodes[replica_node]
@@ -1223,7 +1325,7 @@ impl CacheStackScenario {
         Ok(DiskRestartOutcome {
             disk_hit: disk_hits > 0,
             hit_returned,
-            redis_unavailable,
+            outage: outage.recover().await?,
             memory_misses,
             peer_reads,
             origin_unchanged,
@@ -1384,6 +1486,9 @@ struct StackOutcomes {
     reader_successes: usize,
     managed_store_hit: bool,
     managed_store_invalidated: bool,
+    managed_store_b_hit: bool,
+    managed_store_b_invalidated: bool,
+    managed_owner_connections: [u64; 2],
     auth_rejected: bool,
     bad_proof_rejections: usize,
     origin_owner: usize,
@@ -1394,6 +1499,7 @@ struct StackOutcomes {
     peer_memory_misses: usize,
     peer_disk_misses: usize,
     peer_hits: usize,
+    peer_read_refusals: usize,
     peer_reads: usize,
     authenticated_peer_reads: usize,
     peer_serving_tier: String,
@@ -1401,6 +1507,11 @@ struct StackOutcomes {
     holder_hints: usize,
     corrupt_fallback: bool,
     origin_unchanged_after_corrupt: bool,
+    corrupt_replica_seen: bool,
+    corrupt_peer_reads: usize,
+    corrupt_peer_hits: usize,
+    corrupt_local_memory_misses: usize,
+    corrupt_local_disk_misses: usize,
     advertisement_restored: bool,
     advertisement_withdrawn_on_shutdown: bool,
     peer_server_authentications: usize,
@@ -1419,7 +1530,7 @@ struct StackOutcomes {
 struct DiskRestartOutcome {
     disk_hit: bool,
     hit_returned: bool,
-    redis_unavailable: bool,
+    outage: OutageOutcome,
     memory_misses: usize,
     peer_reads: usize,
     origin_unchanged: bool,
@@ -1563,11 +1674,11 @@ impl<S: Store> Store for CountedStore<S> {
     const COMPACT_HITS: bool = S::COMPACT_HITS;
 
     async fn get(&self, key: &[u8]) -> Result<Option<Hit>, Self::Error> {
-        self.mark_cold_reader();
         let hit = self.inner.get(key).await?;
         if hit.is_some() {
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
         } else {
+            self.mark_cold_reader();
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
         }
         Ok(hit)
@@ -1584,11 +1695,11 @@ impl<S: Store> Store for CountedStore<S> {
     }
 
     async fn observe(&self, key: &[u8]) -> Result<Option<Observation>, Self::Error> {
-        self.mark_cold_reader();
         let observed = self.inner.observe(key).await?;
         if observed.is_some() {
             self.counters.hits.fetch_add(1, Ordering::Relaxed);
         } else {
+            self.mark_cold_reader();
             self.counters.misses.fetch_add(1, Ordering::Relaxed);
         }
         Ok(observed)
@@ -1702,7 +1813,10 @@ async fn open_node_stores(
         Arc::clone(&cold_read_coverage),
     ));
     let disk_budget = Arc::new(TierBudget::new(DISK_BYTES, DISK_ENTRIES));
-    let disk_read_budget = Arc::new(TierBudget::new(MEMORY_BYTES, MEMORY_ENTRIES));
+    // A disk read reserves the queued key and may also retain a returned
+    // value. Local and remote readers share this worker. Keep the cold burst
+    // out of peer backoff and exercise saturation in run_disk_pressure.
+    let disk_read_budget = Arc::new(TierBudget::new(MEMORY_BYTES, 2 * READERS));
     let disk = DiskStore::open(DiskStoreConfig::new(
         root.clone(),
         disk_budget.clone(),
@@ -1734,72 +1848,6 @@ async fn close_disk(disk: DiskTier) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn managed_owner(address: SocketAddr) -> Owner {
-    let factory = Arc::new(Factory::new(
-        RedisDialer { address },
-        Login::default(),
-        RedisPing,
-        ConnectConfig::default(),
-    ));
-    Owner::new(
-        factory,
-        OwnerConfig {
-            lanes: 1,
-            waiting: READERS,
-            ..OwnerConfig::default()
-        },
-    )
-}
-
-struct RedisDialer {
-    address: SocketAddr,
-}
-
-impl Dial for RedisDialer {
-    type Stream = TcpStream;
-
-    async fn dial(&self, deadline: Instant) -> Result<Self::Stream, RedisTransportError> {
-        time::timeout_at(deadline, TcpStream::connect(self.address))
-            .await
-            .map_err(|_| RedisTransportError::refused("loopback Redis dial deadline elapsed"))?
-            .map_err(|_| RedisTransportError::refused("loopback Redis dial failed"))
-    }
-}
-
-struct RedisPing;
-
-impl Verify for RedisPing {
-    type Identity = ();
-
-    async fn verify(&self, connection: &mut Fresh<'_>) -> Result<(), RedisTransportError> {
-        match connection.run(Request::new("PING")).await?.value() {
-            Value::Status(b"PONG") => Ok(()),
-            _ => Err(RedisTransportError::refused(
-                "loopback Redis did not answer PONG",
-            )),
-        }
-    }
-}
-
-fn make_peer_backend(
-    local: Bytes,
-    targets: Vec<PeerTarget>,
-    redis: Arc<RedisBackend>,
-    holder_tokens: BTreeMap<Bytes, LeaseToken>,
-    replication_release: watch::Receiver<bool>,
-) -> Result<LoopbackPeers, String> {
-    let advertisements = ReplicaAdvertisementCoordinator::new(redis, REPLICA_NAMESPACE)
-        .map_err(|error| error.to_string())?;
-    Ok(LoopbackPeers {
-        local,
-        targets,
-        advertisements,
-        holder_tokens,
-        replication_release,
-        counters: Arc::new(PeerCounters::default()),
-    })
-}
-
 async fn build_node(
     storage: NodeStorage,
     origin: Arc<CountedOrigin>,
@@ -1808,7 +1856,7 @@ async fn build_node(
 ) -> Result<NodeRuntime, String> {
     let config = EngineConfig {
         read_timeout: Duration::from_secs(20),
-        peer_timeout: Duration::from_secs(2),
+        peer_timeout: PEER_TIMEOUT,
         replication_factor: 1,
         placement_seed: 0x6373_7461_636b_7631,
         lease_ttl: Duration::from_secs(8),
@@ -1832,7 +1880,9 @@ async fn build_node(
     let engine = engine
         .with_coordinator(CacheCoordinator::new(redis, FILL_NAMESPACE))
         .with_holder_discovery(HolderDiscoveryConfig {
-            timeout: Duration::from_millis(100),
+            // Allow one bounded Redis round trip under load while retaining
+            // half the peer deadline for the authenticated socket read.
+            timeout: PEER_TIMEOUT / 2,
             max_lookups: 4,
             max_candidates: 4,
             max_reply_bytes: 1024,
@@ -1847,485 +1897,6 @@ async fn build_node(
     })
 }
 
-#[derive(Clone)]
-struct PeerTarget {
-    id: Bytes,
-    address: SocketAddr,
-    secret: [u8; 32],
-}
-
-fn target(id: &[u8], address: SocketAddr, secret: [u8; 32]) -> PeerTarget {
-    PeerTarget {
-        id: Bytes::copy_from_slice(id),
-        address,
-        secret,
-    }
-}
-
-#[derive(Default)]
-struct PeerCounters {
-    reads: AtomicUsize,
-    hits: AtomicUsize,
-    advertisements: AtomicUsize,
-    holder_lookups: AtomicUsize,
-    holder_matches: AtomicUsize,
-    authenticated_requests: AtomicUsize,
-    memory_hits: AtomicUsize,
-    disk_hits: AtomicUsize,
-}
-
-#[derive(Clone)]
-struct LoopbackPeers {
-    local: Bytes,
-    targets: Vec<PeerTarget>,
-    advertisements: ReplicaAdvertisementCoordinator<RedisBackend>,
-    holder_tokens: BTreeMap<Bytes, LeaseToken>,
-    replication_release: watch::Receiver<bool>,
-    counters: Arc<PeerCounters>,
-}
-
-impl LoopbackPeers {
-    fn find(&self, peer: &Bytes) -> io::Result<&PeerTarget> {
-        self.targets
-            .iter()
-            .find(|target| target.id == peer)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::PermissionDenied, "peer is not approved"))
-    }
-
-    async fn connect(&self, target: &PeerTarget) -> io::Result<TcpStream> {
-        let mut stream = time::timeout(PEER_OPERATION_TIMEOUT, TcpStream::connect(target.address))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer dial timed out"))??;
-        stream.write_all(AUTH_PROTOCOL).await?;
-        let mut nonce = [0u8; 16];
-        stream.read_exact(&mut nonce).await?;
-        stream.write_all(&proof(&target.secret, &nonce)).await?;
-        if stream.read_u8().await? != 1 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "peer rejected the loopback key proof",
-            ));
-        }
-        self.counters
-            .authenticated_requests
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(stream)
-    }
-
-    async fn rejects_bad_proof(&self, target: &PeerTarget) -> io::Result<bool> {
-        let bad = [0u8; 32];
-        let mut stream = time::timeout(PEER_OPERATION_TIMEOUT, TcpStream::connect(target.address))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer auth probe timed out"))??;
-        stream.write_all(AUTH_PROTOCOL).await?;
-        let mut nonce = [0u8; 16];
-        stream.read_exact(&mut nonce).await?;
-        stream.write_all(&proof(&bad, &nonce)).await?;
-        Ok(stream.read_u8().await? == 0)
-    }
-}
-
-impl PeerBackend for LoopbackPeers {
-    type Peer = Bytes;
-    type Error = io::Error;
-
-    async fn candidates(&self, _key: &[u8]) -> Result<Vec<Self::Peer>, Self::Error> {
-        Ok(self
-            .targets
-            .iter()
-            .filter(|target| target.id != self.local)
-            .map(|target| target.id.clone())
-            .collect())
-    }
-
-    async fn discover_holders(
-        &self,
-        request: HolderDiscoveryRequest<'_, Self::Peer>,
-    ) -> Result<Vec<Self::Peer>, Self::Error> {
-        self.counters.holder_lookups.fetch_add(1, Ordering::Relaxed);
-        let mut holders = Vec::new();
-        let mut reply_bytes = 0usize;
-        for peer in request.approved_peers.iter().take(request.max_lookups) {
-            let Some(token) = self.holder_tokens.get(peer).copied() else {
-                continue;
-            };
-            let found = time::timeout_at(
-                request.deadline,
-                self.advertisements
-                    .read_metadata(request.key, request.metadata, token),
-            )
-            .await;
-            if !matches!(found, Ok(Ok(Some(_)))) {
-                continue;
-            }
-            let next = reply_bytes.saturating_add(peer.len());
-            if next > request.max_reply_bytes || holders.len() >= request.max_candidates {
-                break;
-            }
-            reply_bytes = next;
-            holders.push(peer.clone());
-            self.counters.holder_matches.fetch_add(1, Ordering::Relaxed);
-        }
-        Ok(holders)
-    }
-
-    async fn get(&self, peer: Self::Peer, key: Bytes) -> Result<Option<Hit>, Self::Error> {
-        let target = self.find(&peer)?;
-        self.counters.reads.fetch_add(1, Ordering::Relaxed);
-        let mut stream = self.connect(target).await?;
-        stream.write_u8(1).await?;
-        write_bytes(&mut stream, &key).await?;
-        let status = stream.read_u8().await?;
-        if status == 0 {
-            return Ok(None);
-        }
-        if status == 2 {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "peer read admission is exhausted",
-            ));
-        }
-        if status != 1 {
-            return Err(io::Error::other("peer rejected a bounded read request"));
-        }
-        let tier = stream.read_u8().await?;
-        let ttl_ms = stream.read_u64().await?;
-        let value_len = read_len(&mut stream, MAX_PEER_VALUE_BYTES).await?;
-        let mut value = vec![0; value_len];
-        stream.read_exact(&mut value).await?;
-        let expires_at = Instant::now()
-            .checked_add(Duration::from_millis(ttl_ms))
-            .ok_or_else(|| io::Error::other("peer expiry exceeded monotonic clock range"))?;
-        self.counters.hits.fetch_add(1, Ordering::Relaxed);
-        match tier {
-            1 => {
-                self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
-            }
-            2 => {
-                self.counters.disk_hits.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => return Err(io::Error::other("peer returned an unknown serving tier")),
-        }
-        Ok(Some(Hit {
-            value: Bytes::from(value),
-            expires_at,
-        }))
-    }
-
-    async fn put(&self, peer: &Self::Peer, key: &[u8], hit: Hit) -> Result<(), Self::Error> {
-        let target = self.find(peer)?;
-        let mut release = self.replication_release.clone();
-        while !*release.borrow() {
-            release
-                .changed()
-                .await
-                .map_err(|_| io::Error::other("replication release channel closed"))?;
-        }
-        let mut stream = self.connect(target).await?;
-        stream.write_u8(2).await?;
-        write_bytes(&mut stream, key).await?;
-        let ttl = hit.expires_at.saturating_duration_since(Instant::now());
-        stream
-            .write_u64(ttl.as_millis().min(u64::MAX as u128) as u64)
-            .await?;
-        write_bytes(&mut stream, &hit.value).await?;
-        if stream.read_u8().await? != 1 {
-            return Err(io::Error::other("peer did not commit the complete replica"));
-        }
-        Ok(())
-    }
-
-    async fn advertise(
-        &self,
-        _peer: &Self::Peer,
-        _key: &[u8],
-        _expires_at: Instant,
-    ) -> Result<(), Self::Error> {
-        Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "exact committed bytes are required for a holder advertisement",
-        ))
-    }
-
-    async fn advertise_committed(
-        &self,
-        peer: &Self::Peer,
-        key: &[u8],
-        hit: &Hit,
-    ) -> Result<AdvertisementRegistration, Self::Error> {
-        let token = self
-            .holder_tokens
-            .get(peer)
-            .copied()
-            .ok_or_else(|| io::Error::other("peer holder token is missing"))?;
-        let registration = self
-            .advertisements
-            .advertise(key, hit, token)
-            .await
-            .map_err(io::Error::other)?;
-        self.counters.advertisements.fetch_add(1, Ordering::Relaxed);
-        Ok(registration)
-    }
-}
-
-#[derive(Default)]
-struct PeerServerCounters {
-    authenticated: AtomicUsize,
-    rejected: AtomicUsize,
-    reads: AtomicUsize,
-    writes: AtomicUsize,
-}
-
-struct PeerListener {
-    peer: Bytes,
-    address: SocketAddr,
-    counters: Arc<PeerServerCounters>,
-    stop: Option<oneshot::Sender<()>>,
-    task: Option<JoinHandle<Result<(), String>>>,
-}
-
-impl PeerListener {
-    async fn stop(mut self) -> Result<SocketAddr, String> {
-        if let Some(stop) = self.stop.take() {
-            let _ = stop.send(());
-        }
-        let Some(mut task) = self.task.take() else {
-            return Ok(self.address);
-        };
-        match time::timeout(Duration::from_secs(5), &mut task).await {
-            Ok(Ok(Ok(()))) => Ok(self.address),
-            Ok(Ok(Err(error))) => Err(error),
-            Ok(Err(error)) => Err(format!("peer listener task failed: {error}")),
-            Err(_) => {
-                task.abort();
-                let _ = task.await;
-                Err("peer listener did not stop before its deadline".to_owned())
-            }
-        }
-    }
-}
-
-async fn start_peer_listener(
-    peer: Bytes,
-    secret: [u8; 32],
-    stores: NodeStores,
-) -> Result<PeerListener, String> {
-    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-        .await
-        .map_err(|error| error.to_string())?;
-    let address = listener.local_addr().map_err(|error| error.to_string())?;
-    let counters = Arc::new(PeerServerCounters::default());
-    let server_counters = Arc::clone(&counters);
-    let (stop_sender, stop_receiver) = oneshot::channel();
-    let task = tokio::spawn(async move {
-        run_peer_listener(listener, secret, stores, server_counters, stop_receiver).await
-    });
-    Ok(PeerListener {
-        peer,
-        address,
-        counters,
-        stop: Some(stop_sender),
-        task: Some(task),
-    })
-}
-
-static NEXT_NONCE: AtomicU64 = AtomicU64::new(1);
-
-async fn run_peer_listener(
-    listener: TcpListener,
-    secret: [u8; 32],
-    stores: NodeStores,
-    counters: Arc<PeerServerCounters>,
-    mut stop: oneshot::Receiver<()>,
-) -> Result<(), String> {
-    let mut connections = tokio::task::JoinSet::new();
-    loop {
-        if connections.len() >= MAX_PEER_CONNECTIONS {
-            let _ = connections.join_next().await;
-        }
-        tokio::select! {
-            biased;
-            _ = &mut stop => break,
-            accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(|error| error.to_string())?;
-                let stores = NodeStores {
-                    memory: Arc::clone(&stores.memory),
-                    disk: Arc::clone(&stores.disk),
-                };
-                let counters = Arc::clone(&counters);
-                connections.spawn(async move {
-                    time::timeout(
-                        PEER_OPERATION_TIMEOUT,
-                        serve_peer_connection(stream, secret, stores, counters),
-                    )
-                    .await
-                    .map_err(|_| "peer connection exceeded its operation bound".to_owned())?
-                    .map_err(|error| error.to_string())
-                });
-            }
-        }
-    }
-    let mut failure = None;
-    while let Some(result) = connections.join_next().await {
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                failure.get_or_insert(error);
-            }
-            Err(error) => {
-                failure.get_or_insert_with(|| error.to_string());
-            }
-        }
-    }
-    failure.map_or(Ok(()), Err)
-}
-
-async fn serve_peer_connection(
-    mut stream: TcpStream,
-    secret: [u8; 32],
-    stores: NodeStores,
-    counters: Arc<PeerServerCounters>,
-) -> io::Result<()> {
-    let mut magic = [0u8; 4];
-    stream.read_exact(&mut magic).await?;
-    if &magic != AUTH_PROTOCOL {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unknown peer protocol",
-        ));
-    }
-    let serial = NEXT_NONCE.fetch_add(1, Ordering::Relaxed);
-    let mut nonce = [0u8; 16];
-    nonce[..8].copy_from_slice(&serial.to_be_bytes());
-    nonce[8..].copy_from_slice(&(std::process::id() as u64).to_be_bytes());
-    stream.write_all(&nonce).await?;
-    let mut received = [0u8; 32];
-    stream.read_exact(&mut received).await?;
-    if !constant_time_eq(&proof(&secret, &nonce), &received) {
-        counters.rejected.fetch_add(1, Ordering::Relaxed);
-        stream.write_u8(0).await?;
-        return Ok(());
-    }
-    counters.authenticated.fetch_add(1, Ordering::Relaxed);
-    stream.write_u8(1).await?;
-    match stream.read_u8().await? {
-        1 => {
-            counters.reads.fetch_add(1, Ordering::Relaxed);
-            let key = read_bytes(&mut stream, MAX_PEER_KEY_BYTES).await?;
-            match peer_get(&stores, &key).await {
-                Ok(None) => {
-                    stream.write_u8(0).await?;
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    stream.write_u8(2).await?;
-                }
-                Err(error) => return Err(error),
-                Ok(Some((tier, hit))) => {
-                    stream.write_u8(1).await?;
-                    stream.write_u8(tier).await?;
-                    let ttl_ms = hit
-                        .expires_at
-                        .saturating_duration_since(Instant::now())
-                        .as_millis()
-                        .min(u64::MAX as u128) as u64;
-                    stream.write_u64(ttl_ms).await?;
-                    write_bytes(&mut stream, &hit.value).await?;
-                }
-            }
-        }
-        2 => {
-            let key = read_bytes(&mut stream, MAX_PEER_KEY_BYTES).await?;
-            let ttl = Duration::from_millis(stream.read_u64().await?);
-            let value = read_bytes(&mut stream, MAX_PEER_VALUE_BYTES).await?;
-            if ttl.is_zero() {
-                stream.write_u8(0).await?;
-                return Ok(());
-            }
-            match stores.disk.put(&key, &value, ttl).await {
-                Ok(()) => {}
-                Err(DiskError::Capacity) => {
-                    stream.write_u8(0).await?;
-                    return Ok(());
-                }
-                Err(error) => return Err(io::Error::other(error)),
-            }
-            stores
-                .memory
-                .put(&key, &value, ttl)
-                .await
-                .map_err(io::Error::other)?;
-            counters.writes.fetch_add(1, Ordering::Relaxed);
-            stream.write_u8(1).await?;
-        }
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unknown peer operation",
-            ));
-        }
-    }
-    Ok(())
-}
-
-async fn peer_get(stores: &NodeStores, key: &[u8]) -> io::Result<Option<(u8, Hit)>> {
-    if let Some(hit) = stores
-        .memory
-        .observe(key)
-        .await
-        .map_err(|error| io::Error::other(error.to_string()))?
-    {
-        return Ok(Some((1, hit.into_hit())));
-    }
-    match stores.disk.observe(key).await {
-        Ok(hit) => Ok(hit.map(|hit| (2, hit.into_hit()))),
-        Err(DiskError::Capacity) => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-        Err(error) => Err(io::Error::other(error)),
-    }
-}
-
-async fn write_bytes<W: AsyncWriteExt + Unpin>(stream: &mut W, bytes: &[u8]) -> io::Result<()> {
-    let len = u32::try_from(bytes.len())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "peer value is too large"))?;
-    stream.write_u32(len).await?;
-    stream.write_all(bytes).await
-}
-
-async fn read_bytes<R: AsyncReadExt + Unpin>(stream: &mut R, limit: usize) -> io::Result<Vec<u8>> {
-    let len = read_len(stream, limit).await?;
-    let mut value = vec![0; len];
-    stream.read_exact(&mut value).await?;
-    Ok(value)
-}
-
-async fn read_len<R: AsyncReadExt + Unpin>(stream: &mut R, limit: usize) -> io::Result<usize> {
-    let len = usize::try_from(stream.read_u32().await?)
-        .map_err(|_| io::Error::other("peer length conversion failed"))?;
-    if len > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "peer frame exceeds its limit",
-        ));
-    }
-    Ok(len)
-}
-
-fn proof(secret: &[u8; 32], nonce: &[u8; 16]) -> [u8; 32] {
-    let mut digest = Sha256::new();
-    digest.update(secret);
-    digest.update(nonce);
-    digest.finalize().into()
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    left.iter()
-        .zip(right)
-        .fold(0u8, |difference, (left, right)| difference | (left ^ right))
-        == 0
-}
-
 async fn wait_for_count(
     counter: &AtomicUsize,
     expected: usize,
@@ -2338,10 +1909,6 @@ async fn wait_for_count(
     })
     .await
     .map_err(|_| "synthetic origin did not receive a read before its deadline".to_owned())
-}
-
-fn bool_count(value: bool) -> usize {
-    usize::from(u8::from(value))
 }
 
 async fn wait_for_cold_tier_misses(
@@ -2409,398 +1976,4 @@ async fn wait_for_replica(
     })
     .await
     .map_err(|_| "replica maintenance did not commit a loopback peer write".to_owned())
-}
-
-#[derive(Clone)]
-struct ImmutableReference {
-    key: Bytes,
-    version: Bytes,
-}
-
-struct MemoryStage {
-    bytes: Vec<u8>,
-    position: usize,
-}
-
-impl MemoryStage {
-    fn with_capacity(capacity: usize) -> Self {
-        Self {
-            bytes: Vec::with_capacity(capacity),
-            position: 0,
-        }
-    }
-}
-
-impl AsyncRead for MemoryStage {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        buffer: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        let stage = self.get_mut();
-        let start = stage.position;
-        let end = start
-            .saturating_add(buffer.remaining())
-            .min(stage.bytes.len());
-        buffer.put_slice(&stage.bytes[start..end]);
-        stage.position = end;
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl AsyncWrite for MemoryStage {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-        bytes: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        let stage = self.get_mut();
-        if stage.bytes.try_reserve(bytes.len()).is_err() {
-            return Poll::Ready(Err(io::Error::other("memory stage could not grow")));
-        }
-        stage.bytes.extend_from_slice(bytes);
-        Poll::Ready(Ok(bytes.len()))
-    }
-
-    fn poll_flush(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-
-    fn poll_shutdown(self: Pin<&mut Self>, _context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-}
-
-struct CommittedObject {
-    reference: ImmutableReference,
-    value: Bytes,
-    expires_at: Instant,
-}
-
-#[derive(Default)]
-struct MemoryReferenceStore {
-    committed: OnceLock<CommittedObject>,
-}
-
-impl ReferenceStore for MemoryReferenceStore {
-    type Reference = ImmutableReference;
-    type Stage = MemoryStage;
-    type Reader = std::io::Cursor<Vec<u8>>;
-    type Error = io::Error;
-
-    fn reference_for(&self, key: &[u8], version: &[u8]) -> Result<Self::Reference, Self::Error> {
-        if key.is_empty() || version.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "reference identity is empty",
-            ));
-        }
-        Ok(ImmutableReference {
-            key: Bytes::copy_from_slice(key),
-            version: Bytes::copy_from_slice(version),
-        })
-    }
-
-    fn encode_reference(&self, reference: &Self::Reference) -> Result<Bytes, Self::Error> {
-        let key_len = u32::try_from(reference.key.len()).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidInput, "reference key is too large")
-        })?;
-        let version_len = u32::try_from(reference.version.len()).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "reference version is too large",
-            )
-        })?;
-        let mut encoded = Vec::with_capacity(8 + reference.key.len() + reference.version.len());
-        encoded.extend_from_slice(&key_len.to_be_bytes());
-        encoded.extend_from_slice(&reference.key);
-        encoded.extend_from_slice(&version_len.to_be_bytes());
-        encoded.extend_from_slice(&reference.version);
-        Ok(Bytes::from(encoded))
-    }
-
-    fn decode_reference(&self, encoded: &[u8]) -> Result<Self::Reference, Self::Error> {
-        if encoded.len() < 8 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "reference is truncated",
-            ));
-        }
-        let key_len = u32::from_be_bytes(encoded[..4].try_into().unwrap()) as usize;
-        let key_end = 4usize
-            .checked_add(key_len)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "reference key overflows"))?;
-        if key_end + 4 > encoded.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "reference key is truncated",
-            ));
-        }
-        let version_len =
-            u32::from_be_bytes(encoded[key_end..key_end + 4].try_into().unwrap()) as usize;
-        let version_start = key_end + 4;
-        if version_start.checked_add(version_len) != Some(encoded.len()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "reference version is truncated",
-            ));
-        }
-        Ok(ImmutableReference {
-            key: Bytes::copy_from_slice(&encoded[4..key_end]),
-            version: Bytes::copy_from_slice(&encoded[version_start..]),
-        })
-    }
-
-    fn validate_reference(
-        &self,
-        reference: &Self::Reference,
-        key: &[u8],
-        version: &[u8],
-    ) -> Result<bool, Self::Error> {
-        Ok(reference.key.as_ref() == key && reference.version.as_ref() == version)
-    }
-
-    async fn create_stage(
-        &self,
-        _key: &[u8],
-        _version: &[u8],
-        expected_len: u64,
-        deadline: Instant,
-    ) -> Result<Self::Stage, Self::Error> {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "stage deadline elapsed",
-            ));
-        }
-        let capacity = usize::try_from(expected_len)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "stage is too large"))?;
-        Ok(MemoryStage::with_capacity(capacity))
-    }
-
-    async fn open_reference(
-        &self,
-        reference: &Self::Reference,
-        deadline: Instant,
-    ) -> Result<Self::Reader, Self::Error> {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "reference read deadline elapsed",
-            ));
-        }
-        let object = self
-            .committed
-            .get()
-            .filter(|object| {
-                object.reference.key == reference.key
-                    && object.reference.version == reference.version
-            })
-            .filter(|object| object.expires_at > Instant::now())
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotFound, "immutable reference is absent")
-            })?;
-        Ok(std::io::Cursor::new(object.value.to_vec()))
-    }
-
-    async fn commit_verified(
-        &self,
-        reference: &Self::Reference,
-        stage: &mut Verified<mesh_cache_distributed::reference::AdmittedStage<Self::Stage>>,
-        expires_at: Instant,
-        deadline: Instant,
-    ) -> Result<(), ReferenceMutationError<Self::Error>> {
-        if Instant::now() >= deadline {
-            return Err(ReferenceMutationError::new(
-                mesh_cache_distributed::engine::FailureCertainty::NotApplied,
-                io::Error::new(io::ErrorKind::TimedOut, "reference commit deadline elapsed"),
-            ));
-        }
-        let value = Bytes::copy_from_slice(&stage.as_inner().as_inner().bytes);
-        let candidate = CommittedObject {
-            reference: reference.clone(),
-            value,
-            expires_at,
-        };
-        if let Err(candidate) = self.committed.set(candidate) {
-            if let Some(current) = self.committed.get()
-                && current.reference.key == candidate.reference.key
-                && current.reference.version == candidate.reference.version
-                && current.value == candidate.value
-            {
-                return Ok(());
-            }
-            return Err(ReferenceMutationError::new(
-                mesh_cache_distributed::engine::FailureCertainty::NotApplied,
-                io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    "reference version already differs",
-                ),
-            ));
-        }
-        Ok(())
-    }
-}
-
-struct DigestVerifier {
-    digest: Sha256,
-    expected: [u8; 32],
-}
-
-impl DigestVerifier {
-    fn new(value: &[u8]) -> Self {
-        Self {
-            digest: Sha256::new(),
-            expected: Sha256::digest(value).into(),
-        }
-    }
-}
-
-impl Verifier for DigestVerifier {
-    fn update(&mut self, chunk: &[u8]) {
-        self.digest.update(chunk);
-    }
-
-    fn finish(self) -> bool {
-        self.digest.finalize()[..] == self.expected
-    }
-}
-
-struct LargeReferenceOutcome {
-    verified: bool,
-    source_reads: usize,
-    stage_budget_available: bool,
-}
-
-async fn run_large_reference(owner: &Owner) -> Result<LargeReferenceOutcome, String> {
-    let bytes: Vec<u8> = (0..LARGE_OBJECT_BYTES)
-        .map(|index| ((index.wrapping_mul(31).wrapping_add(7)) % 251) as u8)
-        .collect();
-    let source_reads = Arc::new(AtomicUsize::new(0));
-    let budget = Arc::new(TierBudget::new(2 * LARGE_OBJECT_BYTES, 4));
-    let backend = Arc::new(
-        RedisBackend::with_managed_owner(owner.clone()).with_timeout(Duration::from_secs(4)),
-    );
-    let coordinator = ReferenceCoordinator::new(
-        backend,
-        "cache-stack-large-reference-v1",
-        Arc::clone(&budget),
-        ReferenceConfig {
-            max_object_bytes: 1024 * 1024,
-            ..ReferenceConfig::default()
-        },
-    )
-    .map_err(|error| error.to_string())?;
-    let store = MemoryReferenceStore::default();
-    let source = bytes.clone();
-    let calls = Arc::clone(&source_reads);
-    let first = coordinator
-        .get_or_fill(
-            &store,
-            b"large-object",
-            b"v1",
-            bytes.len() as u64,
-            mesh_coordination::MAX_TTL,
-            Instant::now() + Duration::from_secs(10),
-            || DigestVerifier::new(&bytes),
-            move || async move {
-                calls.fetch_add(1, Ordering::Relaxed);
-                Ok::<_, io::Error>(Some(std::io::Cursor::new(source)))
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "large reference fill returned a miss".to_owned())?;
-    let first_ok = first.bytes_written() == bytes.len() as u64
-        && first.stage().as_inner().bytes.as_slice() == bytes.as_slice();
-    drop(first);
-    let second_bytes = bytes.clone();
-    let second_calls = Arc::clone(&source_reads);
-    let second = coordinator
-        .get_or_fill(
-            &store,
-            b"large-object",
-            b"v1",
-            bytes.len() as u64,
-            mesh_coordination::MAX_TTL,
-            Instant::now() + Duration::from_secs(10),
-            || DigestVerifier::new(&second_bytes),
-            move || async move {
-                second_calls.fetch_add(1, Ordering::Relaxed);
-                Ok::<_, io::Error>(None)
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "large reference follower returned a miss".to_owned())?;
-    let second_ok = second.bytes_written() == bytes.len() as u64
-        && second.stage().as_inner().bytes.as_slice() == bytes.as_slice();
-    drop(second);
-    Ok(LargeReferenceOutcome {
-        verified: first_ok && second_ok,
-        source_reads: source_reads.load(Ordering::Acquire),
-        stage_budget_available: budget.available_bytes() == budget.byte_limit(),
-    })
-}
-
-struct DiskPressureOutcome {
-    passed: bool,
-    first_admissions: usize,
-    rejections: usize,
-}
-
-async fn run_disk_pressure(root: &Path) -> Result<DiskPressureOutcome, String> {
-    let disk_budget = Arc::new(TierBudget::new(64 * 1024, 1));
-    let left = DiskStore::open(DiskStoreConfig::new(
-        root.join("left"),
-        Arc::clone(&disk_budget),
-        Arc::new(TierBudget::new(64 * 1024, 4)),
-    ))
-    .await
-    .map_err(|error| error.to_string())?;
-    let right = match DiskStore::open(DiskStoreConfig::new(
-        root.join("right"),
-        Arc::clone(&disk_budget),
-        Arc::new(TierBudget::new(64 * 1024, 4)),
-    ))
-    .await
-    {
-        Ok(right) => right,
-        Err(error) => {
-            left.close()
-                .await
-                .map_err(|close_error| close_error.to_string())?;
-            return Err(error.to_string());
-        }
-    };
-    let left_write = left.put(b"pressure-left", b"bounded", VALUE_TTL);
-    let right_write = right.put(b"pressure-right", b"bounded", VALUE_TTL);
-    let (left_result, right_result) = tokio::join!(left_write, right_write);
-    let first_admissions = bool_count(left_result.is_ok()) + bool_count(right_result.is_ok());
-    let left_rejected = matches!(&left_result, Err(DiskError::Capacity));
-    let right_rejected = matches!(&right_result, Err(DiskError::Capacity));
-    let rejections = bool_count(left_rejected) + bool_count(right_rejected);
-    let recovery = if left_result.is_ok() {
-        left.invalidate(b"pressure-left").await.is_ok()
-            && right
-                .put(b"pressure-right", b"bounded", VALUE_TTL)
-                .await
-                .is_ok()
-    } else {
-        right.invalidate(b"pressure-right").await.is_ok()
-            && left
-                .put(b"pressure-left", b"bounded", VALUE_TTL)
-                .await
-                .is_ok()
-    };
-    let one_entry_still_charged = disk_budget.available_entries() == 0;
-    let left_close = left.close().await;
-    let right_close = right.close().await;
-    left_close.map_err(|error| error.to_string())?;
-    right_close.map_err(|error| error.to_string())?;
-    Ok(DiskPressureOutcome {
-        passed: first_admissions == 1 && rejections == 1 && recovery && one_entry_still_charged,
-        first_admissions,
-        rejections,
-    })
 }
