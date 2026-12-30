@@ -144,9 +144,10 @@ python3.14 -I -B scripts/mesh-mixed-report.py \
   --sanitized-evidence <new-trials.jsonl.gz>
 ```
 
-The default validator is read from local Git at source pin
-`7087490c0d737a32e5be273c87f08bb4b48815e3`. The reporter compares its
-recomputed native validation, summaries, and threshold failures with the saved
-runner log. A successful reporter exit means the report was written; inspect
-`holdout.log_verdict` and `holdout.threshold_misses_by_kind` for the performance
-gate result.
+The reporter runs the bundled `scripts/mesh-mixed-load.py` and records
+its SHA-256. The recorded five-slot run used
+`7d0ac0311a82a370ac75f4f862804704504782839c58a445fc2919fad9590595`.
+No Git history is needed. A successful run reproduces the native validation,
+summaries and threshold failures in the runner log. Check
+`holdout.log_verdict` and `holdout.threshold_misses_by_kind` for the
+performance result.

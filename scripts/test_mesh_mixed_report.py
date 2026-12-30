@@ -272,6 +272,22 @@ class MeshMixedReportTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def test_bundled_validator_needs_no_git_history(self):
+        validator, source, digest = report.load_validator()
+        self.assertEqual(source, "scripts/mesh-mixed-load.py")
+        self.assertEqual(digest, hashlib.sha256(SCRIPT.with_name("mesh-mixed-load.py").read_bytes()).hexdigest())
+        self.assertTrue(callable(validator.inspect_native_row))
+
+    def test_recorded_trials_match_the_published_report(self):
+        directory = SCRIPT.parent.parent / "docs" / "evidence" / "mesh-mixed"
+        result = json.loads((directory / "report.json").read_bytes())
+        archive = (directory / "trials.jsonl.gz").read_bytes()
+        metadata = result["sanitized_evidence"]
+        self.assertEqual(len(archive), metadata["compressed_bytes"])
+        self.assertEqual(hashlib.sha256(archive).hexdigest(), metadata["sha256"])
+        self.assertEqual(len(gzip.decompress(archive).splitlines()), metadata["record_count"])
+        self.assertEqual(result["holdout"]["threshold_failure_count"], 27)
+
     def test_report_reuses_validator_and_counts_profile_specific_misses(self):
         calibration = self.make_campaign("calibration", verdict="calibration-only")
         failures = list(self.validator.failures)

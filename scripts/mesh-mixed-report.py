@@ -18,16 +18,12 @@ import os
 from pathlib import Path
 import re
 import statistics
-import subprocess
 import sys
 from types import ModuleType
 from typing import Any
 
 
-ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_VALIDATOR_SOURCE = (
-    "7087490c0d737a32e5be273c87f08bb4b48815e3:scripts/mesh-mixed-load.py"
-)
+VALIDATOR = Path(__file__).with_name("mesh-mixed-load.py")
 SIDES = ("baseline", "candidate")
 SIDE_ISOLATION = {"baseline": 0, "candidate": 1}
 WORKLOAD_FIELDS = (
@@ -48,7 +44,6 @@ WORKLOAD_FIELDS = (
 )
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
-GIT_SOURCE_RE = re.compile(r"^([0-9a-f]{40}|[0-9a-f]{64}):(.+)$")
 
 
 class ReportError(ValueError):
@@ -173,31 +168,14 @@ def load_campaign(outpath: Path, label: str) -> dict[str, Any]:
     }
 
 
-def load_validator(source_ref: str) -> tuple[ModuleType, str, str]:
-    git_source = GIT_SOURCE_RE.fullmatch(source_ref)
-    if git_source:
-        source_commit = git_source.group(1)
-        try:
-            source = subprocess.check_output(
-                ["git", "show", source_ref], cwd=ROOT, stderr=subprocess.DEVNULL
-            )
-        except (OSError, subprocess.CalledProcessError) as error:
-            raise ReportError("cannot read the pinned mixed-load validator from local Git") from error
-        source_label = f"git:{source_commit}"
-    else:
-        path = Path(source_ref)
-        try:
-            source = read_regular_file(path, "validator source")
-        except ReportError:
-            raise
-        source_commit = ""
-        source_label = "local-file-sha256:" + sha256(source)
-
+def load_validator() -> tuple[ModuleType, str, str]:
+    # Hash the actual bytes we execute. A source archive or a shallow checkout
+    # is sufficient, even when the experiment predates a rebase.
+    source = read_regular_file(VALIDATOR, "mixed-load validator")
     module = ModuleType("mesh_mixed_load_validator")
-    module.__file__ = "<mixed-load-validator>"
+    module.__file__ = str(VALIDATOR)
     try:
-        code = compile(source, module.__file__, "exec")
-        exec(code, module.__dict__)
+        exec(compile(source, module.__file__, "exec"), module.__dict__)
     except (SyntaxError, TypeError, ValueError) as error:
         raise ReportError("validator source cannot be loaded") from error
     required = (
@@ -211,7 +189,7 @@ def load_validator(source_ref: str) -> tuple[ModuleType, str, str]:
     )
     if any(not callable(getattr(module, name, None)) for name in required):
         raise ReportError("validator source is missing required mixed-load functions")
-    return module, source_label, sha256(source)
+    return module, "scripts/" + VALIDATOR.name, sha256(source)
 
 
 def campaign_settings(campaign: dict[str, Any]) -> dict[str, Any]:
@@ -812,8 +790,6 @@ def parser() -> argparse.ArgumentParser:
                         help="frozen reviewed mixed-load threshold JSON")
     result.add_argument("--expected-policy-sha256", required=True,
                         help="reviewed policy digest; the reporter never refits or edits it")
-    result.add_argument("--validator-source", default=DEFAULT_VALIDATOR_SOURCE,
-                        help="local Git revision:path or local mesh-mixed-load.py source")
     result.add_argument("--report-json", type=Path, required=True,
                         help="new sanitized report JSON path")
     result.add_argument("--sanitized-evidence", type=Path, required=True,
@@ -828,7 +804,7 @@ def main(argv: list[str] | None = None) -> int:
             raise ReportError("report and sanitized evidence outputs must differ")
         calibration = load_campaign(args.calibration, "calibration")
         holdout = load_campaign(args.holdout, "holdout")
-        validator, validator_source, validator_digest = load_validator(args.validator_source)
+        validator, validator_source, validator_digest = load_validator()
         report, evidence, protected_paths = prepare_report(
             calibration,
             holdout,
