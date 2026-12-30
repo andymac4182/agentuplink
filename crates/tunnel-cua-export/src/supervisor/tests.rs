@@ -197,6 +197,112 @@ async fn a_backend_that_publishes_nothing_times_out_rather_than_waiting_forever(
     assert!(supervisor.endpoint().is_none());
 }
 
+fn assert_startup_sentinels(counters: &ChildCounters, starts: u64) {
+    // The package can be tested on its own, before Cargo builds the workspace binary.
+    let expected = match tunnel_deadman::availability() {
+        tunnel_deadman::Availability::SentinelMissing => 0,
+        _ => starts,
+    };
+    assert_eq!(counters.deadman_armed.load(Ordering::Relaxed), expected);
+    assert_eq!(
+        counters.deadman_stood_down.load(Ordering::Relaxed),
+        expected
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reaped_startup_child_returns_promptly_and_allows_a_later_start() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let address_file = workspace.path().join("address");
+    let fail_once = workspace.path().join("fail-once");
+    std::fs::write(&fail_once, "").expect("first launch exits");
+    let process = BackendProcess::new(
+        PathBuf::from("/bin/sh"),
+        vec![
+            "-c".to_owned(),
+            concat!(
+                "if [ -e \"$1\" ]; then /bin/rm -f \"$1\"; exit 23; fi; ",
+                "printf '127.0.0.1:9' > \"$2.tmp\"; ",
+                "/bin/mv \"$2.tmp\" \"$2\"; exec /bin/sleep 180"
+            )
+            .to_owned(),
+            "startup-regression".to_owned(),
+            fail_once.display().to_string(),
+            address_file.display().to_string(),
+        ],
+        workspace.path().to_path_buf(),
+        address_file,
+    )
+    .expect("valid")
+    .with_startup(Duration::from_secs(90))
+    .expect("in range");
+    let mut supervisor = Supervisor::new(process);
+
+    let error = tokio::time::timeout(Duration::from_secs(5), supervisor.start())
+        .await
+        .expect("a reaped startup child must not consume the 90-second wait");
+    assert_eq!(error, Err(StartError::NoAddress));
+    assert_eq!(supervisor.health(), Health::Exited);
+    assert!(supervisor.endpoint().is_none());
+    assert!(supervisor.pid().is_none());
+    assert_eq!(supervisor.generation().value(), 1);
+
+    let counters = Arc::clone(supervisor.counters());
+    assert_eq!(counters.spawned.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        counters.exited.load(Ordering::Relaxed),
+        1,
+        "child was reaped"
+    );
+    assert_eq!(counters.running.load(Ordering::Relaxed), 0);
+    assert_startup_sentinels(&counters, 1);
+
+    let endpoint = tokio::time::timeout(Duration::from_secs(5), supervisor.start())
+        .await
+        .expect("the supervisor can start again")
+        .expect("the next backend publishes a loopback address");
+    assert_eq!(endpoint.address().to_string(), "127.0.0.1:9");
+    assert_eq!(supervisor.health(), Health::Started);
+    assert_eq!(supervisor.generation().value(), 2);
+    supervisor.stop(&Registries::default()).await;
+
+    assert_eq!(counters.exited.load(Ordering::Relaxed), 2);
+    assert_eq!(counters.running.load(Ordering::Relaxed), 0);
+    assert_startup_sentinels(&counters, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reaped_childs_non_loopback_publication_keeps_the_endpoint_error() {
+    let workspace = tempfile::tempdir().expect("workspace");
+    let address_file = workspace.path().join("address");
+    let process = BackendProcess::new(
+        PathBuf::from("/bin/sh"),
+        vec![
+            "-c".to_owned(),
+            "printf '10.0.0.1:9' > \"$1\"".to_owned(),
+            "endpoint-error-regression".to_owned(),
+            address_file.display().to_string(),
+        ],
+        workspace.path().to_path_buf(),
+        address_file,
+    )
+    .expect("valid")
+    .with_startup(Duration::from_secs(90))
+    .expect("in range");
+    let mut supervisor = Supervisor::new(process);
+
+    let error = tokio::time::timeout(Duration::from_secs(5), supervisor.start())
+        .await
+        .expect("the reaped child must not consume the 90-second wait")
+        .expect_err("non-loopback publication is refused");
+    assert!(matches!(error, StartError::Endpoint(_)));
+    assert!(supervisor.endpoint().is_none());
+    let counters = supervisor.counters();
+    assert_eq!(counters.exited.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.running.load(Ordering::Relaxed), 0);
+    assert_startup_sentinels(counters, 1);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_address_from_the_previous_generation_is_never_read_as_the_new_one() {
     // **The bug this guards.** Without the removal before the spawn, a

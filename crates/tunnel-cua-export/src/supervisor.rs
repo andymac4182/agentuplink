@@ -316,7 +316,23 @@ impl Supervisor {
         let child = spawn(&self.process, &self.counters).map_err(|SpawnError| StartError::Spawn)?;
         self.generation = self.generation.next();
 
-        let endpoint = match read_endpoint(&self.process.address_file, self.process.startup).await {
+        let endpoint = tokio::select! {
+            // Prefer the reaped-child path if both branches became ready
+            // together. An address from a process that is already gone is
+            // not a usable startup result.
+            biased;
+            () = child.wait_exited() => {
+                // Preserve the endpoint-policy error if the child published
+                // an invalid address just before it exited. A valid address
+                // from a process that is already gone still cannot start.
+                return match read_published_endpoint(&self.process.address_file).await {
+                    Some(Err(error)) => Err(StartError::Endpoint(error)),
+                    _ => Err(StartError::NoAddress),
+                };
+            },
+            result = read_endpoint(&self.process.address_file, self.process.startup) => result,
+        };
+        let endpoint = match endpoint {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 // Kill it rather than leave it listening somewhere this
@@ -403,23 +419,22 @@ async fn read_endpoint(
 ) -> Result<BackendEndpoint, StartError> {
     let deadline = tokio::time::Instant::now() + startup;
     while tokio::time::Instant::now() < deadline {
-        let text = tokio::fs::read_to_string(address_file)
-            .await
-            .unwrap_or_default();
-        let trimmed = text.trim();
-        if !trimmed.is_empty() {
-            let Ok(address) = trimmed.parse::<std::net::SocketAddr>() else {
-                // A half-written file reads as unparseable; keep waiting
-                // rather than failing, because the publisher renames into
-                // place and the next read will see the whole thing.
-                tokio::time::sleep(ADDRESS_POLL).await;
-                continue;
-            };
-            return BackendEndpoint::new(address).map_err(StartError::Endpoint);
+        if let Some(endpoint) = read_published_endpoint(address_file).await {
+            return endpoint.map_err(StartError::Endpoint);
         }
         tokio::time::sleep(ADDRESS_POLL).await;
     }
     Err(StartError::NoAddress)
+}
+
+/// Read one complete address publication, if present, and apply the loopback
+/// policy. An unparseable or partial file is not a publication yet.
+async fn read_published_endpoint(
+    address_file: &std::path::Path,
+) -> Option<Result<BackendEndpoint, EndpointError>> {
+    let text = tokio::fs::read_to_string(address_file).await.ok()?;
+    let address = text.trim().parse::<std::net::SocketAddr>().ok()?;
+    Some(BackendEndpoint::new(address))
 }
 
 #[cfg(test)]
