@@ -466,7 +466,7 @@ struct CatalogFacts {
     indexes: HashMap<String, HashSet<String>>,
     fingerprint_indexes: HashMap<String, String>,
     epochs: HashMap<(String, String), u64>,
-    ticket_indexes: HashMap<String, HashSet<String>>,
+    ticket_indexes: HashMap<String, HashMap<String, i64>>,
 }
 
 #[cfg(test)]
@@ -474,7 +474,13 @@ fn validate_observed_catalog(
     namespace_prefix: &str,
     keys: &[ObservedRedisKey],
 ) -> Result<ValidatedCatalogSnapshot, SnapshotSchemaError> {
-    validate_observed_catalog_with_limits(namespace_prefix, keys, &DEFAULT_SNAPSHOT_LIMITS, false)
+    validate_observed_catalog_with_limits(
+        namespace_prefix,
+        keys,
+        &DEFAULT_SNAPSHOT_LIMITS,
+        false,
+        0,
+    )
 }
 
 /// Validate one complete observed namespace and return its canonical durable
@@ -489,6 +495,7 @@ pub(super) fn validate_observed_catalog_with_limits(
     keys: &[ObservedRedisKey],
     limits: &SnapshotLimits,
     allow_unpublished_group_index: bool,
+    ticket_cutoff_ms: i64,
 ) -> Result<ValidatedCatalogSnapshot, SnapshotSchemaError> {
     validate_prefix(namespace_prefix)?;
     if keys.len() > limits.max_keys {
@@ -593,12 +600,9 @@ pub(super) fn validate_observed_catalog_with_limits(
             | ParsedClass::EphemeralZset(EphemeralZsetClass::DeviceChanges) => {}
             ParsedClass::EphemeralZset(EphemeralZsetClass::Tickets { .. }) => {
                 let members = zset_value(parsed_key.observed)?;
-                let mut set = HashSet::with_capacity(members.len());
+                let mut set = HashMap::with_capacity(members.len());
                 for (member, score) in members {
-                    if !is_lower_hex(member, 64) || parse_i64(score)? < 0 {
-                        return Err(SnapshotSchemaError::InvalidValue);
-                    }
-                    if !set.insert(member.clone()) {
+                    if set.insert(member.clone(), parse_i64(score)?).is_some() {
                         return Err(SnapshotSchemaError::FieldShape);
                     }
                 }
@@ -638,7 +642,7 @@ pub(super) fn validate_observed_catalog_with_limits(
         exit_node_group_index_generation.as_deref(),
         allow_unpublished_group_index,
     )?;
-    validate_ephemeral_relationships(namespace_prefix, &parsed, &facts)?;
+    validate_ephemeral_relationships(namespace_prefix, &parsed, &mut facts, ticket_cutoff_ms)?;
 
     for (tenant, device) in &facts.devices {
         if !facts.epochs.contains_key(&(tenant.clone(), device.clone())) {
@@ -1189,7 +1193,7 @@ fn validate_class_value(
         }
         ParsedClass::EphemeralZset(EphemeralZsetClass::Tickets { .. }) => {
             for (member, score) in zset_value(observed)? {
-                if !is_lower_hex(member, 64) || parse_i64(score)? < 0 {
+                if !is_lower_hex(member, 64) || parse_i64(score)? <= 0 {
                     return Err(SnapshotSchemaError::InvalidValue);
                 }
             }
@@ -1863,7 +1867,8 @@ fn validate_exit_node_group_index(
 fn validate_ephemeral_relationships(
     prefix: &str,
     parsed: &[ParsedObserved<'_>],
-    facts: &CatalogFacts,
+    facts: &mut CatalogFacts,
+    ticket_cutoff_ms: i64,
 ) -> Result<(), SnapshotSchemaError> {
     for parsed_key in parsed {
         match &parsed_key.class {
@@ -1878,7 +1883,6 @@ fn validate_ephemeral_relationships(
         }
     }
 
-    let mut ticket_keys = HashSet::new();
     for parsed_key in parsed {
         if let ParsedClass::EphemeralHash(EphemeralHashClass::Ticket {
             incarnation,
@@ -1888,35 +1892,34 @@ fn validate_ephemeral_relationships(
         }) = &parsed_key.class
         {
             let index_key = format!("{prefix}coord:tickets:{incarnation}:{tenant}:{device}");
-            let members = facts
+            let indexed_expiry = facts
                 .ticket_indexes
-                .get(&index_key)
-                .ok_or(SnapshotSchemaError::Orphan)?;
-            if !members.contains(digest) {
-                return Err(SnapshotSchemaError::Orphan);
-            }
-            ticket_keys.insert(parsed_key.observed.key.clone());
-        }
-    }
-    for parsed_key in parsed {
-        if let ParsedClass::EphemeralZset(EphemeralZsetClass::Tickets {
-            incarnation,
-            tenant,
-            device,
-        }) = &parsed_key.class
-        {
-            let members = facts
-                .ticket_indexes
-                .get(&parsed_key.observed.key)
-                .ok_or(SnapshotSchemaError::Orphan)?;
-            for digest in members {
-                let ticket_key =
-                    format!("{prefix}coord:ticket:{incarnation}:{tenant}:{device}:{digest}");
-                if !ticket_keys.contains(&ticket_key) {
-                    return Err(SnapshotSchemaError::Orphan);
+                .get_mut(&index_key)
+                .and_then(|members| members.remove(digest));
+            let fields = hash_value(parsed_key.observed)?;
+            // Consumption atomically removes the member but deliberately
+            // retains a spent hash until expiry to distinguish a replay.
+            if field(fields, "spent")? == "1" {
+                if indexed_expiry.is_some() {
+                    return Err(SnapshotSchemaError::InvalidRelationship);
+                }
+            } else {
+                let expiry_ms = parse_i64(field(fields, "expires_at_us")?)? / 1_000;
+                if indexed_expiry.ok_or(SnapshotSchemaError::Orphan)? != expiry_ms {
+                    return Err(SnapshotSchemaError::InvalidRelationship);
                 }
             }
         }
+    }
+    // Within one device index, expired members are pruned lazily on issue.
+    // A missing hash whose deadline is still ahead is always an orphan.
+    if facts
+        .ticket_indexes
+        .values()
+        .flat_map(|members| members.values())
+        .any(|deadline| *deadline > ticket_cutoff_ms)
+    {
+        return Err(SnapshotSchemaError::Orphan);
     }
     Ok(())
 }
@@ -2246,7 +2249,7 @@ mod tests {
     fn validate_unpublished_group_index(
         keys: &[ObservedRedisKey],
     ) -> Result<ValidatedCatalogSnapshot, SnapshotSchemaError> {
-        validate_observed_catalog_with_limits(PREFIX, keys, &DEFAULT_SNAPSHOT_LIMITS, true)
+        validate_observed_catalog_with_limits(PREFIX, keys, &DEFAULT_SNAPSHOT_LIMITS, true, 0)
     }
 
     fn hash(key: &str, fields: &[(&str, &str)]) -> ObservedRedisKey {
@@ -2463,6 +2466,87 @@ mod tests {
     /// M6-C40: a node boot fence is a recognized ephemeral key with the
     /// beacon's rules: a TTL, a bounded boot identifier, and no part in the
     /// durable catalog a recovery approval binds.
+    #[test]
+    fn recovery_distinguishes_live_tickets_replay_records_and_expired_index_members() {
+        let baseline = validate_observed_catalog(PREFIX, &base_catalog()).expect("baseline");
+        let digest = "a".repeat(64);
+        let scope = format!("incarnation-1:{TENANT_A}:{DEVICE}");
+        let observe = |spent: Option<&str>, indexed: Option<&str>| {
+            let mut keys = base_catalog();
+            if let Some(spent) = spent {
+                let mut ticket = hash(
+                    &format!("coord:ticket:{scope}:{digest}"),
+                    &[
+                        ("tenant_id", TENANT_A),
+                        ("device_id", DEVICE),
+                        ("spki_fingerprint", &"b".repeat(64)),
+                        ("deployment_incarnation", "incarnation-1"),
+                        ("node_id", "node-a"),
+                        ("boot_id", "boot-a"),
+                        ("session_id", "session-a"),
+                        ("owner_epoch", "1"),
+                        ("generation", "1"),
+                        ("connection_id", "connection-a"),
+                        ("purpose", "initial"),
+                        ("binding_digest", "binding-a"),
+                        ("expires_at_us", "3000999"),
+                        ("spent", spent),
+                    ],
+                );
+                ticket.ttl_ms = 1_000;
+                keys.push(ticket);
+            }
+            if let Some(score) = indexed {
+                keys.push(ObservedRedisKey {
+                    key: format!("{PREFIX}coord:tickets:{scope}"),
+                    redis_type: ObservedRedisType::Zset,
+                    ttl_ms: 1_000,
+                    value: ObservedRedisValue::Zset(vec![(digest.clone(), score.into())]),
+                });
+            }
+            validate_observed_catalog_with_limits(
+                PREFIX,
+                &keys,
+                &DEFAULT_SNAPSHOT_LIMITS,
+                false,
+                2_000,
+            )
+        };
+        for snapshot in [
+            observe(Some("0"), Some("3000")),
+            observe(Some("1"), None),
+            observe(None, Some("2000")),
+        ] {
+            assert_eq!(
+                snapshot.expect("valid ephemeral state").canonical_bytes(),
+                baseline.canonical_bytes()
+            );
+        }
+        assert_eq!(observe(Some("0"), None), Err(SnapshotSchemaError::Orphan));
+        assert_eq!(
+            observe(None, Some("2001")),
+            Err(SnapshotSchemaError::Orphan)
+        );
+        for score in ["3000", "2000"] {
+            assert_eq!(
+                observe(Some("1"), Some(score)),
+                Err(SnapshotSchemaError::InvalidRelationship)
+            );
+        }
+        assert_eq!(
+            observe(Some("0"), Some("3001")),
+            Err(SnapshotSchemaError::InvalidRelationship)
+        );
+        assert_eq!(
+            observe(Some("2"), None),
+            Err(SnapshotSchemaError::InvalidValue)
+        );
+        assert_eq!(
+            observe(None, Some("0")),
+            Err(SnapshotSchemaError::InvalidValue)
+        );
+    }
+
     #[test]
     fn node_fence_is_ephemeral_ttl_bound_and_outside_the_durable_snapshot() {
         let baseline = validate_observed_catalog(PREFIX, &base_catalog()).expect("baseline");

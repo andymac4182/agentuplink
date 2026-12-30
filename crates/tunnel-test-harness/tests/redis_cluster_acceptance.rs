@@ -125,6 +125,23 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
         .await
         .expect("west catalog authority is live");
 
+    // The standalone managed transport does not select cluster nodes.
+    // Cluster lanes start on their verified partition and must never record
+    // that choice as a failure of the managed transport.
+    for catalog in [&east, &west] {
+        let diagnostics = catalog.transport_diagnostics();
+        assert_eq!(diagnostics.returned_to_redis_rs, 0);
+        for lane in diagnostics
+            .maintenance
+            .iter()
+            .chain(&diagnostics.authorization)
+        {
+            assert_eq!(lane.carrier, tunnel_catalog::RedisLaneCarrier::RedisRs);
+            assert!(lane.connected && !lane.reconnecting);
+            assert!(lane.connection.is_none());
+        }
+    }
+
     // A separate operator ACL must still bind to the independently approved
     // authority before publishing into the selected partition.
     let directory = RedisClusterConfig {

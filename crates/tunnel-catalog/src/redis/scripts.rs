@@ -951,7 +951,10 @@ redis.call('HSET', KEYS[2],
   'expires_at_us', ARGV[14], 'spent', '0')
 redis.call('PEXPIREAT', KEYS[2], math.floor(expiry / 1000))
 redis.call('ZADD', KEYS[3], math.floor(expiry / 1000), ARGV[15])
-redis.call('PEXPIREAT', KEYS[3], math.floor(expiry / 1000))
+-- Requests need not arrive in deadline order. Every live ticket must
+-- remain indexed until its own hash expires, including earlier issues.
+local last = redis.call('ZRANGE', KEYS[3], -1, -1, 'WITHSCORES')
+redis.call('PEXPIREAT', KEYS[3], last[2])
 return {'ok'}
 "#;
 

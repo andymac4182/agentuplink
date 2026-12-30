@@ -149,6 +149,16 @@ pub(super) async fn collect_full_observation(
     watch_keys(connection, &roots).await?;
 
     let keys = scan_namespace(connection, &catalog.prefix, limits).await?;
+    // Redis expires each ticket hash separately. A digest can outlive its
+    // hash until the next issue prunes the device's sorted set. Use this
+    // primary's clock, on the watched connection, before reading the keys.
+    let ticket_prefix = format!("{}coord:tickets:", catalog.prefix);
+    let ticket_cutoff_ms = if keys.iter().any(|key| key.starts_with(&ticket_prefix)) {
+        let clock: Vec<String> = query_command(connection, redis::cmd("TIME")).await?;
+        super::leases::parse_authority_time(&clock)?.timestamp_millis()
+    } else {
+        0
+    };
     if !catalog.fleet_recovery && !keys.is_empty() {
         watch_keys(connection, &keys).await?;
     }
@@ -188,6 +198,7 @@ pub(super) async fn collect_full_observation(
         &observed,
         &limits,
         catalog.recovery_allows_unpublished_group_index(),
+        ticket_cutoff_ms,
     )
     .map_err(|error| CatalogError::Serialization(error.to_string()))?;
     let snapshot_generation = snapshot
