@@ -153,7 +153,7 @@ theorem capacity_admission_is_refused :
 theorem admitted_increment_stays_below_high_bit (active : Nat)
     (valid : active ≤ activeMask) (notFull : active ≠ activeMask) :
     admission ⟨false, active, valid⟩ = some (active + 1) ∧ active + 1 ≤ activeMask := by
-  have belowCapacity : active < activeMask := lt_of_le_of_ne valid notFull
+  have belowCapacity : active < activeMask := Nat.lt_of_le_of_ne valid notFull
   constructor
   · simp [admission, notFull]
   · simpa using Nat.succ_le_of_lt belowCapacity
