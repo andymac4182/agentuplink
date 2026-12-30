@@ -59,6 +59,14 @@ the candidate-release performance check refused the result.
   binaries. Each scenario records three allocation trials and five
   instruction-count trials. The local verdict is specific to these inputs.
 
+## Redis follow-up
+
+In [four balanced pairs](order-control/README.md), all 2,258,178 operations
+verified. The faster revision at p99 changed with run order for six of
+eight cases. The candidate still had a higher median paired p99 and lower
+median paired throughput in seven cases. Background compilation continued.
+These diagnostic observations leave the original decision unchanged.
+
 ## Relay windows
 
 Each pair shows baseline / candidate. Latency and useful throughput
