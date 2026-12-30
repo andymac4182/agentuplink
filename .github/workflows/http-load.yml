@@ -17,6 +17,7 @@ on:
           - peer-fleet
           - peer-revisions
           - relay-fleet
+          - wake-fleet
           - caller
           - http-windows
           - concurrency
@@ -156,7 +157,7 @@ jobs:
           python3 -IB scripts/peer-connection-cost.py --capacity peer "$binary" \
             | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
       - name: Verify one relay with 20,000 authenticated exits
-        if: inputs.suite == 'relay-fleet'
+        if: inputs.suite == 'relay-fleet' || inputs.suite == 'wake-fleet'
         shell: bash
         env:
           TOKIO_WORKER_THREADS: '1'
@@ -166,9 +167,28 @@ jobs:
           ulimit -Sn "$(ulimit -Hn)"
           mkdir -p "$RUNNER_TEMP/http-load"
           # Keep loopback-only client features out of the shipping relay.
-          cargo build --release --locked -p tunnel-relay --bin tunnel-relay
+          if [[ "$SUITE" == wake-fleet ]]; then
+            cargo build --release --locked -p tunnel-relay --bin tunnel-relay --features alloc-jemalloc
+          else
+            cargo build --release --locked -p tunnel-relay --bin tunnel-relay
+          fi
           cargo test --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
           cargo build --release --locked -p tunnel-test-harness --features fleet --example relay_fleet
+          if [[ "$SUITE" == wake-fleet ]]; then
+            python3 -IB scripts/relay-fleet.py --relay target/release/tunnel-relay \
+              --program target/release/examples/relay_fleet --private --loopback-ports \
+              --relay-workers 3 --exit-workers 1 --ws 20000 --per-process 2500 --rate 160 \
+              --idle 30 --prime-rps 800 --calls 1250x256/256 --callers 384 \
+              --call-seconds 70 --trim-seconds 5 --target-rps 1000 --park-cycles 3 \
+              --park-seconds 90 --park-check-after 150 --parked-limit-mib 900 \
+              --settings 'max_devices = 21000
+          max_devices_per_user = 64
+          max_pending_operations = 4096
+          listener_max_connections = 1024
+          http_wide_credit_mib = 2048
+          device_quiet_tls = true' --out "$RUNNER_TEMP/http-load/relay-fleet.jsonl"
+            exit 0
+          fi
           settings='max_devices = 21000
           max_devices_per_user = 64
           max_pending_operations = 4096
@@ -183,7 +203,7 @@ jobs:
             --call-seconds 70 --trim-seconds 5 --target-rps 10000 --settings "$settings" \
             --out "$RUNNER_TEMP/http-load/relay-fleet.jsonl"
       - name: Build the locked release binaries
-        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'peer-revisions' && inputs.suite != 'relay-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
+        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'peer-revisions' && inputs.suite != 'relay-fleet' && inputs.suite != 'wake-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -242,7 +262,7 @@ jobs:
           cp "$RUNNER_TEMP/round-trips.md" "$reports/comparison.md"
           cat "$reports/comparison.md" >> "$GITHUB_STEP_SUMMARY"
       - name: Measure validated requests and reconcile origin receipts
-        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'peer-revisions' && inputs.suite != 'relay-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' && inputs.suite != 'http-windows' && inputs.suite != 'concurrency' && inputs.suite != 'transports' }}
+        if: ${{ inputs.suite != 'peer-fleet' && inputs.suite != 'peer-revisions' && inputs.suite != 'relay-fleet' && inputs.suite != 'wake-fleet' && inputs.suite != 'sockets' && inputs.suite != 'replay' && inputs.suite != 'caller' && inputs.suite != 'http-windows' && inputs.suite != 'concurrency' && inputs.suite != 'transports' }}
         shell: bash
         run: |
           set -euo pipefail
