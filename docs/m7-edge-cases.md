@@ -1050,10 +1050,11 @@ re-verification event times must match the row's `Completed at` timestamp.
 
 - 2026-12-30T18:28:15+10:00 — EC-052 adjacent scope, [M7-C276](tasks.md). A rejected handshake waiting to be collected at planned shutdown could fail the listener before any stream was admitted. The [TCP regression](../crates/tunnel-transport/src/peer/tests.rs) reproduced the race and now checks the rejected probe separately from an established connection timeout. This adds coverage before admission and leaves the previously verified GOAWAY row and its completion time unchanged. The combined rerun remains open.
 - 2026-12-30T18:54:37+10:00 — EC-052 adjacent check, [M7-C276](tasks.md). With the Rust sources at `eb7edbdec`, all 51 carrier cases and eight additional rolling changes passed after the handshake fix. The [drain proofs](../formal/workspace/tunnel-transport/README.md#planned-listener-and-connection-drain) check transition order and diagnostic fields. Combined M7 acceptance remains open.
-
 - 2026-12-30T18:39:11+10:00 — On `7ef93c60c` the live three-relay [M7-C10](tasks.md) and expiry gates exercised verified caller admission, owner change before HTTP 101 and expiry during rotation. The two-hop [deployment checks](tasks.md#deployment-identity-extensions) passed with a fresh broker credential, viewer mTLS and matching protocol proof on replacement. EC-008 remains open for the integrated credential exclusion and full M7 checks.
 
 - 2026-12-30T19:15:05+10:00 — At `7ef93c60c` [CAT-409](tasks.md#redis-cluster-catalog-partitions) passed both stock profiles and real slot transfer, failover and recovery on a six-node loopback TLS Redis 8.10.3 cluster. The independent Valkey and full M7 runs remain open.
+
+- 2026-12-30T19:19:45+10:00 — EC-052 adjacent check, [M7-C276](tasks.md). The listener and connection transition extraction at `34913b967` passed all 51 carrier, 54 other peer and two opt-in impairment cases. Full M7 and workspace runs remain pending.
 
 - 2026-12-30T19:24:46+10:00 — Reopened EC-064 for [M7-I11](m7-task-tests.md#m7-i11). The 2026-09-10T10:50:38+10:00 completion covered the one-connection H3 analogue, including colliding IDs and same-SPKI binding changes. At `7ef93c60c` both shared-pool cases failed before customer admission because the synthetic issuers differed. Preserve the owner comparison and repeat the suite with v2 context.
 

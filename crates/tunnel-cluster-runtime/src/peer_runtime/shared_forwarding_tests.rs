@@ -12,7 +12,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     net::SocketAddr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -22,7 +25,11 @@ use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa,
     KeyPair, KeyUsagePurpose, SanType,
 };
-use tokio::{sync::mpsc, task::JoinHandle, time::timeout};
+use tokio::{
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+    time::timeout,
+};
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{Catalog, MemoryCatalog, OwnerClaim, OwnerToken};
 use tunnel_cluster::{
@@ -37,14 +44,16 @@ use tunnel_cluster::{
     peer_frame::PeerRecordKind,
 };
 use tunnel_transport::{
-    ApprovedPeerPins, PeerClient, PeerServer, PeerTransportError, PeerTransportLimits,
+    ApprovedPeerPins, PeerClient, PeerDestination, PeerServer, PeerTransportError,
+    PeerTransportLimits, RotatingPeerIdentity, StagedPeerIdentity,
     load_peer_client_config_from_pem, load_peer_server_config_from_pem, spki_sha256_from_der,
 };
 
 use crate::{
+    PeerListenerState, PeerProbeState, PeerReadiness, PeerRouteTarget,
     peer_runtime::{
-        ForwardHints, InboundPeerRequest, PeerBindingFuture, PeerBindingProvider,
-        PeerOpenDiagnostic, PeerRuntime, PeerRuntimeError,
+        ForwardHints, InboundPeerRequest, PeerAdmissionCancellationFuture, PeerBindingFuture,
+        PeerBindingProvider, PeerOpenDiagnostic, PeerRuntime, PeerRuntimeError,
     },
     routing::{OwnerRoute, OwnerRouter, RelayIdentity},
 };
@@ -120,8 +129,15 @@ impl FixturePki {
     }
 }
 
-#[derive(Clone)]
+#[derive(Default)]
+struct HoldAdmission {
+    armed: AtomicBool,
+    checked: Notify,
+    resume: Notify,
+}
+
 struct StaticBindings {
+    hold: HoldAdmission,
     bindings: Arc<HashMap<(String, String), VerifiedPeerBinding>>,
 }
 
@@ -138,11 +154,28 @@ impl StaticBindings {
             .collect();
         Self {
             bindings: Arc::new(values),
+            hold: HoldAdmission::default(),
         }
     }
 }
 
 impl PeerBindingProvider for StaticBindings {
+    fn admission_cancellation<'a>(
+        &'a self,
+        node_id: &'a str,
+        _boot: &'a str,
+        _pin: &'a str,
+        _now: chrono::DateTime<Utc>,
+    ) -> PeerAdmissionCancellationFuture<'a> {
+        Box::pin(async move {
+            if node_id == OWNER_NODE && self.hold.armed.swap(false, Ordering::Relaxed) {
+                self.hold.checked.notify_one();
+                self.hold.resume.notified().await;
+            }
+            Ok(None)
+        })
+    }
+
     fn binding<'a>(
         &'a self,
         node_id: &'a str,
@@ -252,13 +285,24 @@ struct SeenForward {
 
 #[tokio::test]
 async fn forwarded_http_round_trip_crosses_peer_runtime_and_transport_facades() {
+    round_trip(false).await;
+}
+
+#[tokio::test]
+async fn local_link_retirement_before_dispatch_preserves_the_proven_route() {
+    timeout(Duration::from_secs(12), round_trip(true))
+        .await
+        .expect("replacement deadline");
+}
+
+async fn round_trip(replace: bool) {
     let pki = FixturePki::new();
     let source_leaf = pki.issue_peer(SOURCE_NODE);
     let owner_leaf = pki.issue_peer(OWNER_NODE);
     let source_chain = pki.chain(&source_leaf);
     let owner_chain = pki.chain(&owner_leaf);
     let limits = PeerTransportLimits {
-        max_streams_per_connection: 4,
+        max_streams_per_connection: if replace { 1 } else { 4 },
         stream_timeout: Duration::from_secs(2),
         idle_timeout: Duration::from_secs(2),
         drain_timeout: Duration::from_secs(1),
@@ -280,12 +324,25 @@ async fn forwarded_http_round_trip_crosses_peer_runtime_and_transport_facades() 
 
     let mut source_endpoint =
         quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("fixture source endpoint");
-    let mut source_config = load_peer_client_config_from_pem(
-        source_chain.as_bytes(),
-        source_leaf.private_key_pem.as_bytes(),
-        pki.ca_pem.as_bytes(),
-    )
-    .expect("fixture source mTLS config");
+    let stage = || {
+        StagedPeerIdentity::from_pem(
+            source_chain.as_bytes(),
+            source_leaf.private_key_pem.as_bytes(),
+            pki.ca_pem.as_bytes(),
+        )
+        .unwrap()
+    };
+    let identity = RotatingPeerIdentity::new(stage());
+    let mut source_config = if replace {
+        identity.quinn_client_config(pki.ca_pem.as_bytes()).unwrap()
+    } else {
+        load_peer_client_config_from_pem(
+            source_chain.as_bytes(),
+            source_leaf.private_key_pem.as_bytes(),
+            pki.ca_pem.as_bytes(),
+        )
+        .expect("fixture source mTLS config")
+    };
     limits
         .apply_to_client_config(&mut source_config)
         .expect("fixture source limits");
@@ -316,6 +373,11 @@ async fn forwarded_http_round_trip_crosses_peer_runtime_and_transport_facades() 
         limits.clone(),
     )
     .expect("fixture source peer client");
+    let source_client = if replace {
+        source_client.with_local_identity(identity.clone())
+    } else {
+        source_client
+    };
     let owner_client = PeerClient::new(
         owner_endpoint,
         ApprovedPeerPins::new(
@@ -332,13 +394,37 @@ async fn forwarded_http_round_trip_crosses_peer_runtime_and_transport_facades() 
         SOURCE_NODE,
         SOURCE_BOOT,
     ));
+    let readiness = Arc::new(PeerReadiness::new(1).unwrap());
+    let target = PeerRouteTarget::from_verified_binding(&owner_binding);
+    let source_runtime = if replace {
+        readiness.set_listener_state(PeerListenerState::Bound);
+        readiness.set_available_capacity(1).await;
+        Arc::new(source_runtime.watching(readiness.clone()))
+    } else {
+        source_runtime
+    };
     let owner_runtime = Arc::new(PeerRuntime::new(
         owner_client,
         owner_router(OWNER_NODE, OWNER_BOOT),
-        bindings,
+        bindings.clone(),
         OWNER_NODE,
         OWNER_BOOT,
     ));
+    let owner_runtime = if replace {
+        // The probe handler admits only identities on a signed route.
+        let peer = PeerRouteTarget::from_verified_binding(&source_binding);
+        let table = Arc::new(PeerReadiness::new(1).unwrap());
+        table.set_listener_state(PeerListenerState::Bound);
+        table.set_available_capacity(1).await;
+        table.replace_required_routes([peer.clone()]).await.unwrap();
+        table
+            .record_probe(&peer, PeerProbeState::Reachable)
+            .await
+            .unwrap();
+        Arc::new(owner_runtime.watching(table))
+    } else {
+        owner_runtime
+    };
 
     let owner_token = OwnerToken {
         deployment_incarnation: INCARNATION.to_owned(),
@@ -372,7 +458,10 @@ async fn forwarded_http_round_trip_crosses_peer_runtime_and_transport_facades() 
     );
     let payload = b"synthetic forwarded body";
     let (seen_tx, mut seen_rx) = mpsc::channel::<SeenForward>(1);
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let handler_calls = forwarded.clone();
     let owner_handler = owner_runtime.server_handler(move |request: InboundPeerRequest| {
+        handler_calls.fetch_add(1, Ordering::SeqCst);
         let seen_tx = seen_tx.clone();
         async move {
             let envelope = request.envelope().clone();
@@ -414,6 +503,81 @@ async fn forwarded_http_round_trip_crosses_peer_runtime_and_transport_facades() 
     let server_task: JoinHandle<Result<(), PeerTransportError>> =
         tokio::spawn(server.serve(server_cancel.clone()));
 
+    if replace {
+        // Prove the first link and pause one open on its final local
+        // membership check, after checkout and before any dispatch.
+        source_runtime
+            .refresh_required_routes(vec![target.clone()])
+            .await
+            .unwrap();
+        assert!(source_runtime.is_ready());
+        bindings.hold.armed.store(true, Ordering::Relaxed);
+        let first = source_runtime.open(&route, envelope.clone());
+        tokio::pin!(first);
+        tokio::select! {
+            _ = &mut first => panic!("open bypassed admission"),
+            () = bindings.hold.checked.notified() => {}
+        }
+        // Hold the only local stream permit. Poll a health check through
+        // checkout on the single-threaded runtime, then use a second pool
+        // query as a barrier before polling it into the permit wait.
+        let destination =
+            PeerDestination::new(owner_address, target.server_name()).with_peer_id(OWNER_NODE);
+        let old = source_runtime
+            .client
+            .connect(destination.clone())
+            .await
+            .unwrap();
+        let held = old
+            .open(
+                http::Request::get(format!(
+                    "https://{}{}",
+                    target.server_name(),
+                    super::types::HEALTH_PATH
+                ))
+                .body(())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let probe = source_runtime.probe_route_with_deadline(&target, Duration::from_secs(2));
+        tokio::pin!(probe);
+        assert!(futures_util::poll!(&mut probe).is_pending());
+        let stats = source_runtime
+            .client
+            .pool_stats_for(&destination)
+            .await
+            .unwrap();
+        assert_eq!(stats.available_stream_permits, 0);
+        assert!(futures_util::poll!(&mut probe).is_pending());
+        // Republish the same valid credential at a new generation. This
+        // forces pool retirement without changing the approved pins.
+        identity.install(stage()).unwrap();
+        source_runtime
+            .refresh_required_routes(vec![target.clone()])
+            .await
+            .unwrap();
+        assert!(source_runtime.is_ready());
+        let successor = source_runtime.client.connect(destination).await.unwrap();
+        assert_ne!(old.incarnation(), successor.incarnation());
+        assert_eq!(
+            probe
+                .await
+                .expect("undispatched probe must check the new link"),
+            successor.peer_identity().spki_sha256().to_hex()
+        );
+        drop(held);
+        bindings.hold.resume.notify_one();
+        assert!(matches!(
+            first.await,
+            Err(PeerRuntimeError::Transport(PeerTransportError::GoAway))
+        ));
+        assert_eq!(forwarded.load(Ordering::SeqCst), 0);
+        assert!(
+            source_runtime.is_ready(),
+            "local refusal withdrew the healthy successor"
+        );
+    }
     // The owner request receive and caller response receive below both enter
     // mesh_transport::h3_body through the production peer stream facade.
     let exchange = source_runtime
@@ -452,6 +616,7 @@ async fn forwarded_http_round_trip_crosses_peer_runtime_and_transport_facades() 
     assert_eq!(seen.envelope, envelope);
     assert_eq!(seen.path, "/internal/v1/health");
     assert_eq!(seen.body, payload);
+    assert_eq!(forwarded.load(Ordering::SeqCst), 1);
 
     server_cancel.cancel();
     let server_result = timeout(Duration::from_secs(3), server_task)

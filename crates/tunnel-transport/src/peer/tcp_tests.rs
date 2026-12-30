@@ -203,48 +203,69 @@ async fn queued_h2_appears_before_or_after_a_pending_goaway() {
 
 #[tokio::test]
 async fn preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway() {
-    use super::super::{ClientConnection, PeerLink, RequestSender};
+    use super::super::{PeerAdmission, PeerPolicyId, choice};
+    use mesh_transport::pool::{Dial, Pool, Request};
     use tokio::sync::Semaphore;
 
-    let (identity, pin_provider) = peer();
-    let (near, _far) = tokio::io::duplex(8192);
+    let (identity, pins) = peer();
     let limits = PeerTransportLimits {
         max_streams_per_connection: 1,
         ..PeerTransportLimits::default()
     };
-    let handshake = shared_h2::client_handshake(
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let pool = Pool::start(
+        limits.pool(),
+        Arc::new(Semaphore::new(limits.max_connections)),
+        CancellationToken::new(),
+        choice::Choices::new(&[choice::Dialer::Quic], &limits),
+    )
+    .unwrap();
+    let key = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test")
+        .into_key(PeerPolicyId::unique());
+    let (near, _far) = tokio::io::duplex(8192);
+    let sender = shared_h2::client_handshake(
         near,
         test_peer_identity(),
         shared_http2_limits(&limits),
-        Instant::now() + Duration::from_secs(60),
+        deadline,
     )
     .await
-    .unwrap();
-    let connection_permits = Arc::new(Semaphore::new(1));
-    let destination = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
-    let connection_admission = test_admission(&limits, destination.admission_key());
-    let connection = Arc::new(ClientConnection {
-        incarnation: 1,
-        destination,
-        connection_admission,
-        identity,
-        pin_provider,
-        connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
-        sender: RequestSender::Http2 {
-            sender: handshake.client,
+    .unwrap()
+    .client;
+    let request = Request {
+        key: key.clone(),
+        any_link: false,
+        admission: PeerAdmission {
+            pin_provider: pins.clone(),
+            local_identity: None,
         },
-        tasks: Default::default(),
-        usage: mesh_transport::pool::LinkUsage::new(1),
-        connection_bytes: Arc::default(),
-        limits,
-        cancel: CancellationToken::new(),
-        phase: Arc::default(),
-        last_look: LastLook::default(),
-        local_generation: 0,
-        carrier: 0,
-        runs_over: PeerCarrier::Http2,
-        _connection_permit: connection_permits.try_acquire_owned().unwrap(),
-    });
+        deadline,
+    };
+    let checkout = pool
+        .checkout(request, |dial| {
+            let mut link = test_pool_link(
+                dial,
+                1,
+                identity.clone(),
+                pins.clone(),
+                sender.clone(),
+                &limits,
+            );
+            Arc::get_mut(&mut link).unwrap().carrier = 1;
+            async move { Ok::<_, PeerTransportError>(link) }
+        })
+        .await
+        .unwrap();
+    let connection = checkout.handle.link();
+    let dial = Dial {
+        key: key.clone(),
+        epoch: 0,
+        begin_with: 0,
+        peer_closes: false,
+        deadline,
+        permit: pool.spare_permit().unwrap(),
+    };
+    let successor = test_pool_link(dial, 2, identity, pins, sender, &limits);
     let held = connection
         .usage
         .streams()
@@ -252,31 +273,41 @@ async fn preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway() {
         .try_acquire_owned()
         .unwrap();
     assert!(connection.usage.try_admit_open());
-    let waiting_connection = Arc::clone(&connection);
-    let waiting = tokio::spawn(async move {
-        waiting_connection
-            .acquire_stream_permit_until(Instant::now() + Duration::from_secs(60))
-            .await
-    });
-    tokio::task::yield_now().await;
-    assert!(!waiting.is_finished(), "the stream waiter was not queued");
+    let waiting = connection.acquire_stream_permit_until(deadline);
+    tokio::pin!(waiting);
+    assert!(futures_util::poll!(&mut waiting).is_pending());
 
-    connection.usage.retire();
-    assert!(matches!(
-        waiting.await.unwrap(),
-        Err(PeerTransportError::GoAway)
-    ));
+    assert!(pool.prefer(key, successor.clone()).await);
+    assert!(matches!(waiting.await, Ok(None)));
     assert!(!connection.cancel.is_cancelled());
     assert_eq!(connection.usage.streams().available_permits(), 0);
-    drop(held);
-    assert_eq!(connection.usage.streams().available_permits(), 1);
     assert!(matches!(
-        connection
-            .acquire_stream_permit_until(Instant::now() + Duration::from_secs(60))
-            .await,
-        Err(PeerTransportError::GoAway)
+        connection.acquire_stream_permit_until(deadline).await,
+        Ok(None)
     ));
+
+    // The last admitted stream leaves while an open on a checked-out
+    // handle is between the initial live check and permit checkout.
+    drop(held);
+    tokio::time::timeout_at(deadline, connection.cancel.cancelled())
+        .await
+        .unwrap();
     assert_eq!(connection.usage.streams().available_permits(), 1);
+    assert!(
+        matches!(
+            connection.acquire_stream_permit_until(deadline).await,
+            Ok(None)
+        ),
+        "a completed pool drain cancelled an unadmitted open"
+    );
+    assert_eq!(connection.usage.streams().available_permits(), 1);
+
+    // Ordinary shutdown is still cancellation.
+    pool.shutdown().await.unwrap();
+    assert!(matches!(
+        successor.acquire_stream_permit_until(deadline).await,
+        Err(PeerTransportError::Cancelled)
+    ));
 }
 
 async fn check_queued_h2_goaway() {
@@ -305,7 +336,7 @@ async fn check_queued_h2_goaway() {
         }
     }
 
-    for before in [true, false] {
+    for (before, retire) in [(true, false), (false, false), (true, true), (false, true)] {
         let (identity, pin_provider) = peer();
         let (near, mut far) = tokio::io::duplex(8192);
         let limits = PeerTransportLimits {
@@ -395,6 +426,11 @@ async fn check_queued_h2_goaway() {
             !before,
             "wrong GOAWAY recipient"
         );
+        if retire {
+            // A preferred link replaces this one after h2 has received the
+            // frame. With no waiter yet, only the sender knows about it.
+            c.usage.retire();
+        }
         assert!(matches!(
             follower.as_mut().poll(&mut follower_cx),
             Poll::Ready(Err(PeerTransportError::GoAway))

@@ -555,36 +555,50 @@ impl PeerRuntime {
             .peer_endpoint()
             .parse::<SocketAddr>()
             .map_err(|error| PeerRuntimeError::InvalidEndpoint(error.to_string()))?;
-        // Share the request pool and admission budget for this signed peer.
-        // Several distinct peers may have the same TLS server name.
-        let destination =
-            PeerDestination::new(address, target.server_name()).with_peer_id(target.node_id());
-        let connection = timeout_at(expires_at, self.client.connect_past_silence(destination))
-            .await
-            .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??;
-        let identity = connection.peer_identity();
-        let observed_spki = identity.spki_sha256().to_hex();
-        if !identity.role().is_peer()
-            || identity.role_id() != target.node_id()
-            || !target
-                .approved_spki_sha256()
-                .iter()
-                .any(|pin| pin == &observed_spki)
-        {
-            let _ = timeout_at(expires_at, connection.shutdown()).await;
-            return Err(PeerRuntimeError::PeerIdentityMismatch);
-        }
-        // A cached QUIC connection is not itself a reachability proof.  Open
-        // the reserved authenticated health route so HTTP/3 stream capacity,
-        // request dispatch, and the response path are exercised as one
-        // bounded round trip.  The probe carries no application payload.
-        let request = Request::builder()
-            .method(http::Method::GET)
-            .uri(format!("https://{}{HEALTH_PATH}", target.server_name()))
-            .body(())
-            .map_err(|_| PeerRuntimeError::Closed)?;
-        *opening = true;
-        let mut stream = connection.open_until(request, expires_at).await?;
+        // Local rotation can retire a checked-out link before stream
+        // admission. Select its successor at most once, within the original
+        // deadline and under the same signed route. Never repeat a dispatch.
+        let mut reselected = false;
+        let (mut stream, observed_spki) = loop {
+            *opening = false;
+            // Share the request pool and admission budget for this signed peer.
+            // Several distinct peers may have the same TLS server name.
+            let destination =
+                PeerDestination::new(address, target.server_name()).with_peer_id(target.node_id());
+            let connection = timeout_at(expires_at, self.client.connect_past_silence(destination))
+                .await
+                .map_err(|_| PeerRuntimeError::Transport(PeerTransportError::Timeout))??;
+            let identity = connection.peer_identity();
+            let observed_spki = identity.spki_sha256().to_hex();
+            if !identity.role().is_peer()
+                || identity.role_id() != target.node_id()
+                || !target
+                    .approved_spki_sha256()
+                    .iter()
+                    .any(|pin| pin == &observed_spki)
+            {
+                let _ = timeout_at(expires_at, connection.shutdown()).await;
+                return Err(PeerRuntimeError::PeerIdentityMismatch);
+            }
+            // A cached QUIC connection is not itself a reachability proof.  Open
+            // the reserved authenticated health route so HTTP/3 stream capacity,
+            // request dispatch, and the response path are exercised as one
+            // bounded round trip.  The probe carries no application payload.
+            let request = Request::builder()
+                .method(http::Method::GET)
+                .uri(format!("https://{}{HEALTH_PATH}", target.server_name()))
+                .body(())
+                .map_err(|_| PeerRuntimeError::Closed)?;
+            *opening = true;
+            match connection
+                .open_if_current(request, expires_at, None)
+                .await?
+            {
+                Some(stream) => break (stream, observed_spki),
+                None if !reselected => reselected = true,
+                None => return Err(PeerTransportError::GoAway.into()),
+            }
+        };
         *opening = false;
         timeout_at(expires_at, stream.finish())
             .await

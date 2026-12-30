@@ -388,6 +388,10 @@ async fn exchange(
 ) -> Result<Vec<u8>, PeerTransportError> {
     let destination = fixture_peer(address);
     let stream = client.open(destination, post(path)).await?;
+    exchange_on(stream, body).await
+}
+
+async fn exchange_on(stream: PeerClientStream, body: &[u8]) -> Result<Vec<u8>, PeerTransportError> {
     let (mut send, mut recv) = stream.split();
     let sending = async {
         send.send_chunked(body).await?;
@@ -3078,6 +3082,8 @@ struct Member {
     server: Server,
     client: PeerClient,
     stop: CancellationToken,
+    /// The latest stable generation that answered on each route.
+    answered: Arc<[AtomicUsize]>,
     /// How many calls succeeded.
     calls: JoinHandle<TestResult<usize>>,
 }
@@ -3118,7 +3124,9 @@ impl Member {
         group[index].1.fetch_add(1, Ordering::SeqCst);
         let (client, _) = client_of_list(pki, leaf, approved(), limits, carriers)?;
         let stop = CancellationToken::new();
+        let answered: Arc<[AtomicUsize]> = group.iter().map(|_| AtomicUsize::new(0)).collect();
         let calls = tokio::spawn(Self::call_the_others(
+            answered.clone(),
             index,
             group.clone(),
             client.clone(),
@@ -3128,11 +3136,13 @@ impl Member {
             server,
             client,
             stop,
+            answered,
             calls,
         })
     }
 
     async fn call_the_others(
+        answered: Arc<[AtomicUsize]>,
         index: usize,
         group: Group,
         client: PeerClient,
@@ -3145,12 +3155,32 @@ impl Member {
                 if other == index || before % 2 == 1 {
                     continue;
                 }
-                let call = exchange(&client, *address, "/echo", b"call");
+                let call = async {
+                    let destination = fixture_peer(*address);
+                    let link = client.connect(destination.clone()).await?;
+                    let deadline = Instant::now() + client.limits().stream_timeout;
+                    let stream = match link.open_if_current(post("/echo"), deadline, None).await? {
+                        Some(stream) => stream,
+                        None => {
+                            // The pool preferred a new carrier between
+                            // checkout and admission. Nothing was sent.
+                            // Require a fresh call on a different link,
+                            // still within the original deadline.
+                            let fresh = client.connect(destination).await?;
+                            assert_ne!(link.incarnation(), fresh.incarnation());
+                            fresh.open_until(post("/echo"), deadline).await?
+                        }
+                    };
+                    exchange_on(stream, b"call").await
+                };
                 let answer = timeout(PATIENCE, call).await?;
                 let stayed = changes.load(Ordering::SeqCst) == before;
                 match answer {
                     Ok(answer) => {
                         assert_eq!(answer, b"call");
+                        if stayed {
+                            answered[other].store(before, Ordering::SeqCst);
+                        }
                         succeeded += 1;
                     }
                     Err(error) if stayed => {
@@ -3162,6 +3192,41 @@ impl Member {
             sleep(Duration::from_millis(1)).await;
         }
         Ok(succeeded)
+    }
+
+    // Require replies to and from every current member, including the
+    // original three. A full pool alone says nothing about delivered calls.
+    async fn converged(members: &mut [Self], group: &Group, preferred: PeerCarrier) -> TestResult {
+        for (index, member) in members.iter_mut().enumerate() {
+            let moved = async {
+                loop {
+                    let stats = member.client.pool_stats().await;
+                    let mut used = stats.pooled_connections.iter();
+                    if used.len() == group.len() - 1
+                        && used.all(|used| used.carrier == preferred)
+                        && group.iter().enumerate().all(|(peer, (_, generation))| {
+                            peer == index
+                                || member.answered[peer].load(Ordering::SeqCst)
+                                    == generation.load(Ordering::SeqCst)
+                        })
+                    {
+                        break;
+                    }
+                    sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                biased;
+                result = &mut member.calls => {
+                    result??;
+                    return Err(format!("relay {index} caller stopped early").into());
+                }
+                result = timeout(PATIENCE, moved) => {
+                    assert!(result.is_ok(), "relay {index} never got to {preferred:?}");
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn stop(self, changes: &AtomicUsize) -> TestResult<usize> {
@@ -3190,6 +3255,7 @@ async fn a_group_changes_its_transport_one_relay_at_a_time() -> TestResult {
     for index in 0..leaves.len() {
         members.push(Member::start(index, &group, &pki, &leaves, &[Http3], &[Http3]).await?);
     }
+    Member::converged(&mut members, &group, Http3).await?;
     let both = [Http2, Http3];
     let steps: [(&[PeerCarrier], &[PeerCarrier]); 5] = [
         // First every relay accepts the new one, then each uses it.
@@ -3210,22 +3276,7 @@ async fn a_group_changes_its_transport_one_relay_at_a_time() -> TestResult {
             sleep(Duration::from_millis(100)).await;
         }
         // Those that changed before the others got there move on by themselves.
-        for (index, member) in members.iter().enumerate() {
-            let moved = async {
-                loop {
-                    let stats = member.client.pool_stats().await;
-                    let mut used = stats.pooled_connections.iter();
-                    if used.len() == 2 && used.all(|used| used.carrier == carriers[0]) {
-                        break;
-                    }
-                    sleep(Duration::from_millis(10)).await;
-                }
-            };
-            assert!(
-                timeout(PATIENCE, moved).await.is_ok(),
-                "relay {index} never got to {carriers:?}"
-            );
-        }
+        Member::converged(&mut members, &group, carriers[0]).await?;
     }
     for (member, (_, changes)) in members.into_iter().zip(group.iter()) {
         member.stop(changes).await?;

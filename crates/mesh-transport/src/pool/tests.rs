@@ -891,9 +891,12 @@ async fn a_newer_identity_drains_the_link_and_a_refused_one_is_replaced() {
     assert_eq!(trusted.link().epoch, 1);
     assert!(other.link().is_closed());
     assert_eq!(net.pool.draining(), 1);
+    assert!(!other.link().usage().drained_by_pool());
+    assert!(!old.link().usage().drained_by_pool());
     drop(request);
     settle().await;
     assert!(old.link().is_closed(), "a drained link stayed open");
+    assert!(old.link().usage().drained_by_pool());
     let nothing = Fake {
         epoch: 1,
         min_epoch: 2,
@@ -1199,6 +1202,7 @@ async fn preferred_carrier_retires_old_handles_and_drains_admitted_streams() {
         old_link.is_closed(),
         "the stalled predecessor outlived its deadline"
     );
+    assert!(!old_link.usage().drained_by_pool());
     drop(slow);
     drop((old, old_link, next, successor, refused));
     net.pool.shutdown().await.unwrap();

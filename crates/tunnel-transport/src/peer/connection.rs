@@ -542,9 +542,9 @@ pub const LOCAL_IDENTITY_RETIRED_CODE: u32 = 0x4b52;
 /// The close reason sent with [`LOCAL_IDENTITY_RETIRED_CODE`].
 pub const LOCAL_IDENTITY_RETIRED_REASON: &[u8] = b"local identity retired";
 
-enum StreamWait {
-    Local,
-    Shared,
+enum StreamStop {
+    Retired,
+    Transport(PeerTransportError),
 }
 
 impl ClientConnection {
@@ -655,9 +655,7 @@ impl ClientConnection {
     }
 
     /// Only blocked checkouts need a GOAWAY listener and a transport waker.
-    /// Retirement interrupts a wait for the local permit. After pool
-    /// admission that permit already participates in the link's drain.
-    async fn stream_wait_interrupted(&self, stage: StreamWait) -> PeerTransportError {
+    async fn stream_wait_interrupted(&self) -> PeerTransportError {
         let _waiting = match &self.sender {
             RequestSender::Http2 { sender } => {
                 // Register before checking h2. A GOAWAY is either
@@ -673,7 +671,6 @@ impl ClientConnection {
             biased;
             () = self.cancel.cancelled() => PeerTransportError::Cancelled,
             () = remote_goaway_observed(&self.phase) => PeerTransportError::GoAway,
-            () = self.usage.wait_retired(), if matches!(stage, StreamWait::Local) => PeerTransportError::GoAway,
             _ = self.connection.closed() => {
                 // Local shutdown can race the first branch.
                 if self.cancel.is_cancelled() {
@@ -702,7 +699,7 @@ impl ClientConnection {
             Poll::Ready(result) => result,
             Poll::Pending => tokio::select! {
                 biased;
-                error = self.stream_wait_interrupted(StreamWait::Shared) => return Err(error),
+                error = self.stream_wait_interrupted() => return Err(error),
                 result = reservation => result,
             },
         };
@@ -715,17 +712,52 @@ impl ClientConnection {
         )
     }
 
+    // A peer GOAWAY can coincide with local retirement. Preserve the
+    // peer's signal. Only a purely local refusal says nothing about it.
+    fn locally_retired<T>(&self) -> Result<Option<T>, PeerTransportError> {
+        // Without a waiting open the h2 driver may have processed GOAWAY
+        // without publishing it to the connection phase.
+        if let RequestSender::Http2 { sender } = &self.sender {
+            observe_h2_goaway(sender, &self.phase);
+        }
+        if self.phase().remote_goaway() {
+            Err(PeerTransportError::GoAway)
+        } else if self.cancel.is_cancelled() && !self.usage.drained_by_pool() {
+            Err(PeerTransportError::Cancelled)
+        } else {
+            Ok(None)
+        }
+    }
+
+    // The last admitted stream can release its permit and let the pool
+    // close this link between any two live checks. Never reinterpret an
+    // error from shared admission, send or receive after try_admit_open.
+    fn before_admission_error<T>(
+        &self,
+        error: PeerTransportError,
+    ) -> Result<Option<T>, PeerTransportError> {
+        if matches!(
+            error,
+            PeerTransportError::Cancelled | PeerTransportError::Quic(_)
+        ) && self.usage.drained_by_pool()
+        {
+            self.locally_retired()
+        } else {
+            Err(error)
+        }
+    }
+
     // The driver can end while an admitted stream still owns its permit.
     // Observe that end directly. Closing the semaphore also wakes drains.
     pub(super) async fn acquire_stream_permit_until(
         &self,
         deadline: Instant,
-    ) -> Result<OwnedSemaphorePermit, PeerTransportError> {
+    ) -> Result<Option<OwnedSemaphorePermit>, PeerTransportError> {
         if self.cancel.is_cancelled() {
-            return Err(PeerTransportError::Cancelled);
+            return self.before_admission_error(PeerTransportError::Cancelled);
         }
         if self.usage.is_retired() {
-            return Err(PeerTransportError::GoAway);
+            return self.locally_retired();
         }
         let mut queued = false;
         let result = mesh_transport::flow::acquire_stream_before(
@@ -733,31 +765,49 @@ impl ClientConnection {
             deadline,
             || {
                 queued = true;
-                self.stream_wait_interrupted(StreamWait::Local)
+                // Retirement interrupts only this local wait. An admitted
+                // permit already participates in the drain. Recheck cancel
+                // and peer GOAWAY below if they race local retirement.
+                async {
+                    tokio::select! {
+                        biased;
+                        () = self.usage.wait_retired() => StreamStop::Retired,
+                        error = self.stream_wait_interrupted() => StreamStop::Transport(error),
+                    }
+                }
             },
-            || PeerTransportError::Capacity,
+            || StreamStop::Transport(PeerTransportError::Capacity),
         )
         .await;
-        let permit = if queued {
+        let result = match result {
+            Err(StreamStop::Retired) => return self.locally_retired(),
+            Err(StreamStop::Transport(error)) => Err(error),
+            Ok(permit) => Ok(permit),
+        };
+        let result = if queued {
             after_stream_wait(
                 self.phase(),
                 &self.cancel,
                 || self.connection.is_closed(),
                 result,
-            )?
+            )
         } else {
-            result?
+            result
+        };
+        let permit = match result {
+            Ok(permit) => permit,
+            Err(error) => return self.before_admission_error(error),
         };
         // This RMW is the admission point against pool retirement. A permit
         // that arrived after retirement is returned before any sender is
         // touched; one admitted before it remains covered by the drain.
         if !self.usage.try_admit_open() {
-            return Err(PeerTransportError::GoAway);
+            return self.locally_retired();
         }
         // The initial token check already ran in this poll. Recheck only
         // the phase for a shutdown or GOAWAY racing the immediate grant.
         match self.phase() {
-            ClientConnectionPhase::Live => Ok(permit),
+            ClientConnectionPhase::Live => Ok(Some(permit)),
             ClientConnectionPhase::RemoteGoAway => Err(PeerTransportError::GoAway),
             ClientConnectionPhase::Closed { .. } => Err(PeerTransportError::Cancelled),
         }
@@ -792,18 +842,29 @@ impl ClientConnection {
         deadline: Instant,
         progress: Option<&PeerOpenProgress>,
     ) -> Result<PeerClientStream, PeerTransportError> {
+        self.open_if_current(request, deadline, progress)
+            .await?
+            .ok_or(PeerTransportError::GoAway)
+    }
+
+    async fn open_if_current(
+        self: &Arc<Self>,
+        request: Request<()>,
+        deadline: Instant,
+        progress: Option<&PeerOpenProgress>,
+    ) -> Result<Option<PeerClientStream>, PeerTransportError> {
         self.pin_provider
             .snapshot()
             .verify(&self.identity)
             .map_err(map_probe_error)?;
         if self.usage.is_retired() {
-            return Err(PeerTransportError::GoAway);
+            return self.locally_retired();
         }
         // Counted before anything else can wait: idle eviction claims the
         // connection only if no open has been counted since it was last
         // seen unused.
         if !self.usage.record_use() || self.connection.is_closed() {
-            return Err(PeerTransportError::Quic(
+            return self.before_admission_error(PeerTransportError::Quic(
                 "peer connection is closed".to_owned(),
             ));
         }
@@ -819,7 +880,9 @@ impl ClientConnection {
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::StreamPermitCheckout);
         }
-        let permit = self.acquire_stream_permit_until(permit_deadline).await?;
+        let Some(permit) = self.acquire_stream_permit_until(permit_deadline).await? else {
+            return Ok(None);
+        };
         let stream_admission = self.reserve_active_stream_until(permit_deadline).await?;
         // Waiting for a stream place must not carry the old pin into dispatch.
         self.pin_provider
@@ -855,13 +918,13 @@ impl ClientConnection {
         if let Some(progress) = progress {
             progress.set_stage(PeerTransportOpenStage::Complete);
         }
-        Ok(PeerClientStream::new(
+        Ok(Some(PeerClientStream::new(
             send,
             recv,
             budgets,
             self.clone(),
             self.limits.idle_timeout,
-        ))
+        )))
     }
 
     /// Cancel this connection's token and close the connection, in that order and
@@ -1102,6 +1165,23 @@ impl PeerConnectionHandle {
         deadline: Instant,
     ) -> Result<PeerClientStream, PeerTransportError> {
         self.inner.open_until(request, deadline).await
+    }
+
+    /// Open a request while distinguishing local pool retirement.
+    ///
+    /// `Ok(None)` means the pool retired this link before stream
+    /// admission. No sender was called. A GOAWAY observed from the peer
+    /// remains an error, including one racing dispatch. The caller owns
+    /// route validation and no request is replayed here.
+    pub async fn open_if_current(
+        &self,
+        request: Request<()>,
+        deadline: Instant,
+        progress: Option<&PeerOpenProgress>,
+    ) -> Result<Option<PeerClientStream>, PeerTransportError> {
+        self.inner
+            .open_if_current(request, deadline, progress)
+            .await
     }
 
     /// Open one request stream while recording the bounded transport stage.
