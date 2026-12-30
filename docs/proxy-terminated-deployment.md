@@ -20,8 +20,9 @@ refused. Configure the origin firewall or security group to admit only the
 same proxy source ranges; forwarded headers never establish trust. A `Host`
 value does not select a device CA or a key-proof trust root.
 
-Devices using the key-proof profile keep the OIDC and device identity setup
-already used by the relay. Set the device profile's connection mode to
+The default caller policy uses OIDC. The same protected origin can pass
+original credentials to a [local verifier](deployment-extensions.md#select-the-caller-policy).
+Set the device profile's connection mode to
 `device_auth = "key-proof"` and set its `relay_url` to the public `wss://`
 address. The terminator forwards the WebSocket subprotocol and bytes without
 rewriting the key-proof transcript. Both the control socket and each

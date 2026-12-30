@@ -1,0 +1,103 @@
+# Deploying behind a gateway
+
+Choose how the relay receives traffic, how it identifies callers and how
+each exit proves its device identity. These decisions are independent of
+the number of Redis primaries or relay peers.
+
+## Choose a listener
+
+| Where TLS ends | Start with | How an exit authenticates |
+| --- | --- | --- |
+| At the relay | [Direct listeners](../examples/m1-relay.toml) | Device mTLS on the dedicated device listener |
+| At a reverse proxy in front of one stock relay | [One HTTP origin](../examples/proxy-terminated-relay.toml) | A fresh protocol key proof on every WebSocket |
+| At a viewer mTLS edge followed by one or more gateways | [Protected device ingress](../examples/protected-proxy-relay.toml) | The relay verifies the viewer chain supplied by a pinned final TLS hop. It can also require the same key to sign a fresh challenge. |
+| In an application hosting the relay | [Embedded ingress](embedding.md) | Protocol key proof, with the public names fixed by the host |
+
+Keep the single HTTP origin private. Restrict network access to the
+terminator, configure exact source networks and public names, and forward
+the original Host and WebSocket subprotocol. Source networks decide who
+may connect. They do not authenticate a caller or a device.
+The [one-origin guide](proxy-terminated-deployment.md) covers provisioning,
+health probes, rotation, reconnect and shutdown.
+
+For a viewer certificate crossing several hops, follow the
+[protected proxy contract](protected-proxy.md) at every hop. This requires
+a dedicated TLS device listener. Strip viewer-supplied assertions at the
+edge and keep device, gateway and consumer trust roots separate. Do not
+send viewer certificate headers to the plain HTTP origin.
+
+## Select the caller policy
+
+Use the default OIDC settings if every caller already presents a supported
+bearer token. To admit services, delegated users or employees, connect a
+[local verifier](caller-verification.md) or implement the
+[Rust provider interface](caller-auth.md).
+
+For a single stock relay where the proxy passes the original service
+credential through, start with [the proxy example](../examples/proxy-terminated-relay.toml).
+Remove its three top-level OIDC settings and append the
+`[caller_verification]` table and policy array from
+[the caller example](../examples/caller-relay.toml). Keep `mode = "bearer"`.
+Set the verifier socket, expected process UID and audience. Keep the device
+CA and the public hostname list in the relay config. Set the exit's
+`[connection].device_auth` to `"key-proof"` and dial that public WSS name.
+
+The example has three distinct policies.
+
+| Request | Proof | Principal whose grant is checked |
+| --- | --- | --- |
+| Unary echo | Verified service bearer | The service issuer |
+| Echo WebSocket | Verified service bearer and one bound `User-Context` | The delegated user, limited by the service's delegation rights |
+| Device and service discovery | Staff bearer | The employee |
+
+Provision explicit identities using [the catalog example](../examples/caller-catalog.toml)
+and the [add-user and grant instructions](caller-verification.md#provision-identities).
+An employee credential never fills a missing user context. To keep selected
+OIDC routes, declare them in `oidc_routes` and retain the issuer, audience
+and JWKS configuration. Keep the route sets disjoint.
+
+If the gateway consumes the bearer, choose a dedicated **consumer mTLS**
+listener and the [pinned handoff](caller-verification.md#authenticating-gateway).
+The gateway deposits a short-lived decision with the verifier and passes
+a one-use reference. The verifier checks the authenticated gateway key,
+service, destination, route, operation and any delegated context. A plain
+origin cannot provide that client certificate.
+
+## Connect through an authenticating gateway
+
+If a gateway authenticates the exit before upgrading the connection, use
+the [exit credential broker](gateway-credentials.md). A host callback or
+private broker file supplies a fresh, origin-bound credential for control,
+data, replacement and reconnect handshakes. The gateway consumes its own
+header. Preserve the relay's separate data attachment ticket and device
+proof. A gateway login grants no consumer access.
+
+## Place catalog data
+
+Use the usual [standalone TLS Redis endpoint](redis-tls.md) for one
+primary. To distribute independent realms across primaries, configure one
+[Redis Cluster partition](redis-cluster.md) per realm. Each listener selects
+one partition. Give that partition its own provisioning, owner fences and
+recovery approval. A primary change requires reconciliation before that
+realm can serve traffic again. Peer membership is a separate choice.
+
+## Exercise the combination locally
+
+Run from the repository root on Unix with a disposable loopback Redis
+instance. Substitute its port and database. The caller gate generates
+synthetic credentials and runs the stock binaries. Its `caller-origin ok`
+case combines the single origin, a real exit, a service call and a delegated
+upgrade. The other cases exercise a pinned consumer gateway and disjoint
+OIDC routes.
+
+```sh
+export TEST_REDIS_URL=redis://127.0.0.1:6379/15
+sh scripts/verify-caller-auth.sh
+sh scripts/m7-proxy-terminated-verify.sh
+cargo run --locked -p tunnel-test-harness -- verify-protected-proxy
+```
+
+For the separate multi-primary gate, run
+`python3 -B scripts/verify-redis-cluster.py`. It creates its own TLS cluster.
+These fixtures use synthetic identities and exercise no private issuer,
+gateway or managed Redis account.

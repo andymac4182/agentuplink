@@ -161,17 +161,14 @@ owner envelope so the owner can recheck that exact policy.
 The echo WebSocket stream uses `Streaming`, while the filesystem session uses
 `WebSocketUpgrade`; both identify their upgrade state to the selected provider.
 
-## Follow-on provider seams
+## Stock and embedded use
 
-Issue #405 can implement ASAP or a protected service-proxy handoff as one
-`CallerIdentityProvider`, with a service-only route policy and a separately
-configured trusted `PeerForwarded` policy. Issue #406 can verify the
-service credential and user-context credential in the same provider call,
-then return a service actor plus a delegated user under
-`DelegationPolicy::Required`. These integrations do not need to change
-catalog identity lookup or the private envelope.
+`tunnel_relay::startup::caller_auth` builds the policies in a serving
+configuration. A Rust host with an existing verified provider can also pass
+its own `Arc<CallerAuth>` into `RelayOptions::new_with_caller_auth`,
+`consumer_router_with_caller_auth` or `router_with_caller_auth`. Use
+`peer_ingress_handler_with_caller_auth` for the matching private owner
+callback. Configure the same public route checks at the owner.
 
-The code changes add source-level acceptance coverage but have not been built
-or run in the constrained implementation worktree. The workspace owner must
-run the locked formatting, Clippy, workspace, Redis, and peer acceptance gates
-before recording production verification.
+See [Deploying behind a gateway](deployment-extensions.md) for the
+single-origin setup, the pinned handoff and the local process gates.

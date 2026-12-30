@@ -68,6 +68,10 @@ certificate profile. The [AWS compatibility brief](docs/aws-pqc-compatibility.md
 records what each connection supports, including the limits of public HTTPS,
 ElastiCache and current P-256 hardware providers.
 
+For a reverse proxy, service credentials, delegated users or a sharded
+catalog, start with [Deploying behind a gateway](docs/deployment-extensions.md).
+It shows which profiles work together and how to try them locally.
+
 For a viewer TLS terminator followed by a trusted gateway or sidecar, see the
 [protected proxy ingress guide](docs/protected-proxy.md). It documents the
 opt-in pinned final-hop profile and a local acceptance fixture that needs no
