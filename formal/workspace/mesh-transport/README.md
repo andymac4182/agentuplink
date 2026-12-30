@@ -31,11 +31,25 @@ connection setup and application dispatch.
 
 ## Shared admission arithmetic
 
-Lean proves that an accepted reservation is nonzero and bounded, and that
-zero or over-limit requests are rejected. These arithmetic results do not
-prove runtime atomic pair rollback, directory concurrency, cancellation
-cleanup or retained body-buffer lifetime; those remain Rust source and
-adapter coverage.
+The [reservation helper](../../../crates/mesh-transport/src/admission_model.rs)
+runs the peer check first. A global refusal returns the exact provisional
+peer amount. Kani calls this production helper with the production
+`next_used` arithmetic and independent counters. An arbitrary competing
+peer reservation can succeed after the first check. A peer refusal skips
+the global check. A global refusal preserves both the initial usage and
+the competing charge. Success charges each scope once.
+
+The harness reaches peer refusal, global refusal after a competing charge,
+global overflow, exact exhaustion of both limits and a successful
+`usize::MAX` charge. In separate local copies, deleting the rollback
+failed the callback assertion and releasing one unit too little failed
+the amount assertion.
+
+Lean uses natural-number counters to prove the two refusal paths and
+bounds on success. The model includes a competing addition between
+checks. Atomic retries, wakeups, cancellation and buffer lifetime still
+need the real adapter tests. The two reservations are separate operations.
+Other callers may observe the provisional peer charge.
 
 ## RPC and bulk isolation
 

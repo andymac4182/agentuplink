@@ -12,6 +12,82 @@ use silence::{Heard, PeerSilence, Unanswered};
 mod admission_model;
 
 #[kani::proof]
+fn peer_then_global_rolls_back_only_its_own_charge() {
+    use admission_model::{next_used, try_reserve_pair};
+    use std::cell::Cell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Refusal {
+        Peer,
+        Global,
+    }
+
+    let peer_start: usize = kani::any();
+    let global_start: usize = kani::any();
+    let peer_limit: usize = kani::any();
+    let global_limit: usize = kani::any();
+    let amount: usize = kani::any();
+    let other: usize = kani::any();
+    let peer = Cell::new(peer_start);
+    let mut global = global_start;
+    let mut global_attempted = false;
+    let mut rolled_back = false;
+    let mut intervening = 0;
+
+    // Each counter update stands for a successful compare-exchange or a
+    // refused request. Allow a competing charge between the two scopes.
+    let result = try_reserve_pair(
+        amount,
+        |n| {
+            assert_eq!(n, amount);
+            let next = next_used(peer.get(), n, peer_limit).ok_or(Refusal::Peer)?;
+            peer.set(next);
+            Ok(())
+        },
+        |n| {
+            global_attempted = true;
+            assert_eq!(n, amount);
+            assert_eq!(peer.get(), peer_start + amount);
+            if let Some(next) = next_used(peer.get(), other, peer_limit) {
+                peer.set(next);
+                intervening = other;
+            }
+            global = next_used(global, n, global_limit).ok_or(Refusal::Global)?;
+            Ok(())
+        },
+        |n| {
+            rolled_back = true;
+            assert_eq!(n, amount);
+            assert!(n <= peer.get());
+            peer.set(peer.get() - n);
+        },
+    );
+
+    if next_used(peer_start, amount, peer_limit).is_none() {
+        assert_eq!(result, Err(Refusal::Peer));
+        assert!(!global_attempted && !rolled_back);
+        assert_eq!(peer.get(), peer_start);
+        assert_eq!(global, global_start);
+        kani::cover!(amount > 0 && peer_start.checked_add(amount).is_some());
+    } else if next_used(global_start, amount, global_limit).is_none() {
+        assert_eq!(result, Err(Refusal::Global));
+        assert!(global_attempted && rolled_back);
+        assert_eq!(peer.get(), peer_start + intervening);
+        assert_eq!(global, global_start);
+        kani::cover!(intervening != 0);
+        kani::cover!(global_start.checked_add(amount).is_none());
+    } else {
+        assert_eq!(result, Ok(()));
+        assert!(global_attempted && !rolled_back);
+        assert_eq!(peer.get(), peer_start + amount + intervening);
+        assert_eq!(global, global_start + amount);
+        assert!(peer.get() <= peer_limit && global <= global_limit);
+        kani::cover!(peer.get() == peer_limit && global == global_limit);
+        kani::cover!(amount == usize::MAX);
+    }
+}
+
+#[kani::proof]
 fn admission_capacity_arithmetic_never_exceeds_the_limit() {
     let used: usize = kani::any();
     let requested: usize = kani::any();
