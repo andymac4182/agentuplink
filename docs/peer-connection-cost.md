@@ -11,6 +11,12 @@ For the cost of decoding cluster records above HTTP/3, see the
 [allocation and timing trials](benchmarks/peer-receive-20261230/README.md).
 The raw peer echo test in this document bypasses the cluster decoder.
 
+The [pooled link probes](benchmarks/pool-20261230/README.md) measure
+checkout, retirement and idle eviction separately. Holding 20,000 leases
+saved 8.09 MiB of requested heap and removed 320,000 periodic checks over
+four simulated minutes. The final release wakes the eviction tasks, so
+dropping all leases at once took more time.
+
 ## Reproduce on macOS
 
 Build the same test fixture on both revisions. Keep the resulting executables
