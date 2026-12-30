@@ -140,6 +140,9 @@ impl Measured {
                         outcome.verified_call(self.input, self.output);
                         outcome.call_completions += 1;
                         outcome.bytes += *bytes;
+                        outcome.warmup_completions += u64::from(id.is_none());
+                    } else if id.is_some() {
+                        outcome.drained_completions += 1;
                     }
                     *bytes
                 }

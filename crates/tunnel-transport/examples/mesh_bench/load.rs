@@ -262,6 +262,8 @@ struct Outcome {
     // Throughput counts completions in the window. For calls, latency
     // follows the cohort started (or due) in it, including slow tails.
     call_completions: u64,
+    warmup_completions: u64,
+    drained_completions: u64,
     delays: Vec<u32>,
     bytes: u64,
     errors: u64,
@@ -291,6 +293,8 @@ impl Outcome {
 
     fn merge(&mut self, other: Self) {
         self.call_completions += other.call_completions;
+        self.warmup_completions += other.warmup_completions;
+        self.drained_completions += other.drained_completions;
         self.delays.extend(other.delays);
         self.bytes += other.bytes;
         self.errors += other.errors;
@@ -391,6 +395,11 @@ impl Outcome {
             text.push_str(&fields);
         }
         if let Some(measurement) = measurement {
+            let _ = write!(
+                text,
+                ",\"warmup_completions\":{},\"drained_completions\":{}",
+                self.warmup_completions, self.drained_completions,
+            );
             text.push_str(",\"measurement\":");
             text.push_str(&measurement.to_json_line());
         }
