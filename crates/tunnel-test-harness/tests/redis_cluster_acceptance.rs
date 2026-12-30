@@ -11,17 +11,19 @@ use std::{
     process::Stdio,
     time::{Duration as StdDuration, Instant},
 };
-use tokio::{process::Command, time::timeout};
+use tokio::{io::AsyncWriteExt, process::Command, time::timeout};
 use tunnel_catalog::{
-    AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest, Catalog, FixtureDevice,
-    OwnerClaimRequest, RedisCatalog, RedisClusterConfig,
+    AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest, Catalog, OwnerClaimRequest,
+    RecoveryApproval, RecoveryApprovalIssuer, RecoveryApprovalVerifier, RecoveryPolicy,
+    RedisCatalog, RedisClusterConfig, TrustedRecoveryKey, VerifiedRecoveryApproval,
 };
 use tunnel_test_harness::{
-    FixturePki, FixtureTopology, OidcFixture, acceptance, redis_cluster_local,
+    DeviceFixture, FixturePki, FixtureTopology, OidcFixture, acceptance, redis_cluster_local,
 };
 use uuid::Uuid;
 
 const INCARNATION: &str = "redis-cluster-acceptance";
+const RECOVERED: &str = "approved-recovery";
 const COMMAND_TIMEOUT: StdDuration = StdDuration::from_secs(8);
 const TOPOLOGY_TIMEOUT: StdDuration = StdDuration::from_secs(25);
 
@@ -238,7 +240,7 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
             node_id: "cluster-acceptance-node".into(),
             boot_id: "cluster-acceptance-boot".into(),
             session_id: Uuid::new_v4().to_string(),
-            lease_expires_at: Utc::now() + Duration::minutes(2),
+            lease_expires_at: Utc::now() + Duration::seconds(25),
         })
         .await
         .expect("claim the fixture device owner");
@@ -252,6 +254,12 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
         .await
         .expect("consume attachment ticket once before failover");
 
+    assert!(
+        east.consume_attachment_ticket(&spent_consume)
+            .await
+            .is_err(),
+        "a ticket is single use even before its deadline"
+    );
     let revoke = issue_ticket(
         device,
         &credential.spki_fingerprint,
@@ -263,6 +271,29 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
         .await
         .expect("issue ticket that will be fenced by credential revocation");
     let revoke_consume = consume_ticket(&revoke_ticket.ticket, &revoke);
+
+    east.revoke_credential(
+        device.tenant_id,
+        device.id,
+        credential.credential_id,
+        Utc::now(),
+    )
+    .await
+    .expect("revoke the east credential before resharding");
+    assert!(Utc::now() < revoke.expires_at);
+    assert!(
+        east.consume_attachment_ticket(&revoke_consume)
+            .await
+            .is_err(),
+        "revocation fences an unspent ticket while still within its lifetime"
+    );
+    east.release_owner(&owner.token)
+        .await
+        .expect("quiesce the east owner");
+    let before = east
+        .observe_durable_catalog()
+        .await
+        .expect("observe the revoked catalog");
 
     let destination = original_nodes
         .iter()
@@ -284,11 +315,46 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
         "the slot actually moved to another primary"
     );
     assert!(
-        east.renew_owner(&owner.token, Utc::now() + Duration::minutes(2),)
-            .await
-            .expect("existing catalog connection follows the moved slot"),
-        "the catalog command routed through the new primary"
+        east.check_authority().await.is_err(),
+        "MOVED must fence the old authority"
     );
+    assert!(!matches!(
+        east.renew_owner(&owner.token, Utc::now() + Duration::seconds(20))
+            .await,
+        Ok(true)
+    ));
+    assert!(east.issue_attachment_ticket(&spent).await.is_err());
+    let mut moved = RedisCatalog::connect_cluster_staged(
+        &redis_url,
+        namespace,
+        Some(profile.tls.clone()),
+        &profile.cluster,
+    )
+    .await
+    .expect("discover the new primary");
+    moved
+        .configure_deployment_incarnation(INCARNATION)
+        .expect("configure prior incarnation");
+    assert_ne!(moved.bound_redis_run_id(), east.bound_redis_run_id());
+    assert!(moved.verify_authority_staged().await.is_err());
+    let other = records
+        .credentials
+        .iter()
+        .find(|entry| entry.device_id != device.id)
+        .expect("independent unrevoked credential");
+    assert!(
+        moved
+            .resolve_device(&other.spki_fingerprint, Utc::now())
+            .await
+            .is_err(),
+        "an unapproved primary cannot admit even an unrevoked credential"
+    );
+    assert!(moved.activate_first_deployment_incarnation().await.is_err());
+    assert!(moved.enable_run_rebinding().is_err());
+    assert!(moved.rebind_restarted_redis_run().await.is_err());
+    west.check_authority()
+        .await
+        .expect("west remains available through east migration");
 
     let destination_replica = original_nodes
         .iter()
@@ -313,38 +379,104 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
     .await;
     assert_eq!(promoted.role, "master");
 
-    east.check_authority()
-        .await
-        .expect("existing east catalog refreshes through primary failover");
+    assert!(east.check_authority().await.is_err());
+    assert!(moved.check_authority().await.is_err());
     west.check_authority()
         .await
-        .expect("west authority remains available after east failover");
+        .expect("west remains available after east failover");
     assert!(
         east.consume_attachment_ticket(&spent_consume)
             .await
-            .is_err(),
-        "a previously spent ticket cannot admit a second attachment after failover"
+            .is_err()
     );
-    east.revoke_credential(
-        device.tenant_id,
-        device.id,
-        credential.credential_id,
-        Utc::now(),
-    )
-    .await
-    .expect("revoke the east credential after failover");
     assert!(
         east.consume_attachment_ticket(&revoke_consume)
             .await
-            .is_err(),
-        "revocation fences an unspent ticket after failover"
+            .is_err()
+    );
+
+    let mut recovered = RedisCatalog::connect_cluster_staged(
+        &redis_url,
+        namespace,
+        Some(profile.tls.clone()),
+        &profile.cluster,
+    )
+    .await
+    .expect("discover the promoted primary");
+    recovered
+        .configure_deployment_incarnation(RECOVERED)
+        .expect("configure fresh incarnation");
+    assert!(recovered.verify_authority_staged().await.is_err());
+    assert!(
+        recovered
+            .resolve_device(&other.spki_fingerprint, Utc::now())
+            .await
+            .is_err()
     );
     assert!(
-        east.resolve_device(&credential.spki_fingerprint, Utc::now())
+        recovered
+            .activate_first_deployment_incarnation()
             .await
-            .expect("read revoked credential after failover")
+            .is_err()
+    );
+    assert!(recovered.activate_deployment_incarnation().await.is_err());
+    let after = recovered
+        .observe_durable_catalog()
+        .await
+        .expect("observe the promoted primary");
+    assert_eq!(before.catalog_digest(), after.catalog_digest());
+    assert_ne!(before.redis_run_id(), after.redis_run_id());
+    assert_ne!(moved.bound_redis_run_id(), after.redis_run_id());
+    let approval = |scope| signed_approval(scope, after.redis_run_id(), after.catalog_digest());
+    assert!(
+        recovered
+            .activate_deployment_incarnation_with_approval(&approval(west.recovery_scope()))
+            .await
+            .is_err(),
+        "an approval scoped to west cannot authorize east"
+    );
+    recovered
+        .activate_deployment_incarnation_with_approval(&approval(recovered.recovery_scope()))
+        .await
+        .expect("activate only after verifying the reviewed digest and scope");
+    recovered
+        .verify_authority_staged()
+        .await
+        .expect("approved authority is active");
+    assert!(east.check_authority().await.is_err());
+    assert!(moved.check_authority().await.is_err());
+    assert!(
+        recovered
+            .consume_attachment_ticket(&spent_consume)
+            .await
+            .is_err()
+    );
+    assert!(
+        recovered
+            .consume_attachment_ticket(&revoke_consume)
+            .await
+            .is_err()
+    );
+    assert!(
+        !recovered
+            .renew_owner(&owner.token, Utc::now() + Duration::seconds(20))
+            .await
+            .expect("old owner is fenced")
+    );
+    assert!(
+        recovered
+            .resolve_device(&credential.spki_fingerprint, Utc::now())
+            .await
+            .expect("read revoked credential after recovery")
             .is_none(),
-        "stale admission is refused after credential revocation"
+        "revocation survives resharding and failover"
+    );
+    assert!(
+        recovered
+            .resolve_device(&other.spki_fingerprint, Utc::now())
+            .await
+            .expect("read surviving grant")
+            .is_some()
     );
     assert!(
         west.resolve_device(&credential.spki_fingerprint, Utc::now())
@@ -354,9 +486,44 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
         "east revocation does not corrupt the independent west partition"
     );
     assert!(
-        east.provision_initial_catalog(&records).await.is_err(),
+        recovered.provision_initial_catalog(&records).await.is_err(),
         "failover did not cause silent reseeding"
     );
+}
+
+fn signed_approval(scope: &str, run_id: &str, digest: &str) -> VerifiedRecoveryApproval {
+    const DEPLOYMENT: &str = "cluster-fixture";
+    let (issuer, _) =
+        RecoveryApprovalIssuer::generate("recovery-publisher").expect("generate fixture publisher");
+    let key = TrustedRecoveryKey::new(
+        "recovery-publisher",
+        issuer.public_key().expect("public key"),
+    )
+    .expect("trust fixture key");
+    let policy =
+        RecoveryPolicy::new(DEPLOYMENT, scope, run_id, RECOVERED).expect("scope recovery approval");
+    let verifier = RecoveryApprovalVerifier::new(policy, [key]).expect("construct verifier");
+    let nonce = Uuid::new_v4().to_string();
+    let now = Utc::now();
+    let approval = RecoveryApproval {
+        schema_version: 1,
+        deployment_id: DEPLOYMENT.into(),
+        redis_namespace: scope.into(),
+        redis_run_id: run_id.into(),
+        deployment_incarnation: RECOVERED.into(),
+        approval_version: 1,
+        nonce: nonce.clone(),
+        catalog_digest: digest.into(),
+        issued_at: now - Duration::seconds(1),
+        not_before: now - Duration::milliseconds(500),
+        expires_at: now + Duration::seconds(20),
+    };
+    let signed = issuer
+        .sign_approval_bytes(approval)
+        .expect("sign approved observation");
+    verifier
+        .verify(&signed, &nonce, now, None)
+        .expect("verify approval")
 }
 
 async fn connect_partition(
@@ -384,7 +551,7 @@ fn tenant_key(namespace: &str, partition: &str, tenant: Uuid) -> String {
 }
 
 fn issue_ticket(
-    device: &FixtureDevice,
+    device: &DeviceFixture,
     fingerprint: &str,
     owner: &tunnel_catalog::OwnerToken,
     suffix: &str,
@@ -398,7 +565,7 @@ fn issue_ticket(
         connection_id: format!("cluster-acceptance-{suffix}"),
         purpose: "initial".into(),
         binding_digest: format!("binding-{suffix}"),
-        expires_at: Utc::now() + Duration::minutes(1),
+        expires_at: Utc::now() + Duration::seconds(5),
     }
 }
 
@@ -456,35 +623,47 @@ async fn cli(redis_cli: &str, tls: &CliTls, port: u16, command: &[&str]) -> Stri
 }
 
 async fn cli_owned(redis_cli: &str, tls: &CliTls, port: u16, command: Vec<String>) -> String {
-    let output = timeout(
-        COMMAND_TIMEOUT,
-        Command::new(redis_cli)
-            .args([
-                "--tls",
-                "--cacert",
-                &tls.ca,
-                "--cert",
-                &tls.cert,
-                "--key",
-                &tls.key,
-                "--user",
-                &tls.username,
-                "--pass",
-                &tls.password,
-                "-h",
-                "localhost",
-                "-p",
-                &port.to_string(),
-                "--raw",
-                "-c",
-            ])
+    // MIGRATE must authenticate to the destination as well as the source.
+    // Never place the fixture password in argv, even for the remote AUTH2.
+    let migrating = command.first().is_some_and(|name| name == "MIGRATE");
+    let output = timeout(COMMAND_TIMEOUT, async {
+        let mut cmd = Command::new(redis_cli);
+        cmd.env("REDISCLI_AUTH", &tls.password).args([
+            "--tls",
+            "--cacert",
+            &tls.ca,
+            "--cert",
+            &tls.cert,
+            "--key",
+            &tls.key,
+            "--user",
+            &tls.username,
+            "-h",
+            "localhost",
+            "-p",
+            &port.to_string(),
+            "--raw",
+            "-e",
+        ]);
+        if migrating {
+            cmd.args(["-X", "__fixture_auth__"]).stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+            if command.first().is_some_and(|name| name == "EXISTS") {
+                cmd.arg("-c");
+            }
+        }
+        let mut child = cmd
             .args(command)
-            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
-            .output(),
-    )
+            .spawn()?;
+        if let Some(mut input) = child.stdin.take() {
+            input.write_all(tls.password.as_bytes()).await?;
+        }
+        child.wait_with_output().await
+    })
     .await
     .expect("redis-cli command deadline")
     .expect("launch stock redis-cli");
@@ -522,9 +701,8 @@ fn parse_cluster_nodes(output: &str) -> Vec<ClusterNode> {
             if fields.len() < 8 {
                 return None;
             }
-            let advertised = fields[1].split('@').next()?;
-            let mut address_parts = advertised.split(',');
-            let host_port = address_parts.next()?;
+            let mut address_parts = fields[1].split(',');
+            let host_port = address_parts.next()?.split('@').next()?;
             let advertised_hostname = address_parts.next();
             let (host, port) = host_port.rsplit_once(':')?;
             let port = port.parse().ok()?;
@@ -626,10 +804,13 @@ async fn move_slot(
         String::new(),
         "0".into(),
         "10000".into(),
+        "AUTH2".into(),
+        tls.username.clone(),
+        "__fixture_auth__".into(),
         "KEYS".into(),
     ];
     migrate.extend(keys);
-    cli_owned(redis_cli, tls, source.port, migrate).await;
+    assert_eq!(cli_owned(redis_cli, tls, source.port, migrate).await, "OK");
 
     for master in nodes.iter().filter(|node| node.role == "master") {
         cli_owned(

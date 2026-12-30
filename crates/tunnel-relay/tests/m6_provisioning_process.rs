@@ -64,6 +64,9 @@ const STEP_DEADLINE: Duration = Duration::from_secs(20);
 #[path = "m6_provisioning_process/callers.rs"]
 mod callers;
 #[cfg(unix)]
+#[path = "m6_provisioning_process/cluster_partitions.rs"]
+mod cluster_partitions;
+#[cfg(unix)]
 #[path = "m6_provisioning_process/credential_renewal.rs"]
 mod credential_renewal;
 #[cfg(unix)]
@@ -954,6 +957,46 @@ struct ProvisionOptions {
     skip_stage_cases: bool,
 }
 
+fn provision_device_identity(
+    work: &Path,
+    device: Uuid,
+    client_bin: &Path,
+    client_config: &Path,
+    server_ca: &Path,
+) -> (PathBuf, PathBuf) {
+    step(
+        "device key and CSR (tunnel-exit-node credentials create)",
+        Command::new(client_bin)
+            .args(["credentials", "create", "--config"])
+            .arg(client_config)
+            .args(["--csr-out", "device.csr"]),
+    );
+
+    // --- The issuer's step: sign the ML-DSA CSR with the device role SAN. ---
+    let device_ca_key = work.join("device-ca-key.pem");
+    let device_ca = work.join("device-ca.pem");
+    write_mldsa_device_ca(&device_ca, &device_ca_key, "M6-C21 synthetic device CA");
+    let device_cert = work.join("device/device-cert.pem");
+    issue_mldsa_device_certificate(
+        &work.join("device/device.csr"),
+        &device_ca,
+        &device_ca_key,
+        &device_cert,
+        device,
+        None,
+        None,
+    );
+    step(
+        "certificate import (tunnel-exit-node credentials import)",
+        Command::new(client_bin)
+            .args(["credentials", "import", "--config"])
+            .arg(client_config)
+            .args(["--certificate", "device-cert.pem", "--server-ca"])
+            .arg(server_ca),
+    );
+    (device_ca, device_ca_key)
+}
+
 async fn provision_and_serve_with(
     tag: &str,
     rotation: Option<Rotation>,
@@ -1053,36 +1096,8 @@ async fn provision_and_serve_with(
     }
     let client_config = work.join("device/client.toml");
     fs::write(&client_config, client_toml).expect("client config");
-    step(
-        "device key and CSR (tunnel-exit-node credentials create)",
-        Command::new(&client_bin)
-            .args(["credentials", "create", "--config"])
-            .arg(&client_config)
-            .args(["--csr-out", "device.csr"]),
-    );
-
-    // --- The issuer's step: sign the ML-DSA CSR with the device role SAN. ---
-    let device_ca_key = work.join("device-ca-key.pem");
-    let device_ca = work.join("device-ca.pem");
-    write_mldsa_device_ca(&device_ca, &device_ca_key, "M6-C21 synthetic device CA");
-    let device_cert = work.join("device/device-cert.pem");
-    issue_mldsa_device_certificate(
-        &work.join("device/device.csr"),
-        &device_ca,
-        &device_ca_key,
-        &device_cert,
-        device,
-        None,
-        None,
-    );
-    step(
-        "certificate import (tunnel-exit-node credentials import)",
-        Command::new(&client_bin)
-            .args(["credentials", "import", "--config"])
-            .arg(&client_config)
-            .args(["--certificate", "device-cert.pem", "--server-ca"])
-            .arg(&server_ca),
-    );
+    let (device_ca, device_ca_key) =
+        provision_device_identity(&work, device, &client_bin, &client_config, &server_ca);
 
     // --- The operator's steps, with the shipped relay. ---
     let mut relay_toml = if let Some((socket, uid)) = &options.caller {

@@ -33,7 +33,7 @@ class DriverTests(unittest.TestCase):
 
     def test_cli_uses_mutual_tls_and_loopback_hostname(self) -> None:
         argv = driver.redis_cli_args(
-            "/usr/bin/redis-cli", self.certs, "default", "fixture-only-test-password", 16379
+            "/usr/bin/redis-cli", self.certs, "default", 16379
         )
         self.assertIn("--tls", argv)
         self.assertEqual(argv[argv.index("-h") + 1], "localhost")
@@ -41,33 +41,30 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--cert") + 1], str(self.certs["client_cert"]))
         self.assertEqual(argv[argv.index("--key") + 1], str(self.certs["client_key"]))
         self.assertEqual(argv[argv.index("--user") + 1], "default")
-        self.assertEqual(argv[argv.index("--pass") + 1], "fixture-only-test-password")
+        self.assertNotIn("--pass", argv)
 
-    def test_stock_composition_profiles_share_namespace_but_name_partitions(self) -> None:
-        jwks = self.root / "jwks.json"
-        jwks.write_text('{"keys":[]}\n', encoding="ascii")
-        east = self.root / "east.toml"
-        west = self.root / "west.toml"
-        common = {
-            "redis_url": "rediss://localhost:16379/0",
-            "namespace": "composition-acme",
-            "certs": self.certs,
-            "jwks_path": jwks,
-        }
-        driver.write_serve_profile(east, partition="east", listen_ports=(8443, 9443), **common)
-        driver.write_serve_profile(west, partition="west", listen_ports=(8444, 9444), **common)
+    def test_roles_require_one_connected_replica_per_primary(self) -> None:
+        nodes = "\n".join(
+            [f"m{i} host:1 myself,master - 0 1 1 connected 0-500" for i in range(3)]
+            + [f"r{i} host:2 slave m{i} 0 1 2 connected" for i in range(3)]
+        )
+        self.assertTrue(driver.ready_roles(nodes))
+        self.assertFalse(driver.ready_roles(nodes.replace("slave m2", "slave m0")))
+        self.assertFalse(driver.ready_roles(nodes.replace("slave m1", "slave,fail m1")))
+        self.assertFalse(driver.ready_roles(nodes.replace("connected", "disconnected", 1)))
 
-        east_text = east.read_text(encoding="utf-8")
-        west_text = west.read_text(encoding="utf-8")
-        self.assertIn('[redis_cluster]\npartition = "east"', east_text)
-        self.assertIn('[redis_cluster]\npartition = "west"', west_text)
-        for text in (east_text, west_text):
-            self.assertIn('redis_namespace = "composition-acme"', text)
-            self.assertIn('redis_url = "rediss://localhost:16379/0"', text)
-            self.assertIn('allowed_hosts = ["localhost"]', text)
-            self.assertNotIn("[cluster]", text)
-            self.assertNotIn("[public]", text)
-            self.assertNotIn("[embedded]", text)
+    def test_gate_requires_one_pass_and_redacts_before_truncation(self) -> None:
+        ok = b"test result: ok. 1 passed; 0 failed; 0 ignored"
+        driver.check_test_count(ok, "fixture")
+        for output in (b"test result: ok. 0 passed; 0 failed;", ok + ok):
+            with self.assertRaises(driver.FixtureError):
+                driver.check_test_count(output, "fixture")
+        url = "rediss://default:synthetic@localhost:7001/0"
+        env = {"TEST_REDIS_URL": url, "TUNNEL_TEST_REDIS_PASSWORD": "synthetic"}
+        text = driver.failure_detail(b"failure synthetic", url.encode(), env)
+        self.assertIn("failure", text)
+        self.assertNotIn("synthetic", text)
+        self.assertNotIn("rediss://", text)
 
     def test_redis_node_ports_are_ephemeral_and_disjoint_shape_is_explicit(self) -> None:
         self.assertEqual(driver.NODE_COUNT, 6)

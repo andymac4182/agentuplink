@@ -9,7 +9,7 @@ start.  No Docker service or external endpoint is used.
 Prerequisites: Python 3, OpenSSL, Redis 7.2+ ``redis-server`` and ``redis-cli``,
 and the repository's pinned Rust toolchain.  Run from any directory with
 ``python3 scripts/verify-redis-cluster.py``.  The Rust gate builds the exit and
-relay binaries, checks stock multi-profile configuration, then runs the
+relay binaries, exercises two live partitions on one stock relay, then runs the
 ignored test that moves a catalog slot, fails over its primary, checks ticket
 and revocation fences, and runs the real relay/exit echo acceptance path.
 """
@@ -65,7 +65,7 @@ def executable(env_name: str, default: str) -> str:
 def command(
     argv: Sequence[str], *, label: str, timeout_seconds: float, check: bool = True,
     input_bytes: bytes | None = None, env: dict[str, str] | None = None,
-    own_process_group: bool = False,
+    own_process_group: bool = False, cwd: Path | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     try:
         if own_process_group:
@@ -76,6 +76,7 @@ def command(
                 stderr=subprocess.PIPE,
                 env=env,
                 start_new_session=True,
+                cwd=cwd,
             )
             try:
                 stdout, stderr = process.communicate(input=input_bytes, timeout=timeout_seconds)
@@ -99,15 +100,41 @@ def command(
                 timeout=timeout_seconds,
                 check=False,
                 env=env,
+                cwd=cwd,
             )
     except subprocess.TimeoutExpired as error:
         raise FixtureError(f"{label} exceeded {timeout_seconds:g}s") from error
     if check and result.returncode != 0:
-        detail = result.stderr.decode("utf-8", errors="replace").strip()
-        if len(detail) > 1200:
-            detail = detail[-1200:]
+        detail = failure_detail(result.stdout, result.stderr, env or {})
         raise FixtureError(f"{label} exited {result.returncode}: {detail}")
     return result
+
+
+def failure_detail(stdout: bytes, stderr: bytes, env: dict[str, str]) -> str:
+    # Cargo writes the failing test's panic to stdout. Redact before truncating
+    # so a partial URL can never survive at the start of the excerpt.
+    text = (stderr + b"\n" + stdout).decode("utf-8", errors="replace").strip()
+    for name in ("TEST_REDIS_URL", "TUNNEL_TEST_REDIS_PASSWORD", "REDISCLI_AUTH"):
+        if env.get(name):
+            text = text.replace(env[name], "[redacted]")
+    return text[-2600:]
+
+
+def ready_roles(node_text: str) -> bool:
+    rows = [line.split() for line in node_text.splitlines() if line.strip()]
+    if len(rows) != NODE_COUNT or any(len(row) < 8 or row[7] != "connected" for row in rows):
+        return False
+    flags = [set(row[2].split(",")) for row in rows]
+    if any(node - {"master", "slave", "myself"} for node in flags):
+        return False
+    masters = {row[0] for row, node in zip(rows, flags) if "master" in node}
+    replicas = [row[3] for row, node in zip(rows, flags) if "slave" in node]
+    return len(masters) == len(replicas) == 3 and set(replicas) == masters
+
+
+def check_test_count(output: bytes, name: str) -> None:
+    if output.count(b"test result: ok. 1 passed; 0 failed;") != 1:
+        raise FixtureError(f"expected exactly one passing test for {name}")
 
 
 def allocate_ports(count: int) -> list[int]:
@@ -195,7 +222,6 @@ def redis_cli_args(
     redis_cli: str,
     certs: dict[str, Path],
     username: str,
-    password: str,
     port: int,
 ) -> list[str]:
     return [
@@ -205,7 +231,6 @@ def redis_cli_args(
         "--cert", str(certs["client_cert"]),
         "--key", str(certs["client_key"]),
         "--user", username,
-        "--pass", password,
         "-h", "localhost",
         "-p", str(port),
         "--raw",
@@ -225,7 +250,8 @@ def redis_command(
     timeout_seconds: float = REDIS_CLI_TIMEOUT,
 ) -> str:
     result = command(
-        [*redis_cli_args(redis_cli, certs, username, password, port), *args],
+        [*redis_cli_args(redis_cli, certs, username, port), *args],
+        env={**os.environ, "REDISCLI_AUTH": password},
         label=label,
         timeout_seconds=timeout_seconds,
     )
@@ -266,11 +292,13 @@ class LocalRedisCluster:
             config_path.write_text(
                 "\n".join(
                     (
-                        "bind 127.0.0.1 ::1",
+                        "bind 127.0.0.1 -::1",
                         "port 0",
                         f"tls-port {ports.client}",
                         f"tls-cert-file {redis_conf_quote(self.certs['server_cert'])}",
                         f"tls-key-file {redis_conf_quote(self.certs['server_key'])}",
+                        f"tls-client-cert-file {redis_conf_quote(self.certs['client_cert'])}",
+                        f"tls-client-key-file {redis_conf_quote(self.certs['client_key'])}",
                         f"tls-ca-cert-file {redis_conf_quote(self.certs['ca'])}",
                         "tls-auth-clients yes",
                         "tls-replication yes",
@@ -281,7 +309,7 @@ class LocalRedisCluster:
                         "cluster-config-file nodes.conf",
                         "cluster-node-timeout 5000",
                         f"cluster-port {ports.bus}",
-                        f"cluster-announce-port {ports.client}",
+                        f"cluster-announce-tls-port {ports.client}",
                         f"cluster-announce-bus-port {ports.bus}",
                         "cluster-announce-ip 127.0.0.1",
                         "cluster-announce-hostname localhost",
@@ -291,7 +319,7 @@ class LocalRedisCluster:
                         f"dir {redis_conf_quote(node_dir)}",
                         "dbfilename dump.rdb",
                         "daemonize no",
-                        "protected-mode no",
+                        "protected-mode yes",
                         "",
                     )
                 ),
@@ -333,7 +361,7 @@ class LocalRedisCluster:
         raise FixtureError(f"owned TLS Redis node on loopback port {port} did not become ready")
 
     def _provision(self) -> None:
-        node_endpoints = [f"localhost:{ports.client}" for ports in self.ports]
+        node_endpoints = [f"127.0.0.1:{ports.client}" for ports in self.ports]
         command(
             [
                 self.redis_cli,
@@ -341,12 +369,12 @@ class LocalRedisCluster:
                 "--cert", str(self.certs["client_cert"]),
                 "--key", str(self.certs["client_key"]),
                 "--user", self.username,
-                "--pass", self.password,
                 "--cluster", "create", *node_endpoints,
                 "--cluster-replicas", "1",
                 "--cluster-yes",
             ],
             label="stock redis-cli --cluster create",
+            env={**os.environ, "REDISCLI_AUTH": self.password},
             timeout_seconds=60,
         )
         deadline = time.monotonic() + CLUSTER_READY_TIMEOUT
@@ -370,9 +398,7 @@ class LocalRedisCluster:
                     ["CLUSTER", "NODES"],
                     label="read initial Redis Cluster nodes",
                 )
-                masters = sum(" master " in f" {line} " for line in node_text.splitlines())
-                replicas = sum(" slave " in f" {line} " for line in node_text.splitlines())
-                if masters == 3 and replicas == 3:
+                if ready_roles(node_text):
                     return
             time.sleep(0.2)
         raise FixtureError("the stock Redis CLI did not provision a healthy three-primary TLS cluster")
@@ -426,157 +452,33 @@ class LocalRedisCluster:
         shutil.rmtree(self.root, ignore_errors=False)
 
 
-def write_serve_profile(
-    path: Path,
-    *,
-    partition: str,
-    redis_url: str,
-    namespace: str,
-    certs: dict[str, Path],
-    listen_ports: tuple[int, int],
-    jwks_path: Path,
-) -> None:
-    """Write a listener-bearing stock relay config with exactly one shard."""
-    rows = [
-        f'consumer_bind = "127.0.0.1:{listen_ports[0]}"',
-        f'device_bind = "127.0.0.1:{listen_ports[1]}"',
-        'oidc_issuer = "https://redis-cluster.fixture.invalid"',
-        'oidc_audience = ["agent-tunnel"]',
-        f'oidc_jwks_path = "{jwks_path}"',
-        f'redis_url = "{redis_url}"',
-        f'redis_namespace = "{namespace}"',
-        f'redis_tls_root_ca_path = "{certs["ca"]}"',
-        f'redis_tls_client_cert_path = "{certs["client_cert"]}"',
-        f'redis_tls_client_key_path = "{certs["client_key"]}"',
-        f'device_tls_cert_chain = "{certs["server_cert"]}"',
-        f'device_tls_private_key = "{certs["server_key"]}"',
-        f'device_tls_client_ca = "{certs["ca"]}"',
-        f'consumer_tls_cert_chain = "{certs["server_cert"]}"',
-        f'consumer_tls_private_key = "{certs["server_key"]}"',
-        f'node_id = "redis-cluster-{partition}"',
-        'deployment_incarnation = "redis-cluster-acceptance"',
-        "",
-        "[redis_cluster]",
-        f'partition = "{partition}"',
-        'allowed_hosts = ["localhost"]',
-        "",
+TESTS = [
+    ("m6_provisioning_process", "cluster_partitions::two_partitions_one_stock_relay"),
+    ("redis_cluster_acceptance", "real_tls_cluster_shards_transfer_and_failover"),
+]
+
+
+def cargo_tests() -> list[str]:
+    return [
+        executable("CARGO", "cargo"), "test", "--locked", "-p", "tunnel-relay",
+        "-p", "tunnel-test-harness", "--test", TESTS[0][0], "--test", TESTS[1][0],
     ]
-    path.write_text("\n".join(rows), encoding="utf-8")
-    path.chmod(0o600)
 
 
-def write_cli_catalog_fixture(directory: Path, openssl: str, certs: dict[str, Path]) -> Path:
-    """Make a real operator provisioning record with a synthetic device cert."""
-    tenant_id = str(uuid.uuid4())
-    user_id = str(uuid.uuid4())
-    device_id = str(uuid.uuid4())
-    service_id = str(uuid.uuid4())
-    credential_id = str(uuid.uuid4())
-    csr_path = directory / "stock-cli-device.csr.pem"
-    key_path = directory / "stock-cli-device-key.pem"
-    cert_path = directory / "stock-cli-device-cert.pem"
-    extensions = directory / "stock-cli-device.ext"
-    extensions.write_text(
-        "basicConstraints=critical,CA:FALSE\n"
-        "keyUsage=critical,digitalSignature\n"
-        "extendedKeyUsage=clientAuth\n"
-        f"subjectAltName=URI:urn:agent-tunnel:device:{device_id}\n",
-        encoding="ascii",
-    )
-    command(
-        [
-            openssl, "req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256",
-            "-subj", "/CN=AgentUplink synthetic provisioned device",
-            "-keyout", str(key_path), "-out", str(csr_path),
-        ],
-        label="create synthetic stock-provisioned device key",
-        timeout_seconds=30,
-    )
-    command(
-        [
-            openssl, "x509", "-req", "-in", str(csr_path), "-CA", str(certs["ca"]),
-            "-CAkey", str(certs["ca_key"]), "-CAcreateserial", "-out", str(cert_path),
-            "-days", "2", "-sha256", "-extfile", str(extensions),
-        ],
-        label="sign synthetic stock-provisioned device certificate",
-        timeout_seconds=30,
-    )
-    key_path.chmod(0o600)
-    records_path = directory / "stock-cli-catalog.toml"
-    records_path.write_text(
-        f'''[tenant]
-id = "{tenant_id}"
-display_name = "Redis Cluster fixture tenant"
-
-[user]
-id = "{user_id}"
-display_name = "Redis Cluster fixture user"
-oidc_subject = "redis-cluster-fixture-user"
-role = "member"
-
-[device]
-id = "{device_id}"
-display_name = "Redis Cluster fixture device"
-certificate = "{cert_path}"
-credential_id = "{credential_id}"
-
-[service]
-id = "{service_id}"
-type = "echo"
-display_name = "Redis Cluster fixture echo"
-operations = ["echo:invoke"]
-
-[grant]
-operations = ["echo:invoke"]
-''',
-        encoding="utf-8",
-    )
-    records_path.chmod(0o600)
-    return records_path
-
-
-def stock_composition_check(relay: str, fixture: LocalRedisCluster, redis_url: str) -> None:
-    """Exercise the public repeated-config CLI using two live cluster shards."""
-    listen_ports = allocate_ports(4)
-    jwks_path = fixture.root / "fixture-jwks.json"
-    jwks_path.write_text('{"keys":[]}\n', encoding="ascii")
-    config_paths = [fixture.root / "serve-east.toml", fixture.root / "serve-west.toml"]
-    write_serve_profile(
-        config_paths[0], partition="east", redis_url=redis_url, namespace="composition-acme",
-        certs=fixture.certs, listen_ports=(listen_ports[0], listen_ports[1]), jwks_path=jwks_path,
-    )
-    write_serve_profile(
-        config_paths[1], partition="west", redis_url=redis_url, namespace="composition-acme",
-        certs=fixture.certs, listen_ports=(listen_ports[2], listen_ports[3]), jwks_path=jwks_path,
-    )
-    command(
-        [relay, "check-serve-config", "--config", str(config_paths[0]), "--config", str(config_paths[1])],
-        label="stock tunnel-relay repeated-profile check-serve-config",
-        timeout_seconds=20,
-    )
-    records_path = write_cli_catalog_fixture(fixture.root, fixture.openssl, fixture.certs)
-    command(
-        [relay, "activate-first-incarnation", "--config", str(config_paths[0])],
-        label="stock tunnel-relay activate-first-incarnation",
-        timeout_seconds=30,
-    )
-    command(
-        [relay, "provision-catalog", "--config", str(config_paths[0]), "--records", str(records_path)],
-        label="stock tunnel-relay provision-catalog",
-        timeout_seconds=45,
-    )
-    repeated = command(
-        [relay, "provision-catalog", "--config", str(config_paths[0]), "--records", str(records_path)],
-        label="check repeated stock tunnel-relay provision-catalog refusal",
-        timeout_seconds=30,
-        check=False,
-    )
-    if repeated.returncode == 0:
-        raise FixtureError("stock provision-catalog silently accepted a second namespace seed")
+def prepare_binaries(root: Path, args: argparse.Namespace) -> None:
+    # Compile before starting six database servers. Cargo is serialized for
+    # every invocation, including hosts that use a shared target directory.
+    for name, argv in [
+        ("build the real exit CLI", [executable("CARGO", "cargo"), "build", "--locked",
+                                    "-p", "tunnel-exit-node", "--bin", "tunnel-exit-node"]),
+        ("build the relay and cluster tests", [*cargo_tests(), "--no-run"]),
+    ]:
+        print(name, flush=True)
+        command(argv, label=name, timeout_seconds=args.cargo_timeout,
+                cwd=root, own_process_group=True)
 
 
 def cargo_gate(root: Path, fixture: LocalRedisCluster, args: argparse.Namespace) -> None:
-    cargo = executable("CARGO", "cargo")
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", root / "target"))
     if not target_dir.is_absolute():
         target_dir = root / target_dir
@@ -599,29 +501,17 @@ def cargo_gate(root: Path, fixture: LocalRedisCluster, args: argparse.Namespace)
         }
     )
     env["CARGO_TARGET_DIR"] = str(target_dir)
-    build = [cargo, "build", "--locked", "-p", "tunnel-exit-node", "-p", "tunnel-relay"]
-    command(
-        build,
-        label="build the real exit and relay CLIs",
-        timeout_seconds=args.cargo_timeout,
-        env=env,
-        own_process_group=True,
-    )
-    relay_path = target_dir / "debug" / ("tunnel-relay.exe" if os.name == "nt" else "tunnel-relay")
-    if not relay_path.is_file():
-        raise FixtureError(f"built tunnel-relay binary is unavailable at {relay_path}")
-    stock_composition_check(str(relay_path), fixture, env["TEST_REDIS_URL"])
-    test_command = [
-        cargo, "test", "--locked", "-p", "tunnel-test-harness", "--test", "redis_cluster_acceptance",
-        "--", "--ignored", "--exact", "real_tls_cluster_shards_transfer_and_failover",
-    ]
-    command(
-        test_command,
-        label="run real TLS Redis Cluster acceptance test",
-        timeout_seconds=args.cargo_timeout,
-        env=env,
-        own_process_group=True,
-    )
+    env["TUNNEL_EXIT_NODE_BIN"] = str(target_dir / "debug" / "tunnel-exit-node")
+    env["TUNNEL_CATALOG_REDIS_URL"] = env["TEST_REDIS_URL"]
+    env.pop("M6C21_KEEP_WORKDIR", None)
+    for _, name in TESTS:
+        result = command(
+            [*cargo_tests(), "--", "--ignored", "--exact", name],
+            label=name, timeout_seconds=args.cargo_timeout, env=env,
+            cwd=root, own_process_group=True,
+        )
+        check_test_count(result.stdout, name)
+        print(f"passed {name}", flush=True)
 
 
 def parse_args() -> argparse.Namespace:
@@ -639,6 +529,7 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> int:
     args = parse_args()
+    os.umask(0o077)
     if os.name != "posix":
         raise FixtureError("this native redis-server process fixture currently requires a Unix host")
     redis_server = executable("REDIS_SERVER", "redis-server")
@@ -647,6 +538,9 @@ def main() -> int:
     command([redis_server, "--version"], label="inspect redis-server version", timeout_seconds=5)
     command([redis_cli, "--version"], label="inspect redis-cli version", timeout_seconds=5)
     command([openssl, "version"], label="inspect OpenSSL version", timeout_seconds=5)
+
+    if not args.skip_cargo:
+        prepare_binaries(ROOT, args)
 
     temp_root = Path(tempfile.mkdtemp(prefix="agentuplink-redis-cluster-"))
     temp_root.chmod(0o700)

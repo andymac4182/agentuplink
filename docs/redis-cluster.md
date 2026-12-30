@@ -3,8 +3,8 @@
 The relay keeps the standalone Redis profile as its default. Add
 `[redis_cluster]` only when the operator has provisioned one fixed catalog
 realm in Redis Cluster or cluster-mode-enabled Valkey. Redis Cluster is a
-catalog sharding choice; it does not change relay owner routing, tenant
-authorization, or the signed peer-membership authority. A caller cannot select
+catalog sharding choice. Relay owner routing, tenant authorization and the
+signed peer-membership authority still apply. A caller cannot select
 a partition or a Redis node.
 
 ```toml
@@ -32,34 +32,50 @@ nonzero database, a reader endpoint, or a serverless endpoint.
 Keep the URL and any Redis TLS private key in owner-only files as described in
 [redis-tls.md](redis-tls.md).
 
+Use 1–31 ASCII letters, digits, dots, hyphens or underscores for `partition`.
+List 1–64 distinct lower-case DNS names or canonical IP addresses. Configure
+the servers to advertise endpoints covered by their TLS certificates. Keep
+`redis_transport` off. The cluster-aware connection handles discovery and
+reauthenticates with the configured ACL credentials and Redis TLS material
+on every connection. The seed and eligible primaries must permit `PING`,
+`INFO server`, `CLUSTER SLOTS`, `CLUSTER NODES`, `CLUSTER MYID`,
+`CLUSTER INFO` and `ROLE` as well as the normal catalog operations. Check
+these capabilities before cutover to a managed service.
+
 ## Key placement and profiles
 
 For namespace `acme` and partition `east`, catalog keys begin with
 `tunnel-catalog:acme:{acme:east}:`. The hash tag places every key for that
 profile in one Redis Cluster slot, preserving the catalog's tenant-scoped
 atomic Lua operations, authorization checks, revocation updates, owner leases,
-and fencing. Another profile can use the same namespace with a different
+and fencing. The relay checks the configured incarnation and the primary's identity in
+the same Lua operation as each catalog authorization or mutation. A staged
+connection may inspect a recovery snapshot, but it cannot serve the previous
+primary's grants before approval. The two exceptions are the explicit
+first-activation script, which requires an empty partition, and the
+authority check itself. Another profile can use the same namespace with a different
 partition, such as `{acme:west}`, and Redis Cluster can place those slots on
 different primaries.
 
 One `ServeConfig` selects one partition. It does not hash tenants at request
 time. Assign each independent realm to its own operator-managed profile and
 route its configured public names to that profile. Use a distinct
-`cluster.deployment_id`, deployment incarnation, node identities, membership
-records, and recovery approval scope for each partition realm. Relays and
+deployment incarnation and recovery approval scope for each partition.
+Peer clusters also use distinct `cluster.deployment_id`, node identities and
+membership records. Relays and
 embedded callers that share one realm use the same namespace, partition,
 endpoint source, and incarnation. Their tenant IDs and catalog records remain
 tenant-scoped inside that partition.
 
 The partition name is configuration only. Public request headers, identities,
 tenant names, and service names never affect Redis node selection. `allowed_hosts`
-constrains the operator endpoint and all hosts accepted from topology refresh;
-an unexpected host or unavailable allowed primary fails the operation closed.
-MOVED/ASK handling and topology refresh are bounded by the catalog Redis
-Cluster transport. A read may be retried only under its bounded read rules. A
-write with an uncertain outcome is returned as unknown and must not be replayed
-automatically; reconcile the authoritative records before issuing another
-operator action.
+constrains the operator endpoint and all hosts accepted from topology refresh.
+An unexpected host or unavailable allowed primary fails the operation closed.
+On `MOVED` or `ASK`, the current operation fails and that connection is
+retired. A later operation can rediscover the primary through the configured
+seed. A redirect never supplies credentials or selects the next endpoint.
+Reconcile any uncertain write against authoritative records before issuing
+another operator action.
 
 The separate `[public]` address store is not part of the catalog partition
 connection. This release refuses `[public]` together with `[redis_cluster]`
@@ -68,10 +84,31 @@ relay and `[embedded]` catalog paths do use the configured partition.
 
 ### Stock multi-profile composition
 
-The stock relay's grouped multi-profile `--config` composition is being added
-separately. **Placeholder for its 2–16 profile command, common endpoint source,
-and operator routing instructions.** Each member remains a complete
-single-partition `ServeConfig` and independently provisions its own realm.
+The stock relay can serve 2–16 independent partitions in one process. Prepare
+a complete file for each partition. For example, use `east` with consumer and
+device ports 8443 and 9443, and `west` with ports 8444 and 9444. Route each
+realm to its own listener pair. Do not use a caller-supplied header to choose
+the pair. Keep traffic disabled until the whole group reports readiness.
+
+```sh
+tunnel-relay check-serve-config --config east.toml --config west.toml
+tunnel-relay serve --config east.toml --config west.toml
+```
+
+Every file must select the same `redis_namespace` and exactly the same
+`redis_url_path` or inline `redis_url`. The offline check reports the slot of
+each partition and rejects duplicate slots or overlapping fixed listener
+addresses before loading credentials. Distinct slots can share a primary.
+Check the actual slot map for distribution and choose partition names
+before provisioning. A startup failure drains already-started members.
+A stop signal or an unexpected listener shutdown drains the group. A Redis
+failure leaves the affected partition subject to its own authority checks.
+
+The grouped command is for stock single-relay profiles. Use one configuration
+per process for peer clusters, or one embedded instance per partition. Every
+administrative command takes one file and operates on just that partition.
+An operation across realms requires separate outcomes and reconciliation for
+each. No global transaction spans these slots.
 
 ## Provisioning a new realm
 
@@ -92,12 +129,12 @@ single-partition `ServeConfig` and independently provisions its own realm.
 4. Initialize the new partition explicitly with
    `tunnel-relay activate-first-incarnation --config relay.toml`, then seed its
    initial catalog with `tunnel-relay provision-catalog --config relay.toml
-   --records records.toml`. Both commands use the configured partition; neither
-   silently falls back to standalone Redis. The initial activation refuses a
+   --records records.toml`. Both commands use the configured partition.
+   The initial activation refuses a
    namespace/partition that is already active. Keep the operator record source
    complete and protect it like other provisioning input.
-5. Publish and verify membership for the partition's relay `deployment_id`,
-   then start its relays or embedded hosts. Verify that all replicas use the
+5. For peer clusters, publish and verify membership for the partition's
+   relay `deployment_id`. Start the relays or embedded hosts. Verify that all replicas use the
    same partition and allow-list before directing traffic to them.
 
 Do not configure `redis_restart_continuity_seconds` or
@@ -105,6 +142,24 @@ Do not configure `redis_restart_continuity_seconds` or
 is also refused. Those single-relay shortcuts cannot establish continuity
 across slot movement, primary replacement, or a changed Redis run. Cluster
 recovery must use the explicit signed recovery workflow.
+
+For a single relay add a separate recovery identity and durable version
+fence in each partition file. For a relay peer cluster omit
+`recovery.deployment_id` and use its existing `cluster.deployment_id`.
+
+```toml
+[recovery]
+deployment_id = "catalog-east"
+fence_path = "/var/lib/agentuplink/east-recovery-fence.json"
+trusted_keys_path = "/etc/agentuplink/recovery-trust.json"
+```
+
+Run `tunnel-relay recovery-initialize --config east.toml` once when establishing
+the external recovery authority. Protect and preserve the resulting file.
+For this example the signed namespace, observation and fence identity are
+`acme:east`. The connection still uses base namespace `acme`. An approval for
+`acme:west` is invalid here. Treat the observed Redis run identity as opaque.
+It binds the verified primary node, configuration epoch and process run.
 
 ## Migration from standalone Redis
 
@@ -144,10 +199,10 @@ history cannot be reconciled, leave the realm unavailable.
 
 Redis Cluster redirects and topology changes do not change the operator's
 partition identity. The client follows only topology verified under the fixed
-`allowed_hosts`; it does not accept a client-provided node address. Same-slot
-scripts remain atomic during ordinary routing and slot movement. A partial
-response or lost write acknowledgment is still an ambiguous outcome: do not
-repeat a dispatched mutation just because a new primary is available.
+`allowed_hosts`. A migration can temporarily prevent a same-slot script from
+running. A partial response or lost write acknowledgment leaves the outcome
+uncertain. Never repeat a dispatched mutation just because a new primary is
+available.
 
 Redis replication can lose acknowledged writes during failover. A promoted
 primary is not proof that catalog updates, revocations, or owner fences are
@@ -169,7 +224,7 @@ run identity, durable contents, or revocation history is uncertain:
    The recovery workflow connects to the same fixed partition and activates
    only after validating the external approval and observation. A timeout or
    unknown activation outcome requires a new observation and a higher fresh
-   approval; never replay the old approval.
+   approval. Never replay the old approval.
 5. Start every relay with the new incarnation and require fresh device
    sessions. Confirm current grants and revocations before restoring traffic.
 
@@ -177,3 +232,30 @@ Each partition has an independent operational recovery and rollback decision.
 Do not restore leases, presence, or tickets from a backup, and do not reuse
 another partition's recovery approval. Existing standalone behavior remains
 unchanged when `[redis_cluster]` is absent.
+
+## Local acceptance
+
+Use a Unix host with Python 3, OpenSSL, the pinned Rust toolchain and TLS-enabled
+Redis 7.2 or later with redis-cli. Run from the repository root.
+
+```sh
+python3 -B scripts/test_verify_redis_cluster.py
+python3 -B scripts/verify-redis-cluster.py
+```
+
+The second command builds the CLIs and tests, starts three loopback primaries
+and three replicas, and generates a temporary CA, client certificates and ACL
+password. It needs no cloud account. It provisions two partitions with the same
+tenant, device and service identifiers. One relay process must serve the right
+exit on each listener, deny a caller from the other partition and shut down
+all listeners together. The harness then performs authenticated device calls,
+moves a slot, promotes a replica, checks that revoked credentials and consumed
+tickets stay unusable, and tests partition-scoped signed recovery. A changed
+primary cannot authorize a fresh call until recovery. The fixture removes
+only the processes and files it owns.
+
+Use `--skip-cargo` for a Redis and TLS setup check alone. A successful setup
+check does not qualify routing, calls or failover. Verify the exact commands,
+TLS names, ACL and operational failover policy on the target managed service
+before enabling traffic. The loopback fixture exercises Redis, not a managed
+Valkey deployment.

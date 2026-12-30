@@ -5,6 +5,11 @@ The [caller verification guide](../docs/caller-verification.md) pairs
 and a local verifier. Service, delegated-user and staff access each have
 an explicit route policy.
 
+The [protected proxy profile](protected-proxy-relay.toml) shows how a
+[trusted gateway](../docs/protected-proxy.md) can forward a device's viewer
+certificate on a dedicated mTLS listener. See the [Redis Cluster guide](../docs/redis-cluster.md)
+to deploy independent catalog partitions with the same relay binary.
+
 ## Sample applications for the embedding libraries
 
 Two small applications to copy from when you embed agentuplink in your own
