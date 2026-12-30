@@ -2088,6 +2088,7 @@ dependencies = [
  "mesh-test-support",
  "mesh-transport",
  "redis-transport",
+ "serde_json",
  "sha2",
  "tempfile",
  "tokio",

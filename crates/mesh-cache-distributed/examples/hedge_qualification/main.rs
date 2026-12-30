@@ -4,6 +4,11 @@
 //! incremental staging verifier without a relay, Redis, or network sockets.
 #![forbid(unsafe_code)]
 
+mod report;
+mod schedule;
+
+use report::{Operation, Run, tradeoff_json};
+use schedule::{StartGate, StartSchedule};
 use std::{
     env,
     future::Future,
@@ -11,8 +16,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
-        mpsc::{self, SyncSender},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     thread,
@@ -27,7 +31,6 @@ use mesh_cache_distributed::{
     stream::{Verifier, verify_to_stage},
 };
 use mesh_test_support::{
-    fault_schedule::{FaultSchedule, FaultScheduleRun, FaultTrace},
     measurement::{
         LoadModel, LogicalOperation, MeasurementCollector, MeasurementPlan, MeasurementRecord,
         OperationOutcome, compare_matched,
@@ -37,14 +40,12 @@ use mesh_test_support::{
 use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::Notify,
     time::{self, Instant},
 };
 
 const HEDGE_AFTER: Duration = Duration::from_millis(40);
 const PEER_DEADLINE: Duration = Duration::from_millis(250);
 const READ_DEADLINE: Duration = Duration::from_millis(300);
-const SCHEDULE_TIMEOUT: Duration = Duration::from_secs(10);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(1);
 const PEER_PAYLOAD_CHUNK: usize = 1024;
 const MAX_ROUNDS: u32 = 5;
@@ -146,6 +147,11 @@ async fn run() -> Result<(), String> {
             for hedged in variants {
                 let (record, observation) =
                     run_variant(&args, &metadata, &fixtures, scenario, repeat, hedged).await?;
+                // Retain actual execution order, including the reversed pairs.
+                output.push_str(&record.to_json_line());
+                output.push('\n');
+                output.push_str(&observation.to_json_line(&record));
+                output.push('\n');
                 if hedged {
                     hedged_records.push(record);
                     hedged_observations.push(observation);
@@ -158,49 +164,14 @@ async fn run() -> Result<(), String> {
 
         let comparison = compare_matched(&unhedged_records, &hedged_records)?;
         assert_slow_hedge_improves_latency(scenario, &unhedged_records, &hedged_records)?;
-        let tradeoff = tradeoff_json(
-            scenario,
-            args.seed,
-            &unhedged_records,
-            &hedged_records,
-            &unhedged_observations,
-            &hedged_observations,
-        )?;
-        let mut runs = unhedged_observations
-            .iter()
-            .map(|observation| {
-                let record = unhedged_records
-                    .iter()
-                    .find(|record| record.plan.repeat == observation.repeat)
-                    .expect("matched observation has a measurement record");
-                (record, observation)
-            })
-            .chain(hedged_observations.iter().map(|observation| {
-                let record = hedged_records
-                    .iter()
-                    .find(|record| record.plan.repeat == observation.repeat)
-                    .expect("matched observation has a measurement record");
-                (record, observation)
-            }))
-            .collect::<Vec<_>>();
-        runs.sort_by(
-            |(left_record, left_observation), (right_record, right_observation)| {
-                left_record
-                    .plan
-                    .repeat
-                    .cmp(&right_record.plan.repeat)
-                    .then_with(|| left_observation.variant.cmp(&right_observation.variant))
-            },
-        );
-        for (record, observation) in runs {
-            output.push_str(&record.to_json_line());
-            output.push('\n');
-            output.push_str(&observation.to_json_line());
-            output.push('\n');
-        }
         output.push_str(&comparison.to_json_line());
         output.push('\n');
-        output.push_str(&tradeoff);
+        output.push_str(&tradeoff_json(
+            scenario.name,
+            args.seed,
+            &unhedged_observations,
+            &hedged_observations,
+        )?);
         output.push('\n');
     }
 
@@ -223,7 +194,7 @@ async fn run_variant(
     scenario: Scenario,
     repeat: u32,
     hedged: bool,
-) -> Result<(MeasurementRecord, HedgeRunObservation), String> {
+) -> Result<(MeasurementRecord, Run), String> {
     let attempt_limit = 2usize;
     let concurrency_limit = if hedged { 2usize } else { 1usize };
     let ordered_peers = Placement::new(1, args.seed)
@@ -511,7 +482,7 @@ async fn run_variant(
             })
             .map_err(|error| format!("recording {} measurement: {error}", scenario.name))?;
 
-        operation_observations.push(HedgeOperationObservation {
+        operation_observations.push(Operation {
             id: operation_id as u64,
             primary_peer: operation.primary_peer,
             alternate_peer: operation.alternate_peer,
@@ -542,17 +513,12 @@ async fn run_variant(
             .failure()
             .unwrap_or_else(|| "measurement did not pass its sample gate".to_owned()));
     }
-    let observation = HedgeRunObservation {
-        scenario: scenario.name.to_owned(),
+    let observation = Run::new(
         repeat,
-        variant: record.plan.variant.clone(),
-        match_id: record.plan.match_id.clone().expect("paired hedge plan"),
-        seed: args.seed,
-        p50_latency_ns: record.summary.latency.p50_ns,
-        p95_latency_ns: record.summary.latency.p95_ns,
+        record.summary.latency.p50_ns,
         fault_schedule_trace,
-        operations: operation_observations,
-    };
+        operation_observations,
+    );
     Ok((record, observation))
 }
 
@@ -1056,401 +1022,6 @@ fn poll_delay(
     }
 }
 
-struct StartGate {
-    request: SyncSender<()>,
-    state: AtomicU8,
-    notify: Notify,
-}
-
-impl StartGate {
-    fn new() -> (Arc<Self>, mpsc::Receiver<()>) {
-        let (request, receiver) = mpsc::sync_channel(1);
-        (
-            Arc::new(Self {
-                request,
-                state: AtomicU8::new(0),
-                notify: Notify::new(),
-            }),
-            receiver,
-        )
-    }
-
-    async fn wait_for_start(&self) -> Result<(), io::Error> {
-        self.request
-            .try_send(())
-            .map_err(|error| io::Error::other(format!("fault gate request failed: {error}")))?;
-        loop {
-            match self.state.load(Ordering::Acquire) {
-                1 => return Ok(()),
-                2 => return Err(io::Error::other("fault schedule rejected peer start")),
-                _ => self.notify.notified().await,
-            }
-        }
-    }
-
-    fn release(&self, succeeded: bool) {
-        self.state
-            .store(if succeeded { 1 } else { 2 }, Ordering::Release);
-        self.notify.notify_one();
-    }
-}
-
-type GateWorker = thread::JoinHandle<Result<(), String>>;
-type GateSequence = (Vec<Arc<StartGate>>, GateWorker);
-
-struct StartSchedule {
-    primary_gates: Vec<Arc<StartGate>>,
-    alternate_gates: Option<Vec<Arc<StartGate>>>,
-    workers: Vec<GateWorker>,
-    controller: thread::JoinHandle<Result<FaultTrace, String>>,
-    planned: FaultTrace,
-}
-
-impl StartSchedule {
-    fn new(seed: u64, operations: usize, include_alternate: bool) -> Result<Self, String> {
-        let mut schedule = FaultSchedule::new(seed);
-        for dependency in ["peer-deadline", "first-byte-delay", "midstream-stall"] {
-            schedule
-                .note_real_time_dependency(dependency)
-                .map_err(|error| error.to_string())?;
-        }
-        for operation in 0..operations {
-            schedule
-                .push_step("primary", format!("request-{operation}"))
-                .map_err(|error| error.to_string())?;
-            if include_alternate {
-                schedule
-                    .push_step("alternate", format!("request-{operation}"))
-                    .map_err(|error| error.to_string())?;
-            }
-        }
-        let planned = schedule.trace();
-        let step_count = planned.steps().len();
-        let mut run = schedule.start();
-        let (primary_gates, primary_worker) =
-            schedule_gate_sequence(&mut run, "primary", operations)?;
-        let (alternate_gates, alternate_worker) = if include_alternate {
-            let (gates, worker) = schedule_gate_sequence(&mut run, "alternate", operations)?;
-            (Some(gates), Some(worker))
-        } else {
-            (None, None)
-        };
-        let controller = thread::Builder::new()
-            .name("hedge-fault-schedule".to_owned())
-            .spawn(move || {
-                for _ in 0..step_count {
-                    run.release_next(SCHEDULE_TIMEOUT)
-                        .map_err(|error| error.to_string())?;
-                }
-                run.finish().map_err(|error| error.to_string())
-            })
-            .map_err(|error| format!("could not start fault schedule: {error}"))?;
-        let mut workers = vec![primary_worker];
-        if let Some(worker) = alternate_worker {
-            workers.push(worker);
-        }
-        Ok(Self {
-            primary_gates,
-            alternate_gates,
-            workers,
-            controller,
-            planned,
-        })
-    }
-
-    fn finish(self) -> Result<String, String> {
-        let mut worker_error = None;
-        for participant in self.workers {
-            match participant.join() {
-                Ok(Ok(())) => {}
-                Ok(Err(error)) => {
-                    worker_error.get_or_insert(error);
-                }
-                Err(_) => {
-                    worker_error
-                        .get_or_insert_with(|| "fault schedule participant panicked".to_owned());
-                }
-            }
-        }
-        let observed = self
-            .controller
-            .join()
-            .map_err(|_| "fault schedule controller panicked".to_owned())??;
-        if let Some(error) = worker_error {
-            return Err(error);
-        }
-        if observed != self.planned {
-            return Err("observed fault schedule differs from its replay plan".to_owned());
-        }
-        Ok(observed.to_text())
-    }
-}
-
-fn schedule_gate_sequence(
-    run: &mut FaultScheduleRun,
-    name: &'static str,
-    operations: usize,
-) -> Result<GateSequence, String> {
-    let participant = run
-        .participant(name, SCHEDULE_TIMEOUT)
-        .map_err(|error| error.to_string())?;
-    let mut gates = Vec::with_capacity(operations);
-    let mut receivers = Vec::with_capacity(operations);
-    for _ in 0..operations {
-        let (gate, receiver) = StartGate::new();
-        gates.push(gate);
-        receivers.push(receiver);
-    }
-    let worker_gates = gates.clone();
-    let worker = thread::Builder::new()
-        .name(format!("hedge-fault-{name}"))
-        .spawn(move || {
-            for (index, (receiver, gate)) in receivers.into_iter().zip(worker_gates).enumerate() {
-                let result = receiver
-                    .recv_timeout(SCHEDULE_TIMEOUT)
-                    .map_err(|error| format!("{name} request {index} was not reached: {error}"))
-                    .and_then(|()| {
-                        participant
-                            .step(format!("request-{index}"))
-                            .map_err(|error| error.to_string())
-                    });
-                gate.release(result.is_ok());
-                result?;
-            }
-            Ok(())
-        })
-        .map_err(|error| format!("could not start {name} schedule participant: {error}"))?;
-    Ok((gates, worker))
-}
-
-struct HedgeOperationObservation {
-    id: u64,
-    primary_peer: String,
-    alternate_peer: String,
-    winner_peer: String,
-    winner_latency_ns: u64,
-    primary_start_ns: u64,
-    alternate_start_ns: Option<u64>,
-    attempts: usize,
-    logical_bytes: u64,
-    peer_payload_bytes_received: u64,
-    loser_bytes_before_cancel: u64,
-    loser_bytes_after_cancel: u64,
-    origin_calls: usize,
-    attempt_limit: usize,
-    concurrency_limit: usize,
-    peak_peer_concurrency: usize,
-    canceled_attempts: usize,
-    stages_created: usize,
-    stages_dropped: usize,
-}
-
-struct HedgeRunObservation {
-    scenario: String,
-    repeat: u32,
-    variant: String,
-    match_id: String,
-    seed: u64,
-    p50_latency_ns: Option<u64>,
-    p95_latency_ns: Option<u64>,
-    fault_schedule_trace: String,
-    operations: Vec<HedgeOperationObservation>,
-}
-
-impl HedgeRunObservation {
-    fn attempts(&self) -> usize {
-        self.operations
-            .iter()
-            .map(|operation| operation.attempts)
-            .sum()
-    }
-
-    fn logical_bytes(&self) -> u64 {
-        self.operations
-            .iter()
-            .map(|operation| operation.logical_bytes)
-            .sum()
-    }
-
-    fn peer_payload_bytes(&self) -> u64 {
-        self.operations
-            .iter()
-            .map(|operation| operation.peer_payload_bytes_received)
-            .sum()
-    }
-
-    fn loser_bytes_before(&self) -> u64 {
-        self.operations
-            .iter()
-            .map(|operation| operation.loser_bytes_before_cancel)
-            .sum()
-    }
-
-    fn loser_bytes_after(&self) -> u64 {
-        self.operations
-            .iter()
-            .map(|operation| operation.loser_bytes_after_cancel)
-            .sum()
-    }
-
-    fn origin_calls(&self) -> usize {
-        self.operations
-            .iter()
-            .map(|operation| operation.origin_calls)
-            .sum()
-    }
-
-    fn canceled_attempts(&self) -> usize {
-        self.operations
-            .iter()
-            .map(|operation| operation.canceled_attempts)
-            .sum()
-    }
-
-    fn peak_concurrency(&self) -> usize {
-        self.operations
-            .iter()
-            .map(|operation| operation.peak_peer_concurrency)
-            .max()
-            .unwrap_or_default()
-    }
-
-    fn stages_created(&self) -> usize {
-        self.operations
-            .iter()
-            .map(|operation| operation.stages_created)
-            .sum()
-    }
-
-    fn stages_dropped(&self) -> usize {
-        self.operations
-            .iter()
-            .map(|operation| operation.stages_dropped)
-            .sum()
-    }
-
-    fn to_json_line(&self) -> String {
-        let operations = self
-            .operations
-            .iter()
-            .map(operation_json)
-            .collect::<Vec<_>>()
-            .join(",");
-        let wasted = self
-            .peer_payload_bytes()
-            .saturating_sub(self.logical_bytes());
-        format!(
-            "{{\"schema_version\":1,\"record_type\":\"hedge_observation\",\"scenario\":{},\"seed\":{},\"repeat\":{},\"variant\":{},\"match_id\":{},\"load_model\":\"closed_loop\",\"load_concurrency\":1,\"hedge_after_ms\":{},\"p50_latency_ns\":{},\"p95_latency_ns\":{},\"attempts\":{},\"logical_bytes\":{},\"peer_payload_bytes_received\":{},\"wasted_peer_payload_bytes\":{},\"loser_bytes_before_cancel\":{},\"loser_bytes_after_cancel\":{},\"origin_calls\":{},\"peak_peer_concurrency\":{},\"canceled_attempts\":{},\"stages_created\":{},\"stages_dropped\":{},\"stage_cleanup_verified\":{},\"fault_schedule_trace\":{},\"operations\":[{operations}]}}",
-            json_string(&self.scenario),
-            self.seed,
-            self.repeat,
-            json_string(&self.variant),
-            json_string(&self.match_id),
-            HEDGE_AFTER.as_millis(),
-            json_option_u64(self.p50_latency_ns),
-            json_option_u64(self.p95_latency_ns),
-            self.attempts(),
-            self.logical_bytes(),
-            self.peer_payload_bytes(),
-            wasted,
-            self.loser_bytes_before(),
-            self.loser_bytes_after(),
-            self.origin_calls(),
-            self.peak_concurrency(),
-            self.canceled_attempts(),
-            self.stages_created(),
-            self.stages_dropped(),
-            self.stages_created() == self.stages_dropped(),
-            json_string(&self.fault_schedule_trace),
-        )
-    }
-}
-
-fn operation_json(operation: &HedgeOperationObservation) -> String {
-    let start_order = match operation.alternate_start_ns {
-        Some(_) => "[\"primary\",\"alternate\"]",
-        None => "[\"primary\"]",
-    };
-    format!(
-        "{{\"id\":{},\"primary_peer\":{},\"alternate_peer\":{},\"start_order\":{},\"winner_peer\":{},\"winner_latency_ns\":{},\"primary_start_ns\":{},\"alternate_start_ns\":{},\"attempts\":{},\"attempt_limit\":{},\"concurrency_limit\":{},\"peak_peer_concurrency\":{},\"logical_bytes\":{},\"peer_payload_bytes_received\":{},\"loser_bytes_before_cancel\":{},\"loser_bytes_after_cancel\":{},\"origin_calls\":{},\"canceled_attempts\":{},\"stages_created\":{},\"stages_dropped\":{},\"stage_cleanup_verified\":{}}}",
-        operation.id,
-        json_string(&operation.primary_peer),
-        json_string(&operation.alternate_peer),
-        start_order,
-        json_string(&operation.winner_peer),
-        operation.winner_latency_ns,
-        operation.primary_start_ns,
-        json_option_u64(operation.alternate_start_ns),
-        operation.attempts,
-        operation.attempt_limit,
-        operation.concurrency_limit,
-        operation.peak_peer_concurrency,
-        operation.logical_bytes,
-        operation.peer_payload_bytes_received,
-        operation.loser_bytes_before_cancel,
-        operation.loser_bytes_after_cancel,
-        operation.origin_calls,
-        operation.canceled_attempts,
-        operation.stages_created,
-        operation.stages_dropped,
-        operation.stages_created == operation.stages_dropped,
-    )
-}
-
-fn tradeoff_json(
-    scenario: Scenario,
-    seed: u64,
-    unhedged_records: &[MeasurementRecord],
-    hedged_records: &[MeasurementRecord],
-    unhedged: &[HedgeRunObservation],
-    hedged: &[HedgeRunObservation],
-) -> Result<String, String> {
-    let mut pairs = Vec::with_capacity(unhedged.len());
-    for baseline in unhedged {
-        let candidate = hedged
-            .iter()
-            .find(|observation| observation.repeat == baseline.repeat)
-            .ok_or_else(|| format!("missing hedged repeat {}", baseline.repeat))?;
-        let baseline_record = unhedged_records
-            .iter()
-            .find(|record| record.plan.repeat == baseline.repeat)
-            .ok_or_else(|| format!("missing unhedged measurement {}", baseline.repeat))?;
-        let candidate_record = hedged_records
-            .iter()
-            .find(|record| record.plan.repeat == baseline.repeat)
-            .ok_or_else(|| format!("missing hedged measurement {}", baseline.repeat))?;
-        let base_p50 = baseline_record.summary.latency.p50_ns;
-        let hedge_p50 = candidate_record.summary.latency.p50_ns;
-        let delta = base_p50
-            .zip(hedge_p50)
-            .map(|(base, hedge)| hedge as i128 - base as i128);
-        pairs.push(format!(
-            "{{\"repeat\":{},\"unhedged_p50_latency_ns\":{},\"hedged_p50_latency_ns\":{},\"hedged_minus_unhedged_p50_ns\":{},\"unhedged_wasted_peer_payload_bytes\":{},\"hedged_wasted_peer_payload_bytes\":{},\"unhedged_loser_bytes_before_cancel\":{},\"hedged_loser_bytes_before_cancel\":{},\"hedged_loser_bytes_after_cancel\":{},\"unhedged_duplicate_attempts\":{},\"hedged_duplicate_attempts\":{},\"unhedged_origin_calls\":{},\"hedged_origin_calls\":{}}}",
-            baseline.repeat,
-            json_option_u64(base_p50),
-            json_option_u64(hedge_p50),
-            delta.map_or_else(|| "null".to_owned(), |value| value.to_string()),
-            baseline.peer_payload_bytes().saturating_sub(baseline.logical_bytes()),
-            candidate.peer_payload_bytes().saturating_sub(candidate.logical_bytes()),
-            baseline.loser_bytes_before(),
-            candidate.loser_bytes_before(),
-            candidate.loser_bytes_after(),
-            baseline.attempts().saturating_sub(baseline.operations.len()),
-            candidate.attempts().saturating_sub(candidate.operations.len()),
-            baseline.origin_calls(),
-            candidate.origin_calls(),
-        ));
-    }
-    Ok(format!(
-        "{{\"schema_version\":1,\"record_type\":\"hedge_latency_waste_tradeoff\",\"scenario\":{},\"seed\":{},\"match_id\":{},\"load_model\":\"closed_loop\",\"load_concurrency\":1,\"operations_per_repeat\":{},\"pairs\":[{}]}}",
-        json_string(scenario.name),
-        seed,
-        json_string(&format!("mesh-hedge-354-{}", scenario.name)),
-        unhedged.first().map_or(0, |run| run.operations.len()),
-        pairs.join(","),
-    ))
-}
-
 async fn wait_for_cleanup(stats: &OperationStats) -> Result<(), String> {
     time::timeout(CLEANUP_TIMEOUT, async {
         loop {
@@ -1516,30 +1087,6 @@ fn schedule_seed(seed: u64, repeat: u32, operation: u64) -> u64 {
 
 fn duration_ns(duration: Duration) -> u64 {
     duration.as_nanos().min(u128::from(u64::MAX)) as u64
-}
-
-fn json_option_u64(value: Option<u64>) -> String {
-    value.map_or_else(|| "null".to_owned(), |value| value.to_string())
-}
-
-fn json_string(value: &str) -> String {
-    let mut output = String::with_capacity(value.len() + 2);
-    output.push('"');
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            character if character.is_control() => {
-                output.push_str(&format!("\\u{:04x}", character as u32));
-            }
-            character => output.push(character),
-        }
-    }
-    output.push('"');
-    output
 }
 
 impl Args {
