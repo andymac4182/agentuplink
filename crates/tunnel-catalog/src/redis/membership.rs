@@ -3,10 +3,13 @@
 use serde::{Deserialize, Serialize};
 
 use super::{
-    LUA_DECIMAL_HELPERS, RedisCatalog, RedisTlsOptions, SCRIPT_PUBLISH_MEMBERSHIP_DIRECTORY,
-    SCRIPT_READ_MEMBERSHIP_DIRECTORY, parse_u64_decimal,
+    LUA_DECIMAL_HELPERS, RedisCatalog, RedisClusterConfig, RedisTlsOptions,
+    SCRIPT_PUBLISH_MEMBERSHIP_DIRECTORY, SCRIPT_READ_MEMBERSHIP_DIRECTORY, parse_u64_decimal,
 };
-use crate::{CatalogError, MAX_SIGNED_MEMBERSHIP_RECORDS, SignedMembershipRecord, cluster};
+use crate::{
+    CatalogConnectionError, CatalogError, MAX_SIGNED_MEMBERSHIP_RECORDS, SignedMembershipRecord,
+    cluster,
+};
 
 /// Redis stores one envelope per node in the directory hash.  The version is
 /// encoded as a decimal string so Lua comparisons remain exact for the full
@@ -41,9 +44,10 @@ impl std::fmt::Debug for RedisMembershipPublisher {
 }
 
 impl RedisMembershipPublisher {
-    /// The verified Redis process this publisher is bound to. An operator
-    /// authority must compare it with its independently approved durable run
-    /// before publishing; connecting must never approve a new Redis run.
+    /// The verified Redis authority identity this publisher is bound to. An
+    /// operator authority must compare it with its independently approved
+    /// durable run before publishing; connecting must never approve a new
+    /// Redis authority identity.
     pub fn bound_redis_run_id(&self) -> String {
         self.catalog.bound_redis_run_id()
     }
@@ -68,6 +72,21 @@ impl RedisMembershipPublisher {
     ) -> Result<Self, CatalogError> {
         Ok(Self {
             catalog: RedisCatalog::connect_with_tls(redis_url, namespace, tls).await?,
+        })
+    }
+
+    /// Open an operator-only publisher for one explicit Redis Cluster
+    /// partition. Recovery and authority activation remain separate from this
+    /// staged connection, as they are for [`RedisCatalog`].
+    pub async fn connect_cluster_staged(
+        redis_url: &str,
+        namespace: &str,
+        tls: Option<RedisTlsOptions>,
+        cluster: &RedisClusterConfig,
+    ) -> Result<Self, CatalogConnectionError> {
+        Ok(Self {
+            catalog: RedisCatalog::connect_cluster_staged(redis_url, namespace, tls, cluster)
+                .await?,
         })
     }
 
@@ -127,13 +146,15 @@ impl RedisCatalog {
     ) -> Result<Vec<String>, CatalogError> {
         // Not by hash: the publisher's Redis user, as the guide sets it up, may
         // run EVAL and not EVALSHA.
+        let directory_key = self.signed_membership_directory_key();
+        self.validate_cluster_keys(std::slice::from_ref(&directory_key))?;
         let mut command = redis::cmd("EVAL");
         command
             .arg(format!(
                 "{LUA_DECIMAL_HELPERS}{SCRIPT_PUBLISH_MEMBERSHIP_DIRECTORY}"
             ))
             .arg(1_i64)
-            .arg(self.signed_membership_directory_key())
+            .arg(directory_key)
             .arg(node_id)
             .arg(version)
             .arg(envelope)

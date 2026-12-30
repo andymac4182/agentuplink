@@ -18,7 +18,8 @@ use tokio::time::Instant;
 
 use super::{
     REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT, batch::BatchedConnection,
-    catalog_connection_error, open_verified_connection_with, parse_redis_run_id, transport,
+    catalog_connection_error, cluster_routing::ClusterConnector, open_verified_connection_with,
+    parse_redis_run_id, transport,
 };
 use crate::{
     CatalogError,
@@ -30,6 +31,7 @@ use crate::{
 pub(super) enum Connector {
     RedisRs(Arc<RedisRs>),
     Transport(Arc<dyn Opens>),
+    Cluster(Arc<ClusterConnector>),
 }
 
 pub(super) struct RedisRs {
@@ -51,12 +53,17 @@ impl Connector {
         match (self, other) {
             (Self::RedisRs(a), Self::RedisRs(b)) => Arc::ptr_eq(a, b),
             (Self::Transport(a), Self::Transport(b)) => Arc::ptr_eq(a, b),
+            (Self::Cluster(a), Self::Cluster(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
 
     pub(super) fn redis_rs(client: redis::Client, config: redis::AsyncConnectionConfig) -> Self {
         Self::RedisRs(Arc::new(RedisRs { client, config }))
+    }
+
+    pub(super) fn cluster(router: Arc<ClusterConnector>) -> Self {
+        Self::Cluster(router)
     }
 
     /// `redis-transport` to the same server with the same login and files.
@@ -89,6 +96,10 @@ impl Connector {
                 // itself, and a lane has the database of its URL.
                 Ok((BatchedConnection::over(shared, 0), run_id))
             }
+            Self::Cluster(router) => {
+                let (connection, run_id) = router.open().await?;
+                Ok((BatchedConnection::new(connection), run_id))
+            }
         }
     }
 }
@@ -98,6 +109,7 @@ impl fmt::Debug for Connector {
         formatter.write_str(match self {
             Self::RedisRs(_) => "RedisRs",
             Self::Transport(_) => "Transport",
+            Self::Cluster(_) => "Cluster",
         })
     }
 }

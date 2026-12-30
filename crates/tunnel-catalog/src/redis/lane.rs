@@ -866,9 +866,17 @@ pub(super) struct LaneGroup {
     loss_generation: AtomicU64,
     binding: RunBinding,
     went_back: watch::Sender<u64>,
+    cluster_slot: Option<u16>,
 }
 
 impl LaneGroup {
+    pub(super) fn for_cluster_slot(cluster_slot: Option<u16>) -> Self {
+        Self {
+            cluster_slot,
+            ..Self::default()
+        }
+    }
+
     /// How often a lane went back to redis-rs by itself.
     pub(super) fn went_back(&self) -> watch::Receiver<u64> {
         self.went_back.subscribe()
@@ -876,6 +884,32 @@ impl LaneGroup {
 
     pub(super) fn binding(&self) -> &RunBinding {
         &self.binding
+    }
+
+    fn validate_cluster_script_keys(&self, keys: &[String]) -> Result<(), CatalogError> {
+        let Some(expected_slot) = self.cluster_slot else {
+            return Ok(());
+        };
+        if keys.is_empty()
+            || keys
+                .iter()
+                .any(|key| super::cluster_routing::hash_slot(key.as_bytes()) != expected_slot)
+        {
+            return Err(CatalogError::InvalidInput(
+                "Redis Cluster catalog keys must use the selected partition slot",
+            ));
+        }
+        Ok(())
+    }
+
+    fn cluster_redirect(&self, error: &RedisError) -> bool {
+        // MOVED/ASK is a definite reply that this cluster lane cannot serve
+        // from its current slot owner. Retire only that cluster lane so its
+        // next command can re-discover; leave standalone lanes unchanged.
+        self.cluster_slot.is_some()
+            && error
+                .code()
+                .is_some_and(|code| matches!(code, "MOVED" | "ASK"))
     }
 }
 
@@ -1494,6 +1528,7 @@ impl AuthorityLane {
         args: &[String],
         owner_write: bool,
     ) -> Result<T, CatalogError> {
+        self.group.validate_cluster_script_keys(keys)?;
         let dispatched = if owner_write {
             DispatchedFailure::Unknown
         } else {
@@ -1518,6 +1553,7 @@ impl AuthorityLane {
         keys: &[String],
         args: &[String],
     ) -> Result<T, CatalogError> {
+        self.group.validate_cluster_script_keys(keys)?;
         reject_reserved_script_args(args, bound_run_id())?;
         self.execute(
             async |connection, run_id| {
@@ -1602,7 +1638,7 @@ impl AuthorityLane {
                 Err(dispatched.timeout())
             }
             Ok(Err(error)) => {
-                let lost = lane_lost(&error);
+                let lost = lane_lost(&error) || self.group.cluster_redirect(&error);
                 if lost {
                     // Release the dead connection and tell sibling lanes to
                     // probe theirs.  This command stays failed and is never
@@ -3665,6 +3701,49 @@ mod tests {
             redis::ErrorKind::Parse,
             "malformed reply"
         ))));
+    }
+
+    #[test]
+    fn cluster_redirects_retire_the_lane_without_becoming_retryable() {
+        let group = LaneGroup::for_cluster_slot(Some(1));
+        for (reply, expected) in [
+            (
+                b"-MOVED 1000 redis-b.example.test:6379\r\n".as_slice(),
+                "MOVED",
+            ),
+            (b"-ASK 1000 redis-b.example.test:6379\r\n".as_slice(), "ASK"),
+        ] {
+            let error = redis::parse_redis_value(reply)
+                .expect("cluster redirect reply")
+                .extract_error()
+                .expect_err("redirect is an error reply");
+            assert_eq!(error.code(), Some(expected));
+            assert!(!lane_lost(&error));
+            assert!(group.cluster_redirect(&error));
+            // The existing dispatch contract returns this server reply; lane
+            // loss only affects the next operation's connection selection.
+            assert!(matches!(
+                DispatchedFailure::Definite.classify(error, true),
+                CatalogError::Database(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn cluster_script_keys_must_share_the_selected_partition_slot() {
+        let slot = super::super::cluster_routing::hash_slot(b"acme:east");
+        let group = LaneGroup::for_cluster_slot(Some(slot));
+        let keys = vec![
+            "tunnel-catalog:acme:{acme:east}:tenant:1".to_owned(),
+            "tunnel-catalog:acme:{acme:east}:coord:epoch:1:2".to_owned(),
+        ];
+        assert!(group.validate_cluster_script_keys(&keys).is_ok());
+        assert!(
+            group
+                .validate_cluster_script_keys(&["tunnel-catalog:acme:{acme:west}:tenant:1".into()])
+                .is_err()
+        );
+        assert!(group.validate_cluster_script_keys(&[]).is_err());
     }
 
     #[test]

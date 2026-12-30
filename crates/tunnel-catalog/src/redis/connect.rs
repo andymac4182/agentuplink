@@ -14,10 +14,11 @@ use super::{
     DEFAULT_MAX_LIST_ITEMS, LANE_CONNECTIONS, LaneGroup, MAINTENANCE_CONNECTIONS,
     MAX_IDENTIFIER_BYTES, MAX_REDIS_TLS_PEM_BYTES, MAX_SEED_SCAN_KEYS, NAMESPACE_UNBOUND,
     OWNER_CONNECTIONS, PERSISTENCE_UNSOUND, REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT,
-    RUN_BINDING_CHANGED, RebindScope, RedisCatalog, RestartWitness,
+    RUN_BINDING_CHANGED, RebindScope, RedisCatalog, RedisClusterConfig, RestartWitness,
     SCRIPT_ACTIVATE_FIRST_INCARNATION, SCRIPT_ACTIVATE_INCARNATION, SCRIPT_ADVANCE_CONTINUITY,
     SCRIPT_CLEAR_CONTINUITY, SCRIPT_ENSURE_INCARNATION, SCRIPT_OPERATOR_REBIND_RUN, bound_run_id,
-    lane, renewals, validate_identifier, validate_redis_namespace,
+    cluster_routing::ClusterConnector, lane, renewals, validate_identifier,
+    validate_redis_namespace,
 };
 use crate::{
     CatalogError,
@@ -96,7 +97,7 @@ impl RedisTlsOptions {
         self
     }
 
-    fn into_redis_certificates(self) -> Result<redis::TlsCertificates, CatalogError> {
+    pub(super) fn into_redis_certificates(self) -> Result<redis::TlsCertificates, CatalogError> {
         if self
             .root_cert_pem
             .as_ref()
@@ -186,14 +187,50 @@ impl RedisCatalog {
         Self::connect_inner(redis_url, namespace, Some(tls)).await
     }
 
+    /// Open exactly one configured Redis Cluster partition and its bounded
+    /// primary lanes, without activating the deployment incarnation.
+    ///
+    /// The caller must select this partition before serving requests, then
+    /// call [`Self::configure_deployment_incarnation`] followed by the usual
+    /// authority check or explicit first activation/recovery. Cluster mode
+    /// requires a verified `rediss://` seed, DB 0, AUTH credentials, and an
+    /// exact allowlist that contains the seed and every discovered primary
+    /// hostname. Every discovered primary connection reuses the seed's AUTH
+    /// settings and TLS trust. Each later lane reconnect performs bounded
+    /// fresh discovery. MOVED/ASK fails the current command and is never
+    /// followed or replayed.
+    pub async fn connect_cluster_staged(
+        redis_url: &str,
+        namespace: &str,
+        tls: Option<RedisTlsOptions>,
+        cluster: &RedisClusterConfig,
+    ) -> Result<Self, CatalogConnectionError> {
+        Self::connect_inner_with_cluster(redis_url, namespace, tls, Some(cluster.clone())).await
+    }
+
     async fn connect_inner(
         redis_url: &str,
         namespace: &str,
         tls: Option<RedisTlsOptions>,
     ) -> Result<Self, CatalogConnectionError> {
+        Self::connect_inner_with_cluster(redis_url, namespace, tls, None).await
+    }
+
+    async fn connect_inner_with_cluster(
+        redis_url: &str,
+        namespace: &str,
+        tls: Option<RedisTlsOptions>,
+        cluster: Option<RedisClusterConfig>,
+    ) -> Result<Self, CatalogConnectionError> {
         validate_redis_namespace(namespace).map_err(|error| {
             catalog_connection_error(CatalogConnectionStage::AuthorityProfile, error)
         })?;
+        if let Some(cluster) = &cluster {
+            cluster.validate().map_err(|error| {
+                catalog_connection_error(CatalogConnectionStage::AuthorityProfile, error)
+                    .with_failure(CatalogConnectionFailure::Config)
+            })?;
+        }
         if redis_url.trim().is_empty() {
             return Err(catalog_connection_error(
                 CatalogConnectionStage::ConnectionEstablishment,
@@ -202,16 +239,42 @@ impl RedisCatalog {
         }
         // A failure here is told where it matters: to redis-rs first, which
         // reads the same, and to whoever asks for the transport.
-        let transport = tls
-            .clone()
-            .map(RedisTlsOptions::into_redis_certificates)
-            .transpose()
-            .and_then(|files| Connector::transport(redis_url, files.as_ref()));
-        let client = build_catalog_client(redis_url, tls)?;
-        let connector =
-            Connector::redis_rs(client.clone(), connection_config(REDIS_CONNECT_TIMEOUT));
+        let transport = if cluster.is_some() {
+            Err(CatalogError::InvalidInput(
+                "redis-transport is unavailable in Redis Cluster mode",
+            ))
+        } else {
+            tls.clone()
+                .map(RedisTlsOptions::into_redis_certificates)
+                .transpose()
+                .and_then(|files| Connector::transport(redis_url, files.as_ref()))
+        };
+        let client = build_catalog_client(redis_url, tls.clone())?;
+        let cluster_router = if let Some(cluster) = cluster {
+            let certificates = tls
+                .map(RedisTlsOptions::into_redis_certificates)
+                .transpose()
+                .map_err(|error| {
+                    catalog_connection_error(CatalogConnectionStage::TlsSetup, error)
+                })?;
+            Some(Arc::new(ClusterConnector::new(
+                redis_url,
+                client.clone(),
+                certificates,
+                cluster,
+                namespace,
+            )?))
+        } else {
+            None
+        };
+        let connector = match &cluster_router {
+            Some(router) => Connector::cluster(Arc::clone(router)),
+            None => Connector::redis_rs(client.clone(), connection_config(REDIS_CONNECT_TIMEOUT)),
+        };
         let (connection, redis_run_id) = connector.open().await?;
-        let lane_group = Arc::new(LaneGroup::default());
+        let lane_group = Arc::new(LaneGroup::for_cluster_slot(
+            cluster_router.as_ref().map(|router| router.slot()),
+        ));
         // Lanes are numbered 1..=LANE_CONNECTIONS in opening order so a
         // failure after the primary connection names the lane that failed.
         let open_lanes = async |first: usize,
@@ -265,6 +328,7 @@ impl RedisCatalog {
         Ok(Self {
             client,
             connector,
+            cluster_router: cluster_router.clone(),
             transport,
             connection,
             authorization_connections: Arc::new(authorization_connections),
@@ -274,7 +338,14 @@ impl RedisCatalog {
             owner_connections: Arc::new(owner_connections),
             renewals,
             namespace: namespace.to_owned(),
-            prefix: format!("tunnel-catalog:{namespace}:"),
+            recovery_scope: cluster_router.as_ref().map_or_else(
+                || namespace.to_owned(),
+                |router| router.recovery_scope(namespace),
+            ),
+            prefix: cluster_router.as_ref().map_or_else(
+                || format!("tunnel-catalog:{namespace}:"),
+                |router| router.key_prefix(namespace),
+            ),
             lane_group: connection_group,
             deployment_incarnation: None,
             max_list_items: DEFAULT_MAX_LIST_ITEMS,
@@ -506,6 +577,7 @@ impl RedisCatalog {
     /// configured incarnation changed it is a `Conflict` and the first scope
     /// is kept.
     pub fn enable_run_rebinding(&self) -> Result<(), CatalogError> {
+        self.reject_cluster_restart_rebinding()?;
         let incarnation = self.configured_incarnation()?;
         self.lane_group.binding().set_scope(RebindScope {
             incarnation: incarnation.to_owned(),
@@ -524,6 +596,11 @@ impl RedisCatalog {
     /// run change requires a different incarnation and never promotes
     /// automatically.
     pub async fn activate_deployment_incarnation(&self) -> Result<(), CatalogError> {
+        if self.cluster_router.is_some() {
+            return Err(CatalogError::InvalidInput(
+                "Redis Cluster requires first activation or approval-gated recovery",
+            ));
+        }
         let incarnation = self.configured_incarnation()?;
         let reply: Vec<String> = self
             .eval(
@@ -593,8 +670,9 @@ impl RedisCatalog {
         }
     }
 
-    /// The Redis server run this catalog is bound to now (M6-C65).  It
-    /// changes only when a lane adopts a restarted run the namespace allows.
+    /// The authority identity this catalog is bound to now (M6-C65). For
+    /// standalone Redis this is the server process run ID. For Redis Cluster
+    /// it also includes the selected primary node ID and slot config epoch.
     pub fn bound_redis_run_id(&self) -> String {
         self.lane_group.binding().run_id()
     }
@@ -620,6 +698,7 @@ impl RedisCatalog {
     /// instead with its continuity witness
     /// ([`Self::enable_restart_continuity`]).
     pub async fn rebind_restarted_redis_run(&self) -> Result<RedisRunRebind, CatalogError> {
+        self.reject_cluster_restart_rebinding()?;
         let incarnation = self.configured_incarnation()?;
         let reply: Vec<String> = self
             .eval(
@@ -663,6 +742,7 @@ impl RedisCatalog {
     /// own AOF only, not across failover or replica promotion (see
     /// `lane.rs`).
     pub async fn enable_restart_continuity(&self, interval: Duration) -> Result<(), CatalogError> {
+        self.reject_cluster_restart_rebinding()?;
         self.configured_incarnation()?;
         if !self.lane_group.binding().has_scope() {
             return Err(CatalogError::InvalidInput(
@@ -733,6 +813,7 @@ impl RedisCatalog {
     /// (another token: an older or another Redis), `persistence` or `unbound`
     /// (an empty Redis).  Nothing is written then.
     pub async fn adopt_restarted_run(&self, witness: &RestartWitness) -> Result<(), CatalogError> {
+        self.reject_cluster_restart_rebinding()?;
         let incarnation = self.configured_incarnation()?.to_owned();
         // A file that cannot be read proves as little as one that is not there.
         let tokens = witness.load().ok().flatten();
@@ -771,6 +852,16 @@ impl RedisCatalog {
                 }
             },
         ))
+    }
+
+    fn reject_cluster_restart_rebinding(&self) -> Result<(), CatalogError> {
+        if self.cluster_router.is_some() {
+            Err(CatalogError::InvalidInput(
+                "Redis Cluster changes require approval-gated catalog recovery",
+            ))
+        } else {
+            Ok(())
+        }
     }
 
     /// `CONFIG GET` on the bound run: whether it makes every acknowledged

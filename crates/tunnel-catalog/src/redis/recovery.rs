@@ -83,7 +83,9 @@ impl DurableCatalogObservation {
         &self.catalog_digest
     }
 
-    /// The live Redis `INFO server` run identity observed with this digest.
+    /// The authority identity observed with this digest. Standalone Redis
+    /// uses `INFO server`'s run ID; Redis Cluster uses the partition slot's
+    /// primary node ID, slot config epoch and process run ID.
     pub fn redis_run_id(&self) -> &str {
         &self.redis_run_id
     }
@@ -128,10 +130,13 @@ impl RedisCatalog {
     /// observation is returned only after the same connection's `EXEC` probe
     /// confirms that watched keys did not change.
     pub async fn observe_durable_catalog(&self) -> Result<DurableCatalogObservation, CatalogError> {
-        let mut connection = open_recovery_connection(self).await?;
+        let RecoveryConnection {
+            mut connection,
+            authority_id,
+        } = open_recovery_connection(self).await?;
         let result = tokio::time::timeout(self.recovery_operation_duration(), async {
             for _attempt in 0..MAX_RECOVERY_ATTEMPTS {
-                let result = collect_observation(self, &mut connection).await;
+                let result = collect_observation(self, &mut connection, &authority_id).await;
                 match result {
                     Ok(Some(observation)) => return Ok(observation),
                     Ok(None) => continue,
@@ -166,14 +171,22 @@ impl RedisCatalog {
         approval: &VerifiedRecoveryApproval,
     ) -> Result<(), CatalogError> {
         let incarnation = self.configured_incarnation()?.to_owned();
-        if approval.redis_namespace() != self.namespace {
+        if approval.redis_namespace() != self.recovery_scope() {
             return Err(CatalogError::Conflict("recovery approval Redis namespace"));
         }
         if approval.deployment_incarnation() != incarnation {
             return Err(CatalogError::Conflict("recovery approval incarnation"));
         }
 
-        let mut connection = open_recovery_connection(self).await?;
+        let RecoveryConnection {
+            mut connection,
+            authority_id,
+        } = open_recovery_connection(self).await?;
+        if self.cluster_router.is_some() && self.lane_group.binding().run_id() != authority_id {
+            return Err(CatalogError::Conflict(
+                "Redis Cluster recovery requires a catalog connected to the current authority",
+            ));
+        }
         let mut exec_in_flight = false;
         let result = tokio::time::timeout(self.recovery_operation_duration(), async {
             for _attempt in 0..MAX_RECOVERY_ATTEMPTS {
@@ -182,6 +195,7 @@ impl RedisCatalog {
                     &mut connection,
                     approval,
                     &incarnation,
+                    &authority_id,
                     &mut exec_in_flight,
                 )
                 .await
@@ -224,14 +238,28 @@ enum ActivationResult {
 
 async fn open_recovery_connection(
     catalog: &RedisCatalog,
-) -> Result<MultiplexedConnection, CatalogError> {
+) -> Result<RecoveryConnection, CatalogError> {
+    if let Some(router) = &catalog.cluster_router {
+        let opened = if catalog.fleet_recovery {
+            router.open_for_fleet_recovery(recovery_fleet::FINAL_CHECK_TIMEOUT)
+        } else {
+            router.open_for_recovery()
+        };
+        let (connection, authority_id) = opened
+            .await
+            .map_err(crate::CatalogConnectionError::into_catalog_error)?;
+        return Ok(RecoveryConnection {
+            connection,
+            authority_id,
+        });
+    }
     // Only the final offline transaction gets the longer response deadline.
     // Earlier commands remain bounded by query_command and query_pipeline.
     let mut options = super::connection_config(super::REDIS_CONNECT_TIMEOUT);
     if catalog.fleet_recovery {
         options = options.set_response_timeout(Some(recovery_fleet::FINAL_CHECK_TIMEOUT));
     }
-    tokio::time::timeout(
+    let mut connection = tokio::time::timeout(
         super::REDIS_CONNECT_TIMEOUT,
         catalog
             .client
@@ -239,12 +267,38 @@ async fn open_recovery_connection(
     )
     .await
     .map_err(|_| redis_timeout())?
-    .map_err(CatalogError::Database)
+    .map_err(CatalogError::Database)?;
+    let authority_id = live_redis_run_id(&mut connection).await?;
+    Ok(RecoveryConnection {
+        connection,
+        authority_id,
+    })
+}
+
+struct RecoveryConnection {
+    connection: MultiplexedConnection,
+    authority_id: String,
+}
+
+async fn current_recovery_identity(
+    catalog: &RedisCatalog,
+    connection: &mut MultiplexedConnection,
+) -> Result<String, CatalogError> {
+    if let Some(router) = &catalog.cluster_router {
+        let (_, authority_id) = router
+            .open_for_recovery()
+            .await
+            .map_err(crate::CatalogConnectionError::into_catalog_error)?;
+        Ok(authority_id)
+    } else {
+        live_redis_run_id(connection).await
+    }
 }
 
 async fn collect_observation(
     catalog: &RedisCatalog,
     connection: &mut MultiplexedConnection,
+    authority_id: &str,
 ) -> Result<Option<DurableCatalogObservation>, CatalogError> {
     let Some(observation) = recovery_scanner::collect_full_observation(
         catalog,
@@ -256,7 +310,13 @@ async fn collect_observation(
     else {
         return Ok(None);
     };
-    Ok(Some(observation.summary))
+    let current_identity = current_recovery_identity(catalog, connection).await?;
+    if current_identity != authority_id {
+        return Ok(None);
+    }
+    let mut summary = observation.summary;
+    summary.redis_run_id = authority_id.to_owned();
+    Ok(Some(summary))
 }
 
 async fn activate_once(
@@ -264,10 +324,13 @@ async fn activate_once(
     connection: &mut MultiplexedConnection,
     approval: &VerifiedRecoveryApproval,
     incarnation: &str,
+    authority_id: &str,
     exec_in_flight: &mut bool,
 ) -> Result<ActivationResult, CatalogError> {
     let run_id = live_redis_run_id(connection).await?;
-    if run_id != approval.redis_run_id() {
+    if authority_id != approval.redis_run_id()
+        || current_recovery_identity(catalog, connection).await? != authority_id
+    {
         return Err(CatalogError::Conflict("recovery approval Redis run id"));
     }
     check_approval_window(approval)?;
@@ -291,10 +354,16 @@ async fn activate_once(
         return Err(CatalogError::Conflict("recovery approval catalog digest"));
     }
 
-    if summary.redis_run_id() != run_id || summary.redis_run_id() != approval.redis_run_id() {
+    if summary.redis_run_id() != run_id {
         unwatch_best_effort(connection).await;
         return Err(CatalogError::Conflict("recovery approval Redis run id"));
     }
+    if current_recovery_identity(catalog, connection).await? != authority_id {
+        unwatch_best_effort(connection).await;
+        return Err(CatalogError::Conflict("recovery approval Redis run id"));
+    }
+    let mut summary = summary;
+    summary.redis_run_id = authority_id.to_owned();
     check_approval_window(approval)?;
 
     let not_before = datetime_micros(approval.not_before())?;
