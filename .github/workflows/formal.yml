@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Check Kani report acceptance and rejection
+        run: python3 -I -B formal/workspace/test_reports.py
       - name: Install the pinned solver pair
         run: |
           set -eu

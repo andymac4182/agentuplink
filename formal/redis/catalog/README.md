@@ -237,6 +237,11 @@ effects.
 
 ## Report checks
 
+The catalog and workspace runners share [property and summary
+validation](../../kani_reports.py) and [synthetic report fixtures](../../kani_fixtures.py).
+The catalog keeps its own exceptions for generated code and its checks
+against the historical reader.
+
 [reports.py](reports.py) wraps the private copy of the pinned reader in
 memory. A harness timeout fails as incomplete before its missing count fields
 are examined. A positive result rejects every unreachable assertion except the

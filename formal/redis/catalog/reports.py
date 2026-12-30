@@ -3,7 +3,11 @@
 from contextlib import redirect_stdout
 import copy
 from io import StringIO
-import re
+from pathlib import Path
+import runpy
+
+REPORTS = runpy.run_path(str(Path(__file__).resolve().parents[2] / "kani_reports.py"))
+require = REPORTS["require"]
 
 ALLOWED_UNREACHABLE_ASSERTIONS = {
     # Kani's Rc lowering emits this intrinsic's pointer-provenance assertion
@@ -18,119 +22,24 @@ ALLOWED_UNREACHABLE_HARNESS_PANICS = {
 }
 
 
-def require(condition, message):
-    if not condition:
-        raise SystemExit(message)
-
-
-def check_harness(h, required, negative):
-    """Check both modes, including paths the pinned negative reader skips."""
-    name = h["name"]
-    outcome = h.get("outcome")
-    kind = outcome.get("kind") if isinstance(outcome, dict) else None
-    require(kind == "COMPLETED", f"Kani harness did not complete in {name}: {kind}")
-    check, cover = h["checks"], h["covers"]
-    failed = h["failed_properties"]
-    guards = h["unsupported_constructs"]
-    require(isinstance(failed, list) and isinstance(guards, list), f"Invalid properties in {name}")
-    require(h["attributes"]["kind"] == "Proof" and h["attributes"]["should_panic"] is False
-            and h["has_refcount_caveat"] is False, f"Incomplete proof in {name}")
-    require(h["warnings"] == [] and h["warnings_truncated"] == 0, f"Verifier warning in {name}")
-    require(all(p["class"] == "unsupported_construct" and p["status"] == "SUCCESS"
-                for p in guards), f"Unsupported operation in {name}")
-    require(all(type(n) is int and n >= 0 for n in
-                (h["n_properties"], h["n_failed"], check["total"], check["success"], cover["total"])),
-            f"Invalid property count in {name}")
-    ids = [p["id"] for p in guards]
-    for bucket, categories in ((check, ["failure", "unreachable"]),
-                               (cover, ["satisfied", "unsatisfiable", "unreachable"])):
-        # Accept only the known 0.1.0 buckets. Account for every ID exactly
-        # once, including a failure recorded only in checks.failure.
-        rest = {k: v for k, v in bucket.items() if k not in categories and k != "total"}
-        empty = dict(unknown=[], other=[], undetermined=[], error=[])
-        if bucket is check:
-            empty["success"] = check["success"]
-        require(rest == empty, f"Unresolved or unknown status in {name}")
-        require(all(isinstance(bucket[k], list) for k in categories), f"Invalid IDs in {name}")
-        ids.extend(i for k in categories for i in bucket[k])
-        require(bucket["total"] == bucket.get("success", 0) + sum(len(bucket[k]) for k in categories),
-                f"Incomplete result counts in {name}")
-    require(all(isinstance(i, str) and i for i in ids) and len(set(ids)) == len(ids),
-            f"Bad or repeated property ID in {name}")
-    require(h["n_properties"] == check["total"] + cover["total"]
-            and cover["total"] == required > 0 and check["success"] >= len(guards),
-            f"Inconsistent property counts in {name}")
-    require(h["n_failed"] == len(failed) == len(check["failure"]) == int(negative is not None)
-            and [p["id"] for p in failed] == check["failure"], f"Missing or collateral failure in {name}")
-
-    if negative is None:
-        # A dead assertion could hide a vacuous proof. A dead panic endpoint
-        # instead records that the corresponding panic path is impossible.
-        # Keep only the exact Kani intrinsic assertion above as an exception;
-        # classify all remaining properties without relying on name prefixes.
-        dead_assertions = [i for i in check["unreachable"]
-                           if re.search(r"(?:^|\.)assertion\.\d+$", i)]
-        other_dead = [i for i in check["unreachable"]
-                      if not re.search(r"(?:^|\.)(?:panic|assertion)\.\d+$", i)]
-        unclassified_assertions = [i for i in dead_assertions
-                                   if i not in ALLOWED_UNREACHABLE_ASSERTIONS]
-        require(not unclassified_assertions,
-                f"Unreachable assertion in {name}: {unclassified_assertions}")
-        require(not other_dead, f"Unclassified dead diagnostic in {name}: {other_dead}")
-        unreachable_harness = [i for i in check["unreachable"] if i.startswith(name + ".")]
-        unallowed_harness = [i for i in unreachable_harness
-                             if i not in ALLOWED_UNREACHABLE_HARNESS_PANICS]
-        require(not unallowed_harness,
-                f"Unreachable harness property in {name}: {unallowed_harness}")
-        require(h["failure_kind"] == "NONE" and check["success"] > len(guards)
-                and len(cover["satisfied"]) == required, f"Incomplete positive evidence in {name}")
-        return
-
-    # An intentional assertion failure can cut off later assertions and
-    # covers. Give those no credit. Reject even an unreachable unwind guard.
-    kinds = {"assertion": "OTHER", "panic": "PANICS_ONLY"}
-    require(all(re.search(r"(?:^|\.)(?:assertion|panic)\.\d+$", i) for i in check["unreachable"]),
-            f"Unclassified dead diagnostic in {name}")
-    p, = failed
-    kind = p["class"]
-    require(kind in kinds and h["failure_kind"] == kinds[kind] and p["status"] == "FAILURE"
-            and re.search(rf"(?:^|\.){kind}\.\d+$", p["id"])
-            and p["description"] in (negative, f'"{negative}"', f"assertion failed: {negative}"),
-            f"Wrong counterexample in {name}")
-
-
 def install(runner):
     """Wrap validate only in this private module. Leave the pinned file intact."""
     pinned_validate = runner.validate
 
     def validate(report, expected, negative):
         try:
-            hs = report["harnesses"]
-            require(expected and (negative is None or (negative and len(expected) == 1)),
-                    "Missing inventory or ambiguous mutation")
-            config = report["configuration"]
-            flags = config["checks"]
-            require(all(flags[k] is True for k in ("memory_safety", "overflow", "unwinding",
-                        "undefined_function", "assertion_reach_checks"))
-                    and flags["prove_safety_only"] is False and config["cbmc_args"] == [],
-                    "Missing required verifier checks")
-            for h in hs:
-                check_harness(h, expected[h["name"]], negative)
-            require(report["summary"] == dict(
-                total=len(hs), failed=int(negative is not None),
-                successful=len(hs) if negative is None else 0,
-                checks_total=sum(h["checks"]["total"] for h in hs),
-                checks_success=sum(h["checks"]["success"] for h in hs),
-                covers_total=sum(h["covers"]["total"] for h in hs),
-                covers_satisfied=sum(len(h["covers"]["satisfied"]) for h in hs)),
-                "Inconsistent Kani summary")
+            REPORTS["validate"](
+                report, expected, negative,
+                allowed_assertions=dict.fromkeys(expected, ALLOWED_UNREACHABLE_ASSERTIONS),
+                allowed_panics=ALLOWED_UNREACHABLE_HARNESS_PANICS,
+            )
             # Keep tool pins, mode, completion, verdict and inventory checks.
             # Do not print partial credit if a later harness fails.
             output = StringIO()
             legacy_view = report
             removable = [
                 (h["name"], property_id)
-                for h in hs
+                for h in report["harnesses"]
                 for property_id in h["checks"]["unreachable"]
                 if property_id in ALLOWED_UNREACHABLE_HARNESS_PANICS
             ]
@@ -161,6 +70,7 @@ def install(runner):
 
 def self_test(validate):
     """Exercise the same entry point with synthetic 0.1.0 reports."""
+    fixture = runpy.run_path(str(Path(__file__).resolve().parents[2] / "kani_fixtures.py"))["report"]
     name = "batch::proofs::atomic_pipeline"
     helper = "batch::MultiplexedConnection::send_packed_commands::{closure#0}"
     reason = "request pipeline offset"
@@ -171,30 +81,9 @@ def self_test(validate):
 
     def trial(*failed, dead=(), edit=None, edit_report=None, reject=None):
         nonlocal cases
-        common = dict(unknown=[], other=[], undetermined=[], error=[])
-        checks = dict(common, success=3, total=3 + len(dead) + len(failed),
-                      failure=[p["id"] for p in failed], unreachable=list(dead))
-        covers = dict(common, total=2, satisfied=["same", "distinct"], unsatisfiable=[], unreachable=[])
+        report = fixture(name, failed=failed, dead=dead)
+        h, = report["harnesses"]
         negative = bool(failed)
-        h = dict(
-            name=name, outcome=dict(kind="COMPLETED", verdict="FAILURE" if negative else "SUCCESS"),
-            attributes=dict(kind="Proof", should_panic=False), warnings=[], warnings_truncated=0,
-            n_properties=checks["total"] + 2, n_failed=len(failed), has_refcount_caveat=False,
-            failure_kind=("PANICS_ONLY" if all(p["class"] == "panic" for p in failed) else "OTHER")
-            if negative else "NONE",
-            unsupported_constructs=[], failed_properties=list(failed), checks=checks, covers=covers,
-        )
-        report = dict(
-            schema_version="0.1.0", run_state="COMPLETE", outcome=dict(kind="COMPLETED"),
-            tools=dict(kani="0.69.0", cbmc="6.11.0 synthetic",
-                       rustc="1.102.0-beta.1 (0330530c0 2026-12-21)"),
-            configuration=dict(checks=dict(memory_safety=True, overflow=True, unwinding=True,
-                                           undefined_function=True, assertion_reach_checks=True,
-                                           prove_safety_only=False), cbmc_args=[]),
-            harnesses=[h], summary=dict(total=1, successful=int(not negative), failed=int(negative),
-                                       checks_total=checks["total"], checks_success=3,
-                                       covers_total=2, covers_satisfied=2),
-        )
         if edit:
             edit(h)
         if edit_report:
