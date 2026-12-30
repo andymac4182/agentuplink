@@ -503,6 +503,9 @@ impl<A: PoolAdapter> Pool<A> {
     /// passed to `dial`, and is dropped if pool capacity or dialing fails.
     /// This lets callers wait for a peer-wide budget without reserving a local
     /// pool slot while they wait. Reused links skip `prepare` entirely.
+    /// If all local slots are taken, the pool's release grace period runs
+    /// concurrently with preparation. Continued local exhaustion cancels
+    /// preparation and returns [`PoolError::Capacity`].
     ///
     /// # Errors
     /// Whatever `prepare` or `dial` returns, or why the pool refused.
@@ -549,8 +552,26 @@ impl<A: PoolAdapter> Pool<A> {
             // How the predecessor ended says nothing about this dial.
             let _ = previous.shutdown(deadline).await;
         }
-        let prepared = within_deadline(&self.cancel, deadline, prepare(deadline)).await??;
-        let permit = self.link_permit(deadline).await?;
+        // The local pool and an external budget may both be full because
+        // of the same live link. Start the local grace period now, without
+        // holding a local slot while waiting for external admission.
+        let preparing = within_deadline(&self.cancel, deadline, prepare(deadline));
+        let (prepared, permit_deadline) = if self.permits.available_permits() == 0 {
+            let grace = deadline.min(Instant::now() + self.permit_grace);
+            tokio::pin!(preparing);
+            match timeout_at(grace, &mut preparing).await {
+                Ok(result) => (result??, grace),
+                Err(_) if self.permits.available_permits() == 0 => {
+                    return Err(PoolError::Capacity.into());
+                }
+                // A local slot returned. Keep the same external reservation
+                // attempt and its original deadline; do not start it over.
+                Err(_) => (preparing.await??, deadline),
+            }
+        } else {
+            (preparing.await??, deadline)
+        };
+        let permit = self.link_permit(permit_deadline).await?;
         let link = dial(
             Dial {
                 key: granted.key,
