@@ -814,6 +814,26 @@ enum ReplacementFailure {
     GatewayDenial,
 }
 
+/// Seeing a broker call or a denied upgrade precedes the connector learning
+/// the result. New OPENs can still be frozen until the owner's final reply.
+async fn wait_for_gateway_abort(gateway: &mut GatewayDeployment, old_connection_id: &str) {
+    timeout(BUDGET, async {
+        while let Some(seen) = gateway.upstream.recv().await {
+            if !seen.from_device
+                && let Wire::Text(text) = seen.wire
+                && let Ok(tunnel_protocol::ControlMessage::RotateAborted(reply)) =
+                    tunnel_protocol::decode_control(text.as_bytes())
+            {
+                assert_eq!(reply.attempt.old_connection_id, old_connection_id);
+                return;
+            }
+        }
+        panic!("upstream tap closed before the owner confirmed the abort");
+    })
+    .await
+    .expect("the owner confirms release of the failed candidate");
+}
+
 async fn exercise_failed_replacement(failure: ReplacementFailure) {
     let mut gateway = deploy_gateway(&["localhost"], |options| {
         options.rotation.interval_seconds = 6;
@@ -842,8 +862,17 @@ async fn exercise_failed_replacement(failure: ReplacementFailure) {
         .expect("ready");
 
     let initial = handle.status_snapshot();
-    assert!(initial.active_connection_id.is_some());
+    let old = initial
+        .active_connection_id
+        .as_deref()
+        .expect("initial data socket");
     assert_gateway_and_forwarded_heads(&mut gateway, 2).await;
+    let mut stream = gateway.deployment.echo_stream().await;
+    let before = b"before the failed replacement";
+    assert_eq!(
+        stream_round_trip(&mut stream, before).await,
+        expected_echo(before)
+    );
     match failure {
         ReplacementFailure::BrokerOutage => wait_for_gateway_calls(&provider, 3).await,
         ReplacementFailure::GatewayDenial => {
@@ -859,10 +888,21 @@ async fn exercise_failed_replacement(failure: ReplacementFailure) {
             gateway.denied.store(false, Ordering::Release);
         }
     }
+    wait_for_gateway_abort(&mut gateway, old).await;
+    let mut statuses = handle.status();
+    timeout(BUDGET, statuses.wait_for(|s| s.phase == "active"))
+        .await
+        .expect("the connector resumes admission")
+        .expect("the original session stays connected");
     assert_eq!(
         handle.status_snapshot().rotations_completed,
         0,
         "the unavailable candidate must not commit"
+    );
+    let resumed = b"on the original stream after the abort";
+    assert_eq!(
+        stream_round_trip(&mut stream, resumed).await,
+        expected_echo(resumed)
     );
     let (status, body) = gateway.deployment.echo(b"old carrier remains live").await;
     assert_eq!(status, StatusCode::OK);
@@ -873,13 +913,10 @@ async fn exercise_failed_replacement(failure: ReplacementFailure) {
     );
     retry.notify_one();
 
-    timeout(BUDGET, async {
-        while handle.status_snapshot().rotations_completed == 0 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("a later fresh credential permits a rotation");
+    timeout(BUDGET, statuses.wait_for(|s| s.rotations_completed > 0))
+        .await
+        .expect("a later fresh credential permits a rotation")
+        .expect("the original session stays connected");
     assert!(provider.calls() >= 4);
     let fresh = assert_gateway_and_forwarded_heads(&mut gateway, 1).await;
     assert!(fresh[0].path.ends_with("/data"));
@@ -887,6 +924,12 @@ async fn exercise_failed_replacement(failure: ReplacementFailure) {
     let rotated = handle.status_snapshot();
     assert_eq!(rotated.session_id, initial.session_id);
     assert_ne!(rotated.active_connection_id, initial.active_connection_id);
+    let after = b"on the original stream after rotation";
+    assert_eq!(
+        stream_round_trip(&mut stream, after).await,
+        expected_echo(after)
+    );
+    stream.close(None).await.expect("close the stream");
     handle.shutdown().await.expect("client shutdown");
     gateway
         .deployment
