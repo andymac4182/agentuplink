@@ -2362,8 +2362,8 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     client.shutdown().await?;
     server.stop().await?;
     let stats = datagrams.stop();
-    assert!(stats.ingress_to_owner.dropped_packets > 0);
-    assert!(stats.owner_to_ingress.dropped_packets > 0);
+    assert!(stats.ingress_to_owner.blocked_packets > 0);
+    assert!(stats.owner_to_ingress.blocked_packets > 0);
     assert!(stats.ingress_to_owner.forwarded_packets > 0);
     assert!(stats.owner_to_ingress.forwarded_packets > 0);
     assert_eq!(stats.buffered_packets_after_cleanup, 0);
@@ -2543,8 +2543,8 @@ async fn a_cut_after_dispatch_is_not_replayed_on_another_carrier() -> TestResult
         stats.buffered_packets_after_cleanup,
         stats.active_workers_after_cleanup,
     );
-    assert!(stats.ingress_to_owner.dropped_packets > 0);
-    assert!(stats.owner_to_ingress.dropped_packets > 0);
+    assert!(stats.ingress_to_owner.blocked_packets > 0);
+    assert!(stats.owner_to_ingress.blocked_packets > 0);
     assert!(stats.ingress_to_owner.forwarded_packets > 0);
     assert!(stats.owner_to_ingress.forwarded_packets > 0);
     assert_eq!(stats.buffered_packets_after_cleanup, 0);

@@ -49,6 +49,10 @@ pub struct DirectionStats {
     pub forwarded_bytes: u64,
     /// Bytes intentionally discarded.
     pub dropped_bytes: u64,
+    /// Subset of the drops caused by a dynamic directional block.
+    pub blocked_packets: u64,
+    /// Subset selected by the configured profile, excluding dynamic blocks.
+    pub profile_drops: u64,
 }
 
 /// Final counters and cleanup evidence from a stopped fixture.
@@ -58,9 +62,6 @@ pub struct RunStats {
     pub ingress_to_owner: DirectionStats,
     /// Owner-to-client traffic.
     pub owner_to_ingress: DirectionStats,
-    /// Packets discarded by the selected loss profile, excluding dynamic
-    /// directional blocks and queue cleanup.
-    pub profile_drops: DirectionStats,
     /// Adjacent packet pairs transmitted in reverse order.
     pub reordered_pairs: u64,
     /// Total time spent waiting in the fixture's delay queue.
@@ -157,12 +158,14 @@ impl PeerDelay {
             stats.ingress_to_owner.forwarded_packets + stats.owner_to_ingress.forwarded_packets;
         assert!(forwarded > 0, "no datagrams crossed the delay fixture");
         println!(
-            "MESH_DELAY target_rtt_ms={} ingress_to_owner_forwarded={} ingress_to_owner_dropped={} owner_to_ingress_forwarded={} owner_to_ingress_dropped={} mean_queue_us={:.1} profile={:?} reordered_pairs={} buffered_at_stop={} buffered_bytes_at_stop={} buffered_after_cleanup={} buffered_bytes_after_cleanup={} active_workers_after_cleanup={}",
+            "MESH_DELAY target_rtt_ms={} ingress_to_owner_forwarded={} ingress_to_owner_dropped={} owner_to_ingress_forwarded={} owner_to_ingress_dropped={} ingress_to_owner_blocked={} owner_to_ingress_blocked={} mean_queue_us={:.1} profile={:?} reordered_pairs={} buffered_at_stop={} buffered_bytes_at_stop={} buffered_after_cleanup={} buffered_bytes_after_cleanup={} active_workers_after_cleanup={}",
             self.profile.rtt_ms(),
             stats.ingress_to_owner.forwarded_packets,
             stats.ingress_to_owner.dropped_packets,
             stats.owner_to_ingress.forwarded_packets,
             stats.owner_to_ingress.dropped_packets,
+            stats.ingress_to_owner.blocked_packets,
+            stats.owner_to_ingress.blocked_packets,
             stats.queued_for.as_secs_f64() * 1e6 / forwarded.max(1) as f64,
             self.profile,
             stats.reordered_pairs,
@@ -175,14 +178,12 @@ impl PeerDelay {
         match self.profile {
             Profile::PeriodicLoss | Profile::SizeLimit => {
                 assert!(
-                    stats.profile_drops.ingress_to_owner.dropped_packets
-                        + stats.profile_drops.owner_to_ingress.dropped_packets
-                        > 0,
+                    stats.ingress_to_owner.profile_drops + stats.owner_to_ingress.profile_drops > 0,
                     "loss profile dropped no packets"
                 )
             }
             Profile::BurstLoss => {
-                assert_eq!(stats.profile_drops.owner_to_ingress.dropped_packets, 3)
+                assert_eq!(stats.owner_to_ingress.profile_drops, 3)
             }
             Profile::Reorder => assert!(stats.reordered_pairs > 0, "no reordered pair was sent"),
             Profile::Delay(_) => {}
@@ -270,6 +271,7 @@ pub fn start_on(
                     let direction_stats = stats.direction_mut(packet.direction);
                     direction_stats.dropped_packets += 1;
                     direction_stats.dropped_bytes += packet.data.len() as u64;
+                    direction_stats.blocked_packets += 1;
                 } else {
                     socket.send_to(&packet.data, packet.target).unwrap();
                     let direction_stats = stats.direction_mut(packet.direction);
@@ -315,10 +317,10 @@ pub fn start_on(
                 let direction_stats = stats.direction_mut(direction);
                 direction_stats.dropped_packets += 1;
                 direction_stats.dropped_bytes += len as u64;
-                if profile_drop {
-                    let profile_stats = stats.profile_drops.direction_mut(direction);
-                    profile_stats.dropped_packets += 1;
-                    profile_stats.dropped_bytes += len as u64;
+                if blocked_now {
+                    direction_stats.blocked_packets += 1;
+                } else {
+                    direction_stats.profile_drops += 1;
                 }
             } else if one_way.is_zero() {
                 socket.send_to(&buffer[..len], target).unwrap();
@@ -356,11 +358,11 @@ pub fn start_on(
         stats.buffered_packets_at_stop = queued.len();
         stats.buffered_bytes_at_stop = queued_bytes;
         for packet in queued.drain(..) {
+            queued_bytes -= packet.data.len();
             let direction_stats = stats.direction_mut(packet.direction);
             direction_stats.dropped_packets += 1;
             direction_stats.dropped_bytes += packet.data.len() as u64;
         }
-        queued_bytes = 0;
         stats.buffered_packets_after_cleanup = queued.len();
         stats.buffered_bytes_after_cleanup = queued_bytes;
         stats

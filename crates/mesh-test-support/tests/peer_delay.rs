@@ -10,7 +10,7 @@ use std::{
 
 use mesh_test_support::{
     fault_schedule::{FaultSchedule, FaultStep},
-    peer_delay::{Direction, PeerDelay, Profile},
+    peer_delay::{self, Direction, Profile},
 };
 
 const RECEIVE_BOUND: Duration = Duration::from_millis(100);
@@ -44,7 +44,7 @@ fn receive(socket: &UdpSocket, bound: Duration) -> Option<Vec<u8>> {
 fn directional_blocks_reverse_and_heal_without_a_full_outage() {
     let ingress = endpoint();
     let owner = endpoint();
-    let link = PeerDelay::start_profile(
+    let link = peer_delay::start_profile(
         ingress.local_addr().unwrap(),
         owner.local_addr().unwrap(),
         Profile::Delay(0),
@@ -85,8 +85,8 @@ fn directional_blocks_reverse_and_heal_without_a_full_outage() {
     );
 
     let stats = link.stop();
-    assert!(stats.ingress_to_owner.dropped_packets > 0);
-    assert!(stats.owner_to_ingress.dropped_packets > 0);
+    assert!(stats.ingress_to_owner.blocked_packets > 0);
+    assert!(stats.owner_to_ingress.blocked_packets > 0);
     assert!(stats.ingress_to_owner.forwarded_packets > 0);
     assert!(stats.owner_to_ingress.forwarded_packets > 0);
     assert_eq!(stats.buffered_packets_after_cleanup, 0);
@@ -98,7 +98,7 @@ fn directional_blocks_reverse_and_heal_without_a_full_outage() {
 fn replayable_fault_order_covers_pre_dispatch_and_lost_reply_after_mutation() {
     let ingress = endpoint();
     let owner = endpoint();
-    let link = Arc::new(PeerDelay::start_profile(
+    let link = Arc::new(peer_delay::start_profile(
         ingress.local_addr().unwrap(),
         owner.local_addr().unwrap(),
         Profile::Delay(0),
@@ -249,8 +249,8 @@ fn replayable_fault_order_covers_pre_dispatch_and_lost_reply_after_mutation() {
     assert_eq!(mutations.load(Ordering::SeqCst), 2);
 
     let stats = Arc::try_unwrap(link).ok().unwrap().stop();
-    assert!(stats.ingress_to_owner.dropped_packets > 0);
-    assert!(stats.owner_to_ingress.dropped_packets > 0);
+    assert!(stats.ingress_to_owner.blocked_packets > 0);
+    assert!(stats.owner_to_ingress.blocked_packets > 0);
     assert!(stats.ingress_to_owner.forwarded_packets > 0);
     assert!(stats.owner_to_ingress.forwarded_packets > 0);
     assert_eq!(stats.buffered_packets_after_cleanup, 0);
