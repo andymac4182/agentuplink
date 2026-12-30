@@ -130,10 +130,12 @@ RELAY_BIN="${CARGO_TARGET_DIR:-target}/debug/tunnel-relay" \
   scripts/m5-cua-demo.sh /tmp/cua-demo-evidence
 ```
 
-`build-client` takes about 20 minutes on 4 vCPU. It downloads `rustup` and
-the pinned 1.100.1 toolchain from the official Rust distribution **inside the
-clone**; crates come from your host's cargo registry, so the build itself is
-`--offline --locked`. A Docker cross-build (`rust:1.95.0`, Debian 13, glibc
+`build-client` takes about 20 minutes on 4 vCPU. The host needs Python
+3.11 or later and Cargo's default crates.io sparse registry. The script
+selects one commit for the source and lockfile. It sends only the locked
+crates.io archives and their sparse index entries, checking each archive
+against the lockfile checksum. The clone downloads `rustup` and Rust
+1.100.1 from the official distribution, then builds with `--offline --locked`. A Docker cross-build (`rust:1.95.0`, Debian 13, glibc
 2.41) was tried first. It is not recommended: its I/O through bind mounts
 stalled, and its glibc is newer than the guest's 2.39.
 

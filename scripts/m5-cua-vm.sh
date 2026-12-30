@@ -365,7 +365,10 @@ cmd_cycle() {
 # distribution inside the guest; crates come from the host's cargo registry
 # (run `cargo fetch --locked` first), so the build itself is --offline.
 cmd_build_client() {
-  local out="${1:?output directory}" vm q
+  local out="${1:?output directory}" vm q revision registry
+  revision="$(git -C "${ROOT}" rev-parse --verify HEAD)"
+  registry="${CARGO_HOME:-${HOME}/.cargo}/registry"
+  python3 -I -B -c "import tomllib" || die "build-client requires Python 3.11 or later"
   mkdir -p "${out}"
   vm="cua-build-$(openssl rand -hex 3)"
   cmd_create "${vm}"
@@ -375,11 +378,18 @@ cmd_build_client() {
   disk_check 3
   gexec "${vm}" bash -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh && sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.100.1 >/tmp/rustup.log 2>&1' \
     || die "rustup install failed in ${vm}"
-  COPYFILE_DISABLE=1 tar -C "${HOME}/.cargo/registry" -cf - cache index \
+  # Resolve the lock and source archive against the same commit, even
+  # when the checkout advances during the guest's toolchain install.
+  git -C "${ROOT}" show "${revision}:Cargo.lock" \
+    | python3 -I -B "${ROOT}/scripts/m5-cua-guest-registry.py" "${registry}" \
     | gexec_in "${vm}" bash -c 'mkdir -p ~/.cargo/registry && tar -x -C ~/.cargo/registry 2>/dev/null'
-  git -C "${ROOT}" archive --format=tar HEAD | gexec_in "${vm}" bash -c 'mkdir -p ~/src && tar -x -C ~/src'
+  git -C "${ROOT}" archive --format=tar "${revision}" | gexec_in "${vm}" bash -c 'mkdir -p ~/src && tar -x -C ~/src'
   log "building in ${vm} (release, 3 jobs, nice 10; about 20 minutes)"
-  gexec "${vm}" bash -c 'cd ~/src && CARGO_BUILD_JOBS=3 CARGO_INCREMENTAL=0 nice -n 10 ~/.cargo/bin/cargo build --offline --locked --release -p tunnel-exit-node --features cua -p tunnel-deadman --bins' >"${STATE}/logs/${vm}.build.log" 2>&1 \
+  gexec "${vm}" bash -ec '
+    . ~/.cargo/env
+    cd ~/src
+    command -v cargo
+    CARGO_BUILD_JOBS=3 CARGO_INCREMENTAL=0 nice -n 10 cargo build --offline --locked --release -p tunnel-exit-node --features cua -p tunnel-deadman --bins' >"${STATE}/logs/${vm}.build.log" 2>&1 \
     || die "build failed; see ${STATE}/logs/${vm}.build.log"
   local b
   for b in tunnel-exit-node tunnel-deadman; do
@@ -387,7 +397,7 @@ cmd_build_client() {
     chmod 0755 "${out}/${b}.tmp"
     mv "${out}/${b}.tmp" "${out}/${b}"
   done
-  log "built from $(git -C "${ROOT}" rev-parse --short HEAD): $(cd "${out}" && shasum -a 256 tunnel-exit-node tunnel-deadman | tr '\n' ' ')"
+  log "built from ${revision}: $(cd "${out}" && shasum -a 256 tunnel-exit-node tunnel-deadman | tr '\n' ' ')"
 }
 
 sub="${1:-}"; shift || true

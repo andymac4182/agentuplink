@@ -231,6 +231,8 @@ jobs:
       - name: Check CUA reuse tooling without desktop access
         if: runner.os == 'Linux'
         run: |
+          bash -n scripts/m5-cua-vm.sh
+          python3 -I -B scripts/test_m5_cua_guest_registry.py
           bash -n scripts/m5-cua-demo-reuse.sh
           python3 scripts/test_m5_cua_demo_consumer.py
       # E1-16: a guard-deletion case whose anchor no longer occurs in the
