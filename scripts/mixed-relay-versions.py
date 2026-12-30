@@ -7,6 +7,9 @@ candidate source commits, plus the already-built `relay_groups` harness and
 an external service. The harness creates one disposable loopback Redis and a
 three-relay mTLS cluster, then checks default/off, maintenance and
 authorization Redis lanes in both directions, then restores the prior binary.
+Build both relays with tunnel-relay/rolling-update and the fleet harness
+with the matching relay and exit-node features. The 20-second departure
+window lets exits move before the restart and preserves the membership fence.
 The relay SHA-256 values must come from the named locked builds. Local
 ancestry and binary identity checks cannot establish build provenance.
 
@@ -167,6 +170,8 @@ def command_for(pins: dict[str, Any], work: Path) -> list[str]:
         "fixed",
         "--stop",
         "roll",
+        "--cluster-settings",
+        "leave_seconds = 20",
         "--roll-count",
         "1",
         "--mixed-version-acceptance",
@@ -184,7 +189,7 @@ def command_for(pins: dict[str, Any], work: Path) -> list[str]:
     ]
 
 
-def validate_acceptance(stdout: str) -> dict[str, Any]:
+def acceptance_records(stdout: str) -> tuple[dict[str, Any], dict[str, Any]]:
     required = ("mixed_version_acceptance", "mixed_version_teardown")
     events = []
     for line in stdout.splitlines():
@@ -199,6 +204,13 @@ def validate_acceptance(stdout: str) -> dict[str, Any]:
     ):
         raise ValueError("expected one acceptance and one teardown event in order")
     evidence, teardown = (event["facts"] for event in events)
+    validate_acceptance_facts(evidence, teardown)
+    return evidence, teardown
+
+
+def validate_acceptance_facts(evidence: dict[str, Any], teardown: dict[str, Any]) -> None:
+    if not isinstance(evidence, dict) or not isinstance(teardown, dict):
+        raise ValueError("mixed relay acceptance and teardown records are required")
     if evidence.get("same_disposable_redis") is not True:
         raise ValueError("acceptance did not confirm one shared disposable Redis")
     expected_counts = {
@@ -232,7 +244,23 @@ def validate_acceptance(stdout: str) -> dict[str, Any]:
             or teardown.get("authority_reaped") is not True
             or teardown.get("disposable_redis_reaped") is not True):
         raise ValueError("fixture teardown was incomplete")
-    return evidence
+
+
+def validate_report(report: dict[str, Any], candidate: str, previous: str) -> None:
+    """Recheck both version identities and the actual observations at promotion time."""
+    if not isinstance(report, dict) or report.get("result") != "passed":
+        raise ValueError("expected a passing mixed relay report")
+    pins = report.get("pins")
+    if not isinstance(pins, dict) or set(pins) != {"prior", "candidate", "authority", "harness"}:
+        raise ValueError("mixed relay report is missing binary identities")
+    for role, pin in pins.items():
+        if (not isinstance(pin, dict) or not isinstance(pin.get("sha256"), str)
+                or not SHA256.fullmatch(pin["sha256"])):
+            raise ValueError(f"invalid mixed relay {role} binary digest")
+    if (pins["prior"].get("commit") != previous or pins["candidate"].get("commit") != candidate
+            or pins["prior"]["sha256"] == pins["candidate"]["sha256"] or candidate == previous):
+        raise ValueError("mixed relay report needs distinct binaries at the exact prior and candidate commits")
+    validate_acceptance_facts(report.get("acceptance"), report.get("teardown"))
 
 
 def stop_process_group(process: subprocess.Popen[str]) -> None:
@@ -288,7 +316,7 @@ def run(options: argparse.Namespace) -> int:
             if stderr:
                 sys.stderr.write(stderr)
             raise RuntimeError(f"relay_groups exited with status {process.returncode}")
-        evidence = validate_acceptance(stdout)
+        evidence, teardown = acceptance_records(stdout)
         for item, pin in build_pins.items():
             binary = pins[item]["path"] if item in ("prior", "candidate") else pins[item]
             if digest(Path(binary)) != pin["sha256"]:
@@ -299,6 +327,7 @@ def run(options: argparse.Namespace) -> int:
                     "result": "passed",
                     "pins": build_pins,
                     "acceptance": evidence,
+                    "teardown": teardown,
                 },
                 sort_keys=True,
             )

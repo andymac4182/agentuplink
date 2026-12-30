@@ -162,6 +162,24 @@ def passing_case_rows():
     ]
 
 
+def mixed_report(candidate=CANDIDATE, previous=PREVIOUS):
+    fixture = gate.load_adapter("test_mixed_relay_versions.py")
+    acceptance, teardown = gate.MIXED_RELAY.acceptance_records(
+        fixture.stdout_for(gate.MIXED_RELAY.EXPECTED_LANES)
+    )
+    return {
+        "result": "passed",
+        "pins": {
+            "candidate": {"commit": candidate, "sha256": "1" * 64},
+            "prior": {"commit": previous, "sha256": "2" * 64},
+            "authority": {"sha256": "3" * 64},
+            "harness": {"sha256": "4" * 64},
+        },
+        "acceptance": acceptance,
+        "teardown": teardown,
+    }
+
+
 def complete_plan(plan_file):
     cases = []
     for case_id in sorted(gate.CASE_COVERAGE):
@@ -177,15 +195,51 @@ def complete_plan(plan_file):
                     "case_id": case_id,
                     "kind": "mesh-qualify",
                     "feature_set": PROFILE_FEATURES.copy(),
-                    "scenario_features": [],
-                    "report": "unused.jsonl",
-                    "scenario": case_id,
+                    "scenario_features": gate.PLAN_REGISTRY.SCENARIO_CASES[case_id]["scenario_features"],
+                    "report": f"{case_id}.jsonl",
+                    "scenario": gate.PLAN_REGISTRY.SCENARIO_CASES[case_id]["scenario"],
                 }
             )
     return {"schema": 1, "cases": cases}
 
 
 class MeshIntegrationGateTests(unittest.TestCase):
+    def test_no_other_scenario_or_cargo_source_can_replace_a_live_case(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            plan_file = Path(temporary) / "plan.json"
+            plan = complete_plan(plan_file)
+            cases = {case["case_id"]: case for case in plan["cases"]}
+            first = cases["issue-348-coordination"]
+            first["scenario"] = "complete-cache-stack"
+            with self.assertRaisesRegex(gate.GateError, "fixed qualification scenario"):
+                gate.validate_plan(plan, plan_file, PROFILE_FEATURES)
+            first["scenario"] = "coordination-model"
+            catalog = cases["issue-372-opt-in-catalog"]
+            saved = catalog.pop("mixed_version_report")
+            with self.assertRaisesRegex(gate.GateError, "mixed relay report"):
+                gate.validate_plan(plan, plan_file, PROFILE_FEATURES)
+            catalog["mixed_version_report"] = saved
+            restart = catalog["test_invocations"][-1]["argv"]
+            restart[restart.index("t3-connect")] = "public"
+            with self.assertRaisesRegex(gate.GateError, "fixed test identity"):
+                gate.validate_plan(plan, plan_file, PROFILE_FEATURES)
+
+    def test_failed_teardown_or_unmatched_binaries_block_mixed_version_credit(self):
+        report = mixed_report()
+        gate.MIXED_RELAY.validate_report(report, CANDIDATE, PREVIOUS)
+        for section, key, value in [
+            ("teardown", "authority_reaped", False),
+            ("acceptance", "admitted_receipts", 0),
+            ("acceptance", "return_to_off_confirmed_for_every_relay", False),
+            ("pins", "candidate", {"commit": CANDIDATE, "sha256": "2" * 64}),
+            ("pins", "prior", {"commit": CANDIDATE, "sha256": "2" * 64}),
+            ("pins", "harness", {"sha256": ""}),
+        ]:
+            changed = copy.deepcopy(report)
+            changed[section][key] = value
+            with self.subTest(section=section, key=key), self.assertRaises(ValueError):
+                gate.MIXED_RELAY.validate_report(changed, CANDIDATE, PREVIOUS)
+
     def test_required_scope_maps_to_release_consumer_coverage(self):
         self.assertEqual(
             gate.REQUIRED_COVERAGE,
@@ -762,6 +816,9 @@ class MeshIntegrationGateTests(unittest.TestCase):
             evidence.mkdir()
             plan_path = evidence / "plan.json"
             plan = complete_plan(plan_path)
+            (evidence / "mixed-relay-versions.json").write_text(
+                json.dumps(mixed_report(candidate, previous)), encoding="utf-8"
+            )
             for case in plan["cases"]:
                 if case["kind"] != "mesh-qualify":
                     continue
@@ -774,7 +831,19 @@ class MeshIntegrationGateTests(unittest.TestCase):
                     revision=candidate,
                     features=scenario_features,
                 )
-                row["evidence"]["case_id"] = case["case_id"]
+                case_id = case["case_id"]
+                if case_id in gate.PLAN_REGISTRY.FIXTURES.CASE_SPECS:
+                    fixtures = gate.load_adapter("test_mesh_integration_fixtures.py")
+                    if case_id == "issue-354-fault":
+                        with patch.object(fixtures, "CANDIDATE", candidate):
+                            records = fixtures.hedge_source_records()
+                    else:
+                        records = [fixtures.identity_child(protocol, candidate) for protocol in ("http2", "http3")]
+                    row = fixtures.fixtures.build_qualification_record(
+                        case_id, candidate, fixtures.raw_jsonl(records).encode(),
+                        timeout_ms=300_000, elapsed_ms=100, run_id=gate.sha256(case_id.encode())[:32],
+                    )
+                row["evidence"]["case_id"] = case_id
                 case["scenario"] = scenario
                 case["scenario_features"] = scenario_features
                 case["report"] = qualification_path.name

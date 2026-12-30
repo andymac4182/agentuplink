@@ -34,17 +34,18 @@ TEST_SUMMARY = re.compile(
 )
 
 
-def load_cargo_registry():
-    registry_path = ROOT / "scripts" / "mesh-integration-plan.py"
-    spec = importlib.util.spec_from_file_location("mesh_integration_plan_registry", registry_path)
+def load_adapter(filename):
+    registry_path = ROOT / "scripts" / filename
+    spec = importlib.util.spec_from_file_location(registry_path.stem.replace("-", "_"), registry_path)
     if spec is None or spec.loader is None:
-        raise RuntimeError("cannot load the fixed Cargo test registry")
+        raise RuntimeError(f"cannot load integration adapter {filename}")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-PLAN_REGISTRY = load_cargo_registry()
+PLAN_REGISTRY = load_adapter("mesh-integration-plan.py")
+MIXED_RELAY = load_adapter("mixed-relay-versions.py")
 CARGO_CASES = PLAN_REGISTRY.CARGO_CASES
 cargo_test_argv = PLAN_REGISTRY.cargo_test_argv
 
@@ -370,6 +371,11 @@ def validate_plan(plan, plan_file, feature_set):
             expected_scenario_features = optional_features(
                 item.get("scenario_features"), f"{case_id} scenario_features"
             )
+            fixed = PLAN_REGISTRY.SCENARIO_CASES.get(case_id)
+            if fixed is None or (scenario, expected_scenario_features) != (
+                fixed["scenario"], fixed["scenario_features"]
+            ):
+                fail(f"{case_id} does not match its fixed qualification scenario and features")
             report = plan_path(plan_file.parent, item.get("report"), f"{case_id} report")
             validated.append(
                 {
@@ -388,6 +394,12 @@ def validate_plan(plan, plan_file, feature_set):
 
             expected_tests = spec["tests"]
             case_fields = {"case_id", "kind", "feature_set", "cargo_features"}
+            resolved_paths = {}
+            if "mixed_version_report" in spec:
+                case_fields.add("mixed_version_report")
+                resolved_paths["mixed_version_path"] = plan_path(
+                    plan_file.parent, item.get("mixed_version_report"), f"{case_id} mixed relay report"
+                )
             if len(expected_tests) == 1:
                 if set(item) != case_fields | {"argv", "test_name", "timeout_ms"}:
                     fail(f"{case_id} has unsupported cargo-test plan fields")
@@ -438,7 +450,7 @@ def validate_plan(plan, plan_file, feature_set):
                     )
                 validate_cargo_argv(
                     argv,
-                    cargo_features,
+                    expected_test.get("cargo_features", cargo_features),
                     expected_test["test_name"],
                     case_id,
                     ignored=expected_test["ignored"],
@@ -449,6 +461,7 @@ def validate_plan(plan, plan_file, feature_set):
                     **item,
                     "cargo_features": cargo_features,
                     "test_invocations": invocations,
+                    **resolved_paths,
                 }
             )
         else:
@@ -757,6 +770,16 @@ def cargo_test_record(case, repository, candidate, previous, profile_features):
         for invocation in invocation_records
         if invocation["failure"]
     ]
+    if case["case_id"] == "issue-372-opt-in-catalog":
+        try:
+            data = read_regular(case["mixed_version_path"], "mixed relay report")
+            report = json_loads(data, "mixed relay report")
+            MIXED_RELAY.validate_report(report, candidate, previous)
+            source["mixed_version_report"] = report
+            source["mixed_version_sha256"] = sha256(data)
+        except (KeyError, ValueError) as error:
+            passed = False
+            errors.append(f"mixed relay validation failed: {error}")
     return {
         "case_id": case["case_id"],
         "candidate_commit": candidate,
@@ -1128,6 +1151,13 @@ def collect_case_row(case, candidate, previous, profile_features, artifact_cache
             case["scenario_features"],
             case_id,
         )
+        if case_id in PLAN_REGISTRY.FIXTURES.CASE_SPECS:
+            errors.extend(PLAN_REGISTRY.FIXTURES.case_evidence_errors(source_record, case_id, candidate))
+            if not errors:
+                run = ("fixture-run", source_record["evidence"]["run_id"])
+                if run in used_sources:
+                    errors.append("one fixture execution was reused across two integration cases")
+                used_sources.add(run)
         return {
             "case_id": case_id,
             "candidate_commit": candidate,
