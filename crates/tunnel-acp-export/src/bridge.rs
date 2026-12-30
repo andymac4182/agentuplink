@@ -2160,7 +2160,7 @@ mod ending_tests {
             supervisor,
             principal: None,
             workspace: workspace.to_string_lossy().into_owned(),
-            session_options: SessionOptions::default(),
+            session_options: super::SessionOptions::default(),
             limits: export.inner.validated.limits,
             connection_subscribe_deadline: export.inner.validated.connection_subscribe_deadline,
             session_subscribe_deadline: export.inner.validated.session_subscribe_deadline,
