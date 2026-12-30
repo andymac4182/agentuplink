@@ -2355,19 +2355,24 @@ async fn single_http3_carrier_does_not_wait_for_peer_settings_to_connect() -> Te
         .quinn_server_config(pki.ca.pem().as_bytes())?;
     let endpoint = quic_endpoint(quic, udp)?;
     let destination = fixture_peer(endpoint.local_addr()?);
-    let peer = tokio::spawn(async move {
+    // Complete both sides before closing the client. Otherwise the
+    // client can send CONNECTION_CLOSE while the server still awaits
+    // confirmation of the handshake. The peer never starts HTTP/3.
+    let accept = async {
         let incoming = endpoint.accept().await.ok_or("no connection")?;
-        let connection = incoming.await?;
-        let _ = connection.closed().await;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
-    });
-
+        TestResult::Ok(incoming.await?)
+    };
     let (client, _) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http3)?;
-    let handle = timeout(PATIENCE, client.connect(destination)).await??;
+    let (handle, connection) = timeout(PATIENCE, async {
+        tokio::join!(client.connect(destination), accept)
+    })
+    .await?;
+    let handle = handle?;
+    let connection = connection?;
     assert_eq!(in_use(&client).await, PeerCarrier::Http3);
     drop(handle);
     client.shutdown().await?;
-    timeout(PATIENCE, peer).await???;
+    let _ = timeout(PATIENCE, connection.closed()).await?;
     Ok(())
 }
 

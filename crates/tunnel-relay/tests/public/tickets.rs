@@ -90,13 +90,21 @@ impl App {
 
 /// Every place, from as many addresses, and nobody of them is slow.
 async fn crowd(scene: &Scene) -> Vec<Client> {
-    let mut crowd = Vec::new();
-    for number in 0..PLACES {
-        let from = [127, 0, 3, u8::try_from(number + 1).expect("small")];
-        let mut client = scene.asks(from, KINDS[number % KINDS.len()]).await;
-        until(&mut client, "on\n").await;
-        crowd.push(client);
-    }
+    use futures_util::{StreamExt, stream};
+
+    // Each HTTP event stream takes half a second to emit its first line.
+    // Bound the overlap so the oldest connections spend less time waiting
+    // while we prove that every new stream is answering.
+    let crowd = stream::iter(0..PLACES)
+        .map(|number| async move {
+            let from = [127, 0, 3, u8::try_from(number + 1).expect("small")];
+            let mut client = scene.asks(from, KINDS[number % KINDS.len()]).await;
+            until(&mut client, "on\n").await;
+            client
+        })
+        .buffered(4)
+        .collect()
+        .await;
     assert_eq!(scene.newcomer().await, StatusCode::SERVICE_UNAVAILABLE);
     crowd
 }
@@ -183,9 +191,24 @@ async fn a_ticket_that_is_not_the_machines_is_worth_nothing() {
     let own = &app.tickets[0];
     let last = if own.ends_with('A') { 'Q' } else { 'A' };
     let changed = format!("{}{last}", &own[..own.len() - 1]);
-    for bad in [&*of_another, &*changed, "", "x", &own[1..], &own.repeat(9)] {
-        let refused = open(&scene, &app.key, None, Some(bad)).await;
-        assert!(app::no_place_left(&refused.expect_err(bad)));
+    let cases = [&*of_another, &*changed, "", "x", &own[1..], &own.repeat(9)];
+    for (index, bad) in cases.into_iter().enumerate() {
+        let error = open(&scene, &app.key, None, Some(bad))
+            .await
+            .expect_err("a request without a valid ticket took a place");
+        if !app::no_place_left(&error) {
+            // Never include a ticket or response headers in a test failure.
+            let status = match error.get_ref().and_then(|e| e.downcast_ref()) {
+                Some(tokio_tungstenite::tungstenite::Error::Http(response)) => {
+                    Some(response.status().as_u16())
+                }
+                _ => None,
+            };
+            panic!(
+                "expected busy for case {index}, got {:?}, HTTP {status:?}",
+                error.kind()
+            );
+        }
     }
     assert_eq!(left(&mut crowd).await, PLACES);
 
