@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T16:18:49+10:00
+Last updated: 2026-12-30T16:26:33+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6789,3 +6789,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T16:10:50+10:00 | CRATE-18 | re-verification | The published HTTP/3 fixture at `169b9c4bf` passed 125 library tests, seven authenticated contract cases and three compatibility example tests on Rust 1.95.0. The two standalone profile reports matched byte for byte. Closed #338 against the local adapter scope. |
 | 2026-12-30T16:10:50+10:00 | MESH-INTEGRATION-01 | verification in progress | At `40f8da48b` the combined gate rejected test output mixed into result lines and two mismatched Redis evidence selectors. A direct M7 production rerun received HTTP 503 after three concurrent membership saves took 3.16–3.23 s, exceeding the persistence deadline. The runtime withdrew admission. Keep that deadline and repeat on `169b9c4bf` with serialization and the corrected selectors. |
 | 2026-12-30T16:18:49+10:00 | PERF-HOST-35 | diagnosis | At a786da414 the fifth isolated repeat on the macOS Redis fixture returned HTTP 503 without the busy marker for the empty-ticket case. Distinguish a lookup error, device unavailable and connection limit using bounded diagnostic fields. Keep the busy and all-client assertions mandatory. |
+| 2026-12-30T16:26:33+10:00 | PERF-HOST-34 | incomplete comparison | The first run at a786da414 reached 15,000 peers on 2a40311b3 and timed out before reporting a window. Preserve the failed slot and sampler exit status, run the remaining positions, reject the comparison and distinguish incomplete setup from a measured throughput failure. Test the full schedule with an interrupted second process. |

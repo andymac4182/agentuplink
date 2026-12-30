@@ -124,6 +124,10 @@ def main():
     hashes = {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in binaries}
     if len(set(hashes.values())) != (3 if args.revisions else 2):
         raise SystemExit("expected different executable images")
+    run_schedule(schedule, hashes)
+
+
+def run_schedule(schedule, hashes):
     env = dict(os.environ, TOKIO_WORKER_THREADS="4", PEER_DIALS="8", PEER_RPS=str(RATE),
                PEER_MIN_RPS=str(FLOOR), PEER_WARMUP_SECONDS="5", PEER_IN_FLIGHT="256")
     passed = True
@@ -134,11 +138,19 @@ def main():
             env=env, capture_output=True, text=True,
         )
         print(sample.stderr, end="", file=sys.stderr, flush=True)
-        row = json.loads(sample.stdout)
-        append_counts(row, sample.stderr)
-        if args.revisions:
-            setup, = re.findall(r"^cost idle links=20000 setup_s=(\d+(?:\.\d+)?)$", sample.stderr, re.M)
-            row["setup_seconds"] = float(setup)
+        if sample.returncode and not sample.stdout.strip():
+            # A dial failure leaves no window to summarize. Keep its position
+            # and the remaining independent samples, but fail the comparison.
+            row = dict(passed=False, incomplete=True, sampler_exit=sample.returncode)
+            progress = re.findall(r"^peer setup ready=(\d+) target=20000 ", sample.stderr, re.M)
+            if progress:
+                row["last_reported_ready"] = int(progress[-1])
+        else:
+            row = json.loads(sample.stdout)
+            append_counts(row, sample.stderr)
+            if "revision" in tags:
+                setup, = re.findall(r"^cost idle links=20000 setup_s=(\d+(?:\.\d+)?)$", sample.stderr, re.M)
+                row["setup_seconds"] = float(setup)
         row.update(binary=binary.name, sha256=hashes[binary], **tags)
         print(json.dumps(row), flush=True)
         passed &= sample.returncode == 0 and row["passed"]

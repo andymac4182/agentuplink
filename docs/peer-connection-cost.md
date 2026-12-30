@@ -341,6 +341,32 @@ suite. It offers 12,000 requests/s with four Tokio workers. Check the
 per-second completion log and the `peer-fleet.jsonl` artifact together.
 The threshold remains 10,000 verified responses in every full second.
 
+### Compare peer admission at 20,000 links
+
+Select `peer-revisions` in the **HTTP load test** workflow. It builds
+the original transport (`a2f0d530c`), the first admission implementation
+(`2a40311b3`) and the selected commit before starting any measurements.
+To run locally, pass the first two clean checkout paths from the third
+checkout on a Linux host with enough RAM for both endpoints.
+
+```sh
+python3 -IB scripts/peer_event_cost.py --revisions "$BEFORE" "$ADMISSION" > peer.jsonl
+```
+
+The driver checks that all three use the same compiler pin and load
+generator. Each of the six possible orders gets three fresh processes.
+Each process dials eight connections at a time, checks every link,
+observes 12 idle seconds, warms up for five seconds and offers 12,000
+requests/s for 60 seconds. The setup time includes the initial echo
+on each link. Compare revisions within each order to limit time drift.
+
+A setup timeout can leave no request samples. The driver records an
+`incomplete` row with its position, revision, sampler exit code and last
+reported connection count if available. It finishes the remaining
+positions and exits unsuccessfully. A complete comparison requires 18
+passing rows, all 20,000 links answering in each window and at least
+10,000 replies in every second. Keep all failed attempts in the record.
+
 ### Compare QUIC queue layouts
 
 With the `peer-fleet` suite, enable `compare_peer_events` to run four
