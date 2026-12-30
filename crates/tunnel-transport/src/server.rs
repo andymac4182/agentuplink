@@ -238,6 +238,35 @@ impl VerifiedOrigin {
     }
 }
 
+/// A pinned client of the consumer listener. Only the dedicated TLS path can
+/// create this extension. It conveys no device identity or user authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct VerifiedConsumerProxy {
+    pin: SpkiSha256,
+    not_before: i64,
+    expires_at: i64,
+}
+
+impl VerifiedConsumerProxy {
+    /// Public-key digest of the authenticated proxy.
+    #[must_use]
+    pub fn spki_sha256(&self) -> SpkiSha256 {
+        self.pin
+    }
+
+    /// Start of the client certificate's validity window in Unix seconds.
+    #[must_use]
+    pub fn certificate_not_before(&self) -> i64 {
+        self.not_before
+    }
+
+    /// Upper bound for request and stream lifetimes in Unix seconds.
+    #[must_use]
+    pub fn certificate_expires_at(&self) -> i64 {
+        self.expires_at
+    }
+}
+
 /// Resolves when `token` is cancelled; never, without one.
 async fn stop_accepting_requested(token: Option<&CancellationToken>) {
     match token {
@@ -358,6 +387,32 @@ pub async fn serve_with_authenticated_h2(
     .await
 }
 
+/// Serve a consumer listener requiring a pinned TLS proxy. Use a TLS 1.3
+/// server configuration with a dedicated client CA and mandatory mTLS.
+/// After the handshake both HTTP/1 and HTTP/2 receive [`VerifiedConsumerProxy`].
+/// Missing or unpinned client leaves never reach the router. Device and
+/// viewer certificate authentication use separate listeners and markers.
+pub async fn serve_with_pinned_consumer_proxy(
+    listener: TcpListener,
+    router: Router,
+    config: Arc<rustls::ServerConfig>,
+    cancel: CancellationToken,
+    socket_options: AcceptedSocketOptions,
+    request_window: Http2RequestWindow,
+    pins: Arc<[SpkiSha256]>,
+) -> Result<(), TransportError> {
+    serve_with_listener_options_and_mode(
+        listener,
+        router,
+        config.into(),
+        cancel,
+        socket_options,
+        ListenerTimeouts::default(),
+        ListenerRouteMode::ConsumerProxy(pins, request_window.into()),
+    )
+    .await
+}
+
 /// Serve a pinned CloudFront/origin mTLS listener over HTTP/1.1 only.
 ///
 /// The TLS handshake must verify a client certificate against the supplied
@@ -466,6 +521,7 @@ enum H2Handler {
 enum ListenerRouteMode {
     Direct(Option<H2Handler>, Http2Credit),
     PinnedOrigin(Arc<[SpkiSha256]>),
+    ConsumerProxy(Arc<[SpkiSha256]>, Http2Credit),
 }
 
 async fn serve_with_listener_options_and_mode(
@@ -479,7 +535,9 @@ async fn serve_with_listener_options_and_mode(
 ) -> Result<(), TransportError> {
     validate_send_buffer(socket_options.send_buffer_bytes)?;
     timeouts.validate()?;
-    if let ListenerRouteMode::PinnedOrigin(pins) = &route_mode {
+    if let ListenerRouteMode::PinnedOrigin(pins) | ListenerRouteMode::ConsumerProxy(pins, _) =
+        &route_mode
+    {
         validate_origin_pins(pins)?;
     }
     let capacity = socket_options.capacity;
@@ -1389,6 +1447,36 @@ async fn serve_connection(
     };
 
     match route_mode {
+        ListenerRouteMode::ConsumerProxy(pins, credit) => {
+            let session = tls_stream.get_ref().1;
+            let Some(leaf) = session.peer_certificates().and_then(|chain| chain.first()) else {
+                return Ok(());
+            };
+            let Ok((pin, not_before, expires_at)) =
+                crate::tls::leaf_pin_and_validity(leaf.as_ref())
+            else {
+                return Ok(());
+            };
+            if !pins.contains(&pin) || !shown() {
+                return Ok(());
+            }
+            let proxy = VerifiedConsumerProxy {
+                pin,
+                not_before,
+                expires_at,
+            };
+            let credit = credit.connection(session.alpn_protocol());
+            serve_authenticated_io(
+                tls_stream,
+                router.layer(Extension(proxy)),
+                HttpPeer::Direct(None, credit),
+                cancel,
+                timeouts,
+                turnover,
+                ServeIoOptions::default(),
+            )
+            .await
+        }
         ListenerRouteMode::PinnedOrigin(pins) => {
             if let Err(reason) = verify_origin_peer_pin(&tls_stream, &pins) {
                 tracing::debug!(reason, "origin TLS peer rejected before HTTP serving");

@@ -14,8 +14,9 @@ use tokio::{
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tokio_util::sync::CancellationToken;
 use tunnel_transport::{
-    AcceptedSocketOptions, DeviceTlsAcceptor, SpkiSha256, TlsIdentity, VerifiedOrigin,
-    load_server_config_from_pem_with_alpn, require_root_certificates, serve_with_pinned_origin,
+    AcceptedSocketOptions, DeviceTlsAcceptor, Http2RequestWindow, SpkiSha256, TlsIdentity,
+    VerifiedConsumerProxy, VerifiedOrigin, load_server_config_from_pem_with_alpn,
+    require_root_certificates, serve_with_pinned_consumer_proxy, serve_with_pinned_origin,
     spki_sha256_from_der,
 };
 
@@ -213,6 +214,53 @@ async fn assert_not_routed(address: SocketAddr, config: Arc<rustls::ClientConfig
         "origin certificate reached the router"
     );
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn consumer_proxy_requires_its_own_pin_and_cannot_act_as_an_origin_or_device() -> TestResult {
+    let pki = pki()?;
+    let expected = pki.client_pin;
+    let router = Router::new().route(
+        "/origin",
+        get(
+            move |Extension(proxy): Extension<VerifiedConsumerProxy>,
+                  origin: Option<Extension<VerifiedOrigin>>,
+                  identity: Option<Extension<TlsIdentity>>| async move {
+                assert!(origin.is_none() && identity.is_none());
+                assert_eq!(proxy.spki_sha256(), expected);
+                assert!(proxy.certificate_not_before() < proxy.certificate_expires_at());
+                "consumer-proxy-ok"
+            },
+        ),
+    );
+    let config = load_server_config_from_pem_with_alpn(
+        pki.server_pem.as_bytes(),
+        pki.server_key_pem.as_bytes(),
+        Some(pki.ca_pem.as_bytes()),
+        &[b"h2", b"http/1.1"],
+    )?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let address = listener.local_addr()?;
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn(serve_with_pinned_consumer_proxy(
+        listener,
+        router,
+        config,
+        cancel.clone(),
+        AcceptedSocketOptions::default(),
+        Http2RequestWindow::Full,
+        Arc::from([SpkiSha256::from_bytes([0; 32]), expected]),
+    ));
+    let fixture = Fixture {
+        address,
+        cancel,
+        server,
+    };
+    assert_not_routed(address, client_config(&pki, false, false)?).await?;
+    assert_not_routed(address, client_config(&pki, true, true)?).await?;
+    let reply = request(address, client_config(&pki, false, true)?).await?;
+    assert!(reply.ends_with(b"consumer-proxy-ok"));
+    fixture.shutdown().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

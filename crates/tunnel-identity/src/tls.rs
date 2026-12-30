@@ -663,12 +663,23 @@ pub fn sign_key_proof(
 
 /// Derive an SPKI SHA-256 pin from a DER-encoded leaf certificate.
 pub fn spki_sha256_from_der(der: &[u8]) -> Result<SpkiSha256, TlsIdentityError> {
+    leaf_pin_and_validity(der).map(|(pin, _, _)| pin)
+}
+
+/// Extract the public key pin, notBefore and notAfter Unix seconds of a
+/// generic TLS leaf, without requiring a device or relay URI SAN. This only
+/// parses metadata. An authenticated peer requires a verified TLS handshake.
+pub fn leaf_pin_and_validity(der: &[u8]) -> Result<(SpkiSha256, i64, i64), TlsIdentityError> {
     let (_, certificate) = parse_x509_certificate(der)
         .map_err(|error| TlsIdentityError::Certificate(error.to_string()))?;
     let mut digest = Sha256::new();
     digest.update(certificate.public_key().raw);
     let bytes: [u8; 32] = digest.finalize().into();
-    Ok(SpkiSha256(bytes))
+    Ok((
+        SpkiSha256(bytes),
+        certificate.validity().not_before.timestamp(),
+        certificate.validity().not_after.timestamp(),
+    ))
 }
 
 fn role_from_sans(sans: &[SanName]) -> Result<CertificateRole, TlsIdentityError> {
