@@ -256,6 +256,45 @@ concurrency and `match_id` across variants. Run
 for the known quantile, insufficient samples, delayed reader, retries,
 duplicate attempts, corrupt replies and failure accounting fixtures.
 
+### Concurrent admission checks
+
+Four RPC slots should admit two or four simultaneous RPCs without a
+queue when the bulk class is idle. The single admission turn queued a
+second probe even when there was free capacity. At `c8fcc9ccc` the
+immediate probes can run together. A queued request still takes every
+turn permit, so later arrivals cannot jump ahead of it.
+
+Both versions ran the sweep above at two and four callers with the same
+four RPC and four bulk slots. Each cell is **before / after** for the
+partitioned path. Saturation events and verified calls are sums across
+four repeats. Queue depth is the maximum and p99 values are medians of
+the four per-trial quantiles.
+
+| Carrier | Callers | Saturation events | Peak queue | Call p99 ms | Queue p99 ms | Verified calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| H2 | 2 | 23 / 0 | 1 / 0 | 15.547 / 7.610 | 0.059 / 0.027 | 29131 / 42446 |
+| H2 | 4 | 65 / 0 | 3 / 0 | 13.318 / 20.322 | 0.050 / 0.042 | 48801 / 31353 |
+| H3 | 2 | 16 / 0 | 1 / 0 | 20.271 / 13.431 | 0.054 / 0.038 | 15889 / 26684 |
+| H3 | 4 | 24 / 0 | 2 / 0 | 28.623 / 39.137 | 0.062 / 0.069 | 21911 / 23974 |
+
+The 64 trials include an unpartitioned control for each partitioned run.
+All 500,434 calls and 640,555,520 application bytes verified with zero
+refusals, timeouts, errors, retries or duplicate attempts. The 128
+saturations on the older partition disappeared. The host also ran builds,
+and the four-caller latency increased on both carriers. These measurements
+establish the queue behavior at or below capacity. They do not establish
+a general latency gain or cover a stalled bulk transfer.
+
+For the [raw trials](evidence/mesh/admission-probes.jsonl.gz), the
+uncompressed SHA-256 is `b0b9cad680ab407f35bb253f31de93d307a1ad41f065e811a0ce2afd838c7e16`. Build
+`90ab47180ddcdc322899f1dc5d73cd85c7d47453` and
+`c8fcc9ccccb6a0243714c5a55b861aa1163423d4` as above. Use the latter
+runner with the same revision and binary for both sides of each invocation.
+The runner labels the shared control `baseline` and the partitioned path
+`candidate`. Run the earlier binary then the later one at two callers
+and reverse that order at four. Keep the same warmup, six-second window,
+payloads, stream limits, seed and counterbalanced order within each run.
+
 ## Check the records
 
 Each digest is SHA-256 over the uncompressed JSONL bytes.
