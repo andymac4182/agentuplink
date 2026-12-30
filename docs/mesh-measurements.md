@@ -218,9 +218,37 @@ queue delay use nearest rank with at least 100 samples per window.
 
 ### Reproduce the paired sweep
 
-In a clean checkout at each binary revision, run the build below and save
+The measured baseline predates a rebase. Its benchmark change landed in
+`fbd1acd7497d090176fbbba694ddbf6799f37a87` with the same patch ID,
+but the workspace manifest, QUIC vendor tree and some other crates had
+changed. Keep the original identity on the archived results. A fresh
+checkout can recover the measured build inputs from two public commits.
+
+```sh
+landed=fbd1acd7497d090176fbbba694ddbf6799f37a87
+base=0e96d6190fa24db961583f4b53ab3154465c9cfd
+scratch="$(mktemp -d)"
+git archive "$landed" | tar -xf - -C "$scratch"
+git archive "$base" Cargo.toml vendor/quinn-proto \
+  crates/tunnel-catalog/tests/redis_catalog/dates.rs \
+  crates/tunnel-exit-core/src/m2_runtime/tests/handover_end.rs \
+  crates/tunnel-relay-engine/src/actor/dispatch/data_attach.rs \
+  crates/tunnel-relay-engine/src/actor_idle_park.rs \
+  crates/tunnel-relay-engine/src/actor_idle_park_tests.rs \
+  crates/tunnel-test-harness/examples/relay_fleet/call.rs \
+  crates/tunnel-test-harness/examples/relay_fleet/prepare.rs |
+  tar -xf - -C "$scratch"
+```
+
+The resulting Cargo configuration, toolchain file, root manifest, lock,
+crate sources and vendored dependencies match all 1,716 files from the
+measured baseline. Documentation and CI files in this scratch directory
+come from the landed revision. Use the scratch directory for the baseline
+build if the original commit is unavailable.
+
+In each source directory, run the build below and save
 the absolute executable paths as `before_binary` and `after_binary`.
-Use separate target directories for the two checkouts.
+Use separate target directories for the two builds.
 
 ```sh
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \

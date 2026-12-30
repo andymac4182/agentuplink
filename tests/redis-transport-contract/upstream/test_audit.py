@@ -423,16 +423,19 @@ class CaseIsolation(unittest.TestCase):
         self.assertEqual({options[i + 1] for i, flag in enumerate(options) if flag == "--test"}, expected)
         self.assertTrue({"monitor", "owner", "wave_3c_regressions"}.isdisjoint(audit.TRANSPORT))
 
-    def test_offline_regressions_require_the_live_incr_case_to_be_ignored(self):
+    def test_offline_plan_rejects_a_live_increment_that_lost_its_ignore(self):
         live = "issue_390_cancelled_incr_does_not_change_real_redis"
-        for names, ignored in [({"scripted", live}, set()), ({"scripted"}, set()),
-                               ({"scripted", live}, {live, "scripted"})]:
-            with self.subTest(names=names, ignored=ignored), patch.object(
-                    audit, "binaries", return_value={"wave_3c_regressions": object()}), \
-                    patch.object(audit, "listed", side_effect=[names, ignored]), \
-                    patch.object(audit, "run_cases") as run, self.assertRaisesRegex(ValueError, "live"):
-                audit.suite([], {"wave_3c_regressions"}, mode="offline")
-            run.assert_not_called()
+        with patch.object(audit, "suite") as selection:
+            trial.transport_offline_suites()
+        real = selection.call_args.kwargs["selected"]["real"]
+        names = trial.fixture("disposable", audit.FIXTURE) | {audit.TLS_GUARD, live}
+        ignored = trial.fixture("disposable", audit.LIVE_FIXTURE)
+        with patch.object(audit, "binaries", return_value={"real": object()}), \
+                patch.object(audit, "listed", side_effect=[names, ignored]), \
+                patch.object(audit, "run_cases") as run, \
+                self.assertRaisesRegex(ValueError, "unreviewed offline"):
+            audit.suite([], {"real"}, mode="offline", selected={"real": real})
+        run.assert_not_called()
 
     def test_offline_twin_contract_uses_the_disposable_roster(self):
         with patch.object(trial, "transport_offline_suites"), patch.object(trial, "contracts"), \
@@ -468,7 +471,8 @@ class CaseIsolation(unittest.TestCase):
         self.assertIn("exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all", cases["real"])
         self.assertIn("every_command_of_this_redis_has_a_place", cases["real"])
         self.assertIn("exclusive_resp2_valkey_client_modes_are_socket_scoped", cases["real"])
-        self.assertEqual(sum(map(len, cases.values())), 23)
+        self.assertIn("issue_390_cancelled_incr_does_not_change_real_redis", cases["real"])
+        self.assertEqual(sum(map(len, cases.values())), 24)
         self.assertEqual(cluster.kwargs["selected"], {
             "cluster_modes": {"asking_readonly_and_readwrite_work_on_an_owned_cluster_node"},
         })

@@ -150,6 +150,7 @@ def transport_live_suites(extra_real=frozenset()):
 def live_transport():
     contracts("live", clients=(True,))
     transport_live_suites({
+        "issue_390_cancelled_incr_does_not_change_real_redis",
         "exclusive_resp2_subscriptions_deliver_binary_messages",
         "exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all",
         "every_command_of_this_redis_has_a_place",
