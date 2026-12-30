@@ -453,6 +453,66 @@ mod lease_tests {
     }
 
     #[test]
+    #[ignore = "release-mode stream pairing with 20,000 live peer scopes"]
+    fn measure_admitted_stream_pairs() {
+        use crate::admission::{AdmissionBudgetDirectory, AdmissionLimits, AdmissionResource};
+        const COUNT: usize = 20_000;
+        const ROUNDS: usize = 10;
+        let limits = AdmissionLimits::new(1, 1, 1, 1024);
+        let directory = AdmissionBudgetDirectory::new(limits, limits, COUNT).unwrap();
+        let peers: Vec<_> = (0..COUNT)
+            .map(|n| {
+                (
+                    directory.budget_for(n).unwrap(),
+                    Arc::new(Semaphore::new(1)),
+                    Arc::new(AtomicUsize::new(0)),
+                )
+            })
+            .collect();
+        for with_body in [false, true] {
+            let start = std::time::Instant::now();
+            for _ in 0..ROUNDS {
+                for (budget, places, bytes) in &peers {
+                    let reservation = budget
+                        .try_reserve(AdmissionResource::ActiveStreams, 1)
+                        .unwrap();
+                    let (send, recv) = StreamLease::pair_with_admission(
+                        places.clone().try_acquire_owned().unwrap(),
+                        bytes.clone(),
+                        1024,
+                        1024,
+                        1024,
+                        reservation,
+                    );
+                    if with_body {
+                        let body = recv
+                            .receive(bytes::Bytes::from_static(&[0x5a; 1024]))
+                            .unwrap();
+                        drop(std::hint::black_box(body));
+                    }
+                    drop(std::hint::black_box((send, recv)));
+                }
+            }
+            let elapsed = start.elapsed();
+            assert_eq!(directory.global_usage().active_streams.used, 0);
+            assert_eq!(directory.global_usage().charged_bytes.used, 0);
+            assert!(
+                peers
+                    .iter()
+                    .all(|(_, places, bytes)| places.available_permits() == 1
+                        && bytes.load(Ordering::Acquire) == 0)
+            );
+            eprintln!(
+                "peers={COUNT} admitted_pairs={} payload_bytes={} pair_us={} lease_bytes={}",
+                COUNT * ROUNDS,
+                usize::from(with_body) * 1024,
+                elapsed.as_micros(),
+                std::mem::size_of::<StreamLease>(),
+            );
+        }
+    }
+
+    #[test]
     fn peer_stream_capacity_returns_before_retained_peer_bytes() {
         use crate::admission::{AdmissionBudgetDirectory, AdmissionLimits, AdmissionResource};
 
