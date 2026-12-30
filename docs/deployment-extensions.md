@@ -9,6 +9,7 @@ the number of Redis primaries or relay peers.
 | Deployment need | Stock process | Embedded Rust host |
 | --- | --- | --- |
 | Verify a service bearer, delegated user context or staff credential | Implement the [local verifier protocol](caller-verification.md#implement-a-local-verifier) over a Unix socket | Implement [`CallerIdentityProvider::verify`](caller-auth.md#embedding-a-verifier) and pass the route policies to `RelayOptions::new_with_caller_auth` |
+| Reuse a login checked before the request reaches the relay | Use a [pinned gateway handoff](caller-verification.md#authenticating-gateway) and redeem a one-use reference | Attach a [trusted request context](caller-auth.md#accept-a-caller-already-verified-by-the-host) in the host's HTTP router |
 | Authenticate the exit to a gateway on every socket | Have an external broker refresh an [owner-only file](gateway-credentials.md#owner-only-broker-file) | Implement [`GatewayCredentialProvider::issue`](gateway-credentials.md#host-callback) and register it on `ConnectOptions` or the reconnect supervisor |
 | Require a gateway client certificate without a bearer | Start with the [viewer mTLS exit profile](../examples/viewer-mtls-client.toml) | Set [`ConnectConfig.viewer_mtls`](gateway-credentials.md#separate-viewer-certificate) and keep the device key proof |
 
@@ -93,7 +94,9 @@ Provision explicit identities using [the catalog example](../examples/caller-cat
 and the [add-user and grant instructions](caller-verification.md#provision-identities).
 An employee credential never fills a missing user context. To keep selected
 OIDC routes, declare them in `oidc_routes` and retain the issuer, audience
-and JWKS configuration. Keep the route sets disjoint.
+and JWKS configuration. Keep the route sets disjoint. Embedded hosts can
+use the [mixed OIDC and delegation example](caller-auth.md#keep-oidc-and-require-delegation-on-the-echo-websocket)
+to apply the same policy at ingress and on remote owners.
 
 If the gateway consumes the bearer, choose a dedicated **consumer mTLS**
 listener and the [pinned handoff](caller-verification.md#authenticating-gateway).
@@ -125,6 +128,20 @@ primary. To distribute independent realms across primaries, configure one
 one partition. Give that partition its own provisioning, owner fences and
 recovery approval. A primary change requires reconciliation before that
 realm can serve traffic again. Peer membership is a separate choice.
+
+For relay groups using the online membership authority, test the authority's
+state volume under the write load you expect during rollout and recovery.
+The one-second checkpoint limit includes creating the temporary file,
+writing and syncing it, replacing the old state and syncing the directory.
+If relays start returning 503, check the [authority's write diagnostics](authority.md#diagnose-a-failed-authority-write)
+before retrying anything. A late write may have consumed a version.
+
+Test each relay's local volume too. When the relay saves the highest
+accepted membership versions, its [local persistence limit](cluster.md#relay-trust-bootstrap-and-redis-key-distribution)
+is two seconds. A warning with `phase=membership_version_state_save`
+breaks out the read, write, sync and scheduling delays. If a save runs
+late, peer admission closes for that pass even if the write completes.
+Check readiness before moving traffic to that relay.
 
 ## Exercise the combination locally
 

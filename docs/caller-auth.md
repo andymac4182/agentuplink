@@ -101,12 +101,11 @@ fn relay_options() -> Result<tunnel_relay::RelayOptions, CallerAuthError> {
 let options = relay_options().expect("valid offline caller policy");
 ```
 
-For a deployment that retains OIDC, start with
-`CallerAuth::oidc(verifier)` or `RelayOptions::new(oidc)`, then add an exact
-route policy with `with_route_policy`. A route override replaces that route's
-policy. Other routes keep the OIDC default, and a refusal never selects OIDC
-or another provider as a fallback. A `deny_by_default` table is useful when a
-listener should expose only a small explicit set of routes.
+Use `RelayOptions::new(oidc)` for OIDC alone. To override selected routes,
+build the policy table with `CallerAuth::oidc(verifier)` and call
+`with_route_policy` on that table before passing it to the relay. A refusal
+on an overridden route never selects OIDC as a fallback. Start with
+`deny_by_default` when a listener should expose only a few explicit routes.
 
 `CallerRequestContext` gives a provider the route, canonical operation,
 upgrade state, and optional `VerifiedTransportIdentity`. The latter is
@@ -124,6 +123,32 @@ still apply after each wait. The default repeats verification against
 current provider keys. The [local verifier guide](caller-verification.md)
 covers the stock configuration, wire format and runnable example.
 
+## Accept a caller already verified by the host
+
+If a Rust host authenticates a request before passing it to
+`EmbeddedIngress::router()`, it can hand over the resulting identity in
+memory. For example, a host that lets signed-in users list inventory can set
+`CallerAuthPolicy::trusted_context_only([CallerKind::User].into())` on
+`CallerRoute::Discovery` for its verified user identities. Restrict both
+issuer lists and set `with_required_permissions(["inventory:read".to_owned()])`.
+This route covers both device and service lists. Choose a permission that
+allows both, or use a provider that checks the requested operation separately.
+
+1. Authenticate the request in the host. Construct a fresh `VerifiedCaller`
+   from the verified identity, effective permissions and original expiry.
+   Preserve the service actor separately when a user is delegated.
+2. Reject conflicting credentials. Remove the consumed `Authorization`
+   and `User-Context` fields and any private identity assertions before
+   calling the router. Attach the result with
+   `request.extensions_mut().insert(TrustedCallerContext::new(caller)?)`.
+3. Pass that request directly into the router. A new request needs its own
+   context. The relay rejects a missing context, credentials presented
+   alongside it, an unknown catalog member or a missing permission.
+
+An HTTP header cannot carry a request extension. For a separate process
+or an upgraded connection handed over as bytes, use a [verifier](caller-verification.md)
+that can check the credential on the request itself.
+
 ## Service, delegation, and staff policies
 
 A service-only policy can allow only `CallerKind::Service` and forbid
@@ -138,6 +163,62 @@ Staff access is a separate opt-in route policy. A staff credential does not
 replace a required delegated user. Keep a service actor, staff actor,
 delegated user, and device actor as different principals for authorization
 and audit.
+
+### Keep OIDC and require delegation on the echo WebSocket
+
+This example accepts the host's verifier for the `Streaming` route. The
+verifier must check both credentials, bind the user to the service and
+return only the allowed `echo:invoke` permission. Other public routes
+continue to use the supplied OIDC verifier.
+
+```rust
+use std::sync::Arc;
+use tunnel_catalog::{
+    CallerAuth, CallerAuthError, CallerAuthPolicy, CallerCredentialRules,
+    CallerIdentityProvider, CallerKind, CallerRoute, CredentialRequirement,
+    DelegationPolicy, OidcVerifier, UpgradeRequirement,
+};
+use tunnel_relay::RelayOptions;
+
+fn mixed_options(
+    oidc: Arc<OidcVerifier>,
+    verifier: Arc<dyn CallerIdentityProvider>,
+) -> Result<RelayOptions, CallerAuthError> {
+    let oidc_issuer = oidc.config().issuer.clone();
+    let service = "urn:example:workloads".to_owned();
+    let user = "urn:example:people".to_owned();
+    let streaming = CallerAuthPolicy::provider(verifier)
+        .with_single_use_credentials()
+        .with_credentials(CallerCredentialRules {
+            authorization: CredentialRequirement::Required,
+            user_context: CredentialRequirement::Required,
+        })
+        .with_upgrade_requirement(UpgradeRequirement::Required)
+        .with_actor_kinds([CallerKind::Service].into())
+        .with_actor_issuer_namespaces([service.clone()])
+        .with_principal_issuer_namespaces([user.clone()])
+        .with_delegation(DelegationPolicy::Required)
+        .with_required_permissions(["echo:invoke".to_owned()])
+        .with_permission_ceiling(["echo:invoke".to_owned()]);
+    let peer = CallerAuthPolicy::trusted_context_only(
+        [CallerKind::User, CallerKind::Service].into(),
+    )
+    .with_actor_issuer_namespaces([oidc_issuer.clone(), service])
+    .with_principal_issuer_namespaces([oidc_issuer, user])
+    .with_delegation(DelegationPolicy::Optional);
+    let auth = CallerAuth::oidc(oidc)?
+        .with_route_policy(CallerRoute::Streaming, streaming)?
+        .with_route_policy(CallerRoute::PeerForwarded, peer)?;
+    Ok(RelayOptions::new_with_caller_auth(Arc::new(auth)))
+}
+```
+
+Use the same issuer namespaces in the verifier and catalog. For a single
+relay, omit the `peer` policy and its override. For a relay group, configure
+every ingress and owner. The default OIDC peer policy only admits the OIDC
+issuer. Here the peer policy admits both direct users and delegated calls.
+The owner's second check against the original route still requires a
+delegated user on `Streaming`.
 
 ## Remote owners and credential handling
 

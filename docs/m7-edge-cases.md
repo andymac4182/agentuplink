@@ -1094,3 +1094,11 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-31T00:52:59+10:00 — At `e69f77d9a` both [multi-primary catalog runs](tasks.md#redis-cluster-catalog-partitions) passed on six local TLS nodes per engine. The [protected ingress checks](tasks.md#deployment-identity-extensions) passed for direct CloudFront and the two-hop CloudFront and RFC 9440 profiles. These checks supplement the full M7 run.
 
 - 2026-12-31T01:04:06+10:00 — The [external verifier example](caller-verification.md#test-a-verifier-in-another-language) adds wire-format coverage to [IDP-405 and IDP-406](tasks.md#deployment-identity-extensions). It uses placeholder values and the delegated echo route. TCP ingress and the private relay schema are unchanged.
+
+- 2026-12-31T02:11:54+10:00 — At `39b16b9ea` M7 passed 68 cases before the [three-relay recovery drill](tasks.md#redis-cluster-catalog-partitions) stopped. The temporary state file creation and write took 1,173 ms against a 1,000 ms watchdog for the whole checkpoint. No canary request reached a device after the timeout. The run remains failed and all remaining gates require a new run.
+
+- 2026-12-31T02:51:41+10:00 — At `39b16b9ea` an independent [recovery run](tasks.md#redis-cluster-catalog-partitions) passed with an older backup and new state. The revoked credential and grant were denied, a fresh session and the nonowner canary succeeded, the approval could not be reused, and both test containers were removed. This does not resolve the earlier intermittent checkpoint latency.
+
+- 2026-12-31T03:38:04+10:00 — [E1-33-INT](tasks.md#deployment-identity-extensions) tracks three late sockets during an integrated held-cut recovery test at `39b16b9ea`. Membership persistence also exceeded its deadline. Check CLI and embedded recovery with the original attempt and quiet-window bounds before accepting the full run.
+
+- 2026-12-31T03:50:22+10:00 — At `39b16b9ea` the CLI and embedded held cuts passed in a separate diagnostic group. The same CLI and harness bytes were used. No late sockets or persistence timeouts were observed. The next step could not launch after the managed harness was reclaimed. [M7-HARNESS-INT](tasks.md#deployment-identity-extensions) requires rediscovery before dispatch, without replaying failed cases.

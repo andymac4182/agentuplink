@@ -195,8 +195,13 @@ processes out of both accounts.
    Omit all credential material. Close the connection.
 
 The relay accepts at most 8 KiB per credential field, including the bearer
-scheme. The default exchange deadline
-is 500 ms and the default in-flight cap is 32. Set `timeout_ms` in 1–5000
+scheme. The local adapter requires a nonempty credential after the first
+space in `Authorization`. That credential and any `User-Context` must use
+visible ASCII without spaces, commas, double quotes or backslashes.
+Use a single field for each credential.
+
+The default exchange deadline is 500 ms and the default in-flight cap is
+32. Set `timeout_ms` in 1–5000
 and `max_in_flight` in 1–256. Excess work is refused immediately. The relay
 does not retry, cache successful decisions or follow token-supplied URLs.
 On cancellation or timeout it closes the socket. A one-use credential may
