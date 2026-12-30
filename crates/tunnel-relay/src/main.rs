@@ -1263,6 +1263,10 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     // refused: a deploy of the wrong commit is found in the first log line.
     eprintln!("{} starting", tunnel_relay::build_identity::line());
     let file = ServeFile::parse(&fs::read_to_string(path)?)?;
+    start_serving_file(path, &file).await
+}
+
+async fn start_serving_file(path: &Path, file: &ServeFile) -> Result<Serving, Box<dyn Error>> {
     let config = &file.config;
     if config.embedded.is_some() {
         return Err(
@@ -1286,10 +1290,10 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     };
     #[cfg(feature = "public")]
     if let Some(public) = &config.public {
-        return start_when_redis_can_be_used(path, &file, public, oidc).await;
+        return start_when_redis_can_be_used(path, file, public, oidc).await;
     }
     let authority = open_authority(config).await?;
-    start_with(path, &file, oidc, authority).await
+    start_with(path, file, oidc, authority).await
 }
 
 type Oidc = std::sync::Arc<tunnel_catalog::OidcVerifier>;
