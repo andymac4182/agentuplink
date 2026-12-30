@@ -1,7 +1,9 @@
 import importlib.util
+import copy
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -175,6 +177,109 @@ class MixedLoadReportTests(unittest.TestCase):
             "profile": profile,
         }, phase, match
 
+    def peer_settings(self):
+        return {
+            **self.SETTINGS,
+            "warm_ms": 0,
+            "queue_slots": 8,
+            "conn_window": 524288,
+            "toolchain": "rustc-1.100.1",
+        }
+
+    def valid_peer_row(self, side="baseline", profile="mixed-down-paused", done=4, mode="h2"):
+        settings = self.peer_settings()
+        match = "c" * 24
+        phase = mesh.phase_parts(
+            profile, side=side, match_id=match, repeat=settings["repeat"],
+            call_c=settings["call_c"], call_in=settings["call_in"],
+            call_out=settings["call_out"], bulk_k=settings["bulk_k"],
+            bulk_bytes=settings["bulk_bytes"], pause_ms=settings["pause_ms"],
+            warm_ms=0, duration_s=settings["duration_s"],
+            min_samples=settings["min_samples"], peer_measure=True,
+        )
+        legacy, _, _ = self.valid_row(side=side, profile=profile, done=done)
+        row = copy.deepcopy(legacy)
+        row.update({
+            "phase": phase,
+            "mode": mode,
+            "native_mode": mesh.PEER_NATIVE_MODES[mode],
+            "adapter": "relay",
+            "dials": 1,
+            "actual_dials": 1,
+            "isolation": mesh.SIDES[side],
+            "connections_per_peer": 1,
+            "streams_per_connection": settings["streams"],
+            "connection_body_bytes": settings["conn_window"],
+            "peer_measure_settings": {
+                "queue_slots": settings["queue_slots"],
+                "conn_window": settings["conn_window"],
+                "toolchain": settings["toolchain"],
+            },
+            "peer_admission": {
+                "carrier": mesh.PEER_CARRIERS[mode],
+                "pool_links": 1,
+                "isolation": mesh.SIDES[side],
+                "overlapped_operations": 2,
+                "connections": {"used": 1, "high_water": 1, "limit": 1, "refusals": 0},
+                "active_streams": {"used": 0, "high_water": 2, "limit": 4, "refusals": 0},
+                "queued_work": {"used": 0, "high_water": 1, "limit": 8, "refusals": 0},
+                "charged_bytes": {
+                    "used": 0, "high_water": 262144, "limit": 524288, "refusals": 0,
+                },
+            },
+        })
+        if mesh.SIDES[side]:
+            class_usage = {
+                "active": 0, "active_high_water": 2, "queued": 0,
+                "queued_high_water": 1, "saturation_count": 0,
+                "queue_refusal_count": 0, "admission_refusal_count": 0,
+                "deadline_count": 0, "cancellation_count": 0,
+                "queue_delay_total_us": 3500, "queue_delay_max_us": 700,
+            }
+            row["peer_admission"]["rpc_queue"] = copy.deepcopy(class_usage)
+            class_usage.update(queue_delay_total_us=4800, queue_delay_max_us=1200)
+            row["peer_admission"]["bulk_queue"] = class_usage
+        native_variant = "isolated" if mesh.SIDES[side] else "unisolated"
+        native_limits = {
+            "peer_active_stream_limit": "4",
+            "peer_queue_limit": "8",
+            "peer_charged_byte_limit": "524288",
+            "peer_rpc_slots": "2",
+            "peer_bulk_slots": "2",
+            "peer_isolation_enabled": str(mesh.SIDES[side]),
+            "peer_admission_source": "PeerClient",
+        }
+        for load in row["loads"]:
+            name = load["load"]
+            load["verified_operations"] = load["latency_samples"] if name == "call" else done
+            load["peer_open_wait_samples"] = 2
+            load["peer_open_wait_total_ms"] = 3.5 if name == "call" else 4.8
+            load["peer_open_wait_max_ms"] = 0.7 if name == "call" else 1.2
+            record = load.get("measurement")
+            if not isinstance(record, dict):
+                record = copy.deepcopy(row["loads"][0]["measurement"])
+                load["measurement"] = record
+            record.update({
+                "scenario": "mesh-bench-actual-peer",
+                "toolchain": settings["toolchain"],
+                "environment": {
+                    "mode": mesh.PEER_NATIVE_MODES[mode], "adapter": "relay",
+                    "peer_client_count": "1", "workers": str(settings["workers"]),
+                },
+            })
+            record["load"].update({
+                "warmup_ms": 0,
+                "concurrency": settings["call_c"] if name == "call" else settings["bulk_k"],
+                "variant": native_variant,
+                "match_id": match,
+                "repeat": settings["repeat"],
+                "resource_limits": dict(native_limits),
+            })
+            record["measurement"]["operation_class"] = (
+                "actual_peer_rpc" if name == "call" else "actual_peer_bulk"
+            )
+        return row, phase, match, settings
+
     def validate(self, row, phase, match):
         return mesh.validate_native_row(
             row,
@@ -186,6 +291,189 @@ class MixedLoadReportTests(unittest.TestCase):
             expected_phase=phase,
             settings=self.SETTINGS,
         )
+
+    def validate_peer(self, row, phase, match, settings):
+        return mesh.validate_native_row(
+            row, mode=row["mode"], profile=row["profile"], side=row["variant"],
+            revision=self.REVISION, match=match, expected_phase=phase,
+            settings=settings,
+        )
+
+    def test_peer_measure_accepts_real_peer_rows_for_both_isolation_policies(self):
+        rows = []
+        for mode in ("h2", "h3"):
+            for side in ("baseline", "candidate"):
+                row, phase, match, settings = self.valid_peer_row(side, mode=mode)
+                values = self.validate_peer(row, phase, match, settings)
+                self.assertEqual(values["call"]["done"], 4)
+                self.assertEqual(values["bulk"]["useful_bytes"], 4 * settings["bulk_bytes"])
+                self.assertEqual(values["bulk"]["peak_charged_bytes"], 262144)
+                rows.append(row)
+        self.assertEqual(mesh.validate_peer_pairs(rows), [])
+
+    def test_peer_measure_rejects_missing_or_false_policy_evidence(self):
+        mutations = (
+            lambda row: row.pop("peer_admission"),
+            lambda row: row["peer_admission"].update(isolation=0),
+            lambda row: row["peer_admission"]["charged_bytes"].update(limit=262143),
+            lambda row: row["loads"][0]["measurement"]["load"]["resource_limits"].update(
+                peer_admission_source="synthetic-scheduler"),
+            lambda row: row["peer_admission"].pop("rpc_queue"),
+        )
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                row, phase, match, settings = self.valid_peer_row("candidate")
+                mutate(row)
+                with self.assertRaises(mesh.ReportError):
+                    self.validate_peer(row, phase, match, settings)
+
+    def test_peer_measure_rejects_errors_refusals_payload_mismatch_and_bad_delay(self):
+        mutations = (
+            lambda row: row["loads"][1].update(refusals=1),
+            lambda row: row["loads"][0].update(errors=1),
+            lambda row: row["loads"][1].update(verified_reply_bytes=1),
+            lambda row: row["loads"][1].update(peer_open_wait_max_ms=99),
+        )
+        for mutate in mutations:
+            with self.subTest(mutate=mutate):
+                row, phase, match, settings = self.valid_peer_row()
+                mutate(row)
+                with self.assertRaises(mesh.ReportError):
+                    self.validate_peer(row, phase, match, settings)
+
+    def test_peer_pair_rejects_unequal_observed_budgets_or_phases(self):
+        baseline = self.valid_peer_row("baseline")[0]
+        candidate = self.valid_peer_row("candidate")[0]
+        self.assertEqual(mesh.validate_peer_pairs([baseline, candidate]), [])
+        candidate["peer_admission"]["queued_work"]["limit"] += 1
+        failures = mesh.validate_peer_pairs([baseline, candidate])
+        self.assertEqual(len(failures), 1)
+        self.assertIn("budgets differ", failures[0])
+        self.assertTrue(baseline.get("failed"))
+        self.assertTrue(candidate.get("failed"))
+
+    def test_peer_phase_uses_native_isolation_names_and_explicit_wait(self):
+        baseline, phase, _, _ = self.valid_peer_row("baseline")
+        candidate, candidate_phase, _, _ = self.valid_peer_row("candidate")
+        baseline_call = mesh.phase_options(phase)["call"]
+        candidate_call = mesh.phase_options(candidate_phase)["call"]
+        self.assertEqual(baseline_call["variant"], "unisolated")
+        self.assertEqual(candidate_call["variant"], "isolated")
+        self.assertEqual(baseline_call["wait"], "1")
+        baseline_bulk = mesh.phase_options(phase)["bulk"]
+        self.assertEqual(baseline_bulk["variant"], "unisolated")
+        self.assertEqual(baseline_bulk["match"], mesh.phase_options(phase)["call"]["match"])
+        self.assertEqual(baseline_bulk["min-samples"], str(self.SETTINGS["min_samples"]))
+        self.assertEqual(mesh.normalized_phase(phase), mesh.normalized_phase(candidate_phase))
+        self.assertEqual(baseline["peer_admission"]["isolation"], 0)
+        self.assertEqual(candidate["peer_admission"]["isolation"], 1)
+
+    def peer_args(self, directory, **overrides):
+        values = {
+            "--link": "loopback",
+            "--mode": ["h2", "h3"],
+            "--rounds": "2",
+            "--peer-measure": None,
+            "--queue-slots": "8",
+            "--conn-window": "524288",
+            "--warm-ms": "0",
+            "--profile": "rpc-only",
+            "--baseline-revision": self.REVISION,
+            "--candidate-revision": self.REVISION,
+            "--baseline-binary": mesh.sys.executable,
+            "--candidate-binary": mesh.sys.executable,
+            "--toolchain": "rustc-1.100.1",
+            "--calibration-only": None,
+            "--baseline-out": str(Path(directory) / "baseline.jsonl"),
+            "--candidate-out": str(Path(directory) / "candidate.jsonl"),
+        }
+        values.update(overrides)
+        argv = []
+        for key, value in values.items():
+            if isinstance(value, list):
+                for member in value:
+                    argv.extend((key, str(member)))
+            elif value is None:
+                argv.append(key)
+            else:
+                argv.extend((key, str(value)))
+        return mesh.parser().parse_args(argv)
+
+    def test_peer_measure_cli_requires_one_binary_explicit_limits_and_both_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            args = self.peer_args(directory)
+            modes, profiles = mesh.validate_args(args)
+            self.assertEqual(set(modes), {"h2", "h3"})
+            self.assertEqual(profiles, ["rpc-only"])
+            self.assertTrue(args.experiment_settings["peer_measure"])
+            self.assertEqual(args.experiment_settings["queue_slots"], 8)
+            self.assertEqual(args.experiment_settings["conn_window"], 524288)
+
+            bad_cases = (
+                {"--warm-ms": "1000"},
+                {"--link": "veth"},
+                {"--mode": ["h2"]},
+                {"--candidate-revision": "b" * 40},
+                {"--candidate-binary": "/bin/sh"},
+                {"--workers": "33"},
+                {"--streams": "4097"},
+            )
+            for changes in bad_cases:
+                with self.subTest(changes=changes):
+                    invalid = self.peer_args(directory, **changes)
+                    with self.assertRaises(ValueError):
+                        mesh.validate_args(invalid)
+            for field in ("queue_slots", "conn_window"):
+                invalid = self.peer_args(directory)
+                setattr(invalid, field, None)
+                with self.subTest(field=field), self.assertRaisesRegex(
+                        ValueError, "requires explicit"):
+                    mesh.validate_args(invalid)
+
+    def test_peer_loopback_propagates_all_native_admission_arguments(self):
+        calls = []
+
+        def run_local(item, certs, phase, *, mode, options, client_options, timeout):
+            calls.append((item, certs, phase, mode, list(options), list(client_options), timeout))
+            return ({"dials": 1, "peer_admission": {"overlapped_operations": 2}},
+                    {"cpu_s": 1.0, "peak_rss_bytes": 1024},
+                    {"cpu_s": 1.0, "peak_rss_bytes": 1024})
+
+        runner = {"variant": lambda binary, revision, adapter: (binary, revision, adapter),
+                  "run_local": run_local}
+        args = SimpleNamespace(
+            loopback_runner=runner, streams=4, rpc_slots=2, bulk_slots=2,
+            workers=2, seed=741, toolchain="rustc-1.100.1", peer_measure=True,
+            queue_slots=8, conn_window=524288, trial_timeout_s=330,
+            runner_commit=self.REVISION, runner_clean=True,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            work_dir = Path(directory)
+            (work_dir / "certs").mkdir()
+            row = mesh.run_loopback(
+                args, Path(mesh.sys.executable), self.REVISION,
+                "call,c=2,in=256,out=1024,wait=1,warm=0,dur=5,min-samples=4,"
+                "variant=unisolated,match=cccccccccccccccccccccccc,repeat=1",
+                "h2", 0, work_dir,
+            )
+        self.assertEqual(len(calls), 1)
+        item, _certs, _phase, mode, argv_options, client_options, timeout = calls[0]
+        self.assertEqual(mode, "http2")
+        self.assertEqual(item[2], "relay")
+        self.assertEqual(timeout, 330)
+        native = dict(zip(argv_options[::2], argv_options[1::2]))
+        for flag, value in {
+            "--measure": "1",
+            "--isolation": "0", "--conns": "1", "--streams": "4",
+            "--rpc-slots": "2", "--bulk-slots": "2", "--queue-slots": "8",
+            "--conn-window": "524288", "--workers": "2",
+            "--revision": self.REVISION, "--toolchain": "rustc-1.100.1",
+        }.items():
+            self.assertEqual(native.get(flag), value)
+        self.assertNotIn("--peer-measure", argv_options)
+        self.assertEqual(client_options, ["--peer-measure", "1"])
+        self.assertEqual(row["actual_dials"], 1)
+        self.assertEqual(row["native_mode"], "http2")
 
     def test_mixed_phase_keeps_call_and_bulk_overlapping_with_reader_pause(self):
         row, phase, _ = self.valid_row()

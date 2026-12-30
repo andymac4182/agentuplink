@@ -45,6 +45,28 @@ class Variant:
     digest: str
 
 
+def _option_flags(options, label):
+    if len(options) % 2:
+        raise ValueError(f"{label} options must be flag/value pairs")
+    flags = options[::2]
+    if any(not flag.startswith("--") for flag in flags) or len(flags) != len(set(flags)):
+        raise ValueError(f"{label} options must use unique --flags")
+    return set(flags)
+
+
+def local_commands(item, certs, phase, address, *, mode, options=(), client_options=()):
+    shared_flags = _option_flags(options, "shared")
+    client_flags = _option_flags(client_options, "client")
+    reserved = {"--mode", "--adapter", "--certs", "--listen", "--peer", "--node", "--phase"}
+    if shared_flags & reserved or client_flags & reserved or shared_flags & client_flags:
+        raise ValueError("loopback server/client options must be unique and cannot override topology")
+    common = ["--mode", mode, "--adapter", item.adapter, "--certs", str(certs), *options]
+    server_cmd = [item.binary, "server", "--listen", address, "--node", "1", *common]
+    client_cmd = [item.binary, "client", "--peer", address, "--node", "0", *common,
+                  *client_options, "--phase", phase]
+    return server_cmd, client_cmd
+
+
 def variant(binary, revision, adapter):
     if not re.fullmatch("[0-9a-f]{40}", revision):
         raise ValueError("supply a full Git revision for each artifact")
@@ -74,18 +96,18 @@ def stop(child):
         child.wait()
 
 
-def run_local(item, certs, phase, *, mode, options=(), timeout=90):
+def run_local(item, certs, phase, *, mode, options=(), client_options=(), timeout=90):
     """Run one fresh pair and return native counters and both process lifetimes."""
-    if mode not in ("h2", "h3"):
-        raise ValueError("loopback requires h2 or h3")
-    kind = socket.SOCK_STREAM if mode == "h2" else socket.SOCK_DGRAM
+    if mode not in ("h2", "http2", "h3"):
+        raise ValueError("loopback requires h2, http2 or h3")
+    kind = socket.SOCK_STREAM if mode in ("h2", "http2") else socket.SOCK_DGRAM
     with socket.socket(socket.AF_INET, kind) as reserved:
         reserved.bind(("127.0.0.1", 0))
         address = "127.0.0.1:%d" % reserved.getsockname()[1]
-    common = ["--mode", mode, "--adapter", item.adapter, "--certs", certs, *options]
-    server_cmd = [item.binary, "server", "--listen", address, "--node", "1", *common]
-    client_cmd = [item.binary, "client", "--peer", address, "--node", "0", *common,
-                  "--phase", phase]
+    server_cmd, client_cmd = local_commands(
+        item, certs, phase, address, mode=mode, options=options,
+        client_options=client_options,
+    )
     with subprocess.Popen(server_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as server:
         try:
             with selectors.DefaultSelector() as reader:

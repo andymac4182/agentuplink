@@ -221,14 +221,30 @@ def campaign_settings(campaign: dict[str, Any]) -> dict[str, Any]:
         revision = settings.get(f"{side}_revision")
         if not isinstance(revision, str) or COMMIT_RE.fullmatch(revision) is None:
             raise ReportError(f"{label} {side} revision must be a full immutable commit")
+    if settings.get("peer_measure") is True:
+        if (settings.get("link") != "loopback" or set(modes) != {"h2", "h3"} or
+                settings.get("baseline_revision") != settings.get("candidate_revision") or
+                binary_hashes["baseline"] != binary_hashes["candidate"]):
+            raise ReportError(f"{label} peer-measure campaign is not same-revision H2/H3 loopback")
+        for field in ("queue_slots", "conn_window"):
+            require_integer(settings.get(field), f"{label} peer-measure {field}", minimum=1)
+        if settings["queue_slots"] > 65_536:
+            raise ReportError(f"{label} peer-measure queue_slots exceeds its native bound")
+        if not 256 * 1024 <= settings["conn_window"] <= 8 * 1024 * 1024:
+            raise ReportError(f"{label} peer-measure conn_window exceeds its native bound")
+    elif "peer_measure" in settings and settings["peer_measure"] is not False:
+        raise ReportError(f"{label} peer_measure must be a boolean")
     return settings
 
 
 def expected_workload_settings(settings: dict[str, Any], label: str) -> dict[str, Any]:
-    missing = [field for field in WORKLOAD_FIELDS if field not in settings]
+    fields = list(WORKLOAD_FIELDS)
+    if settings.get("peer_measure") is True:
+        fields.extend(("queue_slots", "conn_window", "toolchain"))
+    missing = [field for field in fields if field not in settings]
     if missing:
         raise ReportError(f"{label} settings are missing workload fields")
-    return {field: settings[field] for field in WORKLOAD_FIELDS}
+    return {field: settings[field] for field in fields}
 
 
 def validate_campaign(campaign: dict[str, Any], validator: ModuleType) -> dict[str, Any]:
@@ -303,6 +319,7 @@ def validate_campaign(campaign: dict[str, Any], validator: ModuleType) -> dict[s
                 warm_ms=workload["warm_ms"],
                 duration_s=workload["duration_s"],
                 min_samples=workload["min_samples"],
+                peer_measure=experiment.get("peer_measure") is True,
             )
             if row.get("phase") != expected_phase:
                 raise ReportError(f"{label} {side} row {index} phase differs from its match settings")

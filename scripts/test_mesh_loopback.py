@@ -24,6 +24,52 @@ def measurement(adapter="relay"):
 
 
 class PairedTrials(unittest.TestCase):
+    def test_http2_peer_measure_argv_uses_one_real_peer_and_one_phase(self):
+        item = bench["Variant"](Path("/tmp/mesh-bench"), "a" * 40, "relay", "digest")
+        native = [
+            "--measure", "1", "--isolation", "0",
+            "--conns", "1", "--streams", "4", "--rpc-slots", "2",
+            "--bulk-slots", "2", "--queue-slots", "8", "--conn-window", "524288",
+            "--workers", "2", "--revision", "a" * 40,
+        ]
+        phase = (
+            "call,c=2,in=256,out=1024,wait=1,warm=0,dur=5,min-samples=4,"
+            "variant=unisolated,match=cccccccccccccccccccccccc,repeat=1"
+        )
+        server, client = bench["local_commands"](
+            item, Path("/tmp/certs"), phase, "127.0.0.1:4443",
+            mode="http2", options=native, client_options=["--peer-measure", "1"],
+        )
+        self.assertEqual(server[1], "server")
+        self.assertEqual(client[1], "client")
+        self.assertEqual(server.count("--mode"), 1)
+        self.assertEqual(client.count("--mode"), 1)
+        self.assertEqual(server[server.index("--mode") + 1], "http2")
+        self.assertEqual(client[client.index("--mode") + 1], "http2")
+        self.assertEqual(client.count("--peer"), 1)
+        self.assertEqual(client[client.index("--peer") + 1], "127.0.0.1:4443")
+        self.assertEqual(client.count("--phase"), 1)
+        self.assertEqual(client[client.index("--phase") + 1], phase)
+        self.assertNotIn("--peer-measure", server)
+        self.assertEqual(client.count("--peer-measure"), 1)
+        for command in (server, client):
+            for index in range(0, len(native), 2):
+                self.assertIn(native[index], command)
+                self.assertEqual(command[command.index(native[index]) + 1], native[index + 1])
+
+    def test_loopback_rejects_duplicate_or_topology_overriding_native_options(self):
+        item = bench["Variant"](Path("/tmp/mesh-bench"), "a" * 40, "relay", "digest")
+        with self.assertRaisesRegex(ValueError, "unique"):
+            bench["local_commands"](
+                item, Path("/tmp/certs"), "call,c=1", "127.0.0.1:4443",
+                mode="h3", options=["--streams", "4", "--streams", "8"],
+            )
+        with self.assertRaisesRegex(ValueError, "topology"):
+            bench["local_commands"](
+                item, Path("/tmp/certs"), "call,c=1", "127.0.0.1:4443",
+                mode="h3", options=["--mode", "h2"],
+            )
+
     def test_one_missing_result_or_changed_limit_is_incomparable(self):
         a = measurement()
         with self.assertRaises(ValueError):

@@ -413,6 +413,39 @@ class MeshMixedReportTests(unittest.TestCase):
         self.assertEqual(digest, hashlib.sha256(SCRIPT.with_name("mesh-mixed-load.py").read_bytes()).hexdigest())
         self.assertTrue(callable(validator.inspect_native_row))
 
+    def test_peer_measure_campaign_requires_same_revision_and_explicit_budgets(self):
+        experiment = {
+            "modes": ["h2", "h3"],
+            "profiles": ["rpc-only"],
+            "rounds": 2,
+            "link": "loopback",
+            "peer_measure": True,
+            "queue_slots": 8,
+            "conn_window": 524288,
+            "toolchain": "rustc-1.100.1",
+            "call_c": 2, "call_in": 256, "call_out": 1024,
+            "bulk_k": 4, "bulk_bytes": 4096, "pause_ms": 500,
+            "warm_ms": 0, "duration_s": 5, "min_samples": 4,
+            "streams": 4, "rpc_slots": 2, "bulk_slots": 2,
+            "workers": 2, "seed": 741,
+            "baseline_revision": "a" * 40,
+            "candidate_revision": "a" * 40,
+            "binary_sha256": {"baseline": "b" * 64, "candidate": "b" * 64},
+        }
+        campaign = {"label": "peer", "log": {
+            "schema_version": 1,
+            "configuration_sha256": "c" * 64,
+            "experiment_settings": experiment,
+        }}
+        parsed = report.campaign_settings(campaign)
+        workload = report.expected_workload_settings(parsed, "peer")
+        self.assertEqual(workload["queue_slots"], 8)
+        self.assertEqual(workload["conn_window"], 524288)
+        self.assertEqual(workload["toolchain"], "rustc-1.100.1")
+        experiment["candidate_revision"] = "d" * 40
+        with self.assertRaisesRegex(report.ReportError, "same-revision"):
+            report.campaign_settings(campaign)
+
     def test_recorded_trials_match_the_published_report(self):
         directory = SCRIPT.parent.parent / "docs" / "evidence" / "mesh-mixed"
         result = json.loads((directory / "report.json").read_bytes())

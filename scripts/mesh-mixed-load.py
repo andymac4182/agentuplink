@@ -39,6 +39,13 @@ PROFILE_NAMES = (
 )
 REVISION_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 SIDES = {"baseline": 0, "candidate": 1}
+PEER_NATIVE_MODES = {"h2": "http2", "h3": "h3"}
+PEER_CARRIERS = {"h2": "http2", "h3": "http3"}
+PEER_MAX_CALLERS = 4_096
+PEER_MAX_STREAM_BODY_BYTES = 256 * 1024
+PEER_CALL_ENVELOPE_BYTES = 1_200
+PEER_MIN_CONN_WINDOW_BYTES = PEER_MAX_STREAM_BODY_BYTES
+PEER_MAX_CONN_WINDOW_BYTES = 8 * 1024 * 1024
 
 
 class ReportError(ValueError):
@@ -66,13 +73,19 @@ def parse_revision(value: str, label: str) -> str:
 def phase_parts(profile: str, *, side: str, match_id: str, repeat: int,
                 call_c: int, call_in: int, call_out: int, bulk_k: int,
                 bulk_bytes: int, pause_ms: int, warm_ms: int,
-                duration_s: int, min_samples: int) -> str:
+                duration_s: int, min_samples: int,
+                peer_measure: bool = False) -> str:
     """Build the existing mesh_bench phase grammar for one profile."""
     if profile not in PROFILE_NAMES:
         raise ValueError(f"unknown profile {profile}")
+    native_variant = (
+        ("unisolated" if side == "baseline" else "isolated")
+        if peer_measure else side
+    )
     call = (
-        f"call,c={call_c},in={call_in},out={call_out},warm={warm_ms},"
-        f"dur={duration_s},min-samples={min_samples},variant={side},"
+        f"call,c={call_c},in={call_in},out={call_out},"
+        f"{'wait=1,' if peer_measure else ''}warm={warm_ms},"
+        f"dur={duration_s},min-samples={min_samples},variant={native_variant},"
         f"match={match_id},repeat={repeat}"
     )
     if profile == "rpc-only":
@@ -84,6 +97,11 @@ def phase_parts(profile: str, *, side: str, match_id: str, repeat: int,
         f"bulk,dir={direction},k={bulk_k},bytes={bulk_bytes},"
         f"pause-ms={pause_ms if paused else 0},warm={warm_ms},dur={duration_s}"
     )
+    if peer_measure:
+        bulk += (
+            f",min-samples={min_samples},variant={native_variant},"
+            f"match={match_id},repeat={repeat}"
+        )
     return f"{call}+{bulk}" if profile.startswith("mixed-") else bulk
 
 
@@ -137,6 +155,11 @@ def _measurement_details(load: dict[str, Any]) -> dict[str, Any]:
 def class_snapshot(row: dict[str, Any], load: dict[str, Any]) -> dict[str, Any]:
     class_name = "rpc" if load.get("load") == "call" else "bulk"
     details = _measurement_details(load)
+    peer_admission = row.get("peer_admission")
+    if isinstance(peer_admission, dict):
+        usage = peer_admission.get(f"{class_name}_queue")
+        if isinstance(usage, dict):
+            return usage
     for container in (row, load, details):
         for field in ("isolation_usage", "class_usage", "queue_usage", "isolation"):
             usage = container.get(field) if isinstance(container, dict) else None
@@ -145,11 +168,26 @@ def class_snapshot(row: dict[str, Any], load: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def same_typed_value(actual: Any, expected: Any) -> bool:
+    if type(expected) in (int, bool):
+        return type(actual) is type(expected) and actual == expected
+    return actual == expected
+
+
 def _counter_value(row: dict[str, Any], load: dict[str, Any], name: str) -> Any:
     usage = class_snapshot(row, load)
     for source in (usage, load, _measurement_details(load)):
         if name in source:
             return source[name]
+    peer_admission = row.get("peer_admission")
+    if isinstance(peer_admission, dict):
+        resource_name = {
+            "peak_charged_bytes": "charged_bytes",
+            "peak_queue": "queued_work",
+        }.get(name)
+        resource = peer_admission.get(resource_name) if resource_name else None
+        if isinstance(resource, dict) and "high_water" in resource:
+            return resource["high_water"]
     return None
 
 
@@ -177,8 +215,15 @@ def load_metric(row: dict[str, Any], load: dict[str, Any], name: str) -> float |
             if value is not None:
                 break
     if value is None and name in ("queue_delay_total_ms", "queue_delay_max_ms"):
+        peer_field = (
+            "peer_open_wait_total_ms" if name == "queue_delay_total_ms"
+            else "peer_open_wait_max_ms"
+        )
+        value = load.get(peer_field)
+    if value is None and name in ("queue_delay_total_ms", "queue_delay_max_ms"):
         stem = "total_queue_delay" if name == "queue_delay_total_ms" else "max_queue_delay"
-        for suffix, divisor in (("_micros", 1_000), ("_us", 1_000), ("_ns", 1_000_000)):
+        for suffix, divisor in (("_micros", 1_000), ("_us", 1_000),
+                                ("_ns", 1_000_000)):
             value = _counter_value(row, load, stem + suffix)
             if value is not None:
                 value = finite_number(value, f"{stem}{suffix}") / divisor
@@ -188,9 +233,11 @@ def load_metric(row: dict[str, Any], load: dict[str, Any], name: str) -> float |
     return finite_number(value, f"{load.get('load', 'load')}.{name}")
 
 
-def inspect_native_row(row: dict[str, Any], *, mode: str, profile: str, side: str,
-                       revision: str, match: str, expected_phase: str,
-                       settings: dict[str, int]) -> tuple[dict[str, Any], list[str]]:
+def _inspect_standard_native_row(row: dict[str, Any], *, mode: str, profile: str, side: str,
+                                 revision: str, match: str, expected_phase: str,
+                                 settings: dict[str, Any],
+                                 measurement_variant: str | None = None
+                                 ) -> tuple[dict[str, Any], list[str]]:
     """Return validated useful work and every native-row qualification error."""
     label = f"{mode}/{profile}/{side}"
     errors: list[str] = []
@@ -320,7 +367,9 @@ def inspect_native_row(row: dict[str, Any], *, mode: str, profile: str, side: st
                             or nested_load.get("concurrency") != settings["call_c"]
                             or nested_load.get("minimum_latency_samples") != settings["min_samples"]):
                         errors.append(f"{label}.call: nested measurement differs from the phase")
-                    if nested_load.get("variant") != side or nested_load.get("match_id") != match:
+                    expected_variant = measurement_variant or side
+                    if (nested_load.get("variant") != expected_variant or
+                            nested_load.get("match_id") != match):
                         errors.append(f"{label}.call: nested comparison identity differs")
                     if nested_load.get("repeat") != settings["repeat"]:
                         errors.append(f"{label}.call: nested repeat differs")
@@ -401,6 +450,268 @@ def inspect_native_row(row: dict[str, Any], *, mode: str, profile: str, side: st
             actual_window = elapsed_ns or expected_duration_ns
             per_class[name]["bytes_per_second"] = useful_bytes * 1_000_000_000 / actual_window
     return per_class, errors
+
+
+def _peer_measure_errors(row: dict[str, Any], *, mode: str, profile: str, side: str,
+                         revision: str, match: str, expected_phase: str,
+                         settings: dict[str, Any]) -> list[str]:
+    label = f"{mode}/{profile}/{side} peer-measure"
+    errors: list[str] = []
+    isolation = SIDES[side]
+    peer = row.get("peer_admission")
+    if not isinstance(peer, dict):
+        return [f"{label}: missing real peer admission observations"]
+
+    queue_slots = settings.get("queue_slots")
+    conn_window = settings.get("conn_window")
+    streams = settings.get("streams")
+    rpc_slots = settings.get("rpc_slots")
+    bulk_slots = settings.get("bulk_slots")
+    workers = settings.get("workers")
+    toolchain = settings.get("toolchain")
+    if (type(queue_slots) is not int or type(conn_window) is not int or
+            type(streams) is not int or type(rpc_slots) is not int or
+            type(bulk_slots) is not int or type(workers) is not int or
+            not isinstance(toolchain, str)):
+        return [f"{label}: missing explicit peer-measure settings"]
+    recorded_settings = row.get("peer_measure_settings")
+    if (not isinstance(recorded_settings, dict) or
+            type(recorded_settings.get("queue_slots")) is not int or
+            type(recorded_settings.get("conn_window")) is not int or
+            not isinstance(recorded_settings.get("toolchain"), str) or
+            recorded_settings != {
+                "queue_slots": queue_slots, "conn_window": conn_window,
+                "toolchain": toolchain}):
+        errors.append(f"{label}: row peer-measure settings differ from the campaign")
+
+    native_mode = PEER_NATIVE_MODES.get(mode)
+    if (peer.get("carrier") != PEER_CARRIERS.get(mode) or
+            row.get("native_mode") != native_mode or row.get("adapter") != "relay"):
+        errors.append(f"{label}: the production relay peer carrier or native mode differs")
+    if type(peer.get("isolation")) is not int or peer.get("isolation") != isolation:
+        errors.append(f"{label}: observed peer isolation differs from the requested policy")
+    links = integer_or_none(peer.get("pool_links"))
+    if links != 1 or integer_or_none(row.get("dials")) != links:
+        errors.append(f"{label}: expected exactly one observed PeerClient link/dial")
+    overlap = integer_or_none(peer.get("overlapped_operations"))
+    if profile.startswith("mixed-") and (overlap is None or overlap <= 0):
+        errors.append(f"{label}: real peer loads did not overlap")
+    if row.get("phase") != expected_phase:
+        errors.append(f"{label}: native phase differs from the requested phase")
+    if (integer_or_none(row.get("connections_per_peer")) != 1 or
+            integer_or_none(row.get("streams_per_connection")) != streams or
+            integer_or_none(row.get("connection_body_bytes")) != conn_window):
+        errors.append(f"{label}: native connection, stream, or byte window differs")
+
+    resource_limits = {
+        "connections": 1,
+        "active_streams": streams,
+        "queued_work": queue_slots,
+        "charged_bytes": conn_window,
+    }
+    for resource_name, expected_limit in resource_limits.items():
+        resource = peer.get(resource_name)
+        if not isinstance(resource, dict):
+            errors.append(f"{label}: missing real peer {resource_name} observation")
+            continue
+        observed: dict[str, int] = {}
+        for field in ("used", "high_water", "limit", "refusals"):
+            try:
+                observed[field] = integer(resource.get(field),
+                                          f"{label}.{resource_name}.{field}")
+            except ReportError as error:
+                errors.append(str(error))
+        if observed.get("limit") != expected_limit:
+            errors.append(f"{label}: peer {resource_name} limit differs from its explicit setting")
+        if ("used" in observed and "high_water" in observed and
+                observed["high_water"] < observed["used"]):
+            errors.append(f"{label}: peer {resource_name} high-water is below current usage")
+        if ("high_water" in observed and "limit" in observed and
+                observed["high_water"] > observed["limit"]):
+            errors.append(f"{label}: peer {resource_name} exceeded its admitted budget")
+        if observed.get("refusals") != 0:
+            errors.append(f"{label}: peer {resource_name} reported a refusal")
+    for resource_name in ("active_streams", "charged_bytes"):
+        resource = peer.get(resource_name)
+        if isinstance(resource, dict) and integer_or_none(resource.get("high_water")) == 0:
+            errors.append(f"{label}: peer {resource_name} recorded no real work")
+
+    if isolation:
+        for name, slots in (("rpc_queue", rpc_slots), ("bulk_queue", bulk_slots)):
+            queue = peer.get(name)
+            if not isinstance(queue, dict):
+                errors.append(f"{label}: isolated policy omitted {name} class observations")
+                continue
+            required = (
+                "active", "active_high_water", "queued", "queued_high_water",
+                "saturation_count", "queue_refusal_count", "admission_refusal_count",
+                "deadline_count", "cancellation_count", "queue_delay_total_us",
+                "queue_delay_max_us",
+            )
+            values: dict[str, int] = {}
+            for field in required:
+                try:
+                    values[field] = integer(queue.get(field), f"{label}.{name}.{field}")
+                except ReportError as error:
+                    errors.append(str(error))
+            if (values.get("active_high_water", 0) > slots or
+                    values.get("queued_high_water", 0) > queue_slots):
+                errors.append(f"{label}: {name} exceeded its configured class or queue budget")
+            if values.get("cancellation_count", 0) != 0:
+                errors.append(f"{label}: {name} reported cancelled peer work")
+            if values.get("queue_delay_max_us", 0) > values.get("queue_delay_total_us", 0):
+                errors.append(f"{label}: {name} queue delay maximum exceeds its total")
+    elif "rpc_queue" in peer or "bulk_queue" in peer:
+        errors.append(f"{label}: unisolated run reported partitioned class queues")
+
+    parts = phase_options(expected_phase)
+    loads = row.get("loads")
+    if not isinstance(loads, list) or any(not isinstance(load, dict) for load in loads):
+        return [*errors, f"{label}: native loads must be an array of objects"]
+    load_map = {load.get("load"): load for load in loads}
+    if len(load_map) != len(loads) or set(load_map) != set(parts):
+        errors.append(f"{label}: phase and native load names differ")
+
+    expected_variant = "isolated" if isolation else "unisolated"
+    for name, params in parts.items():
+        load = load_map.get(name)
+        if not isinstance(load, dict):
+            continue
+        record = load.get("measurement")
+        if not isinstance(record, dict) or record.get("schema_version") != 1:
+            errors.append(f"{label}.{name}: missing native measured peer record")
+            continue
+        details = record.get("measurement")
+        plan = record.get("load")
+        environment = record.get("environment")
+        operation_class = "actual_peer_rpc" if name == "call" else "actual_peer_bulk"
+        if (record.get("scenario") != "mesh-bench-actual-peer" or
+                record.get("revision") != revision or record.get("toolchain") != toolchain):
+            errors.append(f"{label}.{name}: source or actual-peer measurement scenario differs")
+        expected_environment = {
+            "mode": native_mode, "adapter": "relay",
+            "peer_client_count": "1", "workers": str(workers),
+        }
+        if (not isinstance(environment, dict) or
+                any(environment.get(key) != value
+                    for key, value in expected_environment.items())):
+            errors.append(f"{label}.{name}: native measurement omitted actual PeerClient settings")
+        if not isinstance(plan, dict):
+            errors.append(f"{label}.{name}: missing native measurement plan")
+            continue
+        concurrency = params.get("c") if name == "call" else params.get("k")
+        expected_plan = {
+            "duration_ms": settings["duration_s"] * 1000,
+            "warmup_ms": 0,
+            "connection_count": 1,
+            "connection_reuse": True,
+            "concurrency": int(concurrency),
+            "minimum_latency_samples": settings["min_samples"],
+            "match_id": match,
+            "variant": expected_variant,
+            "repeat": settings["repeat"],
+        }
+        if any(not same_typed_value(plan.get(field), value)
+               for field, value in expected_plan.items()):
+            errors.append(f"{label}.{name}: native measurement plan differs from the phase")
+        native_limits = plan.get("resource_limits")
+        expected_limits = {
+            "peer_active_stream_limit": streams,
+            "peer_queue_limit": queue_slots,
+            "peer_charged_byte_limit": conn_window,
+            "peer_rpc_slots": rpc_slots,
+            "peer_bulk_slots": bulk_slots,
+            "peer_isolation_enabled": isolation,
+        }
+        if (not isinstance(native_limits, dict) or
+                native_limits.get("peer_admission_source") != "PeerClient" or
+                any(native_limits.get(key) != str(value)
+                    for key, value in expected_limits.items())):
+            errors.append(f"{label}.{name}: false or missing actual peer policy evidence")
+        if not isinstance(details, dict) or details.get("operation_class") != operation_class:
+            errors.append(f"{label}.{name}: load did not measure its real peer class")
+            continue
+
+        try:
+            delay_samples = integer(load.get("peer_open_wait_samples"),
+                                    f"{label}.{name}.peer_open_wait_samples")
+            delay_total = finite_number(load.get("peer_open_wait_total_ms"),
+                                        f"{label}.{name}.peer_open_wait_total_ms")
+            delay_max = finite_number(load.get("peer_open_wait_max_ms"),
+                                      f"{label}.{name}.peer_open_wait_max_ms")
+        except ReportError as error:
+            errors.append(str(error))
+        else:
+            if delay_max > delay_total + 0.000001:
+                errors.append(f"{label}.{name}: peer queue delay maximum exceeds its total")
+            if delay_samples == 0 and (delay_total != 0 or delay_max != 0):
+                errors.append(f"{label}.{name}: peer queue delay totals have no samples")
+
+        try:
+            outer_errors = integer(load.get("errors"), f"{label}.{name}.errors")
+            refusals = integer(load.get("refusals"), f"{label}.{name}.refusals")
+            timeouts = integer(load.get("timeouts"), f"{label}.{name}.timeouts")
+            verified = integer(load.get("verified_operations"),
+                               f"{label}.{name}.verified_operations", minimum=1)
+            done = integer(load.get("done"), f"{label}.{name}.done", minimum=1)
+        except ReportError as error:
+            errors.append(str(error))
+            continue
+        if any(value != 0 for value in (outer_errors, refusals, timeouts)):
+            errors.append(f"{label}.{name}: native peer work reported errors or refusal")
+        if load.get("elapsed_ns") != settings["duration_s"] * 1_000_000_000:
+            errors.append(f"{label}.{name}: measured duration differs from the phase")
+        if verified != integer_or_none(details.get("verified_operations")):
+            errors.append(f"{label}.{name}: native and measurement operation counters differ")
+        if (record.get("verdict") != "passed" or
+                integer_or_none(record.get("failure_count")) != 0 or
+                integer_or_none(details.get("failed_operations")) != 0 or
+                details.get("deadline_met") is not True or
+                any(integer_or_none(details.get(field)) != 0 for field in
+                    ("timeouts", "rejections", "refusals", "errors"))):
+            errors.append(f"{label}.{name}: measurement did not verify every peer operation")
+        expected_verified = integer_or_none(load.get("latency_samples")) if name == "call" else done
+        if expected_verified is None or verified != expected_verified:
+            errors.append(f"{label}.{name}: useful payload work differs from verified operations")
+
+        if isolation:
+            class_name = "rpc_queue" if name == "call" else "bulk_queue"
+            class_usage = peer.get(class_name)
+            if isinstance(class_usage, dict):
+                class_refusals = (
+                    integer_or_none(class_usage.get("queue_refusal_count")) or 0
+                ) + (integer_or_none(class_usage.get("admission_refusal_count")) or 0)
+                if (class_refusals != refusals or
+                        integer_or_none(class_usage.get("deadline_count")) != timeouts):
+                    errors.append(f"{label}.{name}: class admission counters differ from load counters")
+    return errors
+
+
+def inspect_peer_native_row(row: dict[str, Any], *, mode: str, profile: str, side: str,
+                            revision: str, match: str, expected_phase: str,
+                            settings: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    native_variant = "isolated" if SIDES[side] else "unisolated"
+    metrics, errors = _inspect_standard_native_row(
+        row, mode=mode, profile=profile, side=side, revision=revision,
+        match=match, expected_phase=expected_phase, settings=settings,
+        measurement_variant=native_variant)
+    errors.extend(_peer_measure_errors(
+        row, mode=mode, profile=profile, side=side, revision=revision,
+        match=match, expected_phase=expected_phase, settings=settings))
+    return metrics, errors
+
+
+def inspect_native_row(row: dict[str, Any], *, mode: str, profile: str, side: str,
+                       revision: str, match: str, expected_phase: str,
+                       settings: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    if (isinstance(row.get("peer_admission"), dict) or
+            isinstance(row.get("peer_measure_settings"), dict)):
+        return inspect_peer_native_row(
+            row, mode=mode, profile=profile, side=side, revision=revision,
+            match=match, expected_phase=expected_phase, settings=settings)
+    return _inspect_standard_native_row(
+        row, mode=mode, profile=profile, side=side, revision=revision,
+        match=match, expected_phase=expected_phase, settings=settings)
 
 
 def validate_native_row(row: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
@@ -672,13 +983,29 @@ def run_loopback(args, binary, revision, phase, mode, isolation, work_dir):
         "measure": 1, "isolation": isolation, "revision": revision,
         "toolchain": args.toolchain,
     }
+    peer_measure = bool(getattr(args, "peer_measure", False))
+    native_mode = PEER_NATIVE_MODES[mode] if peer_measure else mode
+    if peer_measure:
+        options.update({
+            "queue-slots": args.queue_slots,
+            "conn-window": args.conn_window,
+        })
     fields = [field for key, value in options.items() for field in (f"--{key}", str(value))]
+    client_fields = ["--peer-measure", "1"] if peer_measure else []
     row, client, server = runner["run_local"](
-        artifact, certs, phase, mode=mode, options=fields, timeout=args.trial_timeout_s,
+        artifact, certs, phase, mode=native_mode, options=fields,
+        client_options=client_fields, timeout=args.trial_timeout_s,
     )
     if any(item["cpu_s"] <= 0 or item["peak_rss_bytes"] <= 0 for item in (client, server)):
         row["failed"] = "missing process CPU or peak RSS"
     attach_process_usage(row, client, server)
+    if peer_measure:
+        row["native_mode"] = native_mode
+        row["mode"] = mode
+        row["actual_dials"] = row.get("dials")
+        peer = row.get("peer_admission")
+        if isinstance(peer, dict):
+            row["overlapped_operations"] = peer.get("overlapped_operations")
     row.update(source_commit=args.runner_commit, source_clean=args.runner_clean)
     return row
 
@@ -705,25 +1032,52 @@ def run_one(args: argparse.Namespace, *, side: str, mode: str, profile: str,
         "seed": args.seed,
         "repeat": repeat,
     }
+    if args.peer_measure:
+        settings.update({
+            "queue_slots": args.queue_slots,
+            "conn_window": args.conn_window,
+            "toolchain": args.toolchain,
+        })
     identity = match_id(mode, profile, repeat, settings)
     phase = phase_parts(profile, side=side, match_id=identity, repeat=repeat,
                         call_c=args.call_c, call_in=args.call_in, call_out=args.call_out,
                         bulk_k=args.bulk_k, bulk_bytes=args.bulk_bytes,
                         pause_ms=args.pause_ms, warm_ms=args.warm_ms,
-                        duration_s=args.duration_s, min_samples=args.min_samples)
+                        duration_s=args.duration_s, min_samples=args.min_samples,
+                        peer_measure=args.peer_measure)
     common_settings = (
         f"adapter=relay conns=1 streams={args.streams} rpc-slots={args.rpc_slots} "
         f"bulk-slots={args.bulk_slots} workers={args.workers} "
         f"seed={args.seed} toolchain={args.toolchain}"
     )
+    if args.peer_measure:
+        common_settings += (
+            f" peer-measure=1 queue-slots={args.queue_slots}"
+            f" conn-window={args.conn_window}"
+        )
     variant = f"{side}:{mode} {common_settings} isolation={isolation} measure=1 revision={revision}"
     if args.link == "loopback":
         row = run_loopback(args, binary, revision, phase, mode, isolation, work_dir)
     else:
         row = run_namespace(args, binary, variant, phase, mode, serial, work_dir)
-    for field, expected in (("phase", phase), ("isolation", isolation),
-                            ("connections_per_peer", 1), ("streams_per_connection", args.streams),
-                            ("rpc_slots", args.rpc_slots), ("bulk_slots", args.bulk_slots)):
+    if args.peer_measure:
+        peer = row.get("peer_admission")
+        row["isolation"] = peer.get("isolation") if isinstance(peer, dict) else None
+        row["peer_measure_settings"] = {
+            "queue_slots": args.queue_slots,
+            "conn_window": args.conn_window,
+            "toolchain": args.toolchain,
+        }
+    native_fields = [
+        ("phase", phase),
+        ("connections_per_peer", 1),
+        ("streams_per_connection", args.streams),
+    ]
+    if args.peer_measure:
+        native_fields.append(("isolation", isolation))
+    else:
+        native_fields.extend((("rpc_slots", args.rpc_slots), ("bulk_slots", args.bulk_slots)))
+    for field, expected in native_fields:
         if row.get(field) != expected:
             row.setdefault("failed", f"native {field} differs from requested workload")
     runner_commit = row.get("source_commit")
@@ -763,6 +1117,52 @@ def run_one(args: argparse.Namespace, *, side: str, mode: str, profile: str,
     if validation_errors:
         row["failed"] = "; ".join(validation_errors)
     return row
+
+
+def _peer_budget_signature(row: dict[str, Any]) -> tuple[Any, ...]:
+    peer = row.get("peer_admission")
+    if not isinstance(peer, dict):
+        return ()
+    return tuple(
+        (name, peer.get(name, {}).get("limit") if isinstance(peer.get(name), dict) else None)
+        for name in ("connections", "active_streams", "queued_work", "charged_bytes")
+    )
+
+
+def validate_peer_pairs(rows: list[dict[str, Any]]) -> list[str]:
+    """Require each same-revision isolation pair to carry the same real budgets."""
+    by_key: dict[tuple[str, str, int], dict[str, dict[str, Any]]] = {}
+    for row in rows:
+        key = (row.get("mode"), row.get("profile"), row.get("repeat"))
+        by_key.setdefault(key, {})[row.get("variant")] = row
+    failures = []
+    for (mode, profile, repeat), sides in sorted(by_key.items()):
+        label = f"{mode}/{profile}/repeat={repeat}"
+        if set(sides) != {"baseline", "candidate"}:
+            failures.append(f"{label}: peer-measure pair is incomplete")
+            for row in sides.values():
+                row["failed"] = f"{label}: peer-measure pair is incomplete"
+            continue
+        baseline, candidate = sides["baseline"], sides["candidate"]
+        reasons = []
+        if (baseline.get("revision") != candidate.get("revision") or
+                baseline.get("binary_sha256") != candidate.get("binary_sha256")):
+            reasons.append("binary source or digest differs")
+        if baseline.get("match_id") != candidate.get("match_id"):
+            reasons.append("matched measurement identity differs")
+        if baseline.get("peer_measure_settings") != candidate.get("peer_measure_settings"):
+            reasons.append("explicit peer-measure settings differ")
+        if _peer_budget_signature(baseline) != _peer_budget_signature(candidate):
+            reasons.append("observed peer admission budgets differ")
+        if normalized_phase(baseline.get("phase", "")) != normalized_phase(candidate.get("phase", "")):
+            reasons.append("native workload phases differ")
+        if reasons:
+            detail = "; ".join(reasons)
+            failures.append(f"{label}: {detail}")
+            for row in (baseline, candidate):
+                existing = row.get("failed")
+                row["failed"] = f"{existing}; {label}: {detail}" if existing else f"{label}: {detail}"
+    return failures
 
 
 def positive_int(value: str) -> int:
@@ -819,6 +1219,12 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--streams", type=positive_int, default=4)
     result.add_argument("--rpc-slots", type=positive_int, default=2)
     result.add_argument("--bulk-slots", type=positive_int, default=2)
+    result.add_argument("--queue-slots", type=positive_int,
+                        help="explicit peer admission queue budget; requires --peer-measure")
+    result.add_argument("--conn-window", type=positive_int,
+                        help="explicit peer charged-byte budget; requires --peer-measure")
+    result.add_argument("--peer-measure", action="store_true",
+                        help="opt in to real PeerClient admission measurements on loopback")
     result.add_argument("--workers", type=positive_int, default=2)
     result.add_argument("--call-c", type=positive_int, default=2)
     result.add_argument("--call-in", type=nonnegative_int, default=256)
@@ -890,6 +1296,56 @@ def validate_args(args: argparse.Namespace) -> tuple[list[str], list[str]]:
     for path in (args.baseline_out, args.candidate_out):
         if os.path.lexists(path) or not path.parent.is_dir():
             raise ValueError(f"choose a new output path in an existing directory: {path}")
+    if args.peer_measure:
+        if args.link != "loopback":
+            raise ValueError("--peer-measure requires --link loopback; shaped namespace scheduling is not peer admission")
+        if set(modes) != {"h2", "h3"}:
+            raise ValueError("--peer-measure requires both --mode h2 and --mode h3")
+        if (args.baseline_revision != args.candidate_revision or
+                args.baseline_binary != args.candidate_binary or
+                args.binary_digests["baseline"] != args.binary_digests["candidate"]):
+            raise ValueError("--peer-measure requires one binary path, digest, and exact revision for both isolation phases")
+        if args.queue_slots is None or args.conn_window is None:
+            raise ValueError("--peer-measure requires explicit --queue-slots and --conn-window")
+        if not 1 <= args.queue_slots <= 65_536:
+            raise ValueError("--queue-slots must be in 1..=65536 for --peer-measure")
+        if not PEER_MIN_CONN_WINDOW_BYTES <= args.conn_window <= PEER_MAX_CONN_WINDOW_BYTES:
+            raise ValueError(
+                f"--conn-window must be in {PEER_MIN_CONN_WINDOW_BYTES}..={PEER_MAX_CONN_WINDOW_BYTES} bytes for --peer-measure"
+            )
+        if max(args.streams, args.rpc_slots, args.bulk_slots) > 4_096:
+            raise ValueError("--peer-measure stream and class limits must be in 1..=4096")
+        if args.workers > 32:
+            raise ValueError("--workers must be in 1..=32 for --peer-measure")
+        if args.rpc_slots + args.bulk_slots != args.streams:
+            raise ValueError("--peer-measure requires --rpc-slots + --bulk-slots == --streams")
+        if args.warm_ms != 0:
+            raise ValueError("--peer-measure requires --warm-ms 0")
+        if args.duration_s > 300 or args.min_samples > 1_000_000:
+            raise ValueError("--peer-measure bounds duration to 300 seconds and samples to 1000000")
+        if paused_profiles and args.pause_ms > 59_999:
+            raise ValueError("--pause-ms must be below 60000 for --peer-measure")
+        has_call = any(profile == "rpc-only" or profile.startswith("mixed-")
+                       for profile in profiles)
+        has_bulk = any(profile.startswith("bulk-") or profile.startswith("mixed-")
+                       for profile in profiles)
+        if has_call and (args.call_in == 0 or args.call_out == 0):
+            raise ValueError("--peer-measure call phases require positive --call-in and --call-out")
+        if ((has_bulk and args.bulk_bytes > PEER_MAX_STREAM_BODY_BYTES) or
+                (has_call and (args.call_in + PEER_CALL_ENVELOPE_BYTES >
+                               PEER_MAX_STREAM_BODY_BYTES or
+                               args.call_out > PEER_MAX_STREAM_BODY_BYTES))):
+            raise ValueError("--peer-measure payloads must fit the 256 KiB peer stream body limit")
+        callers = (args.call_c if has_call else 0) + (args.bulk_k if has_bulk else 0)
+        if callers < 1 or callers > PEER_MAX_CALLERS:
+            raise ValueError("--peer-measure offered class concurrency must be in 1..=4096")
+        minimum_timeout = args.duration_s + (65 if has_call else 10)
+        if args.trial_timeout_s < minimum_timeout:
+            raise ValueError(
+                f"--trial-timeout-s must be at least {minimum_timeout} for this bounded peer phase"
+            )
+    elif args.queue_slots is not None or args.conn_window is not None:
+        raise ValueError("--queue-slots and --conn-window require --peer-measure")
     settings = {
         "modes": modes,
         "profiles": profiles,
@@ -918,6 +1374,12 @@ def validate_args(args: argparse.Namespace) -> tuple[list[str], list[str]]:
         "baseline_revision": args.baseline_revision,
         "candidate_revision": args.candidate_revision,
     }
+    if args.peer_measure:
+        settings.update({
+            "peer_measure": True,
+            "queue_slots": args.queue_slots,
+            "conn_window": args.conn_window,
+        })
     if args.link == "loopback":
         settings["host"] = {"system": platform.system(), "release": platform.release(),
                             "arch": platform.machine(), "cpus": os.cpu_count()}
@@ -992,9 +1454,11 @@ def main(argv: list[str] | None = None) -> int:
                             rows_by_side[side].append(row)
 
         all_rows = rows_by_side["baseline"] + rows_by_side["candidate"]
+        peer_pair_failures = validate_peer_pairs(all_rows) if args.peer_measure else []
         summaries = summarize(all_rows)
         invalid_rows = [row for row in all_rows if row.get("failed")]
         threshold_failures = compare_thresholds(all_rows, policy) if policy else []
+        threshold_failures.extend(peer_pair_failures)
         if invalid_rows:
             threshold_failures.insert(0, f"{len(invalid_rows)} native row(s) failed validation")
         atomic_write_jsonl(args.baseline_out, rows_by_side["baseline"])
