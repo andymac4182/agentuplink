@@ -23,6 +23,15 @@ def identity(revision, digest):
 
 
 class CompatibilityReportControls(unittest.TestCase):
+    def test_consumer_rehearsal_requires_distinct_safe_consumer_ids(self):
+        with self.assertRaisesRegex(qualify.QualificationError, "require --consumer-rehearsal"):
+            qualify.validate_consumer_rehearsal_args(False, "affected", "healthy")
+        with self.assertRaisesRegex(qualify.QualificationError, "invalid format"):
+            qualify.validate_consumer_rehearsal_args(True, "affected/../other", "healthy")
+        with self.assertRaisesRegex(qualify.QualificationError, "must differ"):
+            qualify.validate_consumer_rehearsal_args(True, "same", "same")
+        qualify.validate_consumer_rehearsal_args(True, "affected", "healthy")
+
     def test_pki_requires_only_the_selected_adapter_files(self):
         for adapter in (qualify.SHARED_H3_ADAPTER, qualify.TUNNEL_ADAPTER):
             with self.subTest(adapter=adapter), tempfile.TemporaryDirectory() as work:

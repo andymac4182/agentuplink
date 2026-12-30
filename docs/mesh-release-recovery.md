@@ -130,6 +130,54 @@ identical bytes. It never replaces a different plan or marker, and refuses
 paths inside the checkout, candidate bundle, pin snapshot, or state assessment
 so release evidence and planning inputs remain unchanged.
 
+## Local development rehearsal
+
+[`mesh-release-rehearse.py`](../scripts/mesh-release-rehearse.py) is an
+explicitly development-only driver for the independently built #362 peer
+fixtures. It never builds a peer or changes consumer pins, Redis, authority,
+release artifacts, or a withdrawal marker. Build the baseline and candidate
+fixtures independently as described in
+[`mesh-qualification.md`](mesh-qualification.md#pinned-peer-wire-compatibility),
+then pass each executable's full source commit and SHA-256:
+
+```sh
+python3 -I -B scripts/mesh-release-rehearse.py \
+  --baseline-bin /absolute/path/baseline/peer_compat_fixture \
+  --baseline-revision BASELINE_COMMIT \
+  --baseline-sha256 BASELINE_BINARY_SHA256 \
+  --candidate-bin /absolute/path/candidate/peer_compat_fixture \
+  --candidate-revision CANDIDATE_COMMIT \
+  --candidate-sha256 CANDIDATE_BINARY_SHA256 \
+  --affected-consumer affected \
+  --healthy-consumer healthy \
+  --seed 741 \
+  --development-evidence \
+  --output /tmp/mesh-release-rehearsal.json
+```
+
+The driver checks the binary hashes and embedded revisions, runs the full #362
+matrix, and asks that fixture to retain a candidate peer for the healthy
+consumer while the affected peer drains an admitted exact-payload read, runs
+on the candidate, and rolls back to the baseline. Healthy candidate calls run
+before, during, and after the affected path. The output records both exact
+revision and executable-digest sequences, the measured
+rollback-to-baseline-probe time, the payload digest, and the existing
+mutation-count controls that prove the held mutation was accepted once and
+neither successor dispatched it again. The original
+#362 JSONL report is retained next to the summary as
+`mesh-release-rehearsal.json.compatibility.jsonl`; both artifacts bind the
+supplied executable digests.
+
+The command requires `--development-evidence` and labels its report
+`development-only`. It does not establish or change #380/#381 release
+eligibility, even when its peer fixtures came from revisions used in release
+work. It proves a local authenticated peer-fixture sequence only; it does not
+prove recovery of a real consumer's application state, Redis catalog,
+authority, or ownership. Store outputs outside the checkout and retain them
+with the independently built peers. The release owner must still run and
+review this rehearsal against the exact release pins and separately establish
+state safety before any real consumer rollback.
+
 ## Remaining acceptance
 
 This change has only source and synthetic local Git/Python fixture evidence.
@@ -140,9 +188,11 @@ closing #382, the release owner still needs to:
 1. Produce the real #373/#374/#376/#377 evidence and checked #380/#381 bundle
    for the first supported release, preserving its tag and evidence.
 2. Build the prior and candidate revisions independently with the exact feature
-   and carrier profiles, then run the #362 rolling replacement and rollback
-   fixture with active traffic, payload verification, and duplicate-dispatch
-   checks.
+   and carrier profiles. Run the development-only rehearsal above with the
+   exact pins, retain its summary and original #362 JSONL report, then review
+   the active traffic, payload, rollback timing, healthy-consumer and
+   duplicate-dispatch evidence. This local fixture result does not qualify a
+   release or prove real consumer state recovery.
 3. Review cache-format, Redis catalog/schema, identity, authority/fencing, and
    protocol-skew state for the actual consumer. Record the exact consumer pin,
    prior commit, recovery time, fixture report, and resulting revisions.

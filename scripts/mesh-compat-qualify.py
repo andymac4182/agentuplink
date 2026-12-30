@@ -8,11 +8,13 @@ with a compatibility matrix extension.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
 import pathlib
 import platform
+import re
 import selectors
 import socket
 import subprocess
@@ -30,10 +32,27 @@ OTHER_COMMON_CARRIERS = ("http3", "http1-plain")
 BASELINE_ONLY_CARRIER = "http1"
 CANDIDATE_ONLY_CARRIER = "http2"
 CHUNK_BYTES = 96 * 1024
+REHEARSAL_ACTIVE_HOLD_MS = 750
+CONSUMER_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 
 
 class QualificationError(RuntimeError):
     pass
+
+
+def validate_consumer_rehearsal_args(enabled, affected_consumer, healthy_consumer):
+    if not enabled:
+        if affected_consumer is not None or healthy_consumer is not None:
+            raise QualificationError("consumer IDs require --consumer-rehearsal")
+        return
+    for label, consumer in (
+        ("affected", affected_consumer),
+        ("healthy", healthy_consumer),
+    ):
+        if not isinstance(consumer, str) or not CONSUMER_ID.fullmatch(consumer):
+            raise QualificationError(f"{label} consumer ID has an invalid format")
+    if affected_consumer == healthy_consumer:
+        raise QualificationError("affected and healthy consumer IDs must differ")
 
 
 def sha256_file(path):
@@ -1020,6 +1039,186 @@ def run_matrix(args, baseline, candidate, record):
         rolling_case(counted_mutation=False)
         rolling_case(counted_mutation=True)
 
+        if args.consumer_rehearsal:
+            rehearsal_started = time.monotonic()
+
+            def rehearsal_elapsed_ms():
+                return int((time.monotonic() - rehearsal_started) * 1000)
+
+            healthy_server = add_server(
+                candidate,
+                candidate_tcp,
+                rolling_limits["server_config"],
+            )
+            healthy_before = call(
+                candidate, pki, healthy_server, common_carrier, "/echo",
+                rolling_limits["client_config"],
+                body_file=body_file, expect_file=body_file,
+            )
+            append_call(
+                cases, "healthy-candidate-serves-before-rehearsal", candidate,
+                candidate, common_carrier, rolling_limits, healthy_before,
+                expected_ok=True, expected_exact=True,
+            )
+
+            affected_old = add_server(
+                baseline,
+                baseline_tcp,
+                rolling_limits["server_config"],
+                stop_after_first_ms=20,
+                hold_ms=REHEARSAL_ACTIVE_HOLD_MS,
+            )
+            affected_port = affected_old.port
+            active_call_started_ms = rehearsal_elapsed_ms()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                active_future = executor.submit(
+                    call,
+                    baseline,
+                    pki,
+                    affected_old,
+                    common_carrier,
+                    "/hold",
+                    rolling_limits["client_config"],
+                    body_file=body_file,
+                    expect_file=body_file,
+                    timeout_seconds=max(10, args.timeout_ms / 1000 + 3),
+                )
+                time.sleep(0.05)
+                active_running_before_healthy = not active_future.done()
+                healthy_during_started_ms = rehearsal_elapsed_ms()
+                healthy_during = call(
+                    candidate, pki, healthy_server, common_carrier, "/echo",
+                    rolling_limits["client_config"],
+                    body_file=body_file, expect_file=body_file,
+                )
+                healthy_during_completed_ms = rehearsal_elapsed_ms()
+                active_running_after_healthy = not active_future.done()
+                active_result = active_future.result()
+            active_call_completed_ms = rehearsal_elapsed_ms()
+            append_call(
+                cases, "affected-baseline-active-read-drains-during-rehearsal",
+                baseline, baseline, common_carrier, rolling_limits, active_result,
+                expected_ok=True, expected_exact=True,
+            )
+            old_stop = finish(affected_old, natural=True)
+            cases[-1]["server_stop"] = old_stop
+            append_call(
+                cases, "healthy-candidate-serves-during-affected-drain", candidate,
+                candidate, common_carrier, rolling_limits, healthy_during,
+                expected_ok=True, expected_exact=True,
+            )
+            cases[-1]["overlapped_active_affected_call"] = (
+                active_running_before_healthy and active_running_after_healthy
+            )
+            if (
+                old_stop["exit_status"] != 0
+                or old_stop["termination_requested"]
+                or not old_stop["port_reusable"]
+                or len([
+                    item for item in old_stop["stdout_records"]
+                    if item.get("event") == "stopped"
+                    and item.get("planned_shutdown") is True
+                    and item.get("accepted_mutations") == 0
+                ]) != 1
+                or not active_running_before_healthy
+                or not active_running_after_healthy
+            ):
+                cases[-1]["verdict"] = "failed"
+                cases[-1]["failure"] = (
+                    "healthy candidate call did not overlap a successful planned affected drain"
+                )
+
+            affected_candidate = add_server(
+                candidate,
+                candidate_tcp,
+                rolling_limits["server_config"],
+                port=affected_port,
+            )
+            echo_case(
+                "affected-candidate-serves-after-rehearsal-upgrade",
+                candidate, affected_candidate, candidate, common_carrier, rolling_limits,
+            )
+            rollback_started_ms = rehearsal_elapsed_ms()
+            candidate_stop = finish(affected_candidate)
+            cases[-1]["server_stop"] = candidate_stop
+            if not candidate_stop["process_exited"] or not candidate_stop["port_reusable"]:
+                cases[-1]["verdict"] = "failed"
+                cases[-1]["failure"] = "affected candidate did not stop before rollback"
+
+            affected_rollback = add_server(
+                baseline,
+                baseline_tcp,
+                rolling_limits["server_config"],
+                port=affected_port,
+            )
+            echo_case(
+                "affected-baseline-serves-after-rehearsal-rollback",
+                baseline, affected_rollback, baseline, common_carrier, rolling_limits,
+            )
+            rollback_probe_completed_ms = rehearsal_elapsed_ms()
+            healthy_alive_after_rollback = healthy_server.process.poll() is None
+            healthy_after = call(
+                candidate, pki, healthy_server, common_carrier, "/echo",
+                rolling_limits["client_config"],
+                body_file=body_file, expect_file=body_file,
+            )
+            append_call(
+                cases, "healthy-candidate-serves-after-affected-rollback", candidate,
+                candidate, common_carrier, rolling_limits, healthy_after,
+                expected_ok=True, expected_exact=True,
+            )
+            cases[-1]["server_alive_before_probe"] = healthy_alive_after_rollback
+            if not healthy_alive_after_rollback:
+                cases[-1]["verdict"] = "failed"
+                cases[-1]["failure"] = "healthy candidate exited during affected rollback"
+
+            rehearsal_cases = {case["name"]: case for case in cases}
+            rehearsal_case_names = {
+                "healthy_before": "healthy-candidate-serves-before-rehearsal",
+                "affected_drain": "affected-baseline-active-read-drains-during-rehearsal",
+                "healthy_during": "healthy-candidate-serves-during-affected-drain",
+                "affected_candidate": "affected-candidate-serves-after-rehearsal-upgrade",
+                "affected_rollback": "affected-baseline-serves-after-rehearsal-rollback",
+                "healthy_after": "healthy-candidate-serves-after-affected-rollback",
+            }
+            rehearsal_checks = [
+                rehearsal_cases[name]["verdict"] == "passed"
+                for name in rehearsal_case_names.values()
+            ]
+            record["compatibility"]["consumer_rehearsal"] = {
+                "schema_version": 1,
+                "affected_consumer": args.affected_consumer,
+                "healthy_consumer": args.healthy_consumer,
+                "revision_sequence": {
+                    "affected": [baseline["revision"], candidate["revision"], baseline["revision"]],
+                    "healthy": [candidate["revision"], candidate["revision"], candidate["revision"]],
+                },
+                "phase_cases": rehearsal_case_names,
+                "events_ms": {
+                    "affected_call_started": active_call_started_ms,
+                    "healthy_during_call_started": healthy_during_started_ms,
+                    "healthy_during_call_completed": healthy_during_completed_ms,
+                    "affected_call_completed": active_call_completed_ms,
+                    "rollback_started": rollback_started_ms,
+                    "rollback_probe_completed": rollback_probe_completed_ms,
+                },
+                "active_work_hold_ms": REHEARSAL_ACTIVE_HOLD_MS,
+                "elapsed_recovery_ms": max(0, rollback_probe_completed_ms - rollback_started_ms),
+                "payload": {
+                    "bytes": len(payload),
+                    "sha256": hashlib.sha256(payload).hexdigest(),
+                },
+                "duplicate_dispatch_cases": [
+                    "admitted-mutation-drains-during-one-peer-replacement",
+                    "candidate-mutation-count-after-replacement-is-zero",
+                    "baseline-mutation-count-after-rollback-is-zero",
+                ],
+                "healthy_alive_after_rollback": healthy_alive_after_rollback,
+                "verdict": "passed" if all(rehearsal_checks) else "failed",
+            }
+            finish(affected_rollback)
+            finish(healthy_server)
+
     finally:
         run_finished = time.monotonic()
         for server in list(active_servers):
@@ -1065,7 +1264,7 @@ def run_matrix(args, baseline, candidate, record):
             record["failure"] = "one or more compatibility cases or cleanup checks failed"
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--adapter",
@@ -1080,10 +1279,25 @@ def main():
     parser.add_argument("--candidate-sha256", required=True)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--timeout-ms", type=int, default=10000)
+    parser.add_argument(
+        "--consumer-rehearsal",
+        action="store_true",
+        help="also keep one candidate peer serving while an affected peer upgrades and rolls back",
+    )
+    parser.add_argument("--affected-consumer")
+    parser.add_argument("--healthy-consumer")
     parser.add_argument("--output")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.timeout_ms < 500:
         parser.error("--timeout-ms must be at least 500")
+    try:
+        validate_consumer_rehearsal_args(
+            args.consumer_rehearsal,
+            args.affected_consumer,
+            args.healthy_consumer,
+        )
+    except QualificationError as error:
+        parser.error(str(error))
     for label, digest in (("baseline", args.baseline_sha256), ("candidate", args.candidate_sha256)):
         if len(digest) != 64 or any(character not in "0123456789abcdefABCDEF" for character in digest):
             parser.error(f"--{label}-sha256 must be exactly 64 hexadecimal digits")
