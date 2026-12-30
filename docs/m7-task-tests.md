@@ -343,6 +343,8 @@ Add the privileged-adapter RPC analogue required by the SQLite source rows witho
 
 **Edge cases to test:** `EC-016`, `EC-053`, `EC-059`, `EC-062`, `EC-063`, `EC-064`, `EC-065`, `EC-066`, `EC-067`, `IN-13`, `OG-06`.
 
+For EC-064, send only the customer request head through the shared H3 connection. Change the verified issuer and subject separately while keeping the owner’s catalog binding fixed. Require two refusals before body reads, zero customer or privileged workers, and zero manager effects. Exercise the positive cases with matching identities and colliding operation IDs.
+
 Privileged-RPC analogue contribution: use synthetic real-mTLS RPC, exact tenant/device/service/role/assignment/epoch, bounded bodies and shared-pool namespace isolation. Separate backend effect from consumer-confirmed success; test partial and late responses, frozen/poisoned/stopped states, worker deadlines and joined shutdown. Preserve no SQLite/direct-URL/token fallback. Existing analogue proof does not establish every real production-route or future adapter case.
 
 ### M7-I12

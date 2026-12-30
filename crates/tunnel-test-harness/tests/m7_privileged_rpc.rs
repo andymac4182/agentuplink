@@ -446,8 +446,8 @@ impl<H> RpcFixtureParts<H> {
         let caller = VerifiedCaller::new(
             CallerPrincipal::new(
                 CallerKind::User,
-                "https://m7.example.test",
-                "m7-synthetic-customer",
+                edge_cases::CUSTOMER_ISSUER,
+                edge_cases::CUSTOMER_SUBJECT,
             )
             .expect("synthetic customer principal"),
             None,

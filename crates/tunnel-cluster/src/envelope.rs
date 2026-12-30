@@ -1218,12 +1218,24 @@ mod tests {
     }
 
     #[test]
-    fn consumer_requires_owner_jwt_validation_and_scope() {
+    fn consumer_requires_matching_owner_identity_and_scope() {
         let now = Utc::now();
         let (envelope, access) = consumer(now);
         assert_eq!(
             envelope.validate(now, &verified_peer(), &destination(), None),
             Err(EnvelopeValidationError::OwnerCallerValidationRequired)
+        );
+        let mut other = access.clone();
+        other.issuer = "https://other.example".into();
+        assert_eq!(
+            envelope.validate(now, &verified_peer(), &destination(), Some(&other)),
+            Err(EnvelopeValidationError::ConsumerContextIdentityMismatch)
+        );
+        let mut unscoped = access.clone();
+        unscoped.scopes.clear();
+        assert_eq!(
+            envelope.validate(now, &verified_peer(), &destination(), Some(&unscoped)),
+            Err(EnvelopeValidationError::OwnerCallerScopeMissing)
         );
         assert!(
             envelope
