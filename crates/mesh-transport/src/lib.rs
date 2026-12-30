@@ -23,6 +23,7 @@ pub mod http2;
 pub mod http3;
 #[cfg(any(feature = "http2", feature = "http3"))]
 mod identity;
+pub mod isolation;
 pub mod pins;
 pub mod pool;
 pub mod requests;
