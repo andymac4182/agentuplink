@@ -1139,137 +1139,155 @@ mod tests {
         }
     }
 
+    async fn exercise_admission_contract(
+        auth: &CallerAuth,
+        valid: &str,
+        expired: &str,
+        wrong_scope: &str,
+    ) {
+        const OP: &str = "echo:invoke";
+        for (route, is_upgrade) in [(CallerRoute::Unary, false), (CallerRoute::Streaming, true)] {
+            let request = CallerRequestContext {
+                is_upgrade,
+                ..context(route, OP)
+            };
+            let bearer = credentials(Some(valid), None);
+            assert!(matches!(
+                auth.verify(credentials(None, None), request, None).await,
+                Err(CallerAuthError::MissingCredential)
+            ));
+            assert!(matches!(
+                auth.verify(
+                    credentials(Some(valid), Some("asserted-user")),
+                    request,
+                    None
+                )
+                .await,
+                Err(CallerAuthError::UnexpectedCredential)
+            ));
+            assert!(matches!(
+                auth.verify(credentials(Some(expired), None), request, None)
+                    .await,
+                Err(CallerAuthError::Expired
+                    | CallerAuthError::Verification(CallerVerificationError::Expired))
+            ));
+            let caller = auth
+                .verify(bearer, request, None)
+                .await
+                .expect("valid caller");
+            assert!(!format!("{caller:?}").contains(valid));
+            assert!(auth.holds_permissions(&caller, route, Some(OP)));
+            let trusted = TrustedCallerContext::new(caller.clone()).expect("verified context");
+            assert!(matches!(
+                auth.verify(bearer, request, Some(&trusted)).await,
+                Err(CallerAuthError::AmbiguousCredential)
+            ));
+            let peer = context(CallerRoute::PeerForwarded, OP);
+            assert!(matches!(
+                auth.verify(bearer, peer, Some(&trusted)).await,
+                Err(CallerAuthError::UnexpectedCredential)
+            ));
+            let forwarded = auth
+                .verify(credentials(None, None), peer, Some(&trusted))
+                .await
+                .expect("owner receives only verified context");
+            auth.validate_forwarded_context(&forwarded, route, OP, is_upgrade)
+                .expect("owner rechecks original route");
+
+            let mut records = fixture(true);
+            records.identities[0] = PrincipalIdentity {
+                issuer: caller.actor.issuer_namespace.clone(),
+                subject: caller.actor.subject.clone(),
+                user_id: USER,
+            };
+            let active = MemoryCatalog::new();
+            active
+                .seed_fixture(&records)
+                .await
+                .expect("active membership");
+            records.memberships[0].active = false;
+            let revoked = MemoryCatalog::new();
+            revoked
+                .seed_fixture(&records)
+                .await
+                .expect("revoked membership");
+            for (verified, admission) in [(caller, route), (forwarded, CallerRoute::PeerForwarded)]
+            {
+                let access = auth
+                    .resolve_for_scope(&active, verified.clone(), Some(TENANT), admission, OP)
+                    .await
+                    .expect("membership resolves");
+                assert_eq!(access.consumer.tenant_id, TENANT);
+                assert_eq!(access.consumer.principal_id, USER);
+                for (catalog, tenant) in [(&active, OTHER_TENANT), (&revoked, TENANT)] {
+                    assert!(matches!(
+                        auth.resolve_for_scope(
+                            catalog,
+                            verified.clone(),
+                            Some(tenant),
+                            admission,
+                            OP
+                        )
+                        .await,
+                        Err(CallerAuthError::UnknownConsumer)
+                    ));
+                }
+            }
+
+            let limited = auth
+                .verify(credentials(Some(wrong_scope), None), request, None)
+                .await
+                .expect("verification and authorization are separate");
+            assert!(!auth.holds_permissions(&limited, route, Some(OP)));
+            assert!(matches!(
+                auth.validate_forwarded_context(&limited, route, OP, is_upgrade),
+                Err(CallerAuthError::InsufficientPermission)
+            ));
+            assert!(matches!(
+                auth.resolve_for_scope(&active, limited, Some(TENANT), route, OP)
+                    .await,
+                Err(CallerAuthError::InsufficientPermission)
+            ));
+        }
+    }
+
     #[tokio::test]
     async fn synthetic_provider_keeps_catalog_tenant_scope_expiry_and_revocation_authoritative() {
-        let catalog = MemoryCatalog::new();
-        catalog
-            .seed_fixture(&fixture(true))
-            .await
-            .expect("seed active caller membership");
         let auth = CallerAuth::deny_by_default(CallerAuthLimits::default())
-            .expect("default limits are valid")
+            .unwrap()
             .with_route_policy(CallerRoute::Unary, policy())
-            .expect("test policy is valid");
-        let caller = auth
-            .verify(
-                credentials(Some("Bearer synthetic:alice"), None),
-                context(CallerRoute::Unary, "echo:invoke"),
-                None,
+            .unwrap()
+            .with_route_policy(CallerRoute::Streaming, policy())
+            .unwrap()
+            .with_route_policy(
+                CallerRoute::PeerForwarded,
+                CallerAuthPolicy::trusted_context_only(BTreeSet::from([CallerKind::User]))
+                    .with_actor_issuer_namespaces([ISSUER.to_owned()])
+                    .with_principal_issuer_namespaces([ISSUER.to_owned()]),
             )
-            .await
-            .expect("synthetic caller verifies");
-        let access = auth
-            .resolve_for_scope(
-                &catalog,
-                caller.clone(),
-                Some(TENANT),
-                CallerRoute::Unary,
-                "echo:invoke",
-            )
-            .await
-            .expect("current membership resolves");
-        assert_eq!(access.consumer.tenant_id, TENANT);
-        assert_eq!(access.consumer.principal_id, USER);
-
-        assert!(matches!(
-            auth.resolve_for_scope(
-                &catalog,
-                caller.clone(),
-                Some(OTHER_TENANT),
-                CallerRoute::Unary,
-                "echo:invoke",
-            )
-            .await,
-            Err(CallerAuthError::UnknownConsumer)
-        ));
-        let revoked_catalog = MemoryCatalog::new();
-        revoked_catalog
-            .seed_fixture(&fixture(false))
-            .await
-            .expect("seed inactive caller membership");
-        assert!(matches!(
-            auth.resolve_for_scope(
-                &revoked_catalog,
-                caller,
-                Some(TENANT),
-                CallerRoute::Unary,
-                "echo:invoke",
-            )
-            .await,
-            Err(CallerAuthError::UnknownConsumer)
-        ));
-
-        assert!(matches!(
-            auth.verify(
-                credentials(Some("Bearer synthetic:expired"), None),
-                context(CallerRoute::Unary, "echo:invoke"),
-                None,
-            )
-            .await,
-            Err(CallerAuthError::Expired)
-        ));
-        let wrong_scope = auth
-            .verify(
-                credentials(Some("Bearer synthetic:wrong-scope"), None),
-                context(CallerRoute::Unary, "echo:invoke"),
-                None,
-            )
-            .await
-            .expect("verification and authorization are separate");
-        assert!(!auth.holds_permissions(&wrong_scope, CallerRoute::Unary, Some("echo:invoke")));
+            .unwrap();
+        exercise_admission_contract(
+            &auth,
+            "Bearer synthetic:alice",
+            "Bearer synthetic:expired",
+            "Bearer synthetic:wrong-scope",
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn oidc_adapter_uses_the_same_route_and_catalog_binding_contract() {
-        let (verifier, issue) = crate::oidc::service_verifier();
+        let (verifier, issue) = crate::oidc::timed_service_verifier();
         let auth = CallerAuth::oidc(Arc::new(verifier)).expect("valid OIDC policy");
-        let token = issue("devices:read echo:invoke");
-        let caller = auth
-            .verify(
-                credentials(Some(&token), None),
-                context(CallerRoute::Unary, "echo:invoke"),
-                None,
-            )
-            .await
-            .expect("OIDC caller verifies");
-        assert!(auth.holds_permissions(&caller, CallerRoute::Unary, Some("echo:invoke")));
-
-        let trusted = TrustedCallerContext::new(caller.clone())
-            .expect("OIDC result can cross a typed owner boundary");
-        let owner_caller = auth
-            .verify(
-                credentials(None, None),
-                context(CallerRoute::PeerForwarded, "echo:invoke"),
-                Some(&trusted),
-            )
-            .await
-            .expect("owner accepts the trusted context route");
-        auth.validate_forwarded_context(&owner_caller, CallerRoute::Unary, "echo:invoke", false)
-            .expect("owner rechecks original OIDC route");
-
-        let mut oidc_fixture = fixture(true);
-        oidc_fixture.identities[0] = PrincipalIdentity {
-            issuer: caller.actor.issuer_namespace.clone(),
-            subject: caller.actor.subject.clone(),
-            user_id: USER,
-        };
-        let catalog = MemoryCatalog::new();
-        catalog
-            .seed_fixture(&oidc_fixture)
-            .await
-            .expect("seed active OIDC membership");
-        let access = auth
-            .resolve_for_scope(
-                &catalog,
-                owner_caller,
-                Some(TENANT),
-                CallerRoute::PeerForwarded,
-                "echo:invoke",
-            )
-            .await
-            .expect("OIDC identity resolves through the catalog");
-        assert_eq!(access.consumer.tenant_id, TENANT);
-        assert_eq!(access.consumer.principal_id, USER);
+        let now = u64::try_from(Utc::now().timestamp()).unwrap();
+        let scope = "devices:read echo:invoke";
+        exercise_admission_contract(
+            &auth,
+            &issue(scope, now + 300),
+            &issue(scope, now - 300),
+            &issue("devices:read", now + 300),
+        )
+        .await;
     }
 
     #[tokio::test]
