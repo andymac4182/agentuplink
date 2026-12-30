@@ -185,6 +185,19 @@ Verify acceptance commands fail when required flags are false.
 
 Acceptance-validator contribution: force every mandatory Boolean false and every required count below threshold; require nonzero exit and a bounded diagnostic. Re-run the actual commands against the rebuilt executable. Validator correctness does not supply any missing scenario or full-matrix evidence.
 
+### M7-C17-INT
+
+Require a typed refusal for a duplicate envelope in the three-relay cluster gate.
+
+**Edge cases to test:** [IN-11](m7-edge-cases.md#dated-incident-rows), [OG-08](m7-edge-cases.md#outstanding-incidentopen-gates).
+
+After one exact control echo, repeat the same envelope without sending another
+body. The synthetic owner must return HTTP 409 before dispatch. Require a
+single admission across both requests. A timeout, transport error, successful
+response or unrelated refusal must fail the gate. Check separately that a
+duplicate ID cannot advance the data fence. This covers the synthetic adapter
+in `verify-m7-cluster`. It does not establish application-level deduplication.
+
 ### M7-C18
 
 Bind inbound and outbound peer traffic to the actual authenticated certificate during signed key overlap.

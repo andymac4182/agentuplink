@@ -1059,3 +1059,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-30T19:24:46+10:00 — Reopened EC-064 for [M7-I11](m7-task-tests.md#m7-i11). The 2026-09-10T10:50:38+10:00 completion covered the one-connection H3 analogue, including colliding IDs and same-SPKI binding changes. At `7ef93c60c` both shared-pool cases failed before customer admission because the synthetic issuers differed. Preserve the owner comparison and repeat the suite with v2 context.
 
 - 2026-12-30T19:33:45+10:00 — At `759818025` all 12 [M7-I11](m7-task-tests.md#m7-i11) synthetic H3 cases passed, including two EC-064 caller mismatches refused before worker admission. The configuration rejection and full M7 rerun are outstanding.
+
+- 2026-12-30T20:15:28+10:00 — M7-C17-INT adds [synthetic replay coverage](m7-task-tests.md#m7-c17-int) for IN-11 and OG-08 after a send raced an early refusal on `600f9b172`. A reset or timeout no longer qualifies as a replay refusal. The historical incident and chaos scopes are unchanged.
