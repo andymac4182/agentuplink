@@ -609,24 +609,13 @@ fn upgrade_protocol(headers: &HeaderMap) -> Option<HeaderValue> {
     asked.then(|| headers.get(header::UPGRADE).cloned())?
 }
 
-/// Headers in which some server in front of a service says who connects.
-/// Only this one says it here, so nobody else's claim may arrive.
-const CLIENT_ADDRESS_HEADERS: [&str; 5] = [
-    "forwarded",
-    "x-real-ip",
-    "true-client-ip",
-    "cf-connecting-ip",
-    "cf-connecting-ipv6",
-];
-
 /// Whether a header claims what only this relay may say.
 #[must_use]
 pub fn is_relays_own(name: &str) -> bool {
     name.starts_with("x-agent-uplink-")
         || REQUEST_ID.contains(&name)
         || ERROR.contains(&name)
-        || name.starts_with("x-forwarded-")
-        || CLIENT_ADDRESS_HEADERS.contains(&name)
+        || tunnel_http_forward::validate::is_forwarded_identity_header(name)
 }
 
 /// Remove what only a proxy may say.
@@ -911,6 +900,12 @@ mod tests {
         let mut headers = HeaderMap::new();
         for (name, value) in [
             ("x-forwarded-for", "100.64.0.1"),
+            ("user-context", "delegated"),
+            ("client-cert", "viewer"),
+            ("client-cert-chain", "intermediate"),
+            ("x-agent-uplink-gateway-credential", "gateway"),
+            ("x-auth-request-user", "user"),
+            ("agent-uplink-actor", "staff"),
             ("x-agent-uplink-request", "x"),
             ("x-t3-relay-request", "x"),
             ("x-t3-relay-error", "busy"),

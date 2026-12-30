@@ -152,9 +152,8 @@ pub(super) async fn echo_with_place(
                 ) {
                     Ok(value) => value,
                     Err(_) => {
-                        // The token was already accepted above; only
-                        // re-framing it for the owner failed.  Same text
-                        // as every other refused token (M6-C53).
+                        // Binding the verified caller to this owner failed.
+                        // Keep the generic credential refusal (M6-C53).
                         return refused_consumer_token_response(CONSUMER_TOKEN_REFUSED);
                     }
                 };

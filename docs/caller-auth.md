@@ -145,16 +145,18 @@ the current catalog membership, tenant, permission, grant, and owner checks
 before allocating a stream. The destination tenant comes from the fenced
 owner token and catalog read, never from the caller context.
 
-HTTP forwarding removes `Authorization`, `User-Context`, and trusted
-identity-assertion headers before device dispatch. The existing explicit
-workload-authorization forwarding contract remains a separate opt-in and
-rejects reuse of the caller credential. Caller credentials and typed caller
-contexts are redacted in `Debug`; provider errors are reduced to safe reason
-codes and never include credential text.
+The relay removes its own `Authorization` and `User-Context` inputs.
+It also strips private proxy assertions, gateway credentials and viewer
+certificate fields before dispatch. The [workload credential contract](http-proxy.md)
+is opt-in. A copy of the caller or delegation credential is refused.
+Caller contexts and input credentials are redacted in `Debug`. Provider
+errors use bounded reason codes.
 
-The private consumer envelope is schema version 2. Version 1 carried a raw
-bearer and cannot interoperate with version 2. Update relay peers as one
-cluster unit; a mismatch fails closed before consumer bytes reach a device.
+The private [request envelope](cluster.md#internal-request-contract) uses
+schema version 2. Version 1 carried a raw bearer in consumer requests.
+Update relay peers as one cluster unit. A version mismatch fails closed
+before consumer bytes reach a device.
+
 The HTTP proxy's group selector uses the distinct `ExitGroup` policy route;
 ordinary HTTP forwarding uses `HttpForward`. The selected route remains in the
 owner envelope so the owner can recheck that exact policy.

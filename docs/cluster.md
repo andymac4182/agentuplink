@@ -419,15 +419,17 @@ HTTP/3 requests use reliable QUIC streams. Request and response bodies carry bou
 | `POST /internal/v1/streams` | Forward echo, HTTP services and [9P sessions](crate-data-flow.md#9p-forwarding) to the owner. |
 | `POST /internal/v1/operations/status` | Reserved for scoped outcome lookup. The [current handler](../crates/tunnel-relay-engine/src/http.rs#L4012) returns an empty `200`. It cannot confirm the outcome of a dispatched operation. |
 
-`ConsumerStreams` uses private envelope schema version 2. Its bounded caller
-context contains the provider-verified actor, optional delegated user,
+All private requests use envelope schema version 2. The bounded caller
+context on `ConsumerStreams` contains the provider-verified actor, optional delegated user,
 effective permissions and expiry, bound to the exact owner token. It contains
 no public bearer or user-context credential. The owner checks both its
 `PeerForwarded` policy and the original public route policy, then repeats the
 current identity-to-membership, tenant, scope, grant and owner checks before
 allocating the stream. A mismatched or expired context fails before the owner
-reads consumer bytes. Version 1 envelopes carried a raw bearer and are not
-accepted by version 2; update cluster relays as one unit.
+reads consumer bytes. Version 1 consumer envelopes carried a raw bearer.
+The schema check applies to all internal routes. Drain and update the peer
+group together, including device-only ingress relays. The public device
+protocol is unchanged.
 
 For `fs:connect`, the envelope carries the ASCII bytes `9P/1` followed by the
 unsigned 64-bit grant revision in network byte order. The owner must return
@@ -475,7 +477,14 @@ Without the header, as from an older ingress, the owner says
 
 These are transport bridge routes, not arbitrary HTTP proxies. The request envelope has a version, request ID, source node/boot identity, destination owner token, tenant/device/service scope, principal and grant version, deadline, remaining hop count, and adapter metadata. Derive source identity from mTLS and compare it to the envelope. Reject a requested destination different from this authenticated owner.
 
-The owner rechecks the durable authorization/grant snapshot and local owner state; mTLS authenticates the forwarding server, not the originating user. In the initial token-based consumer profile, forward the independently verifiable consumer access token only to the owner over mTLS; the owner validates issuer, gateway audience, expiry, and requested scope itself. A future browser-session profile must define its verifiable internal delegation separately. Never forward that consumer credential to the device. Only allowlisted request/response headers and content types cross service bridges; strip hop-by-hop, caller-forged internal, and upstream credential headers.
+The ingress verifies the original credential. Peer mTLS authenticates the
+forwarding relay. The owner checks the [verified caller](caller-auth.md#remote-owners-and-credential-handling)
+against its own route policy and current catalog, including the exact tenant,
+device, service, operation, grant and local owner state. A new caller provider
+must use the same bounded context. Never put bearer or delegation credentials
+in peer metadata, diagnostic records or the device protocol. The HTTP bridge
+accepts separate [application authorization](http-proxy.md) only through the
+service's explicit forwarding contract.
 
 When public device mTLS terminates at an ingress different from the owner, forward an integrity-protected `DeviceAuthenticationContext` bound to that specific peer request: validated certificate identity, serial, SPKI digest, validity, ingress node, destination owner, and short expiry. The owner checks catalog authorization and ticket/key matching again. This delegates TLS identity verification to an authorized relay; it does not claim that the device's TLS handshake reached the owner end to end.
 

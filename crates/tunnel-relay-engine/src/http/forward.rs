@@ -897,7 +897,6 @@ async fn forward_once(
             );
         }
     };
-    drop(authorization);
     // What a running call needs is large, and a waiting one does without it.
     let known = KnownCall {
         exports,

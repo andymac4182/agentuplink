@@ -693,7 +693,7 @@ impl std::error::Error for EnvelopeError {
 /// The schema version is checked here, at the codec boundary, and not only in
 /// [`RequestEnvelope::validate`]: a peer from an incompatible protocol
 /// generation is refused before the receiver consults membership bindings, the
-/// owner catalog, or a forwarded bearer.  A missing `schema_version` field is a
+/// owner catalog, or a forwarded caller. A missing `schema_version` field is a
 /// JSON error for the same reason; compatibility is never inferred from an
 /// absent field.
 pub fn decode_envelope(encoded: &[u8]) -> Result<RequestEnvelope, EnvelopeError> {
