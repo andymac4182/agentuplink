@@ -65,7 +65,10 @@ impl RelayActor {
             return None;
         }
         let ticket = ticket.clone();
-        if self.local_tickets && !ticket.is_catalog_backed() {
+        // Wake tickets are issued by this actor even in catalog-ticket mode.
+        // Read identity and ownership together on the direct path. Catalog
+        // tickets must still pass the authoritative consume operation below.
+        if (self.local_tickets || ticket.kind == TicketKind::Wake) && !ticket.is_catalog_backed() {
             self.check_ticket(ticket, path, response);
             return None;
         }

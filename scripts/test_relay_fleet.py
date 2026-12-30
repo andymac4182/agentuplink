@@ -133,6 +133,31 @@ class Capacity(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "failed to prime"):
                 fleet.prime(self.held)
 
+    def test_park_cycles_enforce_rss_sockets_and_lifetime(self):
+        opts = options("--ws", "20000", "--target-rps", "1000", "--calls", "1250x256/256",
+                       "--park-cycles", "3", "--idle", "1")
+        self.assertIn("idle_data_park_seconds = 120", opts.settings)
+        with tempfile.TemporaryDirectory() as directory, patch.object(time, "sleep"):
+            fleet = Fleet(opts, Path(directory))
+            fleet.relay = Mock()
+            fleet.relay.poll.return_value = None
+            fleet.report = Mock()
+            valid = dict(self.metrics, min_sockets=20000, max_sockets=20000)
+            for peak, sockets, connects, passed in [
+                    (900, 20000, 20000, True), (900.01, 20000, 20000, False),
+                    (880, 20001, 20000, False), (880, 20000, 20001, False)]:
+                with self.subTest(peak=peak, sockets=sockets, connects=connects):
+                    fleet.observe = lambda: contextlib.nullcontext(dict(valid, max_sockets=sockets))
+                    fleet.counts = Mock(return_value=dict(self.exits, connects=connects))
+                    usage = Mock(side_effect=[{"mib": value} for value in (800, peak, 800, 800)])
+                    with patch.dict(Fleet.check_parked.__globals__, usage=usage):
+                        if passed:
+                            fleet.check_parked(1, self.exits)
+                        else:
+                            with self.assertRaisesRegex(SystemExit, "parked relay"):
+                                fleet.check_parked(1, self.exits)
+                    self.assertEqual(fleet.report.call_args.kwargs["passed"], passed)
+
     def test_report_diagnostics_before_a_failed_gate_exits(self):
         with tempfile.TemporaryDirectory() as directory:
             fleet = Fleet(self.options, Path(directory))
