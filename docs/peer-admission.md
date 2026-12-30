@@ -157,11 +157,18 @@ routes to one relay, replacement accounting, global exhaustion, deadline wake
 and timeout, cancellation, rollback, carrier-race high-water tracking,
 authenticated inbound identity, shared inbound HTTP/3/TCP byte accounting,
 stream return and retained-byte return. The formal workspace models the pure
-capacity decision with Kani and Lean. At `1a365df7e` the combined
-branch passed 21 shared HTTP, 113 shared transport and 134 relay transport
+capacity decision and class limits with Kani and Lean. Before the rebase,
+`1a365df7e` (same transport sources as `3d8913df2`) passed 21 shared HTTP,
+113 shared transport and 134 relay transport
 unit tests. All 49 carrier tests, 12 automated stall cases and the live
 `PeerRuntime` forwarded HTTP round trip passed. Four manual stall probes
 were excluded. These checks include a 65-entry wake-list fixture, separate
 refusal of waiter 65 under the 64-entry default, the one-slot handshake,
-terminal stream release and cloned-directory isolation. Workspace,
-formal and full M7 qualification remain separate gates.
+terminal stream release and cloned-directory isolation.
+
+The [HTTP body](../formal/workspace/mesh-http/README.md) and
+[transport](../formal/workspace/mesh-transport/README.md) suites passed
+19 Lean theorems, nine Kani harnesses and 28 cover checks. The two new
+native body tests bring the shared HTTP count to 23 and exercise the same
+bounded cases with dynamic dispatch. Full workspace and M7 acceptance
+remain separate gates.
