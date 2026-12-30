@@ -1,0 +1,705 @@
+{
+  "candidate": "0953d77f876b06175ae3cd1f5887f2b8edc6c22d",
+  "cargo_build_jobs": 1,
+  "checker_sha256": {
+    "candidate": "2c8bd477cae8eeb9079ec04ba74ab4e2f6d642fb9ab3ad1954388136531cdacc",
+    "original": "5ee758b6e6c2e74a34f81f6844947c0d4589eb80be79492180e525a8c0ad767a"
+  },
+  "conditions": "Run order A B B A per compiler, same checkout, offline. Shared host with background work. Compile runs use the candidate. Cargo times omit graph checks.",
+  "debug": 0,
+  "existing_managed_target": true,
+  "graph_source": "39c5319da2480f8a4d7227eef029becfc516e184",
+  "incremental": false,
+  "platform": "macos-aarch64",
+  "suites": {
+    "msrv": {
+      "compile_runs": [
+        {
+          "commands": [
+            {
+              "checking": 7,
+              "command": "check",
+              "compiling": 6,
+              "dirty_reasons": {},
+              "elapsed_ms": 23847.161,
+              "fixture": "mesh-cache-default-consumer",
+              "fresh": 0
+            },
+            {
+              "checking": 4,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 2860.397,
+              "fixture": "mesh-cache-minimal-consumer",
+              "fresh": 9
+            },
+            {
+              "checking": 13,
+              "command": "check",
+              "compiling": 3,
+              "dirty_reasons": {},
+              "elapsed_ms": 10523.947,
+              "fixture": "mesh-cache-disk-consumer",
+              "fresh": 10
+            },
+            {
+              "checking": 17,
+              "command": "check",
+              "compiling": 4,
+              "dirty_reasons": {
+                "dependency": 1,
+                "file": 1
+              },
+              "elapsed_ms": 12229.681,
+              "fixture": "mesh-cache-redis-consumer",
+              "fresh": 7
+            },
+            {
+              "checking": 7,
+              "command": "check",
+              "compiling": 2,
+              "dirty_reasons": {
+                "dependency": 1
+              },
+              "elapsed_ms": 5535.829,
+              "fixture": "mesh-cache-coordination-consumer",
+              "fresh": 17
+            },
+            {
+              "checking": 7,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 2726.665,
+              "fixture": "mesh-cache-redis-coordination-consumer",
+              "fresh": 33
+            },
+            {
+              "checking": 5,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 4002.988,
+              "fixture": "mesh-cache-all-backends-consumer",
+              "fresh": 38
+            },
+            {
+              "checking": 10,
+              "command": "check",
+              "compiling": 3,
+              "dirty_reasons": {},
+              "elapsed_ms": 8067.91,
+              "fixture": "mesh-transport-core-consumer",
+              "fresh": 12
+            },
+            {
+              "checking": 25,
+              "command": "check",
+              "compiling": 16,
+              "dirty_reasons": {
+                "dependency": 1,
+                "file": 1
+              },
+              "elapsed_ms": 104852.203,
+              "fixture": "mesh-transport-default-consumer",
+              "fresh": 25
+            },
+            {
+              "checking": 5,
+              "command": "check",
+              "compiling": 1,
+              "dirty_reasons": {},
+              "elapsed_ms": 3729.483,
+              "fixture": "mesh-transport-quic-consumer",
+              "fresh": 36
+            },
+            {
+              "checking": 16,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 7552.373,
+              "fixture": "mesh-transport-http2-consumer",
+              "fresh": 44
+            },
+            {
+              "checking": 0,
+              "command": "run",
+              "compiling": 45,
+              "dirty_reasons": {},
+              "elapsed_ms": 35687.074,
+              "fixture": "mesh-transport-http2-consumer",
+              "fresh": 15
+            },
+            {
+              "checking": 2,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 1665.614,
+              "fixture": "mesh-transport-http3-consumer",
+              "fresh": 64
+            },
+            {
+              "checking": 5,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 3057.005,
+              "fixture": "mesh-transport-http2-http3-consumer",
+              "fresh": 68
+            },
+            {
+              "checking": 2,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 1139.099,
+              "fixture": "mesh-transport-pinned-origin-consumer",
+              "fresh": 23
+            }
+          ],
+          "pass_name": "first",
+          "totals": {
+            "checking": 125,
+            "compiling": 80,
+            "dirty_reasons": {
+              "dependency": 3,
+              "file": 2
+            },
+            "fresh": 401,
+            "seconds": 227.477
+          }
+        },
+        {
+          "commands": [
+            {
+              "checking": 3,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 3
+              },
+              "elapsed_ms": 1559.309,
+              "fixture": "mesh-cache-default-consumer",
+              "fresh": 10
+            },
+            {
+              "checking": 3,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 3
+              },
+              "elapsed_ms": 1289.406,
+              "fixture": "mesh-cache-minimal-consumer",
+              "fresh": 10
+            },
+            {
+              "checking": 3,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 3
+              },
+              "elapsed_ms": 1569.952,
+              "fixture": "mesh-cache-disk-consumer",
+              "fresh": 23
+            },
+            {
+              "checking": 3,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 3
+              },
+              "elapsed_ms": 1479.362,
+              "fixture": "mesh-cache-redis-consumer",
+              "fresh": 25
+            },
+            {
+              "checking": 2,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 2
+              },
+              "elapsed_ms": 1356.301,
+              "fixture": "mesh-cache-coordination-consumer",
+              "fresh": 24
+            },
+            {
+              "checking": 2,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 2
+              },
+              "elapsed_ms": 1439.87,
+              "fixture": "mesh-cache-redis-coordination-consumer",
+              "fresh": 38
+            },
+            {
+              "checking": 3,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 3
+              },
+              "elapsed_ms": 1809.255,
+              "fixture": "mesh-cache-all-backends-consumer",
+              "fresh": 40
+            },
+            {
+              "checking": 2,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 2
+              },
+              "elapsed_ms": 1094.504,
+              "fixture": "mesh-transport-core-consumer",
+              "fresh": 23
+            },
+            {
+              "checking": 0,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 272.221,
+              "fixture": "mesh-transport-default-consumer",
+              "fresh": 66
+            },
+            {
+              "checking": 0,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 323.995,
+              "fixture": "mesh-transport-quic-consumer",
+              "fresh": 42
+            },
+            {
+              "checking": 0,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 222.638,
+              "fixture": "mesh-transport-http2-consumer",
+              "fresh": 60
+            },
+            {
+              "checking": 0,
+              "command": "run",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 481.369,
+              "fixture": "mesh-transport-http2-consumer",
+              "fresh": 60
+            },
+            {
+              "checking": 0,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 240.591,
+              "fixture": "mesh-transport-http3-consumer",
+              "fresh": 66
+            },
+            {
+              "checking": 0,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 227.068,
+              "fixture": "mesh-transport-http2-http3-consumer",
+              "fresh": 73
+            },
+            {
+              "checking": 0,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 191.85,
+              "fixture": "mesh-transport-pinned-origin-consumer",
+              "fresh": 25
+            }
+          ],
+          "pass_name": "repeat",
+          "totals": {
+            "checking": 21,
+            "compiling": 0,
+            "dirty_reasons": {
+              "dependency": 21
+            },
+            "fresh": 585,
+            "seconds": 13.558
+          }
+        }
+      ],
+      "compiled_evidence_sha256": "c629cd8fc8fe6ae18dcc090e928172b3e4ae29906071e7ae037d961db4d1e4ac",
+      "consumer_roots": 32,
+      "consumer_tree_lines": 6147,
+      "consumers": 14,
+      "graph_evidence_sha256": "028af37221558a8c68c13587610740bc8bcfe683c646936154bfeef150dda7d5",
+      "graph_seconds": [
+        5.959,
+        4.803,
+        5.221,
+        7.653
+      ],
+      "toolchain": "1.95.0"
+    },
+    "pinned": {
+      "compile_runs": [
+        {
+          "commands": [
+            {
+              "checking": 148,
+              "command": "check",
+              "compiling": 64,
+              "dirty_reasons": {},
+              "elapsed_ms": 238411.582,
+              "fixture": "m0-20-device-consumer",
+              "fresh": 0
+            },
+            {
+              "checking": 5,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 3757.081,
+              "fixture": "m0-20-cua-device-consumer",
+              "fresh": 210
+            },
+            {
+              "checking": 17,
+              "command": "check",
+              "compiling": 3,
+              "dirty_reasons": {},
+              "elapsed_ms": 16619.625,
+              "fixture": "m0-23-masque-consumer",
+              "fresh": 203
+            },
+            {
+              "checking": 23,
+              "command": "check",
+              "compiling": 15,
+              "dirty_reasons": {},
+              "elapsed_ms": 32528.919,
+              "fixture": "m0-20-services-consumer",
+              "fresh": 32
+            },
+            {
+              "checking": 11,
+              "command": "check",
+              "compiling": 9,
+              "dirty_reasons": {},
+              "elapsed_ms": 14644.582,
+              "fixture": "m0-20-cluster-consumer",
+              "fresh": 25
+            },
+            {
+              "checking": 180,
+              "command": "check",
+              "compiling": 16,
+              "dirty_reasons": {},
+              "elapsed_ms": 120515.92,
+              "fixture": "m0-20-relay-consumer",
+              "fresh": 154
+            },
+            {
+              "checking": 23,
+              "command": "check",
+              "compiling": 5,
+              "dirty_reasons": {},
+              "elapsed_ms": 18550.547,
+              "fixture": "m0-24-caller-consumer",
+              "fresh": 69
+            },
+            {
+              "checking": 4,
+              "command": "check",
+              "compiling": 2,
+              "dirty_reasons": {},
+              "elapsed_ms": 5087.569,
+              "fixture": "m0-25-child-process-consumer",
+              "fresh": 11
+            },
+            {
+              "checking": 52,
+              "command": "check",
+              "compiling": 3,
+              "dirty_reasons": {},
+              "elapsed_ms": 43670.325,
+              "fixture": "m0-25-cluster-runtime-consumer",
+              "fresh": 161
+            },
+            {
+              "checking": 52,
+              "command": "check",
+              "compiling": 3,
+              "dirty_reasons": {
+                "dependency": 13,
+                "file": 3
+              },
+              "elapsed_ms": 51526.105,
+              "fixture": "m0-25-relay-engine-consumer",
+              "fresh": 178
+            },
+            {
+              "checking": 6,
+              "command": "check",
+              "compiling": 1,
+              "dirty_reasons": {},
+              "elapsed_ms": 5163.94,
+              "fixture": "mesh-transport-core-consumer",
+              "fresh": 18
+            },
+            {
+              "checking": 9,
+              "command": "check",
+              "compiling": 1,
+              "dirty_reasons": {},
+              "elapsed_ms": 9941.287,
+              "fixture": "mesh-transport-http2-consumer",
+              "fresh": 50
+            },
+            {
+              "checking": 0,
+              "command": "run",
+              "compiling": 43,
+              "dirty_reasons": {},
+              "elapsed_ms": 29626.507,
+              "fixture": "mesh-transport-http2-consumer",
+              "fresh": 17
+            },
+            {
+              "checking": 11,
+              "command": "check",
+              "compiling": 1,
+              "dirty_reasons": {
+                "dependency": 1,
+                "file": 1
+              },
+              "elapsed_ms": 11194.777,
+              "fixture": "mesh-transport-http3-consumer",
+              "fresh": 54
+            },
+            {
+              "checking": 30,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 4,
+                "file": 2
+              },
+              "elapsed_ms": 20277.227,
+              "fixture": "m0-25-exit-core-consumer",
+              "fresh": 108
+            }
+          ],
+          "pass_name": "first",
+          "totals": {
+            "checking": 571,
+            "compiling": 166,
+            "dirty_reasons": {
+              "dependency": 18,
+              "file": 6
+            },
+            "fresh": 1290,
+            "seconds": 621.516
+          }
+        },
+        {
+          "commands": [
+            {
+              "checking": 33,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 32,
+                "file": 1
+              },
+              "elapsed_ms": 32632.885,
+              "fixture": "m0-20-device-consumer",
+              "fresh": 179
+            },
+            {
+              "checking": 5,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 5
+              },
+              "elapsed_ms": 5313.039,
+              "fixture": "m0-20-cua-device-consumer",
+              "fresh": 210
+            },
+            {
+              "checking": 10,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 10
+              },
+              "elapsed_ms": 13194.302,
+              "fixture": "m0-23-masque-consumer",
+              "fresh": 213
+            },
+            {
+              "checking": 8,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 8
+              },
+              "elapsed_ms": 10151.319,
+              "fixture": "m0-20-services-consumer",
+              "fresh": 62
+            },
+            {
+              "checking": 6,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 6
+              },
+              "elapsed_ms": 4823.072,
+              "fixture": "m0-20-cluster-consumer",
+              "fresh": 39
+            },
+            {
+              "checking": 53,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 53
+              },
+              "elapsed_ms": 91441.713,
+              "fixture": "m0-20-relay-consumer",
+              "fresh": 297
+            },
+            {
+              "checking": 3,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 3
+              },
+              "elapsed_ms": 5391.971,
+              "fixture": "m0-24-caller-consumer",
+              "fresh": 94
+            },
+            {
+              "checking": 0,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 298.014,
+              "fixture": "m0-25-child-process-consumer",
+              "fresh": 17
+            },
+            {
+              "checking": 16,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 16
+              },
+              "elapsed_ms": 24245.599,
+              "fixture": "m0-25-cluster-runtime-consumer",
+              "fresh": 200
+            },
+            {
+              "checking": 13,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 13
+              },
+              "elapsed_ms": 33272.025,
+              "fixture": "m0-25-relay-engine-consumer",
+              "fresh": 220
+            },
+            {
+              "checking": 2,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 2
+              },
+              "elapsed_ms": 1542.315,
+              "fixture": "mesh-transport-core-consumer",
+              "fresh": 23
+            },
+            {
+              "checking": 2,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {
+                "dependency": 2
+              },
+              "elapsed_ms": 1767.665,
+              "fixture": "mesh-transport-http2-consumer",
+              "fresh": 58
+            },
+            {
+              "checking": 0,
+              "command": "run",
+              "compiling": 3,
+              "dirty_reasons": {
+                "dependency": 3
+              },
+              "elapsed_ms": 4045.275,
+              "fixture": "mesh-transport-http2-consumer",
+              "fresh": 57
+            },
+            {
+              "checking": 0,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 1071.49,
+              "fixture": "mesh-transport-http3-consumer",
+              "fresh": 66
+            },
+            {
+              "checking": 0,
+              "command": "check",
+              "compiling": 0,
+              "dirty_reasons": {},
+              "elapsed_ms": 1462.305,
+              "fixture": "m0-25-exit-core-consumer",
+              "fresh": 138
+            }
+          ],
+          "pass_name": "repeat",
+          "totals": {
+            "checking": 151,
+            "compiling": 3,
+            "dirty_reasons": {
+              "dependency": 153,
+              "file": 1
+            },
+            "fresh": 1873,
+            "seconds": 230.653
+          }
+        }
+      ],
+      "compiled_evidence_sha256": "53e43f4a664bc5759bb772b0cbc9ce2ae073697576b15fa12b556417de393b34",
+      "consumer_roots": 57,
+      "consumer_tree_lines": 1005125,
+      "consumers": 14,
+      "graph_evidence_sha256": "316efcb8ee3a9b1ac24c4e681838707a356eb521e2594183b6f8392a2b5369c3",
+      "graph_seconds": [
+        14.288,
+        8.895,
+        10.103,
+        16.297
+      ],
+      "toolchain": "1.100.1"
+    }
+  }
+}

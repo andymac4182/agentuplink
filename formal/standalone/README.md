@@ -32,3 +32,28 @@ packages. A renamed, missing or misplaced suite fails the strict check.
 Each suite specifies its input domain, Lean model and Kani assertions. Live
 server trials, concurrent schedules and performance runs provide separate
 evidence. A successful inventory only checks the suite declarations.
+
+## Checking standalone packages
+
+Run the [package checks](../../scripts/check-standalone-packages.py)
+from the repository root with the pinned Rust toolchain. Use
+`--format-only` for a pass without compilation.
+
+```sh
+python3 -I -B scripts/test_check_standalone_packages.py
+python3 -I -B scripts/check-standalone-packages.py
+```
+
+The Linux CI job reuses the workspace target after Clippy exits. Each
+package keeps its own lockfile. The checker runs rustfmt once per manifest
+and strict `--locked --all-targets --no-deps` Clippy separately for each
+profile. The contract fixture selects Twin and Transport in separate runs.
+The coordination model also runs with Redis enabled. Both allocation
+meters that support peak tracking run with and without that feature.
+
+At `a03646789` an isolated Linux aarch64 run passed all nine formatting
+and 13 Clippy invocations. A formatting change and an unused constant
+in a disposable copy of Redis Twin each failed the expected check. After
+restoring the original source bytes, all 22 commands passed again. The
+[Linux test record](../../docs/evidence/mesh/standalone-linux-266c0ba25.json)
+uses the same package sources and lockfiles.

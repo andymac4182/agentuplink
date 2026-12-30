@@ -1,0 +1,167 @@
+{
+  "adaptations": [
+    {
+      "pin": "50ff1eb9bc9fa41ea6282022769bb3693f592d79",
+      "source_rows": 1500,
+      "transport": {
+        "excluded_related": 611,
+        "excluded_without_check": 378,
+        "mapped_passed": 511
+      },
+      "tsv_sha256": "48d7d3d70db15bc864b954405ad48ec1d57789b06620722de5bd29e25c56cd50",
+      "twin": {
+        "excluded_related": 776,
+        "excluded_without_check": 480,
+        "mapped_passed": 244
+      },
+      "upstream_execution": "not_run"
+    },
+    {
+      "pin": "beae89b8cf8880bb69520421cdba8a68344efda3",
+      "source_rows": 1498,
+      "transport": {
+        "excluded_related": 609,
+        "excluded_without_check": 378,
+        "mapped_passed": 511
+      },
+      "tsv_sha256": "01f493671e98fb983a42d69017b08e5e3f932cc3b5121434fa9b107573d46ff6",
+      "twin": {
+        "excluded_related": 774,
+        "excluded_without_check": 480,
+        "mapped_passed": 244
+      },
+      "upstream_execution": "not_run"
+    }
+  ],
+  "counts": "The stages overlap. Rust passes count successful test executions in each stage. Per-pin adaptations refer to local checks. Exclusions earn no credit.",
+  "external_network": false,
+  "peer_rotations": {
+    "peer_identity_rotation_http2": {
+      "cleanup": true,
+      "failed": 0,
+      "passed": 10
+    },
+    "peer_identity_rotation_http3": {
+      "cleanup": true,
+      "failed": 0,
+      "passed": 10
+    }
+  },
+  "platform": "linux-aarch64",
+  "redis": "8.10.3",
+  "revision": "266c0ba25127bf35f93698025ae9c607af1a2ccc",
+  "rust": "1.100.1",
+  "stages": {
+    "audit-50ff1eb9bc9fa41ea6282022769bb3693f592d79": {
+      "finished": "2026-12-31T03:17:38+10:00",
+      "rust_passes": 687
+    },
+    "audit-beae89b8cf8880bb69520421cdba8a68344efda3": {
+      "finished": "2026-12-31T03:16:39+10:00",
+      "rust_passes": 687
+    },
+    "cache-cpu-unsupported": {
+      "finished": "2026-12-31T03:24:03+10:00",
+      "rust_passes": 1
+    },
+    "cache-meter": {
+      "finished": "2026-12-31T03:23:52+10:00",
+      "rust_passes": 3
+    },
+    "cache-peak": {
+      "finished": "2026-12-31T03:23:59+10:00",
+      "rust_passes": 3
+    },
+    "check-cache-meter": {
+      "finished": "2026-12-31T03:25:38+10:00"
+    },
+    "check-cache-peak": {
+      "finished": "2026-12-31T03:25:39+10:00"
+    },
+    "check-contract": {
+      "finished": "2026-12-31T03:24:39+10:00"
+    },
+    "check-contract-race": {
+      "finished": "2026-12-31T03:25:12+10:00"
+    },
+    "check-coordination": {
+      "finished": "2026-12-31T03:25:45+10:00"
+    },
+    "check-loom": {
+      "finished": "2026-12-31T03:25:18+10:00"
+    },
+    "check-peer-rotation": {
+      "finished": "2026-12-31T03:26:05+10:00"
+    },
+    "check-redis-twin": {
+      "finished": "2026-12-31T03:24:28+10:00"
+    },
+    "check-transport-meter": {
+      "finished": "2026-12-31T03:25:29+10:00"
+    },
+    "check-twin-meter": {
+      "finished": "2026-12-31T03:25:33+10:00"
+    },
+    "check-twin-peak": {
+      "finished": "2026-12-31T03:25:41+10:00"
+    },
+    "compare-shared-cpu": {
+      "finished": "2026-12-31T03:24:20+10:00",
+      "python_passes": 5
+    },
+    "contract-race": {
+      "finished": "2026-12-31T03:20:00+10:00",
+      "rust_passes": 45
+    },
+    "controls": {
+      "finished": "2026-12-31T03:13:17+10:00",
+      "python_passes": 42
+    },
+    "coordination": {
+      "finished": "2026-12-31T03:17:44+10:00",
+      "rust_passes": 3
+    },
+    "coordination-redis": {
+      "finished": "2026-12-31T03:17:50+10:00",
+      "rust_passes": 4
+    },
+    "live": {
+      "finished": "2026-12-31T03:15:19+10:00",
+      "rust_passes": 36
+    },
+    "loom": {
+      "finished": "2026-12-31T03:18:43+10:00",
+      "rust_passes": 5
+    },
+    "offline": {
+      "finished": "2026-12-31T03:15:15+10:00",
+      "rust_passes": 618
+    },
+    "peer-rotations": {
+      "finished": "2026-12-31T03:18:16+10:00"
+    },
+    "repeat-live": {
+      "finished": "2026-12-31T03:15:25+10:00",
+      "rust_passes": 42
+    },
+    "transport-meter": {
+      "finished": "2026-12-31T03:23:08+10:00",
+      "rust_passes": 38
+    },
+    "twin-doc-listing": {
+      "finished": "2026-12-31T03:13:28+10:00"
+    },
+    "twin-doc-tests": {
+      "finished": "2026-12-31T03:13:30+10:00",
+      "rust_passes": 2
+    },
+    "twin-meter": {
+      "finished": "2026-12-31T03:23:35+10:00",
+      "rust_passes": 10
+    },
+    "twin-peak": {
+      "finished": "2026-12-31T03:24:20+10:00",
+      "rust_passes": 10
+    }
+  }
+}

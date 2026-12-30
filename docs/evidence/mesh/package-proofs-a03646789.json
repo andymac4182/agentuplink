@@ -1,0 +1,338 @@
+{
+  "catalog": {
+    "crate": "tunnel-catalog",
+    "kani_harnesses": 15,
+    "kani_mutations_detected": 20,
+    "lean_mutations_detected": 11,
+    "lean_theorems": 23,
+    "reached_covers": 43,
+    "report_fixtures": 60,
+    "revision": "39c5319da2480f8a4d7227eef029becfc516e184",
+    "rust_comparisons": 16,
+    "unchanged_paths": [
+      "crates/tunnel-catalog",
+      "formal/redis/catalog"
+    ]
+  },
+  "completed_at": "2026-12-31T03:36:34+10:00",
+  "description": "Checked properties and bounded harnesses declared by each suite. Catalog uses its dedicated runner on unchanged sources.",
+  "kani": "0.69.0",
+  "lean": "4.22.0",
+  "platform": "macos-aarch64",
+  "revision": "a03646789db4c946493885b3738c080fd32549b8",
+  "standalone_suites": {
+    "mesh-cache-budgets": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 5
+    },
+    "mesh-coordination-model-tests": {
+      "kani_harnesses": 2,
+      "lean_theorems": 5,
+      "reached_covers": 6
+    },
+    "mesh-peer-identity-rotation-qualification": {
+      "kani_harnesses": 1,
+      "lean_theorems": 4,
+      "reached_covers": 4
+    },
+    "redis-budgets": {
+      "kani_harnesses": 2,
+      "lean_theorems": 6,
+      "reached_covers": 7
+    },
+    "redis-contract-probe": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 8
+    },
+    "redis-contract-race": {
+      "kani_harnesses": 3,
+      "lean_theorems": 5,
+      "reached_covers": 8
+    },
+    "redis-transport-loom": {
+      "kani_harnesses": 4,
+      "lean_theorems": 10,
+      "reached_covers": 10
+    },
+    "redis-transport-measure": {
+      "kani_harnesses": 1,
+      "lean_theorems": 2,
+      "reached_covers": 4
+    },
+    "redis-twin": {
+      "kani_harnesses": 1,
+      "lean_theorems": 6,
+      "reached_covers": 9
+    }
+  },
+  "timeout_multiplier": 10,
+  "workspace_suites": {
+    "client-napi": {
+      "kani_harnesses": 1,
+      "lean_theorems": 5,
+      "reached_covers": 4
+    },
+    "mesh-cache": {
+      "kani_harnesses": 2,
+      "lean_theorems": 5,
+      "reached_covers": 5
+    },
+    "mesh-cache-distributed": {
+      "kani_harnesses": 4,
+      "lean_theorems": 7,
+      "reached_covers": 14
+    },
+    "mesh-coordination": {
+      "kani_harnesses": 2,
+      "lean_theorems": 4,
+      "reached_covers": 10
+    },
+    "mesh-http": {
+      "kani_harnesses": 2,
+      "lean_theorems": 5,
+      "reached_covers": 8
+    },
+    "mesh-redis": {
+      "kani_harnesses": 2,
+      "lean_theorems": 2,
+      "reached_covers": 4
+    },
+    "mesh-test-support": {
+      "kani_harnesses": 3,
+      "lean_theorems": 4,
+      "reached_covers": 5
+    },
+    "mesh-transport": {
+      "kani_harnesses": 12,
+      "lean_theorems": 27,
+      "reached_covers": 36
+    },
+    "ninep-wire": {
+      "kani_harnesses": 2,
+      "lean_theorems": 2,
+      "reached_covers": 2
+    },
+    "redis-transport": {
+      "kani_harnesses": 40,
+      "lean_theorems": 59,
+      "reached_covers": 148
+    },
+    "relay-napi": {
+      "kani_harnesses": 3,
+      "lean_theorems": 4,
+      "reached_covers": 12
+    },
+    "t3-connect": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 4
+    },
+    "tunnel-acp": {
+      "kani_harnesses": 3,
+      "lean_theorems": 13,
+      "reached_covers": 13
+    },
+    "tunnel-acp-export": {
+      "kani_harnesses": 1,
+      "lean_theorems": 5,
+      "reached_covers": 4
+    },
+    "tunnel-acp-fixture": {
+      "kani_harnesses": 4,
+      "lean_theorems": 8,
+      "reached_covers": 14
+    },
+    "tunnel-authority": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 4
+    },
+    "tunnel-authority-core": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 4
+    },
+    "tunnel-caller": {
+      "kani_harnesses": 1,
+      "lean_theorems": 5,
+      "reached_covers": 4
+    },
+    "tunnel-child-process": {
+      "kani_harnesses": 1,
+      "lean_theorems": 4,
+      "reached_covers": 5
+    },
+    "tunnel-cluster": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 4
+    },
+    "tunnel-cluster-runtime": {
+      "kani_harnesses": 2,
+      "lean_theorems": 3,
+      "reached_covers": 6
+    },
+    "tunnel-connect": {
+      "kani_harnesses": 1,
+      "lean_theorems": 4,
+      "reached_covers": 5
+    },
+    "tunnel-connector": {
+      "kani_harnesses": 1,
+      "lean_theorems": 2,
+      "reached_covers": 5
+    },
+    "tunnel-core": {
+      "kani_harnesses": 1,
+      "lean_theorems": 2,
+      "reached_covers": 4
+    },
+    "tunnel-cua": {
+      "kani_harnesses": 4,
+      "lean_theorems": 5,
+      "reached_covers": 13
+    },
+    "tunnel-cua-device": {
+      "kani_harnesses": 2,
+      "lean_theorems": 3,
+      "reached_covers": 7
+    },
+    "tunnel-cua-export": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 4
+    },
+    "tunnel-cua-fixture": {
+      "kani_harnesses": 3,
+      "lean_theorems": 14,
+      "reached_covers": 21
+    },
+    "tunnel-deadman": {
+      "kani_harnesses": 2,
+      "lean_theorems": 8,
+      "reached_covers": 10
+    },
+    "tunnel-device-key": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 5
+    },
+    "tunnel-exit-core": {
+      "kani_harnesses": 3,
+      "lean_theorems": 5,
+      "reached_covers": 11
+    },
+    "tunnel-exit-node": {
+      "kani_harnesses": 4,
+      "lean_theorems": 8,
+      "reached_covers": 17
+    },
+    "tunnel-fs-core": {
+      "kani_harnesses": 4,
+      "lean_theorems": 6,
+      "reached_covers": 12
+    },
+    "tunnel-fs-host": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 4
+    },
+    "tunnel-fs-ninep": {
+      "kani_harnesses": 2,
+      "lean_theorems": 4,
+      "reached_covers": 9
+    },
+    "tunnel-fs-provider": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 4
+    },
+    "tunnel-http-bridge": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 4
+    },
+    "tunnel-http-forward": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 7
+    },
+    "tunnel-identity": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 5
+    },
+    "tunnel-masque": {
+      "kani_harnesses": 1,
+      "lean_theorems": 2,
+      "reached_covers": 2
+    },
+    "tunnel-mcp": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 7
+    },
+    "tunnel-mcp-export": {
+      "kani_harnesses": 1,
+      "lean_theorems": 4,
+      "reached_covers": 10
+    },
+    "tunnel-mcp-fixture": {
+      "kani_harnesses": 5,
+      "lean_theorems": 13,
+      "reached_covers": 23
+    },
+    "tunnel-protocol": {
+      "kani_harnesses": 5,
+      "lean_theorems": 3,
+      "reached_covers": 5
+    },
+    "tunnel-public": {
+      "kani_harnesses": 2,
+      "lean_theorems": 3,
+      "reached_covers": 5
+    },
+    "tunnel-relay": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 4
+    },
+    "tunnel-relay-engine": {
+      "kani_harnesses": 2,
+      "lean_theorems": 3,
+      "reached_covers": 7
+    },
+    "tunnel-rush": {
+      "kani_harnesses": 1,
+      "lean_theorems": 2,
+      "reached_covers": 5
+    },
+    "tunnel-sealed": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 4
+    },
+    "tunnel-sealed-app": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 3
+    },
+    "tunnel-tcp-start": {
+      "kani_harnesses": 2,
+      "lean_theorems": 3,
+      "reached_covers": 6
+    },
+    "tunnel-test-harness": {
+      "kani_harnesses": 1,
+      "lean_theorems": 3,
+      "reached_covers": 4
+    },
+    "tunnel-transport": {
+      "kani_harnesses": 4,
+      "lean_theorems": 11,
+      "reached_covers": 19
+    }
+  }
+}

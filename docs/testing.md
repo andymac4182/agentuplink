@@ -341,8 +341,9 @@ They do not select a catalog client or verify relay recovery.
 runs also require independent review and explicit clearance.** The
 [fixture](#disposable-redis-startup), driver through `72d9d269` and client
 tests through `7279fcc9` are joined at `14840ac1` with main `4eaec5c4`.
-The [Transport-only results](#maintained-transport-trial-result) below
-cover both pinned source audits. The combined trial also checks the
+The [combined results](#combined-transport-and-twin-result) and earlier
+[Transport-only results](#maintained-transport-trial-result) cover both
+pinned source audits. The combined trial also checks the
 experimental [Redis Twin](../crates/redis-twin/README.md) package through
 its own manifest and lockfile. It stays outside the application workspace.
 
@@ -732,6 +733,27 @@ and [conversion path](https://github.com/valkey-io/valkey/blob/9.2.2/src/replica
 The other four servers used a fixed length with diskless sync disabled.
 The fixture checks the signature, saved key, snapshot boundary, online
 acknowledgement where required, subsequent changes and partial resumption.
+
+#### Combined Transport and Twin result
+
+The [qualification record](evidence/mesh/standalone-linux-266c0ba25.json)
+covers the independently locked packages at `266c0ba25`. On Linux aarch64,
+Rust 1.100.1 and Redis 8.10.3 ran with no external network. Both listed
+Twin doctests ran once each. The supervised runner counted 618 passing
+Rust tests offline, 36 live and 42 in three repetitions of the fault
+selection. Each of the [two source audits](../tests/redis-transport-contract/upstream/README.md#two-client-verification-at-266c0ba25)
+counted 687 passing Rust test executions and no ignored results.
+The selections overlap and include fixture controls. Some commands run in several
+checks. Upstream binaries were outside the trial.
+
+The same run passed the coordination model with and without its Redis
+feature (four and three tests), five Loom tests and 45 race tests. The
+standalone release-mode measurement packages passed 38 Transport, ten
+Twin and three cache tests. Peak allocation mode passed ten Twin and
+three cache tests. A separate CPU test checked reporting on a platform
+without the macOS instruction counter. Both HTTP/2 and HTTP/3 peer
+identity rotations reported ten successes, zero failures and confirmed
+teardown and scratch removal.
 
 #### Maintained Transport trial result
 

@@ -60,6 +60,30 @@ other obligations and retain integration tests for scheduling, network I/O,
 persistence, and external APIs. [The task tracker](../../docs/tasks.md#crate-factoring)
 records the rollout.
 
+## Workspace and standalone verification at `a03646789`
+
+All 63 first-party packages have a Lean suite and Kani harnesses.
+The [local arm64 results](../../docs/evidence/mesh/package-proofs-a03646789.json)
+list the counts per package. Rust feature graphs remain independent.
+The inventory and the [standalone lint check](../standalone/README.md#checking-standalone-packages)
+use the same [manifest discovery](../../scripts/rust_packages.py).
+
+| Scope | Packages | Named Lean theorems | Kani harnesses | Reached cover sites |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary workspace suites | 53 | 315 | 151 | 561 |
+| Separate Redis catalog suite | 1 | 23 | 15 | 43 |
+| Standalone suites | 9 | 44 | 16 | 61 |
+| Total | 63 | 382 | 182 | 665 |
+
+On macOS, Lean 4.22.0 and Kani 0.69.0 verified the 62 ordinary and
+standalone suites with `--require-all --timeout-multiplier 10`.
+The [catalog runner](../redis/catalog/README.md) ran separately at
+`39c5319da`. The catalog sources and suite match `a03646789`. It passed
+16 Rust comparisons and 60 report fixtures. The controls detected all
+11 Lean and 20 Kani mutations. These results cover each suite's stated
+properties and input bounds. The [Linux fixtures](../../docs/testing.md#combined-transport-and-twin-result)
+exercise scheduling, server behavior and cleanup separately.
+
 ## Hosted verification at `1e9f42472`
 
 [Linux CI](https://github.com/andymac4182/agentuplink/actions/runs/52754250743/job/163283380983)

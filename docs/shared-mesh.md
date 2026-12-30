@@ -408,6 +408,47 @@ The raw file includes the first run after that change and the run after
 restoring the fixture. Host load varied, so use the rebuilt units to
 identify the effect of the change.
 
+### Batching consumer dependency checks
+
+The [boundary checker](../scripts/check-crate-boundaries.py) asks Cargo
+for all normal dependency roots of **one consumer at a time**. Each
+consumer still has an independent manifest, feature selection and lockfile.
+Repeated `-p` arguments select the roots. `--no-dedupe` preserves each
+subtree even when several roots use the same dependency. The checker
+rejects missing or duplicate roots. The authority check stays separate.
+
+The [paired measurements](evidence/mesh/consumer-tree-batch-0953d77f8.json)
+ran the original and batched scripts against the same sources at
+`39c5319da` on a shared arm64 Mac, offline. Each compiler ran the original,
+batched, batched and original scripts in that order. All four runs on
+each compiler wrote byte-identical dependency evidence for 14 profiles.
+Each time below is the mean of two observations, including metadata.
+
+| Rust | Consumer roots | Rendered lines | Original (s) | Batched (s) |
+| --- | ---: | ---: | ---: | ---: |
+| 1.100.1 | 57 | 1,005,125 | 15.293 | 9.499 |
+| 1.95.0 | 32 | 6,147 | 6.806 | 5.012 |
+
+At `0953d77f8`, both 14-profile sets also passed twice with `--compile`
+and `--report-build-states`. Each repeat produced the same evidence as
+its first compile run. Both compilers used one job, no incremental
+compilation, no debug info and an existing managed target. The following
+times sum the Cargo build commands and exclude the graph check.
+
+| Rust | Run | Cargo seconds | Fresh | Checking | Compiling |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1.100.1 | First | 621.516 | 1,290 | 571 | 166 |
+| 1.100.1 | Repeat | 230.653 | 1,873 | 151 | 3 |
+| 1.95.0 | First | 227.477 | 401 | 125 | 80 |
+| 1.95.0 | Repeat | 13.558 | 585 | 21 | 0 |
+
+On the 1.100.1 repeat Cargo reported one file change in `serde_core`
+and 153 dependency invalidations. The 1.95.0 repeat reported 21 dependency
+invalidations. The logs do not identify the writer of the changed file.
+Concurrent work on this host and the existing cache limit the timing
+comparison to the paired graph runs. The compile runs measure local
+reuse and leave hosted cache restoration to a separate check.
+
 ## Reusing workspace binaries in acceptance
 
 M1 and M2 execute the harness artifact reported by the locked workspace
