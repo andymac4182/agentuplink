@@ -79,6 +79,9 @@ rm -rf /opt/cua-server
 /opt/cua-server/bin/pip install -q --no-cache-dir --require-hashes --no-deps --only-binary :all: \
   -r "${SRC}/requirements-macos-arm64.lock"
 /opt/cua-server/bin/pip check
+# pip check cannot detect constructor arguments used by the pinned server.
+# Exercise the call without importing a desktop backend or opening a listener.
+/opt/cua-server/bin/python -I -c 'from fastapi import FastAPI; FastAPI(websocket_max_size=1)'
 
 # --- The unprivileged session user. Standard account, random password known
 # only to /etc/kcpassword (autologin needs one); never printed or stored

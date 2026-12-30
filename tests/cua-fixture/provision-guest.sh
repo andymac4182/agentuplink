@@ -100,6 +100,9 @@ python3 -m venv /opt/cua-server
   --only-binary :all: --no-binary evdev \
   -r "${SRC}/requirements-linux-aarch64.lock"
 /opt/cua-server/bin/pip check
+# pip check cannot detect constructor arguments used by the pinned server.
+# Exercise the call without importing a desktop backend or opening a listener.
+/opt/cua-server/bin/python -I -c 'from fastapi import FastAPI; FastAPI(websocket_max_size=1)'
 
 # Launcher used by the host script. Loopback only; telemetry off.
 install -m 0755 /dev/stdin /usr/local/bin/cua-server-start <<'EOF'

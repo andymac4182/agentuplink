@@ -1,3 +1,6 @@
 # The M5-01 pin (crates/tunnel-http-forward/src/cua_pin.rs) plus the extras
 # the Linux native, vnc and cua-driver backends need.
 cua-computer-server[driver,vnc]==0.3.46
+# cua-computer-server 0.3.46 passes websocket_max_size to FastAPI().
+# FastAPI 0.145 dropped the constructor's extra keyword arguments.
+fastapi<0.145
