@@ -359,52 +359,6 @@ pub(crate) async fn run_connected_flow(
     }
 }
 
-/// Start a real exit with a catalog-revoked device credential and require
-/// that it never reaches a ready session through the supplied proxy.
-pub(crate) async fn run_revoked_exit_attempt(
-    harness: &crate::RunningHarness,
-    device_id: Uuid,
-    service_id: Uuid,
-    canary: &str,
-    proxy_addr: SocketAddr,
-    rotation: RotationConfig,
-) -> Result<()> {
-    let profile =
-        write_client_profile(harness, device_id, service_id, canary, proxy_addr, rotation)?;
-    let cancellation = CancellationToken::new();
-    let mut handle = timeout(
-        STARTUP_TIMEOUT,
-        tunnel_exit_node::connect(ConnectOptions {
-            config: profile.config,
-            cancellation: cancellation.clone(),
-            gateway_credential_provider: None,
-        }),
-    )
-    .await
-    .map_err(|_| HarnessError::Timeout("revoked protected-proxy connect timed out".to_owned()))?
-    .map_err(|error| {
-        HarnessError::Process(format!(
-            "revoked protected-proxy client setup failed: {error}"
-        ))
-    })?;
-    let ready = timeout(Duration::from_secs(8), handle.wait_ready()).await;
-    let status = handle.status_snapshot();
-    let cleanup = timeout(STARTUP_TIMEOUT, handle.stop())
-        .await
-        .map_err(|_| {
-            HarnessError::Timeout("revoked protected-proxy client shutdown timed out".to_owned())
-        })?
-        .map_err(|error| {
-            HarnessError::Process(format!("revoked protected-proxy client shutdown: {error}"))
-        });
-    if matches!(ready, Ok(Ok(_))) || status.active_generation.is_some() {
-        return Err(HarnessError::Process(
-            "revoked protected-proxy credential reached a ready device session".to_owned(),
-        ));
-    }
-    cleanup
-}
-
 async fn run_header_negative(
     harness: &crate::RunningHarness,
     origin: TestOrigin<'_>,

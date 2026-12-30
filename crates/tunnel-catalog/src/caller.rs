@@ -1096,10 +1096,10 @@ mod tests {
         }
     }
 
-    fn credentials(
-        authorization: Option<&str>,
-        user_context: Option<&str>,
-    ) -> CallerCredentials<'_> {
+    fn credentials<'a>(
+        authorization: Option<&'a str>,
+        user_context: Option<&'a str>,
+    ) -> CallerCredentials<'a> {
         CallerCredentials {
             authorization,
             user_context,
@@ -1221,7 +1221,7 @@ mod tests {
 
     #[tokio::test]
     async fn oidc_adapter_uses_the_same_route_and_catalog_binding_contract() {
-        let (verifier, issue) = crate::service_verifier();
+        let (verifier, issue) = crate::oidc::service_verifier();
         let auth = CallerAuth::oidc(Arc::new(verifier)).expect("valid OIDC policy");
         let token = issue("devices:read echo:invoke");
         let caller = auth

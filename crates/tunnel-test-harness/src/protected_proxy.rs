@@ -238,13 +238,18 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         ViewerCertificateFormat::CloudFront,
     )
     .await?;
-    run_nonready_exit_attempt(
+    let unregistered = cloudfront::write_client_profile_with_certificate(
         harness,
-        (device.id, service_id),
+        device.id,
+        service_id,
         &canary,
         mismatch_edge.local_addr(),
         rotation.clone(),
         &mismatched,
+    )?;
+    expect_exit_refusal(
+        unregistered,
+        ExpectedRefusal::Identity,
         "unregistered matching-device certificate",
     )
     .await?;
@@ -315,39 +320,32 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         rotation.clone(),
     )?;
     profile.config.connection.device_auth = DeviceAuth::MtlsAndKeyProof;
-    let mut exit = timeout(
-        STARTUP_TIMEOUT,
-        tunnel_exit_node::connect(ConnectOptions::new(profile.config)),
+    let refusal = expect_exit_refusal(
+        profile,
+        ExpectedRefusal::KeyProof,
+        "mismatched viewer and signing key",
     )
-    .await
-    .map_err(|_| HarnessError::Timeout("dual proof startup timed out".into()))?
-    .map_err(|_| HarnessError::Process("dual proof client setup failed".into()))?;
-    let refusal = timeout(STARTUP_TIMEOUT, exit.wait_ready()).await;
-    let _ = timeout(CLEANUP_TIMEOUT, exit.stop()).await;
+    .await;
     changed_leaf.shutdown().await?;
     dual_gateway.shutdown().await?;
     cloudfront::shutdown_relay(dual, "protected proxy dual proof shutdown").await?;
-    if !matches!(
-        refusal,
-        Ok(Err(tunnel_exit_node::ClientError::Credential(
-            tunnel_exit_node::credentials::CredentialError::RelayRefusedKeyProof,
-        )))
-    ) {
-        return Err(HarnessError::Process(
-            "expected an explicit proof mismatch refusal".into(),
-        ));
-    }
+    refusal?;
 
     // Revocation is read from the authoritative Redis catalog, after a
     // previously valid viewer assertion and WebSocket upgrade.
     revoke_device_credential(harness, device.id, &device.certificate).await?;
-    cloudfront::run_revoked_exit_attempt(
+    let revoked = cloudfront::write_client_profile(
         harness,
         device.id,
         service_id,
         &canary,
         edge.local_addr(),
         rotation,
+    )?;
+    expect_exit_refusal(
+        revoked,
+        ExpectedRefusal::Identity,
+        "revoked viewer credential",
     )
     .await?;
 
@@ -675,47 +673,46 @@ async fn run_reconnect_flow(
     }
 }
 
-async fn run_nonready_exit_attempt(
-    harness: &crate::RunningHarness,
-    (device_id, service_id): (Uuid, Uuid),
-    canary: &str,
-    proxy_addr: SocketAddr,
-    rotation: RotationConfig,
-    certificate: &crate::CertificateMaterial,
+enum ExpectedRefusal {
+    Identity,
+    KeyProof,
+}
+
+// connect returns a handle only after the control and data pair is ready.
+// A timeout, local profile error or unrelated transport failure cannot prove
+// that the relay checked the expected identity.
+async fn expect_exit_refusal(
+    profile: cloudfront::ClientProfile,
+    expected: ExpectedRefusal,
     label: &str,
 ) -> Result<()> {
-    let profile = cloudfront::write_client_profile_with_certificate(
-        harness,
-        device_id,
-        service_id,
-        canary,
-        proxy_addr,
-        rotation,
-        certificate,
-    )?;
-    let mut handle = timeout(
+    use tunnel_exit_node::{ClientError, credentials::CredentialError};
+
+    let result = timeout(
         STARTUP_TIMEOUT,
         tunnel_exit_node::connect(ConnectOptions::new(profile.config)),
     )
     .await
-    .map_err(|_| HarnessError::Timeout(format!("{label} protected-proxy connect timed out")))?
-    .map_err(|error| {
-        HarnessError::Process(format!("{label} protected-proxy setup failed: {error}"))
-    })?;
-    let ready = timeout(Duration::from_secs(8), handle.wait_ready()).await;
-    let status = handle.status_snapshot();
-    let cleanup = timeout(STARTUP_TIMEOUT, handle.stop())
-        .await
-        .map_err(|_| HarnessError::Timeout(format!("{label} protected-proxy shutdown timed out")))?
-        .map_err(|error| {
-            HarnessError::Process(format!("{label} protected-proxy shutdown: {error}"))
-        });
-    if matches!(ready, Ok(Ok(_))) || status.active_generation.is_some() {
-        return Err(HarnessError::Process(format!(
-            "{label} unexpectedly reached a ready protected-proxy session"
-        )));
+    .map_err(|_| HarnessError::Timeout(format!("{label} refusal timed out")))?;
+    match (expected, result) {
+        (
+            ExpectedRefusal::Identity,
+            Err(ClientError::Credential(CredentialError::RelayRefusedIdentity)),
+        )
+        | (
+            ExpectedRefusal::KeyProof,
+            Err(ClientError::Credential(CredentialError::RelayRefusedKeyProof)),
+        ) => Ok(()),
+        (_, Err(error)) => Err(HarnessError::Process(format!(
+            "{label} unexpected failure: {error}"
+        ))),
+        (_, Ok(handle)) => {
+            let _ = timeout(CLEANUP_TIMEOUT, handle.stop()).await;
+            Err(HarnessError::Process(format!(
+                "{label} unexpectedly reached a ready session"
+            )))
+        }
     }
-    cleanup
 }
 
 async fn revoke_device_credential(

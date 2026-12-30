@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T13:21:26+10:00
+Last updated: 2026-12-30T13:25:12+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6745,3 +6745,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T13:12:22+10:00 | IDP-405, IDP-406 | four stock process paths passed | On macOS at `8d0a1e3db`, `TEST_REDIS_URL=redis://127.0.0.1:PORT/15 sh scripts/verify-caller-auth.sh` passed with a disposable loopback Redis, including 11 verifier tests, 9 stock policy tests and the 4 service/delegation/staff, mixed OIDC, trusted proxy and single origin processes. The native Linux ARM64 locked relay build and proxy preflight passed at the same pin. Wider reruns remain open. |
 | 2026-12-30T13:21:26+10:00 | IDP-407-INT | new scope | Expose the deployment broker callback to the automatic reconnect supervisor. Exercise a dropped TLS gateway, fresh control and data credentials and a new authenticated session. The single-session callback alone does not cover this path. |
 | 2026-12-30T13:21:26+10:00 | IDP-404-INT | integration correction | Workspace Clippy found a stale authorization variable in HTTP admission after removing a raw proof copy. Remove the obsolete drop and recheck all targets. |
+| 2026-12-30T13:25:12+10:00 | IDP-404-INT | test compilation | The caller fixture required an explicit shared input lifetime and the OIDC test verifier's module path. Corrected both after the first all-target Clippy pass. Rerun pending. |
+| 2026-12-30T13:25:12+10:00 | IDP-408 | tighten rejection evidence | The exit returns a handle only after both sockets are ready. Require an explicit identity refusal at connect for unregistered and revoked viewers, or a key proof refusal for a mismatched signing key. Timeouts and unrelated transport errors cannot satisfy these cases. |
