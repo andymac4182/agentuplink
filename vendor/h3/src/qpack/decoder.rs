@@ -251,21 +251,13 @@ pub fn decode_stateless<T: Buf>(buf: &mut T, max_size: u64) -> Result<Decoded, D
         if mem_size > max_size {
             return Err(DecoderError::HeaderTooLong(mem_size));
         }
-        if fields.is_empty() {
-            // A single field (often just :status) needs exactly one slot.
-            if !buf.has_remaining() {
-                return Ok(Decoded {
-                    fields: vec![field],
-                    mem_size,
-                    dyn_ref: false,
-                });
-            }
-            // Make room for the usual request pseudo-fields plus a few
-            // regular headers. Each remaining field needs at least one
-            // encoded byte. Never reserve directly from an input length.
-            if field.name.as_ref() == b":method" {
-                fields.reserve_exact(1 + buf.remaining().min(7));
-            }
+        // A single field (often just :status) needs exactly one slot.
+        if fields.is_empty() && !buf.has_remaining() {
+            return Ok(Decoded {
+                fields: vec![field],
+                mem_size,
+                dyn_ref: false,
+            });
         }
         fields.push(field);
     }
