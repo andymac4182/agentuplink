@@ -899,7 +899,7 @@ impl RecoveryObservation {
         Self {
             schema_version: RECOVERY_FENCE_SCHEMA_VERSION,
             deployment_id: config.deployment_id.clone(),
-            redis_namespace: config.redis_namespace.clone(),
+            redis_namespace: config.recovery_scope(),
             deployment_incarnation: config.deployment_incarnation.clone(),
             redis_run_id: observation.redis_run_id().to_owned(),
             catalog_digest: observation.catalog_digest().to_owned(),
@@ -1061,14 +1061,27 @@ impl RecoveryWorkflowConfig {
             cluster
                 .validate()
                 .map_err(|_| RecoveryWorkflowError::InvalidInput("Redis Cluster profile"))?;
+            tunnel_catalog::validate_redis_namespace(&self.redis_namespace)
+                .map_err(|_| RecoveryWorkflowError::InvalidInput("Redis Cluster namespace"))?;
+            validate_workflow_identifier(&self.recovery_scope())?;
             crate::redis_connection::validate_redis_cluster_endpoint(&self.redis_url, cluster)
                 .map_err(|_| RecoveryWorkflowError::InvalidInput("Redis Cluster endpoint"))?;
         }
         Ok(())
     }
 
+    /// Match the selected catalog's signed approval scope, including the
+    /// partition when enabled. Connections still use the base namespace.
+    #[must_use]
+    pub fn recovery_scope(&self) -> String {
+        self.redis_cluster.as_ref().map_or_else(
+            || self.redis_namespace.clone(),
+            |cluster| cluster.recovery_scope(&self.redis_namespace),
+        )
+    }
+
     fn identity(&self) -> Result<RecoveryFenceIdentity, RecoveryWorkflowError> {
-        RecoveryFenceIdentity::new(&self.deployment_id, &self.redis_namespace)
+        RecoveryFenceIdentity::new(&self.deployment_id, self.recovery_scope())
             .map_err(RecoveryWorkflowError::Fence)
     }
 }
@@ -1381,7 +1394,7 @@ pub async fn recover_with_profile(
 
     let policy = RecoveryPolicy::new(
         &config.deployment_id,
-        &config.redis_namespace,
+        catalog.recovery_scope(),
         observation.redis_run_id(),
         &config.deployment_incarnation,
     )
@@ -1960,6 +1973,15 @@ mod tests {
         .expect("base recovery config")
         .with_redis_cluster(Some(cluster.clone()))
         .expect("cluster recovery config");
+        assert_eq!(config.redis_namespace, "catalog");
+        assert_eq!(config.recovery_scope(), "catalog:east");
+        assert_eq!(config.identity().unwrap().redis_namespace, "catalog:east");
+        let mut sibling = config.clone();
+        sibling.redis_cluster.as_mut().unwrap().partition = "west".into();
+        assert_ne!(config.identity().unwrap(), sibling.identity().unwrap());
+        let mut standalone = config.clone();
+        standalone.redis_cluster = None;
+        assert_eq!(standalone.recovery_scope(), "catalog");
         assert_eq!(
             config
                 .redis_cluster

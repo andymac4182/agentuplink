@@ -76,6 +76,39 @@ impl RedisClusterConfig {
         hash_slot(format!("{namespace}:{}", self.partition).as_bytes())
     }
 
+    /// Check one operator-supplied TLS configuration endpoint. No DNS,
+    /// credentials file or Redis connections are needed for this preflight.
+    pub fn validate_endpoint(&self, url: &str) -> Result<(), CatalogError> {
+        self.validate()?;
+        let invalid = || CatalogError::InvalidInput("Redis Cluster TLS endpoint");
+        let rest = url.strip_prefix("rediss://").ok_or_else(invalid)?;
+        let authority = rest
+            .split_once('/')
+            .map_or(rest, |(authority, _)| authority);
+        if url.len() > 2048
+            || url
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            || rest.contains(['#', '?', '\\'])
+            || authority.matches('@').count() > 1
+            || !matches!(&rest[authority.len()..], "" | "/" | "/0")
+        {
+            return Err(invalid());
+        }
+        let info = catalog_connection_info(url).map_err(|_| invalid())?;
+        let (host, port) = tls_host_port(info.addr()).ok_or_else(invalid)?;
+        if port == 0
+            || info.redis_settings().db() != 0
+            || !self.allowed_hosts.iter().any(|allowed| allowed == host)
+            || ((host.ends_with(".cache.amazonaws.com")
+                || host.ends_with(".cache.amazonaws.com.cn"))
+                && (host.contains(".serverless.") || host.contains("-ro.")))
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     pub(super) fn key_prefix(&self, namespace: &str) -> String {
         format!(
             "tunnel-catalog:{namespace}:{{{namespace}:{}}}:",
@@ -83,7 +116,10 @@ impl RedisClusterConfig {
         )
     }
 
-    pub(super) fn recovery_scope(&self, namespace: &str) -> String {
+    /// The namespace used in recovery observations, local version fences
+    /// and signed approvals. The two identifier alphabets exclude colons.
+    #[must_use]
+    pub fn recovery_scope(&self, namespace: &str) -> String {
         format!("{namespace}:{}", self.partition)
     }
 }
@@ -108,35 +144,11 @@ impl ClusterConnector {
         config: RedisClusterConfig,
         namespace: &str,
     ) -> Result<Self, CatalogConnectionError> {
-        config.validate().map_err(|error| {
+        config.validate_endpoint(redis_url).map_err(|error| {
             catalog_connection_error(CatalogConnectionStage::AuthorityProfile, error)
                 .with_failure(CatalogConnectionFailure::Config)
         })?;
-        if !redis_url.starts_with("rediss://") {
-            return Err(cluster_config_error(
-                "Redis Cluster requires a verified rediss:// seed URL",
-            ));
-        }
         let seed_info = catalog_connection_info(redis_url)?;
-        let (seed_host, _) = tls_host_port(seed_info.addr())
-            .ok_or_else(|| cluster_config_error("Redis Cluster requires a verified TLS seed"))?;
-        if seed_info.redis_settings().db() != 0 {
-            return Err(cluster_config_error("Redis Cluster requires database 0"));
-        }
-        if !seed_info
-            .redis_settings()
-            .password()
-            .is_some_and(|password| !password.is_empty())
-        {
-            return Err(cluster_config_error(
-                "Redis Cluster requires AUTH credentials on every connection",
-            ));
-        }
-        if !config.allowed_hosts.iter().any(|host| host == seed_host) {
-            return Err(cluster_config_error(
-                "Redis Cluster seed host is not allowlisted",
-            ));
-        }
         Ok(Self {
             slot: config.slot(namespace),
             seed_client,
@@ -188,7 +200,7 @@ impl ClusterConnector {
         &self,
         owner_response_timeout: Option<Duration>,
     ) -> Result<(MultiplexedConnection, String), CatalogConnectionError> {
-        let mut seed = super::connect::connect_within(
+        let seed = super::connect::connect_within(
             &self.seed_client,
             &self.connection_config,
             REDIS_CONNECT_TIMEOUT,
@@ -257,7 +269,7 @@ impl ClusterConnector {
 
         let role = bounded_query::<redis::Value>(
             &mut owner_connection,
-            redis::cmd("ROLE"),
+            &mut redis::cmd("ROLE"),
             CatalogConnectionStage::PrimaryIdentity,
         )
         .await?;
@@ -271,6 +283,20 @@ impl ClusterConnector {
         )
         .await?;
         if node_id != owner.node_id {
+            return Err(topology_error());
+        }
+        // The seed may not yet know the primary is migrating this slot.
+        // Migration markers are local to the participants. Verify the named
+        // owner and epoch again on the connection we will actually use.
+        let owner_nodes = bounded_query::<String>(
+            &mut owner_connection,
+            redis::cmd("CLUSTER").arg("NODES"),
+            CatalogConnectionStage::PrimaryIdentity,
+        )
+        .await?;
+        if owner_nodes.len() > MAX_CLUSTER_NODES_BYTES
+            || owner_config_epoch(&owner_nodes, &node_id, self.slot) != Ok(config_epoch)
+        {
             return Err(topology_error());
         }
         let cluster_info = bounded_query::<String>(
@@ -585,14 +611,6 @@ fn hash_tag(key: &[u8]) -> Option<&[u8]> {
     (length > 0).then_some(&key[start..start + length])
 }
 
-fn cluster_config_error(message: &'static str) -> CatalogConnectionError {
-    catalog_connection_error(
-        CatalogConnectionStage::AuthorityProfile,
-        CatalogError::InvalidInput(message),
-    )
-    .with_failure(CatalogConnectionFailure::Config)
-}
-
 fn topology_error() -> CatalogConnectionError {
     catalog_connection_error(
         CatalogConnectionStage::PrimaryIdentity,
@@ -672,6 +690,33 @@ mod tests {
             r#"{"partition":"east","allowed_hosts":["redis.example.test"],"slot":7}"#,
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn preflight_matches_runtime_tls_and_database_policy() {
+        let profile = RedisClusterConfig {
+            partition: "east".into(),
+            allowed_hosts: vec!["cluster.example".into(), "127.0.0.1".into()],
+        };
+        for url in [
+            "rediss://cluster.example",
+            "rediss://cluster.example:6379/",
+            "rediss://127.0.0.1:6379/0",
+        ] {
+            profile.validate_endpoint(url).unwrap();
+        }
+        for url in [
+            "redis://cluster.example:6379/0",
+            "rediss://unlisted.example:6379/0",
+            "rediss://cluster.example:0/",
+            "rediss://cluster.example:6379/1",
+            "rediss://cluster.example:6379/0#insecure",
+            "rediss://cluster.example:6379/0?protocol=3",
+            "rediss://cluster.example:6379/../0",
+            "rediss://cluster.example:6379/0\n",
+        ] {
+            assert!(profile.validate_endpoint(url).is_err());
+        }
     }
 
     #[test]

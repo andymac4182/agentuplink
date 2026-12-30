@@ -464,14 +464,19 @@ pub async fn connect_profile(
 ) -> Result<RedisCatalog, RedisConnectionError> {
     match cluster {
         Some(cluster) => {
-            connect_cluster_profile_staged(
+            let catalog = connect_cluster_profile_staged(
                 redis_url,
                 namespace,
                 deployment_incarnation,
                 material,
                 cluster,
             )
-            .await
+            .await?;
+            catalog
+                .verify_authority_staged()
+                .await
+                .map_err(|error| map_catalog_connection_error(&error))?;
+            Ok(catalog)
         }
         None => connect(redis_url, namespace, deployment_incarnation, material).await,
     }
@@ -601,54 +606,11 @@ pub fn validate_redis_cluster_endpoint(
     redis_url: &str,
     cluster: &RedisClusterConfig,
 ) -> Result<(), RedisConnectionError> {
-    let invalid = || {
+    cluster.validate_endpoint(redis_url).map_err(|_| {
         RedisConnectionError::InvalidInput(
             "Redis Cluster requires an allow-listed rediss:// endpoint on database 0",
         )
-    };
-    if validate_verified_rediss_url(redis_url).is_err() {
-        return Err(invalid());
-    }
-    let rest = redis_url.strip_prefix("rediss://").ok_or_else(invalid)?;
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    let suffix = &rest[authority_end..];
-    if !matches!(suffix, "" | "/" | "/0") || authority.matches('@').count() > 1 {
-        return Err(invalid());
-    }
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let host = if let Some(bracketed) = host_port.strip_prefix('[') {
-        let (host, remainder) = bracketed.split_once(']').ok_or_else(invalid)?;
-        if !valid_redis_port_suffix(remainder) {
-            return Err(invalid());
-        }
-        host
-    } else {
-        match host_port.rsplit_once(':') {
-            Some((host, port)) if !host.contains(':') && valid_redis_port(port) => host,
-            Some(_) => return Err(invalid()),
-            None => host_port,
-        }
-    };
-    if host.is_empty()
-        || !cluster
-            .allowed_hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(host))
-    {
-        return Err(invalid());
-    }
-    Ok(())
-}
-
-fn valid_redis_port_suffix(suffix: &str) -> bool {
-    suffix.is_empty() || suffix.strip_prefix(':').is_some_and(valid_redis_port)
-}
-
-fn valid_redis_port(port: &str) -> bool {
-    port.parse::<u16>().is_ok_and(|port| port > 0)
+    })
 }
 
 fn validate_verified_rediss_url(redis_url: &str) -> Result<(), RedisConnectionError> {

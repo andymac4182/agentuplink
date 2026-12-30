@@ -40,6 +40,11 @@ use crate::redis_connection::RedisTlsMaterialPaths;
 #[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RecoveryConfig {
+    /// For a single relay with a Redis Cluster partition, the independent
+    /// deployment identity used by the recovery approver. Peer clusters use
+    /// their existing `cluster.deployment_id` instead.
+    #[serde(default)]
+    pub deployment_id: Option<String>,
     /// Durable approval-version fence used only by `recovery-initialize` and
     /// `recover`.
     pub fence_path: PathBuf,
@@ -88,11 +93,11 @@ impl std::fmt::Debug for RecoveryConfig {
 }
 
 impl RecoveryConfig {
-    fn validate(&self) -> Result<(), ConfigError> {
+    fn validate(&self, cluster: Option<&RedisClusterConfig>) -> Result<(), ConfigError> {
         validate_config_path(&self.fence_path, "recovery.fence_path")?;
         validate_config_path(&self.trusted_keys_path, "recovery.trusted_keys_path")?;
         if let Some(redis_url) = &self.redis_url {
-            validate_redis_endpoint(redis_url)?;
+            validate_redis_endpoint(redis_url, cluster)?;
         }
         if let Some(incarnation) = &self.deployment_incarnation {
             validate_cluster_identifier(incarnation, "recovery.deployment_incarnation")?;
@@ -952,7 +957,8 @@ impl ServeConfig {
         let invalid =
             || RedisConnectionError::InvalidInput("expected one verified rediss:// endpoint");
         let Some(path) = &self.redis_url_path else {
-            validate_redis_endpoint(&self.redis_url).map_err(|_| invalid())?;
+            validate_redis_endpoint(&self.redis_url, self.redis_cluster.as_ref())
+                .map_err(|_| invalid())?;
             return Ok(zeroize::Zeroizing::new(self.redis_url.clone()));
         };
         if !self.redis_url.is_empty() {
@@ -965,7 +971,7 @@ impl ServeConfig {
             .strip_suffix("\r\n")
             .or_else(|| text.strip_suffix('\n'))
             .unwrap_or(text);
-        validate_redis_endpoint(url).map_err(|_| invalid())?;
+        validate_redis_endpoint(url, self.redis_cluster.as_ref()).map_err(|_| invalid())?;
         Ok(zeroize::Zeroizing::new(url.to_owned()))
     }
 
@@ -1140,7 +1146,7 @@ impl ServeConfig {
                     "Redis TLS material requires a rediss:// URL",
                 ));
             }
-            validate_redis_endpoint(&self.redis_url)?;
+            validate_redis_endpoint(&self.redis_url, self.redis_cluster.as_ref())?;
         }
         if self.redis_namespace.len() > 128 {
             return Err(ConfigError::Invalid(
@@ -1174,15 +1180,10 @@ impl ServeConfig {
                     "[redis_cluster] cannot be combined with [public]; the public address store does not use the catalog partition",
                 ));
             }
-            if self.redis_url_path.is_none() {
-                validate_redis_cluster_endpoint(&self.redis_url, redis_cluster)?;
-            }
-            if let Some(url) = self
-                .recovery
-                .as_ref()
-                .and_then(|recovery| recovery.redis_url.as_deref())
-            {
-                validate_redis_cluster_endpoint(url, redis_cluster)?;
+            if self.redis_transport() != tunnel_catalog::RedisTransport::Off {
+                return Err(ConfigError::Invalid(
+                    "[redis_cluster] requires redis_transport off to preserve cluster routing",
+                ));
             }
         }
         if uses_oidc {
@@ -1247,7 +1248,19 @@ impl ServeConfig {
                 .map_err(ConfigError::Invalid)?;
         }
         if let Some(recovery) = &self.recovery {
-            recovery.validate()?;
+            recovery.validate(self.redis_cluster.as_ref())?;
+            if let Some(id) = &recovery.deployment_id {
+                if self.cluster.is_some() || self.redis_cluster.is_none() {
+                    return Err(ConfigError::Invalid(
+                        "recovery.deployment_id requires [redis_cluster] without [cluster]",
+                    ));
+                }
+                validate_cluster_identifier(id, "recovery.deployment_id")?;
+            } else if self.redis_cluster.is_some() && self.cluster.is_none() {
+                return Err(ConfigError::Invalid(
+                    "single-relay Redis Cluster recovery requires recovery.deployment_id",
+                ));
+            }
             let selected_tls = RedisTlsMaterialPaths {
                 root_ca_path: recovery
                     .redis_tls_root_ca_path
@@ -1910,7 +1923,17 @@ fn validate_config_path(path: &Path, field: &'static str) -> Result<(), ConfigEr
 /// harness use an ephemeral plaintext Redis process without making plaintext a
 /// supported relay deployment profile.  `ServeConfig` is the production
 /// boundary, so a relay can only start when Redis TLS is selected explicitly.
-fn validate_redis_endpoint(endpoint: &str) -> Result<(), ConfigError> {
+fn validate_redis_endpoint(
+    endpoint: &str,
+    cluster: Option<&RedisClusterConfig>,
+) -> Result<(), ConfigError> {
+    if let Some(cluster) = cluster {
+        return cluster.validate_endpoint(endpoint).map_err(|_| {
+            ConfigError::Invalid(
+                "[redis_cluster] requires an allow-listed rediss:// endpoint on database 0",
+            )
+        });
+    }
     if endpoint.is_empty()
         || endpoint.len() > 2_048
         || endpoint
@@ -1955,35 +1978,6 @@ fn validate_redis_endpoint(endpoint: &str) -> Result<(), ConfigError> {
         return Err(ConfigError::Invalid(
             "ElastiCache requires the writable node-based primary endpoint, cluster mode disabled and database 0",
         ));
-    }
-    Ok(())
-}
-
-/// A Redis Cluster serve profile pins one verified configuration endpoint on
-/// database 0. Its node routing is derived only from this endpoint and the
-/// operator's `allowed_hosts` list; passwords and node addresses never enter
-/// client-controlled request routing.
-fn validate_redis_cluster_endpoint(
-    endpoint: &str,
-    cluster: &RedisClusterConfig,
-) -> Result<(), ConfigError> {
-    let invalid = || {
-        ConfigError::Invalid(
-            "[redis_cluster] requires an allow-listed rediss:// endpoint on database 0",
-        )
-    };
-    let parsed = url::Url::parse(endpoint).map_err(|_| invalid())?;
-    let host = parsed.host_str().ok_or_else(invalid)?;
-    if parsed.scheme() != "rediss"
-        || !matches!(parsed.path(), "" | "/" | "/0")
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-        || !cluster
-            .allowed_hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(host))
-    {
-        return Err(invalid());
     }
     Ok(())
 }
@@ -2210,6 +2204,37 @@ consumer_tls_private_key = "consumer-key.pem"
 
         let unknown_field = format!("{}unknown = true\n", redis_cluster_toml());
         assert!(ServeConfig::parse(&unknown_field).is_err());
+    }
+
+    #[test]
+    fn redis_cluster_configuration_endpoint_and_recovery_are_explicit() {
+        let hostname = "clustercfg.tenant.use1.cache.amazonaws.com";
+        let text = redis_cluster_toml().replace("redis.example.test", hostname);
+        let config = ServeConfig::parse(&text).unwrap();
+        assert_eq!(
+            config.redis_endpoint().unwrap().as_str(),
+            format!("rediss://{hostname}:6379/0")
+        );
+        let recovery = "\n[recovery]\nfence_path = 'east-fence.json'\ntrusted_keys_path = 'recovery-public.json'\n";
+        assert!(ServeConfig::parse(&format!("{text}{recovery}")).is_err());
+        let checked = format!("{text}{recovery}deployment_id = 'east-deployment'\n");
+        let config = ServeConfig::parse(&checked).unwrap();
+        assert_eq!(
+            config.recovery.unwrap().deployment_id.as_deref(),
+            Some("east-deployment")
+        );
+        for invalid in [
+            text.replace(hostname, "tenant-ro.abcdef.use1.cache.amazonaws.com"),
+            text.replace(hostname, "tenant.serverless.use1.cache.amazonaws.com"),
+            format!("redis_transport = 'maintenance'\n{text}"),
+            format!("{checked}redis_url = 'rediss://other.example.test:6379/0'\n"),
+            format!(
+                "{}{recovery}deployment_id = 'east-deployment'\n",
+                valid_toml()
+            ),
+        ] {
+            assert!(ServeConfig::parse(&invalid).is_err());
+        }
     }
 
     #[test]
@@ -3781,6 +3806,17 @@ profiles = ["http-proxy-v1"]
         assert!(config.redis_endpoint().is_err());
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(config.redis_endpoint().unwrap().as_str(), url);
+        let host = "clustercfg.tenant.use1.cache.amazonaws.com";
+        let cluster = ServeConfig::parse(&format!(
+            "{input}\n[redis_cluster]\npartition = 'one'\nallowed_hosts = ['{host}']\n"
+        ))
+        .unwrap();
+        assert!(cluster.redis_endpoint().is_err());
+        let endpoint = format!("rediss://{host}:6379/0");
+        fs::write(&path, &endpoint).unwrap();
+        assert!(config.redis_endpoint().is_err());
+        assert_eq!(cluster.redis_endpoint().unwrap().as_str(), endpoint);
+        fs::write(&path, &url).unwrap();
         let mut via_link = config.clone();
         let link = directory.join("link");
         symlink(&path, &link).unwrap();

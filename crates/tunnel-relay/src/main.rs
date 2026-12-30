@@ -21,6 +21,7 @@ mod demo_catalog;
 mod demo_certificate;
 #[cfg(unix)]
 mod demo_enrollment;
+mod redis_partitions;
 
 use chrono::Utc;
 use std::{
@@ -212,6 +213,7 @@ struct ServeInterrupted {
 #[derive(Clone, Copy, Debug)]
 enum ServePhase {
     Startup,
+    PartitionStartup,
     Drain(StopSignal),
     /// A finite writing command abandoned by a second stop request.
     Command {
@@ -226,6 +228,11 @@ impl std::fmt::Display for ServeInterrupted {
             ServePhase::Startup => write!(
                 formatter,
                 "{} received during startup; serve stopped before any listener was serving",
+                self.signal.name()
+            ),
+            ServePhase::PartitionStartup => write!(
+                formatter,
+                "{} received while starting the partition group",
                 self.signal.name()
             ),
             ServePhase::Drain(first) => write!(
@@ -344,6 +351,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
             if command == OsStr::new("check-serve-config") && flag == OsStr::new("--config") =>
         {
             check_serve_config(Path::new(path))?;
+        }
+        [command, rest @ ..] if rest.len() >= 4 && command == OsStr::new("check-serve-config") => {
+            redis_partitions::check(rest)?;
+        }
+        [command, rest @ ..] if rest.len() >= 4 && command == OsStr::new("serve") => {
+            redis_partitions::serve(rest).await?;
         }
         [command, flag, path]
             if command == OsStr::new("check-credentials") && flag == OsStr::new("--config") =>
@@ -892,9 +905,11 @@ fn checked_recovery_config(config: &ServeConfig) -> Result<RecoveryWorkflowConfi
         .recovery
         .as_ref()
         .ok_or("recovery commands require a [recovery] configuration section")?;
-    let cluster = config
+    let deployment_id = config
         .cluster
         .as_ref()
+        .map(|cluster| cluster.deployment_id.as_str())
+        .or(recovery.deployment_id.as_deref())
         .ok_or("recovery commands require [cluster].deployment_id")?;
     let redis_tls_material = RedisTlsMaterialPaths {
         root_ca_path: recovery
@@ -924,7 +939,7 @@ fn checked_recovery_config(config: &ServeConfig) -> Result<RecoveryWorkflowConfi
         .unwrap_or(&config.deployment_incarnation);
     Ok(RecoveryWorkflowConfig::new(
         redis_url,
-        &cluster.deployment_id,
+        deployment_id,
         &config.redis_namespace,
         deployment_incarnation,
         recovery.fence_path.clone(),
@@ -939,10 +954,8 @@ async fn recovery_initialize(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     let config_path = parsed.config_path.expect("validated recovery config path");
     let config = ServeFile::parse(&fs::read_to_string(&config_path)?)?.config;
     let workflow = checked_recovery_config(&config)?;
-    let identity = RecoveryFenceIdentity::new(
-        workflow.deployment_id.clone(),
-        workflow.redis_namespace.clone(),
-    )?;
+    let identity =
+        RecoveryFenceIdentity::new(workflow.deployment_id.clone(), workflow.recovery_scope())?;
     let fence_path = workflow.fence_path.clone();
     tokio::task::spawn_blocking(move || {
         RecoveryApprovalVersionStore::bootstrap(fence_path, identity)
@@ -950,16 +963,9 @@ async fn recovery_initialize(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     .await
     .map_err(|_| "recovery fence initialization task failed")??;
     println!(
-        "Initialized recovery approval fence for deployment {} namespace {}{}.",
+        "Initialized recovery approval fence for deployment {} namespace {}.",
         workflow.deployment_id,
-        workflow.redis_namespace,
-        workflow
-            .redis_cluster
-            .as_ref()
-            .map_or_else(String::new, |cluster| format!(
-                " partition {}",
-                cluster.partition
-            ))
+        workflow.recovery_scope(),
     );
     Ok(())
 }
@@ -1228,7 +1234,7 @@ async fn open_authority(config: &ServeConfig) -> Result<Authority, Box<dyn Error
     .map_err(boxed)?;
     // M6-C65: a single relay may adopt a restarted Redis run the namespace
     // allows; a cluster relay never does (recovery stays the cluster's path).
-    if config.cluster.is_none() {
+    if config.cluster.is_none() && config.redis_cluster.is_none() {
         catalog.enable_run_rebinding()?;
     }
     // A single relay that opted in also keeps a continuity witness, so a
@@ -1941,6 +1947,8 @@ fn print_help() {
                                   Revoke a grant, a device (its credentials, grants and\n\
                                   live session) or one device credential.\n\
          serve --config PATH      Start consumer HTTPS and device mTLS WSS listeners.\n\
+                                  Repeat --config for up to 16 Redis Cluster partitions.\n\
+                                  check-serve-config accepts the same group of files.\n\
          public COMMAND           Public addresses for the tenants of [public]\n\
                                   (docs/public-services.md):\n\
            init --config PATH     Create its keys and, for a relay that serves\n\

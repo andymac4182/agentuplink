@@ -241,13 +241,14 @@ async fn open_recovery_connection(
 ) -> Result<RecoveryConnection, CatalogError> {
     if let Some(router) = &catalog.cluster_router {
         let opened = if catalog.fleet_recovery {
-            router.open_for_fleet_recovery(recovery_fleet::FINAL_CHECK_TIMEOUT)
+            router
+                .open_for_fleet_recovery(recovery_fleet::FINAL_CHECK_TIMEOUT)
+                .await
         } else {
-            router.open_for_recovery()
+            router.open_for_recovery().await
         };
-        let (connection, authority_id) = opened
-            .await
-            .map_err(crate::CatalogConnectionError::into_catalog_error)?;
+        let (connection, authority_id) =
+            opened.map_err(crate::CatalogConnectionError::into_catalog_error)?;
         return Ok(RecoveryConnection {
             connection,
             authority_id,

@@ -423,8 +423,16 @@ impl RedisCatalog {
             .map_err(|error| {
                 catalog_connection_error(CatalogConnectionStage::AuthorityProfile, error)
             })?;
-        catalog
-            .ensure_active_incarnation_classified()
+        catalog.verify_authority_staged().await?;
+        Ok(catalog)
+    }
+
+    /// Verify that the configured incarnation is already active on this
+    /// exact authority. Call after configuring a staged cluster catalog for
+    /// serving or administration. Only first activation and approval-gated
+    /// recovery may start with a different or unbound authority.
+    pub async fn verify_authority_staged(&self) -> Result<(), CatalogConnectionError> {
+        self.ensure_active_incarnation_classified()
             .await
             .map_err(|(error, failure)| {
                 let error =
@@ -433,8 +441,7 @@ impl RedisCatalog {
                     Some(failure) => error.with_failure(failure),
                     None => error,
                 }
-            })?;
-        Ok(catalog)
+            })
     }
 
     /// TLS-configured variant of [`Self::connect_with_deployment_incarnation`].
@@ -470,17 +477,7 @@ impl RedisCatalog {
             .map_err(|error| {
                 catalog_connection_error(CatalogConnectionStage::AuthorityProfile, error)
             })?;
-        catalog
-            .ensure_active_incarnation_classified()
-            .await
-            .map_err(|(error, failure)| {
-                let error =
-                    catalog_connection_error(CatalogConnectionStage::AuthorityIdentity, error);
-                match failure {
-                    Some(failure) => error.with_failure(failure),
-                    None => error,
-                }
-            })?;
+        catalog.verify_authority_staged().await?;
         Ok(catalog)
     }
 
@@ -563,6 +560,13 @@ impl RedisCatalog {
             return Err(CatalogError::Conflict(
                 "deployment incarnation configuration",
             ));
+        }
+        if self.cluster_router.is_some() {
+            self.lane_group.configure_cluster_fence(
+                self.active_incarnation_key(),
+                self.redis_run_id_key(),
+                deployment_incarnation,
+            )?;
         }
         self.deployment_incarnation = Some(deployment_incarnation.to_owned());
         Ok(())

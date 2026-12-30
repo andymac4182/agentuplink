@@ -1315,26 +1315,15 @@ pub async fn provision_catalog(args: &[OsString]) -> Result<String, Box<dyn Erro
     // The same connection `serve` makes, including its active-incarnation
     // and Redis-run fence: records are only written where a relay can start.
     let endpoint = config.redis_endpoint().map_err(ProvisioningError::from)?;
-    let catalog = if let Some(cluster) = &config.redis_cluster {
-        redis_connection::connect_cluster_profile_staged(
-            &endpoint,
-            &config.redis_namespace,
-            &config.deployment_incarnation,
-            &tls_material(&config),
-            cluster,
-        )
-        .await
-        .map_err(ProvisioningError::from)?
-    } else {
-        redis_connection::connect(
-            &endpoint,
-            &config.redis_namespace,
-            &config.deployment_incarnation,
-            &tls_material(&config),
-        )
-        .await
-        .map_err(ProvisioningError::from)?
-    };
+    let catalog = redis_connection::connect_profile(
+        &endpoint,
+        &config.redis_namespace,
+        &config.deployment_incarnation,
+        &tls_material(&config),
+        config.redis_cluster.as_ref(),
+    )
+    .await
+    .map_err(ProvisioningError::from)?;
     catalog
         .provision_initial_catalog(&plan.records)
         .await
