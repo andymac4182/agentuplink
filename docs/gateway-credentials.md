@@ -112,9 +112,24 @@ let options = ConnectOptions::new(config)
 
 `exchange_for_device_socket` and `issued` are host-defined broker types. Keep
 their values in memory, avoid logging their response, and let cancellation
-drop a pending issuance. Configure one source: callback or broker file. The
-callback is consulted for every socket handshake rather than caching a value
-for a session.
+drop a pending issuance. Choose either a callback or a broker file.
+
+For automatic reconnects, pass the same broker to the supervisor. The
+supervisor holds the broker across attempts and fetches a fresh credential
+for every socket. The broker stays out of profile serialization and status
+events.
+
+```rust,ignore
+tunnel_exit_node::supervisor::run_with_gateway_credential_provider(
+    supervisor_options,
+    Arc::new(host_broker),
+    &mut stop,
+    &mut observer,
+).await?;
+```
+
+The CLI and embedded hosts using a file can continue to use
+`supervisor::run` with `gateway_credential_file` in the profile.
 
 ## Verification contract
 

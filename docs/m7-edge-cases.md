@@ -1020,3 +1020,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-30T10:29:42+10:00 — Added [CAT-409](tasks.md#redis-cluster-catalog-partitions) for independent authority, failover and ambiguous writes on sharded Redis. Live tests pending.
 
 - 2026-12-30T12:49:20+10:00 — Added [IDP-404-INT](tasks.md#deployment-identity-extensions) for EC-001, EC-007 and EC-008. Exercise verified actor and delegation context across a real owner hop and ensure private proxy and caller headers cannot reach an exit. The prior OIDC-only results remain historical.
+
+- 2026-12-30T13:21:26+10:00 — Added [IDP-407-INT](tasks.md#deployment-identity-extensions) for exit reconnect through a credential-checking gateway. Verify independent device proof, fresh per-socket credentials and a usable replacement session.

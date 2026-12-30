@@ -39,7 +39,7 @@ use http_body_util::BodyExt;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{mpsc, watch},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
@@ -84,6 +84,7 @@ struct Deployment {
 struct GatewayProxyState {
     requests: mpsc::UnboundedSender<GatewayRequest>,
     denied: Arc<AtomicBool>,
+    cuts: watch::Sender<u64>,
 }
 
 #[derive(Debug)]
@@ -100,6 +101,7 @@ struct GatewayDeployment {
     deployment: Deployment,
     requests: mpsc::UnboundedReceiver<GatewayRequest>,
     denied: Arc<AtomicBool>,
+    cuts: watch::Sender<u64>,
     upstream: mpsc::UnboundedReceiver<Seen>,
 }
 
@@ -142,9 +144,11 @@ async fn deploy_gateway(
     let (request_sender, requests) = mpsc::unbounded_channel();
     let (tap, upstream) = mpsc::unbounded_channel();
     let denied = Arc::new(AtomicBool::new(false));
+    let (cuts, _) = watch::channel(0);
     let gateway = GatewayProxyState {
         requests: request_sender,
         denied: Arc::clone(&denied),
+        cuts: cuts.clone(),
     };
     let deployment =
         deploy_configured_with_gateway(hostnames, Some(tap), None, configure, Some(gateway)).await;
@@ -152,6 +156,7 @@ async fn deploy_gateway(
         deployment,
         requests,
         denied,
+        cuts,
         upstream,
     }
 }
@@ -281,6 +286,7 @@ async fn serve_gateway_proxy(
     tap: Option<mpsc::UnboundedSender<Seen>>,
     gateway: GatewayProxyState,
 ) {
+    let mut cut = gateway.cuts.subscribe();
     let head = timeout(BUDGET, read_gateway_head(&mut client))
         .await
         .ok()
@@ -309,10 +315,10 @@ async fn serve_gateway_proxy(
     }
 
     let (mut upstream, relay_side) = duplex(64 * 1024);
-    let relay_tap = tap.map(|seen| Tapped::new(relay_side, connection, seen));
     tokio::spawn(async move {
-        match relay_tap {
-            Some(tapped) => {
+        match tap {
+            Some(seen) => {
+                let tapped = Tapped::new(relay_side, connection, seen);
                 let _ = ingress.serve_io(tapped).await;
             }
             None => {
@@ -323,7 +329,10 @@ async fn serve_gateway_proxy(
     if upstream.write_all(forwarded.as_bytes()).await.is_err() {
         return;
     }
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {}
+        _ = cut.changed() => {}
+    }
 }
 
 async fn read_gateway_head<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
@@ -523,8 +532,7 @@ async fn origin_scoped_gateway_credentials_cover_pair_rotation_and_reconnect() {
     let mut handle = timeout(
         BUDGET,
         tunnel_exit_node::connect(
-            ConnectOptions::new(config.clone())
-                .with_gateway_credential_provider(Arc::clone(&provider)),
+            ConnectOptions::new(config.clone()).with_gateway_credential_provider(provider.clone()),
         ),
     )
     .await
@@ -579,7 +587,7 @@ async fn origin_scoped_gateway_credentials_cover_pair_rotation_and_reconnect() {
     let mut reconnected = timeout(
         BUDGET,
         tunnel_exit_node::connect(
-            ConnectOptions::new(config).with_gateway_credential_provider(Arc::clone(&provider)),
+            ConnectOptions::new(config).with_gateway_credential_provider(provider.clone()),
         ),
     )
     .await
@@ -608,6 +616,102 @@ async fn origin_scoped_gateway_credentials_cover_pair_rotation_and_reconnect() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_broker_survives_supervised_reconnect_and_refuses_a_second_source() {
+    use tunnel_exit_node::supervisor::{
+        self, Cause, Event, Observer, OfflineStop, Resilience, SupervisorIpcMode,
+        SupervisorOptions, TokenStop,
+    };
+
+    struct Sessions(watch::Sender<Option<String>>);
+    impl Observer for Sessions {
+        fn event(&mut self, event: Event<'_>) {
+            if let Event::Ready { session_id, .. } = event {
+                self.0.send_replace(Some(session_id.to_owned()));
+            }
+        }
+    }
+
+    let mut gateway = deploy_gateway(&["localhost"], |_| {}).await;
+    let (provider, _issued) = SyntheticGatewayProvider::new(None, false, false);
+    let options = |config| SupervisorOptions {
+        config,
+        reconnect: true,
+        cua_opt_in: false,
+        ipc: SupervisorIpcMode::Disabled,
+        offline_stop: OfflineStop::Ordered,
+        owner_busy_startup_grace: true,
+        resilience: Resilience::Published,
+        reconnect_now: Default::default(),
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut stop = TokenStop::new(cancel.clone());
+    let (events, mut ready) = watch::channel(None);
+    let mut sessions = Sessions(events);
+    let config = gateway.deployment.client(key_proof());
+    let mut ambiguous = config.clone();
+    ambiguous.gateway_credential_file = Some("/nonexistent/gateway.json".into());
+    let error = supervisor::run_with_gateway_credential_provider(
+        options(ambiguous),
+        provider.clone(),
+        &mut stop,
+        &mut sessions,
+    )
+    .await
+    .expect_err("two sources must fail before any issuance");
+    assert_eq!(error.cause, Cause::ConfigError);
+    assert!(!error.retryable);
+    assert_eq!(provider.calls(), 0);
+
+    let supervisor = supervisor::run_with_gateway_credential_provider(
+        options(config),
+        provider.clone(),
+        &mut stop,
+        &mut sessions,
+    );
+    tokio::pin!(supervisor);
+    let exercise = async {
+        let mut previous = None;
+        let mut serials = std::collections::BTreeSet::new();
+        for payload in [b"before cut".as_slice(), b"after cut"] {
+            let current = ready
+                .wait_for(|id| id.is_some() && *id != previous)
+                .await
+                .expect("observer remains active")
+                .clone();
+            let echo = gateway.deployment.echo(payload).await;
+            assert_eq!(echo, (StatusCode::OK, expected_echo(payload)));
+            let count = provider.calls() - serials.len();
+            assert!(count >= 2, "fresh control and data credentials");
+            let requests = assert_gateway_and_forwarded_heads(&mut gateway, count).await;
+            assert!(requests.iter().any(|r| r.path.ends_with("/control")));
+            assert!(requests.iter().any(|r| r.path.ends_with("/data")));
+            for request in requests {
+                assert!(serials.insert(request.credential_serial.expect("credential serial")));
+            }
+            if previous.is_none() {
+                previous = current;
+                gateway.cuts.send_modify(|generation| *generation += 1);
+            }
+        }
+    };
+    tokio::select! {
+        result = timeout(BUDGET * 3, exercise) => result.expect("supervised reconnect in time"),
+        result = &mut supervisor => panic!("early supervisor exit: {result:?}"),
+    }
+    cancel.cancel();
+    timeout(BUDGET, supervisor)
+        .await
+        .expect("shutdown in time")
+        .expect("ordered stop");
+    gateway
+        .deployment
+        .running
+        .shutdown()
+        .await
+        .expect("relay shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gateway_provider_outage_aborts_replacement_and_keeps_echo_working() {
     let mut gateway = deploy_gateway(&["localhost"], |options| {
         options.rotation.interval_seconds = 6;
@@ -620,7 +724,7 @@ async fn gateway_provider_outage_aborts_replacement_and_keeps_echo_working() {
         BUDGET,
         tunnel_exit_node::connect(
             ConnectOptions::new(gateway.deployment.client(key_proof()))
-                .with_gateway_credential_provider(Arc::clone(&provider)),
+                .with_gateway_credential_provider(provider.clone()),
         ),
     )
     .await
@@ -702,7 +806,7 @@ async fn gateway_provider_expiry_outage_cancellation_and_denial_are_bounded() {
     let (stalled, _stalled_requests) = SyntheticGatewayProvider::new(None, false, true);
     let cancellation = tokio_util::sync::CancellationToken::new();
     let mut options = ConnectOptions::new(gateway.deployment.client(key_proof()))
-        .with_gateway_credential_provider(Arc::clone(&stalled));
+        .with_gateway_credential_provider(stalled.clone());
     options.cancellation = cancellation.clone();
     let connect = tokio::spawn(tunnel_exit_node::connect(options));
     wait_for_gateway_calls(&stalled, 1).await;
