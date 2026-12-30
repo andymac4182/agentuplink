@@ -567,9 +567,31 @@ async fn every_route_gives_each_refusal_cause_one_status_and_one_truthful_messag
 #[test]
 fn a_verifier_configuration_fault_is_unavailable_not_a_refused_token() {
     let refusal =
-        super::classify_consumer_refusal(&tunnel_catalog::OidcError::InvalidConfiguration);
+        super::classify_caller_refusal(&tunnel_catalog::OidcError::InvalidConfiguration.into());
     assert_eq!(refusal.status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
     assert_ne!(refusal.message, CONSUMER_TOKEN_REFUSED);
+}
+
+/// The OIDC adapter and catalog errors share one classifier. Only the
+/// operator gets a diagnostic stage, even for an unrecognized signing key.
+#[test]
+fn oidc_refusals_preserve_the_stage_without_disclosing_the_cause() {
+    use tunnel_catalog::{CallerAuthError, OidcError};
+
+    for (error, stage) in [
+        (OidcError::InvalidToken, "token"),
+        (OidcError::DisallowedAlgorithm, "algorithm"),
+        (OidcError::MissingKeyId, "kid"),
+        (OidcError::UnknownKey, "kid"),
+        (OidcError::ClaimsRejected, "claims"),
+    ] {
+        let error = CallerAuthError::Verification(error.into());
+        let refusal = super::classify_caller_refusal(&error);
+        assert_eq!(refusal.stage, stage);
+        assert_eq!(refusal.status, axum::http::StatusCode::UNAUTHORIZED);
+        assert_eq!(refusal.message, CONSUMER_TOKEN_REFUSED);
+        assert_eq!(refusal.challenge, Some("Bearer error=\"invalid_token\""));
+    }
 }
 
 /// Review of M6-C52: the limiter the relay's credential-stage lines go
@@ -577,8 +599,8 @@ fn a_verifier_configuration_fault_is_unavailable_not_a_refused_token() {
 #[test]
 fn credential_stage_refusal_lines_are_rate_limited_per_stage() {
     let limiter = tunnel_transport::log_limit::RefusalLogLimiter::new(4, Duration::from_secs(60));
-    let bearer = super::classify_consumer_refusal(&tunnel_catalog::OidcError::MissingBearer);
-    let token = super::classify_consumer_refusal(&tunnel_catalog::OidcError::InvalidToken);
+    let bearer = super::classify_caller_refusal(&tunnel_catalog::OidcError::MissingBearer.into());
+    let token = super::classify_caller_refusal(&tunnel_catalog::OidcError::InvalidToken.into());
     let written = (0..200)
         .filter(|_| super::log_consumer_refusal_with(&limiter, "unit", &bearer))
         .count();

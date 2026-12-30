@@ -123,11 +123,11 @@ Pending-read contribution: cancel a read at the affected h3-quinn boundary, prov
 
 ### M7-C10
 
-Verify fresh NoLiveOwner control admission, raw bearer forwarding, and single length-prefix echo framing.
+Verify fresh NoLiveOwner control admission, owner admission of verified caller context, and single length-prefix echo framing.
 
-**Edge cases to test:** `FP-02`, `FP-06`, `EC-007`, `EC-021`, `EC-024`, `EC-031`, `EC-041`.
+**Edge cases to test:** `FP-02`, `FP-06`, `EC-007`, `EC-008`, `EC-021`, `EC-024`, `EC-031`, `EC-041`.
 
-Admission/framing contribution: exercise a genuinely absent owner, fresh authenticated control admission, preserved raw bearer for owner revalidation, and exactly one internal echo prefix. Separately test an existing but unready owner and a token change before upgrade; empty bodies must be distinguished from a failed or unpolled body.
+Exercise a genuinely absent owner, fresh authenticated control admission and exactly one internal echo prefix. Ingress verifies the bearer. The remote owner must admit the [verified caller context](cluster.md#internal-request-contract) before the owner token changes and refuse the raced upgrade before sending 101. Check credential exclusion separately on the peer and device paths. Distinguish an unready owner from an absent one, and empty bodies from failed or unpolled reads.
 
 ### M7-C11
 

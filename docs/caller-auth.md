@@ -148,6 +148,13 @@ the current catalog membership, tenant, permission, grant, and owner checks
 before allocating a stream. The destination tenant comes from the fenced
 owner token and catalog read, never from the caller context.
 
+Every relay authorized to originate these peer requests is trusted to
+verify public credentials and report the caller accurately. The owner
+authenticates the sending relay with peer mTLS. It cannot independently
+repeat the original credential check or redeem a one-use reference.
+Only join ingress relays that share this trust boundary. Give the owner
+explicit issuer, actor, delegation and permission limits for each route.
+
 The relay removes its own `Authorization` and `User-Context` inputs.
 It also strips private proxy assertions, gateway credentials and viewer
 certificate fields before dispatch. The [workload credential contract](http-proxy.md)

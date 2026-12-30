@@ -387,6 +387,13 @@ pub(super) async fn authorize_forward(
         return Err(not_found());
     }
     let now = Utc::now();
+    // A live caller can expire during the catalog read or an OPEN retry.
+    // This is a credential refusal even when the export grant is unchanged.
+    if validated.expires_at <= now {
+        return Err(refused_consumer_token_response(
+            "consumer token expired before dispatch",
+        ));
+    }
     if !grant.permits(
         &validated.consumer,
         device_id,
@@ -394,7 +401,6 @@ pub(super) async fn authorize_forward(
         ask.operation(),
         now,
     ) || !ask.is_served(&capabilities)
-        || validated.expires_at <= now
     {
         crate::http::log_consumer_grant_refusal(
             "http-forward",

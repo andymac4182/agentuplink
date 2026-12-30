@@ -2802,9 +2802,9 @@ async fn peer_owner_refuses_body_before_preflight_on_invalid_envelope() {
 
     // Case 2: a caller context from an issuer the owner does not trust is
     // refused before it reads the request body.
-    let bad_bearer_envelope = consumer_envelope_with_source(
-        "ec049-bad-bearer-request",
-        "ec049-bad-bearer-stream",
+    let untrusted_issuer_envelope = consumer_envelope_with_source(
+        "ec049-untrusted-issuer-request",
+        "ec049-untrusted-issuer-stream",
         PeerIdentity::new(SOURCE_NODE, SOURCE_BOOT),
         &owner.token,
         VerifiedCaller::new(
@@ -2820,9 +2820,9 @@ async fn peer_owner_refuses_body_before_preflight_on_invalid_envelope() {
         &fixture,
         encode_peer_record(
             PeerRecordKind::CompleteControlText,
-            &bad_bearer_envelope
+            &untrusted_issuer_envelope
                 .encode()
-                .expect("encode bad-bearer envelope"),
+                .expect("encode untrusted-issuer envelope"),
         ),
         PeerRecordKind::ConsumerChunk,
     )

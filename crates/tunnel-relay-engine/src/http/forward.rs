@@ -11,8 +11,8 @@
 //!   `http-forward` export exactly as the echo routes do, then removes
 //!   `authorization` and `cookie` before the head is normalized.  Every
 //!   other credential, forwarded-identity or `x-agent-tunnel-*` field still
-//!   fails closed in the codec.  The raw token reaches only the owner, inside
-//!   the authenticated peer envelope, for independent verification.
+//!   fails closed in the codec. The authenticated peer envelope carries only
+//!   verified caller context. The owner reapplies its route and catalog policy.
 //! * An owner-local ingress drives the owner actor stream directly
 //!   ([`ActorWriter`] / [`ActorReader`]).  A non-owner ingress opens the
 //!   existing `/internal/v1/streams` peer route with the HTTP grant scope and
@@ -1196,7 +1196,37 @@ async fn forward_known_call(
         .as_mut()
         .and_then(|read| read.owner.take())
         .map(|owner| (owner, read_start));
-    let grant = authorize_forward(&state, &target, pinned);
+    let waiting_caller = WaitingCaller {
+        verified: &verified_caller,
+        validated: &validated,
+        route: caller_route,
+        operation: ask.operation(),
+    };
+    let headers = request.headers();
+    let extensions = request.extensions();
+    let uri = request.uri();
+    // Both exit-group selection and an individual exit can make a call
+    // wait. Recheck the caller before judging the grant, inside the same
+    // dispatch deadline. A one-use identity is never redeemed again.
+    let authorize = async |read, waited: bool| {
+        if waited {
+            waiting_caller
+                .recheck(&state, &**catalog, headers, extensions, addressed.as_ref())
+                .await
+                .map_err(|error| {
+                    refused_credential(
+                        &error,
+                        &exports,
+                        &state.caller_auth,
+                        caller_route,
+                        headers,
+                        uri,
+                    )
+                })?;
+        }
+        authorize_forward(&state, &target, read).await
+    };
+    let grant = authorize(pinned, wait.is_some());
     let mut authorized =
         match open_retry::before_dispatch(open_retry::slot_deadline(wait.as_ref()), grant).await {
             Some(Ok(value)) => value,
@@ -1265,7 +1295,7 @@ async fn forward_known_call(
                     permit = relay;
                     // The grant above is as old as the wait. Read it again.
                     let deadline = open_retry::slot_deadline(Some(&waited));
-                    let grant = authorize_forward(&state, &target, None);
+                    let grant = authorize(None, true);
                     authorized = match open_retry::before_dispatch(deadline, grant).await {
                         Some(Ok(value)) => value,
                         Some(Err(response)) => {
@@ -1283,34 +1313,6 @@ async fn forward_known_call(
             }
         }
     };
-    let waiting_caller = WaitingCaller {
-        verified: &verified_caller,
-        validated: &validated,
-        route: caller_route,
-        operation: ask.operation(),
-    };
-    if let Some(wait) = &mut wait
-        && let Err(error) = waiting_caller
-            .recheck(
-                &state,
-                &**catalog,
-                request.headers(),
-                request.extensions(),
-                addressed.as_ref(),
-            )
-            .await
-    {
-        let response = refused_credential(
-            &error,
-            &exports,
-            &state.caller_auth,
-            caller_route,
-            request.headers(),
-            request.uri(),
-        );
-        wait.refused(response.status());
-        return response;
-    }
     let (mut parts, mut body) = request.into_parts();
     let request_version = parts.version;
     let declared_body_length = parts

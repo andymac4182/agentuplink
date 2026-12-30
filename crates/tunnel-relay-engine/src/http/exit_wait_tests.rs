@@ -651,7 +651,7 @@ async fn a_one_use_proof_survives_both_waits_but_never_expiry_or_revocation() {
                 WaitOutcome::Unavailable
             }
             DuringWait::Expires => {
-                assert_eq!(reply.0, 401, "{reply:?}");
+                assert_refused(&reply, 401, "UNAUTHORIZED", super::CONSUMER_TOKEN_REFUSED);
                 WaitOutcome::AccessWithdrawn
             }
             DuringWait::Revoked => {

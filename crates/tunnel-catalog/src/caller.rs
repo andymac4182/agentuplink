@@ -136,6 +136,10 @@ pub enum CallerVerificationError {
     MissingCredential,
     DuplicateCredential,
     InvalidCredential,
+    /// A credential used an algorithm outside the provider's policy.
+    DisallowedAlgorithm,
+    /// The credential did not select a known verification key.
+    UnrecognizedKey,
     Expired,
     InsufficientPermission,
     Rejected,
@@ -862,12 +866,22 @@ impl From<OidcError> for CallerAuthError {
             OidcError::UnknownConsumer => Self::UnknownConsumer,
             OidcError::Catalog(error) => Self::Catalog(error),
             OidcError::InvalidConfiguration => Self::InvalidPolicy,
-            OidcError::InvalidToken
-            | OidcError::DisallowedAlgorithm
-            | OidcError::MissingKeyId
-            | OidcError::UnknownKey => {
-                Self::Verification(CallerVerificationError::InvalidCredential)
-            }
+            other => Self::Verification(other.into()),
+        }
+    }
+}
+
+impl From<OidcError> for CallerVerificationError {
+    fn from(error: OidcError) -> Self {
+        match error {
+            OidcError::MissingBearer => Self::MissingCredential,
+            OidcError::InvalidToken => Self::InvalidCredential,
+            OidcError::DisallowedAlgorithm => Self::DisallowedAlgorithm,
+            OidcError::MissingKeyId | OidcError::UnknownKey => Self::UnrecognizedKey,
+            OidcError::ClaimsRejected => Self::Expired,
+            OidcError::InsufficientScope => Self::InsufficientPermission,
+            OidcError::UnknownConsumer => Self::Rejected,
+            OidcError::Catalog(_) | OidcError::InvalidConfiguration => Self::Unavailable,
         }
     }
 }
@@ -885,15 +899,7 @@ impl CallerIdentityProvider for OidcVerifier {
                 .credentials
                 .authorization
                 .ok_or(CallerVerificationError::MissingCredential)?;
-            let claims = self.identify(authorization).map_err(|error| match error {
-                OidcError::MissingBearer => CallerVerificationError::MissingCredential,
-                OidcError::ClaimsRejected => CallerVerificationError::Expired,
-                OidcError::InsufficientScope => CallerVerificationError::InsufficientPermission,
-                OidcError::Catalog(_) | OidcError::InvalidConfiguration => {
-                    CallerVerificationError::Unavailable
-                }
-                _ => CallerVerificationError::InvalidCredential,
-            })?;
+            let claims = self.identify(authorization)?;
             let actor = CallerPrincipal::new(CallerKind::User, claims.issuer, claims.subject)
                 .map_err(|_| CallerVerificationError::Rejected)?;
             VerifiedCaller::new(actor, None, claims.scopes, claims.expires_at)

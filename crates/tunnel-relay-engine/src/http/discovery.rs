@@ -397,44 +397,66 @@ pub(crate) const CONSUMER_TOKEN_REFUSED: &str = "the consumer access token was n
 /// * A catalog the relay could not reach is `503`: the credential was never
 ///   evaluated, and reporting a rejection would tell a consumer holding good
 ///   credentials that they were refused.
-pub(crate) fn classify_consumer_refusal(error: &OidcError) -> ConsumerRefusal {
+pub(super) fn classify_caller_refusal(error: &CallerAuthError) -> ConsumerRefusal {
+    use CallerAuthError::Verification;
+    use CallerVerificationError as VerificationError;
+
     let refused = |stage| ConsumerRefusal {
         status: StatusCode::UNAUTHORIZED,
         message: CONSUMER_TOKEN_REFUSED,
         stage,
         challenge: Some("Bearer error=\"invalid_token\""),
     };
+    let unavailable = |stage| ConsumerRefusal {
+        status: StatusCode::SERVICE_UNAVAILABLE,
+        message: "consumer authorization is unavailable",
+        stage,
+        challenge: None,
+    };
     match error {
-        OidcError::Catalog(_) => ConsumerRefusal {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "consumer authorization is unavailable",
-            stage: "identity_lookup_unavailable",
-            challenge: None,
-        },
-        OidcError::MissingBearer => ConsumerRefusal {
-            status: StatusCode::UNAUTHORIZED,
-            message: "a consumer access token is required",
-            stage: "bearer",
-            challenge: Some("Bearer"),
-        },
-        OidcError::InvalidToken => refused("token"),
-        OidcError::DisallowedAlgorithm => refused("algorithm"),
-        OidcError::MissingKeyId | OidcError::UnknownKey => refused("kid"),
-        OidcError::ClaimsRejected => refused("claims"),
-        OidcError::UnknownConsumer => refused("identity"),
-        // The relay's own verifier configuration, not the consumer's token:
-        // a server-side fault, so the consumer is told it is unavailable.
-        OidcError::InvalidConfiguration => ConsumerRefusal {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            message: "consumer authorization is unavailable",
-            stage: "verifier_configuration",
-            challenge: None,
-        },
-        OidcError::InsufficientScope => ConsumerRefusal {
+        CallerAuthError::Catalog(_) => unavailable("identity_lookup_unavailable"),
+        CallerAuthError::CapacityExhausted | CallerAuthError::VerificationTimedOut => {
+            unavailable("verification_capacity")
+        }
+        Verification(VerificationError::Unavailable) => unavailable("verifier_unavailable"),
+        CallerAuthError::InvalidPolicy => unavailable("verifier_configuration"),
+        CallerAuthError::MissingTrustedContext => unavailable("trusted_context_missing"),
+        CallerAuthError::MissingCredential | Verification(VerificationError::MissingCredential) => {
+            ConsumerRefusal {
+                status: StatusCode::UNAUTHORIZED,
+                message: "a consumer access token is required",
+                stage: "bearer",
+                challenge: Some("Bearer"),
+            }
+        }
+        Verification(VerificationError::InvalidCredential) => refused("token"),
+        Verification(VerificationError::DisallowedAlgorithm) => refused("algorithm"),
+        Verification(VerificationError::UnrecognizedKey) => refused("kid"),
+        CallerAuthError::Expired | Verification(VerificationError::Expired) => refused("claims"),
+        CallerAuthError::UnknownConsumer => refused("identity"),
+        CallerAuthError::UnexpectedCredential
+        | CallerAuthError::AmbiguousCredential
+        | CallerAuthError::InvalidContext
+        | Verification(VerificationError::DuplicateCredential | VerificationError::Rejected) => {
+            refused("credential_refused")
+        }
+        CallerAuthError::InsufficientPermission
+        | Verification(VerificationError::InsufficientPermission) => ConsumerRefusal {
             status: StatusCode::FORBIDDEN,
             message: "the consumer access token does not grant this route's scope",
             stage: "scope",
             challenge: Some("Bearer error=\"insufficient_scope\""),
+        },
+        CallerAuthError::RouteNotConfigured
+        | CallerAuthError::ActorNotAllowed
+        | CallerAuthError::DelegationNotAllowed
+        | CallerAuthError::IssuerNotAllowed
+        | CallerAuthError::PermissionOutsideCeiling
+        | CallerAuthError::UpgradeMismatch => ConsumerRefusal {
+            status: StatusCode::FORBIDDEN,
+            message: "the consumer identity is not allowed on this route",
+            stage: "identity_kind",
+            challenge: None,
         },
     }
 }
@@ -522,83 +544,11 @@ pub(super) fn caller_authentication_response(
     ))
 }
 
-pub(super) fn classify_caller_refusal(error: &CallerAuthError) -> ConsumerRefusal {
-    let (status, message, stage, challenge) = match error {
-        CallerAuthError::Catalog(_) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "consumer authorization is unavailable",
-            "identity_lookup_unavailable",
-            None,
-        ),
-        CallerAuthError::CapacityExhausted | CallerAuthError::VerificationTimedOut => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "consumer authorization is unavailable",
-            "verification_capacity",
-            None,
-        ),
-        CallerAuthError::Verification(CallerVerificationError::Unavailable)
-        | CallerAuthError::InvalidPolicy => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "consumer authorization is unavailable",
-            "verifier_unavailable",
-            None,
-        ),
-        CallerAuthError::MissingCredential
-        | CallerAuthError::Verification(CallerVerificationError::MissingCredential) => (
-            StatusCode::UNAUTHORIZED,
-            "a consumer access token is required",
-            "credential_missing",
-            Some("Bearer"),
-        ),
-        CallerAuthError::InsufficientPermission
-        | CallerAuthError::Verification(CallerVerificationError::InsufficientPermission) => (
-            StatusCode::FORBIDDEN,
-            "the consumer identity does not grant this route's permission",
-            "permission",
-            Some("Bearer error=\"insufficient_scope\""),
-        ),
-        CallerAuthError::RouteNotConfigured
-        | CallerAuthError::ActorNotAllowed
-        | CallerAuthError::DelegationNotAllowed
-        | CallerAuthError::IssuerNotAllowed
-        | CallerAuthError::PermissionOutsideCeiling
-        | CallerAuthError::UpgradeMismatch => (
-            StatusCode::FORBIDDEN,
-            "the consumer identity is not allowed on this route",
-            "identity_kind",
-            None,
-        ),
-        CallerAuthError::MissingTrustedContext => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "consumer authorization is unavailable",
-            "trusted_context_missing",
-            None,
-        ),
-        CallerAuthError::UnexpectedCredential
-        | CallerAuthError::AmbiguousCredential
-        | CallerAuthError::InvalidContext
-        | CallerAuthError::Expired
-        | CallerAuthError::UnknownConsumer
-        | CallerAuthError::Verification(_) => (
-            StatusCode::UNAUTHORIZED,
-            CONSUMER_TOKEN_REFUSED,
-            "credential_refused",
-            Some("Bearer error=\"invalid_token\""),
-        ),
-    };
-    ConsumerRefusal {
-        status,
-        message,
-        stage,
-        challenge,
-    }
-}
-
 /// A token accepted at ingress was refused before dispatch. Keep this
 /// boundary's existing message while publishing the same safe challenge as
 /// the initial verifier, without manufacturing another refusal log event.
 pub(super) fn refused_consumer_token_response(message: &'static str) -> Response {
-    classify_consumer_refusal(&OidcError::InvalidToken).with_bearer_challenge(error_response(
+    classify_caller_refusal(&CallerAuthError::Expired).with_bearer_challenge(error_response(
         StatusCode::UNAUTHORIZED,
         "UNAUTHORIZED",
         message,

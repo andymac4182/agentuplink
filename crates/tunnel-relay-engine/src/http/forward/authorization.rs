@@ -135,6 +135,11 @@ pub(crate) fn caller_bearer_challenge(
         | CallerAuthError::CapacityExhausted
         | CallerAuthError::MissingTrustedContext
         | CallerAuthError::RouteNotConfigured
+        | CallerAuthError::ActorNotAllowed
+        | CallerAuthError::DelegationNotAllowed
+        | CallerAuthError::IssuerNotAllowed
+        | CallerAuthError::PermissionOutsideCeiling
+        | CallerAuthError::UpgradeMismatch
         | CallerAuthError::InvalidPolicy
         | CallerAuthError::Verification(CallerVerificationError::Unavailable)
         | CallerAuthError::VerificationTimedOut => return None,
@@ -275,6 +280,8 @@ mod tests {
             )
         );
         assert_eq!(value(CallerAuthError::InvalidPolicy), None);
+        assert_eq!(value(CallerAuthError::ActorNotAllowed), None);
+        assert_eq!(value(CallerAuthError::DelegationNotAllowed), None);
         assert_eq!(
             caller_bearer_challenge(
                 None,

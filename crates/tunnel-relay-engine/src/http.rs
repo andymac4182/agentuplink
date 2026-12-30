@@ -32,8 +32,8 @@ use tokio::{
 };
 use tunnel_catalog::{
     CallerAuth, CallerAuthError, CallerCredentials, CallerRequestContext, CallerRoute,
-    CallerVerificationError, DeviceListFilter, OidcError, OidcVerifier, SharedCatalog,
-    TrustedCallerContext, VerifiedCaller,
+    CallerVerificationError, DeviceListFilter, OidcVerifier, SharedCatalog, TrustedCallerContext,
+    VerifiedCaller,
 };
 use tunnel_protocol::device_proof::{
     CONTROL_KEY_PROOF_SUBPROTOCOL, DATA_KEY_PROOF_SUBPROTOCOL, DeviceProofRole,

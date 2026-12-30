@@ -761,8 +761,8 @@ pub(super) async fn pump_inbound_shared<R: CarrierReader>(
 }
 
 /// Relay one forwarded HTTP exchange between the peer hop and the owner
-/// actor.  The owner admits the stream itself (after re-authenticating the
-/// forwarded token and re-authorizing the grant), remains the only authority
+/// actor.  The owner admits the stream itself (after checking the forwarded
+/// caller context and re-authorizing the grant), remains the only authority
 /// for its tunnel sequences, and re-validates both record directions against
 /// its own copy of the export profile.  An owner without an export profile
 /// cannot validate and refuses the stream before admitting it.
