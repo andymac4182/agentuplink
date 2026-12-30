@@ -840,12 +840,13 @@ async fn every_command_of_this_redis_has_a_place() {
     server.close().unwrap();
 }
 
-/// Fixed stream and ranked operations through the same real RESP2 path on
-/// both the shared and leased client APIs. Newer command/context variants are
-/// checked against INFO and a fixed COMMAND INFO allowlist before use.
+/// Fixed collection, stream and ranked operations through the same real RESP2
+/// path on both the shared and leased client APIs. Newer command/context
+/// variants are checked against INFO and a fixed COMMAND INFO allowlist before
+/// use.
 #[tokio::test]
 #[ignore = "requires disposable redis-server or valkey-server"]
-async fn live_resp2_stream_and_ranked_semantics_on_shared_and_leased_lanes() {
+async fn live_resp2_collection_stream_and_ranked_semantics_on_shared_and_leased_lanes() {
     let shared_server = Redis::launch(&[], None).await;
     let factory = shared_server.factory(Login::default());
     let connection = factory.connect(soon()).await.unwrap();

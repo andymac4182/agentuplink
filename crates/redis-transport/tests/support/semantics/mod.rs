@@ -5,6 +5,7 @@ use redis_transport::{Place, Reply, Request, Shared, Value};
 use super::LiveLease;
 use tokio::time::Instant;
 
+mod collections;
 mod ranked;
 mod streams;
 
@@ -184,6 +185,7 @@ async fn run(probe: &mut Probe<'_>, lane: &str) {
     );
     streams::check(probe).await;
     ranked::check(probe).await;
+    collections::check(probe).await;
 }
 
 struct Probe<'a> {
