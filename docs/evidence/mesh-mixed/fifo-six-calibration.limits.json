@@ -1,0 +1,74 @@
+{
+  "baseline_revision": "40f8da48b008c4d8ee2e28caefbf1e852d1e9d66",
+  "basis": "Four counterbalanced unpartitioned runs per workload. Budget three relative median absolute deviations rounded up to 5 percentage points. Limit p99 increases to 10–25% and bulk losses to 5–20% even on noisy hosts. Each fresh pair must pass. Local loopback budgets only. Calibration baseline SHA-256 e3df351a4cd61e1e76ec1d80e5fd581726d78999827c53190c3c72191525035e",
+  "candidate_revision": "40f8da48b008c4d8ee2e28caefbf1e852d1e9d66",
+  "configuration_sha256": "f13c8afc3bb77fbdb6eb55577902e11c2661dbb64d899348769deecad37b92ca",
+  "limits": {
+    "h2/bulk-down": {
+      "basis": "baseline bytes_per_second median 28246016.00000, MAD 8870765.71429, tolerance 20%.",
+      "min_bulk_throughput_ratio": 0.8
+    },
+    "h2/bulk-down-paused": {
+      "basis": "baseline bytes_per_second median 3431277.71429, MAD 145115.42857, tolerance 15%.",
+      "min_bulk_throughput_ratio": 0.85
+    },
+    "h2/bulk-up": {
+      "basis": "baseline bytes_per_second median 45439853.71429, MAD 15166902.85714, tolerance 20%.",
+      "min_bulk_throughput_ratio": 0.8
+    },
+    "h2/mixed-down": {
+      "basis": "baseline p99_ms median 40.45371, MAD 5.58654, tolerance 25%. baseline bytes_per_second median 25830546.28571, MAD 4180260.57143, tolerance 20%.",
+      "max_p99_regression_percent": 25,
+      "min_bulk_throughput_ratio": 0.8
+    },
+    "h2/mixed-down-paused": {
+      "basis": "baseline p99_ms median 143.69542, MAD 5.16154, tolerance 15%. baseline bytes_per_second median 3473408.00000, MAD 102985.14286, tolerance 10%.",
+      "max_p99_regression_percent": 15,
+      "min_bulk_throughput_ratio": 0.9
+    },
+    "h2/mixed-up": {
+      "basis": "baseline p99_ms median 52.62877, MAD 14.96040, tolerance 25%. baseline bytes_per_second median 22366500.57143, MAD 3576393.14286, tolerance 20%.",
+      "max_p99_regression_percent": 25,
+      "min_bulk_throughput_ratio": 0.8
+    },
+    "h2/rpc-only": {
+      "basis": "baseline p99_ms median 17.19204, MAD 3.68171, tolerance 25%.",
+      "max_p99_regression_percent": 25
+    },
+    "h3/bulk-down": {
+      "basis": "baseline bytes_per_second median 26799542.85714, MAD 8753737.14286, tolerance 20%.",
+      "min_bulk_throughput_ratio": 0.8
+    },
+    "h3/bulk-down-paused": {
+      "basis": "baseline bytes_per_second median 3852580.57143, MAD 28086.85714, tolerance 5%.",
+      "min_bulk_throughput_ratio": 0.95
+    },
+    "h3/bulk-up": {
+      "basis": "baseline bytes_per_second median 16824027.42857, MAD 2527817.14286, tolerance 20%.",
+      "min_bulk_throughput_ratio": 0.8
+    },
+    "h3/mixed-down": {
+      "basis": "baseline p99_ms median 117.67538, MAD 26.36869, tolerance 25%. baseline bytes_per_second median 14328978.28571, MAD 3117641.14286, tolerance 20%.",
+      "max_p99_regression_percent": 25,
+      "min_bulk_throughput_ratio": 0.8
+    },
+    "h3/mixed-down-paused": {
+      "basis": "baseline p99_ms median 43.91044, MAD 5.60585, tolerance 25%. baseline bytes_per_second median 3730870.85714, MAD 46811.42857, tolerance 5%.",
+      "max_p99_regression_percent": 25,
+      "min_bulk_throughput_ratio": 0.95
+    },
+    "h3/mixed-up": {
+      "basis": "baseline p99_ms median 105.03583, MAD 47.50933, tolerance 25%. baseline bytes_per_second median 16444854.85714, MAD 6291456.00000, tolerance 20%.",
+      "max_p99_regression_percent": 25,
+      "min_bulk_throughput_ratio": 0.8
+    },
+    "h3/rpc-only": {
+      "basis": "baseline p99_ms median 35.31385, MAD 5.84046, tolerance 25%.",
+      "max_p99_regression_percent": 25
+    }
+  },
+  "reviewed_at": "2026-12-30T06:12:35+00:00",
+  "reviewed_by": "Codex (local engineering comparison only)",
+  "schema_version": 1,
+  "status": "reviewed"
+}

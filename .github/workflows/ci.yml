@@ -286,6 +286,7 @@ jobs:
           python3 -I -B scripts/test_mesh_release_recovery_plan.py
           python3 -I -B scripts/test_mesh_consumer_update.py
           python3 -I -B scripts/test_mesh_consumer_proposal.py
+          python3 -I -B scripts/test_mesh_mount_pins.py
       - name: Install standalone mesh MSRV
         if: runner.os == 'Linux'
         run: rustup toolchain install 1.95.0 --profile minimal
