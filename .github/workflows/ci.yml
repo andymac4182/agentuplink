@@ -1081,13 +1081,13 @@ jobs:
       - name: Run the Electron utility-process gate
         run: |
           set -euo pipefail
-          display=""
+          gate=(cargo +1.100.1 test --locked -p tunnel-test-harness --test e1_electron_utility)
           if [[ "$RUNNER_OS" == "Linux" ]]; then
-            display="xvfb-run -a"
+            # A new Electron process can connect just as the previous last
+            # X client exits. Keep this job's display alive between clients.
+            gate=(xvfb-run -a --server-args="-screen 0 1280x1024x24 -noreset" "${gate[@]}")
           fi
-          # shellcheck disable=SC2086
-          $display cargo +1.100.1 test --locked -p tunnel-test-harness --test e1_electron_utility \
-            -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/e1-electron.log"
+          "${gate[@]}" -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/e1-electron.log"
           # `--ignored` with a renamed or removed test would pass with nothing
           # run; require all seven cases -- five from the source tree, two
           # packaged -- to have run and passed.
