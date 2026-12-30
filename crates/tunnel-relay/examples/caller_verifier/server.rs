@@ -19,9 +19,8 @@
 //! forgets entries after token expiry. This replay rule is not cluster-wide.
 //!
 //! Routes accepted by this example are fixed:
-//! - service and delegated: unary/echo:invoke or websocket_upgrade/echo:invoke
+//! - service and delegated: unary/echo:invoke or streaming/echo:invoke
 //! - service only: http_forward/http:invoke/non-upgrade
-//! - delegated only: streaming/echo:invoke/non-upgrade
 //! - staff: discovery/devices:list or services:list/non-upgrade
 //! - files and exit_group are recognized route names with no grants
 //!
@@ -472,7 +471,7 @@ impl Verifier {
         let fixture = &self.fixtures.as_ref()?.proxy;
         let expected = match (request.kind.as_str(), request.route.as_str()) {
             ("service", "unary") => &fixture.credential,
-            ("delegated", "websocket_upgrade") => &fixture.delegated_credential,
+            ("delegated", "streaming") => &fixture.delegated_credential,
             _ => return None,
         };
         if request.credential != *expected
@@ -579,13 +578,7 @@ fn route_operation_matches(kind: &str, route: &str, operation: &str, is_upgrade:
         (kind, route, operation, is_upgrade),
         ("service" | "delegated", "unary", "echo:invoke", false)
             | ("service", "http_forward", "http:invoke", false)
-            | ("delegated", "streaming", "echo:invoke", false)
-            | (
-                "service" | "delegated",
-                "websocket_upgrade",
-                "echo:invoke",
-                true
-            )
+            | ("service" | "delegated", "streaming", "echo:invoke", true)
             | (
                 "staff",
                 "discovery",
@@ -1099,8 +1092,7 @@ mod tests {
     fn default_operation(kind: &str, route: &str) -> &'static str {
         match (kind, route) {
             ("service", "http_forward") => "http:invoke",
-            ("service" | "delegated", "unary" | "websocket_upgrade")
-            | ("delegated", "streaming") => "echo:invoke",
+            ("service" | "delegated", "unary" | "streaming") => "echo:invoke",
             ("staff", "discovery") => "devices:list",
             _ => "unknown",
         }
@@ -1119,7 +1111,7 @@ mod tests {
             "request_id": Uuid::new_v4().to_string(),
             "route": route,
             "operation": default_operation(kind, route),
-            "is_upgrade": route == "websocket_upgrade",
+            "is_upgrade": route == "streaming",
             "mode": mode,
             "kind": kind,
             "mechanism": mechanism,
@@ -1300,7 +1292,7 @@ mod tests {
 
         let mut delegated_proxy = request_on_route(
             "delegated",
-            "websocket_upgrade",
+            "streaming",
             "asap",
             &delegated_reference,
             Some(&user_context),

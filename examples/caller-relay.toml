@@ -30,7 +30,8 @@ issuers = ["workload.example"]
 scopes = ["echo:invoke", "http:invoke"]
 
 [[caller_verification.policy]]
-routes = ["streaming", "websocket_upgrade"]
+# The echo WebSocket uses streaming. The file-session upgrade remains disabled.
+routes = ["streaming"]
 kind = "delegated"
 mechanism = "asap"
 issuers = ["workload.example"]

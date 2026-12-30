@@ -77,7 +77,7 @@ context, a provider error or an invalid signature never select another policy.
 | Example routes | Required identity | What the relay looks up |
 | --- | --- | --- |
 | `unary`, `http_forward` | Service bearer from `workload.example` | The service issuer itself |
-| `streaming`, `websocket_upgrade` | Service bearer plus one `User-Context` | The user verified by `people.example`, with the service recorded separately |
+| `streaming` (echo WebSocket) | Service bearer plus one `User-Context` | The user verified by `people.example`, with the service recorded separately |
 | `discovery` | Direct staff bearer | An employee ID from `staff.example` |
 | `files`, `exit_group` | No policy in this example | Denied |
 
@@ -177,7 +177,7 @@ processes out of both accounts.
    seconds with an exclusive expiry and actor windows of at most one hour.
    Omit all credential material. Close the connection.
 
-The relay accepts at most 16 KiB per credential. The default exchange deadline
+The relay accepts at most 8 KiB per credential field, including the bearer scheme. The default exchange deadline
 is 500 ms and the default in-flight cap is 32. Set `timeout_ms` in 1–5000
 and `max_in_flight` in 1–256. Excess work is refused immediately. The relay
 does not retry, cache successful decisions or follow token-supplied URLs.
