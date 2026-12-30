@@ -10,7 +10,6 @@ use crate::{
     cloudfront::{self, HeaderMode, SyntheticCloudFront},
 };
 use chrono::Utc;
-use futures_util::SinkExt;
 use rustls::{ClientConfig, pki_types::ServerName};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
@@ -736,7 +735,8 @@ async fn revoke_device_credential(
         .await
         .map_err(|error| {
             HarnessError::Redis(format!("revoking protected-proxy credential: {error}"))
-        })
+        })?;
+    Ok(())
 }
 
 fn viewer_client_tls(

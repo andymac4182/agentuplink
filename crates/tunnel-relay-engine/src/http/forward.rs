@@ -707,18 +707,20 @@ fn refused_credential(
         CallerRoute::ExitGroup => "exit-group",
         _ => "http-forward",
     };
-    let mut response = caller_authentication_response(error, route_label);
-    if let Some(challenge) = authorization::caller_bearer_challenge(
-        authorization::resource_origin(exports, headers, uri).as_deref(),
-        &authorization::resource_path(exports, uri),
+    let response = caller_authentication_response(error, route_label);
+    // Advertise a protected-resource URL only for a provider that actually
+    // publishes it. A local handoff has no OAuth authorization server.
+    if caller_auth.metadata_for(route).is_none() {
+        return response;
+    }
+    authorization::with_bearer_challenge(
+        response,
+        exports,
+        headers,
+        uri,
         error,
         &authorization::scopes_supported_for_caller_auth(caller_auth, route),
-    ) {
-        response
-            .headers_mut()
-            .insert(header::WWW_AUTHENTICATE, challenge);
-    }
-    response
+    )
 }
 
 /// On the answer of a call that the exit refused because its offer had ended.

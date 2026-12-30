@@ -309,31 +309,6 @@ pub(super) async fn resolve(
         .map_err(|error| caller_authentication_response(&error, route))
 }
 
-/// Resolve one required operation permission and the service in one
-/// catalog-authoritative read where the backend supports it.
-pub(super) async fn resolve_for_service(
-    state: &HttpState,
-    caller: VerifiedCaller,
-    route: CallerRoute,
-    query: tunnel_catalog::ServiceQuery<'_>,
-    route_label: &'static str,
-) -> Result<
-    (
-        tunnel_catalog::ValidatedAccessToken,
-        Option<tunnel_catalog::ServiceRead>,
-    ),
-    Response,
-> {
-    let Some(catalog) = state.catalog.as_ref() else {
-        return Err(catalog_missing_response());
-    };
-    state
-        .caller_auth
-        .resolve_for_service(&**catalog, caller, None, route, query)
-        .await
-        .map_err(|error| caller_authentication_response(&error, route_label))
-}
-
 pub(super) async fn resolve_for_scope(
     state: &HttpState,
     caller: VerifiedCaller,
@@ -526,25 +501,6 @@ pub(crate) fn log_consumer_grant_refusal(
     );
 }
 
-/// Map a consumer authentication failure onto the flat-body routes' public
-/// response, and log it (M6-C52).  Every outcome remains `not_dispatched`:
-/// none reaches an owner.
-pub(super) fn consumer_authentication_response(error: &OidcError, route: &'static str) -> Response {
-    let refusal = classify_consumer_refusal(error);
-    log_consumer_refusal(route, &refusal);
-    let code = match refusal.status {
-        StatusCode::SERVICE_UNAVAILABLE => "AUTHORIZATION_UNAVAILABLE",
-        StatusCode::FORBIDDEN => "FORBIDDEN",
-        _ => "UNAUTHORIZED",
-    };
-    refusal.with_bearer_challenge(error_response(
-        refusal.status,
-        code,
-        refusal.message,
-        "not_dispatched",
-    ))
-}
-
 /// Render provider-neutral caller refusals without including provider error
 /// text, credentials, or identity claims in responses or logs.
 pub(super) fn caller_authentication_response(
@@ -581,26 +537,28 @@ pub(super) fn classify_caller_refusal(error: &CallerAuthError) -> ConsumerRefusa
             None,
         ),
         CallerAuthError::Verification(CallerVerificationError::Unavailable)
-        | CallerAuthError::InvalidPolicy
-        | CallerAuthError::RouteNotConfigured => (
+        | CallerAuthError::InvalidPolicy => (
             StatusCode::SERVICE_UNAVAILABLE,
             "consumer authorization is unavailable",
             "verifier_unavailable",
             None,
         ),
-        CallerAuthError::MissingCredential => (
+        CallerAuthError::MissingCredential
+        | CallerAuthError::Verification(CallerVerificationError::MissingCredential) => (
             StatusCode::UNAUTHORIZED,
             "a consumer access token is required",
             "credential_missing",
             Some("Bearer"),
         ),
-        CallerAuthError::InsufficientPermission => (
+        CallerAuthError::InsufficientPermission
+        | CallerAuthError::Verification(CallerVerificationError::InsufficientPermission) => (
             StatusCode::FORBIDDEN,
             "the consumer identity does not grant this route's permission",
             "permission",
             Some("Bearer error=\"insufficient_scope\""),
         ),
-        CallerAuthError::ActorNotAllowed
+        CallerAuthError::RouteNotConfigured
+        | CallerAuthError::ActorNotAllowed
         | CallerAuthError::DelegationNotAllowed
         | CallerAuthError::IssuerNotAllowed
         | CallerAuthError::PermissionOutsideCeiling

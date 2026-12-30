@@ -113,9 +113,10 @@ pub use http::forward::{
 pub use http::{
     ConsumerUpgradeBarrier, ControlAttachBarrier, DeviceKeyProofConfig, DeviceKeyProofConfigError,
     MAX_KEY_PROOF_HOSTNAMES, MAX_PENDING_DEVICE_PROOFS, PeerAdmissionBarrier, PeerAdmissionScope,
-    consumer_router, device_router, device_router_with_key_proof,
+    consumer_router, consumer_router_with_caller_auth, device_router, device_router_with_key_proof,
     device_router_with_peer_and_barrier, peer_ingress_handler,
-    peer_ingress_handler_with_http_forward, router, router_with_peer,
+    peer_ingress_handler_with_caller_auth, peer_ingress_handler_with_http_forward, router,
+    router_with_caller_auth, router_with_peer,
 };
 pub use membership_runtime::{
     AdmissionDeadline, CheckpointAuthority, CheckpointAuthorityError, CheckpointRequest,

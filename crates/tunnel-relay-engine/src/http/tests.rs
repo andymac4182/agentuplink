@@ -1783,8 +1783,8 @@ async fn stream_limit_response_is_exactly_bounded_and_pre_dispatch() {
 
 #[cfg(test)]
 mod consumer_authentication_status_tests {
-    use super::super::{StatusCode, consumer_authentication_response};
-    use tunnel_catalog::{CatalogError, OidcError};
+    use super::super::{StatusCode, caller_authentication_response};
+    use tunnel_catalog::{CallerAuthError, CallerVerificationError, CatalogError};
 
     #[tokio::test]
     async fn a_catalog_failure_is_unavailable_not_a_credential_rejection() {
@@ -1792,10 +1792,11 @@ mod consumer_authentication_status_tests {
         // consumer holding good credentials that they were refused, and is
         // indistinguishable at the HTTP boundary from a real refusal.
         for error in [
-            OidcError::Catalog(CatalogError::Conflict("catalog unreachable")),
-            OidcError::InvalidConfiguration,
+            CallerAuthError::Catalog(CatalogError::Conflict("catalog unreachable")),
+            CallerAuthError::InvalidPolicy,
+            CallerAuthError::Verification(CallerVerificationError::Unavailable),
         ] {
-            let response = consumer_authentication_response(&error, "unit");
+            let response = caller_authentication_response(&error, "unit");
             assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
             assert!(
                 !response
@@ -1818,21 +1819,21 @@ mod consumer_authentication_status_tests {
         // `InsufficientScope` is no longer among them: since M6-C53 it is a
         // `403`, asserted in `consumer_refusal_tests`.
         for error in [
-            OidcError::MissingBearer,
-            OidcError::InvalidToken,
-            OidcError::ClaimsRejected,
-            OidcError::DisallowedAlgorithm,
-            OidcError::MissingKeyId,
-            OidcError::UnknownKey,
-            OidcError::UnknownConsumer,
+            CallerAuthError::MissingCredential,
+            CallerAuthError::Verification(CallerVerificationError::InvalidCredential),
+            CallerAuthError::Verification(CallerVerificationError::Rejected),
+            CallerAuthError::AmbiguousCredential,
+            CallerAuthError::UnexpectedCredential,
+            CallerAuthError::Expired,
+            CallerAuthError::UnknownConsumer,
         ] {
-            let response = consumer_authentication_response(&error, "unit");
+            let response = caller_authentication_response(&error, "unit");
             assert_eq!(
                 response.status(),
                 StatusCode::UNAUTHORIZED,
                 "an evaluated credential failure must stay a rejection"
             );
-            let expected = if matches!(error, OidcError::MissingBearer) {
+            let expected = if matches!(error, CallerAuthError::MissingCredential) {
                 "Bearer"
             } else {
                 "Bearer error=\"invalid_token\""

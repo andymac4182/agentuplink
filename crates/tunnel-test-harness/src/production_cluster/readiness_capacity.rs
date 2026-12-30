@@ -662,8 +662,6 @@ async fn run(
             ..OidcTokenOptions::default()
         },
     )?;
-    let oidc = harness.production_oidc_verifier()?;
-    let verified_caller = verified_caller(&oidc, &token)?;
     let profile_root = tempdir().map_err(HarnessError::Io)?;
     let mut profiles = Vec::with_capacity(devices.len());
     for (index, device) in devices.iter().enumerate() {
@@ -728,6 +726,7 @@ async fn run_capacity_phase(
     resources: &mut CapacityResources,
 ) -> Result<PeerCapacityEvidence> {
     let phase_started = Instant::now();
+    let verified_caller = verified_caller(harness.production_oidc_verifier()?.as_ref(), token)?;
     if resources.profiles.len() != devices.len() {
         return Err(HarnessError::InvalidInput(
             "peer-capacity profile/resource count changed before client startup".into(),

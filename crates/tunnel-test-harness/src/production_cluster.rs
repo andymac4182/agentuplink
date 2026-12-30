@@ -6467,6 +6467,7 @@ async fn start_relay(
         device_follow_network: false,
         device_tcp_slow_start: Default::default(),
         cloudfront: None,
+        protected_proxy: None,
         oidc_issuer: harness.oidc.issuer.clone(),
         oidc_audience: vec![harness.oidc.audience.clone()],
         oidc_jwks_path: oidc_jwks_path.into(),
@@ -6614,6 +6615,7 @@ async fn start_relay(
                 device_masque_restart: None,
                 cloudfront: None,
                 protected_proxy: None,
+                consumer_proxy_pins: None,
                 consumer: AcceptedSocketOptions {
                     send_buffer_bytes: consumer_send_buffer_bytes,
                     diagnostics: consumer_socket_diagnostics.clone(),

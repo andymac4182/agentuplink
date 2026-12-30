@@ -14,11 +14,10 @@ pub fn peer_ingress_handler(
     local_node_id: String,
     local_boot_id: String,
 ) -> impl PeerIngressHandler {
-    let caller_auth = Arc::new(CallerAuth::oidc(oidc).expect("valid OIDC caller policy"));
     peer_ingress_handler_with_http_forward(
         handle,
         catalog,
-        caller_auth,
+        oidc,
         local_node_id,
         local_boot_id,
         None,
@@ -29,6 +28,27 @@ pub fn peer_ingress_handler(
 /// `http-forward/1` exchanges against `http_forward`'s profile.  Without an
 /// export the owner refuses forwarded HTTP streams.
 pub fn peer_ingress_handler_with_http_forward(
+    handle: RelayHandle,
+    catalog: SharedCatalog,
+    oidc: Arc<OidcVerifier>,
+    local_node_id: String,
+    local_boot_id: String,
+    http_forward: Option<crate::http::forward::HttpForwardExports>,
+) -> impl PeerIngressHandler {
+    let auth = Arc::new(CallerAuth::oidc(oidc).expect("valid OIDC caller policy"));
+    peer_ingress_handler_with_caller_auth(
+        handle,
+        catalog,
+        auth,
+        local_node_id,
+        local_boot_id,
+        http_forward,
+    )
+}
+
+/// Build the private owner callback with the same route policy used at
+/// ingress. Only verified, owner-bound contexts are accepted on this path.
+pub fn peer_ingress_handler_with_caller_auth(
     handle: RelayHandle,
     catalog: SharedCatalog,
     caller_auth: Arc<CallerAuth>,

@@ -245,6 +245,18 @@ pub enum CallerContextError {
     InvalidPermissions,
 }
 
+impl std::fmt::Display for CallerContextError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::InvalidIdentity => "invalid caller identity",
+            Self::InvalidDelegatedUser => "invalid delegated user",
+            Self::InvalidPermissions => "invalid caller permissions",
+        })
+    }
+}
+
+impl std::error::Error for CallerContextError {}
+
 /// Hard bounds on verified permissions carried in memory or an owner envelope.
 pub const MAX_CALLER_PERMISSIONS: usize = 32;
 pub const MAX_CALLER_PERMISSION_BYTES: usize = 64;

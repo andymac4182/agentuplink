@@ -955,7 +955,9 @@ impl HttpState {
         if let Some(place) = line.place_now() {
             return Ok((caller, place));
         }
-        let caller_key = tunnel_catalog::CallerKey::from_bytes(caller.admission_key());
+        let identity = caller.admission_key();
+        let expires_at = caller.expires_at;
+        let caller_key = tunnel_catalog::CallerKey::from_bytes(identity);
         let retained = RetainedCaller::for_wait(&self.caller_auth, context.route, caller);
         let counters = self.handle.http_forward_diagnostics().call_waits();
         let place = line.place_later(caller_key, counters).await;
@@ -967,7 +969,14 @@ impl HttpState {
             return Err(NotEntered::Unready);
         }
         // Reusable credentials must still verify against the current keys.
-        let caller = verify(retained).await?;
+        let mut caller = verify(retained).await?;
+        if caller.admission_key() != identity {
+            return Err(NotEntered::Refused(CallerAuthError::InvalidContext));
+        }
+        caller.expires_at = caller.expires_at.min(expires_at);
+        if !caller.is_live_at(Utc::now()) {
+            return Err(NotEntered::Refused(CallerAuthError::Expired));
+        }
         Ok((caller, place))
     }
 }
@@ -1551,7 +1560,10 @@ pub(crate) use self::discovery::*;
 use self::errors::*;
 pub(crate) use self::peer_ingress::*;
 
-pub use self::peer_ingress::{peer_ingress_handler, peer_ingress_handler_with_http_forward};
+pub use self::peer_ingress::{
+    peer_ingress_handler, peer_ingress_handler_with_caller_auth,
+    peer_ingress_handler_with_http_forward,
+};
 
 #[cfg(test)]
 mod tests;
