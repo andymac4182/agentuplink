@@ -48,7 +48,12 @@ fn one_peer_can_replace_within_its_cap_while_another_stays_live_until_global_ful
     ));
     let usage = b.usage();
     assert_eq!(usage.peer.connections.used, 1);
-    assert_eq!(usage.peer.connections.high_water, 1);
+    // B held a provisional second slot until the global check refused.
+    // Its current count rolls back, while its high-water mark records both.
+    assert_eq!(usage.peer.connections.high_water, 2);
+    assert_eq!(usage.peer.connections.limit_hits, 0);
+    assert_eq!(usage.global.connections.limit_hits, 1);
+    assert_eq!(a.usage().peer.connections.limit_hits, 1);
     assert_eq!(usage.global.connections.used, 3);
     assert_eq!(usage.global.connections.high_water, 3);
     drop((a1, replacement, b0));
