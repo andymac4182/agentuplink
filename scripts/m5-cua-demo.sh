@@ -490,7 +490,10 @@ case "${owner}" in 'users:(("sshd" '|'users:(("sshd-session" ') ;; *) false;; es
 log "guest 127.0.0.1:${GUEST_PORT} forwards to the relay's device listener over SSH"
 
 # ---- connect the device (guest), opted in to Lane B ----------------------------
-gexec sudo -u cua bash -c "setsid bash -c 'echo \$\$ >${GD}/client.pid.tmp; mv ${GD}/client.pid.tmp ${GD}/client.pid; exec env AGENT_TUNNEL_CUA_LANE_B=1 TUNNEL_DEADMAN_BIN=/opt/agentuplink/bin/tunnel-deadman /opt/agentuplink/bin/tunnel-exit-node connect --config ${GD}/client.toml --json' >${GD}/connect.log 2>&1 </dev/null &"
+# Forward only the documented boolean switch into the guest command.
+exchange_log=0
+if [ "${AGENT_TUNNEL_HTTP_EXCHANGE_LOG:-0}" = 1 ]; then exchange_log=1; fi
+gexec sudo -u cua bash -c "setsid bash -c 'echo \$\$ >${GD}/client.pid.tmp; mv ${GD}/client.pid.tmp ${GD}/client.pid; exec env AGENT_TUNNEL_HTTP_EXCHANGE_LOG=${exchange_log} AGENT_TUNNEL_CUA_LANE_B=1 TUNNEL_DEADMAN_BIN=/opt/agentuplink/bin/tunnel-deadman /opt/agentuplink/bin/tunnel-exit-node connect --config ${GD}/client.toml --json' >${GD}/connect.log 2>&1 </dev/null &"
 CLEANUP+=("${TART} exec ${VM} sudo pkill -u cua -f 'tunnel-exit-node connect' 2>/dev/null")
 for _ in $(seq 1 100); do
   gexec sudo -u cua grep -q '"ready"' "${GD}/connect.log" 2>/dev/null && break
