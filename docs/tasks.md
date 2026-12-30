@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T20:32:24+10:00
+Last updated: 2026-12-30T20:37:07+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2176,6 +2176,7 @@ cargo test --workspace --locked
 | PERF-HOST-52 | [ ] Keep a single receive charge and decode whole cluster records without batch allocations. | in progress | Codex | Use the same owned receive interface as mount-rs. Preserve validation, admission deadlines, partial records and byte accounting across retries and cancellation. Compare allocations and run the mesh and relay suites. | — |
 | PERF-HOST-53 | [ ] Park idle eviction behind live handles and share retirement storage. | in progress | Codex | Without traffic, a held link is sampled four times per minute. Keep the 1 to 1.25 idle-timeout bound after release and preserve permit, cancellation and retirement ordering. Check both transports and repeat the full-population comparison. | — |
 | PERF-HOST-55 | [ ] Order checkout and stream handoff against idle eviction. | in progress | Codex | A paused caller can publish its use before it holds the link, or install a newly dialed link after an idle claim. Cover both claim orderings and fresh replacement paths with a paused clock. Repeat the pool and live transport suites. | — |
+| PERF-HOST-54 | [ ] Port the mount-rs Rustls packet number space handling and refresh WebSocket size defaults. | in progress | Codex | Exercise both Quinn event representations and fragmentation. Keep the configured AWS-LC provider and explicit limits. | — |
 
 ### Idle connections on the relay
 
@@ -6888,3 +6889,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T20:27:32+10:00 | PERF-HOST-53 | Share retirement state | Replace the per-link watch channel and separate retirement allocation with two permanent flags and a broadcast alongside the existing counters. Verify registration before retirement, late observers, cancellation and wake delivery. |
 | 2026-12-30T20:28:49+10:00 | PERF-HOST-53 | Park checked-out links | Set a waiting bit while handles are held. The last owner wakes waiters, which recheck both handles and permits. Include cancellation, reacquisition and a stream that outlives its last handle. |
 | 2026-12-30T20:29:19+10:00 | PERF-HOST-55 | new scope | Order checkout and stream handoff against idle eviction. A paused caller can publish its use before it holds the link, or install a newly dialed link after an idle claim. Cover both claim orderings and fresh replacement paths with a paused clock. Repeat the pool and live transport suites. |
+| 2026-12-30T20:34:05+10:00 | PERF-HOST-54 | new scope | Port the mount-rs Rustls packet number space handling and refresh WebSocket size defaults. Exercise both Quinn event representations and fragmentation. Keep the configured AWS-LC provider and explicit limits. |
+| 2026-12-30T20:37:07+10:00 | PERF-HOST-54 | Port and test both local patches | On macOS arm64 Rust 1.100.1, locked Quinn tests passed in both queue layouts (349 unit and three doc tests each), including packet-space boundaries. Both allocation checks, 47 Tungstenite 0.29.0 tests, 23 release controls and the crypto provider check passed. Repeat workspace tests and live carriers. |

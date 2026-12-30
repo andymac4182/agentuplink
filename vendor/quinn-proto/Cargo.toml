@@ -111,7 +111,7 @@ version = "0.10"
 version = "2"
 
 [dependencies.rustls]
-version = "0.23.5"
+version = "0.23.49"
 features = ["std"]
 optional = true
 default-features = false
