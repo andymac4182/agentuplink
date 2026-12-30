@@ -29,6 +29,7 @@ struct Machine {
     directory: PathBuf,
     redis_port: u16,
     relay_port: u16,
+    front: tokio::task::JoinHandle<()>,
     redis: Option<Child>,
     relay: Option<Child>,
     tls: Arc<rustls::ClientConfig>,
@@ -46,7 +47,7 @@ impl Machine {
         let ca = ca.self_signed(&ca_key).expect("CA");
         let issuer = rcgen::Issuer::from_ca_cert_der(ca.der(), &ca_key).expect("issuer");
         let key = rcgen::KeyPair::generate().expect("key");
-        let names = vec!["localhost".to_owned(), format!("*.{DOMAIN}")];
+        let names = vec!["127.0.0.1".to_owned(), format!("*.{DOMAIN}")];
         let certificate = rcgen::CertificateParams::new(names)
             .expect("names")
             .signed_by(&key, &issuer)
@@ -61,10 +62,13 @@ impl Machine {
         }
         private(&directory.join("key.pem"));
         let (redis_port, relay_port) = (free_port(), free_port());
-        let front = redis_over_tls(redis_port, &chain, &key).await;
+        let (address, front) = redis_over_tls(redis_port, &chain, &key).await;
         let at = directory.display();
+        // Dial just the listener we bound. With localhost, the client also
+        // races an unbound ::1 on dual-stack hosts. During an outage the
+        // last failed dial decides whether health says io or refused.
         let config = format!(
-            r#"redis_url = "rediss://localhost:{}/0"
+            r#"redis_url = "rediss://{address}/0"
 redis_tls_root_ca_path = "{at}/ca.pem"
 redis_namespace = "restart"
 deployment_incarnation = "one"
@@ -76,8 +80,7 @@ public_port = {relay_port}
 tls_cert_chain = "{at}/chain.pem"
 tls_private_key = "{at}/key.pem"
 state_dir = "{at}/state"
-"#,
-            front.port()
+"#
         );
         fs::write(directory.join("relay.toml"), config).expect("write");
         let tenant = "label = \"home\"\nname = \"Home\"\n[passkeys]\n";
@@ -91,6 +94,7 @@ state_dir = "{at}/state"
             directory,
             redis_port,
             relay_port,
+            front,
             redis: None,
             relay: None,
             tls,
@@ -260,6 +264,7 @@ state_dir = "{at}/state"
 
 impl Drop for Machine {
     fn drop(&mut self) {
+        self.front.abort();
         stop(self.relay.take(), "KILL");
         stop(self.redis.take(), "KILL");
         let _ = fs::remove_dir_all(&self.directory);
@@ -309,7 +314,11 @@ fn copy(from: &Path, to: &Path) {
 }
 
 /// The relay takes a Redis with a private CA over TLS only.
-async fn redis_over_tls(port: u16, chain: &str, key: &str) -> SocketAddr {
+async fn redis_over_tls(
+    port: u16,
+    chain: &str,
+    key: &str,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let tls = tunnel_identity::load_server_config_from_pem_with_alpn(
         chain.as_bytes(),
         key.as_bytes(),
@@ -320,7 +329,7 @@ async fn redis_over_tls(port: u16, chain: &str, key: &str) -> SocketAddr {
     let acceptor = TlsAcceptor::from(tls);
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");
-    tokio::spawn(async move {
+    let front = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
@@ -330,7 +339,20 @@ async fn redis_over_tls(port: u16, chain: &str, key: &str) -> SocketAddr {
             });
         }
     });
-    address
+    (address, front)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn startup_distinguishes_an_offline_redis_from_a_closed_tls_listener() {
+    let mut machine = Machine::new().await;
+    machine.start_relay();
+    // The proxy accepts the connection but cannot reach Redis.
+    machine.until("io").await;
+    // Close only the proxy. The same relay now gets a TCP refusal.
+    machine.front.abort();
+    let stopped = (&mut machine.front).await.expect_err("cancelled listener");
+    assert!(stopped.is_cancelled());
+    machine.until("refused").await;
 }
 
 /// A machine whose relay has served, with one tenant.
