@@ -733,10 +733,12 @@ fn serve(child: &mut Child, home: &Path, mut input: io::Stdin) -> io::Result<()>
         }
         if exited {
             // Never echo a startup log. It can contain synthetic ACL options.
-            if log
-                .lines()
-                .any(|s| s.contains("Address already in use") && s.contains("bind"))
-            {
+            // Linux glibc and musl render EADDRINUSE differently. Only
+            // accept a bind failure, never an unrelated startup error.
+            if log.lines().any(|line| {
+                line.ends_with("bind: Address already in use")
+                    || line.ends_with("bind: Address in use")
+            }) {
                 return output.write_all(&0_u32.to_be_bytes());
             }
             return Err(io::Error::other("Redis exited during startup"));

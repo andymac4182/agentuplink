@@ -485,6 +485,43 @@ impl<A: PoolAdapter> Pool<A> {
         F: FnOnce(Dial<A>) -> Fut,
         Fut: Future<Output = Result<Arc<A::Link>, E>>,
     {
+        self.checkout_prepared(
+            request,
+            |_| std::future::ready(Ok::<(), E>(())),
+            move |request, ()| dial(request),
+        )
+        .await
+    }
+
+    /// Check out a pooled link, preparing an external resource before taking
+    /// this pool's link permit when a new link is needed.
+    ///
+    /// `prepare` runs only after the pool grants this caller the dial turn,
+    /// after the predecessor has shut down, and before `link_permit` waits on
+    /// the pool's local connection ceiling. Its future uses the request's
+    /// absolute deadline and pool cancellation token. The prepared value is
+    /// passed to `dial`, and is dropped if pool capacity or dialing fails.
+    /// This lets callers wait for a peer-wide budget without reserving a local
+    /// pool slot while they wait. Reused links skip `prepare` entirely.
+    /// If all local slots are taken, the pool's release grace period runs
+    /// concurrently with preparation. Continued local exhaustion cancels
+    /// preparation and returns [`PoolError::Capacity`].
+    ///
+    /// # Errors
+    /// Whatever `prepare` or `dial` returns, or why the pool refused.
+    pub async fn checkout_prepared<E, P, PFut, F, Fut, Prepared>(
+        &self,
+        request: Request<A>,
+        prepare: P,
+        dial: F,
+    ) -> Result<Checkout<A::Link>, E>
+    where
+        E: From<PoolError>,
+        P: FnOnce(Instant) -> PFut,
+        PFut: Future<Output = Result<Prepared, E>>,
+        F: FnOnce(Dial<A>, Prepared) -> Fut,
+        Fut: Future<Output = Result<Arc<A::Link>, E>>,
+    {
         let Request {
             key,
             any_link,
@@ -515,14 +552,37 @@ impl<A: PoolAdapter> Pool<A> {
             // How the predecessor ended says nothing about this dial.
             let _ = previous.shutdown(deadline).await;
         }
-        let link = dial(Dial {
-            key: granted.key,
-            epoch: granted.epoch,
-            begin_with: granted.begin_with,
-            peer_closes: granted.peer_closes,
-            deadline,
-            permit: self.link_permit(deadline).await?,
-        })
+        // The local pool and an external budget may both be full because
+        // of the same live link. Start the local grace period now, without
+        // holding a local slot while waiting for external admission.
+        let preparing = within_deadline(&self.cancel, deadline, prepare(deadline));
+        let (prepared, permit_deadline) = if self.permits.available_permits() == 0 {
+            let grace = deadline.min(Instant::now() + self.permit_grace);
+            tokio::pin!(preparing);
+            match timeout_at(grace, &mut preparing).await {
+                Ok(result) => (result??, grace),
+                Err(_) if self.permits.available_permits() == 0 => {
+                    return Err(PoolError::Capacity.into());
+                }
+                // A local slot returned. Keep the same external reservation
+                // attempt and its original deadline; do not start it over.
+                Err(_) => (preparing.await??, deadline),
+            }
+        } else {
+            (preparing.await??, deadline)
+        };
+        let permit = self.link_permit(permit_deadline).await?;
+        let link = dial(
+            Dial {
+                key: granted.key,
+                epoch: granted.epoch,
+                begin_with: granted.begin_with,
+                peer_closes: granted.peer_closes,
+                deadline,
+                permit,
+            },
+            prepared,
+        )
         .await?;
         let handle = self.finish(turn, link).await?;
         Ok(Checkout {

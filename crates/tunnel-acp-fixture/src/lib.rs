@@ -120,6 +120,13 @@ const WAITER_QUEUE: usize = 64;
 
 /// Run the synthetic agent on stdin/stdout until stdin closes.
 pub async fn run_agent() {
+    run_agent_with_session_options(false).await;
+}
+
+/// Run the fixture with an optional `sessionCapabilities.options` capability.
+/// The bridge integration tests use this to exercise both agent declarations
+/// through the real initialization and session setup calls.
+pub async fn run_agent_with_session_options(session_options: bool) {
     let (out, mut outbox) = mpsc::channel::<String>(64);
     let writer = tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
@@ -166,12 +173,22 @@ pub async fn run_agent() {
         match method {
             Some("initialize") => {
                 if let Some(id) = id {
+                    let session_capabilities = if session_options {
+                        json!({"options": {}})
+                    } else {
+                        json!({})
+                    };
                     let _ = out
                         .send(
                             json!({
                                 "jsonrpc": "2.0",
                                 "id": id,
-                                "result": {"protocolVersion": 1, "agentCapabilities": {}},
+                                "result": {
+                                    "protocolVersion": 1,
+                                    "agentCapabilities": {
+                                        "sessionCapabilities": session_capabilities
+                                    },
+                                },
                             })
                             .to_string(),
                         )
@@ -182,11 +199,52 @@ pub async fn run_agent() {
                 sessions += 1;
                 let session = format!("session-{sessions}");
                 if let Some(id) = id {
+                    let mut result = json!({"sessionId": session});
+                    if session_options {
+                        let requested_model = message
+                            .pointer("/params/configOptions")
+                            .and_then(Value::as_array)
+                            .and_then(|options| {
+                                options.iter().find(|option| {
+                                    option.get("configId").and_then(Value::as_str) == Some("model")
+                                })
+                            })
+                            .and_then(|option| option.get("value"))
+                            .and_then(Value::as_str);
+                        let model_value = match requested_model {
+                            Some("fast") => "agent-fast",
+                            _ => "agent-default",
+                        };
+                        result["configOptions"] = json!([
+                            {
+                                "id": "model",
+                                "name": "Model",
+                                "type": "select",
+                                "currentValue": model_value,
+                                "options": [
+                                    {"value": "agent-fast", "name": "Agent fast"},
+                                    {"value": "agent-default", "name": "Agent default"}
+                                ]
+                            },
+                            {
+                                "id": "reasoning",
+                                "name": "Reasoning",
+                                "type": "select",
+                                "currentValue": "balanced",
+                                "options": [
+                                    {"value": "balanced", "name": "Balanced"},
+                                    {"value": "deep", "name": "Deep"}
+                                ]
+                            }
+                        ]);
+                        // These fields demonstrate that the bridge returns
+                        // only sessionId and typed configOptions, rather than
+                        // passing unrelated child response data through.
+                        result["fixturePrivate"] = json!("must not reach the host");
+                        result["modes"] = json!({"currentModeId": "code"});
+                    }
                     let _ = out
-                        .send(
-                            json!({"jsonrpc": "2.0", "id": id, "result": {"sessionId": session}})
-                                .to_string(),
-                        )
+                        .send(json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string())
                         .await;
                 }
             }

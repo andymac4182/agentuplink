@@ -1155,7 +1155,7 @@ pub(super) fn peer_destination(
         .peer_endpoint()
         .parse::<SocketAddr>()
         .map_err(|error| PeerRuntimeError::InvalidEndpoint(error.to_string()))?;
-    Ok(PeerDestination::new(address, binding.server_name()))
+    Ok(PeerDestination::new(address, binding.server_name()).with_peer_id(binding.node_id()))
 }
 
 pub(super) const fn route_path(route: InternalRoute) -> &'static str {

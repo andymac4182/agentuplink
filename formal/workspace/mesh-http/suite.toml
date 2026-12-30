@@ -1,8 +1,14 @@
+harness_timeout_seconds = 300
+
 theorems = [
   "MeshHttp.connection_refusal_rolls_back_stream",
   "MeshHttp.accepted_state_respects_both_limits",
+  "MeshHttp.shared_refusal_restores_local_counters",
+  "MeshHttp.zero_bytes_skip_shared_reservation",
+  "MeshHttp.accepted_and_released_recovers_all_three",
 ]
 source_check = true
 
 [harnesses]
 body_reservation_bounds_both_counters_and_rolls_back_refusal = 4
+shared_refusal_or_final_release_restores_every_counter = 4

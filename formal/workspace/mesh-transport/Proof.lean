@@ -75,3 +75,204 @@ theorem short_recovery_keeps_backoff (current initial activeFor : Nat)
   simp [afterRecoveredFailure, Nat.not_lt.mpr short_enough]
 
 end CarrierBackoff
+
+namespace PeerAdmission
+
+def nextUsed (used requested maximum : Nat) : Option Nat :=
+  if requested = 0 then none
+  else if used + requested ≤ maximum then some (used + requested)
+  else none
+
+theorem accepted_reservation_is_nonzero_bounded
+    (used requested maximum next : Nat)
+    (accepted : nextUsed used requested maximum = some next) :
+    0 < requested ∧ next = used + requested ∧ next ≤ maximum := by
+  by_cases zero : requested = 0
+  · simp [nextUsed, zero] at accepted
+  · by_cases fits : used + requested ≤ maximum
+    · simp [nextUsed, zero, fits] at accepted
+      omega
+    · simp [nextUsed, zero, fits] at accepted
+
+theorem zero_reservation_is_rejected (used maximum : Nat) :
+    nextUsed used 0 maximum = none := by
+  simp [nextUsed]
+
+theorem over_limit_reservation_is_rejected
+    (used requested maximum : Nat)
+    (nonzero : 0 < requested)
+    (over : maximum < used + requested) :
+    nextUsed used requested maximum = none := by
+  simp [nextUsed, Nat.ne_of_gt nonzero, Nat.not_le_of_gt over]
+
+end PeerAdmission
+
+namespace PeerIsolation
+
+def acquire (held maximum : Nat) : Option Nat :=
+  if held < maximum then some (held + 1) else none
+
+def release (held : Nat) : Option Nat :=
+  if held = 0 then none else some (held - 1)
+
+theorem acquired_slots_return_without_leaking (held maximum next : Nat)
+    (accepted : acquire held maximum = some next) :
+    next ≤ maximum ∧ release next = some held := by
+  unfold acquire at accepted
+  split at accepted
+  · simp at accepted
+    subst next
+    simp [release]
+    omega
+  · contradiction
+
+theorem class_limits_preserve_shared_bound (rpc bulk rpcCap bulkCap ceiling : Nat)
+    (withinRpc : rpc ≤ rpcCap) (withinBulk : bulk ≤ bulkCap)
+    (partition : rpcCap + bulkCap ≤ ceiling) :
+    rpc + bulk ≤ ceiling := by
+  omega
+
+theorem bulk_saturation_preserves_rpc_capacity (rpc bulk rpcCap bulkCap ceiling : Nat)
+    (room : rpc < rpcCap) (bounded : bulk ≤ bulkCap)
+    (partition : rpcCap + bulkCap ≤ ceiling) :
+    rpc + 1 + bulk ≤ ceiling := by
+  omega
+
+end PeerIsolation
+
+namespace H2SenderWindow
+
+def U32Max : Nat := 4294967295
+
+def capped (weight capacity : Nat) : Nat :=
+  if weight ≤ capacity then weight else capacity
+
+def senderWeight (bytes wordMax : Nat) (lowCredit : Bool) : Nat :=
+  if lowCredit then capped (2 * bytes) wordMax else bytes
+
+def senderUnits (bytes capacity wordMax : Nat) (lowCredit : Bool) : Nat :=
+  capped (senderWeight bytes wordMax lowCredit) capacity
+
+theorem capped_le_capacity (weight capacity : Nat) :
+    capped weight capacity ≤ capacity := by
+  unfold capped
+  split <;> omega
+
+theorem capped_le_weight (weight capacity : Nat) :
+    capped weight capacity ≤ weight := by
+  unfold capped
+  split <;> omega
+
+theorem capped_positive (weight capacity : Nat)
+    (weightPositive : 0 < weight) (capacityPositive : 0 < capacity) :
+    0 < capped weight capacity := by
+  unfold capped
+  split <;> omega
+
+theorem capped_is_weight_when_admissible (weight capacity : Nat)
+    (admissible : weight ≤ capacity) :
+    capped weight capacity = weight := by
+  simp [capped, admissible]
+
+theorem capped_is_capacity_when_over (weight capacity : Nat)
+    (over : capacity < weight) :
+    capped weight capacity = capacity := by
+  simp [capped, Nat.not_le_of_gt over]
+
+theorem capped_is_capacity_when_at_least (weight capacity : Nat)
+    (atLeast : capacity ≤ weight) :
+    capped weight capacity = capacity := by
+  by_cases fits : weight ≤ capacity
+  · have equal : weight = capacity := Nat.le_antisymm fits atLeast
+    simp [capped, equal]
+  · simp [capped, fits]
+
+theorem saturating_double_is_bounded (bytes wordMax : Nat) :
+    capped (2 * bytes) wordMax ≤ wordMax := by
+  exact capped_le_capacity (2 * bytes) wordMax
+
+theorem saturating_double_is_exact_when_it_fits (bytes wordMax : Nat)
+    (fits : 2 * bytes ≤ wordMax) :
+    capped (2 * bytes) wordMax = 2 * bytes := by
+  exact capped_is_weight_when_admissible (2 * bytes) wordMax fits
+
+theorem saturating_double_uses_word_limit_when_it_overflows (bytes wordMax : Nat)
+    (overflows : wordMax < 2 * bytes) :
+    capped (2 * bytes) wordMax = wordMax := by
+  exact capped_is_capacity_when_over (2 * bytes) wordMax overflows
+
+theorem validated_capacity_fits_representable_permits
+    (bytes capacity wordMax : Nat) (lowCredit : Bool)
+    (capacityFitsU32 : capacity ≤ U32Max) :
+    senderUnits bytes capacity wordMax lowCredit ≤ capacity ∧
+      senderUnits bytes capacity wordMax lowCredit ≤ U32Max := by
+  constructor
+  · exact capped_le_capacity (senderWeight bytes wordMax lowCredit) capacity
+  · exact Nat.le_trans
+      (capped_le_capacity (senderWeight bytes wordMax lowCredit) capacity)
+      capacityFitsU32
+
+theorem positive_nonempty_request_gets_positive_permits
+    (bytes capacity wordMax : Nat) (lowCredit : Bool)
+    (bytesPositive : 0 < bytes) (capacityPositive : 0 < capacity)
+    (capacityFitsU32 : capacity ≤ U32Max) (capacityFitsWord : capacity ≤ wordMax) :
+    0 < senderUnits bytes capacity wordMax lowCredit ∧
+      senderUnits bytes capacity wordMax lowCredit ≤ U32Max := by
+  have wordPositive : 0 < wordMax := by omega
+  have weightPositive : 0 < senderWeight bytes wordMax lowCredit := by
+    cases lowCredit with
+    | false => simpa [senderWeight] using bytesPositive
+    | true =>
+        exact capped_positive (2 * bytes) wordMax (by omega) wordPositive
+  exact ⟨
+    capped_positive (senderWeight bytes wordMax lowCredit) capacity
+      weightPositive capacityPositive,
+    Nat.le_trans
+      (capped_le_capacity (senderWeight bytes wordMax lowCredit) capacity)
+      capacityFitsU32⟩
+
+theorem unpressured_admissible_request_is_exact
+    (bytes capacity wordMax : Nat) (admissible : bytes ≤ capacity) :
+    senderUnits bytes capacity wordMax false = bytes := by
+  unfold senderUnits senderWeight
+  exact capped_is_weight_when_admissible bytes capacity admissible
+
+theorem low_credit_three_writes_leave_half_headroom
+    (capacity wordMax first second third : Nat)
+    (capacityFitsWord : capacity ≤ wordMax)
+    (firstHalf : first ≤ capacity / 2)
+    (secondHalf : second ≤ capacity / 2)
+    (thirdHalf : third ≤ capacity / 2)
+    (allHeld : senderUnits first capacity wordMax true +
+      senderUnits second capacity wordMax true +
+      senderUnits third capacity wordMax true ≤ capacity) :
+    first + second + third ≤ capacity / 2 := by
+  have firstFits : 2 * first ≤ capacity := by omega
+  have secondFits : 2 * second ≤ capacity := by omega
+  have thirdFits : 2 * third ≤ capacity := by omega
+  have firstFitsWord : 2 * first ≤ wordMax := Nat.le_trans firstFits capacityFitsWord
+  have secondFitsWord : 2 * second ≤ wordMax := Nat.le_trans secondFits capacityFitsWord
+  have thirdFitsWord : 2 * third ≤ wordMax := Nat.le_trans thirdFits capacityFitsWord
+  have firstUnits : senderUnits first capacity wordMax true = 2 * first := by
+    simp [senderUnits, senderWeight, capped, firstFits, firstFitsWord]
+  have secondUnits : senderUnits second capacity wordMax true = 2 * second := by
+    simp [senderUnits, senderWeight, capped, secondFits, secondFitsWord]
+  have thirdUnits : senderUnits third capacity wordMax true = 2 * third := by
+    simp [senderUnits, senderWeight, capped, thirdFits, thirdFitsWord]
+  rw [firstUnits, secondUnits, thirdUnits] at allHeld
+  omega
+
+theorem oversized_low_credit_write_uses_full_queue
+    (bytes capacity wordMax : Nat) (capacityFitsWord : capacity ≤ wordMax)
+    (oversized : capacity / 2 < bytes) :
+    senderUnits bytes capacity wordMax true = capacity := by
+  have doubleOverCapacity : capacity < 2 * bytes := by omega
+  have saturatedWeightKeepsCapacity :
+      capacity ≤ capped (2 * bytes) wordMax := by
+    unfold capped
+    split <;> omega
+  change capped (capped (2 * bytes) wordMax) capacity = capacity
+  exact capped_is_capacity_when_at_least
+    (capped (2 * bytes) wordMax) capacity saturatedWeightKeepsCapacity
+
+end H2SenderWindow

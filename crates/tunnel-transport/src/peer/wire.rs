@@ -14,10 +14,13 @@
 //!   capacity refusal. It was not dispatched either, and the connection stays
 //!   good.
 
-use bytes::{Buf, Bytes};
+use std::sync::Arc;
+
+use bytes::Bytes;
 use http::Response;
-use mesh_transport::http2 as shared_h2;
-use tokio::time::Instant;
+use mesh_http::{Body, BodyBudget, LimitExceeded, ReceivedChunk};
+use mesh_transport::{h3_body, http2 as shared_h2};
+use tokio::time::{Instant, error::Elapsed, timeout_at};
 
 use super::{
     ClientRecvStream, ClientSendStream, PeerTransportError, ServerRecvStream, ServerSendStream,
@@ -26,6 +29,30 @@ use super::{
 
 fn ended() -> PeerTransportError {
     PeerTransportError::H3("the HTTP/2 stream has ended".to_owned())
+}
+
+fn finish_h2_receive<R>(
+    body: &mut Option<R>,
+    budget: &Arc<BodyBudget>,
+    result: Result<Result<Option<Bytes>, PeerTransportError>, Elapsed>,
+) -> Result<Option<ReceivedChunk>, PeerTransportError> {
+    let bytes = match result {
+        Ok(result) => result?,
+        Err(_) => {
+            *body = None;
+            return Err(PeerTransportError::Timeout);
+        }
+    };
+    bytes
+        .map(|chunk| {
+            budget.receive_owned(chunk).inspect_err(|error| {
+                if matches!(error, LimitExceeded::Chunk { .. }) {
+                    *body = None;
+                }
+            })
+        })
+        .transpose()
+        .map_err(Into::into)
 }
 
 pub(super) fn map_shared_h2_error(error: shared_h2::Error) -> PeerTransportError {
@@ -47,8 +74,28 @@ pub(super) fn map_shared_h2_error(error: shared_h2::Error) -> PeerTransportError
         shared_h2::Error::ChunkTooLarge { observed, maximum } => {
             PeerTransportError::ChunkTooLarge { observed, maximum }
         }
+        shared_h2::Error::BodyTooLarge { observed, maximum } => {
+            PeerTransportError::BodyTooLarge { observed, maximum }
+        }
         shared_h2::Error::InvalidLimits => PeerTransportError::InvalidLimits,
         shared_h2::Error::Transport(reason) => PeerTransportError::H3(reason),
+    }
+}
+
+fn client_body_error(error: h3_body::Error) -> PeerTransportError {
+    match error {
+        h3_body::Error::Timeout => PeerTransportError::Timeout,
+        h3_body::Error::Limit(error) => error.into(),
+        h3_body::Error::Client(error) => classify_client_stream_error(error),
+        h3_body::Error::Server(error) => server_error(error),
+    }
+}
+
+fn server_body_error(error: h3_body::Error) -> PeerTransportError {
+    match error {
+        h3_body::Error::Timeout => PeerTransportError::Timeout,
+        h3_body::Error::Limit(error) => error.into(),
+        h3_body::Error::Server(error) | h3_body::Error::Client(error) => server_error(error),
     }
 }
 
@@ -109,25 +156,55 @@ pub(super) enum ClientTx {
     H2(shared_h2::ClientSend),
 }
 
-impl ClientTx {
-    pub(super) async fn send_data(
+/// Each carrier owns cancellation of its pending write. Keep one
+/// deadline for all DATA frames, in either direction.
+pub(super) trait BodySender {
+    async fn send_chunk_until(
         &mut self,
-        chunk: Bytes,
+        budget: &Arc<BodyBudget>,
         deadline: Instant,
+        chunk: Bytes,
+    ) -> Result<(), PeerTransportError>;
+
+    async fn send_body_until(
+        &mut self,
+        budget: &Arc<BodyBudget>,
+        deadline: Instant,
+        body: Body<'_>,
+    ) -> Result<(), PeerTransportError> {
+        for chunk in body.chunks(budget.outbound_chunk_bytes()) {
+            self.send_chunk_until(budget, deadline, chunk).await?;
+        }
+        Ok(())
+    }
+}
+
+impl BodySender for ClientTx {
+    async fn send_chunk_until(
+        &mut self,
+        budget: &Arc<BodyBudget>,
+        deadline: Instant,
+        chunk: Bytes,
     ) -> Result<(), PeerTransportError> {
         match self {
-            Self::H3(tx) => tx
-                .stream
-                .send_data(chunk)
-                .await
-                .map_err(classify_client_stream_error),
+            Self::H3(tx) => h3_body::client::send_chunk_until_with_reset(
+                &mut tx.stream,
+                budget,
+                deadline,
+                chunk,
+                || tx.ended = true,
+            )
+            .await
+            .map_err(client_body_error),
             Self::H2(stream) => stream
-                .send_chunk_until(chunk, deadline)
+                .send_budgeted_chunk_until(chunk, deadline, budget)
                 .await
                 .map_err(map_shared_h2_error),
         }
     }
+}
 
+impl ClientTx {
     pub(super) async fn finish(&mut self) -> Result<(), PeerTransportError> {
         match self {
             Self::H3(tx) => {
@@ -164,21 +241,26 @@ impl ClientRx {
         }
     }
 
-    pub(super) async fn recv_data(
+    pub(super) async fn recv_chunk_until(
         &mut self,
+        budget: &Arc<BodyBudget>,
         deadline: Instant,
-    ) -> Result<Option<Bytes>, PeerTransportError> {
+    ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
         match self {
-            Self::H3(stream) => Ok(stream
-                .recv_data()
+            Self::H3(stream) => h3_body::client::recv_owned_chunk_until(stream, budget, deadline)
                 .await
-                .map_err(classify_client_stream_error)?
-                .map(|mut chunk| chunk.copy_to_bytes(chunk.remaining()))),
-            Self::H2(Some(response)) => response
-                .recv_chunk_until(deadline)
-                .await
-                .map_err(map_shared_h2_error),
-            Self::H2(None) => Err(ended()),
+                .map_err(client_body_error),
+            Self::H2(body) => {
+                let stream = body.as_mut().ok_or_else(ended)?;
+                let result = timeout_at(deadline, async {
+                    stream
+                        .recv_chunk_until(deadline)
+                        .await
+                        .map_err(map_shared_h2_error)
+                })
+                .await;
+                finish_h2_receive(body, budget, result)
+            }
         }
     }
 
@@ -209,6 +291,32 @@ fn server_h2_error(error: PeerTransportError) -> PeerTransportError {
     }
 }
 
+impl BodySender for ServerTx {
+    async fn send_chunk_until(
+        &mut self,
+        budget: &Arc<BodyBudget>,
+        deadline: Instant,
+        chunk: Bytes,
+    ) -> Result<(), PeerTransportError> {
+        match self {
+            Self::H3(tx) => h3_body::server::send_chunk_until_with_reset(
+                &mut tx.stream,
+                budget,
+                deadline,
+                chunk,
+                || tx.ended = true,
+            )
+            .await
+            .map_err(server_body_error),
+            Self::H2(stream) => stream
+                .send_budgeted_chunk_until(chunk, deadline, budget)
+                .await
+                .map_err(map_shared_h2_error)
+                .map_err(server_h2_error),
+        }
+    }
+}
+
 impl ServerTx {
     pub(super) async fn send_response(
         &mut self,
@@ -221,21 +329,6 @@ impl ServerTx {
             }
             Self::H2(reply) => reply
                 .send_response(response)
-                .await
-                .map_err(map_shared_h2_error)
-                .map_err(server_h2_error),
-        }
-    }
-
-    pub(super) async fn send_data(
-        &mut self,
-        chunk: Bytes,
-        deadline: Instant,
-    ) -> Result<(), PeerTransportError> {
-        match self {
-            Self::H3(tx) => tx.stream.send_data(chunk).await.map_err(server_error),
-            Self::H2(body) => body
-                .send_chunk_until(chunk, deadline)
                 .await
                 .map_err(map_shared_h2_error)
                 .map_err(server_h2_error),
@@ -275,22 +368,27 @@ pub(super) enum ServerRx {
 }
 
 impl ServerRx {
-    pub(super) async fn recv_data(
+    pub(super) async fn recv_chunk_until(
         &mut self,
+        budget: &Arc<BodyBudget>,
         deadline: Instant,
-    ) -> Result<Option<Bytes>, PeerTransportError> {
+    ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
         match self {
-            Self::H3(stream) => Ok(stream
-                .recv_data()
+            Self::H3(stream) => h3_body::server::recv_owned_chunk_until(stream, budget, deadline)
                 .await
-                .map_err(server_error)?
-                .map(|mut chunk| chunk.copy_to_bytes(chunk.remaining()))),
-            Self::H2(Some(body)) => body
-                .recv_chunk_until(deadline)
-                .await
-                .map_err(map_shared_h2_error)
-                .map_err(server_h2_error),
-            Self::H2(None) => Err(ended()),
+                .map_err(server_body_error),
+            Self::H2(body) => {
+                let stream = body.as_mut().ok_or_else(ended)?;
+                let result = timeout_at(deadline, async {
+                    stream
+                        .recv_chunk_until(deadline)
+                        .await
+                        .map_err(map_shared_h2_error)
+                        .map_err(server_h2_error)
+                })
+                .await;
+                finish_h2_receive(body, budget, result)
+            }
         }
     }
 

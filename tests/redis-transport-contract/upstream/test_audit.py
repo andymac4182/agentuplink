@@ -431,7 +431,8 @@ class CaseIsolation(unittest.TestCase):
                       cases["real"])
         self.assertIn("exclusive_resp2_subscriptions_mix_families_and_unsubscribe_all", cases["real"])
         self.assertIn("every_command_of_this_redis_has_a_place", cases["real"])
-        self.assertEqual(sum(map(len, cases.values())), 22)
+        self.assertIn("exclusive_resp2_valkey_client_modes_are_socket_scoped", cases["real"])
+        self.assertEqual(sum(map(len, cases.values())), 23)
         self.assertEqual(cluster.kwargs["selected"], {
             "cluster_modes": {"asking_readonly_and_readwrite_work_on_an_owned_cluster_node"},
         })

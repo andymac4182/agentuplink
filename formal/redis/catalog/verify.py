@@ -21,9 +21,9 @@ DIGEST = "4e5f3abb58c4c52562589e178a386e9237fd45a513acff3892f76434fd30b699"
 COUNT_REV = "356dab1429b0587a0c7efb08dc681a870ade3ca8"
 COUNT_DIGEST = "7e18ec6c72065840199cbd685e91520500f1a72de5f70efe96c90268bb15c0b6"
 HISTORICAL = {ORIGINAL_REV[:8]: (ORIGINAL_REV, DIGEST), COUNT_REV[:8]: (COUNT_REV, COUNT_DIGEST)}
-# 8855727c adds an owned script adapter. Its queue and the extracted
-# bounded gather, delivery and borrowed adapters are unchanged from 629b89f4.
-SCAN_DIGEST = "c665c30c264b4ba6545b03d3c45cd74605ea4b4d7080a47bae98d31fdddb10d2"
+# 8855727c adds an owned script adapter. The current checkout adds the
+# read-only diagnostics accessor. Both keep the 629b89f4 gather and delivery.
+SCAN_DIGEST = "48fece362653659fa319b4aa28f5b33dd313576e52b376993e5797fa5511b9ca"
 # Original scripts from 541dd60d. Reuse their checks without copying a second
 # version of the client proof suite into this tree.
 PINS = {
@@ -171,8 +171,17 @@ def batch_source(revision):
     digest = hashlib.sha256(raw).hexdigest()
     if digest != expected:
         raise SystemExit(f"Unexpected batch.rs SHA-256 {digest}. Review before updating the pin.")
+    source = raw.decode("utf-8")
+    if not revision:
+        marker = "pub(super) fn transport_diagnostics(&self) -> Option<redis_transport::Diagnostics> {"
+        required = (
+            "Carrier::Batches(_) => None,",
+            "Carrier::Transport(transport) => Some(transport.diagnostics()),",
+        )
+        if source.count(marker) != 1 or any(source.count(line) != 1 for line in required):
+            raise SystemExit("Unexpected catalog transport diagnostics projection")
     print(f"Checked batch.rs SHA-256 {digest}", flush=True)
-    return raw.decode("utf-8"), digest != DIGEST, digest == SCAN_DIGEST
+    return source, digest != DIGEST, digest == SCAN_DIGEST
 
 
 def excerpts(src, item, checks_counts, bounded_scan):

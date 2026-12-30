@@ -1,6 +1,7 @@
 """Exercise mesh manifest generation and rejection from a clean consumer checkout."""
 
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import subprocess
@@ -9,6 +10,9 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().with_name("mesh-release-manifest.py")
+MANIFEST_SPEC = importlib.util.spec_from_file_location("mesh_release_manifest_test", SCRIPT)
+MANIFEST = importlib.util.module_from_spec(MANIFEST_SPEC)
+MANIFEST_SPEC.loader.exec_module(MANIFEST)
 
 
 class MeshReleaseManifestTests(unittest.TestCase):
@@ -48,13 +52,18 @@ class MeshReleaseManifestTests(unittest.TestCase):
             "[patch.crates-io]",
             *[f'{name} = {{ path = "vendor/{name}" }}' for name in patches],
         ]))
+        features = {
+            "mesh-cache": '[features]\ndefault = ["store"]\nstore = []\n',
+            "mesh-transport": '[features]\ndefault = ["http3"]\nhttp2 = []\nhttp3 = []\n',
+        }
         for group, names in [("crates", packages), ("vendor", patches)]:
             for name in names:
                 self.write(self.source, f"{group}/{name}/Cargo.toml", f'''[package]
 name = "{name}"
 version = "0.1.0"
 rust-version = "1.95"
-''')
+publish = false
+''' + features.get(name, ''))
         lock = self.write(self.source, "Cargo.lock", "version = 4\n")
         self.previous = self.commit()
         self.write(self.source, "vendor/quinn-proto/src/lib.rs", "// Patched candidate\n")
@@ -227,6 +236,22 @@ rust-version = "1.95"
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("invalid or incomplete compatibility profile mesh-transport-http2-consumer", result.stderr)
 
+    def test_claimed_http2_must_be_declared_in_the_tested_source(self):
+        path = "crates/mesh-transport"
+        cargo = self.source / path / "Cargo.toml"
+        cargo.write_text(cargo.read_text().replace("http2 = []\n", ""), encoding="utf-8")
+        commit = self.commit()
+        candidate = self.report["candidate"]
+        candidate["commit"] = commit
+        candidate["source_sha256"][path] = MANIFEST.source_digest(self.source, commit, path)
+        self.compatibility.write_text(json.dumps(self.report), encoding="utf-8")
+        self.benchmark.write_text(json.dumps({
+            "source_commit": commit, "source_clean": True, "variant": "http3",
+        }), encoding="utf-8")
+        result = self.run_manifest(repository=self.source, candidate=commit)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mesh-transport-http2-consumer names a feature absent", result.stderr)
+
     def test_dirty_compatibility_source_and_benchmark_are_rejected(self):
         self.benchmark.write_text(json.dumps({
             "source_commit": self.candidate, "source_clean": False, "variant": "http3",
@@ -240,6 +265,27 @@ rust-version = "1.95"
         self.assertIn("expected a full immutable Git commit", self.run_manifest(candidate="HEAD").stderr)
         self.previous = "0" * 40
         self.assertNotEqual(self.run_manifest().returncode, 0)
+
+    def test_publishable_mesh_package_is_rejected_from_source(self):
+        package = self.source / "crates/mesh-cache/Cargo.toml"
+        package.write_text(package.read_text(encoding="utf-8").replace("publish = false", "publish = true"), encoding="utf-8")
+        commit = self.commit()
+        with self.assertRaisesRegex(ValueError, "publish = false"):
+            MANIFEST.source_inventory(self.source, commit)
+
+    def test_committed_inventory_requires_the_complete_protocol_patch_set(self):
+        workspace = self.source / "Cargo.toml"
+        original = workspace.read_text(encoding="utf-8")
+        workspace.write_text(
+            original.replace(
+                'protocol-patches = ["h3", "h3-quinn", "quinn-proto"]',
+                'protocol-patches = ["h3", "h3-quinn"]',
+            ),
+            encoding="utf-8",
+        )
+        commit = self.commit()
+        with self.assertRaisesRegex(ValueError, "all coupled protocol patches"):
+            MANIFEST.source_inventory(self.source, commit)
 
 
 if __name__ == "__main__":

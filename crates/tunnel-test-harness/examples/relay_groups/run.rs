@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering::Relaxed},
     time::{Duration, Instant},
 };
@@ -23,6 +23,9 @@ use super::{
 
 pub type Outcome<T = ()> = Result<T, String>;
 
+#[path = "mixed.rs"]
+mod mixed;
+
 #[path = "shard.rs"]
 pub(super) mod shard;
 
@@ -37,6 +40,7 @@ const USAGE: &str = "relay_groups [--groups 1] [--relays 3] [--exits 100 (in eac
 as many WebSockets, to exits and to machines)] [--first-binaries DIRECTORY (what runs before `--stop roll`)] \
 [--holder PROGRAM (this one of another version, for the processes)] [--between 10 (seconds after each relay)] \
 [--websockets no|yes (through exits, which older versions refuse)] \
+[--roll-count N (relays replaced by --stop roll)] [--mixed-version-acceptance true (same placement, final exit per relay reserved for probes)] \
 [--shard-samples true --seconds N --target-exits-per-host 20000 --target-rps-per-host 1000]";
 
 pub struct Options {
@@ -48,6 +52,8 @@ pub struct Options {
     pub transport: String,
     pub placement: Placement,
     pub stop: String,
+    pub roll_count: usize,
+    pub mixed_version_acceptance: bool,
     pub connect_rate: usize,
     pub processes: usize,
     pub shares: Vec<u32>,
@@ -79,6 +85,16 @@ impl Options {
         self.shard.is_some()
     }
 
+    // Keep the measured callers on the load balancer. Only the version
+    // probes need a known owner after a particular relay comes back.
+    fn traffic_exits(&self) -> usize {
+        if self.mixed_version_acceptance {
+            self.exits - self.relays
+        } else {
+            self.exits
+        }
+    }
+
     fn read() -> Outcome<Self> {
         Self::parse(std::env::args().skip(1))
     }
@@ -101,6 +117,12 @@ impl Options {
             .split(',')
             .map(|it| it.parse().map_err(|_| USAGE));
         let binaries = take("--binaries", "target/release");
+        let roll_count = number(take("--roll-count", &relays.to_string()))?;
+        let mixed_version_acceptance = match take("--mixed-version-acceptance", "false").as_str() {
+            "true" => true,
+            "false" => false,
+            _ => return Err(USAGE.to_owned()),
+        };
         let options = Self {
             shard,
             groups: number(take("--groups", "1"))?,
@@ -119,6 +141,8 @@ impl Options {
                 _ => return Err(USAGE.to_owned()),
             },
             stop: take("--stop", "none"),
+            roll_count,
+            mixed_version_acceptance,
             connect_rate: number(take("--connect-rate", "100"))?.max(1),
             relay_settings: take("--relay-settings", ""),
             cluster_settings: take("--cluster-settings", ""),
@@ -151,12 +175,43 @@ impl Options {
         {
             return Err("--stop roll requires exits and positive --rps or --users".to_owned());
         }
+        if options.mixed_version_acceptance
+            && (options.stop != "roll"
+                || options.groups != 1
+                || options.relays < 2
+                || options.first_binaries == options.binaries
+                || options.placement != Placement::Same
+                || options.processes != 0
+                || options.held != 0
+                || options.rps == 0
+                || options.exits <= options.relays
+                || options.witness.is_empty()
+                || options.roll_count == 0
+                || options.roll_count >= options.relays)
+        {
+            return Err(
+                "mixed-version acceptance requires one group, two binary sets, same placement, in-process traffic and one extra probe exit per relay, a witness and a partial roll"
+                    .to_owned(),
+            );
+        }
+        if options.mixed_version_acceptance
+            && options
+                .relay_settings
+                .lines()
+                .any(|line| line.trim_start().starts_with("redis_transport ="))
+        {
+            return Err(
+                "mixed-version acceptance controls redis_transport; omit it from --relay-settings"
+                    .to_owned(),
+            );
+        }
         if given.is_empty()
             && options.groups > 0
             && options.held <= options.exits
             && options.relays > 0
             && options.shares.len() == options.relays
             && options.redis_ports.len() == options.relays
+            && options.roll_count <= options.relays
             // Half of the time comes before the stop, and is divided by.
             && options.seconds >= 2
             && (options.placement != Placement::Direct || options.processes > 0)
@@ -465,7 +520,8 @@ struct Mark {
 async fn update(
     group: &mut Group,
     relay: usize,
-    options: &Options,
+    binaries: &Path,
+    ready_seconds: u64,
     front: &mut Balancers<'_>,
     start: Instant,
 ) -> Outcome<Mark> {
@@ -494,9 +550,9 @@ async fn update(
     }
     let mut retries = 0;
     let ended = now();
-    group.relays[relay].binaries.clone_from(&options.binaries);
+    binaries.clone_into(&mut group.relays[relay].binaries);
     group.start_relay(relay)?;
-    let limit = now() + options.ready_seconds * 1_000;
+    let limit = now() + ready_seconds * 1_000;
     loop {
         let answer = metrics(&group.relays[relay]).await;
         if answer.is_some_and(|it| value(&it, "tunnel_relay_ready") >= 1.0) {
@@ -705,7 +761,17 @@ pub async fn run() -> Outcome {
     for group in &groups {
         let devices = group.relays.iter().map(|relay| relay.device).collect();
         let targets = Targets::new(devices, options.shares.clone(), witness.clone());
-        let ports = if options.processes == 0 {
+        let ports = if options.mixed_version_acceptance {
+            let mut ports = exits::balancers(
+                &targets,
+                &options.transport,
+                options.placement,
+                options.traffic_exits(),
+            )
+            .await?;
+            ports.extend(group.relays.iter().map(|relay| relay.device.port()));
+            ports
+        } else if options.processes == 0 {
             exits::balancers(
                 &targets,
                 &options.transport,
@@ -866,7 +932,7 @@ pub async fn run() -> Outcome {
     };
     let caller_exits: Vec<Arc<[Arc<Exit>]>> = all_exits
         .iter()
-        .map(|exits| Arc::from(exits.as_slice()))
+        .map(|exits| Arc::from(&exits[..options.traffic_exits()]))
         .collect();
     let recorder =
         recorder.map(|(config, origin)| (config.trial(&options, start, &all_exits[0]), origin));
@@ -938,7 +1004,7 @@ pub async fn run() -> Outcome {
             let mut fronts = vec![Front::Exits {
                 relays: group.relays.iter().map(|relay| relay.consumer).collect(),
                 targets: all_targets[index].clone(),
-                exits: all_exits[index].clone(),
+                exits: caller_exits[index].to_vec(),
                 service: group.service.to_string(),
                 token: group.token.clone(),
                 tls: tls.clone(),
@@ -1018,6 +1084,7 @@ pub async fn run() -> Outcome {
         None => None,
     };
     let mut marks = Vec::new();
+    let mut probes = mixed::Probes::default();
     let mut failures = Vec::new();
     if options.stop == "script" {
         let watched = script::watch_owners(&groups[0], &all_exits[0], &witness);
@@ -1038,9 +1105,29 @@ pub async fn run() -> Outcome {
             public: all_public.first().cloned(),
             holders: holders.iter_mut().take(1).flatten().collect(),
         };
-        for relay in 0..options.relays {
+        let fixture = mixed::Fixture {
+            targets: &all_targets[0],
+            exits: &all_exits[0],
+            tls: &tls,
+            candidate: &options.binaries,
+        };
+        if options.mixed_version_acceptance {
+            probes
+                .prior_only(&fixture, &groups[0], "default_before_roll")
+                .await?;
+        }
+        for relay in 0..options.roll_count {
             let group = &mut groups[0];
-            match update(group, relay, &options, &mut front, start).await {
+            match update(
+                group,
+                relay,
+                &options.binaries,
+                options.ready_seconds,
+                &mut front,
+                start,
+            )
+            .await
+            {
                 Ok(mark) => marks.push(mark),
                 Err(error) => {
                     // Keep the failure and collect the last in-flight outcomes.
@@ -1049,6 +1136,26 @@ pub async fn run() -> Outcome {
                 }
             }
             sleep(Duration::from_secs(options.between)).await;
+        }
+        if options.mixed_version_acceptance && failures.is_empty() {
+            let group = &mut groups[0];
+            probes.mixed(&fixture, group, options.roll_count).await?;
+            for relay in (0..options.roll_count).rev() {
+                marks.push(
+                    update(
+                        group,
+                        relay,
+                        &options.first_binaries,
+                        options.ready_seconds,
+                        &mut front,
+                        start,
+                    )
+                    .await?,
+                );
+            }
+            probes
+                .prior_only(&fixture, group, "prior_after_rollback")
+                .await?;
         }
     } else if options.stop != "none" {
         match options.stop.as_str() {
@@ -1148,7 +1255,7 @@ pub async fn run() -> Outcome {
         let results = futures_util::future::join_all(stops).await;
         failures.extend(results.into_iter().filter_map(Result::err));
     }
-    let (receipts, result) = log.finish(deadline).await;
+    let (mut receipts, result) = log.finish(deadline).await;
     if let Err(error) = result {
         if options.stop != "roll" {
             return Err(error);
@@ -1243,6 +1350,9 @@ pub async fn run() -> Outcome {
             );
         }
     }
+    if options.mixed_version_acceptance {
+        probes.reconcile(&mut receipts)?;
+    }
     let service = streams::service_receipts(
         receipts,
         &samples,
@@ -1291,6 +1401,28 @@ pub async fn run() -> Outcome {
             "rolling verification failed: {}",
             failures.join(", ")
         ));
+    }
+    if options.mixed_version_acceptance {
+        for group in &mut groups {
+            group.stop();
+            group.assert_stopped()?;
+        }
+        say(
+            "mixed_version_acceptance",
+            probes.evidence(
+                options.relays,
+                options.roll_count,
+                mixed::traffic_receipts(&samples, stopped, options.traffic_exits())?,
+            ),
+        );
+        say(
+            "mixed_version_teardown",
+            json!({
+                "relay_children_reaped": options.relays,
+                "authority_reaped": true,
+                "disposable_redis_reaped": true,
+            }),
+        );
     }
     Ok(())
 }
@@ -1419,6 +1551,43 @@ mod tests {
         let counts = rolling_forward_outcomes(&calls[..1], steady, &mut failures);
         assert_eq!(counts["all"], 0);
         assert_eq!(failures, ["missing forward calls"]);
+    }
+
+    #[test]
+    fn mixed_roll_reserves_probe_exits_without_pinning_ordinary_callers() {
+        let parse = |placement: &str, total: &str, processes: &str| {
+            Options::parse(
+                [
+                    "--stop",
+                    "roll",
+                    "--roll-count",
+                    "1",
+                    "--rps",
+                    "3",
+                    "--relays",
+                    "3",
+                    "--exits",
+                    total,
+                    "--placement",
+                    placement,
+                    "--processes",
+                    processes,
+                    "--witness",
+                    "witness",
+                    "--first-binaries",
+                    "previous",
+                    "--mixed-version-acceptance",
+                    "true",
+                ]
+                .into_iter()
+                .map(String::from),
+            )
+        };
+        let options = parse("same", "9", "0").unwrap();
+        assert_eq!(options.traffic_exits(), 6);
+        assert!(parse("fixed", "9", "0").is_err());
+        assert!(parse("same", "3", "0").is_err());
+        assert!(parse("same", "9", "1").is_err());
     }
 
     #[test]

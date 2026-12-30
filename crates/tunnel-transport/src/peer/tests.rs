@@ -14,6 +14,577 @@ fn naming_a_connection_for_the_pool_moves_the_server_name() {
     assert_eq!(back.server_name.as_ptr(), bytes);
 }
 
+#[test]
+fn relay_ids_separate_shared_tls_names_and_join_alternate_routes() {
+    use mesh_transport::admission::{
+        AdmissionBudgetDirectory, AdmissionError, AdmissionLimits, AdmissionResource,
+        AdmissionScope,
+    };
+
+    let shared_name = "relay-gateway.trust.example";
+    let relay_a =
+        PeerDestination::new("127.0.0.1:1".parse().unwrap(), shared_name).with_peer_id("relay-a");
+    let relay_a_alternate =
+        PeerDestination::new("127.0.0.1:2".parse().unwrap(), shared_name).with_peer_id("relay-a");
+    let relay_b =
+        PeerDestination::new("127.0.0.1:3".parse().unwrap(), shared_name).with_peer_id("relay-b");
+    let relay_b_same_endpoint =
+        PeerDestination::new(relay_a.address, shared_name).with_peer_id("relay-b");
+    let standalone = PeerDestination::new("127.0.0.1:4".parse().unwrap(), shared_name);
+
+    assert_eq!(relay_a.server_name, relay_b.server_name);
+    assert_eq!(relay_a.admission_key(), "relay-a");
+    assert_eq!(relay_a_alternate.admission_key(), relay_a.admission_key());
+    assert_ne!(relay_a.admission_key(), relay_b.admission_key());
+    assert_eq!(standalone.admission_key(), shared_name);
+    let policy = PeerPolicyId::unique();
+    assert_ne!(
+        relay_a.clone().into_key(policy),
+        relay_b_same_endpoint.clone().into_key(policy)
+    );
+    assert_eq!(
+        PeerDestination::from_key(relay_a.clone().into_key(policy)),
+        relay_a
+    );
+
+    let directory = AdmissionBudgetDirectory::new(
+        AdmissionLimits::new(1, 1, 2, 8),
+        AdmissionLimits::new(2, 2, 4, 16),
+        2,
+    )
+    .unwrap();
+    let a = directory
+        .budget_for(relay_a.admission_key().to_owned())
+        .unwrap();
+    let a_alternate = directory
+        .budget_for(relay_a_alternate.admission_key().to_owned())
+        .unwrap();
+    let b = directory
+        .budget_for(relay_b.admission_key().to_owned())
+        .unwrap();
+
+    let a_connection = a.try_reserve(AdmissionResource::Connections, 1).unwrap();
+    assert!(matches!(
+        a_alternate.try_reserve(AdmissionResource::Connections, 1),
+        Err(AdmissionError::BudgetExceeded {
+            scope: AdmissionScope::Peer,
+            ..
+        })
+    ));
+    let b_connection = b.try_reserve(AdmissionResource::Connections, 1).unwrap();
+    assert_eq!(directory.global_usage().connections.used, 2);
+    drop((a_connection, b_connection));
+    assert_eq!(directory.global_usage().connections.used, 0);
+}
+
+#[test]
+fn destinations_without_ids_share_the_tls_name_budget_even_at_distinct_addresses() {
+    use mesh_transport::admission::{
+        AdmissionBudgetDirectory, AdmissionError, AdmissionLimits, AdmissionResource,
+        AdmissionScope,
+    };
+
+    let directory = AdmissionBudgetDirectory::new(
+        AdmissionLimits::new(1, 1, 1, 8),
+        AdmissionLimits::new(2, 2, 2, 16),
+        2,
+    )
+    .unwrap();
+    let budget_for = |port| {
+        let peer = PeerDestination::new(([127, 0, 0, 1], port).into(), "gateway.test");
+        directory
+            .budget_for(peer.admission_key().to_owned())
+            .unwrap()
+    };
+    let first = budget_for(11);
+    let second = budget_for(12);
+    let held = first
+        .try_reserve(AdmissionResource::Connections, 1)
+        .unwrap();
+    assert!(matches!(
+        second.try_reserve(AdmissionResource::Connections, 1),
+        Err(AdmissionError::BudgetExceeded {
+            scope: AdmissionScope::Peer,
+            ..
+        })
+    ));
+    assert_eq!(second.usage().peer.connections.used, 1);
+    assert_eq!(directory.global_usage().connections.used, 1);
+    drop(held);
+    let next = second
+        .try_reserve(AdmissionResource::Connections, 1)
+        .unwrap();
+    assert_eq!(first.usage().peer.connections.used, 1);
+    drop(next);
+    assert_eq!(directory.global_usage().connections.used, 0);
+}
+
+#[tokio::test]
+async fn shared_peer_directory_bounds_links_across_clients_and_preserves_global_exhaustion() {
+    use mesh_transport::admission::{
+        AdmissionBudgetDirectory, AdmissionError, AdmissionLimits, AdmissionResource,
+        AdmissionScope,
+    };
+
+    let make_client = || {
+        let endpoint = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap())
+            .expect("bind a test client endpoint");
+        PeerClient::new_with_pin_provider(
+            endpoint,
+            SharedPeerPins::empty(),
+            PeerTransportLimits::default().spreading_over(4),
+        )
+        .expect("valid peer client limits")
+    };
+    let directory = Arc::new(
+        AdmissionBudgetDirectory::new(
+            AdmissionLimits::new(2, 2, 4, 8),
+            AdmissionLimits::new(3, 3, 6, 12),
+            4,
+        )
+        .unwrap(),
+    );
+    let first = make_client().with_admission_directory(Arc::clone(&directory));
+    let second = make_client().with_admission_directory(Arc::clone(&directory));
+    assert!(Arc::ptr_eq(&first.admission_directory(), &directory));
+    assert!(Arc::ptr_eq(
+        &first.clone().admission_directory(),
+        &directory
+    ));
+    assert!(Arc::ptr_eq(&second.admission_directory(), &directory));
+    let a = first.admission.budget_for("peer-a".to_owned()).unwrap();
+    let same_a = second.admission.budget_for("peer-a".to_owned()).unwrap();
+    let b = second.admission.budget_for("peer-b".to_owned()).unwrap();
+
+    let a0 = a.try_reserve(AdmissionResource::Connections, 1).unwrap();
+    let a1 = same_a
+        .try_reserve(AdmissionResource::Connections, 1)
+        .unwrap();
+    assert!(matches!(
+        a.try_reserve(AdmissionResource::Connections, 1),
+        Err(AdmissionError::BudgetExceeded {
+            scope: AdmissionScope::Peer,
+            ..
+        })
+    ));
+    let b0 = b.try_reserve(AdmissionResource::Connections, 1).unwrap();
+    drop(a0);
+    let replacement = same_a
+        .try_reserve(AdmissionResource::Connections, 1)
+        .unwrap();
+    assert!(matches!(
+        b.try_reserve(AdmissionResource::Connections, 1),
+        Err(AdmissionError::BudgetExceeded {
+            scope: AdmissionScope::Global,
+            ..
+        })
+    ));
+
+    assert_eq!(directory.global_usage().connections.used, 3);
+    drop((a1, replacement, b0));
+    assert_eq!(directory.global_usage().connections.used, 0);
+}
+
+#[test]
+fn single_stream_default_refuses_the_sixty_fifth_waiter_without_leaking() {
+    use mesh_transport::admission::{AdmissionError, AdmissionResource, AdmissionScope};
+
+    let limits = PeerTransportLimits {
+        max_streams_per_connection: 1,
+        ..PeerTransportLimits::default()
+    };
+    let directory = limits.default_admission_directory().unwrap();
+    let budget = directory.budget_for("peer".to_owned()).unwrap();
+    let queue = AdmissionResource::QueuedWork;
+    let waiting: Vec<_> = (0..64)
+        .map(|_| budget.try_reserve(queue, 1).unwrap())
+        .collect();
+    assert!(matches!(
+        budget.try_reserve(queue, 1),
+        Err(AdmissionError::BudgetExceeded {
+            scope: AdmissionScope::Peer,
+            resource: AdmissionResource::QueuedWork,
+            maximum: 64,
+            ..
+        })
+    ));
+    assert_eq!(budget.usage().peer.queued_work.high_water, 64);
+    assert_eq!(budget.usage().global.queued_work.used, 64);
+    drop(waiting);
+    assert_eq!(budget.usage().peer.queued_work.used, 0);
+    assert_eq!(budget.usage().global.queued_work.used, 0);
+}
+
+#[test]
+fn default_admission_preserves_steady_and_spread_connection_ceilings() {
+    use mesh_transport::admission::{AdmissionResource, AdmissionScope};
+
+    for (limits, expected_connections) in [
+        (PeerTransportLimits::default(), 2),
+        (PeerTransportLimits::default().spreading_over(4), 4),
+        (
+            PeerTransportLimits {
+                max_connections: 1,
+                ..PeerTransportLimits::default()
+            },
+            1,
+        ),
+    ] {
+        let directory = limits.default_admission_directory().unwrap();
+        let budget = directory.budget_for("peer-a".to_owned()).unwrap();
+        let mut admitted = Vec::new();
+        for _ in 0..expected_connections {
+            admitted.push(
+                budget
+                    .try_reserve(AdmissionResource::Connections, 1)
+                    .unwrap(),
+            );
+        }
+        assert!(matches!(
+            budget.try_reserve(AdmissionResource::Connections, 1),
+            Err(mesh_transport::admission::AdmissionError::BudgetExceeded {
+                scope: AdmissionScope::Peer,
+                ..
+            })
+        ));
+        let usage = budget.usage();
+        assert_eq!(usage.peer.connections.maximum, expected_connections);
+        assert_eq!(
+            usage.peer.active_streams.maximum,
+            expected_connections * limits.max_streams_per_connection
+        );
+        assert_eq!(
+            usage.peer.charged_bytes.maximum,
+            expected_connections * limits.max_connection_body_bytes
+        );
+        drop(admitted);
+    }
+}
+
+#[test]
+fn bidirectional_default_preserves_each_directional_connection_ceiling() {
+    let plain = PeerTransportLimits {
+        max_connections: 4,
+        max_streams_per_connection: 3,
+        max_connection_body_bytes: 64,
+        ..PeerTransportLimits::default()
+    };
+    let spread = plain.clone().spreading_over(4);
+
+    for (limits, expected_peer_connections) in [(plain, 4), (spread, 8)] {
+        let directory = limits.default_bidirectional_admission_directory().unwrap();
+        let budget = directory.budget_for("relay-a".to_owned()).unwrap();
+        let usage = budget.usage();
+
+        assert_eq!(usage.peer.connections.maximum, expected_peer_connections);
+        assert_eq!(usage.global.connections.maximum, 8);
+        assert_eq!(
+            usage.peer.active_streams.maximum,
+            expected_peer_connections * limits.max_streams_per_connection
+        );
+        assert_eq!(
+            usage.global.active_streams.maximum,
+            8 * limits.max_streams_per_connection
+        );
+        assert_eq!(
+            usage.peer.charged_bytes.maximum,
+            expected_peer_connections * 64
+        );
+        assert_eq!(usage.global.charged_bytes.maximum, 8 * 64);
+        assert_eq!(directory.max_peers(), limits.max_destinations);
+    }
+}
+
+#[test]
+fn default_inbound_directory_matches_existing_listener_capacity() {
+    let limits = PeerTransportLimits {
+        max_connections: 3,
+        max_streams_per_connection: 2,
+        max_connection_body_bytes: 10,
+        ..PeerTransportLimits::default()
+    };
+    let directory = limits.default_inbound_admission_directory().unwrap();
+    let peer = directory.budget_for("relay-a".to_owned()).unwrap();
+    let usage = peer.usage();
+    assert_eq!(usage.peer.connections.maximum, limits.max_connections);
+    assert_eq!(
+        usage.peer.active_streams.maximum,
+        limits.max_connections * limits.max_streams_per_connection
+    );
+    assert_eq!(
+        usage.global.charged_bytes.maximum,
+        limits.max_connections * limits.max_connection_body_bytes
+    );
+    assert_eq!(directory.max_peers(), limits.max_connections);
+}
+
+fn peer_identity_for_node(node_id: &str) -> TlsIdentity {
+    let key = rcgen::KeyPair::generate().expect("key");
+    let mut params = rcgen::CertificateParams::default();
+    params.subject_alt_names.push(rcgen::SanType::URI(
+        format!("urn:agent-tunnel:peer:{node_id}")
+            .try_into()
+            .expect("peer role SAN"),
+    ));
+    let certificate = params.self_signed(&key).expect("certificate");
+    crate::tls::parse_leaf_identity(std::slice::from_ref(certificate.der()))
+        .expect("verified peer identity")
+}
+
+#[test]
+fn inbound_admission_uses_the_stable_authenticated_node_id_across_certificate_rotation() {
+    use mesh_transport::admission::{AdmissionBudgetDirectory, AdmissionLimits, AdmissionResource};
+
+    let first = peer_identity_for_node("relay-a");
+    let rotated = peer_identity_for_node("relay-a");
+    assert_ne!(first.spki_sha256(), rotated.spki_sha256());
+
+    let policy = |identity: &TlsIdentity, _: &Request<()>| identity.role().is_peer();
+    let first_id = policy.admission_peer_id(&first).expect("member node ID");
+    let rotated_id = policy.admission_peer_id(&rotated).expect("member node ID");
+    assert_eq!(first_id, "relay-a");
+    assert_eq!(rotated_id, first_id);
+
+    let directory = AdmissionBudgetDirectory::new(
+        AdmissionLimits::new(1, 2, 2, 8),
+        AdmissionLimits::new(2, 4, 4, 16),
+        2,
+    )
+    .unwrap();
+    let old_certificate = directory.budget_for(first_id).unwrap();
+    let new_certificate = directory.budget_for(rotated_id).unwrap();
+    let held = old_certificate
+        .try_reserve(AdmissionResource::Connections, 1)
+        .unwrap();
+    assert!(matches!(
+        new_certificate.try_reserve(AdmissionResource::Connections, 1),
+        Err(mesh_transport::admission::AdmissionError::BudgetExceeded {
+            scope: mesh_transport::admission::AdmissionScope::Peer,
+            ..
+        })
+    ));
+    drop(held);
+    assert_eq!(directory.global_usage().connections.used, 0);
+}
+
+#[test]
+fn inbound_streams_saturate_per_peer_before_global_capacity_and_never_exceed_high_water() {
+    use mesh_transport::admission::{
+        AdmissionBudgetDirectory, AdmissionError, AdmissionLimits, AdmissionResource,
+        AdmissionScope,
+    };
+
+    let directory = AdmissionBudgetDirectory::new(
+        AdmissionLimits::new(2, 1, 1, 8),
+        AdmissionLimits::new(2, 2, 2, 16),
+        3,
+    )
+    .unwrap();
+    let a = directory.budget_for("relay-a".to_owned()).unwrap();
+    let b = directory.budget_for("relay-b".to_owned()).unwrap();
+    // The global refusal needs a peer with spare capacity. Reusing a or b
+    // here would only test the first (peer) check twice.
+    let c = directory.budget_for("relay-c".to_owned()).unwrap();
+    for resource in [
+        AdmissionResource::ActiveStreams,
+        AdmissionResource::QueuedWork,
+    ] {
+        let first = a.try_reserve(resource, 1).unwrap();
+        assert_eq!(
+            a.try_reserve(resource, 1).err(),
+            Some(AdmissionError::BudgetExceeded {
+                resource,
+                scope: AdmissionScope::Peer,
+                observed: 2,
+                maximum: 1,
+            })
+        );
+        let second = b.try_reserve(resource, 1).unwrap();
+        assert_eq!(
+            c.try_reserve(resource, 1).err(),
+            Some(AdmissionError::BudgetExceeded {
+                resource,
+                scope: AdmissionScope::Global,
+                observed: 3,
+                maximum: 2,
+            })
+        );
+        let sample = |scope: mesh_transport::admission::ScopeUsage| match resource {
+            AdmissionResource::ActiveStreams => scope.active_streams,
+            AdmissionResource::QueuedWork => scope.queued_work,
+            _ => unreachable!(),
+        };
+        assert_eq!(sample(a.usage().peer).limit_hits, 1);
+        assert_eq!(sample(c.usage().peer).used, 0);
+        assert_eq!(sample(c.usage().peer).limit_hits, 0);
+        assert_eq!(sample(directory.global_usage()).limit_hits, 1);
+        assert_eq!(sample(directory.global_usage()).used, 2);
+        drop(first);
+        let replacement = c.try_reserve(resource, 1).unwrap();
+        for budget in [&a, &b, &c] {
+            assert_eq!(sample(budget.usage().peer).high_water, 1);
+        }
+        assert_eq!(sample(directory.global_usage()).high_water, 2);
+        drop((second, replacement));
+        assert_eq!(sample(directory.global_usage()).used, 0);
+    }
+}
+
+#[test]
+fn inbound_shared_byte_refusal_rolls_back_peer_reservation() {
+    use mesh_transport::admission::{AdmissionBudgetDirectory, AdmissionLimits};
+
+    let directory = AdmissionBudgetDirectory::new(
+        AdmissionLimits::new(1, 1, 1, 8),
+        AdmissionLimits::new(1, 1, 1, 3),
+        1,
+    )
+    .unwrap();
+    let admission = directory.budget_for("relay-a".to_owned()).unwrap();
+    let body = mesh_http::BodyBudget::new_with_shared_bytes(
+        Arc::new(AtomicUsize::new(0)),
+        8,
+        8,
+        8,
+        Some(admission.shared_byte_budget()),
+    );
+
+    assert!(matches!(
+        body.reserve(4),
+        Err(mesh_http::LimitExceeded::Body {
+            observed: 4,
+            maximum: 3,
+        })
+    ));
+    let usage = admission.usage();
+    assert_eq!(usage.peer.charged_bytes.used, 0);
+    assert_eq!(usage.global.charged_bytes.used, 0);
+    assert_eq!(usage.peer.charged_bytes.high_water, 4);
+    assert_eq!(usage.global.charged_bytes.high_water, 0);
+    let error = PeerTransportError::from(mesh_http::LimitExceeded::Body {
+        observed: 4,
+        maximum: 3,
+    });
+    assert!(matches!(
+        error,
+        PeerTransportError::BodyTooLarge {
+            observed: 4,
+            maximum: 3,
+        }
+    ));
+}
+
+#[test]
+fn inbound_h3_and_tcp_body_budgets_share_peer_and_global_retained_bytes() {
+    use mesh_transport::admission::{AdmissionBudgetDirectory, AdmissionLimits};
+
+    let directory = AdmissionBudgetDirectory::new(
+        AdmissionLimits::new(2, 4, 4, 4),
+        AdmissionLimits::new(4, 8, 8, 5),
+        4,
+    )
+    .unwrap();
+    let a_h3_admission = directory.budget_for("relay-a".to_owned()).unwrap();
+    let a_tcp_admission = directory.budget_for("relay-a".to_owned()).unwrap();
+    let b_admission = directory.budget_for("relay-b".to_owned()).unwrap();
+    let h3 = mesh_http::BodyBudget::new_with_shared_bytes(
+        Arc::new(AtomicUsize::new(0)),
+        8,
+        8,
+        8,
+        Some(a_h3_admission.shared_byte_budget()),
+    );
+    let tcp = mesh_http::BodyBudget::new_with_shared_bytes(
+        Arc::new(AtomicUsize::new(0)),
+        8,
+        8,
+        8,
+        Some(a_tcp_admission.shared_byte_budget()),
+    );
+    let other_peer = mesh_http::BodyBudget::new_with_shared_bytes(
+        Arc::new(AtomicUsize::new(0)),
+        8,
+        8,
+        8,
+        Some(b_admission.shared_byte_budget()),
+    );
+
+    let retained_send = h3.reserve(3).unwrap();
+    assert!(matches!(
+        tcp.reserve(2),
+        Err(mesh_http::LimitExceeded::Body {
+            observed: 5,
+            maximum: 4,
+        })
+    ));
+    assert!(matches!(
+        other_peer.reserve(3),
+        Err(mesh_http::LimitExceeded::Body {
+            observed: 6,
+            maximum: 5,
+        })
+    ));
+    assert_eq!(directory.global_usage().charged_bytes.used, 3);
+    assert_eq!(a_h3_admission.usage().peer.charged_bytes.limit_hits, 1);
+    assert_eq!(directory.global_usage().charged_bytes.limit_hits, 1);
+    drop(retained_send);
+
+    let retained_receive = other_peer
+        .receive(bytes::Bytes::from_static(b"xyz"))
+        .unwrap();
+    let retained_clone = retained_receive.clone();
+    drop(retained_receive);
+    assert_eq!(directory.global_usage().charged_bytes.used, 3);
+    drop(retained_clone);
+    assert_eq!(directory.global_usage().charged_bytes.used, 0);
+    for usage in [a_h3_admission.usage(), b_admission.usage()] {
+        assert!(usage.peer.charged_bytes.high_water <= usage.peer.charged_bytes.maximum);
+        assert!(usage.global.charged_bytes.high_water <= usage.global.charged_bytes.maximum);
+    }
+}
+
+#[test]
+fn connection_shutdown_reclaims_stream_and_connection_but_retained_chunks_keep_byte_charge() {
+    use mesh_transport::admission::{AdmissionBudgetDirectory, AdmissionLimits, AdmissionResource};
+    use mesh_transport::flow::StreamLease;
+
+    let directory = AdmissionBudgetDirectory::new(
+        AdmissionLimits::new(1, 1, 1, 8),
+        AdmissionLimits::new(1, 1, 1, 8),
+        1,
+    )
+    .unwrap();
+    let admission = directory.budget_for("relay-a".to_owned()).unwrap();
+    let handshake = directory
+        .try_reserve_global(AdmissionResource::Connections, 1)
+        .unwrap();
+    let connection = admission.bind_global_reservation(handshake).unwrap();
+    let stream = admission
+        .try_reserve(AdmissionResource::ActiveStreams, 1)
+        .unwrap();
+    let places = Arc::new(Semaphore::new(1));
+    let (send, recv) = StreamLease::pair_with_admission(
+        places.clone().try_acquire_owned().unwrap(),
+        Arc::new(AtomicUsize::new(0)),
+        8,
+        8,
+        8,
+        stream,
+    );
+    let retained = recv
+        .receive(bytes::Bytes::from_static(b"held"))
+        .expect("body charge");
+
+    drop((connection, send, recv));
+    assert_eq!(places.available_permits(), 1);
+    assert_eq!(admission.usage().peer.connections.used, 0);
+    assert_eq!(admission.usage().peer.active_streams.used, 0);
+    assert_eq!(admission.usage().global.charged_bytes.used, 4);
+    drop(retained);
+    assert_eq!(admission.usage().peer.charged_bytes.used, 0);
+    assert_eq!(admission.usage().global.charged_bytes.used, 0);
+}
+
 /// The bounds that the relay's limits give the pool, and what a caller learns
 /// when the pool refuses.
 #[test]

@@ -12,7 +12,12 @@ python3 -I -B formal/workspace/verify.py --inventory --require-all
 
 Use Python 3.11 or later and the [pinned installer](../redis/catalog/README.md#combined-verification-after-a-solver-slot-is-reserved)
 for the solver directory. Pass `--crate NAME` to rerun an individual
-workspace suite. The [catalog suite](../redis/catalog/README.md) has its own
+workspace suite. On a contended host, `--timeout-multiplier 6` gives
+Lean and Kani six times their normal wall-clock allowance. It scales
+the existing per-suite limits without changing the theorem list, Kani
+checks, unwind bounds or cover requirements. The default is 1.
+
+The [catalog suite](../redis/catalog/README.md) has its own
 runner and source audit. The standard workspace run checks the workspace
 suites. CI also runs the catalog Rust and Lean comparison with negative
 controls, and the positive catalog Kani harnesses. Both steps use the same
@@ -34,3 +39,22 @@ A suite is scoped to the properties it names. Add properties for code with
 other obligations and retain integration tests for scheduling, network I/O,
 persistence, and external APIs. [The task tracker](../../docs/tasks.md#crate-factoring)
 records the rollout.
+
+## Local verification at `b66d04dd2`
+
+The [per-crate counts](../../docs/evidence/mesh/workspace-proofs-b66d04dd2.json)
+match all 53 ordinary suite manifests. The full local macOS arm64 run checked
+291 named Lean theorems, verified 140 Kani harnesses and reached 511 cover
+sites. It used `--require-all --timeout-multiplier 10`. The time multiplier
+changes wall-clock limits only.
+
+The 54th crate, `tunnel-catalog`, uses the separate verification procedure.
+Its Rust sources and catalog proof directory matched the inputs to the
+completed catalog runs byte for byte. Those runs passed 16 Rust comparison
+tests, 23 Lean theorems and 15 Kani harnesses with 43 reached covers. They
+detected all 11 Lean and 20 Kani mutations. The report parser also checked
+60 synthetic reports. The receipt records the audited batch source digest.
+
+These are local results for the named properties. Kani treats supported
+concurrency operations sequentially. The fault, scheduling and live network
+tests remain necessary for behavior involving concurrent tasks.

@@ -58,9 +58,9 @@ Recorded 2026-09-16. Each item is pinned in code and covered by the tests named 
 - **Specification.** The profiles follow the snapshot in [sources.md](sources.md) (`aa8ce049…`): the 2026-07-28 Streamable HTTP page and the 2025-11-25 transports page, both re-read for this pin.
 - **Official Rust SDK** — both `tunnel-mcp-fixture` and `tunnel-test-harness` pin `rmcp = "=3.17.1"`. This version exposes `sse-stream` 0.2 types in its transport API. The December 17 local M3 run used rmcp 3.15.0.
 - **Previous SDK** — `rmcp = "=3.11.0"` (re-pinned 2026-11-18 from `=3.4.0`, task row M6-C293). It was released on crates.io on 2026-11-17 from `modelcontextprotocol/rust-sdk` commit `165f8fd514afb8f6d1be3e86260ee9abfce58541` (path `crates/rmcp`, from the crate's `.cargo_vcs_info.json`). The `Cargo.lock` checksum is `391f153431ab68664d946513ea0cb3edbca78eaf99c5a983036cacab6220d85b`, and the crate's rust-version is 1.88. The re-pin fixes RUSTSEC-2026-0457, -0461 and -0462, which need 3.7.0, 3.6.0 and 3.9.0 or later. The original pin was 3.4.0 (released 2026-09-15, commit `fd7811fdaa9fefa1c8034534b4d7a31c97204f89`, checksum `b23c62fe489ac1d401ab32688cfacac3737a8978dc3343e5361464c7724fd3cb`); evidence and client behaviour recorded elsewhere in this document as "rmcp 3.4.0" was measured at that version and has not been re-measured at 3.11.0 beyond the gates listed in M6-C293. Its `ProtocolVersion` knows `2026-07-28`, `2025-11-25` and `2025-06-18`. Its client offers `ClientLifecycleMode::Discover` (the `server/discover` and per-request `_meta` lifecycle), `Initialize` (legacy) and `Auto`. Its Streamable HTTP server serves 2026-07-28 requests statelessly and optional legacy sessions to older versions. The 2026 profile is therefore served natively, not faked: rmcp is both the pinned client and the pinned fixture server for both profiles.
-- **Where rmcp is used.** Only the `tunnel-mcp-fixture` crate uses it: the synthetic server binary (`server` and `transport-io` features) and the end-to-end tests (`client`, `transport-streamable-http-client-unix-socket`, `transport-streamable-http-server`). The relay and the connector do not link rmcp.
+- **Where rmcp is used.** `tunnel-mcp-fixture` uses the synthetic server binary (`server` and `transport-io` features); `tunnel-test-harness` uses the client and Streamable HTTP server for its fixtures. The relay and connector do not link rmcp.
 - **Why the export bridge is not built on rmcp.** An rmcp proxy would re-type every message. Its typed params, for example `CallToolRequestParams` (fields `_meta`, `name`, `arguments`, `inputResponses`, `requestState`, with no flatten), silently drop unknown fields when they are deserialized and serialized again. That would break the rule above that unknown methods and metadata are not discarded, and it would re-encode request IDs. The device bridge therefore forwards raw JSON-RPC bytes, and rmcp proves interoperability from both ends.
-- **Fixtures.** `tunnel-mcp-fixture` is a deterministic synthetic server with the tools `echo` (arguments, `_meta` and an image block), `progress`, `sleep` (records its cancellation), `crash` (writes a stderr marker, exits 3), `stderr_flood` and `big`. It writes only to the test's temporary marker directory. The M3 gates run no other official client or server. The TypeScript SDK, the Python SDK and the conformance suite are pinned and run separately, as test-only dependencies, by M3-17 (see [Off-the-shelf clients (M3-17)](#off-the-shelf-clients-m3-17)).
+- **Fixtures.** `tunnel-mcp-fixture` is a deterministic synthetic server with the tools `echo` (arguments, `_meta` and an image block), `progress`, `sleep` (records its cancellation), `crash` (writes a stderr marker, exits 3), `stderr_flood`, `big` and `server_request` (synthetic sampling request/profile refusal). It writes only to the test's temporary marker directory. The M3 gates run no other official client or server. The TypeScript SDK, the Python SDK and the conformance suite are pinned and run separately, as test-only dependencies, by M3-17 (see [Off-the-shelf clients (M3-17)](#off-the-shelf-clients-m3-17)).
 
 ### Profiles (`tunnel-mcp`)
 
@@ -190,7 +190,7 @@ Rejections are local JSON-RPC errors with fixed messages. They never echo header
 
 - A real cloud-side client through non-owner ingress, the HTTP/3 hop and the rotating tunnel: these end-to-end tests use the in-process gate-2 bridge. That path is covered by the M3-03 gate below.
 - Session or consumer isolation bound to the authenticated principal, concurrent consumers through the relay, revocation, lost acknowledgements and unknown tool outcomes across relays. These are now implemented and covered by `verify-m3-mcp-isolation`; see [Pinned in code (M3-04)](#pinned-in-code-m3-04). The M3-01/M3-02 tests themselves run through the in-process bridge with no ingress, so every request there carries no principal binding at all.
-- Resources, prompts, subscriptions (`subscriptions/listen`), MRTR input requests, sampling and elicitation. The bridge forwards them as raw messages, but no test exercises them (M3-13).
+- Resources, prompts, subscriptions (`subscriptions/listen`), MRTR input requests and elicitation remain untested in the registered gate. A sampling request case is now implemented in the current worktree, pending its first gate run (M3-13).
 - Server→client log notifications (`notifications/message`) and per-request cancellation over the real cluster; both are covered by M3-03 below.
 - `Last-Event-ID` resume. The stdio bridge emits no event IDs, so a legacy stream cannot resume; an HTTP backend's own resume is forwarded but untested (M3-10).
 - Browser `Origin` handling, OAuth protected-resource discovery and audience checks (M3-11). HTTP/2 consumers (M3-12).
@@ -199,7 +199,7 @@ Rejections are local JSON-RPC errors with fixed messages. They never echo header
 
 ## Pinned in code (M3-03)
 
-Recorded 2026-09-16. The harness gate `verify-m3-mcp-cloud-client` (see [testing.md](testing.md#mcp-through-the-real-cluster-verify-m3-mcp-cloud-client)) runs the pinned rmcp 3.4.0 client as a cloud consumer through non-owner ingress (relay-c), the peer HTTP/3 hop, the owner actor (relay-a), the rotating device data WebSocket and `tunnel-exit-node`'s configured MCP exports, against the deterministic `tunnel-mcp-fixture` desktop server.
+Recorded 2026-09-16. The harness gate `verify-m3-mcp-cloud-client` (see [testing.md](testing.md#mcp-through-the-real-cluster-verify-m3-mcp-cloud-client)) runs the pinned rmcp 3.17.1 client as a cloud consumer through non-owner ingress (relay-c), the peer HTTP/3 hop, the owner actor (relay-a), the rotating device data WebSocket and `tunnel-exit-node`'s configured MCP exports, against the deterministic `tunnel-mcp-fixture` desktop server.
 
 ### Coverage matrix
 
@@ -216,9 +216,17 @@ Every cell was observed in three consecutive standalone runs.
 | Backend crash mid-call | interruption, one invocation, fresh child for the next call | interruption, session ended, 404 then one re-initialization | interruption, restarted backend serves the next call | interruption, 404 then one re-initialization |
 | Rotation during discovery and invocation | held `tools/list` and held call each observed dispatched-and-unanswered at a rotation, one dispatch | same | same | same |
 
+The current worktree adds a registered `server-requests` case, pending a gate
+run. For 2025 it opens two concurrent sessions, checks that their first
+server-initiated sampling requests reuse the same JSON-RPC ID, and matches each
+wire response to the handler and tool result from that session. For 2026 it
+checks that the fixture reports the pinned SDK's profile refusal and that no
+server request or client response appears on the wire. These checks are not
+part of the verified matrix above yet.
+
 ### What the gate pins
 
-- **The client is the official SDK.** rmcp 3.4.0's `StreamableHttpClientTransport` drives the lifecycle; the harness only decorates rmcp's own Unix-socket HTTP client with a payload-free ledger (POSTs by method, responses by call, session headers, standalone streams, log and progress order) and puts a byte-copying TLS sidecar in front of it, because rmcp has no TLS client without `reqwest` and the workspace pins none.
+- **The client is the official SDK.** rmcp 3.17.1's `StreamableHttpClientTransport` drives the lifecycle; the harness only decorates rmcp's own Unix-socket HTTP client with a payload-free ledger (POSTs by method, responses by call, session headers, standalone streams, log and progress order, and server request/response IDs) and puts a byte-copying TLS sidecar in front of it, because rmcp has no TLS client without `reqwest` and the workspace pins none.
 - **The device is configured as production configures it.** The gate writes `[exports.<service>.mcp]` tables into the connector's runtime file, parses them with `RuntimeConfig`, and registers them with `HttpHandlers::with_mcp_exports`, as `tunnel-exit-node connect` does. The relays build their profile set from a `ServeConfig [http_forward]` table, and each catalog service selects one through `http_forward_profile`.
 - **Ordering evidence is the wire, not the client handler.** rmcp may run a client's notification handlers concurrently; one run delivered log seq 4 before 3 to the handler while the wire order was intact. Progress and log ordering are therefore compared on the transport (a SHA-256 over the messages in arrival order for the 48-event stream), and the handler proves only the multiset.
 - **One device session per combination.** Stream IDs restart with a session and the owner's bounded diagnostics outlive one, so every record is matched by operation ID as well. This started as the workaround for the 128-stream session ceiling (M7-C82 in [tasks.md](tasks.md)); that ceiling is fixed, and the arrangement is kept only to isolate each combination's stream IDs and export children.
@@ -228,7 +236,7 @@ Every cell was observed in three consecutive standalone runs.
 ### Not proven by M3-03
 
 - Session or consumer isolation bound to the authenticated principal, concurrent consumers with colliding JSON-RPC IDs, lost acknowledgements and revocation: covered by `verify-m3-mcp-isolation`, not by this gate. See [Pinned in code (M3-04)](#pinned-in-code-m3-04).
-- Sampling (`sampling/createMessage`), elicitation, MRTR input requests and `subscriptions/listen`; resources and prompts (M3-13). The bridge forwards them as raw messages and rmcp can express some of them, but no case exercises them.
+- Sampling (`sampling/createMessage`) has an implemented case in the current worktree, but it has no passing gate evidence yet. Elicitation, MRTR input requests and `subscriptions/listen`; resources and prompts remain open under M3-13.
 - `Last-Event-ID` resume of an interrupted stream (M3-10). The 2025 Streamable HTTP backend's own event IDs make rmcp attempt a resume after a crash; the gate bounds those attempts rather than proving resume.
 - A process-group kill for a Streamable HTTP backend: the device does not own that process. The gate restarts it as an operator's supervisor would.
 - HTTP/2 consumers, browser `Origin` handling and the MCP authorization profile (M3-11, M3-12).
@@ -372,11 +380,14 @@ session that never existed.
 
 ### Not proven by M3-04
 
-- **Server→client JSON-RPC requests.** The pinned fixture issues none, so
-  colliding *server→client* request IDs are unproven. What is proven in that
-  direction is colliding progress tokens and server notifications (M3-13).
+- **Server→client JSON-RPC requests.** The M3-04 cases issue none, so
+  colliding *server→client* request IDs are unproven by that gate. A new
+  M3-03 sampling case is implemented in the current worktree, but has not yet
+  passed the registered gate. What is proven in that direction is colliding
+  progress tokens and server notifications (M3-13).
   Sampling (`sampling/createMessage`), elicitation, MRTR input requests and
-  `subscriptions/listen` are likewise unexercised.
+  `subscriptions/listen` are likewise outside M3-04's cases; the new M3-03
+  sampling case remains pending its first registered gate run.
 - Browser `Origin` handling, OAuth protected-resource discovery and audience
   checks at the export (M3-11).
 - `Last-Event-ID` resume of an interrupted legacy stream (M3-10).
@@ -507,9 +518,11 @@ hosted agent has been connected (M3-40).
 - a 2026-07-28 `subscriptions/listen` handler, which reports each accepted
   URI once and then ends the subscription cleanly.
 
-Only the stdio export, driven by the demo client, exercises these. Sampling,
-elicitation and MRTR input requests are still unexercised, and so is the
-Streamable HTTP export (M3-13 stays open).
+Only the stdio export, driven by the demo client, exercises these. A separate
+sampling request case is implemented in the current cloud-client worktree but
+has not passed its registered gate yet. Elicitation and MRTR input requests
+remain unexercised, and resources, prompts and subscriptions still need
+Streamable HTTP gate coverage (M3-13 stays open).
 
 ### Protected-resource discovery (M3-11)
 

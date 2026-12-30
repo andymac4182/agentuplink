@@ -28,11 +28,13 @@ pub(super) type PeerPool = Arc<OnceLock<Pool<Choices>>>;
 /// Names one connection of a [`PeerPool`].
 pub(super) type PeerKey = LinkKey<PeerRoute, PeerPolicyId>;
 
-/// Where a relay is and the name its certificate has to carry.
+/// Where a relay is, the name its certificate has to carry, and its canonical
+/// identity when one was supplied by membership routing.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) struct PeerRoute {
     address: SocketAddr,
     server_name: String,
+    peer_id: Option<String>,
 }
 
 /// The local identity and the carriers a client connects with. Every client
@@ -56,6 +58,7 @@ impl PeerDestination {
             destination: PeerRoute {
                 address: self.address,
                 server_name: self.server_name,
+                peer_id: self.peer_id,
             },
             policy,
             link: self.link,
@@ -66,6 +69,7 @@ impl PeerDestination {
         Self {
             address: key.destination.address,
             server_name: key.destination.server_name,
+            peer_id: key.destination.peer_id,
             link: key.link,
         }
     }

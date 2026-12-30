@@ -21,12 +21,7 @@ if [ -n "${TUNNEL_ACP_FIXTURE_BIN:-}" ]; then
   export TUNNEL_ACP_FIXTURE_BIN
 fi
 
-gate() {
-  label=$1
-  shift
-  echo "m8-harness-verify: ${label}" >&2
-  "$@"
-}
+. "$(dirname -- "$0")/harness-gates.sh"
 
 gate "build locked workspace binaries" \
   cargo build --locked --workspace --bins

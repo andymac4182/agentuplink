@@ -4,14 +4,14 @@ use std::{sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use http::Response;
-use mesh_http::{Body, BodyBudget, LimitExceeded, ReceivedChunk};
+use mesh_http::{Body, ReceivedChunk};
 use mesh_transport::flow::StreamLease;
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout};
 use tokio_util::sync::CancellationToken;
 
 use super::{
     ClientConnection, PeerBodyChunk, PeerTransportError,
-    wire::{self, ClientRx, ClientTx, ServerRx, ServerTx},
+    wire::{BodySender, ClientRx, ClientTx, ServerRx, ServerTx},
 };
 
 pub(super) type ClientSender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
@@ -189,7 +189,9 @@ impl PeerServerSend {
 
     /// Send one bounded response body chunk.
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
-        send_server_chunk(&mut self.inner, &self.budget, self.idle_timeout, chunk).await
+        self.inner
+            .send_chunk_until(&self.budget, Instant::now() + self.idle_timeout, chunk)
+            .await
     }
 
     /// Send one logical body as bounded HTTP/3 body chunks.
@@ -223,7 +225,9 @@ impl PeerServerSend {
         body: Body<'_>,
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        send_server_chunks_until(&mut self.inner, &self.budget, deadline, body).await
+        self.inner
+            .send_body_until(&self.budget, deadline, body)
+            .await
     }
 
     /// Send one already bounded response body chunk.
@@ -300,131 +304,13 @@ impl PeerServerRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
-        recv_server_chunk_until(&mut self.inner, &self.budget, deadline).await
+        self.inner.recv_chunk_until(&self.budget, deadline).await
     }
 
     /// Ask the peer to stop sending the request body.
     pub fn cancel(&mut self) {
         self.inner.cancel();
     }
-}
-
-async fn send_server_chunk(
-    stream: &mut ServerTx,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-    chunk: Bytes,
-) -> Result<(), PeerTransportError> {
-    send_server_chunk_until(stream, budget, Instant::now() + idle_timeout, chunk).await
-}
-
-/// The half of a request that can reset its send direction.
-trait ResetSend {
-    fn reset_send(&mut self);
-}
-
-impl ResetSend for wire::ClientTx {
-    fn reset_send(&mut self) {
-        self.cancel();
-    }
-}
-
-impl ResetSend for wire::ServerTx {
-    fn reset_send(&mut self) {
-        self.cancel();
-    }
-}
-
-/// Resets the stream when a write is dropped before it ends, as when the
-/// task that sends is aborted. Quinn finishes a dropped stream. After half a
-/// DATA frame the peer reads that as `H3_FRAME_ERROR` and closes the whole
-/// connection, with every other call on it. HTTP/2 would tell the peer
-/// nothing until the receive half goes as well.
-struct UnfinishedWrite<'a, T: ResetSend>(Option<&'a mut T>);
-
-impl<T: ResetSend> Drop for UnfinishedWrite<'_, T> {
-    fn drop(&mut self) {
-        if let Some(stream) = self.0.take() {
-            stream.reset_send();
-        }
-    }
-}
-
-/// Write one bounded body chunk against an already-created absolute deadline.
-///
-/// The deadline belongs to the caller's operation.  It is never recomputed
-/// here, so a multi-chunk body cannot renew its own bound one physical write
-/// at a time.  An elapsed deadline cancels the stream before returning.
-async fn send_server_chunk_until(
-    stream: &mut ServerTx,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-    chunk: Bytes,
-) -> Result<(), PeerTransportError> {
-    if chunk.len() > budget.max_chunk_bytes() {
-        stream.cancel();
-        return Err(PeerTransportError::ChunkTooLarge {
-            observed: chunk.len(),
-            maximum: budget.max_chunk_bytes(),
-        });
-    }
-    let charge = budget.reserve(chunk.len())?;
-    let mut write = UnfinishedWrite(Some(stream));
-    let sent = match write.0.as_mut() {
-        Some(stream) => timeout_at(deadline, stream.send_data(chunk, deadline)).await,
-        None => unreachable!("the write was just armed"),
-    };
-    let Some(stream) = write.0.take() else {
-        unreachable!("only a dropped write disarms itself");
-    };
-    let result = match sent {
-        Ok(result) => result,
-        Err(_) => {
-            stream.cancel();
-            Err(PeerTransportError::Timeout)
-        }
-    };
-    drop(charge);
-    result
-}
-
-/// Write one logical body as bounded chunks that all share one absolute
-/// deadline.  The deadline is created once by the caller, so the total wall
-/// clock cost of the body cannot grow with its chunk count.
-async fn send_server_chunks_until(
-    stream: &mut ServerTx,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-    bytes: Body<'_>,
-) -> Result<(), PeerTransportError> {
-    for chunk in bytes.chunks(budget.outbound_chunk_bytes()) {
-        send_server_chunk_until(stream, budget, deadline, chunk).await?;
-    }
-    Ok(())
-}
-
-/// Read one bounded request body chunk against an absolute deadline.
-async fn recv_server_chunk_until(
-    stream: &mut ServerRx,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-) -> Result<Option<ReceivedChunk>, PeerTransportError> {
-    let chunk = match timeout_at(deadline, stream.recv_data(deadline)).await {
-        Ok(result) => result?,
-        Err(_) => {
-            stream.cancel();
-            return Err(PeerTransportError::Timeout);
-        }
-    };
-    let Some(chunk) = chunk else {
-        return Ok(None);
-    };
-    let received = budget.receive_owned(chunk).inspect_err(|error| {
-        if matches!(error, LimitExceeded::Chunk { .. }) {
-            stream.cancel();
-        }
-    })?;
-    Ok(Some(received))
 }
 
 /// Client-side request/response stream before splitting its directions.
@@ -526,8 +412,10 @@ pub struct PeerClientSend {
 impl PeerClientSend {
     /// Send one bounded request body chunk.
     pub async fn send_chunk(&mut self, chunk: Bytes) -> Result<(), PeerTransportError> {
-        let result =
-            send_client_chunk(&mut self.inner, &self.budget, self.idle_timeout, chunk).await;
+        let result = self
+            .inner
+            .send_chunk_until(&self.budget, Instant::now() + self.idle_timeout, chunk)
+            .await;
         self._connection.observe_stream_result(result)
     }
 
@@ -566,7 +454,10 @@ impl PeerClientSend {
         body: Body<'_>,
         deadline: Instant,
     ) -> Result<(), PeerTransportError> {
-        let result = send_client_chunks_until(&mut self.inner, &self.budget, deadline, body).await;
+        let result = self
+            .inner
+            .send_body_until(&self.budget, deadline, body)
+            .await;
         self._connection.observe_stream_result(result)
     }
 
@@ -663,7 +554,7 @@ impl PeerClientRecv {
         &mut self,
         deadline: Instant,
     ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
-        let result = recv_client_chunk_until(&mut self.inner, &self.budget, deadline).await;
+        let result = self.inner.recv_chunk_until(&self.budget, deadline).await;
         self._connection.observe_stream_result(result)
     }
 
@@ -673,84 +564,6 @@ impl PeerClientRecv {
     }
 }
 
-async fn send_client_chunk(
-    stream: &mut ClientTx,
-    budget: &Arc<BodyBudget>,
-    idle_timeout: Duration,
-    chunk: Bytes,
-) -> Result<(), PeerTransportError> {
-    send_client_chunk_until(stream, budget, Instant::now() + idle_timeout, chunk).await
-}
-
-/// Write one bounded request body chunk against an already-created absolute
-/// deadline.  See [`send_server_chunk_until`] for the shared contract.
-async fn send_client_chunk_until(
-    stream: &mut ClientTx,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-    chunk: Bytes,
-) -> Result<(), PeerTransportError> {
-    if chunk.len() > budget.max_chunk_bytes() {
-        stream.cancel();
-        return Err(PeerTransportError::ChunkTooLarge {
-            observed: chunk.len(),
-            maximum: budget.max_chunk_bytes(),
-        });
-    }
-    let charge = budget.reserve(chunk.len())?;
-    let mut write = UnfinishedWrite(Some(stream));
-    let sent = match write.0.as_mut() {
-        Some(stream) => timeout_at(deadline, stream.send_data(chunk, deadline)).await,
-        None => unreachable!("the write was just armed"),
-    };
-    let Some(stream) = write.0.take() else {
-        unreachable!("only a dropped write disarms itself");
-    };
-    let result = match sent {
-        Ok(result) => result,
-        Err(_) => {
-            stream.cancel();
-            Err(PeerTransportError::Timeout)
-        }
-    };
-    drop(charge);
-    result
-}
-
-/// Write one logical request body as bounded chunks that all share one
-/// absolute deadline created by the caller.
-async fn send_client_chunks_until(
-    stream: &mut ClientTx,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-    bytes: Body<'_>,
-) -> Result<(), PeerTransportError> {
-    for chunk in bytes.chunks(budget.outbound_chunk_bytes()) {
-        send_client_chunk_until(stream, budget, deadline, chunk).await?;
-    }
-    Ok(())
-}
-
-/// Read one bounded response body chunk against an absolute deadline.
-async fn recv_client_chunk_until(
-    stream: &mut ClientRx,
-    budget: &Arc<BodyBudget>,
-    deadline: Instant,
-) -> Result<Option<ReceivedChunk>, PeerTransportError> {
-    let chunk = match timeout_at(deadline, stream.recv_data(deadline)).await {
-        Ok(result) => result?,
-        Err(_) => {
-            stream.cancel();
-            return Err(PeerTransportError::Timeout);
-        }
-    };
-    let Some(chunk) = chunk else {
-        return Ok(None);
-    };
-    let received = budget.receive_owned(chunk).inspect_err(|error| {
-        if matches!(error, LimitExceeded::Chunk { .. }) {
-            stream.cancel();
-        }
-    })?;
-    Ok(Some(received))
-}
+#[cfg(test)]
+#[path = "outbound_tests.rs"]
+mod outbound_tests;

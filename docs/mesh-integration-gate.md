@@ -32,83 +32,187 @@ counts, refusal deadlines and fixture cleanup from the existing
 
 ## Run
 
-First produce the scenario reports with `scripts/mesh-qualify.py` and the
-mixed-peer report with `scripts/mesh-compat-qualify.py`. The gate reads the
-shared qualification schema for scenario rows, executes each planned Cargo
-test itself, and reads the compatibility schema as one JSONL record. The Cargo
-adapter does not use a shell: it requires a locked test command, explicit
-default-feature behavior, an exact test selector, and output showing exactly
-one passing test.
+Run the sections below from one clean candidate checkout. Keep build directories
+separate between checkouts and save all reports outside the repository. Use
+Python 3.14, Rust 1.100.1, local loopback sockets and a POSIX host with
+`redis-server` available. All test data is synthetic.
+
+### Prepare binaries
+
+Build these commands in **both** the candidate and a clean checkout of the
+previous supported ancestor. In each checkout set `CARGO_TARGET_DIR` to an
+absolute path owned by that checkout and `ARTIFACTS` to a separate, empty
+archive directory. Keep those two archive paths as `PRIOR` and `CURRENT`.
+Select the previous release explicitly. The gate rejects equal or unrelated
+commit IDs.
 
 ```sh
-python3 -I -B scripts/mesh-integration-gate.py \
-  --repository . \
-  --candidate "$CANDIDATE_COMMIT" \
-  --previous-commit "$PREVIOUS_COMMIT" \
-  --feature peer-compat-fixture \
-  --plan /tmp/mesh-integration-plan.json \
-  --compat-report /tmp/mesh-compat-qualify.jsonl \
-  --output-dir /tmp/mesh-integration-evidence
+set -eu
+export RUSTUP_TOOLCHAIN=1.100.1
+test -z "$(git status --porcelain --untracked-files=all)"
+export MESH_COMPAT_BUILD_REVISION="$(git rev-parse HEAD)"
+export MESH_COMPAT_BUILD_TOOLCHAIN="$(rustc --version)"
+cargo build --locked -p tunnel-transport --features peer-compat-fixture \
+  --example peer_compat_fixture
+features=tunnel-relay/rolling-update,tunnel-exit-node/rolling-update
+cargo build --locked --bins -p tunnel-relay -p tunnel-authority -p tunnel-exit-node \
+  --features "$features"
+mkdir -p "$ARTIFACTS"
+bin="$CARGO_TARGET_DIR/debug"
+cp "$bin/examples/peer_compat_fixture" "$bin/tunnel-relay" "$bin/tunnel-authority" "$ARTIFACTS/"
+printf '%s\n' "$MESH_COMPAT_BUILD_REVISION" > "$ARTIFACTS/commit"
+(cd "$ARTIFACTS" && shasum -a 256 peer_compat_fixture tunnel-relay tunnel-authority > SHA256SUMS)
 ```
 
-The candidate commit must equal clean `HEAD`. The previous peer must resolve to
-an exact commit that is an ancestor of the candidate. Pass each profile feature
-with its own `--feature` option. The output feature list is sorted before it is
-recorded.
+Build the fleet harness separately in the candidate. This keeps its test
+features out of the standalone binaries. Check the archives against their
+build records before starting either comparison. A binary digest detects a
+substitution after the build. It does not establish who built the artifact.
 
-## Plan
+```sh
+export RUSTUP_TOOLCHAIN=1.100.1
+export AGENT_UPLINK_REVISION="$(git rev-parse HEAD)"
+export AGENT_UPLINK_TOOLCHAIN="$(rustc --version)"
+test "$AGENT_UPLINK_REVISION" = "$(cat "$CURRENT/commit")"
+previous="$(cat "$PRIOR/commit")"
+git merge-base --is-ancestor "$previous" "$AGENT_UPLINK_REVISION"
+for d in "$PRIOR" "$CURRENT"; do (cd "$d" && shasum -a 256 -c SHA256SUMS); done
+features=tunnel-relay/rolling-update,tunnel-exit-node/rolling-update
+cargo build --locked -p tunnel-test-harness --features "fleet,$features" --example relay_groups
+bin="$CARGO_TARGET_DIR/debug"
+out="$(mktemp -d)"
+reports="$out/reports"
+mkdir "$reports"
+digest() { awk -v file="$2" '$2 == file {print $1}' "$1/SHA256SUMS"; }
+python3.14 -I -B scripts/mesh-compat-qualify.py --adapter tunnel-transport \
+  --baseline-bin "$PRIOR/peer_compat_fixture" --baseline-revision "$previous" \
+  --baseline-sha256 "$(digest "$PRIOR" peer_compat_fixture)" \
+  --candidate-bin "$CURRENT/peer_compat_fixture" --candidate-revision "$AGENT_UPLINK_REVISION" \
+  --candidate-sha256 "$(digest "$CURRENT" peer_compat_fixture)" \
+  --seed 741 --timeout-ms 120000 --output "$reports/compat-25.jsonl"
+python3.14 -I -B scripts/mixed-relay-versions.py \
+  --harness-bin "$bin/examples/relay_groups" --authority-bin "$CURRENT/tunnel-authority" \
+  --prior-relay "$PRIOR/tunnel-relay" --prior-commit "$previous" \
+  --prior-sha256 "$(digest "$PRIOR" tunnel-relay)" \
+  --candidate-relay "$CURRENT/tunnel-relay" --candidate-commit "$AGENT_UPLINK_REVISION" \
+  --candidate-sha256 "$(digest "$CURRENT" tunnel-relay)" > "$reports/mixed-relay-versions.json"
+```
 
-The plan is an executable mapping from the fixed case IDs above to existing
-scenario rows or exact Cargo tests. It has schema 1 and exactly these top-level
-fields:
+The fleet check replaces one of three real relays and rolls it back. Six
+load-balanced exits carry uninterrupted calls. Three extra exits stay pinned
+to their respective relays so the fixture can select and recheck a live
+owner on each binary version. A stopped relay cannot serve an exit with
+no alternative route. That was the cause of four pre-dispatch 503s when
+the initial control pinned ordinary traffic as well.
 
-```json
-{
-  "schema": 1,
-  "cases": [
-    {
-      "case_id": "issue-348-coordination",
-      "kind": "mesh-qualify",
-      "feature_set": ["peer-compat-fixture"],
-      "scenario_features": [],
-      "report": "mesh-coordination-model.jsonl",
-      "scenario": "coordination-model"
-    },
-    {
-      "case_id": "issue-370-composed-cache",
-      "kind": "cargo-test",
-      "feature_set": ["peer-compat-fixture"],
-      "cargo_features": ["redis"],
-      "argv": [
-        "cargo", "+1.100.1", "test", "--locked", "--no-default-features",
-        "--features", "redis", "--manifest-path",
-        "crates/mesh-cache-distributed/Cargo.toml", "--test",
-        "composed_cache_qualification", "--", "--exact",
-        "replace-with-the-exact-test-name"
-      ],
-      "test_name": "replace-with-the-exact-test-name",
-      "timeout_ms": 300000
-    }
-  ]
+The harness requires calls during each restart, all background outcomes
+through drain, traffic on every load-balanced exit and exactly one service
+receipt per admitted probe. It checks both directions in default, maintenance,
+authorization and restored-off modes, plus prior-only probes before the
+roll and after rollback. A denied probe must never reach the service.
+The check includes the Redis process, authority and relay teardown.
+
+### Produce the seven scenario reports
+
+```sh
+cargo build --locked --manifest-path tests/mesh-coordination-model/Cargo.toml \
+  --example mesh_coordination_qualify
+cargo build --locked -p mesh-cache-distributed --features cache-stack-qualification \
+  --example cache_stack_qualification
+cargo build --locked -p mesh-coordination --features redis --example redis_restart_qualification
+mesh_scenario() {
+  scenario="$1" executable="$2" seed="$3" file="$4"
+  shift 4
+  python3.14 -I -B scripts/mesh-qualify.py --case "$scenario" \
+    --binary "$bin/examples/$executable" --seed "$seed" --case-timeout-seconds 165 \
+    --rust-toolchain 1.100.1 --toolchain-version "$AGENT_UPLINK_TOOLCHAIN" \
+    --output "$reports/$file.jsonl" "$@"
 }
+mesh_scenario coordination-model mesh_coordination_qualify 840 coordination-model
+mesh_scenario complete-cache-stack cache_stack_qualification 741 complete-cache-stack \
+  --crate-feature cache-stack-qualification
+mesh_scenario redis-restart redis_restart_qualification 741 issue-356-redis-restart --crate-feature redis
+mesh_scenario redis-restart redis_restart_qualification 742 ownership-fencing-redis-restart --crate-feature redis
+mesh_fixture() {
+  python3.14 -I -B scripts/mesh-integration-fixtures.py --case "$1" \
+    --revision "$AGENT_UPLINK_REVISION" --target-dir "$CARGO_TARGET_DIR" \
+    --timeout-ms 1500000 --output "$reports/$2.jsonl"
+}
+mesh_fixture issue-354-fault issue-354-hedge
+mesh_fixture issue-358-fault issue-358-peer-identity-rotation
+mesh_fixture identity-isolation identity-isolation
 ```
 
-The example shows the two accepted input kinds; the actual plan must contain
-all required case IDs exactly once. `feature_set` binds every case to the
-candidate profile passed on the command line. `scenario_features` must match
-the qualification record. For `cargo-test`, `cargo_features` must match the
-command's exact `--features` arguments; use `--no-default-features` and
-`--locked`. The test name after `-- --exact` must equal `test_name`. The gate
-runs that command in the candidate checkout and records its exit status,
-timeout, output digests, exact passing test line and test summary. Do not put
-credentials in a command argument.
+The two [Redis restart runs](mesh-qualification.md) each report 23 checks.
+The gate reads the producer's `environment.observation.*` fields. It requires
+new process and run IDs, three reconnected clients, lower remaining TTLs,
+higher successor generations, independent expiry, a preserved successor
+after late delivery, zero lost-history mutations and all cleanup checks.
+The second run cannot reuse either Redis run ID from the first. The identity
+runs each cover both HTTP/2 and HTTP/3 with independent fixture IDs.
+The paired hedge test checks delay from submission, primary ordering,
+actual attempts and configured concurrency separately.
 
-`mesh-qualify` report paths are resolved relative to the plan file. Each
-referenced scenario must occur exactly once. Its record must carry the
-candidate revision, the declared scenario features, a passing verdict, a
-successful child exit, available required fixtures, and completed cleanup.
-Skipped, timed-out, failed, stale, wrong-feature and duplicate records fail
-their case.
+## Reproducible plan generator
+
+The generator maps all 18 cases. Seven consume supervised scenario reports
+and 11 run 30 exact Rust tests. The catalog case also requires the real
+mixed-relay report. The 25 wire cases bring the decision to 43 rows.
+The generator and gate share one definition of the required commands.
+Each case binds its actual features separately from the candidate's
+`peer-compat-fixture` profile.
+
+Use a **disposable loopback Redis primary** for the live catalog and relay
+tests. Set `TEST_REDIS_URL` to its numeric address in the form
+`redis://127.0.0.1:PORT/`. Do not point this at an existing data store.
+Other restart fixtures own their Redis child processes. Building the default
+exit again after the rolling test ensures it matches the fixed harness tests.
+
+```sh
+: "${TEST_REDIS_URL:?set the dedicated loopback Redis URL}"
+export TUNNEL_CATALOG_REDIS_URL="$TEST_REDIS_URL"
+address="${TEST_REDIS_URL#redis://}"
+export REDIS_TWIN_TEST_ADDRESS="${address%/}"
+cargo build --locked -p tunnel-exit-node --bin tunnel-exit-node
+export TUNNEL_EXIT_NODE_BIN="$bin/tunnel-exit-node"
+python3.14 -I -B scripts/mesh-integration-plan.py \
+  --feature peer-compat-fixture --report-dir "$reports" --output "$out/plan.json"
+python3.14 -I -B scripts/mesh-integration-gate.py \
+  --candidate "$AGENT_UPLINK_REVISION" --previous-commit "$previous" \
+  --feature peer-compat-fixture --plan "$out/plan.json" \
+  --compat-report "$reports/compat-25.jsonl" --output-dir "$out/decision"
+```
+
+Stop the disposable primary and retain the exit status and records. Keep the
+raw files private. Captured test output can include local paths and diagnostic
+data. Publish only reviewed, sanitized evidence.
+
+## Plan format
+
+Schema 1 contains a `cases` array with each required case ID exactly once.
+The gate checks the clean checkout before and after execution. It rejects
+unknown commands, scope substitutions, changed timeouts, reordering within
+a case, missing invocations, reused source rows and unplanned feature sets.
+
+| Scope | Required checks |
+| --- | --- |
+| #348, #370 | Seeded coordination model and complete cache stack |
+| #371 | Production forwarding, rotation and cancellation plus five carrier cases |
+| #372 | Three catalog reconnect tests, three lost-reply tests, the relay restart switch and the rolling binary report |
+| #353, #354, #355, #356 | Memory and Redis amplification, matched hedges, owner outage and Redis restart |
+| #357, #358, #359, #360 | Process crash, two-carrier identities, three directional carrier cases plus owner lease expiry, both cancellation carriers |
+| #363, #364 | Corruption and recovery, memory and disk pressure |
+| Identity, ownership, payload, dispatch | Separate identity and Redis runs, a large verified disk transfer, admission before dispatch and owner loss after effect |
+
+A single-test entry carries `argv`, `test_name` and `timeout_ms`. A multi-test
+entry carries ordered `test_invocations`. All commands use `--locked` and
+`--no-default-features` with the declared feature list. The gate explicitly
+selects opted-in live tests using `--ignored`. It requires exactly one
+named passing test and zero ignored results per invocation. `--show-output`
+keeps observations separate from the test status line even with one test
+thread. Each planned scenario path is relative to the plan. The gate requires
+one matching record with exact revision and features, completed supervision
+and successful cleanup.
 
 ## Decision and controls
 
@@ -131,8 +235,15 @@ validator; it must reject that input. Its result is recorded in
 `integration.json`; it is not added to the raw result JSONL. This validator
 control does not replace any required integration result.
 
-The implementation and Python fixture tests do not run the Redis, relay,
-compatibility or full cross-feature experiment. A real pass still requires the
-owner's complete reports, candidate and previous peer fixture binaries, and
-the concrete plan entries for every required scope. An incomplete input set
-cannot produce a passing decision.
+Run the offline controls with Python 3.14.
+
+```sh
+python3.14 -I -B scripts/test_mesh_integration_plan.py
+python3.14 -I -B scripts/test_mesh_integration_fixtures.py
+python3.14 -I -B scripts/test_mixed_relay_versions.py
+python3.14 -I -B scripts/test_mesh_integration_gate.py
+```
+
+The controls use synthetic records and temporary repositories. A real
+decision still requires all 43 results from the same candidate, the named
+previous peer and the live fixtures above.

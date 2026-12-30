@@ -58,6 +58,8 @@ pub struct Group {
     pub caller: Uuid,
     pub service: Uuid,
     pub token: String,
+    /// A valid tenant member who deliberately has no service grants.
+    pub ungranted_token: String,
     /// The one port of all public names, for the stand-in load balancer.
     pub public_port: u16,
     namespace: String,
@@ -193,15 +195,32 @@ impl Group {
             .map_err(|error| format!("activating group {index}: {error}"))?;
         let run_id = recovery.bound_redis_run_id();
 
-        let (tenant, caller, service) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (tenant, caller, ungranted, service) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
         recovery
-            .provision_initial_catalog(&caller_records(shared, tenant, caller))
+            .provision_initial_catalog(&caller_records(shared, tenant, caller, ungranted))
             .await
             .map_err(|error| format!("the catalog of group {index}: {error}"))?;
         let token = shared
             .oidc
             .issue_with(
                 CALLER,
+                tunnel_test_harness::OidcTokenOptions {
+                    expires_in: CALLER_TTL,
+                    scope: Some("http:invoke".to_owned()),
+                    tenant_id: Some(tenant),
+                    ..Default::default()
+                },
+            )
+            .map_err(|error| error.to_string())?;
+        let ungranted_token = shared
+            .oidc
+            .issue_with(
+                "relay-groups-ungranted",
                 tunnel_test_harness::OidcTokenOptions {
                     expires_in: CALLER_TTL,
                     scope: Some("http:invoke".to_owned()),
@@ -219,6 +238,7 @@ impl Group {
             caller,
             service,
             token,
+            ungranted_token,
             redis,
             redis_port,
             // Replaced below, once its files exist.
@@ -621,6 +641,100 @@ allowed_ports = [{ports}]
         command(Path::new("/bin/kill"), &["-s", signal, &id])
     }
 
+    /// Change one relay's Redis transport mode and require its SIGHUP
+    /// confirmation before the fixture continues.
+    pub async fn set_redis_transport(&mut self, index: usize, mode: Option<&str>) -> Outcome {
+        if !matches!(mode, None | Some("off" | "maintenance" | "authorization")) {
+            return Err("unsupported Redis transport mode".to_owned());
+        }
+        let relay = self.relays.get(index).ok_or("no such relay")?;
+        let (config_path, relay_name) = (relay.config.clone(), relay.name.clone());
+        let config = fs::read_to_string(&config_path).map_err(|error| error.to_string())?;
+        let mut lines = config
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("redis_transport ="))
+            .collect::<Vec<_>>();
+        if let Some(mode) = mode.filter(|mode| *mode != "off") {
+            let setting = match mode {
+                "maintenance" => "redis_transport = \"maintenance\"",
+                "authorization" => "redis_transport = \"authorization\"",
+                _ => unreachable!("off was filtered above"),
+            };
+            lines.insert(0, setting);
+        }
+        let updated = format!("{}\n", lines.join("\n"));
+        write_private(&config_path, updated.as_bytes())?;
+
+        let log_path = self.directory.join(format!("{relay_name}.log"));
+        let offset = fs::metadata(&log_path)
+            .map_err(|error| error.to_string())?
+            .len();
+        self.signal_relay(index, "HUP")?;
+        let expected = mode.unwrap_or("off");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = fs::read(&log_path).map_err(|error| error.to_string())?;
+            let start = usize::try_from(offset).map_err(|error| error.to_string())?;
+            let appended = String::from_utf8_lossy(log.get(start..).unwrap_or_default());
+            let expected_line = format!("tunnel-relay: Redis transport in use: {expected}");
+            if appended.lines().any(|line| line == expected_line.as_str()) {
+                return Ok(());
+            }
+            if appended.contains("lane changes so far back to redis-rs")
+                || appended.contains("is not in use on every lane")
+                || appended.contains("Redis transport unchanged")
+            {
+                return Err(format!(
+                    "relay {index} failed Redis transport switch to {expected}"
+                ));
+            }
+            if !self.is_running(index) {
+                return Err(format!(
+                    "relay {index} exited during Redis transport switch to {expected}"
+                ));
+            }
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "relay {index} did not confirm Redis transport {expected}"
+                ));
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    pub async fn set_all_redis_transport(&mut self, mode: Option<&str>) -> Outcome {
+        for index in 0..self.relays.len() {
+            self.set_redis_transport(index, mode).await?;
+        }
+        Ok(())
+    }
+
+    pub fn assert_redis_transport_logs_clean(&self) -> Outcome {
+        for relay in &self.relays {
+            let log_path = self.directory.join(format!("{}.log", relay.name));
+            let log = fs::read_to_string(log_path).map_err(|error| error.to_string())?;
+            if log.contains("lane changes so far back to redis-rs")
+                || log.contains("is not in use on every lane")
+                || log.contains("Redis transport unchanged")
+            {
+                return Err(format!(
+                    "relay {} logged a Redis transport fallback or failed switch",
+                    relay.name
+                ));
+            }
+            for mode in ["maintenance", "authorization", "off"] {
+                let expected = format!("tunnel-relay: Redis transport in use: {mode}");
+                if !log.lines().any(|line| line == expected.as_str()) {
+                    return Err(format!(
+                        "relay {} did not confirm Redis transport {mode}",
+                        relay.name
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn relay_exit(&mut self, index: usize) -> Outcome<std::process::ExitStatus> {
         self.relays[index]
             .process
@@ -691,6 +805,29 @@ allowed_ports = [{ports}]
         let _ = self.authority.wait();
         self.kill_redis();
     }
+
+    pub fn assert_stopped(&mut self) -> Outcome {
+        if self.relays.iter().any(|relay| relay.process.is_some()) {
+            return Err("a relay child was not reaped".to_owned());
+        }
+        if self
+            .authority
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            return Err("the membership authority child is still running".to_owned());
+        }
+        if self
+            .redis
+            .try_wait()
+            .map_err(|error| error.to_string())?
+            .is_none()
+        {
+            return Err("the disposable Redis child is still running".to_owned());
+        }
+        Ok(())
+    }
 }
 
 impl Drop for Group {
@@ -707,28 +844,49 @@ struct Names {
     run_id: String,
 }
 
-fn caller_records(shared: &Shared, tenant: Uuid, caller: Uuid) -> CatalogFixture {
+fn caller_records(shared: &Shared, tenant: Uuid, caller: Uuid, ungranted: Uuid) -> CatalogFixture {
     CatalogFixture {
         tenants: vec![TenantRecord {
             tenant_id: tenant,
             display_name: "Relay fleet".to_owned(),
             active: true,
         }],
-        users: vec![UserRecord {
-            user_id: caller,
-            display_name: "Relay fleet caller".to_owned(),
-        }],
-        identities: vec![PrincipalIdentity {
-            issuer: shared.oidc.issuer.clone(),
-            subject: CALLER.to_owned(),
-            user_id: caller,
-        }],
-        memberships: vec![MembershipRecord {
-            tenant_id: tenant,
-            user_id: caller,
-            role: MembershipRole::Member,
-            active: true,
-        }],
+        users: vec![
+            UserRecord {
+                user_id: caller,
+                display_name: "Relay fleet caller".to_owned(),
+            },
+            UserRecord {
+                user_id: ungranted,
+                display_name: "Relay fleet ungranted caller".to_owned(),
+            },
+        ],
+        identities: vec![
+            PrincipalIdentity {
+                issuer: shared.oidc.issuer.clone(),
+                subject: CALLER.to_owned(),
+                user_id: caller,
+            },
+            PrincipalIdentity {
+                issuer: shared.oidc.issuer.clone(),
+                subject: "relay-groups-ungranted".to_owned(),
+                user_id: ungranted,
+            },
+        ],
+        memberships: vec![
+            MembershipRecord {
+                tenant_id: tenant,
+                user_id: caller,
+                role: MembershipRole::Member,
+                active: true,
+            },
+            MembershipRecord {
+                tenant_id: tenant,
+                user_id: ungranted,
+                role: MembershipRole::Member,
+                active: true,
+            },
+        ],
         ..CatalogFixture::default()
     }
 }

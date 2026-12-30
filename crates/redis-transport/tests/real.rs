@@ -775,6 +775,9 @@ async fn every_command_of_this_redis_has_a_place() {
             "xread" | "xreadgroup" => Place::Shared, // BLOCK is checked separately.
             "wait" | "waitaof" => Place::Leased,
             "auth" | "select" | "hello" | "client|setname" | "client|setinfo" => Place::Setup,
+            // Valkey's CAPA and IMPORT-SOURCE change the current socket.
+            // Neither may leak to a generic shared, pooled or pipelined call.
+            "client|capa" | "client|import-source" => Place::Refused,
             "client" | "client|reply" | "client|caching" | "client|tracking"
             | "client|no-evict" | "client|no-touch" | "script|debug" | "monitor" | "psync"
             | "sync" | "replconf" | "shutdown" | "quit" | "reset" | "asking" | "readonly"
@@ -1647,6 +1650,127 @@ async fn exclusive_resp2_client_eviction_and_touch_modes_toggle_on_owned_redis()
 }
 
 #[tokio::test]
+#[ignore = "requires a disposable redis-server or valkey-server"]
+async fn exclusive_resp2_valkey_client_modes_are_socket_scoped() {
+    fn supported(entry: Option<Value<'_>>) -> bool {
+        match entry {
+            Some(Value::Array(fields)) => !fields.is_empty(),
+            Some(Value::Null | Value::NullArray) => false,
+            _ => panic!("expected a COMMAND INFO description or a missing entry"),
+        }
+    }
+
+    fn answered(error: &Error) {
+        assert_eq!(error.sent(), Sent::Answered);
+        assert_eq!(error.server().unwrap().code(), Some("ERR"));
+    }
+
+    fn check_flags(reply: &redis_transport::Reply, redirect: bool, importing: bool) {
+        let Value::Bulk(info) = reply.value() else {
+            panic!("expected CLIENT INFO");
+        };
+        let field = |name: &[u8]| {
+            info.split(u8::is_ascii_whitespace)
+                .find_map(|entry| entry.strip_prefix(name))
+        };
+        assert_eq!(field(b"capa=").is_some_and(|v| v.contains(&b'r')), redirect);
+        assert_eq!(field(b"flags=").unwrap().contains(&b'I'), importing);
+    }
+
+    let server = Redis::launch(&[], None).await;
+    let factory = server.factory(Login::default());
+    let mut client = factory.connect_exclusive(soon()).await.unwrap();
+    let mut other = factory.connect_exclusive(soon()).await.unwrap();
+    let info = || Request::new("CLIENT").arg("INFO");
+    let reply = client
+        .run(
+            Request::new("COMMAND").args(["INFO", "CLIENT|CAPA", "CLIENT|IMPORT-SOURCE"]),
+            soon(),
+        )
+        .await
+        .unwrap();
+    let Value::Array(mut entries) = reply.value() else {
+        panic!("expected COMMAND INFO array");
+    };
+    assert_eq!(entries.len(), 2);
+    let redirect = supported(entries.next());
+    let import = supported(entries.next());
+    check_flags(&client.run(info(), soon()).await.unwrap(), false, false);
+
+    let result = client.client_capa_redirect(soon()).await;
+    if redirect {
+        assert!(matches!(result.unwrap().value(), Value::Status(b"OK")));
+    } else {
+        answered(&result.unwrap_err());
+    }
+    check_flags(&client.run(info(), soon()).await.unwrap(), redirect, false);
+
+    // This fresh, private server starts outside import mode. A rejected ON
+    // must not change server configuration or compromise the next reply.
+    let error = client
+        .client_import_source(ClientMode::On, soon())
+        .await
+        .unwrap_err();
+    answered(&error);
+    if import {
+        assert!(
+            error
+                .server()
+                .unwrap()
+                .line()
+                .text()
+                .ends_with(b"not in import mode")
+        );
+        let configure = |value| Request::new("CONFIG").args(["SET", "import-mode", value]);
+        assert!(matches!(
+            other.run(configure("yes"), soon()).await.unwrap().value(),
+            Value::Status(b"OK")
+        ));
+        assert!(matches!(
+            client
+                .client_import_source(ClientMode::On, soon())
+                .await
+                .unwrap()
+                .value(),
+            Value::Status(b"OK")
+        ));
+        check_flags(&client.run(info(), soon()).await.unwrap(), redirect, true);
+        check_flags(&other.run(info(), soon()).await.unwrap(), false, false);
+        assert!(matches!(
+            client
+                .client_import_source(ClientMode::Off, soon())
+                .await
+                .unwrap()
+                .value(),
+            Value::Status(b"OK")
+        ));
+        assert!(matches!(
+            other.run(configure("no"), soon()).await.unwrap().value(),
+            Value::Status(b"OK")
+        ));
+    } else {
+        answered(
+            &client
+                .client_import_source(ClientMode::Off, soon())
+                .await
+                .unwrap_err(),
+        );
+    }
+    check_flags(&client.run(info(), soon()).await.unwrap(), redirect, false);
+    check_flags(&other.run(info(), soon()).await.unwrap(), false, false);
+    assert!(matches!(
+        client
+            .run(Request::new("PING"), soon())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"PONG")
+    ));
+    drop((client, other, factory));
+    server.close().unwrap();
+}
+
+#[tokio::test]
 #[ignore = "requires redis-server"]
 async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
     use redis_transport::{
@@ -1654,6 +1778,9 @@ async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
         ReplicationResponse, SnapshotFraming,
     };
 
+    // Start with SYNC, which advertises no EOF capability and must
+    // therefore return a fixed-length snapshot in the native format.
+    let mut native_valkey = false;
     for (command, diskless) in [
         (ReplicationRequest::Sync, false),
         (ReplicationRequest::Psync(PsyncCursor::Fresh), false),
@@ -1709,7 +1836,12 @@ async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
             command != ReplicationRequest::Sync
         );
         assert_eq!(offset.is_some(), command != ReplicationRequest::Sync);
-        assert_eq!(matches!(snapshot, SnapshotFraming::DisklessEof), diskless);
+        // Valkey 9 serves RDB 11 to this PSYNC client, which declares
+        // EOF support but no server version. Converting the native file
+        // forces an EOF-framed transfer even with diskless sync disabled.
+        let converted = native_valkey && command != ReplicationRequest::Sync;
+        let expect_eof = diskless || converted;
+        assert_eq!(matches!(snapshot, SnapshotFraming::DisklessEof), expect_eof);
         let mut rdb = Vec::new();
         loop {
             let chunk = session.pull(deadline).await.unwrap();
@@ -1721,12 +1853,25 @@ async fn exclusive_resp2_replication_reads_fixed_and_diskless_snapshots() {
                 break;
             }
         }
-        assert!(rdb.starts_with(b"REDIS"));
+        // Both snapshot formats start with nine bytes. Redis and older
+        // Valkey use REDIS plus four digits. Valkey 9 can write VALKEY
+        // followed by three digits. Keep the framing and payload checks.
+        let header = rdb.get(..9).expect("complete RDB header");
+        let version = header
+            .strip_prefix(b"REDIS")
+            .or_else(|| header.strip_prefix(b"VALKEY"))
+            .expect("Redis or Valkey RDB signature");
+        assert!(version.iter().all(u8::is_ascii_digit));
+        if command == ReplicationRequest::Sync {
+            native_valkey = header.starts_with(b"VALKEY");
+        } else if converted {
+            assert_eq!(header, b"REDIS0011");
+        }
         assert!(rdb.windows(key.len()).any(|field| field == key));
         if let SnapshotFraming::FixedLength { bytes } = snapshot {
             assert_eq!(rdb.len() as u64, bytes);
         }
-        if diskless {
+        if expect_eof {
             let boundary = offset.expect("PSYNC full sync offset");
             let deadline = soon();
             // Redis reports the replica online when the background snapshot

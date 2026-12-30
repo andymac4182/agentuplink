@@ -161,6 +161,7 @@ def live_transport():
         "exclusive_resp2_tracking_noloop_suppresses_own_writes_on_owned_redis",
         "exclusive_resp2_tracking_off_acknowledges_on_the_owned_socket",
         "exclusive_resp2_client_eviction_and_touch_modes_toggle_on_owned_redis",
+        "exclusive_resp2_valkey_client_modes_are_socket_scoped",
     })
     audit.suite(["-p", "redis-transport", "--test", "cluster_modes"],
                 {"cluster_modes"}, mode="live", selected={

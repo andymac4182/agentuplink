@@ -241,6 +241,14 @@ impl BatchedConnection {
             Carrier::Transport(transport) => transport.is_unreadable(),
         }
     }
+
+    /// Clone the transport's lock-free observer, if this is an opt-in lane.
+    pub(super) fn transport_diagnostics(&self) -> Option<redis_transport::Diagnostics> {
+        match &self.carrier {
+            Carrier::Batches(_) => None,
+            Carrier::Transport(transport) => Some(transport.diagnostics()),
+        }
+    }
 }
 
 impl Batches {

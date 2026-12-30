@@ -4,7 +4,7 @@ set -eu
 # Regression coverage for Cargo-to-direct-binary acceptance dispatch.
 # The real suite is intentionally not started here: these cases replace Cargo,
 # the three helper scripts, and the built harness with bounded synthetic shell
-# stubs. They prove source-gate preservation, one targeted build, inherited
+# stubs. They prove source-gate preservation, workspace reuse, inherited
 # environment/cwd, target-triple selection, and failure propagation.
 
 repo=$(CDPATH="" cd -- "$(dirname -- "$0")/.." && pwd)
@@ -34,6 +34,14 @@ printf 'cargo\t%s\n' "$*" >> "$M7_STUB_LOG"
 case "${1:-}" in
   metadata)
     printf '{"target_directory":"%s"}\n' "$CARGO_TARGET_DIR"
+    ;;
+  test)
+    case " $* " in
+      *" --test "*)
+        # Simulate Cargo installing a different binary during integration tests.
+        printf '#!/bin/sh\nexit 88\n' > "$CARGO_TARGET_DIR/target-triple/debug/tunnel-test-harness"
+        ;;
+    esac
     ;;
   build)
     artifact="$CARGO_TARGET_DIR/debug/tunnel-test-harness"
@@ -74,7 +82,11 @@ STUB
 #!/bin/sh
 set -eu
 case "${1:-}" in
-  scripts/m6-authority-faults-verify.sh|scripts/m6-authority-recovery-verify.sh|scripts/m7-redis-lane-restart-verify.sh)
+  scripts/m7-redis-lane-restart-verify.sh)
+    test "$HARNESS_BIN" = "$CARGO_TARGET_DIR/target-triple/debug/tunnel-test-harness"
+    "$HARNESS_BIN" redis-lane-restart
+    ;;
+  scripts/m6-authority-faults-verify.sh|scripts/m6-authority-recovery-verify.sh)
     printf 'helper\t%s\n' "$*" >> "$M7_STUB_LOG"
     exit 0
     ;;
@@ -88,6 +100,7 @@ STUB
   status=0
   (
     cd "$repo"
+    unset HARNESS_BIN
     TEST_REDIS_URL=redis://synthetic.invalid/0 \
       TUNNEL_CATALOG_REDIS_URL=redis://synthetic.invalid/0 \
       CARGO_TARGET_DIR="$target" \
@@ -109,7 +122,7 @@ STUB
   else
     test "$status" -eq 0
     actual_count=$(awk -F '\t' '$1 == "harness" {count++} END {print count + 0}' "$log")
-    test "$actual_count" -eq "$expected_count"
+    test "$actual_count" -eq "$((expected_count + 1))"
 
     # Every source cargo-run gate reaches the direct artifact in the same order.
     python3 - "$script" "$log" "$repo" <<'PY'
@@ -135,18 +148,16 @@ for line in log.read_text().splitlines():
     markers.append(fields[2])
     directories.append(fields[3])
     executables.append(fields[4])
-assert actual == expected, (len(actual), len(expected), actual[:3], expected[:3])
+assert actual == ["redis-lane-restart", *expected], (len(actual), len(expected), actual[:3], expected[:3])
 assert markers == ["marker=marker-success"] * len(actual)
 assert directories == [f"cwd={repo}"] * len(actual)
 assert executables and all("/custom-target/target-triple/debug/tunnel-test-harness" in path for path in executables)
 PY
 
-    # One initial workspace build and one final targeted harness build.  The
-    # exact compiler-artifact path selects the target-triple binary rather than
-    # the stale host artifact, and no outer cargo run survives dispatch.
-    test "$(awk -F '\t' '$1 == "cargo" && $2 == "build --locked --workspace --bins" {count++} END {print count + 0}' "$log")" -eq 1
-    test "$(awk -F '\t' '$1 == "cargo" && $2 == "build --locked -p tunnel-test-harness --message-format=json-render-diagnostics" {count++} END {print count + 0}' "$log")" -eq 1
-    test "$(awk -F '\t' '$1 == "cargo" && $2 ~ /^run --locked -p tunnel-test-harness --/ {count++} END {print count + 0}' "$log")" -eq 0
+    # Workspace build, refresh before the Redis helper and refresh again
+    # after the remaining integration tests replace the artifact.
+    test "$(awk -F '\t' '$1 == "cargo" && $2 == "build --locked --workspace --bins --message-format=json-render-diagnostics" {count++} END {print count + 0}' "$log")" -eq 3
+    test "$(awk -F '\t' '$1 == "cargo" && $2 !~ /^(test |build --locked --workspace --bins )/ {count++} END {print count + 0}' "$log")" -eq 0
   fi
 }
 
@@ -169,6 +180,7 @@ run_workspace_case() {
   status=0
   (
     cd "$repo"
+    unset HARNESS_BIN
     TEST_REDIS_URL=redis://synthetic.invalid/0 \
       CARGO_TARGET_DIR="$root/custom-target" \
       M7_STUB_LOG="$log" \
@@ -182,7 +194,7 @@ run_workspace_case() {
   ) || status=$?
   test "$status" -eq "$expected_status"
   test "$(awk -F '\t' '$1 == "cargo" && $2 == "build --locked --workspace --bins --message-format=json-render-diagnostics" {count++} END {print count + 0}' "$log")" -eq 1
-  test "$(awk -F '\t' '$1 == "cargo" {count++} END {print count + 0}' "$log")" -eq 1
+  test "$(awk -F '\t' '$1 == "cargo" && $2 !~ /^test / {count++} END {print count + 0}' "$log")" -eq 1
   actual_gates=$(awk -F '\t' '$1 == "harness" {print $2}' "$log" | paste -sd '|' -)
   test "$actual_gates" = "$expected_gates"
   if [ -n "$expected_gates" ]; then
@@ -196,4 +208,11 @@ run_workspace_case m2-default m2 default 'verify-m2-default' 0
 run_workspace_case m2-failure m2 accelerated verify-m2 37 verify-m2
 run_workspace_case m2-no-pass m2 accelerated verify-m2 1 '' verify-m2
 run_workspace_case m1-no-artifact m1 '--synthetic-argument' '' 1 '' '' 1
-echo "test_m7_harness_dispatch: PASS (M1 and M2 single builds; ${expected_count} direct M7 gates)"
+for suite in m3 m4 m8; do
+  expected=$(sed -n 's/^  cargo run --locked -p tunnel-test-harness -- //p' "$repo/scripts/$suite-harness-verify.sh" | paste -sd '|' -)
+  test -n "$expected"
+  run_workspace_case "$suite" "$suite" '' "$expected" 0
+  run_workspace_case "$suite-failure" "$suite" '' "${expected%%|*}" 37 "${expected%%|*}"
+  run_workspace_case "$suite-no-artifact" "$suite" '' '' 1 '' '' 1
+done
+echo "test_m7_harness_dispatch: PASS (M1-M4 and M8 single builds, ${expected_count} M7 gates and Redis helper)"

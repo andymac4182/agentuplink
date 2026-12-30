@@ -177,6 +177,58 @@ async fn client_no_evict_and_no_touch_toggle_in_order_on_the_verified_line() {
 }
 
 #[tokio::test]
+async fn valkey_redirect_stays_answered_on_the_same_exclusive_line() {
+    let (factory, mut peers) = factory();
+    let server = tokio::spawn(async move {
+        let mut peer = peers.recv().await.unwrap();
+        checked(&mut peer).await;
+        expect(
+            &mut peer,
+            b"*3\r\n$6\r\nCLIENT\r\n$4\r\nCAPA\r\n$8\r\nredirect\r\n",
+        )
+        .await;
+        peer.write_all(b"+OK\r\n").await.unwrap();
+        expect(&mut peer, b"*2\r\n$4\r\nINCR\r\n$1\r\nk\r\n").await;
+        peer.write_all(b"-REDIRECT 127.0.0.1:1\r\n").await.unwrap();
+        // Neither the advertised capability nor the mutation is replayed.
+        for state in ["ON", "OFF"] {
+            let command = format!(
+                "*3\r\n$6\r\nCLIENT\r\n$13\r\nIMPORT-SOURCE\r\n${}\r\n{state}\r\n",
+                state.len()
+            );
+            expect(&mut peer, command.as_bytes()).await;
+            peer.write_all(b"+OK\r\n").await.unwrap();
+        }
+    });
+    let mut connection = factory.connect_exclusive(deadline()).await.unwrap();
+    assert!(matches!(
+        connection
+            .client_capa_redirect(deadline())
+            .await
+            .unwrap()
+            .value(),
+        Value::Status(b"OK")
+    ));
+    let error = connection
+        .run(Request::new("INCR").arg("k"), deadline())
+        .await
+        .unwrap_err();
+    assert_eq!(error.sent(), Sent::Answered);
+    assert_eq!(error.server().unwrap().code(), Some("REDIRECT"));
+    for state in [ClientMode::On, ClientMode::Off] {
+        assert!(matches!(
+            connection
+                .client_import_source(state, deadline())
+                .await
+                .unwrap()
+                .value(),
+            Value::Status(b"OK")
+        ));
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
 async fn a_complete_client_mode_error_keeps_the_reply_order_aligned() {
     let (factory, mut peers) = factory();
     let server = tokio::spawn(async move {
@@ -338,6 +390,9 @@ fn generic_shared_and_leased_requests_still_refuse_connection_modes() {
         Request::new("CLIENT").arg("NO-EVICT").arg("OFF"),
         Request::new("CLIENT").arg("NO-TOUCH").arg("ON"),
         Request::new("CLIENT").arg("NO-TOUCH").arg("OFF"),
+        Request::new("CLIENT").arg("CAPA").arg("redirect"),
+        Request::new("CLIENT").arg("IMPORT-SOURCE").arg("ON"),
+        Request::new("CLIENT").arg("IMPORT-SOURCE").arg("OFF"),
         Request::new("CLIENT").arg("TRACKING").arg("ON"),
         Request::new("CLIENT").arg("CACHING").arg("YES"),
         Request::new("SCRIPT").arg("DEBUG").arg("YES"),
