@@ -665,9 +665,9 @@ done
 
 #### RESP2 server matrix
 
-On 2026-12-30 the same Linux aarch64 `real` binary passed all 35 tests
+On 2026-12-30 the same Linux aarch64 `real` binary passed all 36 tests
 on each of five server versions. It was built with Rust 1.100.1 at
-`e0f73ef16`, with the same crate sources as `a4dcf001b`. Each isolated run
+`861720b54`, with the same crate sources as `59b605d3e`. Each isolated run
 used the selected server executable as `redis-server` on PATH, a private
 temporary filesystem and only loopback networking. To repeat the suite
 with one trusted server, use a disposable environment with TLS support
@@ -682,7 +682,7 @@ The routing test checks every name advertised by `COMMAND` both on its
 own and in a pipeline. The counts include explicit refusals for
 socket-scoped commands. This exercise classifies requests without
 executing arbitrary commands from the server inventory. The other tests
-exercise selected operations over real sockets. The 175 results are five
+exercise selected operations over real sockets. The 180 results are five
 runs of one suite, including fixture controls.
 
 | Server | Commands | Subcommands | Pipeline placements | Server image SHA-256 |
@@ -697,6 +697,12 @@ The Redis images came from `public.ecr.aws/docker/library/redis` and
 Valkey from `docker.io/valkey/valkey`. Alpine's shorter bind error
 exposed a fixture portability problem. The occupied plain and TLS port
 tests now check both forms without connecting to the existing listener.
+
+The [exclusive client methods](../crates/redis-transport/src/modes.rs)
+keep Valkey `CLIENT CAPA REDIRECT` and `CLIENT IMPORT-SOURCE ON|OFF`
+on a dedicated connection. The test compares a second connection, checks
+that the first still answers PING and keeps unsupported-command replies
+on the original socket. Import mode is enabled only in a disposable server.
 
 Valkey 9.2.2 sent a length-prefixed `VALKEY081` snapshot for SYNC.
 For PSYNC the fixture advertised EOF support without a Valkey version.
