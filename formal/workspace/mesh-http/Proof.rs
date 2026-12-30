@@ -30,15 +30,18 @@ pub trait SharedByteLimit: fmt::Debug + Send + Sync {
 }
 // END SOURCE: shared_limit
 
+// The harness supplies one concrete implementation of the production
+// SharedByteLimit trait. source.py pins the two type substitutions. The
+// reservation and drop implementations below have no substitutions.
 #[derive(Clone, Debug)]
 // BEGIN SOURCE: shared_budget
-pub struct SharedByteBudget(Arc<dyn SharedByteLimit>);
+pub struct SharedByteBudget(Arc<CheckedLimit>);
 // END SOURCE: shared_budget
 
 // BEGIN SOURCE: shared_constructor
 impl SharedByteBudget {
     /// Attach a transport-owned limit without exposing its counters.
-    pub fn new(limit: impl SharedByteLimit + 'static) -> Self {
+    fn new(limit: CheckedLimit) -> Self {
         Self(Arc::new(limit))
     }
 }

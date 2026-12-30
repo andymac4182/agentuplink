@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pin exact production items to the Kani projection in Proof.rs."""
+"""Pin the production items and the concrete Kani adapter in Proof.rs."""
 import hashlib
 from pathlib import Path
 import sys
@@ -20,6 +20,27 @@ EXPECTED = {
 }
 
 ITEMS = tuple(EXPECTED)
+
+
+# Keep the production trait, Arc ownership, constructor body and every
+# accounting operation. Only the callback type is fixed for model checking.
+CONCRETE_LIMIT = {
+    "shared_budget": ("Arc<dyn SharedByteLimit>", "Arc<CheckedLimit>"),
+    "shared_constructor": (
+        "pub fn new(limit: impl SharedByteLimit + 'static)",
+        "fn new(limit: CheckedLimit)",
+    ),
+}
+
+
+def expected_projection(name, source):
+    if name not in CONCRETE_LIMIT:
+        return source
+    declaration, concrete = CONCRETE_LIMIT[name]
+    if source.count(declaration) != 1:
+        raise ValueError(f"expected one limit declaration in {name}")
+    return source.replace(declaration, concrete)
+
 
 def source_text():
     lib = (ROOT / "crates/mesh-http/src/lib.rs").read_text()
@@ -82,7 +103,7 @@ def verify(items, sections):
         actual = hashlib.sha256(items[name].encode()).hexdigest()
         if actual != expected:
             raise ValueError(f"production source digest changed for {name}: {actual}")
-        if sections[name] != items[name]:
+        if sections[name] != expected_projection(name, items[name]):
             raise ValueError(f"Proof.rs projection differs from production source for {name}")
 
 
@@ -111,7 +132,11 @@ def main():
             changed_projection = dict(sections)
             changed_projection[name] += " "
             expect_rejected(items, changed_projection, "changed projection")
-        print("source and projection negative controls rejected")
+        for name, (_, concrete) in CONCRETE_LIMIT.items():
+            changed = dict(sections)
+            changed[name] = changed[name].replace(concrete, "WrongLimit")
+            expect_rejected(items, changed, "wrong concrete limiter")
+        print("source, projection and concrete limiter negative controls rejected")
     else:
         print("source projections match pinned production items")
 
