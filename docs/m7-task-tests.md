@@ -97,6 +97,20 @@ Verify cluster startup/readiness wiring, signed checkpoint refresh, configured R
 
 Configured-process tests: vary identity/trust/checkpoint, Redis TLS/authority, approved peer bind, reachability and capacity independently. Assert livez/readyz, no premature dispatch, bounded failure/cleanup, and a successful fresh route after restoration. Stage-specific Redis diagnostics, stale boot/records, and deadline policy each require their own fault evidence.
 
+### M7-C06-INT
+
+Verify that the dynamic certificate replacement probe can shut down before
+it receives a QUIC acknowledgement.
+
+**Edge cases to test:** [EC-019](m7-edge-cases.md#deployment-identity-extensions).
+
+Bind a loopback UDP socket and leave the probe's first packet unanswered.
+Check that the packet arrived, the probe reports a timeout and the endpoint
+drains within its existing two-second limit. Apply the same peer transport
+settings to the client pool and its Quinn endpoint as the stock relay.
+Run both configured replacement scenarios with Redis, including removal of
+the retired certificate and a fresh session on the replacement relay.
+
 ### M7-C07
 
 Verify peer returned-error cleanup and cancellation-drop cleanup through every exit path.

@@ -708,6 +708,12 @@ or wrong viewer, an invalid device proof and a cross-origin candidate.
 [IDP-404-INT](tasks.md#deployment-identity-extensions) also changes the default
 peer envelope, so EC-008 must pass again with schema version 2.
 
+[M7-C06-INT](m7-task-tests.md#m7-c06-int) adds a cleanup check to the
+EC-019 replacement fixture. A probe that receives no reply must report
+the failed handshake and release its endpoint within the same limit as
+one that exchanges traffic. The real relay still has to accept the new
+certificate and refuse the retired one.
+
 ## Redis Cluster catalog partitions
 
 [CAT-409](tasks.md#redis-cluster-catalog-partitions) adds checks for
@@ -1076,3 +1082,11 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-30T22:13:08+10:00 — IDP-411 and IDP-407-INT add startup and preflight coverage at the in-memory Node client boundary. The native Rust client exercises a real echo with the example read from another working directory. Run the Node and CLI scenarios before closing either row.
 
 - 2026-12-30T22:26:17+10:00 — IDP-411 passed seven live TLS cases with the shipped CLI and embedded key-proof relay on macOS, alongside ten local configuration, credential, origin and expiry checks. The wider M7 rerun remains open.
+
+- 2026-12-30T23:32:50+10:00 — [M6-C243-INT and CAT-409](tasks.md#redis-cluster-catalog-partitions) remain open on `db71fca58`. The integrated run passed 68 cases but the recovery canary refused before dispatch after a checkpoint timeout. [EC-008 and EC-064](#deployment-identity-extensions) require the later stages of the full suite.
+
+- 2026-12-30T23:57:38+10:00 — On `db71fca58`, the [viewer, key proof and verified caller processes](tasks.md#deployment-identity-extensions) passed, including delegated stream continuity after broker renewal. The [six-node Redis fixture](tasks.md#redis-cluster-catalog-partitions) also passed. These do not cover the pending owner gates for EC-008 and EC-064.
+
+- 2026-12-31T00:33:13+10:00 — On `db71fca58` the unchanged [three-relay recovery drill](tasks.md#redis-cluster-catalog-partitions) passed within the second M7 run. It preserved both revocations, rejected approval replay and released the old listeners. The remaining M7 checks are in progress.
+
+- 2026-12-31T00:42:53+10:00 — New scope for [M7-C06-INT](m7-task-tests.md#m7-c06-int) alongside EC-019. The configured replacement fixture must drain even when a peer does not acknowledge its first packet. The new regression reproduced the two-second timeout and passed with the relay's transport settings on the probe. The full M7 rerun is pending.
