@@ -2444,8 +2444,31 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     datagrams.set_blocked(Direction::OwnerToIngress, true);
     let ended = timeout(PATIENCE, second.recv_chunk()).await?;
     assert!(ended.is_err(), "{ended:?}");
+    // The draining HTTP/2 stream owns one link. Retaining the failed
+    // HTTP/3 stream still holds the other one. A pending call must resume
+    // when the caller drops that last handle, without acquiring a third.
+    let budget = client
+        .admission_directory()
+        .budget_for(wire.address.to_string())?;
+    let before = budget.usage().peer.connections;
+    assert_eq!((before.used, before.maximum), (2, 2));
     let call = exchange(&client, wire.address, "/echo", b"next");
-    assert_eq!(timeout(Duration::from_secs(2), call).await??, b"next");
+    tokio::pin!(call);
+    let resumed = timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            result = &mut call => panic!("reused a held connection slot: {result:?}"),
+            () = async {
+                while budget.usage().peer.connections.limit_hits == before.limit_hits {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        drop(second);
+        call.await
+    })
+    .await??;
+    assert_eq!(resumed, b"next");
+    assert_eq!(budget.usage().peer.connections.high_water, 2);
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
     echoes(&mut first, b"still over HTTP/2").await?;
     client.shutdown().await?;
