@@ -56,6 +56,23 @@ other obligations and retain integration tests for scheduling, network I/O,
 persistence, and external APIs. [The task tracker](../../docs/tasks.md#crate-factoring)
 records the rollout.
 
+## Hosted verification at `1e9f42472`
+
+[Linux CI](https://github.com/andymac4182/agentuplink/actions/runs/52754250743/job/163283380983)
+verified all 54 crates. The [per-crate counts](../../docs/evidence/mesh/workspace-proofs-1e9f42472.json)
+match the declared theorem, harness and cover lists in all 53 ordinary
+suites. Those suites ran with the default time limits and checked
+310 named Lean theorems, 147 Kani harnesses and 546 cover sites.
+The separate catalog suite verified 23 axiom-free theorems, 15 harnesses
+and 43 covers. Its 16 Rust comparisons and 60 report controls passed.
+It caught all 11 Lean and 20 Kani mutations.
+
+The [exit node](tunnel-exit-node/README.md) now checks backend admission
+during health probes, confirmation after a missed read and irreversible
+retirement until renegotiation. These properties concern the state
+transitions. The device process, backend and relay still require a
+[guest recovery check](../../docs/demo/cua.md#exercise-backend-replacement-in-the-guest).
+
 ## Local verification at `0b2935fe2`
 
 All 54 workspace crates ran against the same commit on macOS arm64 with
