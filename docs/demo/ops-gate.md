@@ -23,7 +23,8 @@ reconnect loop, which is all the supervisor socket needs.
 ```sh
 repo=$PWD
 cargo build --locked -p tunnel-exit-node --bin tunnel-exit-node
-export PATH="${CARGO_TARGET_DIR:-$repo/target}/debug:$PATH"
+target=$(cd "${CARGO_TARGET_DIR:-$repo/target}" && pwd -P) || exit 1
+export PATH="$target/debug:$PATH"
 demo=$(mktemp -d) && chmod 700 "$demo" && cd "$demo"
 cat > client.toml <<'EOF'
 device_id = "33333333-3333-4333-8333-333333333333"
@@ -134,6 +135,35 @@ matrix ok cases=2`, `test result: ok. 3 passed` and the final
 the in-flight echo outcome and owner re-admission time. The test also
 checks that the process group is empty and an echo succeeds after
 re-admission.
+
+### Local results on 2026-12-30
+
+At `ef137a128` on macOS arm64 with Rust 1.100.1 and disposable Redis,
+all 13 CLI tests and all three process tests passed. Each row below
+covers two separate signals. Exit time starts at SIGTERM. Re-admission
+has a separate clock. For client stops it starts when launching a fresh
+client. For relay stops it starts after the relay restarts and measures
+the surviving client’s return to ready. The recovery case also checks
+the replacement connections. These observations set no deadlines.
+
+| Phase | Client exit (ms) | Client re-admission (ms) | Client echo | Relay exit (ms) | Relay re-admission (ms) | Relay echo |
+| --- | ---: | ---: | --- | ---: | ---: | --- |
+| active | 9 | 54 | completed | 11 | 125 | completed |
+| preparing | 11 | 53 | completed | 9 | 212 | completed |
+| quiescing | 7 | 56 | offline | 9 | 355 | offline |
+| draining | 10 | 54 | offline | 11 | 338 | offline |
+| committing | 7 | 56 | offline | 10 | 258 | offline |
+| aborting | 9 | 50 | rejected | 9 | 305 | offline |
+| retiring | 8 | 52 | completed | 13 | 285 | completed |
+| recovering | 9 | 57 | offline | 9 | 164 | offline |
+
+Every signalled process exited with status 0 and left an empty process
+group. The six completed echoes succeeded. The other ten returned
+HTTP 503 with `not_dispatched` and either `DEVICE_OFFLINE` (offline)
+or `DEVICE_REJECTED` (rejected). A fresh echo succeeded after each
+re-admission. The SHA-256 digest of the ordinary client was unchanged.
+
+### Observing a live rotation
 
 To watch a rotation phase by hand against the same relay, keep the script's
 work directory (`M606_KEEP_WORKDIR=1`) and poll
