@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 
 SCRIPT = Path(__file__).with_name("mesh-mixed-load.py")
@@ -30,6 +31,32 @@ class MixedLoadReportTests(unittest.TestCase):
         "seed": 741,
         "repeat": 1,
     }
+
+    def test_counterbalanced_trials_share_one_loopback_runner(self):
+        # Exercise the actual trial loop, without launching peer processes.
+        loaded = object()
+
+        def trial(args, *, side, **kwargs):
+            self.assertIs(args.loopback_runner, loaded)
+            return {"variant": side}
+
+        with (tempfile.TemporaryDirectory() as directory,
+              mock.patch.object(mesh.runpy, "run_path", return_value=loaded) as load,
+              mock.patch.object(mesh.subprocess, "check_output", side_effect=[self.REVISION, ""]),
+              mock.patch.object(mesh, "run_one", side_effect=trial) as run,
+              mock.patch.object(mesh, "summarize", return_value=[]),
+              mock.patch("builtins.print")):
+            out = Path(directory)
+            code = mesh.main([
+                "--link", "loopback", "--rounds", "2", "--calibration-only",
+                "--mode", "h3", "--profile", "rpc-only", "--toolchain", "test",
+                "--baseline-revision", self.REVISION, "--candidate-revision", self.REVISION,
+                "--baseline-binary", mesh.sys.executable, "--candidate-binary", mesh.sys.executable,
+                "--baseline-out", str(out / "base"), "--candidate-out", str(out / "candidate"),
+            ])
+            self.assertEqual(code, 0)
+            self.assertEqual(run.call_count, 4)
+            load.assert_called_once_with(str(SCRIPT.with_name("mesh-loopback.py").resolve()))
 
     def phase(self, profile="mixed-down-paused", side="baseline", repeat=1):
         match = "b" * 24

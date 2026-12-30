@@ -661,7 +661,7 @@ def attach_process_usage(row, client, server):
 
 
 def run_loopback(args, binary, revision, phase, mode, isolation, work_dir):
-    runner = runpy.run_path(str(ROOT / "scripts" / "mesh-loopback.py"))
+    runner = args.loopback_runner
     artifact = runner["variant"](binary, revision, "relay")
     certs = work_dir / "certs"
     if not certs.exists():
@@ -950,6 +950,9 @@ def main(argv: list[str] | None = None) -> int:
                 candidate_revision=args.candidate_revision,
                 configuration_sha256=args.configuration_sha256)
         if args.link == "loopback":
+            # Load both the loopback helper and its native-row parser once.
+            # A checkout can change during a long series of matched trials.
+            args.loopback_runner = runpy.run_path(str(ROOT / "scripts" / "mesh-loopback.py"))
             args.runner_commit = subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
             args.runner_clean = not subprocess.check_output(
