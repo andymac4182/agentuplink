@@ -23,15 +23,17 @@ const MAX_PARTITIONS: usize = 16;
 const USAGE: &str = "provide --config PATH once per Redis Cluster partition (2 to 16)";
 
 fn paths(args: &[OsString]) -> Result<Vec<&Path>, &'static str> {
-    if !(4..=2 * MAX_PARTITIONS).contains(&args.len()) || !args.len().is_multiple_of(2) {
+    let (pairs, remainder) = args.as_chunks::<2>();
+    if !remainder.is_empty() || !(2..=MAX_PARTITIONS).contains(&pairs.len()) {
         return Err(USAGE);
     }
-    args.chunks_exact(2)
-        .map(|pair| {
-            if pair[0] != OsStr::new("--config") || pair[1].is_empty() || pair[1] == "--config" {
+    pairs
+        .iter()
+        .map(|[flag, path]| {
+            if flag != OsStr::new("--config") || path.is_empty() || path == "--config" {
                 return Err(USAGE);
             }
-            Ok(Path::new(&pair[1]))
+            Ok(Path::new(path))
         })
         .collect()
 }

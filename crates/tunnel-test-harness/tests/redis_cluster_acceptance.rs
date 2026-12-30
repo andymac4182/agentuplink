@@ -363,14 +363,13 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
         .iter()
         .filter(|node| node.role == "master")
         .find(|node| node.id != original_east_owner.id && node.id != original_west_owner.id)
-        .expect("third primary is available for an online slot move")
-        .clone();
+        .expect("third primary is available for an online slot move");
     migrate_slot_keys(
         &redis_cli,
         &cli_tls,
         east_slot,
-        &original_east_owner,
-        &destination,
+        original_east_owner,
+        destination,
     )
     .await;
     // All keys are on the importing node, but the old primary still owns
@@ -389,7 +388,7 @@ async fn real_tls_cluster_shards_transfer_and_failover() {
         &redis_cli,
         &cli_tls,
         east_slot,
-        &destination,
+        destination,
         &original_nodes,
     )
     .await;
@@ -935,10 +934,10 @@ async fn wait_for_slot_owner(
 ) -> ClusterNode {
     let deadline = Instant::now() + TOPOLOGY_TIMEOUT;
     loop {
-        if let Some(owner) = slot_owner(&cluster_nodes(redis_cli, tls, port).await, slot) {
-            if owner.id == expected_id {
-                return owner.clone();
-            }
+        if let Some(owner) = slot_owner(&cluster_nodes(redis_cli, tls, port).await, slot)
+            && owner.id == expected_id
+        {
+            return owner.clone();
         }
         assert!(
             Instant::now() < deadline,

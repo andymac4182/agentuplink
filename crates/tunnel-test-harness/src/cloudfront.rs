@@ -140,14 +140,18 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
 
     // Header absence, malformed structured fields and an enrolled-identity
     // mismatch all reach the origin TLS leg but fail before device admission.
-    run_header_negative(harness, origin, HeaderMode::Missing, None).await?;
-    run_header_negative(harness, origin, HeaderMode::Malformed, None).await?;
+    run_header_negative(harness, origin, HeaderMode::Missing).await?;
+    run_header_negative(harness, origin, HeaderMode::Malformed).await?;
     // Use a peer-CA leaf for the malformed-identity case.  A second enrolled
     // device certificate is valid viewer evidence and is intentionally
     // allowed through the HTTP upgrade; ownership is then rejected by the
     // post-upgrade HELLO path rather than by this bounded header probe.
-    let mismatched = origin_client.certificate_der.clone();
-    run_header_negative(harness, origin, HeaderMode::Mismatched, Some(mismatched)).await?;
+    run_header_negative(
+        harness,
+        origin,
+        HeaderMode::Override(Arc::from(origin_client.certificate_der.as_slice())),
+    )
+    .await?;
 
     // CloudFront may accept an absent viewer certificate and may pass through
     // a certificate from a second issuer.  Both cases must reach the real
@@ -363,7 +367,6 @@ async fn run_header_negative(
     harness: &crate::RunningHarness,
     origin: TestOrigin<'_>,
     mode: HeaderMode,
-    mismatched: Option<Vec<u8>>,
 ) -> Result<()> {
     let relay = start_relay(harness, origin.server, origin.pin).await?;
     let proxy = start_proxy(
@@ -372,7 +375,6 @@ async fn run_header_negative(
         origin.client_chain,
         origin.client_key,
         mode,
-        mismatched,
     )
     .await?;
     let tls = tunnel_transport::load_client_config_from_pem_with_alpn(
@@ -412,7 +414,6 @@ async fn run_viewer_refusal(harness: &crate::RunningHarness, origin: TestOrigin<
         origin.client_chain,
         origin.client_key,
         HeaderMode::Missing,
-        None,
         harness.pki.device_ca.certificate_pem.as_bytes(),
         ViewerCertificateFormat::CloudFront,
     )
@@ -442,7 +443,6 @@ async fn run_viewer_refusal(harness: &crate::RunningHarness, origin: TestOrigin<
         origin.client_chain,
         origin.client_key,
         HeaderMode::Valid,
-        None,
         harness.pki.peer_ca.certificate_pem.as_bytes(),
         ViewerCertificateFormat::CloudFront,
     )
@@ -479,7 +479,6 @@ async fn run_wrong_pin(
         origin.client_chain,
         origin.client_key,
         HeaderMode::Valid,
-        None,
     )
     .await?;
     let tls = tunnel_transport::load_client_config_from_pem_with_alpn(
@@ -640,12 +639,13 @@ pub(crate) async fn shutdown_relay(relay: RunningRelay, context: &str) -> Result
     result
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone)]
 pub(crate) enum HeaderMode {
     Valid,
     Missing,
     Malformed,
-    Mismatched,
+    /// Substitute a specific leaf for a refusal test.
+    Override(Arc<[u8]>),
 }
 
 struct CloudFrontProxy {
@@ -765,7 +765,6 @@ impl SyntheticCloudFront {
             origin_client_chain,
             origin_client_key,
             HeaderMode::Valid,
-            None,
             format,
         )
         .await
@@ -777,7 +776,6 @@ impl SyntheticCloudFront {
         origin_client_chain: &str,
         origin_client_key: &str,
         mode: HeaderMode,
-        mismatched: Option<Vec<u8>>,
         format: ViewerCertificateFormat,
     ) -> Result<Self> {
         Ok(Self {
@@ -787,7 +785,6 @@ impl SyntheticCloudFront {
                 origin_client_chain,
                 origin_client_key,
                 mode,
-                mismatched,
                 harness.pki.device_ca.certificate_pem.as_bytes(),
                 format,
             )
@@ -839,7 +836,6 @@ async fn start_proxy(
     origin_client_chain: &str,
     origin_client_key: &str,
     mode: HeaderMode,
-    mismatched: Option<Vec<u8>>,
 ) -> Result<CloudFrontProxy> {
     start_proxy_with_viewer_ca(
         harness,
@@ -847,7 +843,6 @@ async fn start_proxy(
         origin_client_chain,
         origin_client_key,
         mode,
-        mismatched,
         harness.pki.device_ca.certificate_pem.as_bytes(),
         ViewerCertificateFormat::CloudFront,
     )
@@ -860,7 +855,6 @@ async fn start_proxy_with_viewer_ca(
     origin_client_chain: &str,
     origin_client_key: &str,
     mode: HeaderMode,
-    mismatched: Option<Vec<u8>>,
     viewer_ca_pem: &[u8],
     format: ViewerCertificateFormat,
 ) -> Result<CloudFrontProxy> {
@@ -895,7 +889,6 @@ async fn start_proxy_with_viewer_ca(
         origin_addr,
         cancel.clone(),
         mode,
-        mismatched.map(Arc::new),
         format,
     ));
     Ok(CloudFrontProxy {
@@ -912,7 +905,6 @@ async fn serve_proxy(
     origin_addr: SocketAddr,
     cancel: CancellationToken,
     mode: HeaderMode,
-    mismatched: Option<Arc<Vec<u8>>>,
     format: ViewerCertificateFormat,
 ) {
     let mut connections = JoinSet::new();
@@ -932,7 +924,7 @@ async fn serve_proxy(
                 let acceptor = acceptor.clone();
                 let connector = connector.clone();
                 let cancel = cancel.clone();
-                let mismatched = mismatched.clone();
+                let mode = mode.clone();
                 connections.spawn(async move {
                     let _permit = permit;
                     proxy_connection(
@@ -942,7 +934,6 @@ async fn serve_proxy(
                         origin_addr,
                         cancel,
                         mode,
-                        mismatched,
                         format,
                     )
                     .await;
@@ -962,7 +953,6 @@ async fn proxy_connection(
     origin_addr: SocketAddr,
     cancel: CancellationToken,
     mode: HeaderMode,
-    mismatched: Option<Arc<Vec<u8>>>,
     format: ViewerCertificateFormat,
 ) {
     // Match both tunnel endpoints. An 8 KiB flow-control window needs
@@ -985,13 +975,7 @@ async fn proxy_connection(
         Ok(Ok(request)) => request,
         _ => return,
     };
-    let request = match rewrite_request(
-        &request,
-        mode,
-        viewer_der.as_deref(),
-        mismatched.as_ref().map(|bytes| bytes.as_slice()),
-        format,
-    ) {
+    let request = match rewrite_request(&request, mode, viewer_der.as_deref(), format) {
         Ok(request) => request,
         Err(_) => return,
     };
@@ -1055,7 +1039,6 @@ fn rewrite_request(
     request: &[u8],
     mode: HeaderMode,
     viewer_der: Option<&[u8]>,
-    mismatched: Option<&[u8]>,
     format: ViewerCertificateFormat,
 ) -> Result<Vec<u8>> {
     let end = request
@@ -1092,12 +1075,7 @@ fn rewrite_request(
         HeaderMode::Malformed => {
             rewritten.extend_from_slice(b"client-cert: :not-a-certificate:\r\n")
         }
-        HeaderMode::Mismatched => {
-            let der = mismatched.ok_or_else(|| {
-                HarnessError::Http("CloudFront mismatched viewer certificate was absent".to_owned())
-            })?;
-            append_viewer_header(&mut rewritten, der, format);
-        }
+        HeaderMode::Override(der) => append_viewer_header(&mut rewritten, &der, format),
     }
     rewritten.extend_from_slice(b"\r\n");
     Ok(rewritten)

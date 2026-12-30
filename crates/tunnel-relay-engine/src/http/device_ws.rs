@@ -41,9 +41,7 @@ pub(super) async fn control(
         viewer_binding,
         origin,
         &headers,
-        CONTROL_SUBPROTOCOL,
-        CONTROL_KEY_PROOF_SUBPROTOCOL,
-        "control WebSocket subprotocol required",
+        DeviceProofRole::Control,
     ) {
         Ok(authentication) => authentication,
         Err(response) => return *response,
@@ -115,9 +113,7 @@ pub(super) async fn data(
         viewer_binding,
         origin,
         &headers,
-        DATA_SUBPROTOCOL,
-        DATA_KEY_PROOF_SUBPROTOCOL,
-        "data WebSocket subprotocol required",
+        DeviceProofRole::Data,
     ) {
         Ok(authentication) => authentication,
         Err(response) => return *response,
@@ -305,20 +301,29 @@ impl DeviceSocketAdmission {
 /// Decide a device socket's authentication profile before the upgrade.
 ///
 /// Direct mTLS uses the ordinary subprotocol. A protected proxy that also
-/// requires a proof must negotiate the proof subprotocol. A socket without a TLS identity is
-/// admitted to the key proof only when this relay is configured for it and
-/// the device offered the `+keyproof` subprotocol; otherwise it is refused
-/// `DEVICE_MTLS_REQUIRED` as before.
-pub(super) fn device_authentication(
+/// requires a proof must negotiate the proof subprotocol. A socket without
+/// a TLS identity can use key proof only when the relay is configured for it
+/// and the device offers the `+keyproof` subprotocol.
+fn device_authentication(
     state: &HttpState,
     identity: Option<Extension<TlsIdentity>>,
     viewer_binding: Option<Extension<VerifiedViewerBinding>>,
     origin: Option<Extension<VerifiedOrigin>>,
     headers: &HeaderMap,
-    subprotocol: &'static str,
-    key_proof_subprotocol: &'static str,
-    subprotocol_required: &'static str,
+    role: DeviceProofRole,
 ) -> Result<(DeviceAuthentication, &'static str), Box<Response>> {
+    let (subprotocol, key_proof_subprotocol, subprotocol_required) = match role {
+        DeviceProofRole::Control => (
+            CONTROL_SUBPROTOCOL,
+            CONTROL_KEY_PROOF_SUBPROTOCOL,
+            "control WebSocket subprotocol required",
+        ),
+        DeviceProofRole::Data => (
+            DATA_SUBPROTOCOL,
+            DATA_KEY_PROOF_SUBPROTOCOL,
+            "data WebSocket subprotocol required",
+        ),
+    };
     let subprotocol_refusal = || {
         Box::new(error_response(
             StatusCode::UPGRADE_REQUIRED,

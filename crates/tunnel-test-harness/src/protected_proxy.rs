@@ -194,7 +194,6 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         &edge_client,
         &viewer_tls,
         HeaderMode::Missing,
-        None,
         "missing viewer certificate",
     )
     .await?;
@@ -205,7 +204,6 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         &edge_client,
         &viewer_tls,
         HeaderMode::Malformed,
-        None,
         "malformed viewer certificate",
     )
     .await?;
@@ -218,8 +216,7 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         &edge_chain,
         &edge_client,
         &viewer_tls,
-        HeaderMode::Mismatched,
-        Some(expired.certificate_der.clone()),
+        HeaderMode::Override(Arc::from(expired.certificate_der.as_slice())),
         "expired viewer certificate",
     )
     .await?;
@@ -233,8 +230,7 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         gateway.local_addr(),
         &edge_chain,
         &edge_client.private_key_pem,
-        HeaderMode::Mismatched,
-        Some(mismatched.certificate_der.clone()),
+        HeaderMode::Override(Arc::from(mismatched.certificate_der.as_slice())),
         ViewerCertificateFormat::CloudFront,
     )
     .await?;
@@ -306,8 +302,7 @@ async fn run_scenario(harness: &crate::RunningHarness, rotation: RotationConfig)
         dual_gateway.local_addr(),
         &edge_chain,
         &edge_client.private_key_pem,
-        HeaderMode::Mismatched,
-        Some(mismatched.certificate_der.clone()),
+        HeaderMode::Override(Arc::from(mismatched.certificate_der.as_slice())),
         ViewerCertificateFormat::Rfc9440,
     )
     .await?;
@@ -529,7 +524,6 @@ async fn run_viewer_header_refusal(
     edge_client: &crate::CertificateMaterial,
     viewer_tls: &Arc<ClientConfig>,
     mode: HeaderMode,
-    mismatched: Option<Vec<u8>>,
     label: &str,
 ) -> Result<()> {
     let edge = SyntheticCloudFront::open_with_mode(
@@ -538,7 +532,6 @@ async fn run_viewer_header_refusal(
         edge_chain,
         &edge_client.private_key_pem,
         mode,
-        mismatched,
         ViewerCertificateFormat::CloudFront,
     )
     .await?;

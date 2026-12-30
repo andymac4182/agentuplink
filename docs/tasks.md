@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T15:40:00+10:00
+Last updated: 2026-12-30T15:56:28+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6815,3 +6815,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T15:22:49+10:00 | IDP-403-INT, IDP-405, IDP-406, IDP-407-INT, CAT-409 | combined credential coverage | The exit broker had separate component and library tests. Exercise the stock exit CLI on the same public origin as service and delegated callers. Atomically replace its private file while a delegated stream is live. Check that the gateway consumes only its own header, the data ticket survives and rotation preserves the original session and stream. Include a brokered exit in the TLS partition case. |
 | 2026-12-30T15:31:48+10:00 | CAT-409 | driver coverage | All ten `test_verify_redis_cluster.py` cases passed under Python 3.9.6 and 3.14. The added checks require the exact Cargo bin, example and test artifacts. Build errors preserve compiler diagnostics and redact inherited Redis URLs. |
 | 2026-12-30T15:39:54+10:00 | CAT-409 | original driver acceptance | The full unmodified `python3 -B scripts/verify-redis-cluster.py --cargo-timeout 5400` invocation on Redis 8.10.3 passed both stock cases and the live transfer/failover case at `5f43c3a8a` plus the recovery CLI assertions. Fixture teardown succeeded. The new broker scenario and direct artifact runner require their own runs. |
+| 2026-12-30T15:56:28+10:00 | IDP-408, CAT-409 | integrated workspace checks | `cargo fmt --all -- --check`, rollback settings, guide inventory, ten documentation tests and ten cluster driver tests passed at `0c388b0b0`. Strict workspace Clippy found argument lists that coupled unrelated socket protocols, a separate optional certificate in the proxy fixture, repeated CLI argument pairs and a redundant borrow and nested owner check in the cluster test. Derive protocols from the socket role, keep the override leaf with its mode and validate complete configuration pairs. Rerun strict lint, both proxy formats and live cluster checks. |
