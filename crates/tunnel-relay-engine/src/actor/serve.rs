@@ -1031,15 +1031,18 @@ impl Relay {
             }
             // Library callers can supply an export set without ServeConfig.
             // Refuse an ambiguous catch-all before taking an owner fence.
-            if exports
+            let proxy_profile = exports
                 .profile_ids()
-                .any(|id| id == tunnel_http_forward::proxy::PROFILE_ID)
+                .any(|id| id == tunnel_http_forward::proxy::PROFILE_ID);
+            let embedded = matches!(&listeners, PublicListeners::Embedded(_));
+            let has_mounts = !exports.proxy_mounts().is_empty();
+            if proxy_profile
                 && (!http::forward::is_http_proxy_only(exports)
-                    || matches!(&listeners, PublicListeners::Embedded(_)))
+                    || (embedded && !has_mounts)
+                    || (!embedded && has_mounts))
             {
                 return Err(RelayError::Config(
-                    "http-proxy-v1 requires a dedicated consumer listener with no other profiles"
-                        .into(),
+                    "http-proxy-v1 requires a dedicated consumer listener, or fixed mounts on an embedded listener, with no other profiles".into(),
                 ));
             }
         }

@@ -102,7 +102,8 @@ pub(crate) use actor_carrier::{
     ActorReader, ActorWriter, actor_carriers, actor_carriers_without_refusal_reset,
 };
 pub use exports::{
-    HTTP_FORWARD_PROFILE_CAPABILITY, HttpForwardExport, HttpForwardExports, MAX_PROFILE_ID_LEN,
+    HTTP_FORWARD_PROFILE_CAPABILITY, HttpForwardExport, HttpForwardExports, HttpProxyMount,
+    MAX_HTTP_PROXY_MOUNTS, MAX_PROFILE_ID_LEN,
 };
 #[cfg(test)]
 pub(crate) use peer_hop::unshared_aggregate;
@@ -117,8 +118,8 @@ use proxy_admission::*;
 pub(super) use proxy_admission::{connects, forwards_workload, proxy_group_capability_matches};
 #[allow(unused_imports)]
 pub(crate) use proxy_admission::{
-    has_http_proxy_headers, http_forward_route, http_proxy_health_gate, http_proxy_route,
-    is_http_proxy_only,
+    has_http_proxy_headers, http_forward_route, http_proxy_health_gate,
+    http_proxy_mount_health_gate, http_proxy_mount_route, http_proxy_route, is_http_proxy_only,
 };
 #[allow(unused_imports)]
 use remote::*;
@@ -615,6 +616,7 @@ struct WaitingCaller<'a> {
     validated: &'a tunnel_catalog::ValidatedAccessToken,
     route: CallerRoute,
     operation: &'a str,
+    original_path: Option<&'a str>,
 }
 
 impl WaitingCaller<'_> {
@@ -644,6 +646,7 @@ impl WaitingCaller<'_> {
                         route,
                         operation,
                         is_upgrade: request_is_upgrade(headers),
+                        original_path: self.original_path,
                         transport_identity: extensions.transport_identity,
                     },
                     extensions.trusted_context.as_ref(),
@@ -739,12 +742,12 @@ fn http_forward_route_inner(
     target: PublicForwardTarget,
 ) -> impl Future<Output = Response> {
     let read = matches!(*request.method(), http::Method::GET | http::Method::HEAD)
-        && matches!(target, PublicForwardTarget::HttpProxy)
+        && target.is_http_proxy()
         && state.limits.http_open_reservations
         && http_body::Body::is_end_stream(request.body());
     let (request, again) = if read {
         let (parts, body) = request.into_parts();
-        let mut again = Box::new((state.clone(), parts.clone()));
+        let mut again = Box::new((state.clone(), parts.clone(), target.clone()));
         again.1.extensions.insert(WithoutOffer);
         (Request::from_parts(parts, body), Some(again))
     } else {
@@ -755,9 +758,8 @@ fn http_forward_route_inner(
             return Either::Right(std::future::ready(response));
         };
         tracing::debug!(phase = "http_forward_offer_expired_reopen");
-        let (state, parts) = *again;
+        let (state, parts, target) = *again;
         let request = Request::from_parts(parts, axum::body::Body::empty());
-        let target = PublicForwardTarget::HttpProxy;
         Either::Left(Box::pin(forward_once(
             state,
             request,
@@ -773,7 +775,7 @@ async fn forward_once(
     target: PublicForwardTarget,
     mut first_wait: Option<tokio::time::Instant>,
 ) -> Response {
-    let stage_start = matches!(&target, PublicForwardTarget::HttpProxy).then(Instant::now);
+    let stage_start = target.is_http_proxy().then(Instant::now);
     if !crate::relay_beacon::ROLLING_UPDATE
         && let Some(response) = cluster_unready_response(&state)
     {
@@ -788,7 +790,7 @@ async fn forward_once(
         );
     };
     let proxy_only = is_http_proxy_only(&exports);
-    if proxy_only != matches!(&target, PublicForwardTarget::HttpProxy) {
+    if proxy_only != target.is_http_proxy() {
         return error_response(
             StatusCode::NOT_FOUND,
             "NOT_FOUND",
@@ -803,6 +805,18 @@ async fn forward_once(
             "not_dispatched",
         );
     };
+    // Axum's nested router strips its mount from `Request::uri()` before this
+    // handler runs. Keep the original public path for provider policy; the
+    // fixed mount separately rewrites only its configured prefixes for the
+    // device request.
+    let original_public_path = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(
+            || request.uri().path().to_owned(),
+            |original| original.0.path().to_owned(),
+        );
+    let fixed_mount_request = matches!(&target, PublicForwardTarget::FixedHttpProxy { .. });
     // Only this process can have attached one: see `Addressed`.
     let addressed = request.extensions_mut().remove::<Addressed>();
     // Nor can a CONNECT come here from outside: `connect::serve` makes it.
@@ -841,6 +855,7 @@ async fn forward_once(
             crate::HTTP_FORWARD_OPERATION
         },
         is_upgrade: request_is_upgrade(headers),
+        original_path: fixed_mount_request.then_some(original_public_path.as_str()),
         transport_identity: extensions.transport_identity,
     };
     // Check the token before taking a bounded place for a broken route.
@@ -968,6 +983,13 @@ async fn forward_known_call(
     let Some(catalog) = state.catalog.as_ref() else {
         return failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched");
     };
+    let original_public_path = request
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map_or_else(
+            || request.uri().path().to_owned(),
+            |original| original.0.path().to_owned(),
+        );
     let proxy_only = is_http_proxy_only(&exports);
     let headers = request.headers();
     // Parse the selector once. Keep malformed-target errors behind the
@@ -981,6 +1003,19 @@ async fn forward_known_call(
         selected_target(request.version(), request.uri(), headers)
             .ok()
             .map(|target| (target, Ask::Connect))
+    } else if let PublicForwardTarget::FixedHttpProxy {
+        mount,
+        path_and_query,
+    } = &target
+    {
+        Some((
+            HttpProxyTarget {
+                selector: HttpProxySelector::ExitNode(mount.device_id()),
+                service_id: mount.service_id(),
+                path_and_query: path_and_query.clone(),
+            },
+            Ask::Http,
+        ))
     } else if proxy_only {
         validate_proxy_credentials(headers)
             .ok()
@@ -1006,7 +1041,7 @@ async fn forward_known_call(
                 _ => None,
             }
         }
-        (None, PublicForwardTarget::HttpProxy) => None,
+        (None, PublicForwardTarget::HttpProxy | PublicForwardTarget::FixedHttpProxy { .. }) => None,
     };
     let asked = match &proxy {
         Some((_, ask)) => *ask,
@@ -1107,6 +1142,7 @@ async fn forward_known_call(
     let identity_us = proxy_stage_us(&mut stage_start);
     // Set for a call that waited. It ends once the owner answers the OPEN.
     let mut wait: Option<ExitWait> = None;
+    let fixed_mount = matches!(&target, PublicForwardTarget::FixedHttpProxy { .. });
     let (device_id, service, proxy_path, group, ask) = match target {
         PublicForwardTarget::ServicePath { device, service } => {
             let Ok(id) = parse_uuid(&device) else {
@@ -1170,6 +1206,16 @@ async fn forward_known_call(
                 ask,
             )
         }
+        PublicForwardTarget::FixedHttpProxy {
+            mount,
+            path_and_query,
+        } => (
+            mount.device_id(),
+            mount.service_id().to_string(),
+            Some(path_and_query),
+            None,
+            Ask::Http,
+        ),
     };
     let selection_us = proxy_stage_us(&mut stage_start);
     // A WebSocket is asked for with `upgrade`, and only where it is allowed.
@@ -1190,6 +1236,7 @@ async fn forward_known_call(
         ask,
         websocket,
         addressed: addressed.is_some(),
+        fixed_mount,
     };
     // Read with the grant and used only once that grant is judged.
     let mut owner_read = pinned
@@ -1201,6 +1248,7 @@ async fn forward_known_call(
         validated: &validated,
         route: caller_route,
         operation: ask.operation(),
+        original_path: fixed_mount.then_some(original_public_path.as_str()),
     };
     let headers = request.headers();
     let extensions = request.extensions();

@@ -17,7 +17,7 @@ use tunnel_protocol::{
 };
 use tunnel_relay_engine::{
     ClusterConfig, DEFAULT_HTTP_WIDE_CREDIT_MIB, DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER,
-    ExitGroups, HttpOpenProfile, OptionsError, RelayLimits, RelayOptions,
+    ExitGroups, HttpOpenProfile, HttpProxyMount, OptionsError, RelayLimits, RelayOptions,
     composition::{
         DEFAULT_HTTP_BODY_ZSTD_MAX_BUSY_PERCENT, DEFAULT_HTTP_BODY_ZSTD_MIN_RTT,
         DEFAULT_MAX_WAITING_CALLS, PublicListeners, embedded_drop_request_headers_refusal,
@@ -811,6 +811,23 @@ pub struct HttpForwardServeConfig {
     /// load balancer that rewrites the authority.
     #[serde(default)]
     pub public_url: Option<String>,
+    /// Fixed HTTP-only mounts enabled on an embedded or proxy-terminated
+    /// listener. Each mount names one device and service in the Redis
+    /// catalog; request headers cannot change either identifier.
+    #[serde(default)]
+    pub mounts: Vec<HttpProxyMountServeConfig>,
+}
+
+/// One `http-proxy-v1` path mounted by `[http_forward]`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct HttpProxyMountServeConfig {
+    /// Literal path prefix ending in `/`, such as `/internal/services/`.
+    pub path_prefix: String,
+    /// Device selected by this mount.
+    pub device_id: uuid::Uuid,
+    /// Service selected by this mount.
+    pub service_id: uuid::Uuid,
 }
 
 impl HttpForwardServeConfig {
@@ -858,12 +875,29 @@ impl HttpForwardServeConfig {
                 ));
             }
             let policies = proxy::policies(request, response).map_err(ConfigError::Invalid)?;
-            return exports
+            exports = exports
                 .with_profile(
                     proxy::PROFILE_ID,
                     crate::HttpForwardExport::new(Arc::new(policies), bridge),
                 )
-                .map_err(ConfigError::Invalid);
+                .map_err(ConfigError::Invalid)?;
+            for mount in &self.mounts {
+                let mount = HttpProxyMount::new(
+                    mount.path_prefix.clone(),
+                    mount.device_id,
+                    mount.service_id,
+                )
+                .map_err(ConfigError::Invalid)?;
+                exports = exports
+                    .with_proxy_mount(mount)
+                    .map_err(ConfigError::Invalid)?;
+            }
+            return Ok(exports);
+        }
+        if !self.mounts.is_empty() {
+            return Err(ConfigError::Invalid(
+                "http_forward.mounts require the standalone http-proxy-v1 profile",
+            ));
         }
         let defaults = tunnel_mcp::McpLimits::default();
         let response = self
@@ -1467,14 +1501,20 @@ impl ServeConfig {
             // inherits the already validated inline URL or the same private file.
         }
         if let Some(http_forward) = &self.http_forward {
-            if (self.embedded.is_some() || self.proxy_terminated.is_some())
-                && http_forward
-                    .profiles
-                    .iter()
-                    .any(|id| id == tunnel_http_forward::proxy::PROFILE_ID)
-            {
+            let proxy_profile = http_forward
+                .profiles
+                .iter()
+                .any(|id| id == tunnel_http_forward::proxy::PROFILE_ID);
+            let embedded_or_proxy_terminated =
+                self.embedded.is_some() || self.proxy_terminated.is_some();
+            if proxy_profile && embedded_or_proxy_terminated && http_forward.mounts.is_empty() {
                 return Err(ConfigError::Invalid(
-                    "http-proxy-v1 requires a dedicated consumer listener and cannot use [embedded] or [proxy_terminated]",
+                    "http-proxy-v1 on [embedded] or [proxy_terminated] requires at least one fixed http_forward.mounts entry",
+                ));
+            }
+            if !http_forward.mounts.is_empty() && !embedded_or_proxy_terminated {
+                return Err(ConfigError::Invalid(
+                    "http_forward.mounts are available only with [embedded] or [proxy_terminated]",
                 ));
             }
             http_forward.exports()?;
@@ -3405,6 +3445,51 @@ profiles = ["http-proxy-v1"]
             ),
         ] {
             assert!(ServeConfig::parse(&incompatible).is_err());
+        }
+    }
+
+    #[test]
+    fn fixed_http_proxy_mounts_are_opt_in_for_embedded_and_proxy_terminated() {
+        let mount = format!(
+            "\n[http_forward]\nprofiles = [\"http-proxy-v1\"]\n\n[[http_forward.mounts]]\npath_prefix = \"/internal/services/\"\ndevice_id = \"{}\"\nservice_id = \"{}\"\n",
+            uuid::Uuid::from_u128(1),
+            uuid::Uuid::from_u128(2),
+        );
+        let embedded = format!(
+            "{}{}",
+            embedded_toml("relay_hostnames = [\"relay.example.test\"]"),
+            mount
+        );
+        let config = ServeConfig::parse(&embedded).expect("embedded mount is opt-in");
+        assert_eq!(config.http_forward.as_ref().unwrap().mounts.len(), 1);
+        assert_eq!(
+            config.http_forward.as_ref().unwrap().mounts[0].path_prefix,
+            "/internal/services/"
+        );
+        config.listener_options().unwrap();
+
+        let proxy_terminated = format!("{}{}", proxy_terminated_toml(""), mount);
+        let config =
+            ServeConfig::parse(&proxy_terminated).expect("proxy-terminated mount is opt-in");
+        assert_eq!(config.http_forward.as_ref().unwrap().mounts.len(), 1);
+        config.listener_options().unwrap();
+
+        for invalid in [
+            format!("{}{}", valid_toml(), mount),
+            format!(
+                "{}\n[http_forward]\nprofiles = [\"mcp-2026-07-28\"]\n[[http_forward.mounts]]\npath_prefix = \"/internal/services/\"\ndevice_id = \"{}\"\nservice_id = \"{}\"\n",
+                valid_toml(),
+                uuid::Uuid::from_u128(1),
+                uuid::Uuid::from_u128(2),
+            ),
+            format!(
+                "{}\n[http_forward]\nprofiles = [\"http-proxy-v1\"]\n[[http_forward.mounts]]\npath_prefix = \"/v1/devices/\"\ndevice_id = \"{}\"\nservice_id = \"{}\"\n",
+                embedded_toml("relay_hostnames = [\"relay.example.test\"]"),
+                uuid::Uuid::from_u128(1),
+                uuid::Uuid::from_u128(2),
+            ),
+        ] {
+            assert!(ServeConfig::parse(&invalid).is_err());
         }
     }
 

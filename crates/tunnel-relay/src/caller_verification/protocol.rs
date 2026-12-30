@@ -43,6 +43,11 @@ pub struct Request<'a> {
     pub operation: &'a str,
     /// Whether this request upgrades the connection.
     pub is_upgrade: bool,
+    /// Original public URL path, without a query string. Mount-aware callers
+    /// may use this to authorize one path before the relay strips route
+    /// prefixes for the device origin.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<&'a str>,
     pub mode: Mode,
     pub kind: Kind,
     pub mechanism: &'a str,

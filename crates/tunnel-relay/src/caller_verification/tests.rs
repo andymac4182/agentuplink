@@ -49,6 +49,7 @@ fn request(p: &Policy) -> Request<'_> {
         route: &p.routes[0],
         operation: ECHO,
         is_upgrade: p.routes[0] == "streaming",
+        path: None,
         mode: Mode::Bearer,
         kind: p.kind,
         mechanism: &p.mechanism,
@@ -286,7 +287,7 @@ async fn only_a_bound_denial_is_a_verifier_rejection() {
             socket.write_all(denied.as_bytes()).await.unwrap();
         };
         let (result, ()) = tokio::join!(
-            verifier.verify("unary", ECHO, false, "opaque", None, None),
+            verifier.verify("unary", ECHO, false, None, "opaque", None, None),
             serve
         );
         assert_eq!(
@@ -349,6 +350,7 @@ async fn stock_policy_preserves_the_actor_and_rechecks_the_originating_route_on_
         route: CallerRoute::Streaming,
         operation: ECHO,
         is_upgrade: true,
+        original_path: Some("/internal/services/users"),
         transport_identity: None,
     };
     let credentials = CallerCredentials {
@@ -361,6 +363,7 @@ async fn stock_policy_preserves_the_actor_and_rechecks_the_originating_route_on_
         let (mut socket, bytes) = endpoint.receive().await;
         let request: Request<'_> = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(request.route, "streaming");
+        assert_eq!(request.path, Some("/internal/services/users"));
         assert!(request.is_upgrade);
         assert_eq!(request.credential, "redeemed-once");
         let answer = serde_json::to_vec(&reply(&request, now)).unwrap();
@@ -455,7 +458,7 @@ async fn proxy_proof_requires_the_pinned_live_transport_and_is_capped_by_its_exp
     ] {
         assert!(matches!(
             verifier
-                .verify("unary", ECHO, false, "ref", None, Some(&bad))
+                .verify("unary", ECHO, false, None, "ref", None, Some(&bad))
                 .await,
             Err(Refusal::UntrustedProxy)
         ));
@@ -469,7 +472,7 @@ async fn proxy_proof_requires_the_pinned_live_transport_and_is_capped_by_its_exp
         socket.write_all(&answer).await.unwrap();
     };
     let (result, ()) = tokio::join!(
-        verifier.verify("unary", ECHO, false, "ref", None, Some(&peer)),
+        verifier.verify("unary", ECHO, false, None, "ref", None, Some(&peer)),
         serve
     );
     assert_eq!(
@@ -501,7 +504,7 @@ async fn no_network_for_missing_extra_ambiguous_or_unbound_input() {
     ] {
         assert!(matches!(
             verifier
-                .verify(route, ECHO, false, token, context, None)
+                .verify(route, ECHO, false, None, token, context, None)
                 .await,
             Err(Refusal::InvalidInput)
         ));
@@ -511,7 +514,9 @@ async fn no_network_for_missing_extra_ambiguous_or_unbound_input() {
     cfg.proxy_spki_sha256.push("a".repeat(64));
     let proxy = Verifier::new(cfg);
     assert!(matches!(
-        proxy.verify("unary", ECHO, false, "x", None, None).await,
+        proxy
+            .verify("unary", ECHO, false, None, "x", None, None)
+            .await,
         Err(Refusal::UntrustedProxy)
     ));
 }
@@ -524,7 +529,7 @@ async fn verifies_the_uid_before_sending_and_binds_the_reply_to_one_request() {
     let wrong_uid = Verifier::new(cfg.clone());
     assert!(matches!(
         wrong_uid
-            .verify("unary", ECHO, false, "unused", None, None)
+            .verify("unary", ECHO, false, None, "unused", None, None)
             .await,
         Err(Refusal::UntrustedVerifier)
     ));
@@ -548,7 +553,15 @@ async fn verifies_the_uid_before_sending_and_binds_the_reply_to_one_request() {
             socket.write_all(&answer).await.unwrap();
         };
         let (result, ()) = tokio::join!(
-            verifier.verify(route, ECHO, route == "streaming", "opaque", context, None),
+            verifier.verify(
+                route,
+                ECHO,
+                route == "streaming",
+                None,
+                "opaque",
+                context,
+                None,
+            ),
             serve
         );
         assert!(result.is_ok());
@@ -560,14 +573,14 @@ async fn holding_a_reply_never_queues_and_cancellation_drops_the_connection() {
     let cfg = config();
     let endpoint = Endpoint::bind(&cfg);
     let verifier = Verifier::new(cfg);
-    let mut pending = Box::pin(verifier.verify("unary", ECHO, false, "opaque", None, None));
+    let mut pending = Box::pin(verifier.verify("unary", ECHO, false, None, "opaque", None, None));
     let (mut socket, _) = tokio::select! {
         () = async { let _ = (&mut pending).await; } => panic!("unexpected verifier result"),
         read = endpoint.receive() => read,
     };
     assert!(matches!(
         verifier
-            .verify("unary", ECHO, false, "second", None, None)
+            .verify("unary", ECHO, false, None, "second", None, None)
             .await,
         Err(Refusal::Capacity)
     ));
@@ -587,7 +600,7 @@ async fn stalled_and_oversized_replies_fail_closed_without_retry() {
         assert_eq!(socket.read(&mut [0u8; 1]).await.unwrap(), 0);
     };
     let (result, ()) = tokio::join!(
-        verifier.verify("unary", ECHO, false, "opaque", None, None),
+        verifier.verify("unary", ECHO, false, None, "opaque", None, None),
         hold
     );
     assert!(matches!(result, Err(Refusal::Unavailable)));
@@ -596,7 +609,7 @@ async fn stalled_and_oversized_replies_fail_closed_without_retry() {
         socket.write_u32(u32::MAX).await.unwrap();
     };
     let (result, ()) = tokio::join!(
-        verifier.verify("unary", ECHO, false, "opaque", None, None),
+        verifier.verify("unary", ECHO, false, None, "opaque", None, None),
         oversized
     );
     assert!(matches!(result, Err(Refusal::InvalidReply)));

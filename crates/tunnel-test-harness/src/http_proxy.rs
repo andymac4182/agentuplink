@@ -122,6 +122,7 @@ async fn run_scenario(harness: &RunningHarness) -> Result<()> {
             response_body_bytes: None,
             deadline_seconds: Some(60),
             public_url: None,
+            mounts: Vec::new(),
         }
         .exports()
         .map_err(|error| HarnessError::InvalidInput(format!("HTTP proxy exports: {error}")))?;

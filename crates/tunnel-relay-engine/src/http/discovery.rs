@@ -253,6 +253,7 @@ pub(super) async fn enter(
             route,
             CallerRoute::Streaming | CallerRoute::WebSocketUpgrade
         ),
+        original_path: None,
         transport_identity: extensions.transport_identity,
     };
     state

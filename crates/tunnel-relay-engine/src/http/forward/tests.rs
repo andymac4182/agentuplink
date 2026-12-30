@@ -1856,6 +1856,161 @@ fn http_proxy_mode_is_exactly_one_profile_and_headers_are_detected() {
 }
 
 #[test]
+fn fixed_proxy_mounts_are_disjoint_from_reserved_routes_and_each_other() {
+    use tunnel_http_forward::proxy::{PROFILE_ID, policies};
+    let export = HttpForwardExport::new(
+        Arc::new(policies(1024, 2048).unwrap()),
+        BridgeConfig::default(),
+    );
+    let exports = HttpForwardExports::new()
+        .with_profile(PROFILE_ID, export)
+        .unwrap();
+    let first = HttpProxyMount::new(
+        "/internal/services/",
+        Uuid::from_u128(1),
+        Uuid::from_u128(2),
+    )
+    .unwrap();
+    let exports = exports.with_proxy_mount(first.clone()).unwrap();
+    assert_eq!(exports.proxy_mounts().len(), 1);
+
+    for prefix in [
+        "/v1/devices/",
+        "/readyz/",
+        "/.well-known/oauth/",
+        "/internal//services/",
+        "/internal/../services/",
+        "/internal%2fservices/",
+    ] {
+        assert!(
+            HttpProxyMount::new(prefix, Uuid::from_u128(3), Uuid::from_u128(4)).is_err(),
+            "{prefix} must not be a mount"
+        );
+    }
+    for prefix in ["/internal/services/private/", "/internal/"] {
+        let overlap = HttpProxyMount::new(prefix, Uuid::from_u128(3), Uuid::from_u128(4))
+            .expect("a valid prefix before checking overlaps");
+        assert!(exports.clone().with_proxy_mount(overlap).is_err());
+    }
+    assert!(HttpProxyMount::new("/safe/", Uuid::nil(), Uuid::from_u128(5)).is_err());
+}
+
+#[test]
+fn fixed_proxy_mount_strips_once_and_refuses_ambiguous_or_overridden_paths() {
+    let mount = HttpProxyMount::new(
+        "/internal/services/",
+        Uuid::from_u128(1),
+        Uuid::from_u128(2),
+    )
+    .unwrap();
+    let request = |uri: &str| {
+        http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        fixed_mount_path(&mount, &request("/internal/services/")),
+        Ok("/".to_owned())
+    );
+    assert_eq!(
+        fixed_mount_path(
+            &mount,
+            &request("/internal/services/v1/users?view=compact%2Ffull")
+        ),
+        Ok("/v1/users?view=compact%2Ffull".to_owned())
+    );
+    for uri in [
+        "/internal/services/../users",
+        "/internal/services/%2e%2e/users",
+        "/internal/services/.%2E/users",
+        "/internal/services/%252e%252e/users",
+        "/internal/services/a%2fb",
+        "/internal/services/a//b",
+        "/internal/services/a%5cb",
+        "/other/path",
+    ] {
+        assert!(fixed_mount_path(&mount, &request(uri)).is_err(), "{uri}");
+    }
+    for name in [
+        tunnel_http_forward::proxy::EXIT_NODE_ID,
+        tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID,
+        tunnel_http_forward::proxy::SERVICE_ID,
+        tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION,
+        "x-destination-host",
+        "x-destination-scheme",
+        "x-client-id",
+        "x-client-group-id",
+        "proxy-authorization",
+        "sec-websocket-key",
+    ] {
+        let mut request = request("/internal/services/safe");
+        request
+            .headers_mut()
+            .insert(name, http::HeaderValue::from_static("synthetic"));
+        assert!(fixed_mount_path(&mount, &request).is_err(), "{name}");
+    }
+    let mut connect = request("/internal/services/safe");
+    *connect.method_mut() = http::Method::CONNECT;
+    assert!(fixed_mount_path(&mount, &connect).is_err());
+    let mut upgraded = request("/internal/services/safe");
+    upgraded.headers_mut().insert(
+        http::header::CONNECTION,
+        http::HeaderValue::from_static("upgrade"),
+    );
+    assert!(fixed_mount_path(&mount, &upgraded).is_err());
+}
+
+#[test]
+fn fixed_proxy_policy_ignores_service_credential_and_widening_opt_ins() {
+    use tunnel_http_forward::proxy::{Options, PROFILE_ID, policies};
+    let export = HttpForwardExport::new(
+        Arc::new(policies(1024, 2048).unwrap()),
+        BridgeConfig::default()
+            .with_deadline(Duration::from_secs(30))
+            .unwrap(),
+    );
+    let exports = HttpForwardExports::new()
+        .with_profile(PROFILE_ID, export)
+        .unwrap();
+    let capabilities = serde_json::json!({
+        "http_forward_profile": PROFILE_ID,
+        "forward_authorization": true,
+        "proxy_options": Options {
+            pass_through: true,
+            websockets: true,
+            connect: true,
+            cookies: true,
+            request_headers: vec!["x-synthetic".to_owned()],
+            response_headers: Vec::new(),
+            request_body_bytes: Some(16 * 1024 * 1024),
+            response_body_bytes: Some(16 * 1024 * 1024),
+            timeout_seconds: Some(900),
+        },
+    });
+    let selected = exports.select_fixed_proxy(&capabilities).unwrap();
+    assert_eq!(selected.profile.request.body_limit(), 1024);
+    assert_eq!(selected.profile.response.body_limit(), 2048);
+    assert!(!selected.profile.request.websockets());
+    assert!(!selected.profile.request.connects());
+    for credential in [
+        "authorization",
+        "user-context",
+        "cookie",
+        "x-authorization",
+        "x-synthetic",
+    ] {
+        assert!(!selected.profile.request.headers.allows(credential));
+    }
+    assert_eq!(selected.config.deadline(), Duration::from_secs(30));
+    assert!(
+        exports
+            .select_fixed_proxy(&serde_json::json!({"http_forward_profile": "mcp-2026-07-28"}))
+            .is_none()
+    );
+}
+
+#[test]
 fn proxy_credentials_are_distinct_singletons() {
     use tunnel_http_forward::proxy::WORKLOAD_AUTHORIZATION;
     let mut headers = http::HeaderMap::new();

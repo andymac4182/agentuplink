@@ -738,6 +738,7 @@ async fn a_relay_that_left_its_group_during_the_wait_passes_no_call_on() {
         route: tunnel_catalog::CallerRoute::HttpForward,
         operation: crate::HTTP_FORWARD_OPERATION,
         is_upgrade: true,
+        original_path: None,
         transport_identity: None,
     };
     let (entered, ()) = tokio::join!(state.enter(credentials, context, None, None), freed);

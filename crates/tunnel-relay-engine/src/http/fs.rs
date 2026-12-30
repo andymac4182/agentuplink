@@ -350,6 +350,7 @@ async fn enter(
         route,
         operation,
         is_upgrade: route == CallerRoute::WebSocketUpgrade,
+        original_path: None,
         transport_identity: extensions.transport_identity,
     };
     state

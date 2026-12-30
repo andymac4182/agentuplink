@@ -605,6 +605,7 @@ pub(super) async fn authenticate_forwarded_consumer(
                 route: CallerRoute::PeerForwarded,
                 operation: &stream.required_scope,
                 is_upgrade: stream.is_upgrade,
+                original_path: None,
                 transport_identity: None,
             };
             let verified = caller_auth

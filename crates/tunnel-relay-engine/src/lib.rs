@@ -107,8 +107,8 @@ pub use extension::{MetricsText, NoExtension, RelayExtension};
 pub use health::RelayReadiness;
 pub use http::forward::{
     HOP_AGGREGATE_BYTES, HTTP_FORWARD_PROFILE_CAPABILITY, HttpForwardExport, HttpForwardExports,
-    HttpRelayHoldPoint, HttpRelayInterposer, MAX_PROFILE_ID_LEN, PEER_HOP_WINDOW_BYTES,
-    PEER_HOP_WINDOW_RECORDS,
+    HttpProxyMount, HttpRelayHoldPoint, HttpRelayInterposer, MAX_HTTP_PROXY_MOUNTS,
+    MAX_PROFILE_ID_LEN, PEER_HOP_WINDOW_BYTES, PEER_HOP_WINDOW_RECORDS,
 };
 #[cfg(feature = "test-hooks")]
 pub use http::fs::FS_PUMP_LOG_TARGET;

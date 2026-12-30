@@ -1021,19 +1021,38 @@ impl NotEntered {
 /// What every route works with. A route's layers and extractors each copy it
 /// for each request, so a copy is one shared handle.
 #[derive(Clone)]
-pub(crate) struct HttpState(Arc<HttpStateFields>);
+pub(crate) struct HttpState {
+    fields: Arc<HttpStateFields>,
+    /// Request router's effective policy table.  Most routes use the shared
+    /// listener policy; an explicit proxy mount may carry its own immutable
+    /// policy without copying the rest of the listener state.
+    caller_auth: Arc<CallerAuth>,
+}
 
 impl core::ops::Deref for HttpState {
     type Target = HttpStateFields;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.fields
     }
 }
 
 impl From<HttpStateFields> for HttpState {
     fn from(fields: HttpStateFields) -> Self {
-        Self(Arc::new(fields))
+        let caller_auth = Arc::clone(&fields.caller_auth);
+        Self {
+            fields: Arc::new(fields),
+            caller_auth,
+        }
+    }
+}
+
+impl HttpState {
+    pub(crate) fn with_caller_auth(&self, caller_auth: Arc<CallerAuth>) -> Self {
+        Self {
+            fields: Arc::clone(&self.fields),
+            caller_auth,
+        }
     }
 }
 
@@ -1304,22 +1323,47 @@ pub fn consumer_router_with_caller_auth_and_peer_and_barriers(
         .http_forward
         .as_ref()
         .is_some_and(|exports| crate::http::forward::is_http_proxy_only(exports));
+    let proxy_mounts = state
+        .http_forward
+        .as_ref()
+        .map(|exports| exports.proxy_mounts().to_vec())
+        .unwrap_or_default();
     // `/version` rides with the health routes: wherever a relay answers
     // `/readyz` it also says which code it is.
     let health = health::router::<HttpState>(state.peer.clone(), readiness)
         .merge(crate::build_identity::router::<HttpState>());
-    let health = if proxy_only {
+    let health = if proxy_only && proxy_mounts.is_empty() {
         health.layer(middleware::from_fn_with_state(
             state.clone(),
             crate::http::forward::http_proxy_health_gate,
         ))
+    } else if proxy_only {
+        health.layer(middleware::from_fn(
+            crate::http::forward::http_proxy_mount_health_gate,
+        ))
     } else {
         health
     };
-    if proxy_only {
+    if proxy_only && proxy_mounts.is_empty() {
         Router::new()
             .merge(health)
             .fallback(crate::http::forward::http_proxy_route)
+            .with_state(state)
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+    } else if proxy_only {
+        let mut router = Router::new().merge(health);
+        for mount in proxy_mounts {
+            let handler = || {
+                axum::routing::any(crate::http::forward::http_proxy_mount_route)
+                    .layer(Extension(mount.clone()))
+            };
+            let root = mount.path_prefix().trim_end_matches('/');
+            router = router
+                .route(mount.path_prefix(), handler())
+                .route(&format!("{root}/{{*path}}"), handler());
+        }
+        router
+            .method_not_allowed_fallback(method_not_allowed)
             .with_state(state)
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
     } else {

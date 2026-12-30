@@ -91,6 +91,10 @@ pub struct CallerRequestContext<'a> {
     pub route: CallerRoute,
     pub operation: &'a str,
     pub is_upgrade: bool,
+    /// Original public URL path, without its query string. Present on HTTP
+    /// requests so a verifier can make path-specific decisions before the
+    /// relay rewrites a mounted route for its origin.
+    pub original_path: Option<&'a str>,
     /// Present only when the transport layer inserted its typed result after
     /// validating the client's TLS certificate.  A missing identity is
     /// distinct from a failed certificate check.
@@ -1098,6 +1102,7 @@ mod tests {
             route,
             operation,
             is_upgrade: false,
+            original_path: None,
             transport_identity: None,
         }
     }

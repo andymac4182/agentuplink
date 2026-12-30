@@ -157,6 +157,7 @@ impl CallerIdentityProvider for Verifier {
                     route,
                     context.operation,
                     context.is_upgrade,
+                    context.original_path,
                     credential,
                     request.credentials.user_context,
                     context.transport_identity.as_ref(),
