@@ -29,9 +29,9 @@ on:
         type: boolean
         default: false
       peer_baseline:
-        description: In peer-revisions, compare admission, certificate or pooled link changes
+        description: In peer-revisions, compare admission, certificate, pooled link or header changes
         type: choice
-        options: [initial, partitioned, certificates, pool]
+        options: [initial, partitioned, certificates, pool, headers]
         default: initial
       generator_workers:
         description: HTTP/2 generator threads for the capacity suite, sharing one concurrency limit
@@ -95,7 +95,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: >-
-            ${{ inputs.peer_baseline == 'pool' && 'b396a5e26eeaf17123d4dfc7152684eff12eb67c' ||
+            ${{ inputs.peer_baseline == 'headers' && '795c86c7c608c7324b384bf28cf7801d9e22f964' ||
+                inputs.peer_baseline == 'pool' && 'b396a5e26eeaf17123d4dfc7152684eff12eb67c' ||
                 inputs.peer_baseline == 'certificates' && '97631650688bfcc89241330cdc5aa527d497cb2d' ||
                 'a2f0d530cf1a8f1ee0090abd8156ad8fc2108e57' }}
           path: peer-before
@@ -105,7 +106,8 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: >-
-            ${{ inputs.peer_baseline == 'pool' && '7d56f6f3d64f1e34698c1f438dc2b2aa97537686' ||
+            ${{ inputs.peer_baseline == 'headers' && 'f61f48108f4769de559949a752f67059399778a2' ||
+                inputs.peer_baseline == 'pool' && '7d56f6f3d64f1e34698c1f438dc2b2aa97537686' ||
                 inputs.peer_baseline == 'certificates' && 'b889d36aa7b5f279d0d99f6eda174a24b92f5320' ||
                 inputs.peer_baseline == 'partitioned' && 'a786da4146ffb380c093b9b2693cbfa4de35c9e9' ||
                 '2a40311b3a19e618478e17183bde8bcd6bc95543' }}
@@ -126,13 +128,13 @@ jobs:
           mkdir -p "$RUNNER_TEMP/http-load"
           if [[ "$SUITE" == peer-revisions ]]; then
             extra=()
-            if [[ "$PEER_BASELINE" == certificates || "$PEER_BASELINE" == pool ]]; then
+            if [[ "$PEER_BASELINE" == certificates || "$PEER_BASELINE" == pool || "$PEER_BASELINE" == headers ]]; then
               extra=(--saturation "$RUNNER_TEMP/http-load/peer-saturation.jsonl")
             fi
             python3 -IB scripts/peer_event_cost.py --revisions peer-before peer-admission "${extra[@]}" \
               | tee "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
             python3 -IB scripts/peer_cost_summary.py --revisions < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
-            if [[ "$PEER_BASELINE" == certificates || "$PEER_BASELINE" == pool ]]; then
+            if (( ${#extra[@]} )); then
               cat "$RUNNER_TEMP/http-load/peer-saturation.jsonl"
               python3 -IB scripts/peer_cost_summary.py --saturation < "$RUNNER_TEMP/http-load/peer-saturation.jsonl"
             fi

@@ -380,7 +380,12 @@ observes 12 idle seconds, warms up for five seconds and offers 12,000
 requests/s for 60 seconds. The setup time includes the initial echo
 on each link. Compare revisions within each order to limit time drift.
 
-The `certificates` and `pool` comparisons also pass
+Choose `headers` to compare the previous HTTP/3 decoder at `795c86c7c`,
+the smaller regular-header maps at `f61f48108` and the current decoder
+including the QPACK allocation changes. The requests and replies are
+the same in all three revisions.
+
+The `certificates`, `pool` and `headers` comparisons also pass
 `--saturation peer-saturation.jsonl` to the driver. After the capacity
 test passes, the driver reuses the three executables for all six orders
 of the uncapped `connection_cost` test. Each fresh process uses two
