@@ -272,7 +272,9 @@ def inspect_native_row(row: dict[str, Any], *, mode: str, profile: str, side: st
         if name == "call":
             done = check_integer(load, "done", minimum=1)
             samples = check_integer(load, "latency_samples", minimum=1)
-            p99_ms = check_metric(load, "p99_ms")
+            percentiles = {
+                f"p{rank}_ms": check_metric(load, f"p{rank}_ms") for rank in (50, 95, 99)
+            }
             # Throughput includes warmup calls finishing inside the window.
             # Latencies follow calls submitted in the window through drain.
             warm = check_integer(load, "warmup_completions")
@@ -313,7 +315,10 @@ def inspect_native_row(row: dict[str, Any], *, mode: str, profile: str, side: st
                     if (nested_load.get("duration_ms") != settings["duration_s"] * 1000
                             or nested_load.get("warmup_ms") != settings["warm_ms"]
                             or nested_load.get("payload_bytes") != input_bytes + output_bytes
-                            or nested_load.get("connection_count") != 1):
+                            or nested_load.get("connection_count") != 1
+                            or nested_load.get("connection_reuse") is not True
+                            or nested_load.get("concurrency") != settings["call_c"]
+                            or nested_load.get("minimum_latency_samples") != settings["min_samples"]):
                         errors.append(f"{label}.call: nested measurement differs from the phase")
                     if nested_load.get("variant") != side or nested_load.get("match_id") != match:
                         errors.append(f"{label}.call: nested comparison identity differs")
@@ -357,16 +362,19 @@ def inspect_native_row(row: dict[str, Any], *, mode: str, profile: str, side: st
                                 or latency.get("status") != "sufficient"):
                             errors.append(f"{label}.call: raw latency sample count/status is invalid")
                         elif samples_ns:
-                            expected_p99 = sorted(samples_ns)[max(0, math.ceil(0.99 * len(samples_ns)) - 1)]
-                            if latency.get("p99_ns") != expected_p99:
-                                errors.append(f"{label}.call: p99 does not match raw latency samples")
-                            if (p99_ms is None
-                                    or not math.isclose(float(p99_ms), expected_p99 / 1_000_000,
-                                                        rel_tol=0.0, abs_tol=0.00051)):
-                                errors.append(f"{label}.call: reported p99 differs from raw latency samples")
+                            ordered = sorted(samples_ns)
+                            for rank in (50, 95, 99):
+                                # Nearest rank, using integer arithmetic even on exact boundaries.
+                                expected_ns = ordered[(rank * len(ordered) + 99) // 100 - 1]
+                                if integer_or_none(latency.get(f"p{rank}_ns")) != expected_ns:
+                                    errors.append(f"{label}.call: p{rank} does not match raw latency samples")
+                                reported = percentiles[f"p{rank}_ms"]
+                                if (reported is None or not math.isclose(
+                                        reported, expected_ns / 1_000_000, rel_tol=0.0, abs_tol=0.00051)):
+                                    errors.append(f"{label}.call: reported p{rank} differs from raw latency samples")
             per_class[name]["done"] = done
             per_class[name]["latency_samples"] = samples
-            per_class[name]["p99_ms"] = p99_ms
+            per_class[name].update(percentiles)
             per_class[name]["useful_bytes"] = useful_bytes
 
         elif name == "bulk":
@@ -431,10 +439,20 @@ def summarize(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         validated = [sample.get("validated", {}) for sample in samples]
         call_metrics = [item["call"] for item in validated if isinstance(item.get("call"), dict)]
         bulk_metrics = [item["bulk"] for item in validated if isinstance(item.get("bulk"), dict)]
-        call_p99 = [item["p99_ms"] for item in call_metrics
-                    if isinstance(item.get("p99_ms"), (int, float))]
         rates = [item["bytes_per_second"] for item in bulk_metrics
                  if isinstance(item.get("bytes_per_second"), (int, float))]
+
+        def summarize_values(values):
+            if not values:
+                return None
+            return {"min": min(values), "median": statistics.median(values), "max": max(values)}
+
+        def peak_rss(process: str) -> int | None:
+            values = [row.get("process_usage", {}).get(process, {}).get("peak_rss_bytes")
+                      for row in samples]
+            if not all(type(v) is int and v > 0 for v in values):
+                return None
+            return max(values)
 
         def delay(items: list[dict[str, Any]]) -> dict[str, Any] | None:
             totals = [float(item["queue_delay_total_ms"]) for item in items
@@ -443,10 +461,6 @@ def summarize(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                       if isinstance(item.get("queue_delay_max_ms"), (int, float))]
             if not totals and not maxima:
                 return None
-            summarize_values = lambda values: (
-                {"min": min(values), "median": statistics.median(values), "max": max(values)}
-                if values else None
-            )
             return {"total_ms": summarize_values(totals), "max_ms": summarize_values(maxima)}
 
         if rates:
@@ -466,8 +480,11 @@ def summarize(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "variant": side,
             "repeat_count": len(samples),
             "invalid_rows": sum(bool(sample.get("failed")) for sample in samples),
-            "rpc_p99_ms": ({"min": min(call_p99), "median": statistics.median(call_p99),
-                            "max": max(call_p99)} if call_p99 else None),
+            **{f"rpc_{metric}": summarize_values([
+                item[metric] for item in call_metrics if isinstance(item.get(metric), (int, float))
+            ]) for metric in ("p50_ms", "p95_ms", "p99_ms")},
+            "client_peak_rss_bytes": peak_rss("client"),
+            "server_peak_rss_bytes": peak_rss("server"),
             "useful_bulk_throughput": rate_summary,
             "refusals": sum(item.get("refusals") or 0 for item in call_metrics + bulk_metrics),
             "timeouts": sum(item.get("timeouts") or 0 for item in call_metrics + bulk_metrics),
@@ -632,6 +649,17 @@ def run_namespace(args, binary, variant, phase, mode, serial, work_dir):
     return row
 
 
+def attach_process_usage(row, client, server):
+    """Publish wait4 peaks separately. Summing two peaks would imply simultaneity."""
+    row["process_usage"] = {"client": client, "server": server}
+    resources = row.setdefault("resources", {})
+    for name, usage in row["process_usage"].items():
+        measured = {f"{name}_cpu_s": usage["cpu_s"],
+                    f"{name}_rss_kib": (usage["peak_rss_bytes"] + 1023) // 1024}
+        row.update(measured)
+        resources.update(measured)
+
+
 def run_loopback(args, binary, revision, phase, mode, isolation, work_dir):
     runner = runpy.run_path(str(ROOT / "scripts" / "mesh-loopback.py"))
     artifact = runner["variant"](binary, revision, "relay")
@@ -650,8 +678,8 @@ def run_loopback(args, binary, revision, phase, mode, isolation, work_dir):
     )
     if any(item["cpu_s"] <= 0 or item["peak_rss_bytes"] <= 0 for item in (client, server)):
         row["failed"] = "missing process CPU or peak RSS"
-    row.update(process_usage={"client": client, "server": server},
-               source_commit=args.runner_commit, source_clean=args.runner_clean)
+    attach_process_usage(row, client, server)
+    row.update(source_commit=args.runner_commit, source_clean=args.runner_clean)
     return row
 
 

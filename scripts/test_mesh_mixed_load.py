@@ -60,6 +60,8 @@ class MixedLoadReportTests(unittest.TestCase):
             "latency_samples": done,
             "warmup_completions": 0,
             "drained_completions": 0,
+            "p50_ms": 2.0,
+            "p95_ms": 3.0,
             "p99_ms": 3.0,
             "elapsed_ns": 5_000_000_000,
             "errors": 0,
@@ -84,6 +86,9 @@ class MixedLoadReportTests(unittest.TestCase):
                     "warmup_ms": self.SETTINGS["warm_ms"],
                     "payload_bytes": self.SETTINGS["call_in"] + self.SETTINGS["call_out"],
                     "connection_count": 1,
+                    "connection_reuse": True,
+                    "concurrency": self.SETTINGS["call_c"],
+                    "minimum_latency_samples": self.SETTINGS["min_samples"],
                     "variant": side,
                     "match_id": match,
                     "repeat": self.SETTINGS["repeat"],
@@ -104,6 +109,8 @@ class MixedLoadReportTests(unittest.TestCase):
                         "sample_count": done,
                         "minimum_sample_count": done,
                         "status": "sufficient",
+                        "p50_ns": 2_000_000,
+                        "p95_ns": 3_000_000,
                         "p99_ns": 3_000_000,
                     },
                 },
@@ -249,6 +256,42 @@ class MixedLoadReportTests(unittest.TestCase):
         row["overlapped_operations"] = 0
         with self.assertRaisesRegex(mesh.ReportError, "did not report overlapping"):
             self.validate(row, phase, match)
+
+    def test_all_percentiles_must_match_in_both_units(self):
+        for rank in (50, 95, 99):
+            for unit in ("ms", "ns"):
+                with self.subTest(rank=rank, unit=unit):
+                    row, phase, match = self.valid_row()
+                    call = row["loads"][0]
+                    target = call if unit == "ms" else call["measurement"]["measurement"]["latency"]
+                    target[f"p{rank}_{unit}"] = 111
+                    with self.assertRaisesRegex(mesh.ReportError, f"p{rank}"):
+                        self.validate(row, phase, match)
+
+    def test_rejects_wrong_concurrency_reuse_or_sample_floor(self):
+        for field, value in (("connection_reuse", False), ("concurrency", 1),
+                             ("minimum_latency_samples", 1)):
+            with self.subTest(field=field):
+                row, phase, match = self.valid_row()
+                row["loads"][0]["measurement"]["load"][field] = value
+                with self.assertRaisesRegex(mesh.ReportError, "nested measurement differs"):
+                    self.validate(row, phase, match)
+
+    def test_wait4_usage_replaces_native_placeholders_and_keeps_peaks_separate(self):
+        row, phase, match = self.valid_row()
+        row["resources"] = {"server_rss_kib": 0, "host_tcp_kib": 43}
+        row["validated"] = self.validate(row, phase, match)
+        mesh.attach_process_usage(row, {"cpu_s": 0.25, "peak_rss_bytes": 1025},
+                                  {"cpu_s": 0.125, "peak_rss_bytes": 4096})
+        self.assertEqual(row["client_rss_kib"], 2)
+        self.assertEqual(row["resources"]["server_rss_kib"], 4)
+        self.assertEqual(row["resources"]["host_tcp_kib"], 43)
+        self.assertEqual(row["resources"]["client_cpu_s"], 0.25)
+        summary = mesh.summarize([row])[0]
+        self.assertEqual(summary["client_peak_rss_bytes"], 1025)
+        self.assertEqual(summary["server_peak_rss_bytes"], 4096)
+        for rank, expected in ((50, 2.0), (95, 3.0), (99, 3.0)):
+            self.assertEqual(summary[f"rpc_p{rank}_ms"]["median"], expected)
 
     def test_call_p99_must_match_the_verified_raw_samples(self):
         row, phase, match = self.valid_row()
