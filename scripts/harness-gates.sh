@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 # Shared by the acceptance scripts. Keep the original commands at their call
 # sites so the M7 parallel runner and the evidence guard can read them.
 gate_script=${0##*/}
@@ -6,6 +7,14 @@ gate_harness=
 
 build_gate_harness() {
   gate_harness=$(python3 -I -B "$(dirname -- "$0")/build-test-harness.py" --workspace)
+}
+
+ensure_gate_harness() {
+  # A managed target may be reclaimed between gates. Resolve it before
+  # dispatch only. Never repeat a gate that has already started.
+  if [ ! -f "$gate_harness" ] || [ ! -x "$gate_harness" ]; then
+    build_gate_harness
+  fi
 }
 
 gate() {
@@ -18,11 +27,11 @@ gate() {
        [ "$3" = --locked ] && [ "$4" = -p ] &&
        [ "$5" = tunnel-test-harness ] && [ "$6" = -- ]; then
     shift 6
-    if [ -z "$gate_harness" ]; then build_gate_harness; fi
+    ensure_gate_harness
     "$gate_harness" "$@"
   elif [ "$#" -eq 2 ] && [ "$1" = bash ] &&
        [ "$2" = scripts/m7-redis-lane-restart-verify.sh ] && [ -z "${HARNESS_BIN:-}" ]; then
-    if [ -z "$gate_harness" ]; then build_gate_harness; fi
+    ensure_gate_harness
     HARNESS_BIN="$gate_harness" "$@"
   else
     # Integration tests can replace a sibling binary with one from a
