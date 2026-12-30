@@ -138,6 +138,24 @@ theorem bulk_saturation_preserves_rpc_capacity (rpc bulk rpcCap bulkCap ceiling 
     rpc + 1 + bulk ≤ ceiling := by
   omega
 
+def turnWidth (maximum semaphoreLimit : Nat) : Nat :=
+  min (min maximum semaphoreLimit) 4294967295
+
+theorem turns_fit_both_limits (maximum semaphoreLimit : Nat)
+    (slots : 0 < maximum) (capacity : 0 < semaphoreLimit) :
+    0 < turnWidth maximum semaphoreLimit ∧
+    turnWidth maximum semaphoreLimit ≤ maximum ∧
+    turnWidth maximum semaphoreLimit ≤ semaphoreLimit ∧
+    turnWidth maximum semaphoreLimit ≤ 4294967295 := by
+  unfold turnWidth
+  omega
+
+theorem parallel_probes_fit (maximum semaphoreLimit : Nat)
+    (slots : 2 ≤ maximum) (capacity : 2 ≤ semaphoreLimit) :
+    2 ≤ turnWidth maximum semaphoreLimit := by
+  unfold turnWidth
+  omega
+
 end PeerIsolation
 
 namespace H2SenderWindow

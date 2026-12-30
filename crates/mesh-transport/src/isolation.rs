@@ -136,10 +136,7 @@ impl IsolationBudget {
             .active_streams
             .maximum
             .min(usage.global.active_streams.maximum);
-        if limits.rpc_slots == 0
-            || limits.bulk_slots == 0
-            || !kernel::partition_fits(limits.rpc_slots, limits.bulk_slots, active_stream_limit)
-        {
+        if !kernel::partition_fits(limits.rpc_slots, limits.bulk_slots, active_stream_limit) {
             return Err(IsolationError::InvalidLimits {
                 rpc_slots: limits.rpc_slots,
                 bulk_slots: limits.bulk_slots,
@@ -409,20 +406,23 @@ pub struct IsolationUsage {
 struct ClassLane {
     maximum: usize,
     held: AtomicUsize,
-    // Tokio's fair one-permit queue orders class handoffs. The actual lane
-    // capacity stays in `held`, so configured limits need not fit Semaphore's
-    // permit ceiling and continue to use the production kernel below.
+    // Immediate attempts can probe different slots concurrently. A waiter
+    // requests all entry permits in FIFO order, so new probes cannot bypass
+    // it. The held counter alone limits the number of live streams.
     turn: Semaphore,
+    turn_width: u32,
     available: Notify,
     counters: Arc<ClassCounters>,
 }
 
 impl ClassLane {
     fn new(maximum: usize) -> Self {
+        let turn_width = kernel::turn_width(maximum, Semaphore::MAX_PERMITS);
         Self {
             maximum,
             held: AtomicUsize::new(0),
-            turn: Semaphore::new(1),
+            turn: Semaphore::new(turn_width as usize),
+            turn_width,
             available: Notify::new(),
             counters: Arc::new(ClassCounters::default()),
         }
@@ -475,7 +475,7 @@ impl ClassLane {
         let _turn = tokio::select! {
             biased;
             _ = sleep_until(deadline) => return None,
-            permit = self.turn.acquire() => permit.ok()?,
+            permit = self.turn.acquire_many(self.turn_width) => permit.ok()?,
         };
         loop {
             let notice = self.available.notified();
