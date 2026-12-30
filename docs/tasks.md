@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-30T20:01:05+10:00
+Last updated: 2026-12-30T20:11:08+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -6878,3 +6878,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-30T19:59:51+10:00 | CRATE-13 | re-verification | At `0b2935fe2`, both proof runners used the shared report checker. The 53 ordinary suites passed with 304 Lean theorems and 145 Kani harnesses reaching 535 covers, including the new peer drain transitions. The catalog passed with 23 Lean theorems, 15 Kani harnesses, 43 reached covers, 16 Rust comparison tests, 60 report controls and all 31 deliberate mutations detected. |
 | 2026-12-30T20:00:06+10:00 | CRATE-13 | new scope | The hosted job at `0b2935fe2` checked 15 positive catalog harnesses and 43 covers but ran zero Kani mutations. Enabled the 20 counterexample controls already exercised locally. The workflow parsed, every shell step passed syntax checks and all four report test groups passed. Confirm the new step on GitHub Actions. |
 | 2026-12-30T20:00:42+10:00 | PERF-HOST-52 | receive path and tests | Single-reader forwarding now owns its transport reservation like mount-rs. Whole records validate, reserve and copy directly. A cancelled wait preserved the transport charge and retry position. Strict Clippy and 319 targeted tests passed. In six matched orders the 256-byte fixture took two allocations instead of six, with a 46.78% median time reduction. Re-run the workspace and live gates. |
+| 2026-12-30T20:11:08+10:00 | M6-06, M6-C136 | new scope | The recovery fixture used Cargo's ordinary debug client path for the test-hooks build, then copied it aside. A dedicated binary target now uses the same CLI entry point. The dispatcher must select exactly one executable from Cargo. The six synthetic shutdown dispatch cases and existing harness dispatch controls passed. Check the ordinary binary digest before and after the real build, and run all 16 shutdown cases. |
