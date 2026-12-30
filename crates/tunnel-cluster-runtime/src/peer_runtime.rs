@@ -1138,16 +1138,11 @@ impl PeerRuntime {
         // checkout/setup.  A revocation racing a permit or H3 dispatch must
         // cancel this attempt before the request can be admitted; the
         // transport's own shared checkout deadline still bounds every wait.
-        let stream_open = async {
-            match diagnostic {
-                Some(diagnostic) => {
-                    connection
-                        .open_with_progress(request, diagnostic.transport_progress())
-                        .await
-                }
-                None => connection.open(request).await,
-            }
-        };
+        let stream_open = connection.open_if_current(
+            request,
+            TokioInstant::now() + self.client.limits().stream_timeout,
+            diagnostic.map(PeerOpenDiagnostic::transport_progress),
+        );
         let stream_result = match admission_cancellation.as_ref() {
             Some(admission_cancellation) => tokio::select! {
                 biased;
@@ -1159,7 +1154,10 @@ impl PeerRuntime {
             None => stream_open.await.map_err(Into::into),
         };
         let stream = match stream_result {
-            Ok(stream) => stream,
+            Ok(Some(stream)) => stream,
+            // Local retirement refused the predecessor before dispatch.
+            // Preserve both the refusal and the successor's route evidence.
+            Ok(None) => return Err(PeerTransportError::GoAway.into()),
             Err(error) => {
                 // Without tolerance readiness is withdrawn for any failure.
                 let full = matches!(

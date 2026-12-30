@@ -262,10 +262,7 @@ async fn preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway() {
     assert!(!waiting.is_finished(), "the stream waiter was not queued");
 
     connection.usage.retire();
-    assert!(matches!(
-        waiting.await.unwrap(),
-        Err(PeerTransportError::GoAway)
-    ));
+    assert!(matches!(waiting.await.unwrap(), Ok(None)));
     assert!(!connection.cancel.is_cancelled());
     assert_eq!(connection.usage.streams().available_permits(), 0);
     drop(held);
@@ -274,7 +271,7 @@ async fn preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway() {
         connection
             .acquire_stream_permit_until(Instant::now() + Duration::from_secs(60))
             .await,
-        Err(PeerTransportError::GoAway)
+        Ok(None)
     ));
     assert_eq!(connection.usage.streams().available_permits(), 1);
 }
@@ -305,7 +302,7 @@ async fn check_queued_h2_goaway() {
         }
     }
 
-    for before in [true, false] {
+    for (before, retire) in [(true, false), (false, false), (true, true), (false, true)] {
         let (identity, pin_provider) = peer();
         let (near, mut far) = tokio::io::duplex(8192);
         let limits = PeerTransportLimits {
@@ -395,6 +392,11 @@ async fn check_queued_h2_goaway() {
             !before,
             "wrong GOAWAY recipient"
         );
+        if retire {
+            // A preferred link replaces this one after h2 has received the
+            // frame. With no waiter yet, only the sender knows about it.
+            c.usage.retire();
+        }
         assert!(matches!(
             follower.as_mut().poll(&mut follower_cx),
             Poll::Ready(Err(PeerTransportError::GoAway))
