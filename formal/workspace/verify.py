@@ -13,6 +13,7 @@ import tomllib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+package_paths = runpy.run_path(str(ROOT / "scripts" / "rust_packages.py"))["package_paths"]
 REPORTS = runpy.run_path(str(HERE.parent / "kani_reports.py"))
 KANI = REPORTS["KANI"]
 require = REPORTS["require"]
@@ -34,29 +35,6 @@ REDIS_ASSERTIONS = {
     "pubsub_empty_family_consumes_exactly_one_null_acknowledgement": (VECTOR_OFFSET,),
     "pubsub_transition_serializes_acknowledgements_and_rejects_wrong_order": (VECTOR_OFFSET,),
 }
-
-
-def package_manifests(root):
-    """Inspect first-party sources without resolving Cargo or visiting build trees."""
-    if (root / ".git").exists():
-        # Include new local manifests before staging. Vendored upstream packages
-        # are dependencies, including those with a root [patch] entry.
-        output = subprocess.check_output(
-            ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-             "--", "Cargo.toml", "*/Cargo.toml", ":(exclude)vendor/**"],
-            cwd=root,
-        )
-        return {root / os.fsdecode(name) for name in output.split(b"\0") if name}
-    # An exported source archive has no index. Ignore generated dependencies
-    # here too, and never descend into a managed target link.
-    paths = set()
-    for directory, children, files in os.walk(root):
-        children[:] = [n for n in children
-                       if n not in {"target", "node_modules", ".git"}
-                       and not (Path(directory) == root and n in {"vendor", "work"})]
-        if "Cargo.toml" in files:
-            paths.add(Path(directory) / "Cargo.toml")
-    return paths
 
 
 def validate_theorems(suite, theorems):
@@ -85,27 +63,8 @@ def suite_manifest(path):
 
 
 def inventory(root=ROOT):
-    manifest = tomllib.loads((root / "Cargo.toml").read_text())
-    workspace = manifest["workspace"]
-    members = {root / "Cargo.toml"} if "package" in manifest else set()
-    for pattern in workspace.get("members", []):
-        paths = set(root.glob(f"{pattern}/Cargo.toml"))
-        require(paths, f"No package manifest for workspace member {pattern}")
-        members.update(paths)
-    for pattern in workspace.get("exclude", []):
-        members.difference_update(root.glob(f"{pattern}/Cargo.toml"))
-    groups = {"workspace": {}, "standalone": {}}
-    seen = set()
-    for path in sorted(package_manifests(root) | members):
-        package = tomllib.loads(path.read_text()).get("package")
-        if package is None:
-            require(path not in members, f"Missing package in {path}")
-            continue
-        name = package["name"]
-        require(name not in seen, f"Duplicate first-party package {name}")
-        seen.add(name)
-        group = "workspace" if path in members else "standalone"
-        groups[group][name] = "pending"
+    groups = {group: dict.fromkeys(packages, "pending")
+              for group, packages in package_paths(root).items()}
 
     for group, packages in groups.items():
         directory = root / "formal" / group

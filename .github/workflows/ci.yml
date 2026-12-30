@@ -265,6 +265,13 @@ jobs:
         run: CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" bash scripts/check-quic-event-allocations.sh
       - name: Check lints
         run: cargo +1.100.1 clippy --workspace --all-targets --locked -- -D warnings
+      - name: Format and lint independently locked first-party packages
+        if: runner.os == 'Linux'
+        # Reuse the pinned workspace target. Each Cargo invocation resolves
+        # only its own manifest, lockfile and feature selection.
+        run: |
+          python3 -I -B scripts/test_check_standalone_packages.py
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" python3 -I -B scripts/check-standalone-packages.py
       - name: Populate the cargo registry cache for every target
         # `tunnel-cua/tests/host_untouched.rs` runs `cargo metadata --offline
         # --filter-platform` for Windows, Linux and Apple triples (M5-C04). A
