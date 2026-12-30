@@ -2,6 +2,7 @@
 //! timing or kernel send-buffer size determines when the queued DATA drains.
 use super::*;
 use http::Request;
+use mesh_http::BodyBudget;
 use mesh_transport::{
     admission::{AdmissionBudgetDirectory, AdmissionLimits},
     http2::{self, PeerIdentity},
@@ -62,31 +63,19 @@ async fn accepted_h2_data_keeps_both_directions_charged_until_the_drivers_drain(
     };
 
     // Both calls return while neither connection driver is being polled.
-    send_chunk_until(
-        &mut client_tx,
-        &request_bytes,
-        deadline,
-        Bytes::from(vec![1; N]),
-    )
-    .await
-    .unwrap();
+    client_tx
+        .send_chunk_until(&request_bytes, deadline, Bytes::from(vec![1; N]))
+        .await
+        .unwrap();
     check_usage(N, 0);
-    send_chunk_until(
-        &mut server_tx,
-        &response_bytes,
-        deadline,
-        Bytes::from(vec![2; N]),
-    )
-    .await
-    .unwrap();
+    server_tx
+        .send_chunk_until(&response_bytes, deadline, Bytes::from(vec![2; N]))
+        .await
+        .unwrap();
     check_usage(N, N);
-    let refused = send_chunk_until(
-        &mut client_tx,
-        &request_bytes,
-        deadline,
-        Bytes::from_static(b"x"),
-    )
-    .await;
+    let refused = client_tx
+        .send_chunk_until(&request_bytes, deadline, Bytes::from_static(b"x"))
+        .await;
     assert!(
         matches!(refused, Err(PeerTransportError::BodyTooLarge { maximum, .. }) if maximum == 2 * N)
     );
