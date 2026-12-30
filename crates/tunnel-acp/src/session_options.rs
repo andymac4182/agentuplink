@@ -13,6 +13,11 @@ use agent_client_protocol::v1::schema::{
 };
 use serde_json::Value;
 
+#[path = "session_options_policy.rs"]
+mod policy;
+
+use policy::{SetupOptionsAdmission, select_applied_options, setup_options_admission};
+
 /// Whether one ACP connection's agent advertised session configuration options.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SessionOptions {
@@ -66,12 +71,14 @@ impl SessionOptions {
         let params = params
             .as_object()
             .ok_or(SessionOptionsError::ParamsNotObject)?;
-        let Some(config_options) = params.get("configOptions") else {
-            return Ok(());
-        };
-        if !self.advertised {
-            return Err(SessionOptionsError::NotAdvertised);
-        }
+        let config_options =
+            match setup_options_admission(self.advertised, params.get("configOptions")) {
+                SetupOptionsAdmission::Omitted => return Ok(()),
+                SetupOptionsAdmission::RefuseUnadvertised => {
+                    return Err(SessionOptionsError::NotAdvertised);
+                }
+                SetupOptionsAdmission::Validate(config_options) => config_options,
+            };
         if !config_options.is_array() {
             return Err(SessionOptionsError::ConfigOptionsNotArray);
         }
@@ -96,18 +103,17 @@ impl SessionOptions {
     /// are never used as a fallback.
     #[must_use]
     pub fn new_session_config_options(self, result: &Value) -> Option<Value> {
-        if !self.advertised {
-            return None;
-        }
-        let response = serde_json::from_value::<NewSessionResponse>(result.clone()).ok()?;
-        let config_options = response.config_options?;
+        let config_options = select_applied_options(self.advertised, || {
+            let response = serde_json::from_value::<NewSessionResponse>(result.clone()).ok()?;
+            response.config_options
+        })?;
         serde_json::to_value(config_options).ok()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{SessionOptions, SessionOptionsError};
+    use super::{SessionOptions, SessionOptionsError, select_applied_options};
     use serde_json::{Value, json};
 
     #[test]
@@ -212,6 +218,55 @@ mod tests {
             supported.validate_session_setup(&Value::Array(vec![])),
             Err(SessionOptionsError::ParamsNotObject)
         );
+    }
+
+    #[test]
+    fn setup_option_admission_uses_each_connections_own_advertisement() {
+        let supported = SessionOptions::from_initialize_response(&json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {"sessionCapabilities": {"options": {}}}
+        }));
+        let unsupported = SessionOptions::default();
+        let params = json!({"configOptions": []});
+
+        assert!(supported.validate_session_setup(&params).is_ok());
+        assert_eq!(
+            unsupported.validate_session_setup(&params),
+            Err(SessionOptionsError::NotAdvertised)
+        );
+        assert!(
+            unsupported
+                .validate_session_setup(&json!({"cwd": "/workspace"}))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn applied_option_selection_stays_lazy_and_has_no_request_fallback() {
+        let mut parsed = false;
+        let refused = select_applied_options(false, || {
+            parsed = true;
+            Some("agent value")
+        });
+        assert_eq!(refused, None);
+        assert!(!parsed, "unadvertised responses must not be parsed");
+
+        let requested = "requested value";
+        let mut parsed = false;
+        let missing = select_applied_options(true, || {
+            parsed = true;
+            None::<&str>
+        });
+        assert_eq!(missing, None);
+        assert!(
+            parsed,
+            "an advertised connection parses the actual response"
+        );
+        assert_ne!(missing, Some(requested));
+
+        let actual = select_applied_options(true, || Some("agent default"));
+        assert_eq!(actual, Some("agent default"));
+        assert_ne!(actual, Some(requested));
     }
 
     #[test]
