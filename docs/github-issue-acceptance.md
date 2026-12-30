@@ -345,3 +345,11 @@ issues. For current status use the closure receipts below and the
   controls passed, including changed patch trees, missing crates, dirty
   source and reports for other revisions. A qualified library candidate
   with its published predecessor and the required reports remains pending.
+
+- [#374](https://github.com/andymac4182/agentuplink/issues/374) blocked
+  `855c7bd2b` on five latency and seven throughput misses. The
+  [measurements, reviewed limits and replay](evidence/mesh/performance-855c7bd2b/README.md)
+  reproduce the decision. The candidate manifest resolved both commits
+  in a clean consumer checkout. [Staged documentation](mesh-api-docs.md#candidate-documentation-at-855c7bd2b)
+  passed its link and selector checks. Keep #379–#381 open for a
+  qualified release and the outstanding release exercises.

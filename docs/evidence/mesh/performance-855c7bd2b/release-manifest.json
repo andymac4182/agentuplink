@@ -1,0 +1,337 @@
+{
+  "benchmark": {
+    "artifact": "benchmark.jsonl",
+    "samples": 118,
+    "sha256": "08eec1d6f689b5b8cfa35fd1df65e6106e301bd9ab6de94d97d4de339fbc92be"
+  },
+  "compatibility": {
+    "artifact": "mesh-compatibility.json",
+    "baseline": {
+      "review": {
+        "path": "docs/mesh-compatibility-baselines/first-mesh.json",
+        "reviewed_at": "2026-12-30T05:17:57+10:00",
+        "reviewed_by": [
+          "Codex"
+        ],
+        "sha256": "4dec923e06de118bbda4845d702b6de778860e38366b88d9843b587888ba75a2"
+      },
+      "source_commit": "33feac3ddb520a01c8e5b4c334cde44a1ec10bfb"
+    },
+    "migration_notes": {
+      "path": "docs/mesh-release-notes.md",
+      "sha256": "02d2dbe3149f08a630465993ceb790ec43b7d1386b3771d7fa68c0a67f421e8a"
+    },
+    "profiles": {
+      "mesh-cache-all-features": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-cache-default-consumer": {
+        "default_features": true,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-cache-distributed-all-features": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-cache-distributed-default": {
+        "default_features": true,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-cache-distributed-minimal": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-cache-minimal-consumer": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-coordination-all-features": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-coordination-default": {
+        "default_features": true,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-coordination-minimal": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-http-default": {
+        "default_features": true,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-redis-all-features": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-redis-default": {
+        "default_features": true,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-redis-minimal": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-transport-all-features": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-transport-default": {
+        "default_features": true,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "mesh-transport-http2-consumer": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [
+          "http2"
+        ],
+        "target": "host"
+      },
+      "mesh-transport-http2-http3-consumer": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [
+          "http2",
+          "http3"
+        ],
+        "target": "host"
+      },
+      "mesh-transport-http3-consumer": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [
+          "http3"
+        ],
+        "target": "host"
+      },
+      "mesh-transport-minimal": {
+        "default_features": false,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "ninep-wire-default": {
+        "default_features": true,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      },
+      "redis-transport-default": {
+        "default_features": true,
+        "dependencies": [],
+        "features": [],
+        "target": "host"
+      }
+    },
+    "sha256": "33be04a9a5e76bfff16d6e4b99137c05e9d9f178bf4aa80b8a50e32c13701599",
+    "tool": {
+      "name": "cargo-semver-checks",
+      "reported_version": "cargo-semver-checks 0.52.0",
+      "version": "0.52.0"
+    },
+    "toolchain": "rustc 1.95.0",
+    "version_breaks": {
+      "mesh-http": [
+        {
+          "from": "0.1.0",
+          "kind": "breaking-version-increment",
+          "to": "0.2.0"
+        }
+      ],
+      "mesh-transport": [
+        {
+          "from": "0.1.0",
+          "kind": "breaking-version-increment",
+          "to": "0.2.0"
+        }
+      ],
+      "redis-transport": [
+        {
+          "from": "0.1.0",
+          "kind": "breaking-version-increment",
+          "to": "0.2.0"
+        }
+      ]
+    }
+  },
+  "notes": {
+    "path": "docs/mesh-release-notes.md",
+    "sha256": "02d2dbe3149f08a630465993ceb790ec43b7d1386b3771d7fa68c0a67f421e8a"
+  },
+  "packages": {
+    "mesh-cache": {
+      "group": "libraries",
+      "rust_version": "1.95",
+      "tree": "b6b6fd7d939edbd6c31a653ab1502d80b8ec2c04",
+      "version": "0.1.0"
+    },
+    "mesh-cache-distributed": {
+      "group": "libraries",
+      "rust_version": "1.95",
+      "tree": "583789739f255bd4132d1049c44fcfeba2e6cbee",
+      "version": "0.1.0"
+    },
+    "mesh-coordination": {
+      "group": "libraries",
+      "rust_version": "1.95",
+      "tree": "68f8c329b4ef7826a9319cba6e869cf30a24d111",
+      "version": "0.1.0"
+    },
+    "mesh-http": {
+      "group": "libraries",
+      "rust_version": "1.95",
+      "tree": "9e6b6eac2986468566fa8823277b5af454af50ef",
+      "version": "0.2.0"
+    },
+    "mesh-redis": {
+      "group": "compatibility",
+      "rust_version": "1.95",
+      "tree": "93871107dadff9ee53e8e53a10550353304f8423",
+      "version": "0.1.0"
+    },
+    "mesh-transport": {
+      "group": "libraries",
+      "rust_version": "1.95",
+      "tree": "e53c49512e60706510f759af661def40f0c9af26",
+      "version": "0.2.0"
+    },
+    "ninep-wire": {
+      "group": "libraries",
+      "rust_version": "1.95",
+      "tree": "c26adf9c441d1c06adc30c8351ab43dae06c3dc5",
+      "version": "0.1.0"
+    },
+    "redis-transport": {
+      "group": "libraries",
+      "rust_version": "1.95",
+      "tree": "35cddd9d3ac62f01d5598fd83bb7ca32df1b8879",
+      "version": "0.2.0"
+    }
+  },
+  "previous": {
+    "packages": {
+      "mesh-cache": {
+        "group": "libraries",
+        "rust_version": "1.95",
+        "tree": "2aeb628e2da0d261d8bd8779b1f6387cf53c2b51",
+        "version": "0.1.0"
+      },
+      "mesh-cache-distributed": {
+        "group": "libraries",
+        "rust_version": "1.95",
+        "tree": "e5d4d94282e9fd8017e22d95e1a07b6c0c2daf96",
+        "version": "0.1.0"
+      },
+      "mesh-coordination": {
+        "group": "libraries",
+        "rust_version": "1.95",
+        "tree": "30bb592784580b85c767d3fcb6a477b66e12d16b",
+        "version": "0.1.0"
+      },
+      "mesh-http": {
+        "group": "libraries",
+        "rust_version": "1.95",
+        "tree": "46acfcacd753eb90787e080cc910c04660caa15f",
+        "version": "0.1.0"
+      },
+      "mesh-redis": {
+        "group": "compatibility",
+        "rust_version": "1.95",
+        "tree": "93871107dadff9ee53e8e53a10550353304f8423",
+        "version": "0.1.0"
+      },
+      "mesh-transport": {
+        "group": "libraries",
+        "rust_version": "1.95",
+        "tree": "50735c2858548b3e05473ef4ebe91d9b5fa42810",
+        "version": "0.1.0"
+      },
+      "ninep-wire": {
+        "group": "libraries",
+        "rust_version": "1.95",
+        "tree": "c26adf9c441d1c06adc30c8351ab43dae06c3dc5",
+        "version": "0.1.0"
+      },
+      "redis-transport": {
+        "group": "libraries",
+        "rust_version": "1.95",
+        "tree": "301eda372d727f17dd357bad03f7deed8a3377fd",
+        "version": "0.1.0"
+      }
+    },
+    "protocol_patches": {
+      "h3": {
+        "path": "vendor/h3",
+        "tree": "1efeb38a44e2c4f7ebc0f9c0d2f5bb8b48ce87bf",
+        "version": "0.0.9"
+      },
+      "h3-quinn": {
+        "path": "vendor/h3-quinn",
+        "tree": "be609662c6d620e49880587ce71fd6ef6f5ac590",
+        "version": "0.0.12"
+      },
+      "quinn-proto": {
+        "path": "vendor/quinn-proto",
+        "tree": "993f3551e44a20f92008d25697a4bec9f0eb753c",
+        "version": "0.11.19"
+      }
+    },
+    "release": "reviewed-baseline-33feac3dd",
+    "source_commit": "33feac3ddb520a01c8e5b4c334cde44a1ec10bfb"
+  },
+  "protocol_patches": {
+    "h3": {
+      "path": "vendor/h3",
+      "tree": "4e636143d244e806ce9ee47b1e9020faacb7eba9",
+      "version": "0.0.9"
+    },
+    "h3-quinn": {
+      "path": "vendor/h3-quinn",
+      "tree": "be609662c6d620e49880587ce71fd6ef6f5ac590",
+      "version": "0.0.12"
+    },
+    "quinn-proto": {
+      "path": "vendor/quinn-proto",
+      "tree": "6bcb5a98df6be52f7ca06bfe9bdaf55a123b83e1",
+      "version": "0.11.19"
+    }
+  },
+  "release": "candidate-855c7bd2b",
+  "schema": 1,
+  "source_commit": "855c7bd2bec0e8aa837eb3be72c53a89bae8f669",
+  "workspace_lock_sha256": "65e21b0a1d5b0f21cae6cacea41a83b5f86daa900898c4a92401383fc4cc8691",
+  "workspace_manifest_sha256": "1c63286cf36d72fe09e39c2b48254e437162903e61ca26ba4b38aced5d2e0c8d"
+}

@@ -163,3 +163,18 @@ the workload and accounting checks. These inputs exercise the parsers.
 A release verdict requires a single matched campaign for the selected
 baseline and candidate, reviewed host limits and the corresponding
 integration report.
+
+## Local decision at 855c7bd2b
+
+**Promotion blocked.** The [matched run and replay instructions](evidence/mesh/performance-855c7bd2b/README.md)
+cover both revisions, all 118 paired records and 42 metric cases. The
+portable verdict passed. Five latency cases and seven throughput cases
+missed their host limits. The biggest p99 miss was a two-caller Redis cache
+read. Its worst trial reached 1.256 ms against a 0.378 ms limit. The
+two-caller coordination EVAL path fell to 4,108 verified operations/s
+against a floor of 6,542.
+
+The candidate-release reader rejected the report. Keep the original
+decision when investigating trial order and host contention. A future
+qualification must bind its own complete raw samples, reviewed budgets
+and [integration result](mesh-integration-gate.md) to the same candidate.

@@ -108,3 +108,19 @@ include migration instructions when the compatibility review requires them.
 The predecessor commit is checked as an ancestor, and its package and protocol
 patch snapshots are checked against that exact source tree. A supplied release
 label is only a manifest label.
+
+## Candidate documentation at 855c7bd2b
+
+Two staging passes from the same [candidate manifest](evidence/mesh/performance-855c7bd2b/release-manifest.json)
+and Rust 1.95 API output produced 694 API pages with the same directory
+digest. Both passed the independent stage check. The sole version selector
+chose the local candidate. Staging left the top-level release index absent.
+
+The link check followed 116,392 references. Of 537 distinct external URLs,
+29 GitHub source references resolved to the intended objects at commits
+reachable from main, including the filesystem-store heading. GitHub also
+returned issues #355 and #356. All other links resolved across 186 public
+pages. The check followed ten Rustdoc redirections and validated anchors
+and complete source line ranges at their destinations. These are local
+checks of an unpublished candidate. The [performance decision](mesh-performance-gate.md#local-decision-at-855c7bd2b)
+prevents promotion.
