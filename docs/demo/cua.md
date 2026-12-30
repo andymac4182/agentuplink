@@ -313,11 +313,15 @@ status.**
 - **A non-identity display scale** (M5-C19): the Linux guest runs at 1x, so
   the point-space derivation is proven at 2x only against the Lane A
   fixture.
-- **Session eviction and an idle bound on a lease holder** (M5-C29).
+- **Session eviction in a guest** (M5-C29). The synthetic fixture exercises
+  a full table, the [five-minute idle rule](../integrations.md), active
+  input and lost replies. This single-principal VM run does not exercise
+  competing leases.
 - **Restart on a failed health probe** (M5-C23), **grant revision delivery**
   (M5-C05) and **per-operation grants** (M5-C28).
-- **CI**: the Lane B tests need `--features cua`, which the workspace run
-  and hosted CI do not build (M5-C24).
+- **Real desktops in CI**. The hosted Linux job runs the opt-in
+  `--features cua` library tests against synthetic fixtures (M5-C24).
+  This demo requires a disposable guest.
 - **Cancellation, lost-answer, unsupported-capability and permission-denied
   fixtures over the tunnel** (M5-03, M5-04), and the `vnc` and `cua-driver`
   backends through the tunnel (M5-C02).

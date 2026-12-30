@@ -1,4 +1,6 @@
-# Exit-node supervisor shutdown
+# Exit-node lifecycle
+
+## Supervisor shutdown
 
 Kani compiles the production supervisor phase machine. The first
 harness checks shutdown from each live phase, including arbitrary
@@ -12,3 +14,19 @@ backoff and session fields when shutdown is accepted. It also proves
 that the shutdown state accepts no further events. The suite does not
 exercise process lifetime, task joining, IPC delivery or status-file
 serialization.
+
+## Computer export sessions
+
+Kani compiles the production policy in
+[`retention.rs`](../../../crates/tunnel-exit-node/src/cua_export/retention.rs)
+with arbitrary optional 64-bit idle time, current lease ownership and
+input uncertainty. It checks the five-minute boundary independently of the
+production constant. An eligible eviction preserves the idle duration used
+to order candidates. The six covers include the one-nanosecond boundary,
+both busy cases and the maximum elapsed time.
+
+Lean states the same policy over natural numbers. Its theorems protect
+active requests and characterize both eviction eligibility and lease
+release in both directions. The fixture tests cover the owner queue, the
+monotonic clock, handle lifetime and actual dispatch counts. Neither solver
+models scheduling, the backend process or a real desktop.

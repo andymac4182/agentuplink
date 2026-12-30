@@ -46,7 +46,10 @@
 //! (the catalog grants `http:invoke`, so the caller-grant term is every
 //! operation and the local configuration is what narrows).
 
-use std::collections::{BTreeMap, BTreeSet};
+mod retention;
+mod sessions;
+
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -71,6 +74,7 @@ use tunnel_cua::{CuaLimits, CuaProfile, Operation};
 use tunnel_cua_device::{DeviceState, Dispatcher, SessionFacade, read_commands, request_body};
 use tunnel_cua_export::{BackendProcess, Health, Supervisor};
 
+use self::sessions::{SessionUse, Sessions};
 use crate::config::{CUA_PROFILE_ID, CuaExportSettings};
 use crate::http_forward::HttpBody;
 
@@ -78,8 +82,7 @@ use crate::http_forward::HttpBody;
 pub const LEASE_ACQUIRE: &str = "acquire_input_lease";
 /// The locally answered operation that releases it.
 pub const LEASE_RELEASE: &str = "release_input_lease";
-/// Distinct principals one export tracks. A new principal beyond this is
-/// refused, never admitted by evicting another's session and lease.
+/// Maximum resident principals. Active and leased sessions are protected.
 pub const MAX_SESSIONS: usize = 64;
 /// The default target name when the configuration names none.
 pub const DEFAULT_TARGET: &str = "primary";
@@ -112,6 +115,8 @@ pub struct CuaDiagnostics {
     /// `get_screen_size` contradicted it (every coordinate is then refused).
     pub point_space_refused: bool,
     pub sessions: u64,
+    pub session_evictions: u64,
+    pub idle_lease_releases: u64,
 }
 
 #[derive(Default)]
@@ -126,6 +131,8 @@ struct Counters {
     point_space_refused: std::sync::atomic::AtomicBool,
     /// Principal sessions the owner task tracks; written only by that task.
     sessions: AtomicU64,
+    session_evictions: AtomicU64,
+    idle_lease_releases: AtomicU64,
 }
 
 /// One registered CUA export. Cheap to clone; clones share one backend.
@@ -173,30 +180,22 @@ const OWNER_QUEUE: usize = MAX_SESSIONS;
 /// command was refused.
 type LeaseOutcome = Result<Option<LeaseGrant>, tunnel_cua::lease::LeaseRefusal>;
 
-type SessionReply = Result<Arc<SessionFacade>, Box<CuaResponse>>;
+type OwnerReply<T> = Result<T, Box<CuaResponse>>;
 
 enum Command {
-    /// Start, probe and negotiate the backend unless it is already running.
-    Ready(oneshot::Sender<Result<Negotiated, &'static str>>),
-    /// The session for one principal binding, created on first use.
+    /// Negotiate and admit in one turn so a queued request cannot bring
+    /// an endpoint from a previous backend into the current session table.
     Session {
         binding: String,
-        negotiated: Negotiated,
-        reply: oneshot::Sender<SessionReply>,
+        operation: String,
+        reply: oneshot::Sender<OwnerReply<SessionUse>>,
     },
-    /// Take (`acquire`) or give back the input lease for a binding's session
-    /// **and record the result**, as one step of the owner task.
-    ///
-    /// The two are one command because they are one fact: a lease the device
-    /// state holds for a session whose entry says `grant: None` cannot be
-    /// released by anybody until it expires. Done by the requesting exchange
-    /// in two awaits, a cancellation between them left exactly that. The
-    /// owner task is not cancelled with the exchange, so here the record
-    /// always follows the lease.
+    /// Admit and record the lease change together. Dropping the receiver
+    /// cannot leave a grant in the device registry that the owner forgot.
     Lease {
         binding: String,
         acquire: bool,
-        reply: oneshot::Sender<LeaseOutcome>,
+        reply: oneshot::Sender<OwnerReply<LeaseOutcome>>,
     },
     /// Stop the supervised backend.
     Shutdown(oneshot::Sender<()>),
@@ -219,44 +218,6 @@ struct Ready {
     supervisor: Supervisor,
     endpoint: BackendEndpoint,
     permitted: BTreeSet<Operation>,
-}
-
-#[derive(Default)]
-struct Sessions {
-    next: u64,
-    by_binding: BTreeMap<String, SessionEntry>,
-}
-
-struct SessionEntry {
-    facade: Arc<SessionFacade>,
-    grant: Option<LeaseGrant>,
-}
-
-impl SessionEntry {
-    /// Take or give back the input lease and record what the session holds
-    /// afterwards. A refusal changes nothing.
-    async fn lease(&mut self, acquire: bool) -> LeaseOutcome {
-        let grant = if acquire {
-            Some(self.facade.acquire_input_lease().await?)
-        } else {
-            let held = self
-                .grant
-                .as_ref()
-                .ok_or(tunnel_cua::lease::LeaseRefusal::NotHeld)?;
-            self.facade.release_input_lease(held).await?;
-            None
-        };
-        self.grant.clone_from(&grant);
-        Ok(grant)
-    }
-}
-
-/// What the backend-startup step hands a request.
-#[derive(Clone)]
-struct Negotiated {
-    endpoint: BackendEndpoint,
-    permitted: BTreeSet<Operation>,
-    epoch: tunnel_cua_export::supervisor::LifecycleEpochHandle,
 }
 
 impl CuaExport {
@@ -362,6 +323,8 @@ impl CuaExport {
             unknown_outcomes: counters.unknown_outcomes.load(Ordering::Relaxed),
             point_space_refused: counters.point_space_refused.load(Ordering::Relaxed),
             sessions,
+            session_evictions: counters.session_evictions.load(Ordering::Relaxed),
+            idle_lease_releases: counters.idle_lease_releases.load(Ordering::Relaxed),
         }
     }
 
@@ -423,28 +386,17 @@ impl CuaExport {
             ));
         };
         let name = operation_name(&bytes);
-        let negotiated = match self.ensure_ready().await {
-            Ok(negotiated) => negotiated,
-            Err(reason) => {
-                return self.reply(&CuaResponse::not_dispatched_retryable(
-                    &name,
-                    "backend_unavailable",
-                    reason,
-                    true,
-                ));
-            }
-        };
-        let facade = match self.session(&binding, &name, negotiated).await {
+        if name == LEASE_ACQUIRE || name == LEASE_RELEASE {
+            return self.reply(&self.lease(binding, &name, &bytes).await);
+        }
+        let session = match self.session(binding, &name).await {
             Ok(session) => session,
             Err(response) => return self.reply(&response),
         };
-        if name == LEASE_ACQUIRE || name == LEASE_RELEASE {
-            return self.reply(&self.lease(&binding, &name, &bytes).await);
-        }
-        let dispatch = facade
-            .handle(&bytes, self.inner.shared.limits.request_body())
-            .await;
         let operation = Operation::parse(&name);
+        let dispatch = session
+            .handle(operation, &bytes, self.inner.shared.limits.request_body())
+            .await;
         self.count(&dispatch);
         self.reply(&render(&name, operation, &dispatch))
     }
@@ -474,18 +426,20 @@ impl CuaExport {
         out
     }
 
-    /// Start, probe and negotiate the backend once; later requests reuse it.
-    async fn ensure_ready(&self) -> Result<Negotiated, &'static str> {
-        let (reply, ready) = oneshot::channel();
-        self.owner()
-            .send(Command::Ready(reply))
-            .await
-            .map_err(|_| OWNER_STOPPED)?;
-        ready.await.map_err(|_| OWNER_STOPPED)?
+    async fn session(&self, binding: String, name: &str) -> OwnerReply<SessionUse> {
+        self.ask(name, |reply| Command::Session {
+            binding,
+            operation: name.to_owned(),
+            reply,
+        })
+        .await
     }
 
-    /// The session for one principal binding, created on first use.
-    async fn session(&self, binding: &str, name: &str, negotiated: Negotiated) -> SessionReply {
+    async fn ask<T>(
+        &self,
+        name: &str,
+        command: impl FnOnce(oneshot::Sender<OwnerReply<T>>) -> Command,
+    ) -> OwnerReply<T> {
         let stopped = || {
             Box::new(CuaResponse::not_dispatched_retryable(
                 name,
@@ -494,21 +448,17 @@ impl CuaExport {
                 true,
             ))
         };
-        let (reply, session) = oneshot::channel();
+        let (reply, answer) = oneshot::channel();
         self.owner()
-            .send(Command::Session {
-                binding: binding.to_owned(),
-                negotiated,
-                reply,
-            })
+            .send(command(reply))
             .await
             .map_err(|_| stopped())?;
-        session.await.map_err(|_| stopped())?
+        answer.await.map_err(|_| stopped())?
     }
 
     /// `acquire_input_lease` / `release_input_lease`, answered from device
     /// state. The envelope is `computer.v1`'s, with empty `params`.
-    async fn lease(&self, binding: &str, name: &str, bytes: &[u8]) -> CuaResponse {
+    async fn lease(&self, binding: String, name: &str, bytes: &[u8]) -> CuaResponse {
         if !is_lease_envelope(bytes, name) {
             return CuaResponse::not_dispatched(
                 name,
@@ -517,28 +467,19 @@ impl CuaExport {
             );
         }
         let counters = &self.inner.shared.counters;
-        // Taken or released, and recorded, by the owner task before the
-        // answer is given: the binding's next request sees the lease this one
-        // took or released, and an exchange dropped while it waits here
-        // cannot leave a lease held that the session's entry does not name.
-        let (reply, outcome) = oneshot::channel();
-        let command = Command::Lease {
-            binding: binding.to_owned(),
-            acquire: name == LEASE_ACQUIRE,
-            reply,
-        };
-        let outcome = match self.owner().send(command).await {
-            Ok(()) => outcome.await.ok(),
-            Err(_) => None,
-        };
-        let Some(outcome) = outcome else {
-            counters.not_dispatched.fetch_add(1, Ordering::Relaxed);
-            return CuaResponse::not_dispatched_retryable(
-                name,
-                "backend_unavailable",
-                OWNER_STOPPED,
-                true,
-            );
+        let outcome = match self
+            .ask(name, |reply| Command::Lease {
+                binding,
+                acquire: name == LEASE_ACQUIRE,
+                reply,
+            })
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(response) => {
+                counters.not_dispatched.fetch_add(1, Ordering::Relaxed);
+                return *response;
+            }
         };
         match outcome {
             Ok(grant) => {
@@ -570,30 +511,33 @@ impl Owner {
     async fn run(mut self, mut commands: mpsc::Receiver<Command>) {
         while let Some(command) = commands.recv().await {
             match command {
-                Command::Ready(reply) => {
-                    let _ = reply.send(self.ensure_ready().await);
-                }
                 Command::Session {
                     binding,
-                    negotiated,
+                    operation,
                     reply,
                 } => {
-                    let _ = reply.send(self.session(&binding, &negotiated));
+                    let _ = reply.send(self.admit(binding, &operation).await);
                 }
                 Command::Lease {
                     binding,
                     acquire,
                     reply,
                 } => {
-                    // A binding with no session was never admitted; dropping
-                    // `reply` answers it as an owner that is not running.
-                    if let Some(entry) = self.sessions.by_binding.get_mut(&binding) {
-                        let _ = reply.send(entry.lease(acquire).await);
-                    }
+                    let name = if acquire {
+                        LEASE_ACQUIRE
+                    } else {
+                        LEASE_RELEASE
+                    };
+                    let outcome = match self.admit(binding, name).await {
+                        Ok(session) => Ok(self.sessions.lease(session, acquire).await),
+                        Err(response) => Err(response),
+                    };
+                    let _ = reply.send(outcome);
                 }
                 Command::Shutdown(reply) => {
                     if let Some(mut ready) = self.backend.take() {
                         let _ = ready.supervisor.stop(self.shared.state.as_ref()).await;
+                        self.sessions.invalidate(&self.shared);
                     }
                     let _ = reply.send(());
                 }
@@ -601,37 +545,29 @@ impl Owner {
         }
     }
 
-    /// Start, probe and negotiate the backend once; later requests reuse it.
-    async fn ensure_ready(&mut self) -> Result<Negotiated, &'static str> {
-        if let Some(ready) = &self.backend {
-            return Ok(Negotiated {
-                endpoint: ready.endpoint,
-                permitted: ready.permitted.clone(),
-                epoch: ready.supervisor.lifecycle_epoch(),
-            });
-        }
-        self.shared
-            .counters
-            .backend_starts
-            .fetch_add(1, Ordering::Relaxed);
-        match self.start().await {
-            Ok(ready) => {
-                let negotiated = Negotiated {
-                    endpoint: ready.endpoint,
-                    permitted: ready.permitted.clone(),
-                    epoch: ready.supervisor.lifecycle_epoch(),
-                };
-                self.backend = Some(ready);
-                Ok(negotiated)
+    async fn admit(&mut self, binding: String, operation: &str) -> OwnerReply<SessionUse> {
+        let ready = match &self.backend {
+            Some(ready) => ready,
+            None => {
+                let counters = &self.shared.counters;
+                counters.backend_starts.fetch_add(1, Ordering::Relaxed);
+                let started = self.start().await.map_err(|reason| {
+                    counters
+                        .backend_start_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    Box::new(CuaResponse::not_dispatched_retryable(
+                        operation,
+                        "backend_unavailable",
+                        reason,
+                        true,
+                    ))
+                })?;
+                self.backend.insert(started)
             }
-            Err(reason) => {
-                self.shared
-                    .counters
-                    .backend_start_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                Err(reason)
-            }
-        }
+        };
+        self.sessions
+            .admit(binding, operation, ready, &self.shared)
+            .await
     }
 
     async fn start(&self) -> Result<Ready, &'static str> {
@@ -702,41 +638,6 @@ impl Owner {
             endpoint,
             permitted,
         })
-    }
-
-    /// The session for one principal binding, created on first use.
-    fn session(&mut self, binding: &str, negotiated: &Negotiated) -> SessionReply {
-        let sessions = &mut self.sessions;
-        if let Some(entry) = sessions.by_binding.get(binding) {
-            return Ok(Arc::clone(&entry.facade));
-        }
-        if sessions.by_binding.len() >= MAX_SESSIONS {
-            return Err(Box::new(CuaResponse::not_dispatched(
-                "",
-                "session_capacity",
-                "this export tracks no more principals",
-            )));
-        }
-        sessions.next += 1;
-        let facade = Arc::new(SessionFacade::new(
-            Arc::clone(&self.shared.state),
-            Dispatcher::new(negotiated.endpoint, negotiated.permitted.clone())
-                .watching(negotiated.epoch.clone()),
-            SessionId::new(sessions.next),
-            self.shared.target.clone(),
-        ));
-        sessions.by_binding.insert(
-            binding.to_owned(),
-            SessionEntry {
-                facade: Arc::clone(&facade),
-                grant: None,
-            },
-        );
-        self.shared
-            .counters
-            .sessions
-            .store(sessions.by_binding.len() as u64, Ordering::Relaxed);
-        Ok(facade)
     }
 }
 

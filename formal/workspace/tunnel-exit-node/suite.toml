@@ -1,8 +1,12 @@
 theorems = [
     "Supervisor.shutdown_keeps_attempt_and_drops_live_state",
     "Supervisor.shutdown_is_terminal",
+    "SessionRetention.active_is_protected",
+    "SessionRetention.eviction_preserves_idle_time",
+    "SessionRetention.release_requires_completed_idle",
 ]
 
 [harnesses]
 shutdown_preserves_attempt_and_clears_live_state = 3
 terminal_phase_rejects_all_events = 3
+session_retention_never_expires_live_or_ambiguous_input = 6
