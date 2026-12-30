@@ -191,6 +191,23 @@ fn lane_acquisition_and_release_are_bounded_inverses() {
 }
 
 #[kani::proof]
+fn lane_turns_allow_parallel_probes_within_semaphore_limits() {
+    let maximum: usize = kani::any();
+    let semaphore_limit: usize = kani::any();
+    kani::assume(maximum > 0 && semaphore_limit > 0);
+    let width = isolation_kernel::turn_width(maximum, semaphore_limit) as usize;
+    assert!(width > 0 && width <= maximum && width <= semaphore_limit);
+    assert_eq!(width, maximum.min(semaphore_limit).min(u32::MAX as usize));
+    if maximum > 1 && semaphore_limit > 1 {
+        assert!(width > 1);
+    }
+    kani::cover!(width == 1 && maximum == 1);
+    kani::cover!(width == maximum && maximum > 1);
+    kani::cover!(width == semaphore_limit && maximum > semaphore_limit);
+    kani::cover!(width == u32::MAX as usize && maximum == usize::MAX);
+}
+
+#[kani::proof]
 fn valid_lane_partitions_are_nonzero_and_fit_shared_streams() {
     let rpc: usize = kani::any();
     let bulk: usize = kani::any();
