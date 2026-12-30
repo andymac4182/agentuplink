@@ -533,6 +533,13 @@ impl CallerAuth {
             return Err(CallerAuthError::InvalidContext);
         }
         let policy = self.policy_for(context.route);
+        // A route mismatch is knowable before contacting a provider.
+        // A rejected request must not spend a one-use handoff.
+        if policy.source != CallerCredentialSource::Deny
+            && !policy.upgrade.accepts(context.is_upgrade)
+        {
+            return Err(CallerAuthError::UpgradeMismatch);
+        }
         let caller = match policy.source {
             CallerCredentialSource::Deny => return Err(CallerAuthError::RouteNotConfigured),
             CallerCredentialSource::TrustedContextOnly => {
@@ -578,9 +585,6 @@ impl CallerAuth {
             return Err(CallerAuthError::Expired);
         }
         validate_caller_for_policy(&caller, policy)?;
-        if !policy.upgrade.accepts(context.is_upgrade) {
-            return Err(CallerAuthError::UpgradeMismatch);
-        }
         Ok(caller)
     }
 
@@ -1266,6 +1270,35 @@ mod tests {
             .expect("OIDC identity resolves through the catalog");
         assert_eq!(access.consumer.tenant_id, TENANT);
         assert_eq!(access.consumer.principal_id, USER);
+    }
+
+    #[tokio::test]
+    async fn a_different_upgrade_policy_does_not_redeem_the_credential() {
+        struct NoRedemption;
+        impl CallerIdentityProvider for NoRedemption {
+            fn verify<'a>(
+                &'a self,
+                _: CallerVerificationRequest<'a>,
+            ) -> CallerVerificationFuture<'a> {
+                panic!("the route must refuse before redeeming a one-use proof")
+            }
+        }
+        let auth = CallerAuth::new(
+            CallerAuthPolicy::provider(Arc::new(NoRedemption))
+                .with_single_use_credentials()
+                .with_upgrade_requirement(UpgradeRequirement::Required),
+            CallerAuthLimits::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            auth.verify(
+                credentials(Some("Bearer single-use-reference"), None),
+                context(CallerRoute::HttpForward, "http:forward"),
+                None,
+            )
+            .await,
+            Err(CallerAuthError::UpgradeMismatch)
+        ));
     }
 
     #[tokio::test]

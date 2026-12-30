@@ -535,6 +535,31 @@ pub(super) async fn resolve_peer_device(
     Ok(device)
 }
 
+/// Match the public policy to the operation the owner is about to serve.
+/// Discovery and file descriptors are always resolved at the public ingress.
+fn supports_forwarded_operation(route: CallerRoute, upgrade: bool, operation: &str) -> bool {
+    matches!(
+        (route, upgrade, operation),
+        (CallerRoute::Unary, false, crate::ECHO_OPERATION)
+            | (CallerRoute::Streaming, true, crate::ECHO_OPERATION)
+            | (
+                CallerRoute::WebSocketUpgrade,
+                true,
+                crate::FS_SESSION_OPERATION
+            )
+            | (
+                CallerRoute::HttpForward | CallerRoute::ExitGroup,
+                _,
+                crate::HTTP_FORWARD_OPERATION
+            )
+            | (
+                CallerRoute::HttpForward | CallerRoute::ExitGroup,
+                false,
+                crate::HTTP_CONNECT_OPERATION
+            )
+    )
+}
+
 /// Authenticate the consumer a forwarded request names, reading the device,
 /// service and grant it addresses in the same authority operation where the
 /// catalog can.  `None` for a request that carries no consumer.
@@ -568,6 +593,13 @@ pub(super) async fn authenticate_forwarded_consumer(
     .contains(&stream.required_scope.as_str());
     Some(
         async {
+            if !supports_forwarded_operation(
+                stream.public_route,
+                stream.is_upgrade,
+                &stream.required_scope,
+            ) {
+                return Err(CallerAuthError::InvalidContext);
+            }
             let trusted = TrustedCallerContext::new(stream.caller.verified_caller.clone())?;
             let context = CallerRequestContext {
                 route: CallerRoute::PeerForwarded,
@@ -1525,4 +1557,38 @@ pub(super) async fn handle_peer_consumer_stream(
         cleanup.disarm();
     }
     result
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::{CallerRoute::*, supports_forwarded_operation};
+    use crate::{
+        ECHO_OPERATION, FS_SESSION_OPERATION, HTTP_CONNECT_OPERATION, HTTP_FORWARD_OPERATION,
+    };
+
+    #[test]
+    fn a_peer_cannot_select_a_different_route_to_authorize_its_operation() {
+        for (route, upgraded, operation, allowed) in [
+            (Unary, false, ECHO_OPERATION, true),
+            (Streaming, true, ECHO_OPERATION, true),
+            (Unary, true, ECHO_OPERATION, false),
+            (Streaming, false, ECHO_OPERATION, false),
+            (WebSocketUpgrade, true, FS_SESSION_OPERATION, true),
+            (Files, false, FS_SESSION_OPERATION, false),
+            (Streaming, true, FS_SESSION_OPERATION, false),
+            (WebSocketUpgrade, true, ECHO_OPERATION, false),
+            (HttpForward, false, HTTP_FORWARD_OPERATION, true),
+            (ExitGroup, true, HTTP_FORWARD_OPERATION, true),
+            (HttpForward, false, HTTP_CONNECT_OPERATION, true),
+            (ExitGroup, true, HTTP_CONNECT_OPERATION, false),
+            (Discovery, false, HTTP_FORWARD_OPERATION, false),
+            (PeerForwarded, false, HTTP_FORWARD_OPERATION, false),
+        ] {
+            assert_eq!(
+                supports_forwarded_operation(route, upgraded, operation),
+                allowed,
+                "{route:?}, upgraded={upgraded}, {operation}"
+            );
+        }
+    }
 }
