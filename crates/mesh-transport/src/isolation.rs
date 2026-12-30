@@ -18,7 +18,7 @@ use std::{
 
 use thiserror::Error;
 use tokio::{
-    sync::Notify,
+    sync::{Notify, Semaphore},
     time::{Instant, sleep_until},
 };
 
@@ -233,22 +233,9 @@ impl IsolationBudget {
         let lane = self.lane(class);
         let mut waiting = WaitGuard::new(queued, Arc::clone(&lane.counters));
 
-        // Close the race between the first check and acquiring QueuedWork.
-        match self.try_reserve(class) {
-            Ok(reservation) => {
-                waiting.finish(WaitOutcome::Admitted);
-                return Ok(IsolatedReservation {
-                    waited: started.elapsed(),
-                    ..reservation
-                });
-            }
-            Err(error) if error.is_capacity() => {}
-            Err(error) => {
-                waiting.finish(WaitOutcome::Refused);
-                return Err(error);
-            }
-        }
-
+        // From here, the lane's FIFO turnstile is the only class-acquisition
+        // path. Retrying try_reserve here could let a newcomer bypass a waiter
+        // that has already reserved shared queued work.
         let mut token = match lane.acquire_until(deadline).await {
             Some(token) => token,
             None => {
@@ -422,6 +409,10 @@ pub struct IsolationUsage {
 struct ClassLane {
     maximum: usize,
     held: AtomicUsize,
+    // Tokio's fair one-permit queue orders class handoffs. The actual lane
+    // capacity stays in `held`, so configured limits need not fit Semaphore's
+    // permit ceiling and continue to use the production kernel below.
+    turn: Semaphore,
     available: Notify,
     counters: Arc<ClassCounters>,
 }
@@ -431,12 +422,23 @@ impl ClassLane {
         Self {
             maximum,
             held: AtomicUsize::new(0),
+            turn: Semaphore::new(1),
             available: Notify::new(),
             counters: Arc::new(ClassCounters::default()),
         }
     }
 
     fn try_acquire(self: &Arc<Self>, count_saturation: bool) -> Option<LaneToken> {
+        let Ok(_turn) = self.turn.try_acquire() else {
+            if count_saturation {
+                self.counters.saturation_count.increment();
+            }
+            return None;
+        };
+        self.try_acquire_held(count_saturation)
+    }
+
+    fn try_acquire_held(self: &Arc<Self>, count_saturation: bool) -> Option<LaneToken> {
         let mut current = self.held.load(Ordering::Acquire);
         loop {
             let Some(next) = kernel::transition(
@@ -470,11 +472,16 @@ impl ClassLane {
     }
 
     async fn acquire_until(self: &Arc<Self>, deadline: Instant) -> Option<LaneToken> {
+        let _turn = tokio::select! {
+            biased;
+            _ = sleep_until(deadline) => return None,
+            permit = self.turn.acquire() => permit.ok()?,
+        };
         loop {
             let notice = self.available.notified();
             tokio::pin!(notice);
             notice.as_mut().enable();
-            if let Some(token) = self.try_acquire(false) {
+            if let Some(token) = self.try_acquire_held(false) {
                 return Some(token);
             }
             if Instant::now() >= deadline {

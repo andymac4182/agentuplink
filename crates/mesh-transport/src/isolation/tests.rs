@@ -44,6 +44,24 @@ fn limits_reject_empty_or_overcommitted_class_partitions() {
 }
 
 #[test]
+fn fair_handoff_keeps_valid_machine_word_class_limits() {
+    let budget = admission(usize::MAX, 2);
+    let isolation = IsolationBudget::new(budget.clone(), IsolationLimits::new(usize::MAX - 1, 1))
+        .expect("machine-word partition still fits the shared limit");
+
+    let rpc = isolation
+        .try_reserve(WorkClass::Rpc)
+        .expect("large RPC lane accepts its first slot");
+    let bulk = isolation
+        .try_reserve(WorkClass::Bulk)
+        .expect("small bulk lane accepts its slot");
+    assert_eq!(budget.usage().peer.active_streams.used, 2);
+    drop(rpc);
+    drop(bulk);
+    assert_eq!(budget.usage().peer.active_streams.used, 0);
+}
+
+#[test]
 fn stalled_bulk_and_rpc_work_leave_the_other_class_its_own_slots() {
     let (budget, isolation) = isolated(4, 4, 2, 2);
 
@@ -193,15 +211,19 @@ async fn cancellation_releases_queue_and_stream_reservations() {
     assert_eq!(budget.usage().peer.active_streams.used, 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn class_deadline_releases_queued_work() {
     let (budget, isolation) = isolated(2, 1, 1, 1);
     let holder = isolation
         .try_reserve(WorkClass::Bulk)
         .expect("hold bulk slot");
-    let result = isolation
-        .reserve_until(WorkClass::Bulk, Instant::now() + Duration::from_millis(10))
-        .await;
+    let waiting = isolation.clone();
+    let deadline = Instant::now() + Duration::from_millis(10);
+    let waiter =
+        tokio::spawn(async move { waiting.reserve_until(WorkClass::Bulk, deadline).await });
+    wait_for_class_queue(&isolation, WorkClass::Bulk, 1).await;
+    tokio::time::advance(Duration::from_millis(10)).await;
+    let result = waiter.await.expect("deadline task joins");
     assert!(matches!(
         result,
         Err(IsolationError::ClassDeadline {
@@ -214,7 +236,7 @@ async fn class_deadline_releases_queued_work() {
     assert_eq!(budget.usage().peer.active_streams.used, 0);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn completed_wait_reports_queue_depth_and_delay() {
     let (_budget, isolation) = isolated(2, 1, 1, 1);
     let holder = isolation
@@ -226,14 +248,8 @@ async fn completed_wait_reports_queue_depth_and_delay() {
             .reserve_until(WorkClass::Rpc, Instant::now() + Duration::from_secs(2))
             .await
     });
-    for _ in 0..100 {
-        if isolation.usage().rpc.queued == 1 {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(isolation.usage().rpc.queued, 1);
-    tokio::time::sleep(Duration::from_millis(1)).await;
+    wait_for_class_queue(&isolation, WorkClass::Rpc, 1).await;
+    tokio::time::advance(Duration::from_micros(1)).await;
     drop(holder);
 
     let reservation = waiter
@@ -247,6 +263,169 @@ async fn completed_wait_reports_queue_depth_and_delay() {
     assert!(usage.total_queue_delay >= Duration::from_micros(1));
     assert!(usage.max_queue_delay >= Duration::from_micros(1));
     drop(reservation);
+}
+
+#[tokio::test(start_paused = true)]
+async fn registered_waiters_keep_fifo_handoff_after_wake() {
+    let (budget, isolation) = isolated(2, 2, 1, 1);
+    let holder = isolation
+        .try_reserve(WorkClass::Rpc)
+        .expect("hold RPC slot");
+
+    let first_budget = isolation.clone();
+    let first = tokio::spawn(async move {
+        first_budget
+            .reserve_until(WorkClass::Rpc, Instant::now() + Duration::from_secs(60))
+            .await
+    });
+    wait_for_class_queue(&isolation, WorkClass::Rpc, 1).await;
+
+    let second_budget = isolation.clone();
+    let second = tokio::spawn(async move {
+        second_budget
+            .reserve_until(WorkClass::Rpc, Instant::now() + Duration::from_secs(60))
+            .await
+    });
+    wait_for_class_queue(&isolation, WorkClass::Rpc, 2).await;
+    assert_eq!(budget.usage().peer.queued_work.used, 2);
+    assert_eq!(budget.usage().global.queued_work.used, 2);
+
+    drop(holder);
+    assert!(matches!(
+        isolation.try_reserve(WorkClass::Rpc),
+        Err(IsolationError::ClassSaturated {
+            class: WorkClass::Rpc,
+            maximum: 1
+        })
+    ));
+
+    let first = first
+        .await
+        .expect("first waiter joins")
+        .expect("first waiter receives the released slot");
+    assert_eq!(first.class(), WorkClass::Rpc);
+    assert_eq!(isolation.usage().rpc.queued, 1);
+    assert_eq!(budget.usage().peer.queued_work.used, 1);
+    assert_eq!(budget.usage().global.queued_work.used, 1);
+    assert_eq!(isolation.usage().rpc.active, 1);
+    assert_eq!(budget.usage().peer.active_streams.used, 1);
+    assert_eq!(budget.usage().global.active_streams.used, 1);
+
+    drop(first);
+    let second = second
+        .await
+        .expect("second waiter joins")
+        .expect("second waiter receives the next released slot");
+    assert_eq!(second.class(), WorkClass::Rpc);
+    assert_eq!(isolation.usage().rpc.queued, 0);
+    assert_eq!(budget.usage().peer.queued_work.used, 0);
+    assert_eq!(budget.usage().global.queued_work.used, 0);
+    drop(second);
+    assert_eq!(budget.usage().peer.active_streams.used, 0);
+    assert_eq!(budget.usage().global.active_streams.used, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn canceling_first_waiter_hands_turn_to_next_waiter() {
+    let (budget, isolation) = isolated(2, 2, 1, 1);
+    let holder = isolation
+        .try_reserve(WorkClass::Rpc)
+        .expect("hold RPC slot");
+
+    let first_budget = isolation.clone();
+    let first = tokio::spawn(async move {
+        first_budget
+            .reserve_until(WorkClass::Rpc, Instant::now() + Duration::from_secs(60))
+            .await
+    });
+    wait_for_class_queue(&isolation, WorkClass::Rpc, 1).await;
+
+    let second_budget = isolation.clone();
+    let second = tokio::spawn(async move {
+        second_budget
+            .reserve_until(WorkClass::Rpc, Instant::now() + Duration::from_secs(60))
+            .await
+    });
+    wait_for_class_queue(&isolation, WorkClass::Rpc, 2).await;
+    assert_eq!(budget.usage().peer.queued_work.used, 2);
+    assert_eq!(budget.usage().global.queued_work.used, 2);
+
+    first.abort();
+    assert!(
+        first
+            .await
+            .expect_err("first waiter was canceled")
+            .is_cancelled()
+    );
+    assert_eq!(isolation.usage().rpc.cancellation_count, 1);
+    assert_eq!(isolation.usage().rpc.queued, 1);
+    assert_eq!(budget.usage().peer.queued_work.used, 1);
+    assert_eq!(budget.usage().global.queued_work.used, 1);
+
+    drop(holder);
+    let second = second
+        .await
+        .expect("second waiter joins")
+        .expect("second waiter receives the released slot");
+    assert_eq!(second.class(), WorkClass::Rpc);
+    assert_eq!(isolation.usage().rpc.queued, 0);
+    assert_eq!(budget.usage().peer.queued_work.used, 0);
+    assert_eq!(budget.usage().global.queued_work.used, 0);
+    drop(second);
+    assert_eq!(budget.usage().peer.active_streams.used, 0);
+    assert_eq!(budget.usage().global.active_streams.used, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_waiter_deadline_hands_turn_to_next_waiter() {
+    let (budget, isolation) = isolated(2, 2, 1, 1);
+    let holder = isolation
+        .try_reserve(WorkClass::Rpc)
+        .expect("hold RPC slot");
+
+    let first_budget = isolation.clone();
+    let first_deadline = Instant::now() + Duration::from_millis(10);
+    let first = tokio::spawn(async move {
+        first_budget
+            .reserve_until(WorkClass::Rpc, first_deadline)
+            .await
+    });
+    wait_for_class_queue(&isolation, WorkClass::Rpc, 1).await;
+
+    let second_budget = isolation.clone();
+    let second = tokio::spawn(async move {
+        second_budget
+            .reserve_until(WorkClass::Rpc, Instant::now() + Duration::from_secs(1))
+            .await
+    });
+    wait_for_class_queue(&isolation, WorkClass::Rpc, 2).await;
+    assert_eq!(budget.usage().peer.queued_work.used, 2);
+    assert_eq!(budget.usage().global.queued_work.used, 2);
+
+    tokio::time::advance(Duration::from_millis(10)).await;
+    assert!(matches!(
+        first.await.expect("deadline waiter joins"),
+        Err(IsolationError::ClassDeadline {
+            class: WorkClass::Rpc
+        })
+    ));
+    assert_eq!(isolation.usage().rpc.deadline_count, 1);
+    assert_eq!(isolation.usage().rpc.queued, 1);
+    assert_eq!(budget.usage().peer.queued_work.used, 1);
+    assert_eq!(budget.usage().global.queued_work.used, 1);
+
+    drop(holder);
+    let second = second
+        .await
+        .expect("second waiter joins")
+        .expect("second waiter receives the released slot");
+    assert_eq!(second.class(), WorkClass::Rpc);
+    assert_eq!(isolation.usage().rpc.queued, 0);
+    assert_eq!(budget.usage().peer.queued_work.used, 0);
+    assert_eq!(budget.usage().global.queued_work.used, 0);
+    drop(second);
+    assert_eq!(budget.usage().peer.active_streams.used, 0);
+    assert_eq!(budget.usage().global.active_streams.used, 0);
 }
 
 #[tokio::test]
@@ -307,6 +486,16 @@ async fn wait_for_queued_work(budget: &AdmissionBudget) {
         tokio::task::yield_now().await;
     }
     panic!("waiter did not reserve shared queued work");
+}
+
+async fn wait_for_class_queue(isolation: &IsolationBudget, class: WorkClass, expected: usize) {
+    for _ in 0..100 {
+        if isolation.usage().for_class(class).queued == expected {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("class waiter did not reach the expected queue depth");
 }
 
 impl super::IsolationUsage {
