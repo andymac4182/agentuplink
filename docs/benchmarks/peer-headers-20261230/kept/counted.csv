@@ -1,0 +1,7 @@
+case,previous_allocations,previous_bytes,candidate_allocations,candidate_bytes
+post,14,1238,14,798
+get,6,870,4,214
+status,1,192,1,48
+response,9,600,9,488
+eight,17,1910,17,1254
+large,38,3702,38,2390

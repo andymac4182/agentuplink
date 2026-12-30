@@ -11,6 +11,11 @@ relay processes. Every measured second delivered at least 39,737
 verified HTTP responses for five minutes. See the [single-relay results](#how-the-worker-count-and-request-order-affected-the-result)
 before applying this to one process.
 
+The [follow-up checks](benchmarks/relay-20261230/verification.md)
+cover the updated relay, command buffer costs, connection lifetime and
+the local Redis tests. The host results below apply to the exact
+executables in the [trial manifest](benchmarks/relay-20261230/manifest.json).
+
 ## Settings for 20,000 exits
 
 ```toml

@@ -1,5 +1,16 @@
 # HTTP/3 peer connection cost
 
+In the [two Linux trials of the revised header decoder](benchmarks/peer-headers-20261230/README.md#restoring-ordinary-request-growth),
+20,000 live connections delivered at least **11,825 verified 1 KiB
+echoes per second** across twelve 60-second windows. Each trial ran
+all six orders of three builds. At 12,000 offers/s the revised build
+used 111.70–116.77 µs of CPU per reply and about 120 KiB idle or
+134 KiB active RSS per pair, including both ends. Median p99 latency
+was 2.707 ms on one runner and 3.067 ms on the other. The uncapped
+comparison explains why the decoder keeps ordinary request vector
+growth. For the authenticated exit workload, see
+[relay capacity](relay-capacity.md#five-minutes-at-40000-offers-per-second).
+
 Use the ignored `connection_cost` test to measure an authenticated client and
 server together on one host. Both share a two-worker Tokio runtime. Each side
 uses one UDP endpoint. A different synthetic DNS name per link prevents pool
