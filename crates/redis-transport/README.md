@@ -165,19 +165,19 @@ Wire references: the [SCRIPT DEBUG command documentation](https://redis.io/docs/
 
 Official wire references: [CLIENT TRACKING](https://redis.io/docs/latest/commands/client-tracking/), [CLIENT CACHING](https://redis.io/docs/latest/commands/client-caching/), [CLIENT ID](https://redis.io/docs/latest/commands/client-id/), [CLIENT NO-EVICT](https://redis.io/docs/latest/commands/client-no-evict/), [CLIENT NO-TOUCH](https://redis.io/docs/latest/commands/client-no-touch/), and [client-side caching](https://redis.io/docs/latest/develop/reference/client-side-caching/).
 
-The prior maintained supervised trial on Redis 8.10.3 passed 29 cases,
-including mixed-family Pub/Sub, MONITOR, terminal commands, reply modes,
-replication, tracking and Cluster connection modes. The later owned Redis
-8.10.3 run passed 35 cases, adding bounded NO-EVICT/NO-TOUCH and all tracking
-modes. The Lua debugger has synthetic and supervised trial cases.
-See the [formal inventory](../../formal/workspace/redis-transport/README.md).
+The [supervised macOS trial](../../docs/testing.md#maintained-transport-trial-result)
+at `575574744` passed 36 live selections on Redis 8.10.3. A separate run
+passed all 35 cases in the `real` test binary, including the routing
+inventory and terminal shutdown. These selections overlap. The server
+advertised 301 top-level commands and 148 subcommands. The classifier
+checked all 449 routes individually and in pipelines. This count describes
+routing coverage, not 449 executed administrative operations.
 
-The [pinned redis-rs corpus](../../tests/redis-transport-contract/upstream/README.md)
-maps broader command families and exclusions by source assertion. Both
-pinned corpora passed 222 full checks, nine fixture checks, 255 Transport
-crate checks and 78 baseline probes each on Linux aarch64 with Redis 8.10.3
-and its modules. This run covered the replication acknowledgement change.
-See the [RESP2 tracker](../../docs/tasks.md#shared-mesh-and-performance).
+Each [Linux source audit](../../tests/redis-transport-contract/upstream/README.md#maintained-transport-evidence)
+passed all 511 mapped Transport rows. Separate [Lean and Kani checks](../../formal/workspace/redis-transport/README.md)
+covered 59 named theorems and 40 production-linked harnesses with 145
+reached covers. The contracts test the specified bounds and transitions.
+They do not prove server behavior across versions or deployments.
 
 The crate has a Rust 1.95 minimum. Repository qualification uses locked
 dependencies on Rust 1.100.1. Live Redis cases use an opt-in disposable

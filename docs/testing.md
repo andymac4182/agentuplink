@@ -341,8 +341,9 @@ They do not select a catalog client or verify relay recovery.
 runs also require independent review and explicit clearance.** The
 [fixture](#disposable-redis-startup), driver through `72d9d269` and client
 tests through `7279fcc9` are joined at `14840ac1` with main `4eaec5c4`.
-Previous results apply to the revisions named below. Both clients still
-need verification together, including the two source audits.
+The [Transport-only results](#maintained-transport-trial-result) below
+cover both pinned source audits. The older two-client steps require a
+checkout containing the corresponding Twin targets.
 
 Start at the repository root in a fresh worktree with cached dependencies,
 GNU `timeout`, Python 3.10+ and no existing `target`. Use the same shell
@@ -403,7 +404,7 @@ The runner derives a whitespace-free line suffix from each listing,
 requires it to match only that example and checks the full reported
 name. Expect two separate one-pass summaries. Stop on any mismatch.
 The [offline stage](#offline-fixture-checks) includes this check.
-The [live stage](#live-plan-after-independent-review) stays on hold.
+The [live stage](#live-plan-after-independent-review) has its own prerequisites.
 
 At `50416592741babcfc255dc2bedd92cac30336a5e` on macOS arm64 with
 Python 3.14.5, all 32 in-process tests passed, including 16 for runner
@@ -560,11 +561,10 @@ report all released the port and private directory. The shell wrapper
 detected a synthetic leftover on both successful and failing commands.
 No fixture directories remained after the trials.
 
-All Redis, module and live fault cases remain on hold for follow-up
-review. In particular, verify real supervisor cleanup and the TLS
-reconnect and replication paths. Forced exit during active TLS or
-replication remains untested. Neither full pin audit, upstream execution,
-workspace build nor hosted CI ran.
+This historical run left live Redis, modules, supervisor cleanup, TLS
+reconnect and replication for follow-up review. It did not exercise forced
+exit during TLS or replication, either full pin audit, upstream execution,
+the workspace build or hosted CI.
 
 #### Offline result on `7f9fa4d8`
 
@@ -608,8 +608,7 @@ keep the supervisor's existing reaping path.
 
 #### Live plan after independent review
 
-**Do not run this section during the hold.** Use the same private target
-and settings above. Require a trusted TLS-capable Redis 8.10.3 on PATH.
+After fixture review, use the same private target and settings above. Require a trusted TLS-capable Redis 8.10.3 on PATH.
 Leave all Redis address settings unset. Start with the short checks below.
 The worker ACL and ROLE cases apply only to Transport. A failing check,
 timeout or leftover directory stops the trial.
@@ -625,8 +624,8 @@ fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live
 ```
 
 Use the maintained Transport-only selection for a current root workspace
-trial after clearance. It runs the 12 Transport contracts, eight Transport
-`real` tests including RESP2 Pub/Sub and MONITOR, and two TLS tests.
+trial after clearance. It runs 13 Transport contracts, 20 Transport
+`real` tests, two TLS tests and one Cluster connection-mode test.
 
 ```sh
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live-transport
@@ -635,7 +634,7 @@ fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" live-transport
 The historical two-client command above applies to a workspace with the
 Twin test target.
 
-This short stage selects 35 ignored cases. It covers 12 Transport and
+The historical two-client stage selects 35 ignored cases. It covers 12 Transport and
 10 Twin contracts, six Transport `real` tests, two `upstream_tls` tests
 and all five live Twin crate tests. The non-ignored Twin suite runs in
 the offline stage. Stop here for a short trial. The separate
@@ -665,6 +664,24 @@ done
 ```
 
 #### Maintained Transport trial result
+
+At `575574744`, Rust 1.100.1 on macOS arm64 passed the 351 selected
+offline checks, 78 probes, 37 Python controls and all 36 live selections
+with Redis 8.10.3. The live cases exercise Pub/Sub, MONITOR, tracking,
+exclusive reply control, replication, Lua debugging, TLS and Cluster
+connection modes. The fixture residue check passed. Separately, the
+35-case `real` binary passed with ignored tests included. The ordinary
+locked crate test run passed 335 tests with 46 ignored. These counts
+overlap. Workspace formatting and strict all-target crate Clippy passed.
+
+On Linux aarch64, both [Transport-only source audits](../tests/redis-transport-contract/upstream/README.md#maintained-transport-evidence)
+ran with the matching source and lockfiles. Each covered every mapped
+Transport adaptation, including the mandatory local debugger checks in
+the test roster. No upstream test binaries or Twin live suite ran.
+The Linux tests used a private temporary filesystem for Redis processes
+and a separate persistent Cargo build directory. On a macOS bind mount,
+the isolated one-node Cluster fixture had previously timed out before
+Redis published its new slot ownership.
 
 On macOS arm64 at `3ea5680f`, independent source review cleared the
 short POSIX `live-transport` selection with the private target and
