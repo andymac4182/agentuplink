@@ -6,6 +6,8 @@
 //! the verified peer certificate chain with each pending request and must
 //! admit that request before it can access the body.
 
+mod queued;
+
 use std::{
     fmt,
     sync::Arc,
@@ -16,6 +18,8 @@ use std::{
 pub use crate::identity::{PeerIdentity, PeerIdentityError};
 use bytes::Bytes;
 use http::{Request, Response};
+use mesh_http::BodyBudget;
+use queued::SendQueue;
 use rustls::pki_types::{CertificateDer, ServerName};
 use thiserror::Error;
 use tokio::{
@@ -147,6 +151,15 @@ pub enum Error {
         /// Supplied byte count.
         observed: usize,
         /// Configured maximum byte count.
+        maximum: usize,
+    },
+    /// The caller's aggregate body budget refused this DATA chunk.
+    /// No part of this chunk was enqueued and the stream is still open.
+    #[error("HTTP/2 in-flight body would have {observed} bytes, maximum is {maximum}")]
+    BodyTooLarge {
+        /// Resulting number of charged bytes.
+        observed: usize,
+        /// Budget limit in bytes.
         maximum: usize,
     },
     /// A connection limit is zero or exceeds the protocol range.
@@ -482,6 +495,7 @@ impl ClientStream {
 /// `RST_STREAM`, which terminates both HTTP/2 directions.
 pub struct ClientSend {
     stream: Option<h2::SendStream<Bytes>>,
+    queue: SendQueue,
     limits: Limits,
     ended: bool,
 }
@@ -504,6 +518,7 @@ impl ClientSend {
         Self {
             stream: Some(stream),
             limits,
+            queue: SendQueue::default(),
             ended: false,
         }
     }
@@ -516,6 +531,28 @@ impl ClientSend {
 
     /// Send one bounded request body chunk under a caller-supplied deadline.
     pub async fn send_chunk_until(&mut self, chunk: Bytes, deadline: Instant) -> Result<(), Error> {
+        self.send_inner(chunk, deadline, None).await
+    }
+
+    /// Charge queued DATA through the final transport buffer, including
+    /// splits retained after this call returns. Wait for this sender's own
+    /// queue under the caller's deadline. Refusal by the shared byte budget
+    /// leaves the stream open and does not queue the rejected chunk.
+    pub async fn send_budgeted_chunk_until(
+        &mut self,
+        chunk: Bytes,
+        deadline: Instant,
+        budget: &Arc<BodyBudget>,
+    ) -> Result<(), Error> {
+        self.send_inner(chunk, deadline, Some(budget)).await
+    }
+
+    async fn send_inner(
+        &mut self,
+        chunk: Bytes,
+        deadline: Instant,
+        budget: Option<&Arc<BodyBudget>>,
+    ) -> Result<(), Error> {
         if self.ended {
             return Err(Error::StreamEnded);
         }
@@ -531,8 +568,16 @@ impl ClientSend {
             armed: true,
         };
         let stream = write.send.stream.as_mut().ok_or(Error::StreamEnded)?;
-        let result = send_h2_chunk(stream, chunk, deadline).await;
-        write.armed = result.is_err();
+        let result = send_h2_chunk(
+            stream,
+            chunk,
+            deadline,
+            budget,
+            &mut write.send.queue,
+            write.send.limits.max_chunk_bytes,
+        )
+        .await;
+        write.armed = !matches!(result, Ok(()) | Err(Error::BodyTooLarge { .. }));
         result
     }
 
@@ -736,6 +781,7 @@ impl Http2ServerStream {
 /// The server response sender for one admitted stream.
 pub struct ServerSend {
     state: ServerSendState,
+    queue: SendQueue,
     limits: Limits,
     ended: bool,
 }
@@ -764,6 +810,7 @@ impl ServerSend {
         Self {
             state: ServerSendState::Head(reply),
             limits,
+            queue: SendQueue::default(),
             ended: false,
         }
     }
@@ -817,6 +864,28 @@ impl ServerSend {
 
     /// Send one bounded response body chunk under a caller-supplied deadline.
     pub async fn send_chunk_until(&mut self, chunk: Bytes, deadline: Instant) -> Result<(), Error> {
+        self.send_inner(chunk, deadline, None).await
+    }
+
+    /// Charge queued DATA through the final transport buffer, including
+    /// splits retained after this call returns. Wait for this sender's own
+    /// queue under the caller's deadline. Refusal by the shared byte budget
+    /// leaves the stream open and does not queue the rejected chunk.
+    pub async fn send_budgeted_chunk_until(
+        &mut self,
+        chunk: Bytes,
+        deadline: Instant,
+        budget: &Arc<BodyBudget>,
+    ) -> Result<(), Error> {
+        self.send_inner(chunk, deadline, Some(budget)).await
+    }
+
+    async fn send_inner(
+        &mut self,
+        chunk: Bytes,
+        deadline: Instant,
+        budget: Option<&Arc<BodyBudget>>,
+    ) -> Result<(), Error> {
         if self.ended {
             return Err(Error::StreamEnded);
         }
@@ -837,8 +906,16 @@ impl ServerSend {
         let ServerSendState::Body(stream) = &mut write.send.state else {
             unreachable!("response body state remains while sending DATA")
         };
-        let result = send_h2_chunk(stream, chunk, deadline).await;
-        write.armed = result.is_err();
+        let result = send_h2_chunk(
+            stream,
+            chunk,
+            deadline,
+            budget,
+            &mut write.send.queue,
+            write.send.limits.max_chunk_bytes,
+        )
+        .await;
+        write.armed = !matches!(result, Ok(()) | Err(Error::BodyTooLarge { .. }));
         result
     }
 
@@ -984,7 +1061,15 @@ async fn send_h2_chunk(
     stream: &mut h2::SendStream<Bytes>,
     mut chunk: Bytes,
     deadline: Instant,
+    budget: Option<&Arc<BodyBudget>>,
+    queue: &mut SendQueue,
+    max_chunk_bytes: usize,
 ) -> Result<(), Error> {
+    if let Some(budget) = budget {
+        chunk = queue
+            .charge(chunk, deadline, budget, max_chunk_bytes)
+            .await?;
+    }
     while !chunk.is_empty() {
         let length = chunk.len();
         stream.reserve_capacity(length);

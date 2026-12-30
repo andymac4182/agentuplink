@@ -12,7 +12,12 @@ python3 -I -B formal/workspace/verify.py --inventory --require-all
 
 Use Python 3.11 or later and the [pinned installer](../redis/catalog/README.md#combined-verification-after-a-solver-slot-is-reserved)
 for the solver directory. Pass `--crate NAME` to rerun an individual
-workspace suite. The [catalog suite](../redis/catalog/README.md) has its own
+workspace suite. On a contended host, `--timeout-multiplier 6` gives
+Lean and Kani six times their normal wall-clock allowance. It scales
+the existing per-suite limits without changing the theorem list, Kani
+checks, unwind bounds or cover requirements. The default is 1.
+
+The [catalog suite](../redis/catalog/README.md) has its own
 runner and source audit. The standard workspace run checks the workspace
 suites. CI also runs the catalog Rust and Lean comparison with negative
 controls, and the positive catalog Kani harnesses. Both steps use the same

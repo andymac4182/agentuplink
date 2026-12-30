@@ -31,12 +31,33 @@ trait ResetSend {
 // A cancelled future can leave part of a DATA frame buffered even if the
 // stream stays alive. Reset that direction before releasing its reservation.
 // A FIN midway through a frame would close the entire HTTP/3 connection.
-struct UnfinishedWrite<'a, T: ResetSend>(Option<&'a mut T>);
+struct UnfinishedWrite<'a, T: ResetSend, R: FnOnce()> {
+    stream: &'a mut T,
+    on_reset: Option<R>,
+}
 
-impl<T: ResetSend> Drop for UnfinishedWrite<'_, T> {
+impl<T: ResetSend, R: FnOnce()> UnfinishedWrite<'_, T, R> {
+    fn charge(&mut self, budget: &Arc<BodyBudget>, chunk: Bytes) -> Result<Bytes, Error> {
+        budget.reserve_bytes(chunk).map_err(|error| {
+            // A full body window is recoverable. Oversized chunks reset the
+            // stream, as do timeouts and futures abandoned during DATA.
+            if matches!(error, LimitExceeded::Body { .. }) {
+                self.on_reset = None;
+            }
+            Error::Limit(error)
+        })
+    }
+
+    fn complete(mut self) {
+        self.on_reset = None;
+    }
+}
+
+impl<T: ResetSend, R: FnOnce()> Drop for UnfinishedWrite<'_, T, R> {
     fn drop(&mut self) {
-        if let Some(stream) = self.0.take() {
-            stream.reset_send();
+        if let Some(on_reset) = self.on_reset.take() {
+            self.stream.reset_send();
+            on_reset();
         }
     }
 }
@@ -64,21 +85,30 @@ macro_rules! body_io {
                 deadline: Instant,
                 chunk: Bytes,
             ) -> Result<(), Error> {
-                let chunk = budget
-                    .reserve_bytes(chunk)
-                    .inspect_err(|error| {
-                        if matches!(error, LimitExceeded::Chunk { .. }) {
-                            stream.reset_send();
-                        }
-                    })
-                    .map_err(Error::Limit)?;
-                let mut write = UnfinishedWrite(Some(stream));
-                let stream = write.0.as_mut().expect("write just armed");
-                let result = timeout_at(deadline, stream.send_data(chunk))
+                send_chunk_until_with_reset(stream, budget, deadline, chunk, || {}).await
+            }
+
+            /// As [`send_chunk_until`], notifying the owner if this operation
+            /// resets the send half. The callback runs synchronously, including
+            /// when a pending future is dropped. A caller that normally resets
+            /// unfinished streams on drop can mark this direction as closed.
+            pub async fn send_chunk_until_with_reset<S: h3::quic::SendStream<Bytes>>(
+                stream: &mut RequestStream<S, Bytes>,
+                budget: &Arc<BodyBudget>,
+                deadline: Instant,
+                chunk: Bytes,
+                on_reset: impl FnOnce(),
+            ) -> Result<(), Error> {
+                let mut write = UnfinishedWrite {
+                    stream,
+                    on_reset: Some(on_reset),
+                };
+                let chunk = write.charge(budget, chunk)?;
+                let result = timeout_at(deadline, write.stream.send_data(chunk))
                     .await
                     .map_err(|_| Error::Timeout)?;
-                // Disarm on both success and an ordinary H3 error.
-                write.0 = None;
+                // An ordinary H3 error keeps the caller's reset policy.
+                write.complete();
                 result.map_err(Error::$variant)
             }
 
@@ -142,3 +172,62 @@ macro_rules! body_io {
 
 body_io!(client, Client);
 body_io!(server, Server);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Default)]
+    struct Stream(usize);
+
+    impl ResetSend for Stream {
+        fn reset_send(&mut self) {
+            self.0 += 1;
+        }
+    }
+
+    #[test]
+    fn only_a_reset_transfers_cleanup_from_the_stream_owner() {
+        let budget = BodyBudget::new(Arc::new(AtomicUsize::new(0)), 1, 1, 1);
+        let mut stream = Stream::default();
+        let mut resets = 0;
+        let mut first = guard(&mut stream, &mut resets);
+        let held = first.charge(&budget, Bytes::from_static(b"a")).unwrap();
+        first.complete();
+        let mut full = guard(&mut stream, &mut resets);
+        assert!(matches!(
+            full.charge(&budget, Bytes::from_static(b"b")),
+            Err(Error::Limit(LimitExceeded::Body { .. }))
+        ));
+        drop(full);
+        drop(held);
+        assert_eq!((stream.0, resets), (0, 0));
+
+        let mut large = guard(&mut stream, &mut resets);
+        assert!(matches!(
+            large.charge(&budget, Bytes::from_static(b"ab")),
+            Err(Error::Limit(LimitExceeded::Chunk { .. }))
+        ));
+        drop(large);
+        assert_eq!((stream.0, resets), (1, 1));
+
+        let mut pending = guard(&mut stream, &mut resets);
+        let bytes = pending.charge(&budget, Bytes::from_static(b"c")).unwrap();
+        drop(pending);
+        assert_eq!((stream.0, resets), (2, 2));
+        assert_eq!(budget.stream_bytes(), 1);
+        drop(bytes);
+        assert_eq!(budget.stream_bytes(), 0);
+    }
+
+    fn guard<'a>(
+        stream: &'a mut Stream,
+        resets: &'a mut usize,
+    ) -> UnfinishedWrite<'a, Stream, impl FnOnce() + 'a> {
+        UnfinishedWrite {
+            stream,
+            on_reset: Some(move || *resets += 1),
+        }
+    }
+}

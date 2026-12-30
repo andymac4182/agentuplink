@@ -20,33 +20,7 @@ if [ -z "${C11_BUILD_ID:-}" ]; then
   export C11_BUILD_ID="local-$(date -u +%Y%m%dT%H%M%SZ)"
 fi
 
-# Keep source cargo-run lines for m7-gates-parallel.sh and resolve the exact compiler artifact once.
-m7_harness_bin=
-
-m7_run_harness() {
-  if [ -z "$m7_harness_bin" ]; then
-    m7_harness_bin=$(python3 -I -B "$(dirname -- "$0")/build-test-harness.py") || {
-      echo "m7-harness-verify: failed to build or identify tunnel-test-harness" >&2
-      return 1
-    }
-  fi
-  "$m7_harness_bin" "$@"
-}
-
-gate() {
-  label=$1
-  shift
-  echo "m7-harness-verify: ${label}" >&2
-  # Dispatch only harness runs; cargo test/helper gates remain unchanged.
-  if [ "$#" -ge 7 ] &&
-     [ "$1" = cargo ] && [ "$2" = run ] && [ "$3" = --locked ] &&
-     [ "$4" = -p ] && [ "$5" = tunnel-test-harness ] && [ "$6" = -- ]; then
-    shift 6
-    m7_run_harness "$@"
-  else
-    "$@"
-  fi
-}
+. "$(dirname -- "$0")/harness-gates.sh"
 
 gate "build locked workspace binaries" \
   cargo build --locked --workspace --bins

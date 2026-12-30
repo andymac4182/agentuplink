@@ -116,6 +116,20 @@ issues. For current status use the closure receipts below and the
 
 ## Verified closures
 
+- [#362](https://github.com/andymac4182/agentuplink/issues/362#issuecomment-8207150395)
+  passed 125 relay and 51 standalone shared HTTP/3 checks on independently
+  built peers. [Published pins, reports and baseline overlays](mesh-qualification.md#published-mixed-version-matrix).
+
+- [#357](https://github.com/andymac4182/agentuplink/issues/357#issuecomment-8205701714)
+  passed ten abrupt lease-holder terminations with real Redis. The
+  [recovery measurements](mesh-measurements.md#abrupt-peer-loss) include
+  1,117 successful calls to the healthy peer.
+
+- [#354](https://github.com/andymac4182/agentuplink/issues/354#issuecomment-8205701256)
+  measured first-byte and midstream stalls over 384 reads. The [paired
+  records](mesh-measurements.md#hedge-latency-and-waste) include the extra
+  1,024 bytes per hedged midstream read.
+
 - [#370](https://github.com/andymac4182/agentuplink/issues/370#issuecomment-8204676503)
   passed 20 runs with 100 cold readers, a verified peer hit, disk recovery
   during Redis loss and successful reconnect for both original owners.
@@ -322,8 +336,9 @@ issues. For current status use the closure receipts below and the
   variant each verified 64 operations with 66 attempts, two retries and
   4,096 useful bytes in the in-memory fixture. The report keeps wire
   bytes unavailable and records sample adequacy and repeat ranges.
-  Real peer, cache and coordination workloads and saturation curves
-  remain separate acceptance work.
+  The [cache and coordination windows](mesh-measurements.md#cache-reads-and-coordinated-fills)
+  add 222,202 verified Redis-backed operations. Peer saturation and wider
+  acceptance remain open.
 
 - [#380](https://github.com/andymac4182/agentuplink/issues/380) has a
   deterministic generator and verifier. Five synthetic clean-checkout

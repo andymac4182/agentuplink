@@ -4,6 +4,8 @@ use mesh_http::{BodyBudget, BodyDirection};
 use std::sync::{Arc, atomic::AtomicUsize};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::admission::{AdmissionReservation, AdmissionResource};
+
 /// The default maximum body bytes counted for one request direction.
 pub const DEFAULT_PEER_STREAM_BODY_BYTES: usize = 256 * 1024;
 
@@ -182,6 +184,7 @@ where
 pub struct StreamLease {
     direction: Option<BodyDirection>,
     permits: Arc<Semaphore>,
+    admission: Option<Arc<AdmissionReservation>>,
 }
 
 impl StreamLease {
@@ -196,8 +199,64 @@ impl StreamLease {
         max_connection: usize,
         max_chunk: usize,
     ) -> (Self, Self) {
+        Self::pair_with_budget(
+            permit,
+            connection,
+            max_stream,
+            max_connection,
+            max_chunk,
+            None,
+        )
+    }
+
+    /// Take ownership of a local stream permit and a peer-wide stream
+    /// reservation, and create both body directions with shared peer/global
+    /// byte limits.
+    ///
+    /// The peer-wide stream reservation is released when both stream
+    /// directions are dropped. Retained body chunks keep only their byte
+    /// charges and do not keep the active-stream permit.
+    ///
+    /// # Panics
+    /// Both permits must represent exactly one active stream.
+    pub fn pair_with_admission(
+        permit: OwnedSemaphorePermit,
+        connection: Arc<AtomicUsize>,
+        max_stream: usize,
+        max_connection: usize,
+        max_chunk: usize,
+        admission: AdmissionReservation,
+    ) -> (Self, Self) {
+        assert_eq!(admission.resource(), AdmissionResource::ActiveStreams);
+        assert_eq!(admission.amount(), 1);
+        Self::pair_with_budget(
+            permit,
+            connection,
+            max_stream,
+            max_connection,
+            max_chunk,
+            Some(Arc::new(admission)),
+        )
+    }
+
+    fn pair_with_budget(
+        permit: OwnedSemaphorePermit,
+        connection: Arc<AtomicUsize>,
+        max_stream: usize,
+        max_connection: usize,
+        max_chunk: usize,
+        admission: Option<Arc<AdmissionReservation>>,
+    ) -> (Self, Self) {
         assert_eq!(permit.num_permits(), 1);
-        let (send, recv) = BodyDirection::pair(connection, max_stream, max_connection, max_chunk);
+        let (send, recv) = BodyDirection::pair_with_shared_bytes(
+            connection,
+            max_stream,
+            max_connection,
+            max_chunk,
+            admission
+                .as_deref()
+                .map(AdmissionReservation::shared_byte_budget),
+        );
         let permits = permit.semaphore().clone();
         let other = permits.clone();
         // Prepare both owners first. Only infallible moves follow the transfer.
@@ -206,10 +265,12 @@ impl StreamLease {
             Self {
                 direction: Some(send),
                 permits,
+                admission: admission.clone(),
             },
             Self {
                 direction: Some(recv),
                 permits: other,
+                admission,
             },
         )
     }
@@ -217,6 +278,7 @@ impl StreamLease {
     /// Finish this stream direction and return its slot once both directions
     /// have ended. Retained body charges remain independent of the slot.
     pub(crate) fn finish(&mut self) {
+        self.admission.take();
         if self.direction.take().is_some_and(BodyDirection::finish) {
             self.permits.add_permits(1);
         }
@@ -388,6 +450,50 @@ mod lease_tests {
             drop(held);
             assert_eq!(bytes.load(Ordering::Acquire), 0);
         }
+    }
+
+    #[test]
+    fn peer_stream_capacity_returns_before_retained_peer_bytes() {
+        use crate::admission::{AdmissionBudgetDirectory, AdmissionLimits, AdmissionResource};
+
+        let directory = AdmissionBudgetDirectory::new(
+            AdmissionLimits::new(1, 1, 2, 8),
+            AdmissionLimits::new(2, 2, 4, 16),
+            2,
+        )
+        .unwrap();
+        let budget = directory.budget_for("peer-a".to_owned()).unwrap();
+        let places = Arc::new(Semaphore::new(1));
+        let stream = budget
+            .try_reserve(AdmissionResource::ActiveStreams, 1)
+            .unwrap();
+        let (mut send, mut recv) = StreamLease::pair_with_admission(
+            places.clone().try_acquire_owned().unwrap(),
+            Arc::default(),
+            8,
+            8,
+            8,
+            stream,
+        );
+        let chunk = recv.receive(bytes::Bytes::from_static(b"held")).unwrap();
+        let retained = chunk.clone();
+        drop(chunk);
+        send.finish();
+        assert_eq!(budget.usage().peer.active_streams.used, 1);
+        recv.finish();
+        assert_eq!(places.available_permits(), 1);
+        assert_eq!(budget.usage().peer.active_streams.used, 0);
+        assert_eq!(budget.usage().global.active_streams.used, 0);
+        assert_eq!(budget.usage().peer.charged_bytes.used, 4);
+        assert_eq!(budget.usage().global.charged_bytes.used, 4);
+        let next_stream = budget
+            .try_reserve(AdmissionResource::ActiveStreams, 1)
+            .unwrap();
+        drop(next_stream);
+
+        drop(retained);
+        assert_eq!(budget.usage().peer.charged_bytes.used, 0);
+        assert_eq!(budget.usage().global.charged_bytes.used, 0);
     }
 
     #[test]

@@ -52,7 +52,7 @@ accepts binary arguments, and ordinary commands that produce one RESP2 reply
 can use the shared lane. The classifier moves transaction and blocking
 operations to a lease and refuses connection modes; the separately verified
 exclusive API explicitly exposes ASKING, READONLY, READWRITE, CLIENT NO-EVICT,
-CLIENT NO-TOUCH, and caller-owned SCRIPT DEBUG sessions.
+CLIENT NO-TOUCH, the Valkey CLIENT modes below, and caller-owned SCRIPT DEBUG sessions.
 
 | Surface | Supported path | Boundary |
 |---|---|---|
@@ -100,7 +100,21 @@ available in Redis 7.2 and later. Both accept only `ON` or `OFF`, return RESP2
 `+OK` on success, and return a simple error reply for invalid arguments or
 unsupported server versions. Their typed methods keep a complete Redis error
 answered and leave the same socket available. They do not reconnect or retry
-an uncertain command. Generic `SCRIPT DEBUG` remains refused because it starts
+an uncertain command.
+
+Valkey connections can use `Exclusive::client_capa_redirect` to advertise
+[redirect support](https://valkey.io/commands/client-capa/). A later
+`REDIRECT` reaches the caller as an answered error. The client never
+automatically follows it or retries the operation. Drop the exclusive
+connection to discard its advertised capabilities.
+`Exclusive::client_import_source` toggles the
+[import-source flag](https://github.com/valkey-io/valkey/blob/9.2.2/src/networking.c#L5928-L5944).
+Enabling requires the server to be in import mode. Neither method changes
+server configuration. An exact `+OK` confirms the change and an unexpected
+acknowledgement retires the line. Sending either operation through generic
+requests, pipelines, shared connections or leases remains refused.
+
+Generic `SCRIPT DEBUG` remains refused because it starts
 Redis's Lua debugger protocol. On a verified `Exclusive`, callers can
 explicitly use `script_debug(ScriptDebugMode::{Yes, Sync, No}, deadline)`.
 Only exact `+OK` changes the recorded mode. While YES or SYNC is active,

@@ -1,4 +1,4 @@
-//! M3-03 over the real cluster: the official rmcp 3.11.0 client, as a cloud
+//! M3-03 over the real cluster: the official rmcp 3.17.1 client, as a cloud
 //! consumer with a bearer token, drives both pinned MCP profiles against
 //! both device export kinds through non-owner ingress (relay-c), the peer
 //! HTTP/3 hop, the owner actor (relay-a), the rotating device data
@@ -21,6 +21,10 @@
 //! * `notifications`: ordered progress during a call, and `notifications/
 //!   message` on the request stream (2026) or the standalone GET stream
 //!   (2025);
+//! * `server-requests`: 2025 issues two concurrent first sampling requests
+//!   from separate sessions and reuses their server JSON-RPC ID; each reply
+//!   is checked against its originating synthetic label. 2026 verifies the
+//!   profile rejects the request before it reaches the client;
 //! * `cancellation`: a running call cancelled by the client; the server
 //!   observes the cancellation, no result is delivered, the stdio child's
 //!   process group (with a synthetic descendant) is killed;
@@ -86,9 +90,10 @@ pub const PROFILE_2025: &str = "mcp-2025-11-25";
 pub const KIND_STDIO: &str = "stdio";
 pub const KIND_HTTP: &str = "streamable-http";
 /// The cases every combination runs, in order.
-pub const MCP_CASES: [&str; 7] = [
+pub const MCP_CASES: [&str; 8] = [
     "discovery",
     "notifications",
+    "server-requests",
     "cancellation",
     "crash",
     "rotation-discovery",
@@ -123,9 +128,8 @@ const MEMBERSHIP_RECORD_LIFETIME: Duration = Duration::from_secs(60);
 /// allows its child 1 s after `notifications/cancelled`).
 const PROCESS_EXIT_BOUND: Duration = Duration::from_secs(15);
 /// What this gate does not exercise; recorded in the evidence and docs.
-pub const NOT_COVERED: [&str; 6] = [
-    "sampling/createMessage and elicitation/create server requests (M3-13)",
-    "2026-07-28 MRTR input requests and subscriptions/listen (M3-13)",
+pub const NOT_COVERED: &[&str] = &[
+    "elicitation/create, 2026-07-28 MRTR input requests and subscriptions/listen (M3-13)",
     "resources and prompts (M3-13)",
     "Last-Event-ID resume across the cluster: by decision the stdio export offers none, and the Streamable HTTP export forwards the header to its backend; both are pinned by tunnel-mcp-fixture tests, not by this gate (M3-10)",
     "process-group kill for a Streamable HTTP backend, which the device does not own",
@@ -176,6 +180,27 @@ pub struct NotificationEvidence {
     /// Whether the handler also saw the logs in order (reported only).
     pub log_handler_order_exact: bool,
     pub log_result_exact: bool,
+    pub wire: WireCounts,
+}
+
+/// `server-requests`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServerRequestEvidence {
+    /// One attempted request for 2026; two concurrent requests for 2025.
+    pub attempts: u64,
+    pub fixture_invocations: u64,
+    /// Whether all tool results matched the profile contract and label.
+    pub tool_results_exact: bool,
+    /// Whether 2026 refused the request before emitting a JSON-RPC message.
+    pub current_profile_refused: bool,
+    pub clients: Vec<ServerRequestClientEvidence>,
+}
+
+/// Wire and callback evidence from one client session in `server-requests`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ServerRequestClientEvidence {
+    /// The IDs supplied to the handler for requests on this session.
+    pub handler_request_ids: Vec<String>,
     pub wire: WireCounts,
 }
 
@@ -272,6 +297,7 @@ pub struct McpComboEvidence {
     pub children_running_after_stop: u64,
     pub discovery: DiscoveryEvidence,
     pub notifications: NotificationEvidence,
+    pub server_requests: ServerRequestEvidence,
     pub cancellation: CancellationEvidence,
     pub crash: CrashEvidence,
     pub rotation_discovery: HeldRotationEvidence,
@@ -314,15 +340,24 @@ impl McpComboEvidence {
     /// Every case's transport counts, in case order.
     #[must_use]
     pub fn case_wires(&self) -> Vec<(&'static str, &WireCounts)> {
-        vec![
+        let mut wires = vec![
             ("discovery", &self.discovery.wire),
             ("notifications", &self.notifications.wire),
+        ];
+        wires.extend(
+            self.server_requests
+                .clients
+                .iter()
+                .map(|client| ("server-requests", &client.wire)),
+        );
+        wires.extend([
             ("cancellation", &self.cancellation.wire),
             ("crash", &self.crash.wire),
             ("rotation-discovery", &self.rotation_discovery.wire),
             ("rotation-invocation", &self.rotation_invocation.wire),
             ("streaming", &self.streaming.wire),
-        ]
+        ]);
+        wires
     }
 }
 
@@ -521,6 +556,53 @@ pub fn validate_mcp_cloud_client_evidence(evidence: &McpCloudClientEvidence) -> 
                 log_placement,
             ),
         ]);
+        let server = &combo.server_requests;
+        let server_request_profile = if current {
+            server.attempts == 1
+                && server.fixture_invocations == 1
+                && server.tool_results_exact
+                && server.current_profile_refused
+                && server.clients.len() == 1
+                && server.clients.iter().all(|client| {
+                    client.handler_request_ids.is_empty()
+                        && client.wire.server_request_ids.is_empty()
+                        && client.wire.client_response_ids.is_empty()
+                        && client.wire.server_requests_on_request_streams == 0
+                        && client.wire.server_requests_on_standalone_streams == 0
+                        && client.wire.post("tools/call:server_request") == 1
+                        && client.wire.result("tools/call:server_request") == 1
+                })
+        } else {
+            server.attempts == 2
+                && server.fixture_invocations == 2
+                && server.tool_results_exact
+                && !server.current_profile_refused
+                && server.clients.len() == 2
+                && server.clients.iter().all(|client| {
+                    client.handler_request_ids.len() == 1
+                        && client.wire.server_request_ids.len() == 1
+                        && client.wire.client_response_ids.len() == 1
+                        && client.handler_request_ids == client.wire.server_request_ids
+                        && client.wire.client_response_ids == client.wire.server_request_ids
+                        && client.wire.server_requests_on_standalone_streams == 1
+                        && client.wire.server_requests_on_request_streams == 0
+                        && client.wire.post("tools/call:server_request") == 1
+                        && client.wire.result("tools/call:server_request") == 1
+                })
+                && server.clients[0].handler_request_ids[0]
+                    == server.clients[1].handler_request_ids[0]
+        };
+        checks.push((
+            format!(
+                "{name} server requests: {} profile correlation and request-ID reuse",
+                if current {
+                    "2026 refusal"
+                } else {
+                    "2025 concurrent"
+                }
+            ),
+            server_request_profile,
+        ));
         let c = &combo.cancellation;
         checks.extend([
             (
@@ -775,6 +857,16 @@ fn call_request(tool: &'static str, value: serde_json::Value) -> Result<ClientRe
     Ok(ClientRequest::CallToolRequest(Request::new(
         CallToolRequestParams::new(tool).with_arguments(arguments(value)),
     )))
+}
+
+async fn call_server_request(client: &Client, label: &str) -> Result<String> {
+    let params = CallToolRequestParams::new("server_request")
+        .with_arguments(arguments(serde_json::json!({"label": label})));
+    let response = timeout(WAIT, client.call_tool(params))
+        .await
+        .map_err(|_| HarnessError::Timeout("server_request timed out".into()))?
+        .map_err(|error| HarnessError::Process(format!("server_request: {error}")))?;
+    Ok(text_of(&response).unwrap_or_default())
 }
 
 /// M0-09: the request side of a tool call.  The argument object's compact
@@ -1496,7 +1588,15 @@ impl Gate<'_> {
                 .map(|tool| tool.name.to_string())
                 .collect::<std::collections::BTreeSet<_>>();
             evidence.tools_complete = [
-                "echo", "progress", "sleep", "crash", "log", "stream", "gate", "big",
+                "echo",
+                "progress",
+                "sleep",
+                "crash",
+                "log",
+                "server_request",
+                "stream",
+                "gate",
+                "big",
             ]
             .iter()
             .all(|name| names.contains(*name));
@@ -1615,6 +1715,52 @@ impl Gate<'_> {
         Self::close(client, &ledger).await;
         outcome?;
         evidence.wire = ledger.counts();
+        Ok(evidence)
+    }
+
+    async fn server_requests(&self, combo: &Combo) -> Result<ServerRequestEvidence> {
+        let invocations_before = combo.invocations("server_request");
+        let mut evidence = ServerRequestEvidence::default();
+        if combo.current() {
+            let label = combo.label("serverCurrent");
+            let (client, handler, ledger) = self.connect(combo).await?;
+            evidence.attempts = 1;
+            let result = call_server_request(&client, &label).await;
+            Self::close(client, &ledger).await;
+            let result = result?;
+            evidence.tool_results_exact = result == format!("rejected:{label}:2026-profile");
+            evidence.current_profile_refused = evidence.tool_results_exact;
+            evidence.clients.push(ServerRequestClientEvidence {
+                handler_request_ids: handler.server_request_ids(),
+                wire: ledger.counts(),
+            });
+        } else {
+            let left_label = combo.label("serverLeft");
+            let right_label = combo.label("serverRight");
+            let (left_client, left_handler, left_ledger) = self.connect(combo).await?;
+            let (right_client, right_handler, right_ledger) = self.connect(combo).await?;
+            evidence.attempts = 2;
+            let (left, right) = tokio::join!(
+                call_server_request(&left_client, &left_label),
+                call_server_request(&right_client, &right_label),
+            );
+            Self::close(left_client, &left_ledger).await;
+            Self::close(right_client, &right_ledger).await;
+            let left = left?;
+            let right = right?;
+            evidence.tool_results_exact = left
+                == format!("accepted:{left_label}:synthetic-model:{left_label}")
+                && right == format!("accepted:{right_label}:synthetic-model:{right_label}");
+            evidence.clients.push(ServerRequestClientEvidence {
+                handler_request_ids: left_handler.server_request_ids(),
+                wire: left_ledger.counts(),
+            });
+            evidence.clients.push(ServerRequestClientEvidence {
+                handler_request_ids: right_handler.server_request_ids(),
+                wire: right_ledger.counts(),
+            });
+        }
+        evidence.fixture_invocations = combo.invocations("server_request") - invocations_before;
         Ok(evidence)
     }
 
@@ -2327,6 +2473,11 @@ async fn run(
                         last_combo(&mut evidence)?.notifications = case.clone();
                         case
                     }),
+                    "server-requests" => format!("{:?}", {
+                        let case = gate.server_requests(combo).await?;
+                        last_combo(&mut evidence)?.server_requests = case.clone();
+                        case
+                    }),
                     "cancellation" => format!("{:?}", {
                         let case = gate.cancellation(combo).await?;
                         last_combo(&mut evidence)?.cancellation = case.clone();
@@ -2545,6 +2696,47 @@ mod tests {
                     standalone_opened: u64::from(!current),
                     ..WireCounts::default()
                 },
+            },
+            server_requests: if current {
+                ServerRequestEvidence {
+                    attempts: 1,
+                    fixture_invocations: 1,
+                    tool_results_exact: true,
+                    current_profile_refused: true,
+                    clients: vec![ServerRequestClientEvidence {
+                        handler_request_ids: Vec::new(),
+                        wire: counts(
+                            &[("tools/call:server_request", 1)],
+                            &[("tools/call:server_request", 1)],
+                        ),
+                    }],
+                }
+            } else {
+                let wire = || WireCounts {
+                    server_requests_on_standalone_streams: 1,
+                    server_request_ids: vec!["0".to_owned()],
+                    client_response_ids: vec!["0".to_owned()],
+                    ..counts(
+                        &[("tools/call:server_request", 1)],
+                        &[("tools/call:server_request", 1)],
+                    )
+                };
+                ServerRequestEvidence {
+                    attempts: 2,
+                    fixture_invocations: 2,
+                    tool_results_exact: true,
+                    current_profile_refused: false,
+                    clients: vec![
+                        ServerRequestClientEvidence {
+                            handler_request_ids: vec!["0".to_owned()],
+                            wire: wire(),
+                        },
+                        ServerRequestClientEvidence {
+                            handler_request_ids: vec!["0".to_owned()],
+                            wire: wire(),
+                        },
+                    ],
+                }
             },
             cancellation: CancellationEvidence {
                 stream_id: 3,

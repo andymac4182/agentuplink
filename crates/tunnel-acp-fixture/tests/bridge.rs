@@ -19,7 +19,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use common::{acp_export, acp_export_with, body_text, exchange, sse_payloads, within};
+use common::{
+    acp_export, acp_export_with, acp_export_with_agent_args, body_text, exchange, sse_payloads,
+    within,
+};
 use http::{Request, StatusCode, Version};
 use http_body_util::{BodyExt, Full};
 use serde_json::{Value, json};
@@ -71,7 +74,19 @@ fn json_body(value: &Value) -> Full<Bytes> {
 
 /// Open a connection and return its identifier.
 async fn initialize(export: &AcpExport, profile: &Arc<Profile>) -> String {
-    let request = post()
+    initialize_with_binding(export, profile, None).await
+}
+
+async fn initialize_with_binding(
+    export: &AcpExport,
+    profile: &Arc<Profile>,
+    binding: Option<&str>,
+) -> String {
+    let mut request = post();
+    if let Some(binding) = binding {
+        request = request.header(headers::TUNNEL_PRINCIPAL_BINDING, binding);
+    }
+    let request = request
         .body(json_body(&json!({
             "jsonrpc": "2.0",
             "id": "init-1",
@@ -95,6 +110,415 @@ async fn initialize(export: &AcpExport, profile: &Arc<Profile>) -> String {
 
 fn workspace() -> tempfile::TempDir {
     tempfile::tempdir().expect("workspace")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_config_options_require_advertisement_and_omission_keeps_default_setup() {
+    let workspace = workspace();
+    let export = acp_export(workspace.path());
+    let profile = Arc::new(export.profile_policies().expect("profile"));
+    let connection = initialize(&export, &profile).await;
+    let stream = send(&export, &profile, get_connection(&connection)).await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let before = export.diagnostics().sessions_opened;
+
+    for (id, config_options) in [
+        (
+            "new-with-options",
+            json!([{"configId": "model", "value": "fast"}]),
+        ),
+        ("new-with-empty-options", json!([])),
+    ] {
+        let request = post()
+            .header(headers::ACP_CONNECTION_ID, &connection)
+            .body(json_body(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/new",
+                "params": {
+                    "cwd": workspace.path().to_string_lossy(),
+                    "mcpServers": [],
+                    "configOptions": config_options,
+                },
+            })))
+            .expect("request");
+        assert_eq!(
+            send(&export, &profile, request).await.status(),
+            StatusCode::BAD_REQUEST,
+            "configOptions must be omitted when the agent did not advertise options"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        export.diagnostics().sessions_opened,
+        before,
+        "neither unsupported setup request reached the child"
+    );
+
+    let session = open_session(&export, &profile, &connection, workspace.path(), stream).await;
+    assert_eq!(
+        session.id, "session-1",
+        "existing setup without options remains valid"
+    );
+    let result = within(
+        session
+            .connection_stream
+            .wait_for_session_result(&session.id),
+    )
+    .await;
+    assert!(
+        result.get("configOptions").is_none(),
+        "an agent without the capability does not expose session options"
+    );
+    assert_eq!(export.diagnostics().sessions_opened, before + 1);
+    export.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn advertised_session_options_accept_valid_values_and_refuse_malformed_setup_before_dispatch()
+{
+    let workspace = workspace();
+    let export = acp_export_with_agent_args(workspace.path(), &["agent", "--session-options"]);
+    let profile = Arc::new(export.profile_policies().expect("profile"));
+    let connection = initialize(&export, &profile).await;
+    let stream = send(&export, &profile, get_connection(&connection)).await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let before = export.diagnostics().sessions_opened;
+
+    for (index, config_options) in [
+        json!(null),
+        json!({}),
+        json!("model=fast"),
+        json!(["model"]),
+        json!([{"value": "fast"}]),
+        json!([{"configId": "model"}]),
+        json!([{"configId": "model", "type": "boolean", "value": "true"}]),
+        json!([
+            {"configId": "model", "value": "fast"},
+            {"configId": "model", "value": "slow"}
+        ]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let request = post()
+            .header(headers::ACP_CONNECTION_ID, &connection)
+            .body(json_body(&json!({
+                "jsonrpc": "2.0",
+                "id": format!("malformed-{index}"),
+                "method": "session/new",
+                "params": {
+                    "cwd": workspace.path().to_string_lossy(),
+                    "mcpServers": [],
+                    "configOptions": config_options,
+                },
+            })))
+            .expect("request");
+        assert_eq!(
+            send(&export, &profile, request).await.status(),
+            StatusCode::BAD_REQUEST,
+            "malformed configOptions must be refused before dispatch"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        export.diagnostics().sessions_opened,
+        before,
+        "no malformed setup request reached the child"
+    );
+
+    let request = post()
+        .header(headers::ACP_CONNECTION_ID, &connection)
+        .body(json_body(&json!({
+            "jsonrpc": "2.0",
+            "id": "new-options",
+            "method": "session/new",
+            "params": {
+                "cwd": workspace.path().to_string_lossy(),
+                "mcpServers": [],
+                "configOptions": [{"configId": "model", "value": "fast"}],
+            },
+        })))
+        .expect("request");
+    assert_eq!(
+        send(&export, &profile, request).await.status(),
+        StatusCode::ACCEPTED,
+        "the advertised capability permits a valid setup value"
+    );
+    let held = HeldStream::hold(stream);
+    let result = within(held.wait_for_session_result("session-1")).await;
+    assert_eq!(result["sessionId"], json!("session-1"));
+    assert_eq!(
+        result["configOptions"][0]["currentValue"],
+        json!("agent-fast")
+    );
+    assert_eq!(
+        result["configOptions"][1]["currentValue"],
+        json!("balanced")
+    );
+    assert!(result.get("fixturePrivate").is_none());
+    assert!(result.get("modes").is_none());
+
+    let omitted_request = post()
+        .header(headers::ACP_CONNECTION_ID, &connection)
+        .body(json_body(&json!({
+            "jsonrpc": "2.0",
+            "id": "new-without-options",
+            "method": "session/new",
+            "params": {
+                "cwd": workspace.path().to_string_lossy(),
+                "mcpServers": [],
+            },
+        })))
+        .expect("request");
+    assert_eq!(
+        send(&export, &profile, omitted_request).await.status(),
+        StatusCode::ACCEPTED,
+        "omitting configOptions remains valid when the capability is advertised"
+    );
+    let default_result = within(held.wait_for_session_result("session-2")).await;
+    assert_eq!(
+        default_result["configOptions"][0]["currentValue"],
+        json!("agent-default")
+    );
+    assert_eq!(
+        default_result["configOptions"][1]["currentValue"],
+        json!("balanced")
+    );
+    assert_eq!(export.diagnostics().sessions_opened, before + 2);
+    export.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_setup_capability_and_ids_stay_inside_the_bound_connection() {
+    let workspace = workspace();
+    let export = acp_export_with_agent_args(workspace.path(), &["agent", "--session-options"]);
+    let profile = Arc::new(export.profile_policies().expect("profile"));
+    let tenant_a_binding = "tenant-a:principal-a";
+    let tenant_b_binding = "tenant-b:principal-b";
+    let connection_a = initialize_with_binding(&export, &profile, Some(tenant_a_binding)).await;
+    let connection_b = initialize_with_binding(&export, &profile, Some(tenant_b_binding)).await;
+    let stream = send(
+        &export,
+        &profile,
+        get()
+            .header(headers::ACP_CONNECTION_ID, &connection_a)
+            .header(headers::TUNNEL_PRINCIPAL_BINDING, tenant_a_binding)
+            .body(empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let stream_b = send(
+        &export,
+        &profile,
+        get()
+            .header(headers::ACP_CONNECTION_ID, &connection_b)
+            .header(headers::TUNNEL_PRINCIPAL_BINDING, tenant_b_binding)
+            .body(empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(stream_b.status(), StatusCode::OK);
+
+    let cross_binding = post()
+        .header(headers::ACP_CONNECTION_ID, &connection_a)
+        .header(headers::TUNNEL_PRINCIPAL_BINDING, tenant_b_binding)
+        .body(json_body(&json!({
+            "jsonrpc": "2.0",
+            "id": "same-session-id",
+            "method": "session/new",
+            "params": {
+                "cwd": workspace.path().to_string_lossy(),
+                "mcpServers": [],
+                "configOptions": [{"configId": "model", "value": "fast"}],
+            },
+        })))
+        .expect("request");
+    assert_eq!(
+        send(&export, &profile, cross_binding).await.status(),
+        StatusCode::NOT_FOUND,
+        "another tenant/principal binding cannot use this connection's capability"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(export.diagnostics().sessions_opened, 0);
+
+    let session_a = open_session_with_params(
+        &export,
+        &profile,
+        &connection_a,
+        Some(tenant_a_binding),
+        stream,
+        "same-session-id",
+        json!({
+            "cwd": workspace.path().to_string_lossy(),
+            "mcpServers": [],
+            "configOptions": [{"configId": "model", "value": "fast"}],
+        }),
+    )
+    .await;
+    assert_eq!(session_a.id, "session-1");
+    let result_a = within(
+        session_a
+            .connection_stream
+            .wait_for_session_result(&session_a.id),
+    )
+    .await;
+    assert_eq!(
+        result_a["configOptions"][0]["currentValue"],
+        json!("agent-fast")
+    );
+    assert_eq!(
+        result_a["configOptions"][1]["currentValue"],
+        json!("balanced")
+    );
+
+    let cross_session = post()
+        .header(headers::ACP_CONNECTION_ID, &connection_b)
+        .header(headers::ACP_SESSION_ID, &session_a.id)
+        .header(headers::TUNNEL_PRINCIPAL_BINDING, tenant_b_binding)
+        .body(json_body(&json!({
+            "jsonrpc": "2.0",
+            "id": "cross-session-prompt",
+            "method": "session/prompt",
+            "params": {
+                "sessionId": session_a.id,
+                "prompt": [{"type": "text", "text": "not dispatched"}],
+            },
+        })))
+        .expect("request");
+    assert_eq!(
+        send(&export, &profile, cross_session).await.status(),
+        StatusCode::NOT_FOUND,
+        "tenant B cannot name tenant A's session even before reusing the same id"
+    );
+    assert_eq!(export.diagnostics().prompts_accepted, 0);
+
+    let session_b = open_session_with_params(
+        &export,
+        &profile,
+        &connection_b,
+        Some(tenant_b_binding),
+        stream_b,
+        "same-session-id",
+        json!({
+            "cwd": workspace.path().to_string_lossy(),
+            "mcpServers": [],
+            "configOptions": [{"configId": "model", "value": "future-model-from-b"}],
+        }),
+    )
+    .await;
+    assert_eq!(session_b.id, session_a.id);
+    let result_b = within(
+        session_b
+            .connection_stream
+            .wait_for_session_result(&session_b.id),
+    )
+    .await;
+    assert_eq!(
+        result_b["configOptions"][0]["currentValue"],
+        json!("agent-default")
+    );
+    assert_eq!(
+        result_b["configOptions"][1]["currentValue"],
+        json!("balanced")
+    );
+    assert_ne!(
+        result_b["configOptions"][0]["currentValue"], result_a["configOptions"][0]["currentValue"],
+        "each bound host receives its own agent's actual applied model value"
+    );
+    assert_eq!(export.diagnostics().sessions_opened, 2);
+    export.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unsupported_bound_connection_does_not_inherit_another_capability() {
+    let workspace_a = workspace();
+    let workspace_b = workspace();
+    let export_a = acp_export_with_agent_args(workspace_a.path(), &["agent", "--session-options"]);
+    let export_b = acp_export(workspace_b.path());
+    let profile_a = Arc::new(export_a.profile_policies().expect("profile A"));
+    let profile_b = Arc::new(export_b.profile_policies().expect("profile B"));
+    let tenant_a_binding = "tenant-a:principal-a";
+    let tenant_b_binding = "tenant-b:principal-b";
+    let connection_a = initialize_with_binding(&export_a, &profile_a, Some(tenant_a_binding)).await;
+    let connection_b = initialize_with_binding(&export_b, &profile_b, Some(tenant_b_binding)).await;
+    let stream_a = send(
+        &export_a,
+        &profile_a,
+        get()
+            .header(headers::ACP_CONNECTION_ID, &connection_a)
+            .header(headers::TUNNEL_PRINCIPAL_BINDING, tenant_a_binding)
+            .body(empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(stream_a.status(), StatusCode::OK);
+
+    let unsupported = post()
+        .header(headers::ACP_CONNECTION_ID, &connection_b)
+        .header(headers::TUNNEL_PRINCIPAL_BINDING, tenant_b_binding)
+        .body(json_body(&json!({
+            "jsonrpc": "2.0",
+            "id": "same-session-id",
+            "method": "session/new",
+            "params": {
+                "cwd": workspace_b.path().to_string_lossy(),
+                "mcpServers": [],
+                "configOptions": [{"configId": "model", "value": "fast"}],
+            },
+        })))
+        .expect("request");
+    assert_eq!(
+        send(&export_b, &profile_b, unsupported).await.status(),
+        StatusCode::BAD_REQUEST,
+        "tenant B's separate connection cannot inherit tenant A's capability"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(export_b.diagnostics().sessions_opened, 0);
+
+    let session_a = open_session_with_params(
+        &export_a,
+        &profile_a,
+        &connection_a,
+        Some(tenant_a_binding),
+        stream_a,
+        "same-session-id",
+        json!({
+            "cwd": workspace_a.path().to_string_lossy(),
+            "mcpServers": [],
+            "configOptions": [{"configId": "model", "value": "fast"}],
+        }),
+    )
+    .await;
+    assert_eq!(session_a.id, "session-1");
+    assert_eq!(export_a.diagnostics().sessions_opened, 1);
+
+    let stream_b = send(
+        &export_b,
+        &profile_b,
+        get()
+            .header(headers::ACP_CONNECTION_ID, &connection_b)
+            .header(headers::TUNNEL_PRINCIPAL_BINDING, tenant_b_binding)
+            .body(empty())
+            .expect("request"),
+    )
+    .await;
+    assert_eq!(stream_b.status(), StatusCode::OK);
+    let session_b = open_session_with_params(
+        &export_b,
+        &profile_b,
+        &connection_b,
+        Some(tenant_b_binding),
+        stream_b,
+        "same-session-id",
+        json!({"cwd": workspace_b.path().to_string_lossy(), "mcpServers": []}),
+    )
+    .await;
+    assert_eq!(session_b.id, session_a.id);
+    assert_eq!(export_b.diagnostics().sessions_opened, 1);
+    export_a.shutdown();
+    export_b.shutdown();
 }
 
 // --------------------------------------------------------------- the batch
@@ -1593,13 +2017,37 @@ async fn open_session(
     workspace: &std::path::Path,
     stream: http::Response<ChannelBody>,
 ) -> Session {
-    let request = post()
-        .header(headers::ACP_CONNECTION_ID, connection)
+    open_session_with_params(
+        export,
+        profile,
+        connection,
+        None,
+        stream,
+        "new-1",
+        json!({"cwd": workspace.to_string_lossy(), "mcpServers": []}),
+    )
+    .await
+}
+
+async fn open_session_with_params(
+    export: &AcpExport,
+    profile: &Arc<Profile>,
+    connection: &str,
+    binding: Option<&str>,
+    stream: http::Response<ChannelBody>,
+    id: &str,
+    params: Value,
+) -> Session {
+    let mut request = post().header(headers::ACP_CONNECTION_ID, connection);
+    if let Some(binding) = binding {
+        request = request.header(headers::TUNNEL_PRINCIPAL_BINDING, binding);
+    }
+    let request = request
         .body(json_body(&json!({
             "jsonrpc": "2.0",
-            "id": "new-1",
+            "id": id,
             "method": "session/new",
-            "params": {"cwd": workspace.to_string_lossy(), "mcpServers": []},
+            "params": params,
         })))
         .expect("request");
     let accepted = send(export, profile, request).await;
@@ -1671,6 +2119,20 @@ impl HeldStream {
                     && let Some(found) = value.pointer(pointer).and_then(Value::as_str)
                 {
                     return found.to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    async fn wait_for_session_result(&self, session_id: &str) -> Value {
+        loop {
+            for payload in self.seen() {
+                if let Ok(value) = serde_json::from_slice::<Value>(&payload)
+                    && value.pointer("/result/sessionId").and_then(Value::as_str)
+                        == Some(session_id)
+                {
+                    return value["result"].clone();
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

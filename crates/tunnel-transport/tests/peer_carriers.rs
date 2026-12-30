@@ -367,6 +367,13 @@ fn client_of_list(
     Ok((client, identity))
 }
 
+// The synthetic relays all have the same loopback TLS name. The fixture
+// gives each logical endpoint a stable address, including during carrier
+// changes and same-port replacement. Use it as the test's membership key.
+fn fixture_peer(address: SocketAddr) -> PeerDestination {
+    PeerDestination::new(address, SERVER_NAME).with_peer_id(address.to_string())
+}
+
 fn post(path: &str) -> Request<()> {
     Request::post(format!("https://{SERVER_NAME}{path}"))
         .body(())
@@ -379,7 +386,7 @@ async fn exchange(
     path: &str,
     body: &[u8],
 ) -> Result<Vec<u8>, PeerTransportError> {
-    let destination = PeerDestination::new(address, SERVER_NAME);
+    let destination = fixture_peer(address);
     let stream = client.open(destination, post(path)).await?;
     let (mut send, mut recv) = stream.split();
     let sending = async {
@@ -794,7 +801,7 @@ async fn every_carrier_charges_owned_data_once_and_returns_credit() -> TestResul
         let largest = receive.max_chunk_bytes;
         let (client, _) = client(&pki, &a, pins(&[&b]), receive, carrier)?;
         timeout(PATIENCE, async {
-            let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+            let destination = fixture_peer(server.address(carrier));
             let link = client.connect(destination).await?;
             for value in [0x37, 0x91] {
                 let payload = (0..SIZE)
@@ -803,8 +810,11 @@ async fn every_carrier_charges_owned_data_once_and_returns_credit() -> TestResul
                 let (mut send, mut recv) = link.open(post("/owned")).await?.split();
                 send.send_chunked(&payload).await?;
                 send.finish().await?;
-                assert_eq!(link.body_bytes_charged(), 0, "{carrier}");
+                // HTTP/2 can still hold DATA after accepting END_STREAM.
+                // /owned reads the entire body before sending this head.
+                assert!(link.body_bytes_charged() <= SIZE, "{carrier}");
                 assert_eq!(recv.recv_response().await?.status(), StatusCode::OK);
+                assert_eq!(link.body_bytes_charged(), 0, "{carrier}");
                 let deadline = Instant::now() + PATIENCE;
                 let mut held = Vec::new();
                 let mut total = 0;
@@ -862,7 +872,7 @@ async fn every_carrier_carries_the_same_requests() -> TestResult {
         assert_eq!(stats.pooled_connections.len(), 1, "{carrier}");
 
         // Two-way: the answer to each message comes before the next is sent.
-        let destination = PeerDestination::new(address, SERVER_NAME);
+        let destination = fixture_peer(address);
         let stream = client.open(destination.clone(), post("/echo")).await?;
         let (mut send, mut recv) = stream.split();
         timeout(PATIENCE, recv.recv_response()).await??;
@@ -1042,7 +1052,7 @@ async fn what_breaks_off_does_not_look_complete() -> TestResult {
     for carrier in PeerCarrier::ALL {
         let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
         let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
-        let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+        let destination = fixture_peer(server.address(carrier));
 
         let mut request = client.open(destination.clone(), post("/hold")).await?;
         request.send_chunk(Bytes::from_static(b"a part")).await?;
@@ -1079,7 +1089,7 @@ async fn withdrawing_a_key_ends_its_streams_at_once() -> TestResult {
             let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
             let approved = pins(&[&b]);
             let (client, _) = client(&pki, &a, approved.clone(), limits.clone(), carrier)?;
-            let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+            let destination = fixture_peer(server.address(carrier));
             let mut stream = client.open(destination, post("/echo")).await?;
             timeout(PATIENCE, stream.recv_response()).await??;
             if withdrawn_at_server {
@@ -1099,9 +1109,7 @@ async fn open_active(
     client: &PeerClient,
     address: SocketAddr,
 ) -> Result<PeerClientStream, PeerTransportError> {
-    let mut stream = client
-        .open(PeerDestination::new(address, SERVER_NAME), post("/echo"))
-        .await?;
+    let mut stream = client.open(fixture_peer(address), post("/echo")).await?;
     stream.recv_response().await?;
     Ok(stream)
 }
@@ -1134,7 +1142,7 @@ async fn server_pin_revocation_keeps_an_unrelated_peer(
     let mut revoked_stream = open_active(&revoked, destination).await?;
     let healthy_stream = open_active(&healthy, destination).await?;
     let healthy_incarnation = healthy
-        .connect(PeerDestination::new(destination, SERVER_NAME))
+        .connect(fixture_peer(destination))
         .await?
         .incarnation();
 
@@ -1148,7 +1156,7 @@ async fn server_pin_revocation_keeps_an_unrelated_peer(
     );
     assert_eq!(
         healthy
-            .connect(PeerDestination::new(destination, SERVER_NAME))
+            .connect(fixture_peer(destination))
             .await?
             .incarnation(),
         healthy_incarnation,
@@ -1160,10 +1168,7 @@ async fn server_pin_revocation_keeps_an_unrelated_peer(
     );
     let refused = timeout(Duration::from_secs(2), async {
         let mut stream = revoked
-            .open(
-                PeerDestination::new(destination, SERVER_NAME),
-                post("/echo"),
-            )
+            .open(fixture_peer(destination), post("/echo"))
             .await?;
         stream.recv_response().await
     })
@@ -1192,7 +1197,7 @@ async fn client_pin_revocation_keeps_an_unrelated_peer(
     let mut revoked_stream = open_active(&client, destination_b).await?;
     let healthy_stream = open_active(&client, destination_c).await?;
     let healthy_incarnation = client
-        .connect(PeerDestination::new(destination_c, SERVER_NAME))
+        .connect(fixture_peer(destination_c))
         .await?
         .incarnation();
 
@@ -1209,7 +1214,7 @@ async fn client_pin_revocation_keeps_an_unrelated_peer(
     );
     assert_eq!(
         client
-            .connect(PeerDestination::new(destination_c, SERVER_NAME))
+            .connect(fixture_peer(destination_c))
             .await?
             .incarnation(),
         healthy_incarnation,
@@ -1221,10 +1226,7 @@ async fn client_pin_revocation_keeps_an_unrelated_peer(
     );
     let refused = timeout(Duration::from_secs(2), async {
         let mut stream = client
-            .open(
-                PeerDestination::new(destination_b, SERVER_NAME),
-                post("/echo"),
-            )
+            .open(fixture_peer(destination_b), post("/echo"))
             .await?;
         stream.recv_response().await
     })
@@ -1266,7 +1268,7 @@ async fn h2_handshake_started_before_pin_replacement_is_revalidated() -> TestRes
     let mut gate = HeldClientHello::start(server.tcp).await?;
     let approved = pins(&[&b]);
     let (client, _) = client(&pki, &a, approved.clone(), limits, PeerCarrier::Http2)?;
-    let destination = PeerDestination::new(gate.address, SERVER_NAME);
+    let destination = fixture_peer(gate.address);
     let in_flight = {
         let client = client.clone();
         let destination = destination.clone();
@@ -1304,7 +1306,7 @@ async fn h3_handshake_started_before_pin_replacement_is_revalidated() -> TestRes
     let mut gate = HeldQuicHandshake::start(&pki, &b, &limits)?;
     let approved = pins(&[&b]);
     let (client, _) = client(&pki, &a, approved.clone(), limits, PeerCarrier::Http3)?;
-    let destination = PeerDestination::new(gate.address, SERVER_NAME);
+    let destination = fixture_peer(gate.address);
     let in_flight = {
         let client = client.clone();
         let destination = destination.clone();
@@ -1339,7 +1341,7 @@ async fn a_planned_stop_finishes_what_was_admitted() -> TestResult {
         let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
         let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
         let address = server.address(carrier);
-        let destination = PeerDestination::new(address, SERVER_NAME);
+        let destination = fixture_peer(address);
         let mut stream = client.open(destination.clone(), post("/hold")).await?;
         stream.send_chunk(Bytes::from_static(b"admitted")).await?;
         timeout(PATIENCE, server.held.notified()).await?;
@@ -1425,7 +1427,7 @@ async fn a_call_that_finds_only_a_closing_peer_is_told_that_it_never_ran() -> Te
         let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
         let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
         let address = server.address(carrier);
-        let destination = PeerDestination::new(address, SERVER_NAME);
+        let destination = fixture_peer(address);
         let mut held = client.open(destination, post("/hold")).await?;
         timeout(PATIENCE, server.held.notified()).await?;
         server.planned.cancel();
@@ -1529,7 +1531,7 @@ async fn a_peer_that_stops_at_once_is_not_a_failure_of_the_network() -> TestResu
     for carrier in PeerCarrier::ALL {
         let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
         let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
-        let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+        let destination = fixture_peer(server.address(carrier));
         let mut stream = client.open(destination, post("/hold")).await?;
         stream.send_chunk(Bytes::from_static(b"admitted")).await?;
         timeout(PATIENCE, server.held.notified()).await?;
@@ -1583,7 +1585,17 @@ async fn check_queued_checkout(carrier: PeerCarrier, planned: bool) -> TestResul
     };
     let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
     let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
-    let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+    // This wake-list test deliberately needs one more parked checkout
+    // than the default 64-entry peer queue for a single-stream link.
+    let per_peer = mesh_transport::admission::AdmissionLimits::new(
+        2,
+        2,
+        65,
+        2 * limits.max_connection_body_bytes,
+    );
+    let directory = tunnel_transport::PeerAdmissionDirectory::new(per_peer, per_peer, 1)?;
+    let client = client.with_admission_directory(Arc::new(directory));
+    let destination = fixture_peer(server.address(carrier));
     let handle = timeout(PATIENCE, client.connect(destination.clone())).await??;
     let mut held = timeout(PATIENCE, handle.open(post("/hold"))).await??;
     held.send_chunk(Bytes::from_static(b"admitted")).await?;
@@ -1646,6 +1658,13 @@ async fn check_queued_checkout(carrier: PeerCarrier, planned: bool) -> TestResul
         });
         timeout(PATIENCE, parked).await??;
     }
+
+    // No checkout may bypass the queue just because the link is live.
+    assert!(matches!(
+        handle.open(post("/count")).await,
+        Err(PeerTransportError::Capacity)
+    ));
+    assert_eq!(counted.load(Ordering::SeqCst), 0);
 
     // An emergency HTTP/2 stop writes NO_ERROR GOAWAY before closing.
     // Cut the connection outright to exercise a close *without* GOAWAY.
@@ -1780,7 +1799,7 @@ async fn streams_that_nobody_reads_do_not_block_the_others() -> TestResult {
         for index in 0..UNREAD {
             // Half stop at the owner, half at the relay that asked.
             let path = if index % 2 == 0 { "/hold" } else { "/echo" };
-            let destination = PeerDestination::new(address, SERVER_NAME);
+            let destination = fixture_peer(address);
             let (mut send, recv) = client.open(destination, post(path)).await?.split();
             let sent = sent.clone();
             stuck.spawn(async move {
@@ -1843,7 +1862,7 @@ async fn a_write_that_is_dropped_part_way_ends_its_own_stream_alone() -> TestRes
         let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
         let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
         let address = server.address(carrier);
-        let destination = PeerDestination::new(address, SERVER_NAME);
+        let destination = fixture_peer(address);
         let mut beside = client.open(destination.clone(), post("/echo")).await?;
         timeout(PATIENCE, beside.recv_response()).await??;
 
@@ -1897,7 +1916,7 @@ async fn with_no_place_left(
     };
     let server = Server::start(pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
     let (client, _) = client(pki, &a, pins(&[&b]), limits, carrier)?;
-    let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+    let destination = fixture_peer(server.address(carrier));
     let mut sibling = client.open(destination.clone(), post("/echo")).await?;
     timeout(PATIENCE, sibling.recv_response()).await??;
     let ended = client.open(destination, post("/keep")).await?;
@@ -1945,7 +1964,7 @@ async fn a_request_given_up_while_it_waits_never_runs() -> TestResult {
     let ways = [false, true].map(|sent| PeerCarrier::ALL.map(|carrier| (carrier, sent)));
     for (carrier, sent) in ways.into_iter().flatten() {
         let (server, client, mut sibling) = with_no_place_left(&pki, carrier).await?;
-        let destination = PeerDestination::new(server.address(carrier), SERVER_NAME);
+        let destination = fixture_peer(server.address(carrier));
         let accepted = |server: &Server| server.stats.snapshot().connections[0].accepted_streams;
         for _ in 0..20 {
             let before = accepted(&server);
@@ -2016,7 +2035,7 @@ async fn many_peers_that_stop_at_once_are_let_go_in_turn() -> TestResult {
     let mut peers = Vec::new();
     for _ in 0..5 {
         let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
-        let destination = PeerDestination::new(server.tcp, SERVER_NAME);
+        let destination = fixture_peer(server.tcp);
         // A handle that outlives its connection takes no room either.
         let handle = client.connect(destination.clone()).await?;
         let mut held = client.open(destination, post("/hold")).await?;
@@ -2106,6 +2125,11 @@ async fn clients_of_different_carriers_do_not_share_connections() -> TestResult 
     let limits = PeerTransportLimits::default();
     let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
     let (first, identity) = client(&pki, &a, pins(&[&b]), limits, TCP[0])?;
+    // Each policy needs its own simultaneous link to this same peer.
+    let directory = PeerTransportLimits::default()
+        .spreading_over(TCP.len())
+        .default_admission_directory()?;
+    let first = first.with_admission_directory(Arc::new(directory));
     let mut clients = vec![first.clone()];
     for carrier in &TCP[1..] {
         let tls = identity.tcp_client_config(pki.ca.pem().as_bytes())?;
@@ -2115,6 +2139,59 @@ async fn clients_of_different_carriers_do_not_share_connections() -> TestResult 
         assert_eq!(exchange(client, server.tcp, "/echo", b"x").await?, b"x");
         assert_eq!(server.stats.snapshot().connections.len(), index + 1);
     }
+    server.stop().await
+}
+
+#[tokio::test]
+async fn changing_admission_on_a_clone_keeps_the_two_stream_budgets_separate() -> TestResult {
+    use mesh_transport::admission::{AdmissionLimits, AdmissionResource};
+
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
+    let (client, _) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http2)?;
+    let target = fixture_peer(server.tcp);
+    let first = client.connect(target.clone()).await?;
+    let same = client
+        .clone()
+        .with_admission_directory(client.admission_directory());
+    assert_eq!(
+        same.connect(target.clone()).await?.incarnation(),
+        first.incarnation()
+    );
+
+    let limits = AdmissionLimits::new(1, 1, 2, 4096);
+    let directory = Arc::new(tunnel_transport::PeerAdmissionDirectory::new(
+        limits, limits, 1,
+    )?);
+    let budget = directory.budget_for(server.tcp.to_string())?;
+    let occupied = budget.try_reserve(AdmissionResource::ActiveStreams, 1)?;
+    let limited = client.clone().with_admission_directory(directory);
+    let second = limited.connect(target.clone()).await?;
+    assert_ne!(second.incarnation(), first.incarnation());
+    assert_eq!(budget.usage().peer.connections.used, 1);
+    let deadline = Instant::now() + Duration::from_millis(50);
+    assert!(matches!(
+        second.open_until(post("/count"), deadline).await,
+        Err(PeerTransportError::Capacity)
+    ));
+    assert_eq!(server.counted.load(Ordering::SeqCst), 0);
+    assert_eq!(budget.usage().peer.queued_work.used, 0);
+    assert_eq!(
+        exchange(&client, server.tcp, "/echo", b"original").await?,
+        b"original"
+    );
+    drop(occupied);
+    assert_eq!(
+        exchange(&limited, server.tcp, "/echo", b"new").await?,
+        b"new"
+    );
+    assert_eq!(budget.usage().peer.active_streams.used, 0);
+    assert_eq!(budget.usage().peer.charged_bytes.used, 0);
+    drop((first, second));
+    client.shutdown().await?;
+    assert_eq!(budget.usage().peer.connections.used, 0);
     server.stop().await
 }
 
@@ -2264,6 +2341,70 @@ async fn quic_that_never_gets_to_http3_is_not_chosen() -> TestResult {
     server.stop().await
 }
 
+/// A single configured carrier keeps the existing setup contract: QUIC and
+/// local H3 construction are enough to return a pooled connection. A later
+/// request owns any wait for the peer's initial SETTINGS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn single_http3_carrier_does_not_wait_for_peer_settings_to_connect() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits::default();
+    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let quic = pki
+        .identity(&b)
+        .quinn_server_config(pki.ca.pem().as_bytes())?;
+    let endpoint = quic_endpoint(quic, udp)?;
+    let destination = fixture_peer(endpoint.local_addr()?);
+    let peer = tokio::spawn(async move {
+        let incoming = endpoint.accept().await.ok_or("no connection")?;
+        let connection = incoming.await?;
+        let _ = connection.closed().await;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let (client, _) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http3)?;
+    let handle = timeout(PATIENCE, client.connect(destination)).await??;
+    assert_eq!(in_use(&client).await, PeerCarrier::Http3);
+    drop(handle);
+    client.shutdown().await?;
+    timeout(PATIENCE, peer).await???;
+    Ok(())
+}
+
+/// The production server keeps accepting after H3 construction without a
+/// separate peer-SETTINGS gate. This preserves its established handshake
+/// behavior for clients that complete QUIC before sending HTTP/3 control.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_http3_server_does_not_gate_on_peer_settings() -> TestResult {
+    let pki = Pki::new();
+    let (a, b) = (pki.relay("relay-a"), pki.relay("relay-b"));
+    let limits = PeerTransportLimits {
+        handshake_timeout: Duration::from_millis(250),
+        ..PeerTransportLimits::default()
+    };
+    let server = Server::start(&pki, &b, pins(&[&a]), limits, &[PeerCarrier::Http3]).await?;
+    let mut endpoint = quinn::Endpoint::client("127.0.0.1:0".parse()?)?;
+    endpoint.set_default_client_config(
+        pki.identity(&a)
+            .quinn_client_config(pki.ca.pem().as_bytes())?,
+    );
+    let connection = timeout(PATIENCE, endpoint.connect(server.udp, SERVER_NAME)?).await??;
+
+    // This raw QUIC peer never creates an H3 connection and therefore sends
+    // no SETTINGS. The production server must not close it at the handshake
+    // deadline while request acceptance waits for H3 control progress.
+    sleep(Duration::from_millis(500)).await;
+    assert!(
+        connection.close_reason().is_none(),
+        "production server unexpectedly gated on peer SETTINGS"
+    );
+
+    connection.close(0_u32.into(), b"settings compatibility test done");
+    endpoint.close(0_u32.into(), b"settings compatibility test done");
+    server.stop().await?;
+    Ok(())
+}
+
 /// HTTP/3 may send a stream of padding when it has room for one. A peer that
 /// gives none for it is still heard.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2283,7 +2424,7 @@ async fn a_peer_without_room_for_padding_is_heard() -> TestResult {
         transport.max_concurrent_uni_streams(3u8.into());
         quic.transport_config(Arc::new(transport));
         let endpoint = quinn::Endpoint::server(quic, "127.0.0.1:0".parse()?)?;
-        let destination = PeerDestination::new(endpoint.local_addr()?, SERVER_NAME);
+        let destination = fixture_peer(endpoint.local_addr()?);
         let (closing, close) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
             let connection = endpoint.accept().await.ok_or("no connection")?.await?;
@@ -2325,7 +2466,7 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     datagrams.set_blocked(Direction::IngressToOwner, true);
     let list = [PeerCarrier::Http3, PeerCarrier::Http2];
     let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits, &list)?;
-    let destination = PeerDestination::new(wire.address, SERVER_NAME);
+    let destination = fixture_peer(wire.address);
 
     // One-way loss before setup prevents the QUIC handshake from reaching the
     // owner; the approved TCP carrier completes setup without dispatching the
@@ -2370,8 +2511,31 @@ async fn calls_move_between_transports_and_open_ones_stay_where_they_are() -> Te
     datagrams.set_blocked(Direction::OwnerToIngress, true);
     let ended = timeout(PATIENCE, second.recv_chunk()).await?;
     assert!(ended.is_err(), "{ended:?}");
+    // The draining HTTP/2 stream owns one link. Retaining the failed
+    // HTTP/3 stream still holds the other one. A pending call must resume
+    // when the caller drops that last handle, without acquiring a third.
+    let budget = client
+        .admission_directory()
+        .budget_for(wire.address.to_string())?;
+    let before = budget.usage().peer.connections;
+    assert_eq!((before.used, before.maximum), (2, 2));
     let call = exchange(&client, wire.address, "/echo", b"next");
-    assert_eq!(timeout(Duration::from_secs(2), call).await??, b"next");
+    tokio::pin!(call);
+    let resumed = timeout(Duration::from_secs(2), async {
+        tokio::select! {
+            result = &mut call => panic!("reused a held connection slot: {result:?}"),
+            () = async {
+                while budget.usage().peer.connections.limit_hits == before.limit_hits {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        drop(second);
+        call.await
+    })
+    .await??;
+    assert_eq!(resumed, b"next");
+    assert_eq!(budget.usage().peer.connections.high_water, 2);
     assert_eq!(in_use(&client).await, PeerCarrier::Http2);
     echoes(&mut first, b"still over HTTP/2").await?;
     client.shutdown().await?;
@@ -2407,7 +2571,7 @@ async fn a_cut_after_dispatch_is_not_replayed_on_another_carrier() -> TestResult
     let carriers = [PeerCarrier::Http3, PeerCarrier::Http2];
     let approved = pins(&[&b, &c]);
     let (client, identity) = client_of_list(&pki, &a, approved.clone(), limits.clone(), &carriers)?;
-    let destination = PeerDestination::new(wire.address, SERVER_NAME);
+    let destination = fixture_peer(wire.address);
 
     // Block request traffic only after the server has counted the mutation.
     // Its response head still gets through the unblocked reverse direction.
@@ -2607,7 +2771,7 @@ async fn asymmetric_tcp_directions_hold_independently_and_heal() -> TestResult {
     let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
     let wire = Wire::before(server.tcp).await?;
     let (client, _) = client(&pki, &a, pins(&[&b]), limits, PeerCarrier::Http2)?;
-    let destination = PeerDestination::new(wire.address, SERVER_NAME);
+    let destination = fixture_peer(wire.address);
 
     // A request already admitted by B completes over B-to-A while new A-to-B
     // bytes are held in the TCP fixture.
@@ -2734,7 +2898,7 @@ async fn a_preferred_replacement_drains_admitted_streams_and_refuses_fresh_opens
         let wire = Wire::before(server.tcp).await?;
         let list = [PeerCarrier::Http3, PeerCarrier::Http2];
         let (client, _) = client_of_list(&pki, &a, pins(&[&b]), limits, &list)?;
-        let destination = PeerDestination::new(wire.address, SERVER_NAME);
+        let destination = fixture_peer(wire.address);
         let held = client.connect(destination.clone()).await?;
         let ports = (wire.address, server.udp, server.tcp);
         assert_eq!(held.carrier(), PeerCarrier::Http2, "{most}: {ports:?}");
@@ -3055,7 +3219,7 @@ async fn a_peer_that_goes_silent_is_noticed() -> TestResult {
         let server = Server::start(&pki, &b, pins(&[&a]), limits.clone(), &TCP).await?;
         let wire = Wire::before(server.tcp).await?;
         let (client, _) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
-        let destination = PeerDestination::new(wire.address, SERVER_NAME);
+        let destination = fixture_peer(wire.address);
         let mut stream = client.open(destination, post("/echo")).await?;
         timeout(PATIENCE, stream.recv_response()).await??;
         // Quiet for two liveness timeouts, but still there.
@@ -3105,11 +3269,11 @@ async fn a_silent_peer_costs_a_call_a_second_over_tcp_too() -> TestResult {
         let wire = Wire::before(server.tcp).await?;
         let healthy = Server::start(&pki, &c, pins(&[&a]), limits.clone(), &TCP).await?;
         let (client, _) = client(&pki, &a, pins(&[&b, &c]), limits, carrier)?;
-        let healthy_to = PeerDestination::new(healthy.tcp, SERVER_NAME);
+        let healthy_to = fixture_peer(healthy.tcp);
         let mut healthy_stream = client.open(healthy_to, post("/echo")).await?;
         timeout(PATIENCE, healthy_stream.recv_response()).await??;
         echoes(&mut healthy_stream, b"before loss").await?;
-        let to = PeerDestination::new(wire.address, SERVER_NAME);
+        let to = fixture_peer(wire.address);
 
         // The answer takes longer than silence may last.
         let mut slow = client.open(to.clone(), post("/hold")).await?;
@@ -3197,7 +3361,7 @@ async fn a_replaced_key_is_used_for_new_requests_while_old_ones_finish() -> Test
     for carrier in TCP {
         let server = Server::start(&pki, &b, pins(&[&a, &next]), limits.clone(), &TCP).await?;
         let (client, identity) = client(&pki, &a, pins(&[&b]), limits.clone(), carrier)?;
-        let destination = PeerDestination::new(server.tcp, SERVER_NAME);
+        let destination = fixture_peer(server.tcp);
         let mut old = client.open(destination.clone(), post("/echo")).await?;
         timeout(PATIENCE, old.recv_response()).await??;
         let generation = identity.install(StagedPeerIdentity::from_pem(

@@ -364,33 +364,41 @@ theorem asking_target_iff_one (commands : Nat) :
     oneCommand commands = true ↔ commands = 1 := by
   simp [oneCommand]
 
-inductive ClientSetting where
-  | noEvict
-  | noTouch
-  deriving DecidableEq
-
 inductive ClientMode where
   | on
   | off
   deriving DecidableEq
 
-def clientCommand (setting : ClientSetting) (mode : ClientMode) : String × String :=
-  (match setting with
-    | .noEvict => "NO-EVICT"
-    | .noTouch => "NO-TOUCH",
-   match mode with
-    | .on => "ON"
-    | .off => "OFF")
+inductive ClientSetting where
+  | noEvict (mode : ClientMode)
+  | noTouch (mode : ClientMode)
+  | importSource (mode : ClientMode)
+  | capaRedirect
+  deriving DecidableEq
 
-theorem client_settings_map_to_one_exact_command
-    (setting : ClientSetting) (mode : ClientMode) :
-    clientCommand setting mode =
-      match setting, mode with
-      | .noEvict, .on => ("NO-EVICT", "ON")
-      | .noEvict, .off => ("NO-EVICT", "OFF")
-      | .noTouch, .on => ("NO-TOUCH", "ON")
-      | .noTouch, .off => ("NO-TOUCH", "OFF") := by
-  cases setting <;> cases mode <;> rfl
+def clientModeArgument : ClientMode → String
+  | .on => "ON"
+  | .off => "OFF"
+
+def clientCommand : ClientSetting → String × String
+  | .noEvict mode => ("NO-EVICT", clientModeArgument mode)
+  | .noTouch mode => ("NO-TOUCH", clientModeArgument mode)
+  | .importSource mode => ("IMPORT-SOURCE", clientModeArgument mode)
+  | .capaRedirect => ("CAPA", "redirect")
+
+theorem client_settings_map_to_one_exact_command (setting : ClientSetting) :
+    clientCommand setting =
+      match setting with
+      | .noEvict .on => ("NO-EVICT", "ON")
+      | .noEvict .off => ("NO-EVICT", "OFF")
+      | .noTouch .on => ("NO-TOUCH", "ON")
+      | .noTouch .off => ("NO-TOUCH", "OFF")
+      | .importSource .on => ("IMPORT-SOURCE", "ON")
+      | .importSource .off => ("IMPORT-SOURCE", "OFF")
+      | .capaRedirect => ("CAPA", "redirect") := by
+  cases setting with
+  | noEvict mode | noTouch mode | importSource mode => cases mode <;> rfl
+  | capaRedirect => rfl
 
 inductive Shutdown where
   | stop

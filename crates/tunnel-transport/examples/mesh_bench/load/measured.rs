@@ -1,0 +1,254 @@
+//! Repeated, finite, fully validated calls for the closed-loop collector.
+use std::{
+    collections::HashMap,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+use mesh_test_support::measurement::{LogicalOperation, OperationOutcome};
+use mesh_transport::isolation::WorkClass;
+use tokio::{
+    task::JoinSet,
+    time::{Instant, sleep, timeout_at},
+};
+
+use super::{
+    Bodies, CallRecorder, Client, Error, MAX_MEASURED_CALL_TIMEOUT, Outcome, ReplyMismatch, Window,
+    admitted, call_with_pause, number,
+};
+
+pub(super) struct Measured {
+    callers: u64,
+    class: WorkClass,
+    input: usize,
+    output: u64,
+    charge: usize,
+    wait: bool,
+    pause: Duration,
+    path: String,
+    admission: Option<Arc<admitted::Phase>>,
+    recorder: Arc<CallRecorder>,
+}
+
+struct Attempt {
+    result: Result<u64, Error>,
+    outcome: OperationOutcome,
+    queue_delay: Option<Duration>,
+    attempts: u32,
+}
+
+impl Measured {
+    pub(super) fn new(
+        class: WorkClass,
+        route: &str,
+        values: &HashMap<String, String>,
+        pause: Duration,
+        admission: Option<Arc<admitted::Phase>>,
+        recorder: Arc<CallRecorder>,
+    ) -> Result<Self, Error> {
+        let input = usize::try_from(number(values, "in", 256))?;
+        let output = number(values, "out", 1024);
+        Ok(Self {
+            callers: number(values, "c", 32),
+            class,
+            input,
+            output,
+            pause,
+            admission,
+            recorder,
+            charge: admitted::charge(input, output)?,
+            wait: number(values, "wait", 1) == 1,
+            path: format!("{route}?in={input}&out={output}"),
+        })
+    }
+
+    async fn perform(&self, client: &Client, bodies: &Bodies, submitted: Instant) -> Attempt {
+        let deadline = submitted + MAX_MEASURED_CALL_TIMEOUT;
+        let permit = match admitted::admit(
+            self.admission.as_deref(),
+            self.class,
+            self.charge,
+            submitted,
+            deadline,
+        )
+        .await
+        {
+            Ok(permit) => permit,
+            Err(error) => {
+                return Attempt {
+                    outcome: admitted::refusal(&error),
+                    result: Err(error.into()),
+                    queue_delay: Some(submitted.elapsed()),
+                    attempts: 0,
+                };
+            }
+        };
+        let queue_delay = permit.queued;
+        let response = timeout_at(
+            deadline,
+            call_with_pause::<true>(
+                client,
+                bodies,
+                &self.path,
+                self.input,
+                self.output,
+                self.wait,
+                self.pause,
+            ),
+        )
+        .await;
+        drop(permit);
+        let (result, outcome) = match response {
+            Ok(Ok(bytes)) => (Ok(bytes), OperationOutcome::Verified),
+            Ok(Err(error)) if error.as_ref().downcast_ref::<ReplyMismatch>().is_some() => {
+                (Err(error), OperationOutcome::CorruptResponse)
+            }
+            Ok(Err(error)) => (Err(error), OperationOutcome::Error),
+            Err(_) => (
+                Err("measured operation exceeded its deadline".into()),
+                OperationOutcome::TimedOut,
+            ),
+        };
+        Attempt {
+            result,
+            outcome,
+            queue_delay,
+            attempts: 1,
+        }
+    }
+
+    async fn worker(&self, client: &Client, bodies: &Bodies, window: Window) -> Outcome {
+        let mut outcome = Outcome::default();
+        loop {
+            let submitted_at = Instant::now();
+            if submitted_at >= window.end {
+                break;
+            }
+            let id = if window.holds(submitted_at) {
+                let Some(id) = self.recorder.start() else {
+                    break;
+                };
+                Some(id)
+            } else {
+                None
+            };
+            let attempt = self.perform(client, bodies, submitted_at).await;
+            let completed_at = Instant::now();
+            let useful_bytes = match &attempt.result {
+                Ok(bytes) => {
+                    if window.holds(completed_at) {
+                        outcome.verified_call(self.input, self.output);
+                        outcome.call_completions += 1;
+                        outcome.bytes += *bytes;
+                        outcome.warmup_completions += u64::from(id.is_none());
+                    } else if id.is_some() {
+                        outcome.drained_completions += 1;
+                    }
+                    *bytes
+                }
+                Err(error) => {
+                    outcome.failed(error);
+                    outcome.refusals += u64::from(attempt.outcome == OperationOutcome::Rejected);
+                    outcome.timeouts += u64::from(attempt.outcome == OperationOutcome::TimedOut);
+                    0
+                }
+            };
+            if let Some(id) = id {
+                outcome.measurement_operations.push(LogicalOperation {
+                    id,
+                    submitted_at: submitted_at.into_std(),
+                    completed_at: completed_at.into_std(),
+                    queue_delay: attempt.queue_delay,
+                    outcome: attempt.outcome,
+                    attempts: attempt.attempts,
+                    retries: 0,
+                    duplicate_attempts: 0,
+                    corrupt_responses: u32::from(
+                        attempt.outcome == OperationOutcome::CorruptResponse,
+                    ),
+                    attempted_wire_bytes: None,
+                    useful_bytes,
+                });
+                self.recorder.finish();
+            }
+            if attempt.result.is_err() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+        outcome
+    }
+
+    pub(super) async fn run(
+        self: Arc<Self>,
+        client: Arc<Client>,
+        bodies: Arc<Bodies>,
+        window: Window,
+    ) -> Outcome {
+        let mut tasks = JoinSet::new();
+        for _ in 0..self.callers {
+            let (client, bodies, plan) = (client.clone(), bodies.clone(), self.clone());
+            tasks.spawn(async move { plan.worker(&client, &bodies, window).await });
+        }
+        let mut outcome = Outcome::default();
+        while let Some(done) = tasks.join_next().await {
+            outcome.merge(done.expect("a measured exchange task"));
+        }
+        outcome.peak_in_flight = self.recorder.peak_in_flight.load(Ordering::Relaxed);
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Options,
+        load::{call_measurement, finish_call_measurement, parse},
+    };
+
+    #[test]
+    fn headline_percentiles_follow_nearest_rank_and_the_sample_threshold() {
+        // A single 2.979s tail out of 66 must be the nearest-rank p99.
+        let start = Instant::now() - Duration::from_secs(5);
+        let window = Window {
+            start,
+            end: start + Duration::from_secs(4),
+        };
+        for (minimum, expected) in [(5, "2979.000000"), (100, "null")] {
+            let controls = parse(&format!("c=2,in=1,out=1,min-samples={minimum}"));
+            let measurement = call_measurement(
+                &Options::default(),
+                &controls,
+                "h3",
+                1,
+                start,
+                Duration::ZERO,
+                Duration::from_secs(4),
+            )
+            .unwrap();
+            let operations = (0..66)
+                .map(|id| {
+                    let submitted = start.into_std() + Duration::from_millis(id * 10);
+                    let latency = Duration::from_millis(if id == 65 { 2979 } else { 3 });
+                    LogicalOperation {
+                        id,
+                        submitted_at: submitted,
+                        completed_at: submitted + latency,
+                        queue_delay: Some(Duration::ZERO),
+                        outcome: OperationOutcome::Verified,
+                        attempts: 1,
+                        retries: 0,
+                        duplicate_attempts: 0,
+                        corrupt_responses: 0,
+                        attempted_wire_bytes: None,
+                        useful_bytes: 2,
+                    }
+                })
+                .collect();
+            let record = finish_call_measurement(measurement, operations, 1).unwrap();
+            let json = Outcome::default().json("call", window, Some(&record));
+            assert!(json.contains("\"latency_samples\":66,"));
+            assert!(json.contains(&format!("\"p99_ms\":{expected},")));
+        }
+    }
+}

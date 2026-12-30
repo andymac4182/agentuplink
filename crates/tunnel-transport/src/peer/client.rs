@@ -17,12 +17,14 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use mesh_transport::admission::{AdmissionBudget, AdmissionReservation, AdmissionResource};
+use mesh_transport::http3::{SettingsError, wait_for_peer_settings_until};
 use mesh_transport::pool::{self, IdleEviction, LinkUsage, Pool};
 
 use super::{
     ClientConnection, ClientConnectionEvent, ClientConnectionEvents, ConnectionTasks,
-    PeerAdmission, PeerClientStream, PeerConnectionHandle, PeerDestination, PeerLink,
-    PeerPinSnapshot, PeerPolicyId, PeerPool, PeerPoolConnectionStats, PeerPoolStats,
+    PeerAdmission, PeerAdmissionDirectory, PeerClientStream, PeerConnectionHandle, PeerDestination,
+    PeerLink, PeerPinSnapshot, PeerPolicyId, PeerPool, PeerPoolConnectionStats, PeerPoolStats,
     PeerRequestPolicy, PeerTransportError, PeerTransportLimits, RequestSender, SharedPeerPins,
     VerifyPinSnapshot, choice, configure_quic_connection, map_probe_error, observe_h2_goaway,
     planned_drain_result, publish_client_connection_event, remote_goaway_observed,
@@ -42,6 +44,13 @@ pub(super) struct Dialed {
     pub(super) driver_task: JoinHandle<Result<(), PeerTransportError>>,
 }
 
+fn map_settings_error(error: SettingsError) -> PeerTransportError {
+    match error {
+        SettingsError::Timeout => PeerTransportError::Timeout,
+        SettingsError::Connection(error) => PeerTransportError::H3(error.to_string()),
+    }
+}
+
 /// An on-demand authenticated peer client with one pooled connection and one
 /// in-flight dial per destination.
 #[derive(Clone)]
@@ -50,6 +59,8 @@ pub struct PeerClient {
     pub(super) pin_provider: SharedPeerPins,
     pub(super) limits: PeerTransportLimits,
     pub(super) connections: Arc<Semaphore>,
+    /// Bounded peer scopes and their shared global resource limits.
+    pub(super) admission: Arc<PeerAdmissionDirectory>,
     pub(super) pool: PeerPool,
     /// What this client's connections have in common ([`PeerPolicyId`]).
     pub(super) policy: PeerPolicyId,
@@ -80,10 +91,12 @@ impl PeerClient {
         limits: PeerTransportLimits,
     ) -> Result<Self, PeerTransportError> {
         limits.validate()?;
+        let admission = Arc::new(limits.default_admission_directory()?);
         Ok(Self {
             endpoint,
             pin_provider,
             connections: Arc::new(Semaphore::new(limits.max_connections)),
+            admission,
             pool: PeerPool::default(),
             policy: PeerPolicyId::unique(),
             cancel: CancellationToken::new(),
@@ -91,6 +104,32 @@ impl PeerClient {
             local_identity: None,
             dialers: Arc::new([choice::Dialer::Quic]),
         })
+    }
+
+    /// Share one bounded peer/global admission directory across clients in
+    /// the same caller-selected trust domain. Destinations with a canonical
+    /// peer ID use it as their key; standalone destinations use their TLS
+    /// server name. Its peer entries, global limits and lifetime are owned by
+    /// the caller. A different directory starts a new pool policy. Existing
+    /// clients and their connections keep their original resource charges.
+    #[must_use]
+    pub fn with_admission_directory(mut self, admission: Arc<PeerAdmissionDirectory>) -> Self {
+        if !Arc::ptr_eq(&self.admission, &admission) {
+            // A clone must never dispatch through a link charged to the old
+            // directory. The pool and its outer connection limit stay shared.
+            self.policy = PeerPolicyId::unique();
+            self.admission = admission;
+        }
+        self
+    }
+
+    /// Clone the peer/global admission directory installed on this client.
+    ///
+    /// A relay can pass this handle to its inbound [`PeerServer`](super::PeerServer)
+    /// so both directions share the same configured resource ceilings.
+    #[must_use]
+    pub fn admission_directory(&self) -> Arc<PeerAdmissionDirectory> {
+        Arc::clone(&self.admission)
     }
 
     /// Track the rotating local identity this client's endpoint presents.
@@ -238,6 +277,10 @@ impl PeerClient {
         if current_pins.is_empty() {
             return Err(PeerTransportError::PinsUnavailable);
         }
+        let budget = self
+            .admission
+            .budget_for(destination.admission_key().to_owned())?;
+        let queued = budget.try_reserve(AdmissionResource::QueuedWork, 1)?;
         let deadline = Instant::now() + self.limits.handshake_timeout;
         let request = pool::Request {
             key: destination.into_key(self.policy),
@@ -250,7 +293,17 @@ impl PeerClient {
         };
         let pool::Checkout { handle, try_better } = self
             .pool()
-            .checkout(request, |dial| self.dial_in_turn(dial))
+            .checkout_prepared(
+                request,
+                move |deadline| async move {
+                    let connection = budget
+                        .reserve_until(AdmissionResource::Connections, 1, deadline)
+                        .await?;
+                    drop(queued);
+                    Ok(connection)
+                },
+                move |dial, connection| self.dial_in_turn(dial, connection),
+            )
             .await?;
         self.check_checkout(handle.link()).await?;
         if try_better {
@@ -281,14 +334,16 @@ impl PeerClient {
     pub(super) async fn dial_in_turn(
         &self,
         dial: pool::Dial<choice::Choices>,
+        connection_admission: AdmissionReservation,
     ) -> Result<Arc<ClientConnection>, PeerTransportError> {
         let order = choice::order(self.dialers.len(), dial.begin_with);
-        self.dial_with(
+        self.dial_with_admission(
             dial.permit,
             PeerDestination::from_key(dial.key),
             dial.epoch,
             dial.deadline,
             &order,
+            connection_admission,
         )
         .await
         .map_err(|error| match error {
@@ -316,23 +371,59 @@ impl PeerClient {
         deadline: Instant,
         order: &[usize],
     ) -> Result<Arc<ClientConnection>, PeerTransportError> {
-        let choice::Reached {
-            carrier,
-            dialed:
-                Dialed {
-                    link: connection,
-                    identity,
-                    sender,
-                    driver_task,
-                },
-            cancel: connection_cancel,
-            phase,
-            usage,
-            last_look,
-        } = choice::first_to_connect(&self.dialers, order, |carrier| {
-            self.reach(&destination, deadline, carrier)
-        })
-        .await?;
+        if self.cancel.is_cancelled() {
+            return Err(PeerTransportError::Cancelled);
+        }
+        let budget = self
+            .admission
+            .budget_for(destination.admission_key().to_owned())?;
+        let queued = budget.try_reserve(AdmissionResource::QueuedWork, 1)?;
+        let connection_admission = budget.try_reserve(AdmissionResource::Connections, 1)?;
+        drop(queued);
+        self.dial_with_admission(
+            connection_permit,
+            destination,
+            local_generation,
+            deadline,
+            order,
+            connection_admission,
+        )
+        .await
+    }
+
+    async fn dial_with_admission(
+        &self,
+        connection_permit: OwnedSemaphorePermit,
+        destination: PeerDestination,
+        local_generation: u64,
+        deadline: Instant,
+        order: &[usize],
+        connection_admission: AdmissionReservation,
+    ) -> Result<Arc<ClientConnection>, PeerTransportError> {
+        let attempt_budget = connection_admission.budget().clone();
+        let mut first_admission = Some(connection_admission);
+        let (reached, connection_admission) =
+            choice::first_to_connect(&self.dialers, order, |carrier| {
+                let initial = first_admission.take();
+                let budget = attempt_budget.clone();
+                let destination = destination.clone();
+                let client = self;
+                async move {
+                    let admission =
+                        Self::reserve_carrier_attempt(&budget, initial, deadline).await?;
+                    let until = choice::attempt_deadline(&budget, order, carrier, deadline);
+                    let reached = client.reach(&destination, until, carrier).await?;
+                    Ok((reached, admission))
+                }
+            })
+            .await?;
+        let (carrier, dialed, connection_cancel, phase, usage, last_look) = reached.into_parts();
+        let Dialed {
+            link: connection,
+            identity,
+            sender,
+            driver_task,
+        } = dialed;
         let pin_watcher = spawn_pin_watcher(
             &identity,
             &self.pin_provider,
@@ -357,6 +448,7 @@ impl PeerClient {
             tasks: ConnectionTasks::new(driver_task, pin_watcher),
             usage,
             connection_bytes: Arc::new(AtomicUsize::new(0)),
+            connection_admission,
             limits: self.limits.clone(),
             cancel: connection_cancel,
             phase,
@@ -367,6 +459,27 @@ impl PeerClient {
             _connection_permit: connection_permit,
         });
         Ok(pooled)
+    }
+
+    /// Reserve each physical carrier handshake separately. The checkout's
+    /// first reservation is supplied by the pool-preparation phase; a racing
+    /// or retry carrier gets its own bounded queue and connection admission.
+    /// A losing connected carrier is closed and its driver aborted before its
+    /// reservation is released.
+    pub(super) async fn reserve_carrier_attempt(
+        budget: &AdmissionBudget,
+        initial: Option<AdmissionReservation>,
+        deadline: Instant,
+    ) -> Result<AdmissionReservation, PeerTransportError> {
+        if let Some(initial) = initial {
+            return Ok(initial);
+        }
+        let queued = budget.try_reserve(AdmissionResource::QueuedWork, 1)?;
+        let admission = budget
+            .reserve_until(AdmissionResource::Connections, 1, deadline)
+            .await?;
+        drop(queued);
+        Ok(admission)
     }
 
     /// Connect to `destination` over one carrier.
@@ -392,8 +505,8 @@ impl PeerClient {
         };
         Ok(choice::Reached {
             carrier,
-            dialed,
-            cancel,
+            dialed: Some(dialed),
+            cancel: Some(cancel),
             phase,
             usage,
             last_look,
@@ -522,9 +635,13 @@ impl PeerClient {
         if self.dialers.len() > 1 {
             // QUIC alone proves the key. Another carrier may work where this
             // peer never gets to HTTP/3 ([`tcp::start_client`]).
-            with_checkout_deadline(&self.cancel, deadline, driver.wait_for_peer_settings())
-                .await?
-                .map_err(|error| PeerTransportError::H3(error.to_string()))?;
+            with_checkout_deadline(
+                &self.cancel,
+                deadline,
+                wait_for_peer_settings_until(deadline, driver.wait_for_peer_settings()),
+            )
+            .await?
+            .map_err(map_settings_error)?;
         }
         let driver_cancel = connection_cancel.clone();
         let driver_phase = phase.clone();

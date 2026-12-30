@@ -9,6 +9,7 @@ pub use collector::BoundedBody;
 pub use headers::strip_connection_headers;
 
 use bytes::{Buf, Bytes};
+use std::fmt;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -50,6 +51,30 @@ pub enum LimitExceeded {
     Body { observed: usize, maximum: usize },
 }
 
+/// A transport-owned limit shared across multiple connections.
+///
+/// Reserve all requested bytes or leave the limit unchanged. On success
+/// the body calls release once, when the last owner drops its charge.
+/// Both operations must be synchronous, nonblocking and panic-free.
+pub trait SharedByteLimit: fmt::Debug + Send + Sync {
+    /// Admit a positive byte count, rolling back any partial reservation.
+    fn reserve(&self, bytes: usize) -> Result<(), LimitExceeded>;
+    /// Release a previously admitted count and notify waiting operations.
+    fn release(&self, bytes: usize);
+}
+
+/// Opaque handle to a transport's byte policy. Only body charges can release
+/// the bytes reserved through this handle.
+#[derive(Clone, Debug)]
+pub struct SharedByteBudget(Arc<dyn SharedByteLimit>);
+
+impl SharedByteBudget {
+    /// Attach a transport-owned limit without exposing its counters.
+    pub fn new(limit: impl SharedByteLimit + 'static) -> Self {
+        Self(Arc::new(limit))
+    }
+}
+
 /// In-flight bytes on one stream and its shared connection.
 #[derive(Debug)]
 pub struct BodyBudget {
@@ -59,6 +84,7 @@ pub struct BodyBudget {
     max_stream: usize,
     max_connection: usize,
     max_chunk: usize,
+    shared: Option<SharedByteBudget>,
 }
 
 /// One of the two directions sharing a body budget. Retained charges can
@@ -75,6 +101,25 @@ impl BodyDirection {
         max_chunk: usize,
     ) -> (Self, Self) {
         let budget = BodyBudget::new(connection, max_stream, max_connection, max_chunk);
+        (Self(budget.clone()), Self(budget))
+    }
+
+    /// Create exactly two directions over one body budget that also reserves
+    /// each byte against the supplied shared peer and global limits.
+    pub fn pair_with_shared_bytes(
+        connection: Arc<AtomicUsize>,
+        max_stream: usize,
+        max_connection: usize,
+        max_chunk: usize,
+        shared: Option<SharedByteBudget>,
+    ) -> (Self, Self) {
+        let budget = BodyBudget::new_with_shared_bytes(
+            connection,
+            max_stream,
+            max_connection,
+            max_chunk,
+            shared,
+        );
         (Self(budget.clone()), Self(budget))
     }
 
@@ -97,6 +142,18 @@ impl BodyBudget {
         max_connection: usize,
         max_chunk: usize,
     ) -> Arc<Self> {
+        Self::new_with_shared_bytes(connection, max_stream, max_connection, max_chunk, None)
+    }
+
+    /// Use the same connection counter and shared byte limits for every
+    /// stream on a connection.
+    pub fn new_with_shared_bytes(
+        connection: Arc<AtomicUsize>,
+        max_stream: usize,
+        max_connection: usize,
+        max_chunk: usize,
+        shared: Option<SharedByteBudget>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             direction_closed: AtomicBool::new(false),
             stream: AtomicUsize::new(0),
@@ -104,6 +161,7 @@ impl BodyBudget {
             max_stream,
             max_connection,
             max_chunk,
+            shared,
         })
     }
 
@@ -174,6 +232,14 @@ impl BodyBudget {
         }
         reserve_counter(&self.stream, length, self.max_stream)?;
         if let Err(error) = reserve_counter(&self.connection, length, self.max_connection) {
+            self.stream.fetch_sub(length, Ordering::AcqRel);
+            return Err(error);
+        }
+        if length != 0
+            && let Some(shared) = &self.shared
+            && let Err(error) = shared.0.reserve(length)
+        {
+            self.connection.fetch_sub(length, Ordering::AcqRel);
             self.stream.fetch_sub(length, Ordering::AcqRel);
             return Err(error);
         }
@@ -309,6 +375,11 @@ impl Drop for BodyCharge {
         self.budget
             .connection
             .fetch_sub(self.length, Ordering::AcqRel);
+        if self.length != 0
+            && let Some(shared) = &self.budget.shared
+        {
+            shared.0.release(self.length);
+        }
     }
 }
 
@@ -324,6 +395,9 @@ fn reserve_counter(
         }
     })
 }
+
+#[cfg(test)]
+mod budget_checks;
 
 #[cfg(test)]
 mod tests {
@@ -574,5 +648,44 @@ mod tests {
         assert_eq!(budget.stream_bytes(), usize::MAX);
         drop(held);
         assert_eq!(budget.connection_bytes(), 0);
+    }
+
+    #[derive(Debug)]
+    struct TestLimit(Arc<AtomicUsize>);
+
+    impl SharedByteLimit for TestLimit {
+        fn reserve(&self, bytes: usize) -> Result<(), LimitExceeded> {
+            assert!(bytes > 0);
+            reserve_counter(&self.0, bytes, 4)
+        }
+
+        fn release(&self, bytes: usize) {
+            assert!(bytes > 0);
+            assert!(self.0.fetch_sub(bytes, Ordering::AcqRel) >= bytes);
+        }
+    }
+
+    #[test]
+    fn shared_refusal_rolls_back_local_charges_and_only_the_last_owner_releases() {
+        let used = Arc::new(AtomicUsize::new(0));
+        let limit = SharedByteBudget::new(TestLimit(used.clone()));
+        let (send, recv) =
+            BodyDirection::pair_with_shared_bytes(Arc::default(), 8, 8, 8, Some(limit));
+        drop(send.budget().reserve(0).unwrap());
+        let chunk = recv.budget().receive(Bytes::from_static(b"data")).unwrap();
+        let retained = chunk.clone();
+        assert!(matches!(
+            send.budget().reserve(1),
+            Err(LimitExceeded::Body {
+                observed: 5,
+                maximum: 4
+            })
+        ));
+        assert_eq!(send.budget().stream_bytes(), 4);
+        assert_eq!(recv.budget().connection_bytes(), 4);
+        drop((send, recv, chunk));
+        assert_eq!(used.load(Ordering::Acquire), 4);
+        drop(retained);
+        assert_eq!(used.load(Ordering::Acquire), 0);
     }
 }

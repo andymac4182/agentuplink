@@ -2,7 +2,8 @@
 //! The synthetic ACP agent fixture binary.
 //!
 //! * `tunnel-acp-fixture agent` serves the deterministic v1 agent on stdio.
-//!   With `--hold-after-eof` it stays alive on stdin closure for forced-stop tests.
+//!   `--session-options` advertises setup options; `--hold-after-eof` keeps it
+//!   alive on stdin closure for forced-stop tests.
 //! * `tunnel-acp-fixture detached <pid-file>` is the descendant that calls
 //!   `setsid` and deliberately outlives its process group.
 //! * `tunnel-acp-fixture helper <pid-file>` is the in-group control: the same
@@ -21,12 +22,17 @@ async fn main() -> std::process::ExitCode {
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     match arguments.first().map(String::as_str) {
         Some(mode) if mode == AGENT_MODE => {
-            let hold = match &arguments[1..] {
-                [] => false,
-                [option] if option == "--hold-after-eof" => true,
-                _ => return std::process::ExitCode::from(2),
-            };
-            tunnel_acp_fixture::run_agent().await;
+            let options = &arguments[1..];
+            if options
+                .iter()
+                .any(|option| option != "--hold-after-eof" && option != "--session-options")
+                || options.len() > 2
+            {
+                return std::process::ExitCode::from(2);
+            }
+            let hold = options.iter().any(|option| option == "--hold-after-eof");
+            let session_options = options.iter().any(|option| option == "--session-options");
+            tunnel_acp_fixture::run_agent_with_session_options(session_options).await;
             if hold {
                 // The supervisor must stop this child. Keep the fixture bounded
                 // even if its parent disappears without cleaning it up.

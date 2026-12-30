@@ -1551,7 +1551,7 @@ pub(crate) async fn main() -> ExitCode {
         [command] if command == "verify-m7-owner-lease-expiry" => {
             boxed(move || async move {
             match tokio::time::timeout(
-                Duration::from_secs(240),
+                Duration::from_secs(300),
                 tunnel_test_harness::production_cluster::verify_owner_lease_expiry(),
             )
             .await
@@ -1559,12 +1559,18 @@ pub(crate) async fn main() -> ExitCode {
                 Ok(result) => result.and_then(|evidence| {
                     require_m7_owner_lease_expiry_evidence(&evidence)?;
                     println!(
-                        "M7 owner lease expiry passed: relays={} seeded_epoch={} original_epoch={} generation_preserved={} baseline_echo={} paused_connections={} present_after_barrier={} expired_while_partitioned={} absent_after_lease_deadline={} lease_expiry_ms={} lease_deadline_margin_ms={} dispatch_unchanged={} stale_release_refused_after_expiry={} successor_scope={} successor_epoch={} successor_fresh_session={} stale_release_refused_after_successor={} successor_token_unchanged={} successor_echo={} peak_sockets={} elapsed_ms={}",
+                        "M7 owner lease expiry passed: relays={} seeded_epoch={} original_epoch={} generation_preserved={} baseline_echo={} one_way_dropped_replies={} one_way_dispatches={} pending_before_heal={} held_reply_recovered={} fresh_echo_after_heal={} peer_recovery_ms={} paused_connections={} present_after_barrier={} expired_while_partitioned={} absent_after_lease_deadline={} lease_expiry_ms={} lease_deadline_margin_ms={} dispatch_unchanged={} stale_release_refused_after_expiry={} stale_renew_refused_after_expiry={} successor_scope={} successor_epoch={} successor_fresh_session={} stale_release_refused_after_successor={} stale_renew_refused_after_successor={} stale_reclaim_busy={} successor_token_unchanged={} successor_echo={} cleanup_completed={} peak_sockets={} elapsed_ms={}",
                         evidence.relay_count,
                         evidence.seeded_epoch,
                         evidence.original_epoch,
                         evidence.catalog_generation_preserved,
                         evidence.baseline_echo,
+                        evidence.one_way_peer.blocked_replies,
+                        evidence.one_way_peer.owner_dispatch_delta,
+                        evidence.one_way_peer.call_pending_before_heal,
+                        evidence.one_way_peer.held_reply_recovered,
+                        evidence.one_way_peer.fresh_echo_after_heal,
+                        evidence.one_way_peer.recovery_elapsed_ms,
                         evidence.paused_redis_connections,
                         evidence.owner_present_after_barrier,
                         evidence.owner_expired_while_partitioned,
@@ -1573,19 +1579,23 @@ pub(crate) async fn main() -> ExitCode {
                         evidence.lease_deadline_margin_ms,
                         evidence.expired_owner_dispatch_unchanged,
                         evidence.stale_release_refused_after_expiry,
+                        evidence.stale_renewal_refused_after_expiry,
                         evidence.successor_scope_matched,
                         evidence.successor_epoch,
                         evidence.successor_fresh_session,
                         evidence.stale_release_refused_after_successor,
+                        evidence.stale_renewal_refused_after_successor,
+                        evidence.stale_reclaim_refused_after_successor,
                         evidence.successor_token_unchanged,
                         evidence.successor_echo,
+                        evidence.cleanup_completed,
                         evidence.fanout_peak_open,
                         evidence.elapsed_ms,
                     );
                     Ok(())
                 }),
                 Err(_) => Err(HarnessError::Timeout(
-                    "M7 owner-lease expiry acceptance exceeded 240 seconds".to_owned(),
+                    "M7 owner-lease expiry acceptance exceeded 300 seconds".to_owned(),
                 )),
             }
             })
@@ -4382,9 +4392,21 @@ mod tests {
             successor_fresh_session: true,
             stale_release_refused_after_successor: true,
             successor_token_unchanged: true,
+            stale_renewal_refused_after_expiry: true,
+            stale_renewal_refused_after_successor: true,
+            stale_reclaim_refused_after_successor: true,
+            one_way_peer: tunnel_test_harness::production_cluster::OneWayPeerEvidence {
+                blocked_replies: 2,
+                owner_dispatch_delta: 1,
+                call_pending_before_heal: true,
+                held_reply_recovered: true,
+                fresh_echo_after_heal: true,
+                recovery_elapsed_ms: 100,
+            },
             successor_echo: true,
             fanout_peak_open: 2,
             elapsed_ms: 90_000,
+            cleanup_completed: true,
         }
     }
 
@@ -4768,6 +4790,47 @@ mod tests {
         assert_lease_flag!(stale_release_refused_after_successor);
         assert_lease_flag!(successor_token_unchanged);
         assert_lease_flag!(successor_echo);
+        assert_lease_flag!(stale_renewal_refused_after_expiry);
+        assert_lease_flag!(stale_renewal_refused_after_successor);
+        assert_lease_flag!(stale_reclaim_refused_after_successor);
+        assert_lease_flag!(cleanup_completed);
+
+        let mut no_blocked_reply = owner_lease_expiry_evidence();
+        no_blocked_reply.one_way_peer.blocked_replies = 0;
+        assert_rejected(
+            require_m7_owner_lease_expiry_evidence(&no_blocked_reply),
+            "one-way owner-to-ingress cut suppressed no replies",
+        );
+        let mut duplicate_owner_dispatch = owner_lease_expiry_evidence();
+        duplicate_owner_dispatch.one_way_peer.owner_dispatch_delta = 2;
+        assert_rejected(
+            require_m7_owner_lease_expiry_evidence(&duplicate_owner_dispatch),
+            "one-way owner-to-ingress cut dispatched 2 application requests",
+        );
+        let mut early_peer_recovery = owner_lease_expiry_evidence();
+        early_peer_recovery.one_way_peer.call_pending_before_heal = false;
+        assert_rejected(
+            require_m7_owner_lease_expiry_evidence(&early_peer_recovery),
+            "call_pending_before_heal",
+        );
+        let mut no_held_reply_recovery = owner_lease_expiry_evidence();
+        no_held_reply_recovery.one_way_peer.held_reply_recovered = false;
+        assert_rejected(
+            require_m7_owner_lease_expiry_evidence(&no_held_reply_recovery),
+            "held_reply_recovered",
+        );
+        let mut no_fresh_peer_echo = owner_lease_expiry_evidence();
+        no_fresh_peer_echo.one_way_peer.fresh_echo_after_heal = false;
+        assert_rejected(
+            require_m7_owner_lease_expiry_evidence(&no_fresh_peer_echo),
+            "fresh_echo_after_heal",
+        );
+        let mut slow_peer_recovery = owner_lease_expiry_evidence();
+        slow_peer_recovery.one_way_peer.recovery_elapsed_ms = 20_000;
+        assert_rejected(
+            require_m7_owner_lease_expiry_evidence(&slow_peer_recovery),
+            "one-way owner-to-ingress recovery exceeded its bound",
+        );
 
         let mut wrong_relay_count = owner_lease_expiry_evidence();
         wrong_relay_count.relay_count = 2;

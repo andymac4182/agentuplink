@@ -358,7 +358,7 @@ pub use ownership::{
 };
 mod owner_lease_expiry;
 pub use owner_lease_expiry::{
-    OwnerLeaseExpiryEvidence, validate_owner_lease_expiry_evidence,
+    OneWayPeerEvidence, OwnerLeaseExpiryEvidence, validate_owner_lease_expiry_evidence,
     verify as verify_owner_lease_expiry,
 };
 mod tenant_race;
@@ -5830,6 +5830,27 @@ impl ProductionCluster {
             self.require_running_peer_never_excused(target_node_id)?;
         }
         Ok(())
+    }
+
+    /// Suppress only replies sent by `target_node_id` to `source_node_id`.
+    /// Request packets in the reverse direction continue to reach the target.
+    fn set_peer_reply_suppression_from(
+        &self,
+        target_node_id: &str,
+        source_node_id: &str,
+        suppress: bool,
+    ) -> Result<usize> {
+        let proxy = self.peer_proxies.get(target_node_id).ok_or_else(|| {
+            HarnessError::InvalidInput(format!(
+                "production relay {target_node_id} has no peer proxy"
+            ))
+        })?;
+        let source_addr = self.relay(source_node_id)?.peer_source_addr;
+        let suppressed = proxy.suppress_replies(suppress.then_some(source_addr));
+        if !suppress {
+            self.require_running_peer_never_excused(target_node_id)?;
+        }
+        Ok(suppressed)
     }
 
     /// Checked whenever a cut peer path is restored (E1-14, E1-26).  Every

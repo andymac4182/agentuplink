@@ -61,6 +61,7 @@ use tunnel_acp::lifecycle::{LifecycleRule, PermissionOutcome, RequestId};
 use tunnel_acp::message::{
     AcpMessage, AcpRejection, AcpRule, MessageKind, validate_delete, validate_get, validate_post,
 };
+use tunnel_acp::session_options::SessionOptions;
 use tunnel_acp::{AcpLimits, AcpProfile};
 use tunnel_http_bridge::body::collect_limited;
 use tunnel_http_bridge::{ChannelBody, Profile};
@@ -573,6 +574,9 @@ struct Connection {
     /// in-process bridge.
     principal: Option<String>,
     workspace: String,
+    /// The parsed session options capability from this connection's own agent
+    /// initialization result, plus the pure setup and response validation.
+    session_options: SessionOptions,
     limits: AcpLimits,
     /// The connection GET's window and a session GET's window, bounded
     /// separately (task row M8-C12).
@@ -1145,6 +1149,7 @@ impl AcpExport {
             supervisor.drain().await;
             return Ok(self.refuse(&rejected));
         }
+        let session_options = SessionOptions::from_initialize_response(&result);
 
         let stream = Target::new();
         let (commands, inbox) = mpsc::channel(CONNECTION_COMMAND_QUEUE);
@@ -1153,6 +1158,7 @@ impl AcpExport {
             supervisor,
             principal: binding,
             workspace: validated.workspace.to_string_lossy().into_owned(),
+            session_options,
             limits: validated.limits,
             connection_subscribe_deadline: validated.connection_subscribe_deadline,
             session_subscribe_deadline: validated.session_subscribe_deadline,
@@ -1262,12 +1268,24 @@ impl AcpExport {
                 Bytes::from_static(b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"cwd must be the configured workspace and mcpServers must be empty\"},\"id\":null}"),
             );
         }
+        if connection
+            .session_options
+            .validate_session_setup(&params)
+            .is_err()
+        {
+            return json_response(
+                StatusCode::BAD_REQUEST,
+                Bytes::from_static(b"{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32602,\"message\":\"configOptions require the advertised session options capability and valid entries\"},\"id\":null}"),
+            );
+        }
         let host_id = message.id.clone().unwrap_or(Value::Null);
         let connection = Arc::clone(connection);
         let counters = Arc::clone(&self.inner.counters);
         // 202 now; the result travels on the connection GET.
         tokio::spawn(async move {
-            let Ok(session) = connection.supervisor.new_session_with(params).await else {
+            let Ok((session, agent_result)) =
+                connection.supervisor.new_session_with_result(params).await
+            else {
                 return;
             };
             counters.sessions_opened.fetch_add(1, Ordering::Relaxed);
@@ -1275,10 +1293,17 @@ impl AcpExport {
             // that opens the session GET the instant it reads the result finds
             // a stream, and so anything the agent already said is in it.
             let _ = connection.route(Some(&session)).await;
+            let mut result = json!({"sessionId": session});
+            if let Some(config_options) = connection
+                .session_options
+                .new_session_config_options(&agent_result)
+            {
+                result["configOptions"] = config_options;
+            }
             let body = serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
                 "id": host_id,
-                "result": {"sessionId": session},
+                "result": result,
             }))
             .unwrap_or_default();
             let _ = connection.stream.send(Bytes::from(body)).await;
@@ -2135,6 +2160,7 @@ mod ending_tests {
             supervisor,
             principal: None,
             workspace: workspace.to_string_lossy().into_owned(),
+            session_options: super::SessionOptions::default(),
             limits: export.inner.validated.limits,
             connection_subscribe_deadline: export.inner.validated.connection_subscribe_deadline,
             session_subscribe_deadline: export.inner.validated.session_subscribe_deadline,

@@ -13,6 +13,7 @@ import unittest
 SCRIPT_DIR = Path(__file__).resolve().parent
 SCRIPT = SCRIPT_DIR / "mesh-candidate-release.py"
 sys.path.insert(0, str(SCRIPT_DIR))
+from test_mesh_docs_stage import SOURCE_LINKS  # noqa: E402
 import test_mesh_release_manifest as manifest_fixture  # noqa: E402
 
 
@@ -38,13 +39,7 @@ class MeshCandidateReleaseTests(unittest.TestCase):
 
     def setup_committed_source(self):
         for path in (
-            "docs/shared-mesh.md",
-            "docs/reusable-crates.md",
-            "crates/mesh-cache/README.md",
-            "crates/mesh-cache-distributed/README.md",
-            "crates/mesh-coordination/README.md",
-            "crates/mesh-cache-distributed/examples/custom_store.rs",
-            "crates/mesh-cache-distributed/examples/redis.rs",
+            *SOURCE_LINKS,
             "crates/mesh-cache-distributed/Cargo.toml",
             "crates/mesh-coordination/Cargo.toml",
             "crates/mesh-http/Cargo.toml",

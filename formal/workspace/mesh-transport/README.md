@@ -1,4 +1,6 @@
-# Peer silence detection
+# Mesh transport proofs
+
+## Peer silence detection
 
 Kani compiles the production progress classifier and checks two bounded
 histories. The first uses the default policy and arbitrary 16-bit
@@ -13,12 +15,64 @@ the timing with which observations become eligible follow-ups. These
 checks cover the shared decision. Carrier observations, queue and
 socket cleanup and multi-peer isolation are integration obligations.
 
+The Kani suite also includes the production peer-admission capacity arithmetic
+and checks that accepted reservations are nonzero, do not overflow and never
+exceed the configured maximum. Rejected cases cover zero requests, overflow
+and over-limit sums.
+
 ## Carrier preference backoff
 
 The Lean source states that the retry interval never exceeds twenty times its
 initial value, does not shrink during repeated retries, and resets after a
 recovered carrier stays healthy beyond the cap. Kani harnesses target the
-production `Duration` transition, including saturating arithmetic. Neither
-proof runner was executed on this revision. Real carrier tests still own dial
+production `Duration` transition, including saturating arithmetic. Real carrier tests still own dial
 ordering, deadline sharing, loser cancellation and the boundary between
 connection setup and application dispatch.
+
+## Shared admission arithmetic
+
+Lean proves that an accepted reservation is nonzero and bounded, and that
+zero or over-limit requests are rejected. These arithmetic results do not
+prove runtime atomic pair rollback, directory concurrency, cancellation
+cleanup or retained body-buffer lifetime; those remain Rust source and
+adapter coverage.
+
+## RPC and bulk isolation
+
+Kani includes the production [lane transitions and partition check](../../../crates/mesh-transport/src/isolation/kernel.rs).
+It checks every machine-word occupancy up to the configured maximum.
+An acquisition followed by release returns to the original state, as does
+the reverse when both transitions are permitted. An accepted partition
+has two positive limits whose sum fits the shared stream cap, including
+at the machine-word boundary.
+
+Lean proves that releasing an acquired slot restores capacity, that each
+class staying within its limit preserves the aggregate bound and that
+bulk saturation leaves the configured RPC capacity available. These are
+capacity properties. Demonstrating progress under load requires the
+HTTP/2 and HTTP/3 mixed-load runs.
+
+The suite contains 14 named Lean theorems and seven Kani harnesses with
+20 cover sites. [suite.toml](suite.toml) lists the individual checks.
+
+## HTTP/2 sender window
+
+Both [the production queue](../../../crates/mesh-transport/src/http2/queued.rs)
+and Kani call [the same sizing function](../../../crates/mesh-transport/src/http2/sender_window.rs).
+For a nonempty DATA write the helper returns its original length for the
+body charge. It caps queue permits at the effective sender capacity, the
+smaller of the configured chunk size and the semaphore's platform limit.
+
+When `BodyBudget::outbound_chunk_bytes()` falls below `max_chunk_bytes()`,
+the queue doubles its permit weight with saturating arithmetic. For each
+write of at most half the window, the weight is then twice its size.
+Lean and Kani check that any three such writes held together occupy
+at most half the window in actual bytes. Larger writes consume the full
+queue and carry no such headroom guarantee. The unpressured path charges
+one permit per byte up to the queue cap.
+
+The calculation assumes that the caller chose the pressure flag and a
+positive capacity representable as a 32-bit permit count. Separate Rust
+tests check the budget counters, last-slice release, cancellation, and a
+healthy request alongside 127 stalled streams. The arithmetic proofs do
+not establish fairness or socket progress.

@@ -42,8 +42,8 @@ use tunnel_cluster::{
     },
 };
 use tunnel_transport::{
-    PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream, PeerDestination,
-    PeerRequestPolicy, PeerServerStream, PeerTransportError, TlsIdentity,
+    PeerAdmissionDirectory, PeerClient, PeerClientRecv, PeerClientSend, PeerClientStream,
+    PeerDestination, PeerRequestPolicy, PeerServerStream, PeerTransportError, TlsIdentity,
 };
 
 pub use inbound::{
@@ -266,6 +266,14 @@ impl PeerRuntime {
         H: PeerIngressHandler,
     {
         (Self::server_policy(), self.server_handler(handler))
+    }
+
+    /// Return the exact peer/global accounting directory used by outbound
+    /// requests. Production relay construction shares it with `PeerServer`
+    /// before the private listener starts accepting connections.
+    #[must_use]
+    pub fn admission_directory(&self) -> Arc<PeerAdmissionDirectory> {
+        self.client.admission_directory()
     }
 
     /// Return the current bounded admission state supplied by the membership

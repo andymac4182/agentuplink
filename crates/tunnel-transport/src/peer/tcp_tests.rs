@@ -70,6 +70,26 @@ fn diagnostics_keep_closed_peers_until_a_later_registration_and_reuse_their_slot
     assert!(visible().is_empty());
 }
 
+fn test_admission(limits: &PeerTransportLimits, server_name: &str) -> AdmissionReservation {
+    limits
+        .default_admission_directory()
+        .unwrap()
+        .budget_for(server_name.to_owned())
+        .unwrap()
+        .try_reserve(AdmissionResource::Connections, 1)
+        .unwrap()
+}
+
+fn inbound_admission(
+    limits: &PeerTransportLimits,
+) -> (Arc<PeerAdmissionDirectory>, GlobalAdmissionReservation) {
+    let directory = Arc::new(limits.default_inbound_admission_directory().unwrap());
+    let connection = directory
+        .try_reserve_global(AdmissionResource::Connections, 1)
+        .unwrap();
+    (directory, connection)
+}
+
 /// A peer that always has another request, sent before it is asked for.
 struct Eager {
     unread: Vec<u8>,
@@ -201,9 +221,12 @@ async fn preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway() {
     .await
     .unwrap();
     let connection_permits = Arc::new(Semaphore::new(1));
+    let destination = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test");
+    let connection_admission = test_admission(&limits, destination.admission_key());
     let connection = Arc::new(ClientConnection {
         incarnation: 1,
-        destination: PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test"),
+        destination,
+        connection_admission,
         identity,
         pin_provider,
         connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
@@ -289,6 +312,7 @@ async fn check_queued_h2_goaway() {
             max_streams_per_connection: 1,
             ..PeerTransportLimits::default()
         };
+        let connection_admission = test_admission(&limits, "peer.test");
         let handshake = shared_h2::client_handshake(
             near,
             test_peer_identity(),
@@ -319,6 +343,7 @@ async fn check_queued_h2_goaway() {
             carrier: 0,
             runs_over: PeerCarrier::Http2,
             _connection_permit: connection_permits.clone().try_acquire_owned().unwrap(),
+            connection_admission,
         };
         let probe = sender.clone();
         let phase = c.phase.clone();
@@ -400,9 +425,11 @@ fn test_pool_link(
     use super::super::{ClientConnection, PeerLink, RequestSender};
     use mesh_transport::pool::LinkUsage;
 
+    let destination = PeerDestination::from_key(dial.key);
+    let connection_admission = test_admission(limits, &destination.server_name);
     Arc::new(ClientConnection {
         incarnation,
-        destination: PeerDestination::from_key(dial.key),
+        destination,
         identity,
         pin_provider: pins,
         connection: PeerLink::Tcp(TcpLink::new(Heard::new())),
@@ -418,6 +445,7 @@ fn test_pool_link(
         carrier: 0,
         runs_over: PeerCarrier::Http2,
         _connection_permit: dial.permit,
+        connection_admission,
     })
 }
 
@@ -686,10 +714,13 @@ async fn ended_requests_are_let_go_while_others_keep_coming() {
         };
         tokio::spawn(async move {
             let limits = PeerTransportLimits::default();
+            let (admission, connection_admission) = inbound_admission(&limits);
             let serving = serve_connection(
                 established,
                 &pins,
                 &limits,
+                admission,
+                connection_admission,
                 Arc::new(|_: &TlsIdentity, _: &Request<()>| true),
                 Arc::new(handler),
                 None,
@@ -761,10 +792,13 @@ async fn requests_given_up_together_leave_the_connection() {
         server_name: None,
         carrier: PeerCarrier::Http2,
     };
+    let (admission, connection_admission) = inbound_admission(&limits);
     let serving = serve_connection(
         established,
         &pins,
         &limits,
+        admission,
+        connection_admission,
         Arc::new(|_: &TlsIdentity, _: &Request<()>| true),
         Arc::new(handler),
         None,

@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+pub mod admission;
+mod admission_model;
 pub mod carrier;
 mod diagnostics;
 pub mod flow;
@@ -21,6 +23,7 @@ pub mod http2;
 pub mod http3;
 #[cfg(any(feature = "http2", feature = "http3"))]
 mod identity;
+pub mod isolation;
 pub mod pins;
 pub mod pool;
 pub mod requests;

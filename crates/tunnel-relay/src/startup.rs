@@ -662,8 +662,10 @@ async fn start_cluster_inner(
     report_peer_transports(&cluster.peer_transport, accepted);
     let mut peer_client_endpoint = peer_endpoint(None, client_bind)?;
     peer_client_endpoint.set_default_client_config(peer_client_config);
+    let peer_admission = Arc::new(peer_limits.default_bidirectional_admission_directory()?);
     let peer_client =
         PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
+            .with_admission_directory(peer_admission)
             .with_local_identity(Arc::clone(&peer_identity))
             .with_carriers(
                 &cluster.peer_transport,

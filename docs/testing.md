@@ -663,6 +663,57 @@ for revision in beae89b8cf8880bb69520421cdba8a68344efda3 50ff1eb9bc9fa41ea628202
 done
 ```
 
+#### RESP2 server matrix
+
+On 2026-12-30 the same Linux aarch64 `real` binary passed all 36 tests
+on each of five server versions. It was built with Rust 1.100.1 at
+`861720b54`, with the same crate sources as `59b605d3e`. Each isolated run
+used the selected server executable as `redis-server` on PATH, a private
+temporary filesystem and only loopback networking. To repeat the suite
+with one trusted server, use a disposable environment with TLS support
+and run the following from the workspace root.
+
+```sh
+redis-server --version
+cargo test --locked -p redis-transport --test real -- --include-ignored --test-threads=1 --show-output
+```
+
+The routing test checks every name advertised by `COMMAND` both on its
+own and in a pipeline. The counts include explicit refusals for
+socket-scoped commands. This exercise classifies requests without
+executing arbitrary commands from the server inventory. The other tests
+exercise selected operations over real sockets. The 180 results are five
+runs of one suite, including fixture controls.
+
+| Server | Commands | Subcommands | Pipeline placements | Server image SHA-256 |
+| --- | ---: | ---: | ---: | --- |
+| Redis 7.2.17 | 241 | 129 | 370 | `6a8e28edea75d4d5e9c98447447cc6c69f5ddb451f79177b10d76e877a6bdee5` |
+| Redis 8.4.0 | 272 | 132 | 404 | `6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798` |
+| Redis 8.10.3 | 301 | 148 | 449 | `c68595dba5e802f8fbbbf5c4e96188c614be2773f0edb70df140e34fad84f5ff` |
+| Valkey 8.1.13 | 242 | 137 | 379 | `77155c89fcd7fd7a2c129f308630ca0807dc152b913897c7b03e5cfc29197dc0` |
+| Valkey 9.2.2 | 274 | 151 | 425 | `4f4df4329a2987d49cc51196136f523cbba2f8bd331cca23a7d85ca058e2d28d` |
+
+The Redis images came from `public.ecr.aws/docker/library/redis` and
+Valkey from `docker.io/valkey/valkey`. Alpine's shorter bind error
+exposed a fixture portability problem. The occupied plain and TLS port
+tests now check both forms without connecting to the existing listener.
+
+The [exclusive client methods](../crates/redis-transport/src/modes.rs)
+keep Valkey `CLIENT CAPA REDIRECT` and `CLIENT IMPORT-SOURCE ON|OFF`
+on a dedicated connection. The test compares a second connection, checks
+that the first still answers PING and keeps unsupported-command replies
+on the original socket. Import mode is enabled only in a disposable server.
+
+Valkey 9.2.2 sent a length-prefixed `VALKEY081` snapshot for SYNC.
+For PSYNC the fixture advertised EOF support without a Valkey version.
+Both settings of `repl-diskless-sync` then produced an EOF-delimited
+`REDIS0011` snapshot, consistent with Valkey's
+[format selection](https://github.com/valkey-io/valkey/blob/9.2.2/src/replication.c#L423-L447)
+and [conversion path](https://github.com/valkey-io/valkey/blob/9.2.2/src/replication.c#L1241-L1253).
+The other four servers used a fixed length with diskless sync disabled.
+The fixture checks the signature, saved key, snapshot boundary, online
+acknowledgement where required, subsequent changes and partial resumption.
+
 #### Maintained Transport trial result
 
 At `575574744`, Rust 1.100.1 on macOS arm64 passed the 351 selected

@@ -11,26 +11,21 @@ import re
 import subprocess
 import tarfile
 import tomllib
+from types import MappingProxyType
 
 ROOT = Path(__file__).resolve().parent.parent
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 RELEASE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 PACKAGE_GROUPS = ("libraries", "compatibility")
-PROTOCOL_PATCHES = {"h3", "h3-quinn", "quinn-proto"}
-REQUIRED_COMPATIBILITY_PROFILES = {
-    "mesh-cache-default-consumer",
-    "mesh-cache-minimal-consumer",
-    "mesh-transport-http2-consumer",
-    "mesh-transport-http3-consumer",
-    "mesh-transport-http2-http3-consumer",
-}
-REQUIRED_PROFILE_MODES = {
-    "mesh-cache-default-consumer": ("mesh-cache", "default", ()),
-    "mesh-cache-minimal-consumer": ("mesh-cache", "minimal", ()),
-    "mesh-transport-http2-consumer": ("mesh-transport", "features", ("http2",)),
-    "mesh-transport-http3-consumer": ("mesh-transport", "features", ("http3",)),
-    "mesh-transport-http2-http3-consumer": ("mesh-transport", "features", ("http2", "http3")),
-}
+PROTOCOL_PATCHES = frozenset(("h3", "h3-quinn", "quinn-proto"))
+REQUIRED_PROFILE_SPECS = MappingProxyType({
+    "mesh-cache-default-consumer": ("mesh-cache", (), True),
+    "mesh-cache-minimal-consumer": ("mesh-cache", (), False),
+    "mesh-transport-http2-consumer": ("mesh-transport", ("http2",), False),
+    "mesh-transport-http3-consumer": ("mesh-transport", ("http3",), False),
+    "mesh-transport-http2-http3-consumer": ("mesh-transport", ("http2", "http3"), False),
+})
+REQUIRED_PROFILE_NAMES = frozenset(REQUIRED_PROFILE_SPECS)
 SEMVER = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\Z")
 
 
@@ -41,16 +36,205 @@ def git(repository, *args):
     return result.stdout
 
 
+class RepositoryReader:
+    """Read immutable commit objects in batches for one command invocation."""
+
+    def __init__(self, repository):
+        self.repository = Path(repository)
+        self._files = {}
+        self._trees = {}
+        self._snapshots = {}
+        self._validated_commits = set()
+
+    def run(self, *args, input=None):
+        if input is None:
+            result = subprocess.run(
+                ["git", "-C", str(self.repository), *args], capture_output=True, check=True
+            )
+        else:
+            result = subprocess.run(
+                ["git", "-C", str(self.repository), *args],
+                input=input,
+                capture_output=True,
+                check=True,
+            )
+        return result.stdout
+
+    def validate_commit(self, value):
+        if not isinstance(value, str) or not FULL_COMMIT.fullmatch(value):
+            raise ValueError("expected a full immutable Git commit")
+        if value not in self._validated_commits:
+            resolved = self.run("rev-parse", "--verify", f"{value}^{{commit}}").decode().strip()
+            if resolved != value:
+                raise ValueError(f"{value} is not the ID of a commit")
+            self._validated_commits.add(value)
+        return value
+
+    def committed_files(self, commit, paths):
+        paths = tuple(dict.fromkeys(paths))
+        if any(
+            not isinstance(path, str)
+            or not path
+            or path.startswith("/")
+            or ".." in Path(path).parts
+            or "\n" in path
+            or "\r" in path
+            for path in paths
+        ):
+            raise ValueError("committed source paths must be safe repository-relative paths")
+        missing = [path for path in paths if (commit, path) not in self._files]
+        if missing:
+            requests = "".join(f"{commit}:{path}\n" for path in missing).encode()
+            raw = self.run("cat-file", "--batch", input=requests)
+            offset = 0
+            for path in missing:
+                line_end = raw.find(b"\n", offset)
+                if line_end < 0:
+                    raise ValueError(f"Git returned an incomplete object header for {path}")
+                header = raw[offset:line_end].split()
+                offset = line_end + 1
+                if len(header) == 2 and header[1] == b"missing":
+                    raise ValueError(f"committed source path does not exist: {path}")
+                if len(header) != 3 or header[1] != b"blob":
+                    raise ValueError(f"committed source path is not a file: {path}")
+                size = int(header[2])
+                content = raw[offset:offset + size]
+                if len(content) != size or raw[offset + size:offset + size + 1] != b"\n":
+                    raise ValueError(f"Git returned incomplete content for {path}")
+                offset += size + 1
+                self._files[(commit, path)] = content
+            if offset != len(raw):
+                raise ValueError("Git returned unexpected trailing object data")
+        return {path: self._files[(commit, path)] for path in paths}
+
+    def tree_ids(self, commit, paths):
+        paths = tuple(dict.fromkeys(paths))
+        missing = [path for path in paths if (commit, path) not in self._trees]
+        if missing:
+            raw = self.run("ls-tree", "-d", "--full-tree", commit, "--", *missing)
+            found = {}
+            for line in raw.splitlines():
+                metadata, path = line.split(b"\t", 1)
+                fields = metadata.split()
+                if len(fields) != 3 or fields[1] != b"tree":
+                    raise ValueError("committed source directory is not a Git tree")
+                found[path.decode("utf-8")] = fields[2].decode("ascii")
+            for path in missing:
+                if path not in found:
+                    raise ValueError(f"{path} is not a source tree in {commit}")
+                self._trees[(commit, path)] = found[path]
+        return {path: self._trees[(commit, path)] for path in paths}
+
+    def source_snapshot(self, commit):
+        if commit in self._snapshots:
+            return self._snapshots[commit]
+
+        manifest_bytes = self.committed_files(commit, ("Cargo.toml",))["Cargo.toml"]
+        root = toml(manifest_bytes)
+        workspace = root["workspace"]
+        inventory = workspace["metadata"]["mesh-libraries"]
+        members = set(workspace["members"])
+        package_names = []
+        package_groups = {}
+        for group in PACKAGE_GROUPS:
+            names = inventory[group]
+            if not isinstance(names, list):
+                raise ValueError(f"invalid {group} mesh package inventory")
+            for name in names:
+                path = f"crates/{name}"
+                if path not in members or name in package_groups:
+                    raise ValueError(f"invalid mesh package inventory entry {name}")
+                package_names.append(name)
+                package_groups[name] = group
+
+        patch_names = inventory["protocol-patches"]
+        if (
+            not isinstance(patch_names, list)
+            or len(patch_names) != len(set(patch_names))
+            or set(patch_names) != PROTOCOL_PATCHES
+        ):
+            raise ValueError("the shared libraries and all coupled protocol patches are required")
+        package_paths = {name: f"crates/{name}" for name in package_names}
+        patch_paths = {}
+        for name in sorted(PROTOCOL_PATCHES):
+            path = root["patch"]["crates-io"][name]["path"]
+            if (
+                not isinstance(path, str)
+                or not path
+                or path.startswith("/")
+                or ".." in Path(path).parts
+                or "\n" in path
+                or "\r" in path
+            ):
+                raise ValueError(f"invalid committed protocol patch path for {name}")
+            patch_paths[name] = path
+
+        cargo_paths = ["Cargo.lock"]
+        cargo_paths.extend(f"{path}/Cargo.toml" for path in package_paths.values())
+        cargo_paths.extend(f"{path}/Cargo.toml" for path in patch_paths.values())
+        committed = self.committed_files(commit, cargo_paths)
+        tree_paths = tuple(package_paths.values()) + tuple(patch_paths.values())
+        trees = self.tree_ids(commit, tree_paths)
+
+        packages = {}
+        package_manifests = {}
+        for name, path in package_paths.items():
+            package_manifests[name] = toml(committed[f"{path}/Cargo.toml"])
+            package = package_manifests[name]["package"]
+            if package.get("name") != name:
+                raise ValueError(f"package identity does not match {path}")
+            publish = package.get("publish")
+            if isinstance(publish, dict) and publish.get("workspace") is True:
+                publish = workspace.get("package", {}).get("publish")
+            if publish is not False:
+                raise ValueError(f"shared source package {name} must remain registry-free (publish = false)")
+            version = package["version"]
+            rust_version = package["rust-version"]
+            if not isinstance(version, str) or not isinstance(rust_version, str):
+                raise ValueError(f"{name} needs an explicit version and minimum Rust version")
+            packages[name] = {
+                "group": package_groups[name],
+                "version": version,
+                "rust_version": rust_version,
+                "tree": trees[path],
+            }
+
+        expected = {Path(member).name for member in members if Path(member).name.startswith("mesh-")}
+        expected.update(("ninep-wire", "redis-transport"))
+        fixtures = inventory["fixtures"]
+        if not isinstance(fixtures, list) or set(packages) != expected - set(fixtures):
+            raise ValueError("the shared mesh package inventory is incomplete")
+
+        patches = {}
+        for name, path in patch_paths.items():
+            package = toml(committed[f"{path}/Cargo.toml"])["package"]
+            if package.get("name") != name:
+                raise ValueError(f"protocol patch {name} does not match {path}")
+            patches[name] = {"path": path, "version": package["version"], "tree": trees[path]}
+
+        snapshot = {
+            "packages": packages,
+            "patches": patches,
+            "manifest": manifest_bytes,
+            "lock": committed["Cargo.lock"],
+            "root": root,
+            "package_manifests": package_manifests,
+            "manifest_sha256": sha256(manifest_bytes),
+            "lock_sha256": sha256(committed["Cargo.lock"]),
+        }
+        self._snapshots[commit] = snapshot
+        return snapshot
+
+    def is_ancestor(self, predecessor, candidate):
+        return self.run("merge-base", "--is-ancestor", predecessor, candidate)
+
+
 def validate_commit(repository, value):
-    if not isinstance(value, str) or not FULL_COMMIT.fullmatch(value):
-        raise ValueError("expected a full immutable Git commit")
-    if git(repository, "rev-parse", "--verify", f"{value}^{{commit}}").decode().strip() != value:
-        raise ValueError(f"{value} is not the ID of a commit")
-    return value
+    return RepositoryReader(repository).validate_commit(value)
 
 
 def commit_path(repository, commit, path):
-    return git(repository, "show", f"{commit}:{path}")
+    return RepositoryReader(repository).committed_files(commit, (path,))[path]
 
 
 def toml(data):
@@ -61,73 +245,50 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def tree(repository, commit, path):
-    kind = git(repository, "cat-file", "-t", f"{commit}:{path}").decode().strip()
-    if kind != "tree":
-        raise ValueError(f"{path} is not a source tree in {commit}")
-    return git(repository, "rev-parse", f"{commit}:{path}").decode().strip()
+def source_snapshot(repository, commit, reader=None):
+    reader = reader or RepositoryReader(repository)
+    return reader.source_snapshot(commit)
 
 
-def source_inventory(repository, commit):
-    manifest = commit_path(repository, commit, "Cargo.toml")
-    root = toml(manifest)
-    workspace = root["workspace"]
-    inventory = workspace["metadata"]["mesh-libraries"]
-    members = set(workspace["members"])
-    packages = {}
-    for group in PACKAGE_GROUPS:
-        for name in inventory[group]:
-            path = f"crates/{name}"
-            if path not in members or name in packages:
-                raise ValueError(f"invalid mesh package inventory entry {name}")
-            package = toml(commit_path(repository, commit, f"{path}/Cargo.toml"))["package"]
-            if package["name"] != name:
-                raise ValueError(f"package identity does not match {path}")
-            version = package["version"]
-            rust_version = package["rust-version"]
-            if not isinstance(version, str) or not isinstance(rust_version, str):
-                raise ValueError(f"{name} needs an explicit version and minimum Rust version")
-            packages[name] = {
-                "group": group,
-                "version": version,
-                "rust_version": rust_version,
-                "tree": tree(repository, commit, path),
-            }
-    expected = {Path(member).name for member in members if Path(member).name.startswith("mesh-")}
-    expected.update(("ninep-wire", "redis-transport"))
-    if (
-        set(packages) != expected - set(inventory["fixtures"])
-        or set(inventory["protocol-patches"]) != PROTOCOL_PATCHES
-    ):
-        raise ValueError("the shared libraries and all coupled protocol patches are required")
-    patches = {}
-    for name in sorted(PROTOCOL_PATCHES):
-        path = root["patch"]["crates-io"][name]["path"]
-        package = toml(commit_path(repository, commit, f"{path}/Cargo.toml"))["package"]
-        if package["name"] != name:
-            raise ValueError(f"protocol patch {name} does not match {path}")
-        patches[name] = {"path": path, "version": package["version"], "tree": tree(repository, commit, path)}
+def source_inventory(repository, commit, reader=None):
+    snapshot = source_snapshot(repository, commit, reader)
     return (
-        packages,
-        patches,
-        sha256(manifest),
-        sha256(commit_path(repository, commit, "Cargo.lock")),
+        snapshot["packages"],
+        snapshot["patches"],
+        snapshot["manifest_sha256"],
+        snapshot["lock_sha256"],
     )
 
 
+def tree(repository, commit, path):
+    return RepositoryReader(repository).tree_ids(commit, (path,))[path]
+
+
 def source_digest(repository, commit, path):
-    archive = git(repository, "archive", "--format=tar", commit, path)
-    digest = hashlib.sha256()
+    return source_digests(repository, commit, (path,))[path]
+
+
+def source_digests(repository, commit, paths, reader=None):
+    paths = tuple(dict.fromkeys(paths))
+    if not paths:
+        return {}
+    reader = reader or RepositoryReader(repository)
+    archive = reader.run("archive", "--format=tar", commit, *paths)
+    digests = {path: hashlib.sha256() for path in paths}
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as files:
         for entry in sorted(files.getmembers(), key=lambda item: item.name):
             if not entry.isfile() or {"target", "__pycache__"}.intersection(Path(entry.name).parts):
                 continue
+            path = next((path for path in paths if entry.name.startswith(f"{path}/")), None)
+            if path is None:
+                continue
             with files.extractfile(entry) as content:
+                digest = digests[path]
                 digest.update(entry.name.encode("utf-8"))
                 digest.update(b"\0")
                 digest.update(content.read())
                 digest.update(b"\0")
-    return digest.hexdigest()
+    return {path: digest.hexdigest() for path, digest in digests.items()}
 
 
 def breaking_version_increment(previous, current):
@@ -142,12 +303,53 @@ def breaking_version_increment(previous, current):
     return new[0] > old[0] or (old[0] == 0 and new[1] > old[1])
 
 
+def checked_profile_defaults(profiles, package_manifests):
+    """Bind the supported consumer profiles to the committed feature tables."""
+    if (
+        not isinstance(profiles, dict)
+        or not REQUIRED_PROFILE_NAMES.issubset(profiles)
+        or not all(isinstance(profile, dict) for profile in profiles.values())
+    ):
+        raise ValueError("release manifest lacks the required Rust 1.95 consumer profiles")
+
+    default_features = {}
+    for package_name in {spec[0] for spec in REQUIRED_PROFILE_SPECS.values()}:
+        package_manifest = package_manifests[package_name]
+        feature_table = package_manifest.get("features", {})
+        if not isinstance(feature_table, dict):
+            raise ValueError(f"{package_name} has an invalid committed feature table")
+        defaults = feature_table.get("default", [])
+        if not isinstance(defaults, list) or any(not isinstance(item, str) for item in defaults):
+            raise ValueError(f"{package_name} has an invalid committed default feature list")
+        if any(item not in feature_table for item in defaults):
+            raise ValueError(f"{package_name} default features do not name declared features")
+        default_features[package_name] = defaults
+
+    for name, (package_name, explicit_features, uses_defaults) in REQUIRED_PROFILE_SPECS.items():
+        profile = profiles[name]
+        package_manifest = package_manifests[package_name]
+        feature_table = package_manifest.get("features", {})
+        if any(feature not in feature_table for feature in explicit_features):
+            raise ValueError(f"required profile {name} names a feature absent from the candidate manifest")
+        if (
+            profile.get("features") != list(explicit_features)
+            or type(profile.get("default_features")) is not bool
+            or profile["default_features"] is not uses_defaults
+            or profile.get("dependencies") != []
+            or profile.get("target") != "host"
+        ):
+            raise ValueError(f"required profile {name} differs from its Git-source consumer configuration")
+    return default_features
+
+
 def compatibility_profile_mode(name, package):
-    required = REQUIRED_PROFILE_MODES.get(name)
+    required = REQUIRED_PROFILE_SPECS.get(name)
     if required is not None:
         if required[0] != package:
             return None
-        return required
+        _, features, defaults = required
+        mode = "default" if defaults else "features" if features else "minimal"
+        return package, mode, features
     for suffix, mode in (("-default", "default"), ("-minimal", "minimal"), ("-all-features", "all")):
         if name == f"{package}{suffix}":
             return package, mode, ()
@@ -156,7 +358,7 @@ def compatibility_profile_mode(name, package):
 
 def checked_compatibility(
     data, repository, commit, previous_commit, manifest_digest, lock_digest,
-    previous_packages, packages, patches,
+    previous_packages, packages, patches, reader=None,
 ):
     report = json.loads(data)
     tool = report.get("tool") if isinstance(report, dict) else None
@@ -193,7 +395,8 @@ def checked_compatibility(
         or ".." in review_path.split("/")
     ):
         raise ValueError("compatibility evidence needs a committed baseline review under docs/")
-    review_data = commit_path(repository, commit, review_path)
+    reader = reader or RepositoryReader(repository)
+    review_data = reader.committed_files(commit, (review_path,))[review_path]
     review_document = json.loads(review_data)
     if not isinstance(review_document, dict):
         raise ValueError("compatibility evidence needs a structured JSON baseline review")
@@ -231,8 +434,9 @@ def checked_compatibility(
     patch_paths = {patch["path"] for patch in patches.values()}
     if set(hashes) != paths | patch_paths:
         raise ValueError("compatibility evidence does not identify the shared source and patches")
+    actual_digests = source_digests(repository, commit, hashes, reader)
     for path, tested_digest in hashes.items():
-        if source_digest(repository, commit, path) != tested_digest:
+        if actual_digests[path] != tested_digest:
             raise ValueError(f"compatibility evidence tested different source at {path}")
     profiles = {}
     checked_packages = set()
@@ -280,7 +484,7 @@ def checked_compatibility(
         profiles[name] = {
             key: profile[key] for key in ("features", "default_features", "dependencies", "target")
         }
-    if not REQUIRED_COMPATIBILITY_PROFILES.issubset(profiles):
+    if not REQUIRED_PROFILE_NAMES.issubset(profiles):
         raise ValueError("compatibility evidence is missing required consumer profiles")
     if checked_packages != set(packages):
         raise ValueError("compatibility evidence is missing a supported shared crate")
@@ -296,11 +500,11 @@ def checked_compatibility(
     if expected_breaks:
         if not isinstance(notes, dict):
             raise ValueError("a breaking compatibility change needs migration notes")
-        checked_notes = local_notes(repository, commit, notes.get("path", ""))
+        checked_notes = local_notes(repository, commit, notes.get("path", ""), reader)
         if checked_notes["sha256"] != notes.get("sha256"):
             raise ValueError("compatibility evidence references different migration notes")
     elif notes is not None:
-        checked_notes = local_notes(repository, commit, notes.get("path", ""))
+        checked_notes = local_notes(repository, commit, notes.get("path", ""), reader)
         if checked_notes["sha256"] != notes.get("sha256"):
             raise ValueError("compatibility evidence references different migration notes")
     else:
@@ -333,29 +537,37 @@ def release_id(value):
     return value
 
 
-def local_notes(repository, commit, path):
+def local_notes(repository, commit, path, reader=None):
     if not re.fullmatch(r"docs/[A-Za-z0-9_/-][A-Za-z0-9_./-]*\.md", path) or ".." in path.split("/"):
         raise ValueError("release notes must be a committed Markdown path under docs/")
-    notes = commit_path(repository, commit, path)
+    notes = (reader or RepositoryReader(repository)).committed_files(commit, (path,))[path]
     if not notes.strip():
         raise ValueError("release notes are empty")
     return {"path": path, "sha256": sha256(notes)}
 
 
 def manifest_for(args):
-    candidate = validate_commit(args.repository, args.candidate)
-    previous = validate_commit(args.repository, args.previous_commit)
+    reader = RepositoryReader(args.repository)
+    candidate = reader.validate_commit(args.candidate)
+    previous = reader.validate_commit(args.previous_commit)
     if previous == candidate or args.previous_release == args.release:
         raise ValueError("the previous release must be distinct from the candidate")
-    git(args.repository, "merge-base", "--is-ancestor", previous, candidate)
-    previous_packages, previous_patches, _, _ = source_inventory(args.repository, previous)
-    packages, patches, root_digest, lock_digest = source_inventory(args.repository, candidate)
+    reader.is_ancestor(previous, candidate)
+    previous_source = source_snapshot(args.repository, previous, reader)
+    candidate_source = source_snapshot(args.repository, candidate, reader)
+    previous_packages = previous_source["packages"]
+    previous_patches = previous_source["patches"]
+    packages = candidate_source["packages"]
+    patches = candidate_source["patches"]
+    root_digest = candidate_source["manifest_sha256"]
+    lock_digest = candidate_source["lock_sha256"]
     compatibility_data = args.compatibility.read_bytes()
     benchmark_data = args.benchmark.read_bytes()
     compatibility = checked_compatibility(
         compatibility_data, args.repository, candidate, previous, root_digest, lock_digest,
-        previous_packages, packages, patches,
+        previous_packages, packages, patches, reader,
     )
+    checked_profile_defaults(compatibility["profiles"], candidate_source["package_manifests"])
     samples = checked_benchmark(benchmark_data, candidate)
     return {
         "schema": 1,
@@ -371,7 +583,7 @@ def manifest_for(args):
             "packages": previous_packages,
             "protocol_patches": previous_patches,
         },
-        "notes": local_notes(args.repository, candidate, args.notes),
+        "notes": local_notes(args.repository, candidate, args.notes, reader),
         "compatibility": {
             "artifact": args.compatibility.name,
             "sha256": sha256(compatibility_data),

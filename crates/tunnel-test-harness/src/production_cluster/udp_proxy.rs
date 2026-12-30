@@ -102,6 +102,8 @@ impl UdpFaultProxy {
         crate::c11_capture::record_udp_endpoint_sentinel(address)?;
         let drop_packets = Arc::new(AtomicBool::new(false));
         let (drop_clients, drop_clients_rx) = watch::channel(HashSet::new());
+        let (drop_replies_to, blocked_replies) = watch::channel(None);
+        let suppressed = Arc::new(AtomicUsize::new(0));
         let tcp = if !peers_use_tcp()? {
             None
         } else {
@@ -112,11 +114,11 @@ impl UdpFaultProxy {
                 server_address,
                 drop_packets.clone(),
                 drop_clients_rx.clone(),
+                blocked_replies.clone(),
+                suppressed.clone(),
             ));
             Some(tasks)
         };
-        let (drop_replies_to, blocked_replies) = watch::channel(None);
-        let suppressed = Arc::new(AtomicUsize::new(0));
         let cancel = CancellationToken::new();
         let (ended_tx, ended_rx) = mpsc::channel(MAX_CLIENT_FLOWS * 2);
         let task = tokio::spawn(run_proxy(
@@ -215,25 +217,39 @@ async fn run_tcp(
     server: SocketAddr,
     all: Arc<AtomicBool>,
     clients: watch::Receiver<HashSet<SocketAddr>>,
+    blocked_replies: watch::Receiver<Option<SocketAddr>>,
+    suppressed: Arc<AtomicUsize>,
 ) {
     let mut flows = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
                 let Ok((client, source)) = accepted else { return };
-                let (all, clients) = (all.clone(), clients.clone());
+                let (all, clients, blocked_replies, suppressed) =
+                    (all.clone(), clients.clone(), blocked_replies.clone(), suppressed.clone());
                 flows.spawn(async move {
-                    let cut = || {
+                    let common_cut = || {
                         all.load(Ordering::Acquire)
                             || clients.borrow().iter().any(|client| client.ip() == source.ip())
+                    };
+                    let reply_cut = || {
+                        common_cut()
+                            || blocked_replies
+                                .borrow()
+                                .is_some_and(|blocked| blocked.ip() == source.ip())
                     };
                     let Ok(server) = TcpStream::connect(server).await else { return };
                     let _ = (client.set_nodelay(true), server.set_nodelay(true));
                     let (client_read, client_write) = client.into_split();
                     let (server_read, server_write) = server.into_split();
                     tokio::join!(
-                        forward_tcp(client_read, server_write, &cut),
-                        forward_tcp(server_read, client_write, &cut),
+                        forward_tcp(client_read, server_write, &common_cut, None),
+                        forward_tcp(
+                            server_read,
+                            client_write,
+                            &reply_cut,
+                            Some((blocked_replies.clone(), source, suppressed)),
+                        ),
                     );
                 });
             }
@@ -246,10 +262,23 @@ async fn forward_tcp(
     mut from: tokio::net::tcp::OwnedReadHalf,
     mut to: tokio::net::tcp::OwnedWriteHalf,
     cut: &impl Fn() -> bool,
+    blocked_reply: Option<(
+        watch::Receiver<Option<SocketAddr>>,
+        SocketAddr,
+        Arc<AtomicUsize>,
+    )>,
 ) {
     let mut bytes = vec![0_u8; MAX_DATAGRAM_BYTES];
     loop {
         let read = from.read(&mut bytes).await;
+        if let Some((blocked_replies, source, suppressed)) = &blocked_reply
+            && matches!(&read, Ok(1..))
+            && blocked_replies
+                .borrow()
+                .is_some_and(|blocked| blocked.ip() == source.ip())
+        {
+            suppressed.fetch_add(1, Ordering::Release);
+        }
         while cut() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }

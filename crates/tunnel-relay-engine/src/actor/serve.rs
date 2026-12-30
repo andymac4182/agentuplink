@@ -1226,7 +1226,8 @@ impl Relay {
                 .map_err(|error| {
                     cancel.cancel();
                     RelayError::Transport(error.to_string())
-                })?;
+                })?
+                .with_admission_directory(peer_runtime.admission_directory());
                 let server = match peer.tcp {
                     Some(listener) => server.with_tcp(listener),
                     None => server,
