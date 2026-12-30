@@ -1188,7 +1188,8 @@ struct LaneActor {
 
 fn connector_carrier(connector: &Connector) -> super::RedisLaneCarrier {
     match connector {
-        Connector::RedisRs(_) => super::RedisLaneCarrier::RedisRs,
+        // Cluster discovery selects a primary for a redis-rs connection.
+        Connector::RedisRs(_) | Connector::Cluster(_) => super::RedisLaneCarrier::RedisRs,
         Connector::Transport(_) => super::RedisLaneCarrier::RedisTransport,
     }
 }
