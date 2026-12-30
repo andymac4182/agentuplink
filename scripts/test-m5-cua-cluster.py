@@ -4,6 +4,7 @@
 import importlib.util
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +14,36 @@ MODULE_PATH = Path(__file__).with_name("m5-cua-cluster.py")
 SPEC = importlib.util.spec_from_file_location("m5_cua_cluster", MODULE_PATH)
 cluster = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(cluster)
+
+
+class HarnessEnvironment(unittest.TestCase):
+    def test_consumer_and_harness_share_run_scoped_revocation_paths(self):
+        helper = MODULE_PATH.with_name("m5-cua-cluster-env.sh")
+        prefix = "M5_CUA_CLUSTER_LEASE_REVOCATION_"
+        for inherited in ({}, {prefix + "REQUEST_PATH": "old", prefix + "SIGNAL_PATH": "old"}):
+            with self.subTest(inherited=bool(inherited)):
+                proc = subprocess.run(
+                    ["bash", "-eu", "-c", """
+                        source "$1"
+                        CLUSTER_DIR='private fixture'
+                        S=certs OUT='public evidence' NONCE=0123456789ab
+                        CLUSTER_LEASE_REVOCATION=1
+                        m5_cua_cluster_paths
+                        bash -eu -c '
+                            test "$M5_CUA_CLUSTER_LEASE_REVOCATION" = 1
+                            test "$M5_CUA_CLUSTER_LEASE_REVOCATION_REQUEST_PATH" = "$1"
+                            test "$M5_CUA_CLUSTER_LEASE_REVOCATION_SIGNAL_PATH" = "$2"
+                        ' harness "$CLUSTER_LEASE_REVOCATION_REQUEST_PATH" "$CLUSTER_LEASE_REVOCATION_SIGNAL_PATH"
+                        printf '%s\\n' "$CLUSTER_LEASE_REVOCATION_REQUEST_PATH" "$CLUSTER_LEASE_REVOCATION_SIGNAL_PATH"
+                    """, "demo", str(helper)],
+                    env={"PATH": os.environ["PATH"], **inherited},
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.splitlines(), [
+                    "private fixture/lease-revocation-request.json",
+                    "public evidence/cluster-lease-revocation-signal.json",
+                ])
 
 
 class ProofControls(unittest.TestCase):

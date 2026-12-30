@@ -234,6 +234,10 @@ jobs:
           bash -n scripts/m5-cua-vm.sh
           python3 -I -B scripts/test_m5_cua_guest_registry.py
           bash -n scripts/m5-cua-demo.sh
+          bash -n scripts/m5-cua-cluster.sh
+          bash -n scripts/m5-cua-cluster-env.sh
+          bash -n scripts/m5-cua-cluster-lease-revocation.sh
+          python3 -I -B scripts/test-m5-cua-cluster.py
           bash -n scripts/m5-cua-recovery.sh
           bash -n tests/cua-fixture/cua-backend-supervised.sh
           bash -n scripts/m5-cua-demo-reuse.sh
