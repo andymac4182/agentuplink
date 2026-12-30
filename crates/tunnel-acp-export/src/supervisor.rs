@@ -923,6 +923,21 @@ impl Supervisor {
     /// # Errors
     /// As [`Supervisor::new_session`].
     pub async fn new_session_with(&self, params: Value) -> Result<String, SupervisorError> {
+        self.new_session_with_result(params)
+            .await
+            .map(|(session, _)| session)
+    }
+
+    /// Create a session while retaining the agent's actual `session/new`
+    /// result for the bridge's connection-scoped response.
+    ///
+    /// The public ID-only method remains the supported supervisor API; the
+    /// bridge uses this crate-private path to preserve schema-defined values
+    /// that the agent applied, such as session configuration defaults.
+    pub(crate) async fn new_session_with_result(
+        &self,
+        params: Value,
+    ) -> Result<(String, Value), SupervisorError> {
         let (_, reply) = self
             .dispatch(
                 "session/new",
@@ -944,7 +959,7 @@ impl Supervisor {
             reply,
         })
         .await?;
-        Ok(session)
+        Ok((session, value))
     }
 
     /// The session's scoped subscriber arrived.
