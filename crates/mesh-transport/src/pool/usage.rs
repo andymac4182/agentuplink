@@ -10,7 +10,7 @@ use std::{
 };
 
 use tokio::{
-    sync::{Semaphore, watch},
+    sync::{Notify, Semaphore},
     time::Instant,
 };
 
@@ -24,24 +24,9 @@ struct Counters {
     uses: AtomicU64,
     /// Handles that callers currently hold.
     handles: AtomicUsize,
-}
-
-#[derive(Debug)]
-struct Retirement {
     retired: AtomicBool,
     drained: AtomicBool,
-    changed: watch::Sender<bool>,
-}
-
-impl Retirement {
-    fn new() -> Self {
-        let (changed, _) = watch::channel(false);
-        Self {
-            retired: AtomicBool::new(false),
-            drained: AtomicBool::new(false),
-            changed,
-        }
-    }
+    retirement: Notify,
 }
 
 /// The stream places and counters of one link.
@@ -53,7 +38,6 @@ pub struct LinkUsage {
     streams: Arc<Semaphore>,
     max_streams: usize,
     counters: Arc<Counters>,
-    retirement: Arc<Retirement>,
 }
 
 impl LinkUsage {
@@ -64,7 +48,6 @@ impl LinkUsage {
             streams: Arc::new(Semaphore::new(max_streams)),
             max_streams,
             counters: Arc::default(),
-            retirement: Arc::new(Retirement::new()),
         }
     }
 
@@ -79,19 +62,19 @@ impl LinkUsage {
     /// valid, and waiters can observe the retirement without closing the
     /// semaphore that drains use to wait for those permits to return.
     pub fn retire(&self) {
-        if !self.retirement.retired.swap(true, Ordering::AcqRel) {
-            self.retirement.changed.send_replace(true);
+        if !self.counters.retired.swap(true, Ordering::AcqRel) {
+            self.counters.retirement.notify_waiters();
         }
     }
 
     /// Whether this link has stopped admitting streams.
     #[must_use]
     pub fn is_retired(&self) -> bool {
-        self.retirement.retired.load(Ordering::Acquire)
+        self.counters.retired.load(Ordering::Acquire)
     }
 
     pub(super) fn mark_drained(&self) {
-        self.retirement.drained.store(true, Ordering::Release);
+        self.counters.drained.store(true, Ordering::Release);
     }
 
     /// The pool reclaimed every stream permit and is closing this retired
@@ -99,7 +82,7 @@ impl LinkUsage {
     /// Only an open that has not won admission may use this distinction.
     #[must_use]
     pub fn drained_by_pool(&self) -> bool {
-        self.retirement.drained.load(Ordering::Acquire)
+        self.counters.drained.load(Ordering::Acquire)
     }
 
     /// Linearize admission after a stream permit has been acquired.
@@ -110,7 +93,7 @@ impl LinkUsage {
     /// request has not been dispatched and the permit should be returned.
     #[must_use]
     pub fn try_admit_open(&self) -> bool {
-        self.retirement
+        self.counters
             .retired
             .compare_exchange(false, false, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -118,11 +101,12 @@ impl LinkUsage {
 
     /// Wait until this link stops admitting streams.
     pub async fn wait_retired(&self) {
-        let mut changed = self.retirement.changed.subscribe();
-        if self.is_retired() {
-            return;
+        // Retirement is permanent. Subscribe before checking the flag
+        // so a concurrent retirement either wakes us or is already visible.
+        let retired = self.counters.retirement.notified();
+        if !self.is_retired() {
+            retired.await;
         }
-        let _ = changed.wait_for(|retired| *retired).await;
     }
 
     /// The number of requests the link has places for.
@@ -380,6 +364,54 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[derive(Default)]
+    struct Wakes(AtomicUsize);
+
+    impl std::task::Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Wakes {
+        fn poll_pending<F: Future>(self: &Arc<Self>, mut future: std::pin::Pin<&mut F>) {
+            let waker = std::task::Waker::from(self.clone());
+            let mut ctx = std::task::Context::from_waker(&waker);
+            assert!(future.as_mut().poll(&mut ctx).is_pending());
+        }
+
+        fn count(&self) -> usize {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn retirement_wakes_all_live_waiters_independently_of_last_release() {
+        let usage = LinkUsage::new(4);
+        let held = LinkLease::checkout(&usage).unwrap();
+        let wakes = [(); 3].map(|()| Arc::<Wakes>::default());
+        let [first, cancelled, last] = wakes.each_ref().map(|waker| {
+            let mut waiting = Box::pin(usage.wait_retired());
+            waker.poll_pending(waiting.as_mut());
+            waiting
+        });
+        drop(cancelled);
+        let mut eviction =
+            Box::pin(IdleEviction::new(usage.clone(), Duration::from_secs(60)).claimed());
+        Arc::<Wakes>::default().poll_pending(eviction.as_mut());
+        drop(held);
+        assert_eq!(wakes.each_ref().map(|w| w.count()), [0, 0, 0]);
+        usage.retire();
+        usage.retire();
+        assert_eq!(wakes.each_ref().map(|w| w.count()), [1, 0, 1]);
+        for mut waiting in [first, last, Box::pin(usage.wait_retired())] {
+            let mut ctx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(waiting.as_mut().poll(&mut ctx).is_ready());
+        }
+        assert!(!usage.try_admit_open());
+        assert!(!usage.drained_by_pool());
     }
 
     /// The future a link's owner waits on keeps that schedule.
