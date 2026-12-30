@@ -236,13 +236,15 @@ root manifest, or use a separately verified fixed framework release.
 
 This private package's overrides do not propagate into a consuming
 application's dependency tree. `npm run test:consumer-overrides` packs this
-package and runs npm's lockfile resolver for two isolated consumers.
-Both pin Zod 4.6.7. Without application overrides, `bash-tool` still
-resolves Zod 3.x and the legacy just-bash fixture resolves minimatch
-10.x. With them, the corresponding versions are 4.6.7 and 11.0.25.
-Only this resolver comparison uses legacy just-bash. Supported consumers
-use 3.6.4. This CI gate needs registry access, executes no package scripts
-and installs no consumer node_modules.
+package and runs npm's lockfile resolver with and without application
+overrides. One pair uses the supported Bash and AI peers with npm's normal
+peer checks. Both consumers pin Zod 4.6.7. With only that direct pin,
+`bash-tool` resolves its own Zod 3.x. With the scoped override, it shares
+the application's Zod 4.6.7. A second pair uses legacy just-bash 3.4.2 with
+`--legacy-peer-deps` to check that minimatch moves from 10.x to 11.0.25.
+The gate needs registry access. It runs no package scripts and installs no
+consumer node_modules.
+
 These checks do not certify the separately packaged `@mastra/mcp` server or
 every application configuration. Run `npm audit --audit-level=high` alongside
 `npm run check`; no advisory is ignored by this package.
