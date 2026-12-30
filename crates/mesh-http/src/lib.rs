@@ -397,6 +397,9 @@ fn reserve_counter(
 }
 
 #[cfg(test)]
+mod budget_checks;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
