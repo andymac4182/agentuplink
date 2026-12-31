@@ -105,7 +105,7 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
     local_boot_id: String,
     http_forward: Option<crate::http::forward::HttpForwardExports>,
     control_attach_barrier: Option<(Arc<ControlAttachBarrier>, Duration)>,
-    public_edge: Option<crate::config::PublicEdge>,
+    public_edge: Option<(crate::config::PublicEdge, Arc<CallerAuth>)>,
 ) -> impl PeerIngressHandler {
     move |request: InboundPeerRequest| {
         let handle = handle.clone();
@@ -123,10 +123,10 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
         } else {
             None
         };
-        // The already-verified actor namespace selects only an explicitly
-        // configured internal export; caller credentials never cross this hop.
+        // Select the public export and its matching owner policy together.
+        // The authenticated peer carries the verified actor's namespace.
         let edge = match &request.envelope().request {
-            InternalRequest::ConsumerStreams(stream) => public_edge.as_ref().filter(|edge| {
+            InternalRequest::ConsumerStreams(stream) => public_edge.as_ref().filter(|(edge, _)| {
                 stream
                     .caller
                     .verified_caller
@@ -137,9 +137,9 @@ pub(crate) fn peer_ingress_handler_with_control_attach_barrier(
             }),
             _ => None,
         };
-        let http_forward = match edge {
-            Some(edge) => Some(edge.exports.clone()),
-            None => http_forward,
+        let (caller_auth, http_forward) = match edge {
+            Some((edge, edge_auth)) => (Arc::clone(edge_auth), Some(edge.exports.clone())),
+            None => (caller_auth, http_forward),
         };
         async move {
             let sent = handle_peer_ingress(
