@@ -21,10 +21,11 @@
 //! * `notifications`: ordered progress during a call, and `notifications/
 //!   message` on the request stream (2026) or the standalone GET stream
 //!   (2025);
-//! * `server-requests`: 2025 issues two concurrent first sampling requests
-//!   from separate sessions and reuses their server JSON-RPC ID; each reply
-//!   is checked against its originating synthetic label. 2026 verifies the
-//!   profile rejects the request before it reaches the client;
+//! * `server-requests`: 2025 issues sampling and elicitation requests from
+//!   separate sessions, reusing each request kind's JSON-RPC ID across those
+//!   sessions while keeping the two IDs distinct within each session. Each
+//!   response is checked against its originating synthetic label. 2026
+//!   verifies the profile rejects both requests before they reach the client;
 //! * `cancellation`: a running call cancelled by the client; the server
 //!   observes the cancellation, no result is delivered, the stdio child's
 //!   process group (with a synthetic descendant) is killed;
@@ -129,7 +130,7 @@ const MEMBERSHIP_RECORD_LIFETIME: Duration = Duration::from_secs(60);
 const PROCESS_EXIT_BOUND: Duration = Duration::from_secs(15);
 /// What this gate does not exercise; recorded in the evidence and docs.
 pub const NOT_COVERED: &[&str] = &[
-    "elicitation/create, 2026-07-28 MRTR input requests and subscriptions/listen (M3-13)",
+    "2026-07-28 MRTR input requests and subscriptions/listen (M3-13)",
     "resources and prompts (M3-13)",
     "Last-Event-ID resume across the cluster: by decision the stdio export offers none, and the Streamable HTTP export forwards the header to its backend; both are pinned by tunnel-mcp-fixture tests, not by this gate (M3-10)",
     "process-group kill for a Streamable HTTP backend, which the device does not own",
@@ -189,9 +190,9 @@ pub struct ServerRequestEvidence {
     /// One attempted request for 2026; two concurrent requests for 2025.
     pub attempts: u64,
     pub fixture_invocations: u64,
-    /// Whether all tool results matched the profile contract and label.
+    /// Whether sampling and elicitation results matched their profile and labels.
     pub tool_results_exact: bool,
-    /// Whether 2026 refused the request before emitting a JSON-RPC message.
+    /// Whether 2026 refused both request types before emitting JSON-RPC messages.
     pub current_profile_refused: bool,
     pub clients: Vec<ServerRequestClientEvidence>,
 }
@@ -199,8 +200,10 @@ pub struct ServerRequestEvidence {
 /// Wire and callback evidence from one client session in `server-requests`.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ServerRequestClientEvidence {
-    /// The IDs supplied to the handler for requests on this session.
-    pub handler_request_ids: Vec<String>,
+    /// Sampling request IDs supplied to the client handler on this session.
+    pub sampling_handler_request_ids: Vec<String>,
+    /// Elicitation request IDs supplied to the client handler on this session.
+    pub elicitation_handler_request_ids: Vec<String>,
     pub wire: WireCounts,
 }
 
@@ -564,11 +567,17 @@ pub fn validate_mcp_cloud_client_evidence(evidence: &McpCloudClientEvidence) -> 
                 && server.current_profile_refused
                 && server.clients.len() == 1
                 && server.clients.iter().all(|client| {
-                    client.handler_request_ids.is_empty()
+                    client.sampling_handler_request_ids.is_empty()
+                        && client.elicitation_handler_request_ids.is_empty()
                         && client.wire.server_request_ids.is_empty()
+                        && client.wire.elicitation_request_ids.is_empty()
                         && client.wire.client_response_ids.is_empty()
+                        && client.wire.elicitation_response_ids.is_empty()
+                        && client.wire.unmatched_client_response_ids.is_empty()
                         && client.wire.server_requests_on_request_streams == 0
                         && client.wire.server_requests_on_standalone_streams == 0
+                        && client.wire.elicitation_requests_on_request_streams == 0
+                        && client.wire.elicitation_requests_on_standalone_streams == 0
                         && client.wire.post("tools/call:server_request") == 1
                         && client.wire.result("tools/call:server_request") == 1
                 })
@@ -579,20 +588,37 @@ pub fn validate_mcp_cloud_client_evidence(evidence: &McpCloudClientEvidence) -> 
                 && !server.current_profile_refused
                 && server.clients.len() == 2
                 && server.clients.iter().all(|client| {
-                    client.handler_request_ids.len() == 1
+                    client.sampling_handler_request_ids.len() == 1
+                        && client.elicitation_handler_request_ids.len() == 1
                         && client.wire.server_request_ids.len() == 1
+                        && client.wire.elicitation_request_ids.len() == 1
                         && client.wire.client_response_ids.len() == 1
-                        && client.handler_request_ids == client.wire.server_request_ids
+                        && client.wire.elicitation_response_ids.len() == 1
+                        && client.wire.unmatched_client_response_ids.is_empty()
+                        && client.sampling_handler_request_ids == client.wire.server_request_ids
+                        && client.elicitation_handler_request_ids
+                            == client.wire.elicitation_request_ids
                         && client.wire.client_response_ids == client.wire.server_request_ids
+                        && client.wire.elicitation_response_ids
+                            == client.wire.elicitation_request_ids
+                        && client.wire.server_request_ids[0]
+                            != client.wire.elicitation_request_ids[0]
                         // The stdio bridge sends sampling on GET. The rmcp
-                        // HTTP backend associates it with the originating POST.
+                        // HTTP backend associates both request kinds with the
+                        // originating POST.
                         && client.wire.server_requests_on_standalone_streams == u64::from(stdio)
                         && client.wire.server_requests_on_request_streams == u64::from(!stdio)
+                        && client.wire.elicitation_requests_on_standalone_streams
+                            == u64::from(stdio)
+                        && client.wire.elicitation_requests_on_request_streams
+                            == u64::from(!stdio)
                         && client.wire.post("tools/call:server_request") == 1
                         && client.wire.result("tools/call:server_request") == 1
                 })
-                && server.clients[0].handler_request_ids[0]
-                    == server.clients[1].handler_request_ids[0]
+                && server.clients[0].sampling_handler_request_ids[0]
+                    == server.clients[1].sampling_handler_request_ids[0]
+                && server.clients[0].elicitation_handler_request_ids[0]
+                    == server.clients[1].elicitation_handler_request_ids[0]
         };
         checks.push((
             format!(
@@ -1783,7 +1809,8 @@ impl Gate<'_> {
             evidence.tool_results_exact = result == format!("rejected:{label}:2026-profile");
             evidence.current_profile_refused = evidence.tool_results_exact;
             evidence.clients.push(ServerRequestClientEvidence {
-                handler_request_ids: handler.server_request_ids(),
+                sampling_handler_request_ids: handler.server_request_ids(),
+                elicitation_handler_request_ids: handler.elicitation_request_ids(),
                 wire: ledger.counts(),
             });
         } else {
@@ -1801,14 +1828,21 @@ impl Gate<'_> {
             let left = left?;
             let right = right?;
             evidence.tool_results_exact = left
-                == format!("accepted:{left_label}:synthetic-model:{left_label}")
-                && right == format!("accepted:{right_label}:synthetic-model:{right_label}");
+                == format!(
+                    "accepted:{left_label}:synthetic-model:{left_label}:elicited:synthetic-answer:{left_label}"
+                )
+                && right
+                    == format!(
+                        "accepted:{right_label}:synthetic-model:{right_label}:elicited:synthetic-answer:{right_label}"
+                    );
             evidence.clients.push(ServerRequestClientEvidence {
-                handler_request_ids: left_handler.server_request_ids(),
+                sampling_handler_request_ids: left_handler.server_request_ids(),
+                elicitation_handler_request_ids: left_handler.elicitation_request_ids(),
                 wire: left_ledger.counts(),
             });
             evidence.clients.push(ServerRequestClientEvidence {
-                handler_request_ids: right_handler.server_request_ids(),
+                sampling_handler_request_ids: right_handler.server_request_ids(),
+                elicitation_handler_request_ids: right_handler.elicitation_request_ids(),
                 wire: right_ledger.counts(),
             });
         }
@@ -2782,7 +2816,8 @@ mod tests {
                     tool_results_exact: true,
                     current_profile_refused: true,
                     clients: vec![ServerRequestClientEvidence {
-                        handler_request_ids: Vec::new(),
+                        sampling_handler_request_ids: Vec::new(),
+                        elicitation_handler_request_ids: Vec::new(),
                         wire: counts(
                             &[("tools/call:server_request", 1)],
                             &[("tools/call:server_request", 1)],
@@ -2793,8 +2828,12 @@ mod tests {
                 let wire = || WireCounts {
                     server_requests_on_standalone_streams: u64::from(stdio),
                     server_requests_on_request_streams: u64::from(!stdio),
+                    elicitation_requests_on_standalone_streams: u64::from(stdio),
+                    elicitation_requests_on_request_streams: u64::from(!stdio),
                     server_request_ids: vec!["0".to_owned()],
                     client_response_ids: vec!["0".to_owned()],
+                    elicitation_request_ids: vec!["1".to_owned()],
+                    elicitation_response_ids: vec!["1".to_owned()],
                     ..counts(
                         &[("tools/call:server_request", 1)],
                         &[("tools/call:server_request", 1)],
@@ -2807,11 +2846,13 @@ mod tests {
                     current_profile_refused: false,
                     clients: vec![
                         ServerRequestClientEvidence {
-                            handler_request_ids: vec!["0".to_owned()],
+                            sampling_handler_request_ids: vec!["0".to_owned()],
+                            elicitation_handler_request_ids: vec!["1".to_owned()],
                             wire: wire(),
                         },
                         ServerRequestClientEvidence {
-                            handler_request_ids: vec!["0".to_owned()],
+                            sampling_handler_request_ids: vec!["0".to_owned()],
+                            elicitation_handler_request_ids: vec!["1".to_owned()],
                             wire: wire(),
                         },
                     ],
@@ -3124,6 +3165,41 @@ mod tests {
                 let wire = &mut e.combos[3].server_requests.clients[1].wire;
                 wire.server_requests_on_request_streams = 0;
                 wire.server_requests_on_standalone_streams = 1;
+            }),
+            ("2025 stdio elicitation on POST", |e| {
+                let wire = &mut e.combos[1].server_requests.clients[0].wire;
+                wire.elicitation_requests_on_standalone_streams = 0;
+                wire.elicitation_requests_on_request_streams = 1;
+            }),
+            ("2025 HTTP elicitation on GET", |e| {
+                let wire = &mut e.combos[3].server_requests.clients[1].wire;
+                wire.elicitation_requests_on_request_streams = 0;
+                wire.elicitation_requests_on_standalone_streams = 1;
+            }),
+            ("elicitation response ID mismatch", |e| {
+                e.combos[1].server_requests.clients[0].wire.elicitation_response_ids[0] =
+                    "99".to_owned();
+            }),
+            ("unmatched server response ID", |e| {
+                e.combos[1]
+                    .server_requests
+                    .clients[0]
+                    .wire
+                    .unmatched_client_response_ids
+                    .push("99".to_owned());
+            }),
+            ("sampling and elicitation IDs collide", |e| {
+                let client = &mut e.combos[1].server_requests.clients[0];
+                client.wire.elicitation_request_ids[0] =
+                    client.wire.server_request_ids[0].clone();
+                client.elicitation_handler_request_ids[0] =
+                    client.wire.server_request_ids[0].clone();
+                client.wire.elicitation_response_ids[0] =
+                    client.wire.server_request_ids[0].clone();
+            }),
+            ("2026 elicitation reached the client", |e| {
+                let wire = &mut e.combos[0].server_requests.clients[0].wire;
+                wire.elicitation_request_ids.push("0".to_owned());
             }),
             ("2025 no standalone", |e| {
                 e.combos[3].notifications.wire.standalone_opened = 0;

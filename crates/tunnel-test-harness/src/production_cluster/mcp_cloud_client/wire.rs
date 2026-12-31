@@ -12,10 +12,10 @@
 //!   a payload-free [`WireLedger`].  Every call is delegated unchanged; the
 //!   ledger only counts POSTs by JSON-RPC method, responses by call, legacy
 //!   session headers, standalone streams, notification placement, and
-//!   server request and response IDs. The one departure from rmcp's own behaviour: a POST response
-//!   stream that has already carried its final response is read to its end
-//!   after rmcp releases it, rather than closed 50 ms after that response
-//!   (M3-23, [`DrainAfterResponse`]).
+//!   server request and response IDs. The one departure from rmcp's own
+//!   behaviour: a POST response stream that has already carried its final
+//!   response is read to its end after rmcp releases it, rather than closed
+//!   50 ms after that response (M3-23, [`DrainAfterResponse`]).
 //! * [`HttpBackend`]: the synthetic rmcp Streamable HTTP server as its own
 //!   process on a fixed loopback port, so a `crash` tool ends that process
 //!   and nothing else.
@@ -33,7 +33,9 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{
-    ClientCapabilities, ClientJsonRpcMessage, ProgressNotificationParam, ProtocolVersion,
+    ClientCapabilities, ClientJsonRpcMessage, ElicitRequestParams, ElicitResult,
+    ElicitationAction, ElicitationCapability, FormElicitationCapability,
+    ProgressNotificationParam, ProtocolVersion,
 };
 use rmcp::service::NotificationContext;
 use rmcp::transport::UnixSocketHttpClient;
@@ -392,8 +394,17 @@ pub struct WireCounts {
     pub server_requests_on_standalone_streams: u64,
     /// JSON-RPC IDs of server-initiated sampling requests seen on the wire.
     pub server_request_ids: Vec<String>,
-    /// JSON-RPC IDs in client responses to server-initiated requests.
+    /// `elicitation/create` requests from the server, by transport stream.
+    pub elicitation_requests_on_request_streams: u64,
+    pub elicitation_requests_on_standalone_streams: u64,
+    /// JSON-RPC IDs of server-initiated elicitation requests seen on the wire.
+    pub elicitation_request_ids: Vec<String>,
+    /// JSON-RPC IDs in client responses to server-initiated sampling requests.
     pub client_response_ids: Vec<String>,
+    /// JSON-RPC IDs in client responses to server-initiated elicitation requests.
+    pub elicitation_response_ids: Vec<String>,
+    /// JSON-RPC response IDs that did not match a server-initiated request.
+    pub unmatched_client_response_ids: Vec<String>,
     /// Legacy session DELETEs.
     pub deletes: u64,
     /// Progress notification values in wire arrival order, across every
@@ -468,8 +479,13 @@ enum WireEvent {
     Log { seq: Option<u64>, standalone: bool },
     /// A sampling request from the server, with its transport placement.
     ServerRequest { id: String, standalone: bool },
-    /// A client response to a server-initiated request.
-    ClientResponse { id: String },
+    /// An elicitation request from the server, with its transport placement.
+    ElicitationRequest { id: String, standalone: bool },
+    /// A client response to a server-initiated request, with its matched kind.
+    ClientResponse {
+        id: String,
+        kind: Option<ServerRequestKind>,
+    },
     /// A JSON-RPC result or error, by the call it answers.
     Answer { key: String, error: bool },
     /// A POST stream read on after its final response, by that call.
@@ -485,6 +501,17 @@ struct PostedRequest {
     key: String,
     /// Claimed by the one answer that is attributed to this request.
     answered: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ServerRequestKind {
+    Sampling,
+    Elicitation,
+}
+
+struct ObservedServerRequest {
+    id: String,
+    kind: ServerRequestKind,
 }
 
 /// A post-response drain still reading (M3-23).
@@ -503,6 +530,9 @@ pub struct WireLedger {
     /// Every POSTed request with an ID.  The request an ID names is the
     /// latest one posted with it.
     requests: AppendLog<PostedRequest>,
+    /// Server-initiated requests whose response IDs are correlated separately
+    /// from consumer calls.
+    server_requests: AppendLog<ObservedServerRequest>,
     /// Post-response drains (M3-23), joined at teardown.
     drains: AppendLog<DrainTask>,
 }
@@ -626,9 +656,23 @@ impl WireLedger {
                         counts.server_requests_on_request_streams += 1;
                     }
                 }
-                WireEvent::ClientResponse { id } => {
-                    counts.client_response_ids.push(id.clone());
+                WireEvent::ElicitationRequest { id, standalone } => {
+                    counts.elicitation_request_ids.push(id.clone());
+                    if *standalone {
+                        counts.elicitation_requests_on_standalone_streams += 1;
+                    } else {
+                        counts.elicitation_requests_on_request_streams += 1;
+                    }
                 }
+                WireEvent::ClientResponse { id, kind } => match kind {
+                    Some(ServerRequestKind::Sampling) => {
+                        counts.client_response_ids.push(id.clone());
+                    }
+                    Some(ServerRequestKind::Elicitation) => {
+                        counts.elicitation_response_ids.push(id.clone());
+                    }
+                    None => counts.unmatched_client_response_ids.push(id.clone()),
+                },
                 WireEvent::Answer { key, error } => {
                     let by_call = if *error {
                         &mut counts.errors
@@ -658,7 +702,14 @@ impl WireLedger {
         if value.get("method").is_none()
             && let Some(id) = value.get("id")
         {
-            self.record(WireEvent::ClientResponse { id: id.to_string() });
+            let id = id.to_string();
+            let kind = self
+                .server_requests
+                .iter()
+                .filter(|request| request.id == id)
+                .last()
+                .map(|request| request.kind);
+            self.record(WireEvent::ClientResponse { id, kind });
         }
         // The request is registered before it is counted and long before it
         // is sent, so its answer always finds it.
@@ -710,7 +761,23 @@ impl WireLedger {
             if method == "sampling/createMessage"
                 && let Some(id) = value.get("id")
             {
+                self.server_requests.push(ObservedServerRequest {
+                    id: id.to_string(),
+                    kind: ServerRequestKind::Sampling,
+                });
                 self.record(WireEvent::ServerRequest {
+                    id: id.to_string(),
+                    standalone,
+                });
+            }
+            if method == "elicitation/create"
+                && let Some(id) = value.get("id")
+            {
+                self.server_requests.push(ObservedServerRequest {
+                    id: id.to_string(),
+                    kind: ServerRequestKind::Elicitation,
+                });
+                self.record(WireEvent::ElicitationRequest {
                     id: id.to_string(),
                     standalone,
                 });
@@ -1108,6 +1175,7 @@ struct HandlerState {
     progress: AppendLog<(f64, Option<String>)>,
     logs: AppendLog<serde_json::Value>,
     server_request_ids: AppendLog<String>,
+    elicitation_request_ids: AppendLog<String>,
     changed: Notify,
 }
 
@@ -1144,6 +1212,10 @@ impl GateClient {
         self.state.server_request_ids.snapshot()
     }
 
+    pub fn elicitation_request_ids(&self) -> Vec<String> {
+        self.state.elicitation_request_ids.snapshot()
+    }
+
     /// Wait, bounded, until `ready` holds for the recorded notifications.
     pub async fn wait_for(&self, bound: Duration, ready: impl Fn(&Self) -> bool) -> bool {
         timeout(bound, async {
@@ -1173,6 +1245,10 @@ impl ClientHandler for GateClient {
             {
                 let mut capabilities = ClientCapabilities::default();
                 capabilities.sampling = Some(Default::default());
+                capabilities.elicitation = Some(
+                    ElicitationCapability::new()
+                        .with_form(FormElicitationCapability::new()),
+                );
                 info.capabilities = capabilities;
             }
         }
@@ -1196,6 +1272,35 @@ impl ClientHandler for GateClient {
         Ok(rmcp::model::CreateMessageResult::new(
             rmcp::model::SamplingMessage::assistant_text(format!("answer:{label}")),
             format!("synthetic-model:{label}"),
+        ))
+    }
+
+    async fn create_elicitation(
+        &self,
+        params: ElicitRequestParams,
+        context: rmcp::service::RequestContext<RoleClient>,
+    ) -> std::result::Result<ElicitResult, rmcp::ErrorData> {
+        let ElicitRequestParams::FormElicitationParams { message, .. } = params else {
+            return Err(rmcp::ErrorData::invalid_params(
+                "fixture client supports only form elicitation",
+                None,
+            ));
+        };
+        let Some(label) = message.strip_prefix("synthetic:") else {
+            return Err(rmcp::ErrorData::invalid_params(
+                "fixture elicitation message is not synthetic",
+                None,
+            ));
+        };
+        self.state.elicitation_request_ids.push(
+            serde_json::to_string(&context.id).unwrap_or_default(),
+        );
+        self.state.changed.notify_waiters();
+        Ok(ElicitResult::new(ElicitationAction::Accept).with_content(
+            serde_json::json!({
+                "label": label,
+                "answer": format!("synthetic-answer:{label}"),
+            }),
         ))
     }
 

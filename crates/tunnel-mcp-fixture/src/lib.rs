@@ -21,9 +21,9 @@
 //! * `big` — returns a text block of `bytes` synthetic bytes;
 //! * `log` — sends `count` `notifications/message` log notifications whose
 //!   data is [`log_data`], then returns `logged-<count>`;
-//! * `server_request` — sends a synthetic `sampling/createMessage` request
-//!   and returns the client-selected model, or reports the 2026 profile's
-//!   required request refusal;
+//! * `server_request` — sends synthetic `sampling/createMessage` and
+//!   `elicitation/create` requests and returns their distinct responses, or
+//!   reports the 2026 profile's required request refusals;
 //! * `stream` — sends `events` progress notifications whose messages are
 //!   [`stream_event_message`], pausing after each index listed in `gates`
 //!   until the test releases it, then returns [`stream_result`];
@@ -54,12 +54,13 @@ use std::time::Duration;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
-    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation,
+    ElicitRequest, ElicitRequestParams, ElicitationAction, ElicitationSchema, GetPromptRequestParams,
+    GetPromptResponse, GetPromptResult, Implementation,
     InitializeRequestParams, InitializeResult, ListPromptsResult, ListResourcesResult,
     ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, Prompt, PromptArgument,
     PromptMessage, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
     ResourceContents, ResourceUpdatedNotificationParam, Role, ServerCapabilities, ServerConfig,
-    SubscribeRequestParams, SubscriptionFilter, Tool, UnsubscribeRequestParams,
+    ServerRequest, SubscribeRequestParams, SubscriptionFilter, Tool, UnsubscribeRequestParams,
 };
 #[allow(deprecated)]
 use rmcp::model::{CreateMessageRequestParams, SamplingMessage};
@@ -878,7 +879,7 @@ fn tools() -> Vec<Tool> {
         ),
         Tool::new(
             "server_request",
-            "Issue a profile-aware synthetic sampling request",
+            "Issue profile-aware synthetic sampling and elicitation requests",
             schema(serde_json::json!({"label": {"type": "string"}})),
         ),
         Tool::new(
@@ -928,6 +929,13 @@ fn argument_bool(request: &CallToolRequestParams, name: &str) -> bool {
         .and_then(|arguments| arguments.get(name))
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
+}
+
+fn is_2026_server_request_refusal(error: &ErrorData) -> bool {
+    error.code == rmcp::model::ErrorCode::INVALID_REQUEST
+        && error.message.starts_with(
+            "server-to-client requests are not allowed on protocol 2026-07-28",
+        )
 }
 
 /// A label argument reduced to ASCII letters and digits (it names files).
@@ -1157,18 +1165,50 @@ impl ServerHandler for FixtureServer {
                     32,
                 )
                 .with_system_prompt(format!("synthetic:{label}"));
-                let response = context.peer.create_message(params).await;
-                let text = match response {
-                    Ok(result) => format!("accepted:{label}:{}", result.model),
-                    Err(ServiceError::McpError(error))
-                        if error.code == rmcp::model::ErrorCode::INVALID_REQUEST
-                            && error.message.starts_with(
-                                "server-to-client requests are not allowed on protocol 2026-07-28",
-                            ) =>
+                let sampling = context.peer.create_message(params).await;
+                let elicitation = ElicitRequestParams::FormElicitationParams {
+                    meta: None,
+                    message: format!("synthetic:{label}"),
+                    requested_schema: ElicitationSchema::builder()
+                        .required_string("label")
+                        .required_string("answer")
+                        .build(),
+                };
+                // The pinned rmcp SDK gates its convenience method behind the
+                // optional `elicitation` feature.  This typed peer request uses
+                // the same SDK request path and protocol-version enforcement,
+                // without changing the workspace's dependency features.
+                let elicitation = context
+                    .peer
+                    .send_request(ServerRequest::ElicitRequest(ElicitRequest::new(
+                        elicitation,
+                    )))
+                    .await;
+                let text = match (sampling, elicitation) {
+                    (
+                        Ok(sampling),
+                        Ok(rmcp::model::ClientResult::ElicitResult(elicitation)),
+                    ) if elicitation.action == ElicitationAction::Accept
+                        && elicitation.content
+                            == Some(serde_json::json!({
+                                "label": label,
+                                "answer": format!("synthetic-answer:{label}"),
+                            })) =>
+                    {
+                        format!(
+                            "accepted:{label}:{}:elicited:synthetic-answer:{label}",
+                            sampling.model
+                        )
+                    }
+                    (
+                        Err(ServiceError::McpError(sampling_error)),
+                        Err(ServiceError::McpError(elicitation_error)),
+                    ) if is_2026_server_request_refusal(&sampling_error)
+                        && is_2026_server_request_refusal(&elicitation_error) =>
                     {
                         format!("rejected:{label}:2026-profile")
                     }
-                    Err(_) => format!("unexpected:{label}"),
+                    _ => format!("unexpected:{label}"),
                 };
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]).into())
             }
