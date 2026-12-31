@@ -12,6 +12,14 @@ SPEC.loader.exec_module(GATE)
 
 
 class ArtifactTests(unittest.TestCase):
+    def test_failure_summary_only_returns_known_milestones(self):
+        first = f"test {GATE.TEST} ... c243 phase=operator-channel private=fixture\n".encode()
+        later = b"c243 phase=older-rdb-restored raw=synthetic\n"
+        ignored = b"c243 phase=unrecognized private=fixture\nerror: c243 phase=PASS\n"
+        self.assertEqual(GATE.last_recovery_milestone(first), "operator-channel")
+        self.assertEqual(GATE.last_recovery_milestone(first + later + ignored), "older-rdb-restored")
+        self.assertEqual(GATE.last_recovery_milestone(ignored), "none")
+
     def test_pinned_binary_survives_target_collection(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

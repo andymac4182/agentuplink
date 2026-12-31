@@ -33,6 +33,12 @@ LABEL = "agentuplink.authority-recovery-owner"
 TEST = "recovery::online_authority_three_relay_cli_recovery_preserves_reconciled_revocations"
 MEMORY = 256 * 1024 * 1024
 MAX_LOG = 32 * 1024 * 1024
+RECOVERY_MILESTONES = frozenset({
+    b"operator-channel", b"old-backup", b"live-three-relays",
+    b"independent-revocation-evidence", b"old-processes-fenced",
+    b"older-rdb-restored", b"preapproval-old-startups", b"negative-controls",
+    b"actual-cli-recovery", b"PASS",
+})
 INSPECT_FORMAT = (
     '{{json .Id}}\n{{json .Name}}\n{{json .Config.Labels}}\n'
     '{{json .Image}}\n{{json .HostConfig.PortBindings}}\n'
@@ -44,6 +50,14 @@ INSPECT_FORMAT = (
 
 class GateError(RuntimeError):
     pass
+
+
+def last_recovery_milestone(log: bytes) -> str:
+    prefix = rb"^(?:test " + re.escape(TEST.encode("ascii")) + rb" \.\.\. )?"
+    for phase in reversed(re.findall(prefix + rb"c243 phase=([a-zA-Z-]+)(?= |$)", log, re.MULTILINE)):
+        if phase in RECOVERY_MILESTONES:
+            return phase.decode("ascii")
+    return "none"
 
 
 def validate_inspection(raw: bytes, container: dict, owner: str, image: str, port: int) -> dict:
@@ -93,9 +107,11 @@ class Runner:
     def __init__(self, output: Path):
         self.output = output
         self.sequence = 0
+        self.stage = "setup"
 
     def run(self, command: list[str], *, timeout: float = 20, env: dict | None = None,
             check: bool = True, label: str = "command") -> tuple[int, bytes]:
+        self.stage = label
         self.sequence += 1
         logfile = self.output / f"{self.sequence:03d}-{label}.log"
         started = time.monotonic()
@@ -329,11 +345,14 @@ def main() -> int:
         })
         code, log = runner.run([str(binaries["harness"]), TEST, "--ignored", "--exact", "--test-threads=1", "--nocapture"],
                                env=environment, timeout=420, check=False, label="actual-recovery-drill")
+        result["last_recovery_milestone"] = last_recovery_milestone(log)
+        result["drill_exit"] = code
         if (code or b"test result: ok. 1 passed; 0 failed; 0 ignored;" not in log
                 or b"c243 phase=PASS three_relays=3" not in log):
             raise GateError(f"actual recovery drill failed or did not execute exactly one required case (exit {code})")
         result["status"] = "passed"
     except (GateError, OSError, ValueError, subprocess.SubprocessError) as error:
+        result["failure_stage"] = runner.stage
         result["error"] = str(error)
     finally:
         # Complete bounded cleanup even if another cancellation signal arrives.
@@ -374,6 +393,11 @@ def main() -> int:
                 result["binary_cleanup_error"] = str(error)
         result["elapsed_seconds"] = round(time.monotonic() - started, 3)
         (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    if result["status"] == "failed":
+        # Never emit the private child logs or arbitrary exception text to CI.
+        print(f"C243 failure stage={result.get('failure_stage', 'owned-cleanup')} "
+              f"drill_exit={result.get('drill_exit', 'unavailable')} "
+              f"last_milestone={result.get('last_recovery_milestone', 'none')}", flush=True)
     print(f"C243 {result['status']}; retained evidence: {output}", flush=True)
     return 0 if result["status"] == "passed" else 1
 
