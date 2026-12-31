@@ -2568,8 +2568,16 @@ in 49 minutes and 42 seconds. Six test groups passed before the disk
 guard interrupted the run with less than 1 GiB free. A retry stopped
 at the same floor while rebuilding reclaimed artifacts. These were
 storage interruptions. The full workspace test command has no passing
-result on this revision yet. Redis acceptance is being checked
-separately using a smaller harness build without debug symbols.
+result on this revision yet.
+
+A smaller, locked harness build without debug symbols was made from
+the same `03b40ac9` sources. M1 passed with five clients, 22 echoes
+and four authorization rejections. The exit CLI stopped cleanly on
+SIGTERM in 13 ms. The pinned Redis container passed the AOF restart
+gate. Accelerated M2 verified three rotations and 1,353 records,
+with matching relay counts and zero replayed frames. The M2 fault
+suite passed all seven injected faults with four recoveries and
+three ended sessions. The default-duration rotation is running.
 
 ### Checking the fivefold goal
 
