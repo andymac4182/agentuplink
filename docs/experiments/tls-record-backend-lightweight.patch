@@ -1,0 +1,403 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 4dba7fc1e..acba2c952 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3102,6 +3102,7 @@ checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
+ dependencies = [
+  "aws-lc-rs",
+  "once_cell",
++ "ring",
+  "rustls-pki-types",
+  "rustls-webpki",
+  "subtle",
+@@ -4924,6 +4925,8 @@ name = "tunnel-rush"
+ version = "0.1.0"
+ dependencies = [
+  "meshmallow-cache",
++ "rcgen",
++ "rustls",
+  "tokio",
+ ]
+ 
+diff --git a/crates/tunnel-rush/Cargo.toml b/crates/tunnel-rush/Cargo.toml
+index 696a65f3d..25da1d45d 100644
+--- a/crates/tunnel-rush/Cargo.toml
++++ b/crates/tunnel-rush/Cargo.toml
+@@ -12,6 +12,8 @@ mesh-cache = { package = "meshmallow-cache", path = "../mesh-cache", default-fea
+ tokio = { version = "1.55.1", features = ["sync", "time"] }
+ 
+ [dev-dependencies]
++rcgen.workspace = true
++rustls = { workspace = true, features = ["ring"] }
+ tokio = { version = "1.55.1", features = ["macros", "rt", "test-util"] }
+ 
+ [lints]
+diff --git a/crates/tunnel-rush/examples/record_cost_backends.rs b/crates/tunnel-rush/examples/record_cost_backends.rs
+new file mode 100644
+index 000000000..a4e66341d
+--- /dev/null
++++ b/crates/tunnel-rush/examples/record_cost_backends.rs
+@@ -0,0 +1,363 @@
++//! In-memory TLS 1.3 record cost for the byte volume of one echo.
++//! See docs/exit-resource-profile.md for the scope and counter protocol.
++use std::{
++    io::{Read, Write},
++    sync::Arc,
++};
++
++use rustls::{ClientConfig, ClientConnection, Connection, RootCertStore, ServerConnection};
++
++const AWS: &rustls::Tls13CipherSuite =
++    rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384
++        .tls13()
++        .expect("AWS-LC AES-256-GCM must support TLS 1.3");
++
++const RING: &rustls::Tls13CipherSuite =
++    rustls::crypto::ring::cipher_suite::TLS13_AES_256_GCM_SHA384
++        .tls13()
++        .expect("ring AES-256-GCM must support TLS 1.3");
++
++static RING_RECORDS: rustls::Tls13CipherSuite = rustls::Tls13CipherSuite {
++    common: rustls::CipherSuiteCommon {
++        suite: AWS.common.suite,
++        hash_provider: AWS.common.hash_provider,
++        confidentiality_limit: AWS.common.confidentiality_limit,
++    },
++    hkdf_provider: AWS.hkdf_provider,
++    aead_alg: RING.aead_alg,
++    quic: AWS.quic,
++};
++
++fn provider(ring_records: bool) -> Arc<rustls::crypto::CryptoProvider> {
++    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
++    provider.cipher_suites = vec![rustls::SupportedCipherSuite::Tls13(if ring_records {
++        &RING_RECORDS
++    } else {
++        AWS
++    })];
++    Arc::new(provider)
++}
++
++fn endpoint_configs() -> (Arc<ClientConfig>, Arc<rustls::ServerConfig>) {
++    assert_eq!(
++        AWS.common.confidentiality_limit,
++        RING.common.confidentiality_limit
++    );
++    let (ring_client, ring_server) = match std::env::var("AGENTUPLINK_RECORD_BACKEND").as_deref() {
++        Ok("aws-lc") | Err(std::env::VarError::NotPresent) => (false, false),
++        Ok("ring-client") => (true, false),
++        Ok("ring-server") => (false, true),
++        Ok("ring") => (true, true),
++        _ => panic!("unknown record backend for the fixture"),
++    };
++
++    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
++    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
++        .expect("parameters")
++        .self_signed(&key)
++        .expect("certificate");
++    let mut config = rustls::ServerConfig::builder_with_provider(provider(ring_server))
++        .with_protocol_versions(&[&rustls::version::TLS13])
++        .expect("TLS 1.3")
++        .with_no_client_auth()
++        .with_single_cert(
++            vec![cert.der().clone()],
++            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
++        )
++        .expect("server config");
++    config.alpn_protocols = vec![b"http/1.1".to_vec()];
++
++    let mut roots = RootCertStore::empty();
++    roots.add(cert.der().clone()).expect("root");
++    let mut client = ClientConfig::builder_with_provider(provider(ring_client))
++        .with_protocol_versions(&[&rustls::version::TLS13])
++        .expect("TLS 1.3")
++        .with_root_certificates(roots)
++        .with_no_client_auth();
++    client.alpn_protocols = vec![b"http/1.1".to_vec()];
++    (Arc::new(client), Arc::new(config))
++}
++
++fn endpoints() -> (Connection, Connection) {
++    let (client, config) = endpoint_configs();
++    let name = "localhost".try_into().expect("name");
++    (
++        ClientConnection::new(client, name).expect("client").into(),
++        ServerConnection::new(config).expect("server").into(),
++    )
++}
++
++fn transfer(from: &mut Connection, to: &mut Connection, wire: &mut Vec<u8>, mut reply: &mut [u8]) {
++    wire.clear();
++    while from.wants_write() {
++        assert_ne!(from.write_tls(wire).expect("TLS write"), 0);
++    }
++    let mut input = wire.as_slice();
++    while !input.is_empty() {
++        assert_ne!(to.read_tls(&mut input).expect("TLS read"), 0);
++        let ready = to.process_new_packets().expect("process record");
++        let (chunk, rest) = reply.split_at_mut(ready.plaintext_bytes_to_read());
++        to.reader().read_exact(chunk).expect("read body");
++        reply = rest;
++    }
++    assert!(reply.is_empty());
++}
++
++fn main() {
++    let mut args = std::env::args().skip(1);
++    let size: usize = args.next().expect("bytes").parse().expect("bytes");
++    let rounds: u32 = args.next().expect("rounds").parse().expect("rounds");
++    assert!((12..=65536).contains(&size));
++    match args.next().as_deref() {
++        Some(mode @ ("unbuffered" | "unbuffered-borrowed")) => {
++            assert!(args.next().is_none());
++            unbuffered(size, rounds, mode == "unbuffered-borrowed");
++            return;
++        }
++        None => {}
++        Some(mode) => panic!("unexpected mode: {mode}"),
++    }
++    let (mut client, mut server) = endpoints();
++    let mut wire = Vec::new();
++    for _ in 0..16 {
++        transfer(&mut client, &mut server, &mut wire, &mut []);
++        transfer(&mut server, &mut client, &mut wire, &mut []);
++        if !client.wants_write() && !server.wants_write() {
++            break;
++        }
++    }
++    assert!(!client.is_handshaking() && !server.is_handshaking());
++    let suite = client.negotiated_cipher_suite().expect("suite").suite();
++    let mut body = vec![0x55; size];
++    let mut reply = vec![0; size];
++    // Three seals and three opens across the two servers per echo.
++    // Exclude the consumer process, framing, ACKs and network scheduling.
++    let mut exchange = |seq: u32| {
++        for leg in 0..3 {
++            let (from, to) = if leg == 1 {
++                (&mut client, &mut server)
++            } else {
++                (&mut server, &mut client)
++            };
++            body[..4].copy_from_slice(&seq.to_be_bytes());
++            body[4] = leg;
++            from.writer().write_all(&body).expect("write body");
++            transfer(from, to, &mut wire, &mut reply);
++            assert_eq!(body, reply);
++        }
++    };
++    run_sample(suite, rounds, &mut exchange);
++}
++
++fn run_sample(suite: rustls::CipherSuite, rounds: u32, mut exchange: impl FnMut(u32)) {
++    for i in 0..16 {
++        exchange(i);
++    }
++    println!("ready {suite:?}");
++    assert_eq!(
++        std::io::stdin()
++            .lines()
++            .next()
++            .expect("start")
++            .expect("line"),
++        "start"
++    );
++    for i in 0..rounds {
++        exchange(i);
++    }
++    println!("verified {rounds}");
++    assert_eq!(
++        std::io::stdin()
++            .lines()
++            .next()
++            .expect("stop")
++            .expect("line"),
++        "stop"
++    );
++}
++
++const WIRE_CAPACITY: usize = 128 * 1024;
++
++enum Endpoint {
++    Client(rustls::client::UnbufferedClientConnection),
++    Server(rustls::server::UnbufferedServerConnection),
++}
++
++impl Endpoint {
++    fn process<'c, 'i>(&'c mut self, input: &'i mut [u8], output: &mut RecordIo<'_>) -> bool {
++        match self {
++            Self::Client(connection) => handle_state(connection.process_tls_records(input), output),
++            Self::Server(connection) => handle_state(connection.process_tls_records(input), output),
++        }
++    }
++
++    fn suite(&self) -> rustls::CipherSuite {
++        match self {
++            Self::Client(connection) => connection.negotiated_cipher_suite(),
++            Self::Server(connection) => connection.negotiated_cipher_suite(),
++        }
++        .expect("suite")
++        .suite()
++    }
++}
++
++enum Receive<'a> {
++    Copy(&'a mut [u8]),
++    Verify(&'a [u8]),
++}
++
++impl Receive<'_> {
++    fn len(&self) -> usize {
++        match self {
++            Self::Copy(reply) => reply.len(),
++            Self::Verify(expected) => expected.len(),
++        }
++    }
++
++    fn accept(&mut self, offset: usize, payload: &[u8]) {
++        let end = offset + payload.len();
++        match self {
++            Self::Copy(reply) => reply[offset..end].copy_from_slice(payload),
++            Self::Verify(expected) => assert_eq!(&expected[offset..end], payload),
++        }
++    }
++}
++
++struct RecordIo<'a> {
++    discarded: usize,
++    written: usize,
++    received: usize,
++    wire: &'a mut [u8],
++    body: &'a [u8],
++    receive: Receive<'a>,
++}
++
++fn handle_state<Data>(
++    status: rustls::unbuffered::UnbufferedStatus<'_, '_, Data>,
++    io: &mut RecordIo<'_>,
++) -> bool {
++    use rustls::unbuffered::ConnectionState;
++
++    io.discarded += status.discard;
++    match status.state.expect("process TLS records") {
++        ConnectionState::ReadTraffic(mut traffic) => {
++            while let Some(record) = traffic.next_record() {
++                let record = record.expect("read authenticated record");
++                io.discarded += record.discard;
++                io.receive.accept(io.received, record.payload);
++                io.received += record.payload.len();
++            }
++            false
++        }
++        ConnectionState::EncodeTlsData(mut handshake) => {
++            io.written += handshake
++                .encode(&mut io.wire[io.written..])
++                .expect("encode handshake");
++            false
++        }
++        ConnectionState::TransmitTlsData(handshake) => {
++            // The output slice is the peer's in-memory inbox.
++            assert!(io.written > 0);
++            handshake.done();
++            false
++        }
++        ConnectionState::WriteTraffic(mut traffic) => {
++            if !io.body.is_empty() {
++                io.written += traffic
++                    .encrypt(io.body, &mut io.wire[io.written..])
++                    .expect("write record");
++            }
++            true
++        }
++        ConnectionState::BlockedHandshake => true,
++        other => panic!("unexpected record state: {other:?}"),
++    }
++}
++
++fn pump(
++    endpoint: &mut Endpoint,
++    input: &mut [u8],
++    wire: &mut [u8],
++    body: &[u8],
++    receive: Receive<'_>,
++) -> usize {
++    let mut io = RecordIo {
++        discarded: 0,
++        written: 0,
++        received: 0,
++        wire,
++        body,
++        receive,
++    };
++    while !endpoint.process(&mut input[io.discarded..], &mut io) {}
++    assert_eq!(io.discarded, input.len());
++    assert_eq!(io.received, io.receive.len());
++    io.written
++}
++
++fn unbuffered(size: usize, rounds: u32, borrowed: bool) {
++    let (client, server) = endpoint_configs();
++    let name = "localhost".try_into().expect("name");
++    let mut client = Endpoint::Client(
++        rustls::client::UnbufferedClientConnection::new(client, name).expect("client"),
++    );
++    let mut server =
++        Endpoint::Server(rustls::server::UnbufferedServerConnection::new(server).expect("server"));
++    let mut to_server = vec![0; WIRE_CAPACITY];
++    let mut to_client = vec![0; WIRE_CAPACITY];
++    let mut client_input = 0;
++    for _ in 0..16 {
++        let server_input = pump(
++            &mut client,
++            &mut to_client[..client_input],
++            &mut to_server,
++            &[],
++            Receive::Copy(&mut []),
++        );
++        client_input = pump(
++            &mut server,
++            &mut to_server[..server_input],
++            &mut to_client,
++            &[],
++            Receive::Copy(&mut []),
++        );
++        if client_input == 0 && server_input == 0 {
++            break;
++        }
++    }
++    assert_eq!(client_input, 0);
++    let suite = client.suite();
++    assert_eq!(suite, server.suite());
++    let mut body = vec![0x55; size];
++    let mut reply = vec![0; size];
++    let mut exchange = |seq: u32| {
++        for leg in 0..3 {
++            let (from, to) = if leg == 1 {
++                (&mut client, &mut server)
++            } else {
++                (&mut server, &mut client)
++            };
++            body[..4].copy_from_slice(&seq.to_be_bytes());
++            body[4] = leg;
++            let available = pump(from, &mut [], &mut to_server, &body, Receive::Copy(&mut []));
++            assert!(available > 0);
++            let receive = if borrowed {
++                Receive::Verify(&body)
++            } else {
++                Receive::Copy(&mut reply)
++            };
++            let output = pump(
++                to,
++                &mut to_server[..available],
++                &mut to_client,
++                &[],
++                receive,
++            );
++            assert_eq!(output, 0);
++            if !borrowed {
++                assert_eq!(body, reply);
++            }
++        }
++    };
++    run_sample(suite, rounds, &mut exchange);
++}

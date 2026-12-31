@@ -2675,6 +2675,29 @@ This is an implementation-cost screen. An authenticated relay and exit
 comparison, plus the repository's normal checks, would be required
 before retaining any provider change.
 
+The measured binary uses the identical probe source in a
+[lightweight example](experiments/tls-record-backend-lightweight.patch).
+Apply the tooling patch and the lightweight patch to `dffe5fabe`,
+then build `-p tunnel-rush --example record_cost_backends` through
+MBX. Run the paired backend driver with that example. Eight untimed
+smoke runs verified 128 iterations across both payload sizes and
+the plain and mixed backend configurations.
+
+The [16 optimized record samples](tls-record-backend-samples.csv)
+used arm64 macOS 27.0 and one process. The shared host also ran M3.
+All 65,536 measured iterations checked the bytes from three seals
+and three opens. The table reports median retired instructions per
+iteration.
+
+| Payload | AWS-LC instructions | ring instructions | Increase | Higher pairs |
+| --- | ---: | ---: | ---: | ---: |
+| 1 KiB | 32,612.8 | 36,129.2 | 10.78% | 4/4 |
+| 16 KiB | 327,154.4 | 389,607.2 | 19.09% | 4/4 |
+
+Ring used more instructions in every pair on this code path.
+The result supports leaving the production AWS-LC backend in
+place. The measurements apply to this host and in-memory workload.
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)
