@@ -2877,6 +2877,32 @@ allocations. The alternate transport's reused configuration keeps its
 cache. These instrumented runs attribute allocations and are excluded
 from throughput and resource timing comparisons.
 
+#### Where open-stream allocations grew
+
+In the resumption-only allocation trace, one relay and one exit verified
+1,024 authenticated exchanges at 64 streams and 1 KiB with one worker
+each. The ready snapshot had no consumer streams. The open snapshot held
+all 64 after both relay queues had drained. Group each heap allocation
+row by its closest named allocation site, skipping generic allocator
+wrappers and virtual-memory mappings. Count each row once. For the
+WebSocket task group, match the Axum upgrade callback for
+`echo_stream_with_place` and the Tokio task cell allocation.
+
+| Allocation site | Ready bytes | Open bytes | Increase bytes |
+| --- | ---: | ---: | ---: |
+| Relay server-side rustls deframer | 10,240 | 343,040 | 332,800 |
+| Relay local echo WebSocket upgrade task | 0 | 196,608 | 196,608 |
+| Relay Hyper HTTP/1 upgradeable connection | 3,072 | 101,376 | 98,304 |
+| Relay actor consumer-stream admission | 0 | 74,240 | 74,240 |
+| Relay receive history | 0 | 40,960 | 40,960 |
+| Exit live-stream insertion | 224 | 67,872 | 67,648 |
+| Exit receive history | 0 | 40,960 | 40,960 |
+
+All 64 local echo tasks had an allocation of 3,072 bytes each. The
+Hyper connection group grew by a separate 1,536 bytes per open stream.
+These are observations from one instrumented fixture. The paired
+uninstrumented runs below measure whole-process live heap.
+
 #### Matched resumption-only release comparison
 
 The [16 matched runs](redis-resumption-resource-a3d01b6fc.csv) use
