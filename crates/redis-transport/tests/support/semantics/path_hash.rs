@@ -71,9 +71,10 @@ pub(super) async fn check(p: &mut Probe<'_>) {
     let reply = p.run(&["PHGETALL", KEY, BRANCH]).await;
     let all = array(reply.value(), "PHGETALL");
     assert_eq!(all.len(), 6);
-    let mut fields: Vec<_> = all
-        .chunks_exact(2)
-        .map(|pair| (bulk(pair[0], "PHGETALL"), bulk(pair[1], "PHGETALL")))
+    let (pairs, _) = all.as_chunks::<2>();
+    let mut fields: Vec<_> = pairs
+        .iter()
+        .map(|&[name, value]| (bulk(name, "PHGETALL"), bulk(value, "PHGETALL")))
         .collect();
     fields.sort_unstable();
     assert_eq!(

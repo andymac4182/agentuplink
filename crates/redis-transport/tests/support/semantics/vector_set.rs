@@ -144,15 +144,16 @@ async fn check_links(p: &mut Probe<'_>) {
             "VLINKS returned a duplicate neighbor"
         );
 
-        let mut actual = Vec::with_capacity(scored_neighbors.len() / 2);
-        for pair in scored_neighbors.chunks_exact(2) {
-            let member = bulk(pair[0], "VLINKS WITHSCORES neighbor");
+        let (pairs, _) = scored_neighbors.as_chunks::<2>();
+        let mut actual = Vec::with_capacity(pairs.len());
+        for &[member, score] in pairs {
+            let member = bulk(member, "VLINKS WITHSCORES neighbor");
             assert_known_member(member, "VLINKS WITHSCORES");
             assert_ne!(
                 member, b"alpha",
                 "VLINKS WITHSCORES must not include the element itself"
             );
-            assert_float(pair[1], "VLINKS score", 0.5);
+            assert_float(score, "VLINKS score", 0.5);
             actual.push(member);
         }
         actual.sort_unstable();
