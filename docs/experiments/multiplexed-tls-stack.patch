@@ -30,7 +30,7 @@ index be6dacd54..4c409b13c 100644
  [lints]
  workspace = true
 diff --git a/crates/tunnel-rush/src/transient.rs b/crates/tunnel-rush/src/transient.rs
-index a6e9018fb..ffb6e15bf 100644
+index a6e9018fb..b16e733f1 100644
 --- a/crates/tunnel-rush/src/transient.rs
 +++ b/crates/tunnel-rush/src/transient.rs
 @@ -1,24 +1,38 @@
@@ -339,7 +339,7 @@ index a6e9018fb..ffb6e15bf 100644
 +                let mut client = connected.unwrap();
 +                assert_eq!(
 +                    server.get_ref().1.peer_certificates().unwrap(),
-+                    &[client_certificate.clone()],
++                    std::slice::from_ref(&client_certificate),
 +                );
 +                assert_eq!(
 +                    server.get_ref().1.protocol_version(),
@@ -361,7 +361,7 @@ index a6e9018fb..ffb6e15bf 100644
 +                .unwrap();
 +                assert_eq!(&received, b"ping");
 +            } else {
-+                let error = accepted.err().expect("TLS accepted an anonymous client");
++                let error = accepted.expect_err("TLS accepted an anonymous client");
 +                assert_eq!(
 +                    error
 +                        .get_ref()

@@ -2977,7 +2977,8 @@ existing timeout still includes its wait to submit, and a closed
 reply cancels that caller's handoff. Multi-worker runtimes keep the
 ordinary handshake path.
 
-All eleven locked `tunnel-rush` tests passed on the arm64 Mac. One test
+All eleven locked `tunnel-rush` tests passed on the arm64 Mac.
+Strict locked Clippy passed for all targets of that crate. One test
 holds a future pending while another completes on the same native
 helper, then cancels the first and observes its future drop. Another
 exchanges bytes through an in-memory duplex stream, waits for the
