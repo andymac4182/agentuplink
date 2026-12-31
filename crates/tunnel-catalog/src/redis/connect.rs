@@ -14,11 +14,12 @@ use super::{
     DEFAULT_MAX_LIST_ITEMS, LANE_CONNECTIONS, LaneGroup, MAINTENANCE_CONNECTIONS,
     MAX_IDENTIFIER_BYTES, MAX_REDIS_TLS_PEM_BYTES, MAX_SEED_SCAN_KEYS, NAMESPACE_UNBOUND,
     OWNER_CONNECTIONS, PERSISTENCE_UNSOUND, REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT,
-    RUN_BINDING_CHANGED, RebindScope, RedisCatalog, RedisClusterConfig, RedisTransportDiagnostics,
-    RestartWitness, SCRIPT_ACTIVATE_FIRST_INCARNATION, SCRIPT_ACTIVATE_INCARNATION,
-    SCRIPT_ADVANCE_CONTINUITY, SCRIPT_CLEAR_CONTINUITY, SCRIPT_ENSURE_INCARNATION,
-    SCRIPT_OPERATOR_REBIND_RUN, bound_run_id, cluster_routing::ClusterConnector, lane,
-    redis_partition_prefix, renewals, validate_identifier, validate_redis_namespace,
+    RUN_BINDING_CHANGED, RebindScope, RedisCatalog, RedisClusterConfig,
+    RedisClusterNamespaceConfig, RedisTransportDiagnostics, RestartWitness,
+    SCRIPT_ACTIVATE_FIRST_INCARNATION, SCRIPT_ACTIVATE_INCARNATION, SCRIPT_ADVANCE_CONTINUITY,
+    SCRIPT_CLEAR_CONTINUITY, SCRIPT_ENSURE_INCARNATION, SCRIPT_OPERATOR_REBIND_RUN, bound_run_id,
+    cluster_routing::{ClusterConnector, ClusterRoutingConfig},
+    lane, redis_partition_prefix, renewals, validate_identifier, validate_redis_namespace,
 };
 use crate::{
     CatalogError,
@@ -288,7 +289,35 @@ impl RedisCatalog {
         tls: Option<RedisTlsOptions>,
         cluster: &RedisClusterConfig,
     ) -> Result<Self, CatalogConnectionError> {
-        Self::connect_inner_with_cluster(redis_url, namespace, tls, Some(cluster.clone())).await
+        Self::connect_inner_with_cluster(
+            redis_url,
+            namespace,
+            tls,
+            Some(ClusterRoutingConfig::Partition(cluster.clone())),
+        )
+        .await
+    }
+
+    /// Open Redis Cluster using the existing `tunnel-catalog:{namespace}:`
+    /// key layout. Unlike [`Self::connect_cluster_staged`], this profile does
+    /// not add a partition name to the hash tag, so it can serve a catalog
+    /// that was provisioned before Cluster support. The namespace itself
+    /// selects the slot and all catalog scripts still execute on that one
+    /// primary. The caller must configure and verify or explicitly activate
+    /// the deployment incarnation before serving requests.
+    pub async fn connect_cluster_namespace_staged(
+        redis_url: &str,
+        namespace: &str,
+        tls: Option<RedisTlsOptions>,
+        cluster: &RedisClusterNamespaceConfig,
+    ) -> Result<Self, CatalogConnectionError> {
+        Self::connect_inner_with_cluster(
+            redis_url,
+            namespace,
+            tls,
+            Some(ClusterRoutingConfig::Namespace(cluster.clone())),
+        )
+        .await
     }
 
     async fn connect_inner(
@@ -303,7 +332,7 @@ impl RedisCatalog {
         redis_url: &str,
         namespace: &str,
         tls: Option<RedisTlsOptions>,
-        cluster: Option<RedisClusterConfig>,
+        cluster: Option<ClusterRoutingConfig>,
     ) -> Result<Self, CatalogConnectionError> {
         validate_redis_namespace(namespace).map_err(|error| {
             catalog_connection_error(CatalogConnectionStage::AuthorityProfile, error)

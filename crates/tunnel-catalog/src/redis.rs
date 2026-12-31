@@ -53,7 +53,7 @@ mod witness;
 #[cfg(test)]
 use crate::error::{CatalogConnectionError, CatalogConnectionStage};
 pub use addresses::{AddressAccess, AddressAddition, MAX_ADDRESS_NAME, PublicAddress};
-pub use cluster_routing::RedisClusterConfig;
+pub use cluster_routing::{RedisClusterConfig, RedisClusterNamespaceConfig};
 pub(crate) use connect::connection_config;
 pub use connect::{RedisRunRebind, RedisTlsOptions, RedisTransport};
 #[cfg(test)]
@@ -346,18 +346,18 @@ impl RedisCatalog {
         &self.namespace
     }
 
-    /// Scope to use for external recovery approvals. In Redis Cluster mode
-    /// this is `redis_namespace:partition`; in standalone mode it equals the
-    /// Redis namespace.
+    /// Scope to use for external recovery approvals. A named cluster
+    /// partition uses `redis_namespace:partition`; a namespace-routed cluster
+    /// or standalone catalog uses the Redis namespace.
     pub fn recovery_scope(&self) -> &str {
         &self.recovery_scope
     }
 
-    /// Explicit cluster partition selected for this catalog, if enabled.
+    /// Explicit named cluster partition selected for this catalog, if any.
     pub fn partition(&self) -> Option<&str> {
         self.cluster_router
             .as_ref()
-            .map(|router| router.partition())
+            .and_then(|router| router.partition())
     }
 
     pub(super) fn validate_cluster_keys(&self, keys: &[String]) -> Result<(), CatalogError> {

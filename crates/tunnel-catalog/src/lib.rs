@@ -44,11 +44,11 @@ pub use recovery::{
 pub use redis::{
     AddressAccess, AddressAddition, DurableCatalogObservation, LANE_CONNECTIONS, LivePeerLease,
     MAX_ADDRESS_NAME, MAX_PEER_LEASE_TTL, MAX_PEER_LEASES, MAX_REDIS_NAMESPACE_BYTES, PeerLease,
-    PublicAddress, REDIS_OPERATION_TIMEOUT, RedisCatalog, RedisClusterConfig, RedisLaneCarrier,
-    RedisLaneDiagnostics, RedisMembershipPublisher, RedisRunRebind, RedisTlsOptions,
-    RedisTransport, RedisTransportDiagnostics, RestartWitness, redis_partition_prefix,
-    validate_device_addition, validate_redis_namespace, validate_service_addition,
-    validate_user_addition,
+    PublicAddress, REDIS_OPERATION_TIMEOUT, RedisCatalog, RedisClusterConfig,
+    RedisClusterNamespaceConfig, RedisLaneCarrier, RedisLaneDiagnostics, RedisMembershipPublisher,
+    RedisRunRebind, RedisTlsOptions, RedisTransport, RedisTransportDiagnostics, RestartWitness,
+    redis_partition_prefix, validate_device_addition, validate_redis_namespace,
+    validate_service_addition, validate_user_addition,
 };
 pub use tunnel_authority_core::{
     CallerContextError, CallerKind, CallerPrincipal, MAX_CALLER_ISSUER_NAMESPACES,

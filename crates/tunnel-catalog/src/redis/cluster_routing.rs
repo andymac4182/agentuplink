@@ -1,7 +1,7 @@
-//! Conservative Redis Cluster routing for one catalog partition.
+//! Conservative Redis Cluster routing for one catalog key slot.
 //!
-//! This module routes every catalog key for one configured partition to its
-//! one current primary. It intentionally does not implement MOVED/ASK command
+//! This module routes every catalog key for one configured scope to its one
+//! current primary. It intentionally does not implement MOVED/ASK command
 //! retries: a redirect fails that command, retires its lane, and a later
 //! command performs one fresh, bounded topology discovery before it can run.
 
@@ -80,33 +80,9 @@ impl RedisClusterConfig {
     /// credentials file or Redis connections are needed for this preflight.
     pub fn validate_endpoint(&self, url: &str) -> Result<(), CatalogError> {
         self.validate()?;
-        let invalid = || CatalogError::InvalidInput("Redis Cluster TLS endpoint");
-        let rest = url.strip_prefix("rediss://").ok_or_else(invalid)?;
-        let authority = rest
-            .split_once('/')
-            .map_or(rest, |(authority, _)| authority);
-        if url.len() > 2048
-            || url
-                .bytes()
-                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-            || rest.contains(['#', '?', '\\'])
-            || authority.matches('@').count() > 1
-            || !matches!(&rest[authority.len()..], "" | "/" | "/0")
-        {
-            return Err(invalid());
-        }
-        let info = catalog_connection_info(url).map_err(|_| invalid())?;
-        let (host, port) = tls_host_port(info.addr()).ok_or_else(invalid)?;
-        if port == 0
-            || info.redis_settings().db() != 0
-            || !self.allowed_hosts.iter().any(|allowed| allowed == host)
-            || ((host.ends_with(".cache.amazonaws.com")
-                || host.ends_with(".cache.amazonaws.com.cn"))
-                && (host.contains(".serverless.") || host.contains("-ro.")))
-        {
-            return Err(invalid());
-        }
-        Ok(())
+        validate_cluster_endpoint(url, |host| {
+            self.allowed_hosts.iter().any(|allowed| allowed == host)
+        })
     }
 
     pub(super) fn key_prefix(&self, namespace: &str) -> String {
@@ -124,14 +100,166 @@ impl RedisClusterConfig {
     }
 }
 
-/// One route for one partition slot. Discovery is deliberately repeated only
+/// Host policy for a cluster that must keep the catalog's existing
+/// `tunnel-catalog:{namespace}:` key prefix. The suffix is an explicit DNS
+/// trust boundary; it is checked against the TLS seed and each discovered
+/// primary before the catalog opens a connection to it. A canonical IP
+/// address permits only that exact address.
+#[derive(Clone)]
+pub struct RedisClusterNamespaceConfig {
+    allowed_host_suffix: String,
+}
+
+impl std::fmt::Debug for RedisClusterNamespaceConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RedisClusterNamespaceConfig")
+            .field("allowed_host_suffix", &"configured")
+            .finish()
+    }
+}
+
+impl RedisClusterNamespaceConfig {
+    /// Allow the exact canonical IP or a DNS subdomain of this suffix.
+    /// Wildcard patterns are rejected. Callers that derive this from a
+    /// provider endpoint should first validate the provider-specific suffix
+    /// themselves.
+    pub fn new(allowed_host_suffix: impl Into<String>) -> Result<Self, CatalogError> {
+        let config = Self {
+            allowed_host_suffix: allowed_host_suffix.into(),
+        };
+        if !valid_cluster_host(&config.allowed_host_suffix) {
+            return Err(CatalogError::InvalidInput("Redis Cluster host suffix"));
+        }
+        Ok(config)
+    }
+
+    /// Check one verified TLS configuration endpoint for database zero.
+    pub fn validate_endpoint(&self, url: &str) -> Result<(), CatalogError> {
+        validate_cluster_endpoint(url, |host| self.allows_host(host))
+    }
+
+    fn validate(&self) -> Result<(), CatalogError> {
+        if valid_cluster_host(&self.allowed_host_suffix) {
+            Ok(())
+        } else {
+            Err(CatalogError::InvalidInput("Redis Cluster host suffix"))
+        }
+    }
+
+    fn allows_host(&self, host: &str) -> bool {
+        if self.allowed_host_suffix.parse::<IpAddr>().is_ok() {
+            return host == self.allowed_host_suffix;
+        }
+        host.strip_suffix(&self.allowed_host_suffix)
+            .is_some_and(|prefix| prefix.ends_with('.') && prefix.len() > 1)
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum ClusterRoutingConfig {
+    Partition(RedisClusterConfig),
+    Namespace(RedisClusterNamespaceConfig),
+}
+
+impl ClusterRoutingConfig {
+    pub(super) fn validate(&self) -> Result<(), CatalogError> {
+        match self {
+            Self::Partition(config) => config.validate(),
+            Self::Namespace(config) => config.validate(),
+        }
+    }
+
+    fn validate_endpoint(&self, url: &str) -> Result<(), CatalogError> {
+        match self {
+            Self::Partition(config) => config.validate_endpoint(url),
+            Self::Namespace(config) => config.validate_endpoint(url),
+        }
+    }
+
+    fn slot(&self, namespace: &str) -> u16 {
+        match self {
+            Self::Partition(config) => config.slot(namespace),
+            Self::Namespace(_) => hash_slot(namespace.as_bytes()),
+        }
+    }
+
+    fn key_prefix(&self, namespace: &str) -> String {
+        match self {
+            Self::Partition(config) => config.key_prefix(namespace),
+            Self::Namespace(_) => format!("tunnel-catalog:{{{namespace}}}:"),
+        }
+    }
+
+    fn recovery_scope(&self, namespace: &str) -> String {
+        match self {
+            Self::Partition(config) => config.recovery_scope(namespace),
+            Self::Namespace(_) => namespace.to_owned(),
+        }
+    }
+
+    fn allows_host(&self, host: &str) -> bool {
+        match self {
+            Self::Partition(config) => config.allowed_hosts.iter().any(|allowed| allowed == host),
+            Self::Namespace(config) => config.allows_host(host),
+        }
+    }
+
+    fn partition(&self) -> Option<&str> {
+        match self {
+            Self::Partition(config) => Some(&config.partition),
+            Self::Namespace(_) => None,
+        }
+    }
+
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Partition(_) => "partition",
+            Self::Namespace(_) => "namespace",
+        }
+    }
+}
+
+fn validate_cluster_endpoint(
+    url: &str,
+    allows_host: impl FnOnce(&str) -> bool,
+) -> Result<(), CatalogError> {
+    let invalid = || CatalogError::InvalidInput("Redis Cluster TLS endpoint");
+    let rest = url.strip_prefix("rediss://").ok_or_else(invalid)?;
+    let authority = rest
+        .split_once('/')
+        .map_or(rest, |(authority, _)| authority);
+    if url.len() > 2048
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || rest.contains(['#', '?', '\\'])
+        || authority.matches('@').count() > 1
+        || !matches!(&rest[authority.len()..], "" | "/" | "/0")
+    {
+        return Err(invalid());
+    }
+    let info = catalog_connection_info(url).map_err(|_| invalid())?;
+    let (host, port) = tls_host_port(info.addr()).ok_or_else(invalid)?;
+    if port == 0
+        || info.redis_settings().db() != 0
+        || !allows_host(host)
+        || ((host.ends_with(".cache.amazonaws.com") || host.ends_with(".cache.amazonaws.com.cn"))
+            && (host.contains(".serverless.") || host.contains("-ro.")))
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// One route for one catalog slot. Discovery is deliberately repeated only
 /// when a new lane is opened, and it is bounded to one seed, one topology
 /// snapshot, and one verified primary connection.
 pub(super) struct ClusterConnector {
     seed_client: redis::Client,
     seed_info: redis::ConnectionInfo,
     tls_certificates: Option<redis::TlsCertificates>,
-    config: RedisClusterConfig,
+    config: ClusterRoutingConfig,
     slot: u16,
     connection_config: redis::AsyncConnectionConfig,
 }
@@ -141,7 +269,7 @@ impl ClusterConnector {
         redis_url: &str,
         seed_client: redis::Client,
         tls_certificates: Option<redis::TlsCertificates>,
-        config: RedisClusterConfig,
+        config: ClusterRoutingConfig,
         namespace: &str,
     ) -> Result<Self, CatalogConnectionError> {
         config.validate_endpoint(redis_url).map_err(|error| {
@@ -159,8 +287,8 @@ impl ClusterConnector {
         })
     }
 
-    pub(super) fn partition(&self) -> &str {
-        &self.config.partition
+    pub(super) fn partition(&self) -> Option<&str> {
+        self.config.partition()
     }
 
     pub(super) fn slot(&self) -> u16 {
@@ -215,7 +343,7 @@ impl ClusterConnector {
         )
         .await?;
         let (seed_host, _) = tls_host_port(self.seed_info.addr()).ok_or_else(topology_error)?;
-        let ranges = parse_slot_ranges(&slot_reply, seed_host, &self.config.allowed_hosts)
+        let ranges = parse_slot_ranges(&slot_reply, seed_host, &self.config)
             .map_err(|()| topology_error())?;
         let owner = ranges
             .iter()
@@ -337,7 +465,7 @@ impl std::fmt::Debug for ClusterConnector {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
             .debug_struct("ClusterConnector")
-            .field("partition", &self.config.partition)
+            .field("route", &self.config.label())
             .field("slot", &self.slot)
             .finish_non_exhaustive()
     }
@@ -355,7 +483,7 @@ struct SlotRange {
 fn parse_slot_ranges(
     value: &redis::Value,
     seed_host: &str,
-    allowed_hosts: &[String],
+    config: &ClusterRoutingConfig,
 ) -> Result<Vec<SlotRange>, ()> {
     let redis::Value::Array(entries) = value else {
         return Err(());
@@ -388,7 +516,7 @@ fn parse_slot_ranges(
             redis::Value::Nil => seed_host.to_owned(),
             value => value_string(value).ok_or(())?,
         };
-        if !valid_cluster_host(&host) || !allowed_hosts.iter().any(|allowed| allowed == &host) {
+        if !valid_cluster_host(&host) || !config.allows_host(&host) {
             return Err(());
         }
         let port = value_u16(&primary[1])?;
@@ -747,7 +875,11 @@ mod tests {
             range(0, 8_191, "redis-a.example.test", &first),
             range(8_192, 16_383, "redis-b.example.test", &second),
         ]);
-        let parsed = parse_slot_ranges(&reply, "seed.example.test", &allowed).expect("slots");
+        let config = ClusterRoutingConfig::Partition(RedisClusterConfig {
+            partition: "east".into(),
+            allowed_hosts: allowed,
+        });
+        let parsed = parse_slot_ranges(&reply, "seed.example.test", &config).expect("slots");
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[1].node_id, second);
 
@@ -755,11 +887,54 @@ mod tests {
             range(0, 8_192, "redis-a.example.test", &first),
             range(8_192, 16_383, "redis-b.example.test", &second),
         ]);
-        assert!(parse_slot_ranges(&overlap, "seed.example.test", &allowed).is_err());
+        assert!(parse_slot_ranges(&overlap, "seed.example.test", &config).is_err());
 
         let untrusted_primary =
             redis::Value::Array(vec![range(0, 16_383, "redis-outside.example.test", &first)]);
-        assert!(parse_slot_ranges(&untrusted_primary, "seed.example.test", &allowed).is_err());
+        assert!(parse_slot_ranges(&untrusted_primary, "seed.example.test", &config).is_err());
+    }
+
+    #[test]
+    fn namespace_route_keeps_legacy_tag_and_checks_suffix_hosts() {
+        let route =
+            RedisClusterNamespaceConfig::new("cluster.example.test").expect("valid host suffix");
+        let config = ClusterRoutingConfig::Namespace(route.clone());
+        assert_eq!(config.slot("acme"), hash_slot(b"acme"));
+        assert_eq!(config.key_prefix("acme"), "tunnel-catalog:{acme}:");
+        assert_eq!(config.recovery_scope("acme"), "acme");
+        assert!(
+            route
+                .validate_endpoint("rediss://clustercfg.cluster.example.test:6379/0")
+                .is_ok()
+        );
+        assert!(
+            route
+                .validate_endpoint("rediss://cluster.example.test:6379/0")
+                .is_err()
+        );
+        assert!(
+            route
+                .validate_endpoint("rediss://unrelated.example.test:6379/0")
+                .is_err()
+        );
+
+        let primary = range(0, 16_383, "primary.cluster.example.test", &"a".repeat(40));
+        assert!(parse_slot_ranges(&redis::Value::Array(vec![primary]), "seed", &config).is_ok());
+        let outside = range(0, 16_383, "primary.other.example.test", &"a".repeat(40));
+        assert!(parse_slot_ranges(&redis::Value::Array(vec![outside]), "seed", &config).is_err());
+    }
+
+    #[test]
+    fn namespace_route_accepts_a_loopback_cluster_fixture() {
+        let route = RedisClusterNamespaceConfig::new("127.0.0.1").expect("loopback host");
+        route
+            .validate_endpoint("rediss://127.0.0.1:6379/0")
+            .expect("loopback fixture endpoint");
+        let config = ClusterRoutingConfig::Namespace(route);
+        let primary = range(0, 16_383, "127.0.0.1", &"a".repeat(40));
+        assert!(
+            parse_slot_ranges(&redis::Value::Array(vec![primary]), "127.0.0.1", &config).is_ok()
+        );
     }
 
     #[test]
