@@ -739,7 +739,11 @@ async fn open_raw(fixture: &H3PeerFixture, route: InternalRoute) -> PeerClientSt
     fixture
         .raw_client
         .open(
-            PeerDestination::new(fixture.destination_addr, "localhost"),
+            // Use the same pool as the verified owner route. Otherwise raw
+            // streams consume a separate TLS-name budget and cannot exercise
+            // checkout under contention on the destination relay.
+            PeerDestination::new(fixture.destination_addr, "localhost")
+                .with_peer_id(DESTINATION_NODE),
             request,
         )
         .await
