@@ -1,0 +1,27 @@
+[package]
+name = "consumer-smoke-thin-relay"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[dependencies]
+axum = { version = "0.8.9", features = ["ws"] }
+base64 = "0.23.1"
+bytes = "1.12.2"
+chrono = "0.4.46"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", features = ["tokio"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem", "zeroize", "x509-parser"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+tokio = { version = "1.55.1", features = ["full"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+tokio-util = { version = "0.7.20", features = ["rt"] }
+tunnel-catalog = { @TUNNEL_CATALOG_DEP@ }
+tunnel-exit-node = { @TUNNEL_EXIT_NODE_DEP@, default-features = false }
+tunnel-relay = { @TUNNEL_RELAY_DEP@, default-features = false }
+tunnel-transport = { @TUNNEL_TRANSPORT_DEP@ }
+uuid = { version = "1.30.0", features = ["v4"] }

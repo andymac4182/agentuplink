@@ -1,0 +1,57 @@
+name: external-consumer-smoke
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Consumer dependency source
+        type: choice
+        options:
+          - checkout
+          - published
+        default: checkout
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  checkout-consumers:
+    if: github.event_name != 'workflow_dispatch' || inputs.mode == 'checkout'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Build external consumers and exercise a synthetic relay
+        run: >-
+          python3 -I -B scripts/consumer-smoke/driver.py
+          --checkout "$GITHUB_WORKSPACE"
+          --mode checkout
+          --target-dir "$RUNNER_TEMP/consumer-smoke-target"
+
+  published-consumers:
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'published'
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Build against registry-locked dependencies when publishable
+        shell: bash
+        run: |
+          set +e
+          python3 -I -B scripts/consumer-smoke/driver.py \
+            --checkout "$GITHUB_WORKSPACE" \
+            --mode published \
+            --target-dir "$RUNNER_TEMP/consumer-published-target"
+          status=$?
+          if [ "$status" -eq 77 ]; then
+            echo "Published dependency smoke is unavailable while required crates have publish = false." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          exit "$status"
