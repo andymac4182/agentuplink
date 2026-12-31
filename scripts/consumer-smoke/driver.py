@@ -9,7 +9,6 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import tempfile
 import tomllib
 
@@ -43,14 +42,11 @@ def package_version(checkout: Path, package_name: str) -> str:
     return str(version)
 
 
-def package_publishable(checkout: Path, package_name: str) -> bool:
-    package = load_toml(checkout / FIRST_PARTY[package_name])["package"]
-    publish = package.get("publish")
-    if publish is None or publish == {"workspace": True}:
-        publish = load_toml(checkout / "Cargo.toml")["workspace"]["package"].get(
-            "publish", True
-        )
-    return publish is not False
+def registry_package(name: str) -> str:
+    # The release stages library crates separately from the non-publishable
+    # workspace. Keep dependency keys unchanged so both modes compile the
+    # exact same consumer code.
+    return "agentuplink-" + name.removeprefix("tunnel-")
 
 
 def quote_toml(value: str) -> str:
@@ -61,7 +57,10 @@ def quote_toml(value: str) -> str:
 def dependency_value(checkout: Path, package_name: str, mode: str) -> str:
     version = package_version(checkout, package_name)
     if mode == "published":
-        return f"version = {quote_toml('=' + version)}"
+        return (
+            f"package = {quote_toml(registry_package(package_name))}, "
+            f"version = {quote_toml('=' + version)}"
+        )
     return f"path = {quote_toml(str(checkout / FIRST_PARTY[package_name]).removesuffix('/Cargo.toml'))}"
 
 
@@ -149,17 +148,24 @@ def verify_metadata(metadata: dict, checkout: Path, mode: str) -> None:
             f"{sorted(test_only_packages)}"
         )
 
+    if mode == "published":
+        members = set(metadata["workspace_members"])
+        for package in packages:
+            if package["id"] not in members and not (package.get("source") or "").startswith("registry+"):
+                raise RuntimeError(f"non-registry dependency in published graph: {package['name']}")
+
     for package_name in FIRST_PARTY:
-        matches = [package for package in packages if package["name"] == package_name]
+        expected_name = registry_package(package_name) if mode == "published" else package_name
+        matches = [package for package in packages if package["name"] == expected_name]
         if len(matches) != 1:
-            raise RuntimeError(f"expected one {package_name} package in Cargo metadata")
+            raise RuntimeError(f"expected one {expected_name} package in Cargo metadata")
         package = matches[0]
         if mode == "checkout":
             expected = (checkout / FIRST_PARTY[package_name]).resolve()
             if Path(package["manifest_path"]).resolve() != expected:
                 raise RuntimeError(f"{package_name} did not resolve from this checkout")
-        elif not (package.get("source") or "").startswith("registry+"):
-            raise RuntimeError(f"published {package_name} is not locked to a registry source")
+        elif package["version"] != package_version(checkout, package_name):
+            raise RuntimeError(f"unexpected registry version for {expected_name}")
 
     resolve = metadata.get("resolve") or {}
     by_id = {package["id"]: package for package in packages}
@@ -173,20 +179,6 @@ def verify_metadata(metadata: dict, checkout: Path, mode: str) -> None:
                 )
 
 
-def published_mode_available(checkout: Path) -> bool:
-    unavailable = [
-        name for name in FIRST_PARTY if not package_publishable(checkout, name)
-    ]
-    if unavailable:
-        print(
-            "published locked-dependency smoke unavailable: these packages are marked "
-            f"publish = false: {', '.join(unavailable)}",
-            file=sys.stderr,
-        )
-        return False
-    return True
-
-
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkout", type=Path, required=True)
@@ -197,8 +189,6 @@ def main() -> int:
     checkout = args.checkout.resolve()
     if not (checkout / "Cargo.toml").is_file():
         parser.error(f"not an upstream Cargo checkout: {checkout}")
-    if args.mode == "published" and not published_mode_available(checkout):
-        return 77
 
     source_dir = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix="au-consumer-smoke-") as temporary:

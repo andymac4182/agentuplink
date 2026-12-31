@@ -45,17 +45,9 @@ jobs:
         run: rustup toolchain install 1.100.1 --profile minimal
       - name: Install local TLS Redis Cluster tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-server redis-tools
-      - name: Build against registry-locked dependencies when publishable
-        shell: bash
-        run: |
-          set +e
-          python3 -I -B scripts/consumer-smoke/driver.py \
-            --checkout "$GITHUB_WORKSPACE" \
-            --mode published \
-            --target-dir "$RUNNER_TEMP/consumer-published-target"
-          status=$?
-          if [ "$status" -eq 77 ]; then
-            echo "Published dependency smoke is unavailable while required crates have publish = false." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          exit "$status"
+      - name: Build and test exact registry versions
+        run: >-
+          python3 -I -B scripts/consumer-smoke/driver.py
+          --checkout "$GITHUB_WORKSPACE"
+          --mode published
+          --target-dir "$RUNNER_TEMP/consumer-published-target"
