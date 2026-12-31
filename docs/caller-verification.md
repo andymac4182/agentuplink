@@ -177,7 +177,10 @@ processes out of both accounts.
 2. Require version 1. The relay supplies a fresh `request_id`, `route`,
    `operation`, `is_upgrade`, `mode`, `kind`, `mechanism`, `audience` and the
    opaque `credential` from the one Authorization bearer field. A delegated
-   request also contains `user_context`. Only proxy mode includes
+   request also contains `user_context`. Requests to a [fixed HTTP mount](deployment-extensions.md#mount-a-fixed-http-export-on-the-same-listener)
+   include `original_path`, the public path before prefix removal and
+   without the query string. A verifier can use it to select the policy for
+   the mount. Only proxy mode includes
    `proxy_spki_sha256`. Compare these requirements with the verifier's own
    allowlist. They describe what must be proven.
 3. Authenticate the actor and any delegated user independently. Validate

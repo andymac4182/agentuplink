@@ -1345,62 +1345,55 @@ pub fn consumer_router_with_caller_auth_and_peer_and_barriers(
         health
     };
     if proxy_only && proxy_mounts.is_empty() {
-        Router::new()
+        return Router::new()
             .merge(health)
             .fallback(crate::http::forward::http_proxy_route)
             .with_state(state)
-            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
-    } else if proxy_only {
-        let mut router = Router::new().merge(health);
-        for mount in proxy_mounts {
-            let handler = || {
-                axum::routing::any(crate::http::forward::http_proxy_mount_route)
-                    .layer(Extension(mount.clone()))
-            };
-            let root = mount.path_prefix().trim_end_matches('/');
-            router = router
-                .route(mount.path_prefix(), handler())
-                .route(&format!("{root}/{{*path}}"), handler());
-        }
-        router
-            .method_not_allowed_fallback(method_not_allowed)
-            .with_state(state)
-            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
-    } else {
-        Router::new()
-            .merge(health)
-            .route("/v1/devices", get(list_devices))
-            .route("/v1/devices/{device}/services", get(list_services))
-            .route("/v1/devices/{device}/services/{service}/echo", post(echo))
-            .route(
-                "/v1/devices/{device}/services/{service}/stream",
-                get(echo_stream),
-            )
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES));
+    }
+    let mut router = Router::new()
+        .merge(health)
+        .route("/v1/devices", get(list_devices))
+        .route("/v1/devices/{device}/services", get(list_services))
+        .route("/v1/devices/{device}/services/{service}/echo", post(echo))
+        .route(
+            "/v1/devices/{device}/services/{service}/stream",
+            get(echo_stream),
+        )
+        // One URL for the descriptor and upgrade. Its own handler returns
+        // the filesystem error body for methods it does not accept.
+        .route(
+            "/v1/devices/{device}/services/{service}/fs",
+            axum::routing::any(crate::http::fs::fs_route),
+        );
+    if !proxy_only {
+        router = router
             .route(
                 "/v1/devices/{device}/services/{service}/http/{*path}",
                 axum::routing::any(crate::http::forward::http_forward_route),
             )
-            // M3-11: RFC 9728 protected-resource metadata for every
-            // `http-forward` route, at the path-inserted well-known location.
+            // M3-11: RFC 9728 protected-resource metadata for HTTP forwarding.
             .route(
                 "/.well-known/oauth-protected-resource/v1/devices/{device}/services/{service}/http/{*path}",
                 get(crate::http::forward::authorization::protected_resource_metadata_route),
-            )
-            // One URL for the descriptor and the upgrade, registered for every
-            // method so the 405 is this route's own typed answer rather than the
-            // router's fallback: the contract requires the filesystem error body
-            // there too.
-            .route(
-                "/v1/devices/{device}/services/{service}/fs",
-                axum::routing::any(crate::http::fs::fs_route),
-            )
-            // A known path with an unserved method is a typed not-dispatched
-            // rejection, so a GET/HEAD/OPTIONS shape at the POST-only echo route
-            // is proven never to select, reselect or dispatch to an owner.
-            .method_not_allowed_fallback(method_not_allowed)
-            .with_state(state)
-            .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+            );
     }
+    for mount in proxy_mounts {
+        let handler = || {
+            axum::routing::any(crate::http::forward::http_proxy_mount_route)
+                .layer(Extension(mount.clone()))
+        };
+        let root = mount.path_prefix().trim_end_matches('/');
+        router = router
+            .route(mount.path_prefix(), handler())
+            .route(&format!("{root}/{{*path}}"), handler());
+    }
+    // A known path with an unserved method returns a typed not-dispatched
+    // outcome before selecting or dispatching to an owner.
+    router
+        .method_not_allowed_fallback(method_not_allowed)
+        .with_state(state)
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
 pub fn device_router(handle: RelayHandle, limits: RelayLimits) -> Router {

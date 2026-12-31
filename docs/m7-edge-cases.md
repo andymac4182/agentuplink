@@ -708,6 +708,14 @@ or wrong viewer, an invalid device proof and a cross-origin candidate.
 [IDP-404-INT](tasks.md#deployment-identity-extensions) also changes the default
 peer envelope, so EC-008 must pass again with schema version 2.
 
+[IDP-412](tasks.md#deployment-identity-extensions) adds mounted HTTP
+exports beside health and device routes. Check the original path and
+selected policy before authorization. Only the configured device and
+service can execute the request. The origin must see the stripped path
+and accepted query and body, with no caller credentials or routing
+assertions. Verify that refused calls leave the origin counter unchanged,
+and that loss of the configured device prevents any alternate dispatch.
+
 [M7-C06-INT](m7-task-tests.md#m7-c06-int) adds a cleanup check to the
 EC-019 replacement fixture. A probe that receives no reply must report
 the failed handshake and release its endpoint within the same limit as
@@ -1102,3 +1110,9 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-31T03:38:04+10:00 — [E1-33-INT](tasks.md#deployment-identity-extensions) tracks three late sockets during an integrated held-cut recovery test at `39b16b9ea`. Membership persistence also exceeded its deadline. Check CLI and embedded recovery with the original attempt and quiet-window bounds before accepting the full run.
 
 - 2026-12-31T03:50:22+10:00 — At `39b16b9ea` the CLI and embedded held cuts passed in a separate diagnostic group. The same CLI and harness bytes were used. No late sockets or persistence timeouts were observed. The next step could not launch after the managed harness was reclaimed. [M7-HARNESS-INT](tasks.md#deployment-identity-extensions) requires rediscovery before dispatch, without replaying failed cases.
+
+- 2026-12-31T08:47:33+10:00 — Added [IDP-412](tasks.md#deployment-identity-extensions) for the mounted HTTP boundary. The original 98-row evidence is dated independently.
+
+- 2026-12-31T09:16:44+10:00 — At `7e4023484`, both live authority fault cases and the [three-relay recovery drill](tasks.md#redis-cluster-catalog-partitions) passed in the full M7 invocation. The recovery case took 111.97 seconds and preserved the revocations, refused approval replay and removed its disposable Redis containers.
+
+- 2026-12-31T10:00:26+10:00 — [E1-33-INT and M7-HARNESS-INT](tasks.md#deployment-identity-extensions) first verified locally at `7e4023484`. All 92 M7 steps passed, including both held cuts and recovery from reclamation of the managed harness before step 65. This run predates the mounted HTTP change.

@@ -57,8 +57,10 @@ bearer token. To admit services, delegated users or employees, connect a
 For one stock origin that receives the original bearer from the proxy,
 combine [the proxy example](../examples/proxy-terminated-relay.toml) with
 the verifier policy from [the caller example](../examples/caller-relay.toml).
-Run this offline check from the repository root. It creates a temporary
-profile without changing the examples or opening a listener.
+Run this offline check from the unpacked release or the repository root,
+with `tunnel-relay` on your PATH. In an unpacked release, add its `bin/`
+directory to PATH first. The check creates a temporary profile and opens
+no listener.
 
 ```sh
 (
@@ -70,8 +72,7 @@ profile without changing the examples or opening a listener.
     printf '\n'
     sed -n '/^\[caller_verification\]$/,$p' examples/caller-relay.toml
   } > "$profile"
-  cargo run --locked -p tunnel-relay --bin tunnel-relay -- \
-    check-serve-config --config "$profile"
+  tunnel-relay check-serve-config --config "$profile"
 )
 ```
 
@@ -104,6 +105,47 @@ The gateway deposits a short-lived decision with the verifier and passes
 a one-use reference. The verifier checks the authenticated gateway key,
 service, destination, route, operation and any delegated context. A plain
 origin cannot provide that client certificate.
+
+## Mount a fixed HTTP export on the same listener
+
+Start from the [proxy-terminated relay profile](../examples/proxy-terminated-relay.toml).
+Add one entry per public mount and replace both UUIDs with the enrolled
+device and its `http-proxy-v1` service. Configure the exit's [fixed
+origin](http-proxy.md#relay-and-device-configuration) separately and grant
+the verified caller `http:invoke` for that exact service.
+
+```toml
+[http_forward]
+profiles = ["http-proxy-v1"]
+
+[[http_forward.mounts]]
+path_prefix = "/internal/services/"
+device_id = "33333333-3333-4333-8333-333333333333"
+service_id = "88888888-8888-4888-8888-888888888888"
+```
+
+Mount paths are literal, end with a slash, and are relative to the
+listener's optional `path_prefix`. For example, on a listener rooted at
+`/tunnel`, the verifier sees `/tunnel/internal/services/records` and the
+origin receives `/records` with the accepted query. Keep mounts disjoint
+and clear of the health, discovery and device routes. Run
+`tunnel-relay check-serve-config --config relay.toml` before starting it.
+
+The stock relay uses the listener's `http_forward` caller policy. Assign
+that route to a policy with `http:invoke`. For delegated traffic, use
+`kind = "delegated"` with a configured user issuer and send the service
+bearer plus `User-Context`. An external verifier can distinguish mounts
+using `original_path` before returning a decision.
+Embedded Rust hosts can use `HttpProxyMount::with_caller_auth` for a
+distinct `CallerAuth` on each mount and register the mount through
+`HttpForwardExports::with_proxy_mount`. The catalog checks the effective
+caller's current grant in either case.
+
+Send ordinary HTTP requests and the credentials required by the caller
+policy. The mount rejects target selectors, workload credentials,
+CONNECT and upgrades. Caller credentials, cookies and proxy assertions
+are removed before the request reaches the exit. The exit's configured
+origin supplies the response.
 
 ## Connect through an authenticating gateway
 
@@ -170,6 +212,8 @@ cargo run --locked -p tunnel-test-harness -- verify-protected-proxy
 
 To run the full relay regression suite with these settings, use
 `sh scripts/m7-harness-verify.sh`. Its restart tests also require Docker.
+Check `python3 --version` first. The authority fault check uses Python
+3.10 or newer.
 For the separate multi-primary gate, run
 `python3 -B scripts/verify-redis-cluster.py`. It creates its own TLS cluster.
 These fixtures use synthetic identities and exercise no private issuer,

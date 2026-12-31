@@ -7,10 +7,10 @@ use axum::{
 };
 use chrono::{Duration as ChronoDuration, Utc};
 use tunnel_catalog::{
-    CallerAuth, CallerAuthLimits, CallerAuthPolicy, CallerIdentityProvider, CallerKind,
-    CallerPrincipal, CallerRoute, CallerVerificationError, CallerVerificationFuture,
-    CallerVerificationRequest, DelegationPolicy, GrantSpec, PermissionSet, ServiceSpec,
-    VerifiedCaller,
+    CallerAuth, CallerAuthLimits, CallerAuthPolicy, CallerCredentialRules, CallerIdentityProvider,
+    CallerKind, CallerPrincipal, CallerRoute, CallerVerificationError, CallerVerificationFuture,
+    CallerVerificationRequest, CredentialRequirement, DelegationPolicy, GrantSpec, PermissionSet,
+    ServiceSpec, VerifiedCaller,
 };
 use tunnel_exit_node::HttpProxyConfig;
 use tunnel_relay::{HTTP_FORWARD_OPERATION, HttpForwardServeConfig, HttpProxyMount};
@@ -174,6 +174,10 @@ async fn fixed_mount_round_trips_to_the_origin_and_keeps_denials_out() {
             });
 
             let policy = CallerAuthPolicy::provider(Arc::new(MountVerifier(user.name.clone())))
+                .with_credentials(CallerCredentialRules {
+                    authorization: CredentialRequirement::Required,
+                    user_context: CredentialRequirement::Required,
+                })
                 .with_actor_kinds([CallerKind::Service].into())
                 .with_actor_issuer_namespaces([ACTOR_ISSUER.to_owned()])
                 .with_principal_issuer_namespaces([USER_ISSUER.to_owned()])
@@ -286,6 +290,23 @@ async fn fixed_mount_round_trips_to_the_origin_and_keeps_denials_out() {
         }
     }
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let unmounted = deployment
+        .ingress
+        .router()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "{PREFIX}/v1/devices/{}/services/{service_id}/http/{GET_TARGET}",
+                    deployment.device().id
+                ))
+                .header("authorization", BEARER)
+                .header("user-context", CONTEXT)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unmounted.status(), StatusCode::NOT_FOUND);
 
     for headers in [
         [("authorization", "Bearer denied-service"), auth[1]],
