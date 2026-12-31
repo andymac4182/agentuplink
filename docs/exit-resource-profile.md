@@ -2805,7 +2805,17 @@ already touched 176 KiB in both arms at this point, with 160 KiB on its
 process thread. Sending the first HTTP request and attaching the regular
 exit produced the same relay stack counts. The follow-up verified 2,048
 exchanges at 64 streams × 1 KiB. The phase snapshots localize the stack
-growth to the device handshake.
+growth to the device handshake. To repeat the two TLS snapshots, add
+`--device-tls` to the startup stack probe and put an OpenSSL build with
+X25519MLKEM768 support on `PATH`. The probe takes a snapshot after client
+verification and a short settling interval, then sends its first HTTP
+request and samples again.
+
+A separate startup-only pair reversed the order. A public consumer
+TLS 1.3 connection verified the relay certificate for `localhost`
+before any device connected. Both relays reached 176 KiB immediately
+after this handshake, before any public HTTP request. Both listener
+paths can therefore reach the same relay stack size independently.
 
 #### Direct local consumer write selection
 

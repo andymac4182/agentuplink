@@ -83,3 +83,7 @@ device-tls,candidate,64,1024,tls_only,1024,176.0,160.0,16.0,,,
 device-tls,candidate,64,1024,tls_and_http,1024,176.0,160.0,16.0,,,
 device-tls,candidate,64,1024,before_canary,1024,176.0,160.0,16.0,64.0,64.0,0
 device-tls,candidate,64,1024,authenticated_ready,1024,176.0,160.0,16.0,64.0,64.0,0
+consumer-tls-first,control,,,listening,,144.0,128.0,16.0,,,
+consumer-tls-first,control,,,consumer_tls_only,,176.0,160.0,16.0,,,
+consumer-tls-first,handoff,,,listening,,80.0,64.0,16.0,,,
+consumer-tls-first,handoff,,,consumer_tls_only,,176.0,160.0,16.0,,,

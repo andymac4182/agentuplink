@@ -5,9 +5,11 @@ from contextlib import redirect_stdout
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import time
+import tomllib
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -36,7 +38,66 @@ def wait_without_consumers(stack, seconds):
     profile.settled(stack, 0)
 
 
-def collect(binary_dir, workload, extra_idle):
+TLS_READY = (b"CONNECTION ESTABLISHED", b"TLSv1.3", b"Verification: OK", b"X25519MLKEM768")
+
+
+def read_until(stream, accepted, timeout=10):
+    limit = time.monotonic() + timeout
+    output = bytearray()
+    while not accepted(output):
+        remaining = limit - time.monotonic()
+        if remaining <= 0 or not select.select([stream], [], [], remaining)[0]:
+            raise TimeoutError("fixture TLS probe did not reach its expected phase")
+        chunk = os.read(stream.fileno(), 4096)
+        if not chunk:
+            raise RuntimeError("fixture TLS probe ended before reaching its expected phase")
+        output.extend(chunk)
+        if len(output) > 16384:
+            raise RuntimeError("unexpected fixture TLS probe output")
+
+
+def device_tls_snapshots(stack, name, lib):
+    device = stack.devices[name]
+    credentials = tomllib.loads(device["config"].read_text())["credentials"]
+    base = device["dir"]
+    with subprocess.Popen([
+        "openssl", "s_client", "-brief", "-tls1_3", "-noservername",
+        "-groups", "X25519MLKEM768", "-alpn", "http/1.1",
+        "-verify_return_error", "-verify_ip", "127.0.0.1",
+        "-connect", f"127.0.0.1:{stack.device_port}",
+        "-CAfile", str(base / credentials["server_ca"]),
+        "-cert", str(base / credentials["client_certificate"]),
+        "-key", str(base / credentials["client_key"]),
+    ], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as client:
+        try:
+            read_until(
+                client.stderr, lambda data: all(marker in data for marker in TLS_READY)
+            )
+            # Let the server consume the client's final handshake flight.
+            time.sleep(.15)
+            if client.poll() is not None:
+                raise RuntimeError("the relay closed the fixture TLS connection")
+            after_tls = stack_sample(lib, stack.relay)
+            client.stdin.write(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+            client.stdin.flush()
+            read_until(client.stdout, lambda data: data.startswith(b"HTTP/1.1 ") and b"\r\n" in data)
+            after_http = stack_sample(lib, stack.relay)
+        finally:
+            if client.poll() is None:
+                client.terminate()
+                try:
+                    client.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    client.kill()
+                    client.wait()
+    metrics = profile.echo.soak.scrape_metrics(stack.metrics_port)
+    keys = ("streams", "device_sessions", "device_sockets")
+    if any(metrics["tunnel_relay_" + key] for key in keys):
+        raise RuntimeError("handshake-only fixture unexpectedly attached a device or consumer")
+    return {"tls_only": {"relay": after_tls}, "tls_and_http": {"relay": after_http}}
+
+
+def collect(binary_dir, workload, extra_idle, device_tls=False):
     original = profile.echo.soak.Stack.start_device
     stages = {}
     lib = profile.libproc()
@@ -47,6 +108,8 @@ def collect(binary_dir, workload, extra_idle):
         if any(metrics["tunnel_relay_" + key] for key in keys):
             raise RuntimeError("the relay had live device or consumer state before its first device")
         stages["listening"] = {"relay": stack_sample(lib, stack.relay)}
+        if device_tls:
+            stages.update(device_tls_snapshots(stack, name, lib))
         original(stack, name)
 
     with redirect_stdout(sys.stderr), patch.object(
@@ -83,6 +146,10 @@ def main():
     args.add_argument("--pairs", type=profile.echo.positive_int, default=3)
     args.add_argument("--streams", choices=(32, 64), type=int, default=64)
     args.add_argument("--extra-idle", action="store_true")
+    args.add_argument(
+        "--device-tls", action="store_true",
+        help="sample a fixture-only device TLS handshake before attaching the regular exit",
+    )
     options = args.parse_args()
     if sys.platform != "darwin":
         args.error("requires macOS")
@@ -100,7 +167,9 @@ def main():
     binaries = (("control", options.control), ("candidate", options.candidate))
     for pair in range(1, options.pairs + 1):
         for label, directory in binaries[::1 if pair % 2 else -1]:
-            stages, exchanges = collect(directory.resolve(), workload, options.extra_idle)
+            stages, exchanges = collect(
+                directory.resolve(), workload, options.extra_idle, options.device_tls
+            )
             print(json.dumps({
                 "pair": pair, "build": label, "streams": workload.streams,
                 "size": workload.size, "workers": 1,
