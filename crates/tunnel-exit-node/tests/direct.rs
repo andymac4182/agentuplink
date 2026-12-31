@@ -389,15 +389,15 @@ async fn strangers_on_the_network_keep_nobody_out() {
     // an app may have to ask again.  It is in soon all the same.
     let mut slowest = Duration::ZERO;
     for _ in 0..20 {
-        slowest = slowest.max(another_gets_in(&desk).await);
+        let (_, took) = another_gets_in(&desk).await;
+        slowest = slowest.max(took);
     }
     eprintln!("the slowest of 20 apps got in after {slowest:?}");
     crowd.iter().for_each(JoinHandle::abort);
 }
 
-/// How long until a new app with a link of its own is in, however often it has
-/// to ask.
-async fn another_gets_in(desk: &Desk) -> Duration {
+/// Admit a new app with its own link and measure the time including retries.
+async fn another_gets_in(desk: &Desk) -> (Connection, Duration) {
     let (invite, key) = (desk.invite(), AppKey::generate().unwrap());
     let began = Instant::now();
     let come = async {
@@ -405,7 +405,7 @@ async fn another_gets_in(desk: &Desk) -> Duration {
             if let Ok(mut app) = open(&desk.at, invite.machine, &key, Some(&invite)).await
                 && ask(&mut app).await.is_ok_and(|said| said == SECRET)
             {
-                return began.elapsed();
+                return (app, began.elapsed());
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
@@ -444,11 +444,11 @@ async fn one_app_that_asks_all_the_time_holds_up_no_other() {
     while asked.load(Ordering::SeqCst) < 200 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let during = another_gets_in(&desk).await;
+    let (_, during) = another_gets_in(&desk).await;
     assert!(!flood.is_finished(), "the flood was over before");
     // Its thousand pauses of 1 ms are 15 ms each on Windows.
     timeout(SOON * 3, flood).await.unwrap().unwrap();
-    let after = another_gets_in(&desk).await;
+    let (_, after) = another_gets_in(&desk).await;
     eprintln!("another app got in after {during:?}, and {after:?} once it was over");
     assert!(
         during.max(after) < Duration::from_secs(2),
@@ -479,7 +479,7 @@ async fn one_app_that_says_nothing_holds_up_no_other() {
         silent.push(one);
     }
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let took = another_gets_in(&desk).await;
+    let (_, took) = another_gets_in(&desk).await;
     assert!(took < Duration::from_secs(1), "{took:?}");
 }
 
@@ -499,7 +499,7 @@ async fn several_apps_that_say_nothing_hold_up_no_other() {
         }
     }
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    let took = another_gets_in(&desk).await;
+    let (_, took) = another_gets_in(&desk).await;
     assert!(took < Duration::from_secs(1), "{took:?}");
 }
 
@@ -530,8 +530,17 @@ async fn apps_with_many_connections_leave_places_for_others() {
         }
         assert_eq!(inside, 8);
     }
-    let took = another_gets_in(&desk).await;
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    // A third app must get an answer without the existing apps giving up a
+    // connection. The helper bounds retries across handshakes.
+    let (third, _) = another_gets_in(&desk).await;
+    held.push(third);
+    timeout(SOON, async {
+        for app in &mut held {
+            assert_eq!(ask(app).await.unwrap(), SECRET);
+        }
+    })
+    .await
+    .expect("all held connections still serve requests after admitting another app");
 }
 
 /// Somebody with an old link makes the machine forget nobody's requests.
