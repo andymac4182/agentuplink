@@ -618,16 +618,16 @@ cargo +1.95.0 test --locked --manifest-path crates/mesh-test-support/Cargo.toml 
 python3 -I -B scripts/mesh-qualify.py --smoke --target-dir target/mesh-qualification --output /tmp/mesh-qualification.jsonl
 cargo test --locked -p meshmallow-http -p mesh-transport -p mesh-test-support --all-features
 cargo test --locked -p mesh-transport --no-default-features
-cargo test --locked -p tunnel-transport --test peer_pool_checkout
-cargo test --release --locked -p tunnel-transport --test peer_pool_checkout -- --ignored --nocapture
+cargo test --locked -p tunnel-transport --features http3 --test peer_pool_checkout
+cargo test --release --locked -p tunnel-transport --features http3 --test peer_pool_checkout -- --ignored --nocapture
 cargo test --locked -p mesh-redis -p meshmallow-cache -p meshmallow-cache-distributed -p meshmallow-coordination --all-features
 cargo test --locked -p meshmallow-cache --no-default-features
 cargo test --locked --release --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml
 cargo test --locked -p ninep-wire -p tunnel-fs-ninep
 cargo test --locked -p tunnel-transport --test m6_listener_capacity --test m6_listener_turnover --test m7_listener_permits
-cargo test --locked -p tunnel-transport --test peer_stalls
-cargo test --release --locked -p tunnel-transport --test peer_stalls -- --ignored --nocapture --test-threads=1
-cargo test --locked -p tunnel-transport --test e1_peer_liveness -- --include-ignored --test-threads=1
+cargo test --locked -p tunnel-transport --features http3 --test peer_stalls
+cargo test --release --locked -p tunnel-transport --features http3 --test peer_stalls -- --ignored --nocapture --test-threads=1
+cargo test --locked -p tunnel-transport --features http3 --test e1_peer_liveness -- --include-ignored --test-threads=1
 ```
 
 The standalone consumer matrix builds identical locked dependencies outside

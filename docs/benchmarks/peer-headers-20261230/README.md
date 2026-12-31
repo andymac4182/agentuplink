@@ -269,7 +269,7 @@ the repeat.
 ```sh
 probe=docs/benchmarks/peer-headers-20261230
 out=$(mktemp -d)
-cargo test --release --locked --no-run -p tunnel-transport -p tunnel-masque \
+cargo test --release --locked --no-run -p tunnel-transport -p tunnel-masque --features tunnel-transport/http3 \
   --test peer_stalls --message-format=json-render-diagnostics > "$out/build.jsonl"
 python3 -IB "$probe/run.py" --measure "$out/initial" < "$out/build.jsonl"
 python3 -IB "$probe/run.py" --measure "$out/revised" \

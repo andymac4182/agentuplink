@@ -39,7 +39,7 @@ under distinct names outside the build tree. Cargo reports their paths in its
 JSON output.
 
 ```sh
-cargo build --release --locked -p tunnel-transport --test peer_stalls \
+cargo build --release --locked -p tunnel-transport --features http3 --test peer_stalls \
   --message-format=json | python3 -c '
 import json, sys
 for item in map(json.loads, sys.stdin):
@@ -332,6 +332,16 @@ fleet capacity change.
 
 ## Sustained 20,000-connection transport test
 
+The [Linux repeat at `38e7b9882`](https://github.com/andymac4182/agentuplink/actions/runs/52972974080)
+verified 719,980 responses over 60 seconds. All 20,000 links replied,
+and the slowest second recorded 11,847 verified responses. There were
+zero errors, three unsent offers and 17 replies after the window.
+Scheduled-to-response p50 was 1.137 ms and p99 was 4.158 ms. Process
+RSS per pair was 120.12 KiB idle and 133.66 KiB active. CPU per pair
+per second was 15.14 µs idle and 54.68 µs active. Active CPU cost was
+91.13 µs per verified reply. Both endpoints and the load driver ran
+on the same host.
+
 The ignored `sustained_peer_capacity` test keeps one authenticated
 HTTP/3 connection per destination and rotates 1 KiB echoes through all
 of them. The client and server share the process. This isolates the
@@ -341,7 +351,7 @@ links must return a verified echo during the measurement. Each of 60
 whole seconds must reach at least 10,000 successful responses.
 
 ```sh
-TOKIO_WORKER_THREADS=4 cargo test --release --locked -p tunnel-transport \
+TOKIO_WORKER_THREADS=4 cargo test --release --locked -p tunnel-transport --features http3 \
   --test peer_stalls -- --exact sustained_peer_capacity --ignored --nocapture
 ```
 

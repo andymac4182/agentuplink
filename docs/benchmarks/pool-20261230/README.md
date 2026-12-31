@@ -75,7 +75,7 @@ and saves results in a new directory.
 set -o pipefail
 probe=docs/benchmarks/pool-20261230
 result=$(mktemp -d)
-cargo build --release --locked -p tunnel-transport --test peer_stalls \
+cargo build --release --locked -p tunnel-transport --features http3 --test peer_stalls \
   --message-format=json-render-diagnostics | \
   python3 -IB "$probe/run.py" --measure "$result/run"
 python3 -IB "$probe/run.py" "$probe/first"
