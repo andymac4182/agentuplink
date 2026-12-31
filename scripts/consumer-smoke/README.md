@@ -30,7 +30,13 @@ connections to a third relay while the first drains. It requires the
 in-flight POST to finish once, the original CLI to reconnect, and the new
 owner to serve traffic.
 
-Pass `--mode checkout` to test a local source revision. Checkout mode carries the workspace's vendored h3, h3-quinn, quinn-proto
+Pass `--mode checkout` to test a local source revision. This mode also
+keeps a second group member's lease live outside the relay directory while
+a binary POST reaches the active exit through a peer. The call has four
+seconds to finish and must leave exactly one receipt before the synthetic
+lease is released. Registry 0.2.0 predates this additional check.
+
+Checkout mode carries the workspace's vendored h3, h3-quinn, quinn-proto
 and tungstenite overrides in the disposable manifest. It never modifies
 upstream sources. Published mode is the default and resolves dependencies from crates.io. The driver resolves the staged
 `agentuplink-*` package names at the version declared by `workspace.metadata.release.registry-library-version`.

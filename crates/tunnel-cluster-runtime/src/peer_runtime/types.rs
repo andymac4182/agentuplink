@@ -68,6 +68,10 @@ impl PeerBindingProvider for crate::MembershipRuntime {
         Some(self.readiness())
     }
 
+    fn outside_directory(&self, node_id: &str) -> bool {
+        self.directory_excludes(node_id)
+    }
+
     fn route_targets(&self) -> Option<Vec<PeerRouteTarget>> {
         Some(self.verified_peer_route_targets())
     }
@@ -197,6 +201,14 @@ pub trait PeerBindingProvider: Send + Sync + 'static {
         boot_id: &'a str,
         now: DateTime<Utc>,
     ) -> PeerBindingFuture<'a>;
+
+    /// True only when a current, verified directory explicitly excludes
+    /// this node. A missing binding or an unready directory is insufficient.
+    /// Group selection can then consider an independent sibling. This gives
+    /// no authority to route to the excluded owner.
+    fn outside_directory(&self, _node_id: &str) -> bool {
+        false
+    }
 
     /// Return current signed membership evidence for one exact node, boot, and
     /// authenticated certificate SPKI.  The default preserves the original

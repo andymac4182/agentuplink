@@ -32,7 +32,10 @@ use super::{
 };
 use crate::actor::HttpGroupAvailability;
 use crate::{
-    peer_runtime::peer_readiness::{PeerRouteTarget, RouteRefusal},
+    peer_runtime::{
+        PeerRuntimeError,
+        peer_readiness::{PeerRouteTarget, RouteRefusal},
+    },
     routing::AuthorityReadStart,
 };
 
@@ -411,15 +414,18 @@ fn unavailable() -> Response {
 /// Whether a member can take a call. With `local-first`, also whether it is
 /// connected here, and its owner's epoch.
 #[derive(Clone, Copy)]
-struct Found {
-    state: HttpGroupAvailability,
-    /// It is at a relay that is known not to answer, so a call to it would be
-    /// refused here.
-    relay_gone: bool,
-    place: Option<(bool, u64)>,
+enum Found {
+    /// A live owner from a different peer directory during a cutover.
+    OutsideDirectory,
+    Member {
+        state: HttpGroupAvailability,
+        /// A probe showed that this relay would refuse the call here.
+        relay_gone: bool,
+        place: Option<(bool, u64)>,
+    },
 }
 
-const OFFLINE: Found = Found {
+const OFFLINE: Found = Found::Member {
     state: HttpGroupAvailability::Offline,
     relay_gone: false,
     place: None,
@@ -436,23 +442,18 @@ async fn availability(
         // A cached route can survive a handover. A group request always
         // starts from a fresh owner read and the signed peer binding.
         let exit = OwnerScope::new(scope.tenant, device);
-        let route = match read {
-            Some((owner, since)) => peer.resolve_read(exit, OwnerRead(owner), since).await,
-            None => peer.resolve_fresh(exit, Utc::now()).await,
+        let read = read.map(|(owner, since)| (OwnerRead(owner), since));
+        let route = match peer.resolve_group_member(exit, read).await {
+            Ok(Some(route)) => route,
+            Ok(None) => return Ok(Found::OutsideDirectory),
+            Err(error) if is_no_live_owner(&error) => return Ok(OFFLINE),
+            Err(error) => return Err(peer_failure_response(error)),
         };
         match route {
-            Err(error) if is_no_live_owner(&error) => return Ok(OFFLINE),
-            // The owner may still belong to a different peer directory. Do
-            // not use the binding or skip this member. A fresh selection must
-            // independently verify the whole group against current trust.
-            Err(error @ crate::peer_runtime::PeerRuntimeError::Membership(_)) => {
-                return Err(pending_owner(peer_failure_response(error)));
-            }
-            Err(error) => return Err(peer_failure_response(error)),
-            Ok(OwnerRoute::Remote {
+            OwnerRoute::Remote {
                 peer: Some(binding),
                 owner,
-            }) => {
+            } => {
                 let target = PeerRouteTarget::from_verified_binding(&binding);
                 let readiness = peer.peer_readiness();
                 let state = if readiness.as_ref().is_some_and(|r| r.route_excused(&target)) {
@@ -462,15 +463,15 @@ async fn availability(
                     // freeze. Admission still goes to the exact owner.
                     HttpGroupAvailability::Ready
                 };
-                return Ok(Found {
+                return Ok(Found::Member {
                     state,
                     relay_gone: readiness
                         .is_some_and(|r| r.route_refusal(&target) == Some(RouteRefusal::Gone)),
                     place: counts.then_some((false, owner.token.epoch)),
                 });
             }
-            Ok(OwnerRoute::Remote { peer: None, .. }) => return Err(unavailable()),
-            Ok(OwnerRoute::Local { owner }) => owner,
+            OwnerRoute::Remote { peer: None, .. } => return Err(unavailable()),
+            OwnerRoute::Local { owner } => owner,
         }
     } else {
         let Some(owner) = read.and_then(|(owner, _)| owner) else {
@@ -490,7 +491,7 @@ async fn availability(
         .http_group_availability(owner.token)
         .await
         .map_err(|_| unavailable())?;
-    Ok(Found {
+    Ok(Found::Member {
         state,
         relay_gone: false,
         place: counts.then_some((true, epoch)),
@@ -508,6 +509,8 @@ pub(super) type AuthorizedMembers = std::collections::BTreeMap<
 
 #[derive(Default)]
 struct Candidates {
+    /// Wait for discovery only if no independently verified sibling can serve.
+    outside_directory: bool,
     ready: Vec<Uuid>,
     /// A member waiting for rotation or journal space. The flag allows
     /// the negotiated proxy to hold overflow when ready exits are full.
@@ -545,7 +548,7 @@ impl Candidates {
         if let &[last] = tail {
             observe(last, check(last).await?);
         }
-        Ok(authorized)
+        Self::finish(authorized)
     }
 
     /// As [`Self::inspect`] for members that were read together, which leaves
@@ -565,18 +568,32 @@ impl Candidates {
                 authorized.get_or_insert_default().observe(device, status);
             }
         }
+        Self::finish(authorized)
+    }
+
+    fn finish(authorized: Option<Self>) -> Result<Option<Self>, Response> {
+        if let Some(found) = &authorized
+            && found.outside_directory
+            && found.ready.is_empty()
+            && found.deferred.is_empty()
+        {
+            return Err(pending_owner(peer_failure_response(
+                PeerRuntimeError::Membership("owner outside the current peer directory".into()),
+            )));
+        }
         Ok(authorized)
     }
 
-    fn observe(
-        &mut self,
-        device: Uuid,
-        Found {
+    fn observe(&mut self, device: Uuid, found: Found) {
+        let Found::Member {
             state,
             relay_gone,
             place,
-        }: Found,
-    ) {
+        } = found
+        else {
+            self.outside_directory = true;
+            return;
+        };
         if let Some((here, epoch)) = place
             && state != HttpGroupAvailability::Offline
         {
@@ -966,7 +983,10 @@ pub(super) async fn still_available(
     device: Uuid,
 ) -> Result<bool, Response> {
     let found = inspect_member(state, consumer, scope, device, None).await?;
-    Ok(found.is_some_and(|it| it.state != HttpGroupAvailability::Offline && !it.relay_gone))
+    Ok(matches!(
+        found,
+        Some(Found::Member { state, relay_gone: false, .. }) if state != HttpGroupAvailability::Offline
+    ))
 }
 
 /// One deadline covers all group work, including a listing that Redis
@@ -1065,7 +1085,11 @@ mod tests {
     }
 
     fn at(state: HttpGroupAvailability) -> Found {
-        Found { state, ..OFFLINE }
+        Found::Member {
+            state,
+            relay_gone: false,
+            place: None,
+        }
     }
 
     fn scope() -> Scope {
@@ -1158,9 +1182,10 @@ mod tests {
     #[test]
     fn a_member_at_a_lost_relay_is_chosen_only_when_there_is_no_other() {
         use HttpGroupAvailability::{Offline, ProxyHold, Ready, ScheduledFreeze as Frozen};
-        let lost = Found {
+        let lost = Found::Member {
+            state: Ready,
             relay_gone: true,
-            ..at(Ready)
+            place: None,
         };
         for (second, third, expected) in [
             (at(Ready), at(Offline), [vec![id(2)], vec![]]),

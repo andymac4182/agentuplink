@@ -20,6 +20,193 @@ fn reads(ingress: &ProxyIngress) -> (usize, usize) {
     (ingress.gate.grant_reads(), ingress.gate.owner_reads())
 }
 
+/// A live claim that the ingress cannot bind. A node from an older directory
+/// and a wrong boot of a current node must have different consequences.
+async fn unbound_member(ingress: &ProxyIngress, group: Uuid, node: &str) -> OwnerToken {
+    let exit = Uuid::from_u128(1);
+    let other = ingress.second_exit(exit, group).await;
+    ingress.disconnect(other, exit).await;
+    ingress
+        .relays
+        .fixture
+        .catalog
+        .claim_owner(&OwnerClaimRequest {
+            deployment_incarnation: DEPLOYMENT_INCARNATION.into(),
+            tenant_id: tenant_id(),
+            device_id: exit,
+            node_id: node.into(),
+            boot_id: "previous-boot".into(),
+            session_id: "previous-session".into(),
+            lease_expires_at: Utc::now() + ChronoDuration::minutes(5),
+        })
+        .await
+        .expect("a live owner")
+        .token
+}
+
+/// Use the real fixed group mount and its optional discovery budget.
+fn mounted_post(ingress: &ProxyIngress, group: Uuid, wait: Duration) -> JoinHandle<Reply> {
+    use crate::http::embedded_mount::{EmbeddedHttpMount, add_routes};
+    let mut mount = EmbeddedHttpMount::new_group_with_caller_auth(
+        "/group",
+        group,
+        proxy_service_id(),
+        Arc::clone(&ingress.relays.caller_auth),
+    )
+    .expect("group mount");
+    if !wait.is_zero() {
+        mount = mount.with_owner_discovery_wait(wait).expect("bounded wait");
+    }
+    let state = &ingress.state;
+    let router: axum::Router =
+        add_routes(axum::Router::new(), state, &[mount]).with_state(state.clone());
+    let request = Request::post("/group/upload")
+        .header("host", "localhost")
+        .header("authorization", format!("Bearer {}", ingress.relays.token))
+        .body(axum::body::Body::from([0, 255, 1].as_slice()))
+        .expect("request");
+    tokio::spawn(async move {
+        let reply = tower::ServiceExt::oneshot(router, request)
+            .await
+            .expect("reply");
+        let status = reply.status().as_u16();
+        let body = axum::body::to_bytes(reply.into_body(), 4096)
+            .await
+            .expect("body");
+        (status, serde_json::from_slice(&body).expect("JSON"))
+    })
+}
+
+#[tokio::test]
+async fn a_group_serves_during_directory_handoff_without_waiting_for_the_old_owner() {
+    use crate::config::ExitGroups::{Even, LocalFirst};
+    for (kind, together) in [(Even, false), (LocalFirst, true)] {
+        let limits = crate::RelayLimits {
+            exit_groups: kind,
+            exit_group_list: crate::config::MAX_EXIT_GROUP_LIST,
+            ..crate::RelayLimits::default()
+        };
+        let mut ingress =
+            ProxyIngress::build("peer-handoff", Duration::from_secs(5), 1, limits).await;
+        ingress.slots.clear();
+        let group = Uuid::new_v4();
+        let old = unbound_member(&ingress, group, "previous-relay").await;
+        let relay = if together {
+            &ingress.relays.ingress
+        } else {
+            &ingress.relays.fixture.handle
+        };
+        let mut active = ingress.exit_at(relay, Uuid::new_v4(), group).await;
+        if together {
+            ingress.gate.read_groups_together();
+        }
+        for wait in [Duration::ZERO, Duration::from_secs(5)] {
+            let mut call = mounted_post(&ingress, group, wait);
+            tokio::select! {
+                reply = &mut call => panic!("healthy exit received no OPEN: {reply:?}"),
+                _ = active.answer_open() => {}
+            }
+            assert_refused(&call.await.expect("reply"), 503, "DEVICE_REJECTED", "");
+        }
+        assert!(active.open_within(QUIET).await.is_none(), "no replay");
+        let catalog = &ingress.relays.fixture.catalog;
+        catalog
+            .revoke_grant(
+                tenant_id(),
+                user_id(),
+                active.key.device_id,
+                proxy_service_id(),
+                Utc::now(),
+            )
+            .await
+            .expect("revoke");
+        let refused = mounted_post(&ingress, group, Duration::ZERO)
+            .await
+            .expect("reply");
+        assert_refused(&refused, 503, "PEER_UNTRUSTED", "");
+        assert!(active.open_within(QUIET).await.is_none(), "revoked sibling");
+        let retained = catalog
+            .current_owner(tenant_id(), old.device_id, Utc::now())
+            .await
+            .expect("claim")
+            .expect("still owned");
+        assert_eq!(retained.token, old);
+        ingress.relays.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_group_waiting_for_directory_handoff_uses_the_first_verified_owner() {
+    let ingress = ProxyIngress::start("peer-handoff-wait", Duration::from_secs(5)).await;
+    let group = Uuid::new_v4();
+    let old = unbound_member(&ingress, group, "previous-relay").await;
+    ingress.gate.read_groups_together();
+    let call = mounted_post(&ingress, group, Duration::from_secs(5));
+    until(|| async {
+        ingress.gate.common_reads().0 > 0 && ingress.admission.available_permits() == PERMITS
+    })
+    .await;
+    assert!(!call.is_finished(), "no healthy alternative yet");
+    let catalog = &ingress.relays.fixture.catalog;
+    assert!(catalog.release_owner(&old).await.expect("release"));
+    let mut active = ingress.reconnect(old.device_id).await;
+    arrive_once(&mut active, vec![call]).await;
+    ingress.relays.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_group_refuses_a_wrong_boot_even_with_a_healthy_sibling() {
+    let ingress = ProxyIngress::start("peer-handoff-trust", Duration::from_secs(5)).await;
+    let group = Uuid::new_v4();
+    unbound_member(&ingress, group, DESTINATION_NODE).await;
+    let mut active = ingress.second_exit(Uuid::new_v4(), group).await;
+    ingress.gate.read_groups_together();
+    let call = mounted_post(&ingress, group, Duration::from_secs(5));
+    let refused = timeout(Duration::from_secs(2), call)
+        .await
+        .expect("no discovery wait")
+        .expect("reply");
+    assert_refused(&refused, 503, "PEER_UNTRUSTED", "");
+    assert!(active.open_within(QUIET).await.is_none(), "trust failure");
+    ingress.relays.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_directory_handoff_never_bypasses_the_owner_fence_or_changes_a_direct_route() {
+    let ingress = ProxyIngress::start("peer-handoff-fence", Duration::from_secs(5)).await;
+    let token = unbound_member(&ingress, Uuid::new_v4(), "previous-relay").await;
+    let exit = OwnerScope::new(tenant_id(), token.device_id);
+    let runtime = &ingress.relays.fixture.runtime;
+    assert!(matches!(
+        runtime.resolve_fresh(exit, Utc::now()).await,
+        Err(PeerRuntimeError::Membership(_))
+    ));
+    let read = |token| {
+        let claim = OwnerClaim {
+            token,
+            lease_expires_at: Utc::now() + ChronoDuration::seconds(30),
+        };
+        (
+            tunnel_catalog::OwnerRead(Some(claim)),
+            crate::routing::AuthorityReadStart::here(),
+        )
+    };
+    let [mut foreign, mut wrong, mut stale, mut malformed] = [(); 4].map(|()| token.clone());
+    foreign.deployment_incarnation = "foreign".into();
+    wrong.device_id = Uuid::new_v4();
+    stale.epoch = 0;
+    malformed.boot_id = "bad boot".into();
+    for invalid in [foreign, wrong, stale, malformed] {
+        assert!(matches!(
+            runtime
+                .resolve_group_member(exit, Some(read(invalid)))
+                .await,
+            Err(PeerRuntimeError::Routing(_))
+        ));
+    }
+    ingress.relays.shutdown().await;
+}
+
 #[tokio::test]
 async fn a_group_call_to_another_relay_reads_nothing_after_the_common_read() {
     let (mut ingress, selector) = grouped("peer-group-one-read").await;

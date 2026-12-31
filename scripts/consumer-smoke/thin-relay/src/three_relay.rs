@@ -96,7 +96,7 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             .expect("synthetic bearer verifier"),
     );
     let device_identity = tunnel_transport::leaf_identity_from_der(device.certificate.der())?;
-    let fixture = CatalogFixture {
+    let mut fixture = CatalogFixture {
         tenants: vec![TenantRecord {
             tenant_id,
             display_name: "consumer smoke tenant".to_owned(),
@@ -186,6 +186,24 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         }],
         ..CatalogFixture::default()
     };
+
+    let overlap = args.get(2).is_some_and(|arg| arg == "--overlap");
+    let sibling = Uuid::new_v4();
+    if overlap {
+        fixture.devices.push(FixtureDevice {
+            device_id: sibling,
+            display_name: "other owner".into(),
+            ..fixture.devices[0].clone()
+        });
+        fixture.services.push(ServiceSpec {
+            device_id: sibling,
+            ..fixture.services[0].clone()
+        });
+        fixture.grants.push(GrantSpec {
+            device_id: sibling,
+            ..fixture.grants[0].clone()
+        });
+    }
 
     let redis = RedisCluster::start(&namespace).await?;
     assert_eq!(
@@ -510,6 +528,42 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(body, post_body);
 
+    if overlap {
+        // Hold an independently authorized sibling in a different directory.
+        // A successful write must reach the live CLI before that lease ends.
+        let claim = catalog_queries
+            .claim_owner(&tunnel_catalog::OwnerClaimRequest {
+                deployment_incarnation: incarnation.clone(),
+                tenant_id,
+                device_id: sibling,
+                node_id: "other-relay".into(),
+                boot_id: "other-boot".into(),
+                session_id: "other-session".into(),
+                lease_expires_at: Utc::now() + ChronoDuration::seconds(30),
+            })
+            .await?;
+        let before = origin_state.requests.load(Ordering::SeqCst);
+        let (status, body) = timeout(
+            Duration::from_secs(4),
+            request(
+                &mut sender,
+                Method::POST,
+                "/tunnel/group/write",
+                Some(accepted_access.expose()),
+                None,
+                &post_body,
+            ),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(body, post_body);
+        assert_eq!(origin_state.requests.load(Ordering::SeqCst), before + 1);
+        assert!(catalog_queries.release_owner(&claim.token).await?);
+        catalog_queries
+            .revoke_grant(tenant_id, user_id, sibling, service_id, Utc::now())
+            .await?;
+    }
+
     let group_nonce = Uuid::new_v4();
     let group_path = format!("/tunnel/group/group-read?nonce={group_nonce}");
     let (status, body) = request(
@@ -723,7 +777,11 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(origin_state.requests.load(Ordering::SeqCst), 7, "no replay");
+    assert_eq!(
+        origin_state.requests.load(Ordering::SeqCst),
+        7 + usize::from(overlap),
+        "no replay"
+    );
     assert!(
         !origin_state.leaked_credentials.load(Ordering::SeqCst),
         "caller credentials never reach the fixed origin"

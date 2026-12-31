@@ -123,6 +123,34 @@ struct H3PeerFixture {
     consumer_signer: jsonwebtoken::EncodingKey,
 }
 
+/// The fixture's complete two-node directory. A wrong boot of either node
+/// is a binding failure, even while a third node is outside the directory.
+struct FixtureDirectory {
+    source: VerifiedPeerBinding,
+    destination: VerifiedPeerBinding,
+}
+
+impl crate::peer_runtime::PeerBindingProvider for FixtureDirectory {
+    fn outside_directory(&self, node_id: &str) -> bool {
+        node_id != self.source.node_id() && node_id != self.destination.node_id()
+    }
+
+    fn binding<'a>(
+        &'a self,
+        node_id: &'a str,
+        boot_id: &'a str,
+        _now: chrono::DateTime<Utc>,
+    ) -> crate::peer_runtime::PeerBindingFuture<'a> {
+        Box::pin(async move {
+            [&self.source, &self.destination]
+                .into_iter()
+                .find(|binding| binding.node_id() == node_id && binding.boot_id() == boot_id)
+                .cloned()
+                .ok_or_else(|| PeerRuntimeError::Membership("unknown staged cleanup peer".into()))
+        })
+    }
+}
+
 impl H3PeerFixture {
     async fn new() -> Self {
         Self::new_production(test_limits()).await
@@ -283,19 +311,9 @@ impl H3PeerFixture {
             source_addr,
             destination_addr,
         );
-        let source_binding_for_provider = source_binding.clone();
-        let destination_binding_for_provider = destination_binding.clone();
-        let provider = move |node_id: &str, boot_id: &str, _now| {
-            let result = if node_id == SOURCE_NODE && boot_id == SOURCE_BOOT {
-                Ok(source_binding_for_provider.clone())
-            } else if node_id == DESTINATION_NODE && boot_id == DESTINATION_BOOT {
-                Ok(destination_binding_for_provider.clone())
-            } else {
-                Err(PeerRuntimeError::Membership(
-                    "unknown staged cleanup peer".to_owned(),
-                ))
-            };
-            async move { result }
+        let provider = FixtureDirectory {
+            source: source_binding,
+            destination: destination_binding,
         };
         let identity = RelayIdentity::new(DEPLOYMENT_INCARNATION, SOURCE_NODE, SOURCE_BOOT)
             .expect("source relay identity");

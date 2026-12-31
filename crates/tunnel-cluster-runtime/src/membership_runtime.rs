@@ -962,6 +962,20 @@ impl MembershipRuntime {
         redacted_membership(&published.verifier, membership.clone())
     }
 
+    /// Only a fresh, ready checkpoint can prove absence. Inspect one publication:
+    /// a missing record, lapsed key or mismatched boot for a listed node must
+    /// still fail the normal binding check.
+    pub(crate) fn directory_excludes(&self, node_id: &str) -> bool {
+        let published = self.published();
+        let now = Utc::now();
+        let view = self.expiry_view(&published, now, Instant::now());
+        let Ok(checkpoint) = published.verifier.fresh_checkpoint(now) else {
+            return false;
+        };
+        let directory = &checkpoint.checkpoint().minimum_versions;
+        view.readiness == MembershipReadiness::Ready && !directory.contains_key(node_id)
+    }
+
     /// Whether the task that owns this runtime's state is still able to
     /// change it.  `Stopped` and `Failed` are latched: the runtime then reads
     /// `Unready(Cancelled)`, holds no admission, and answers every later

@@ -70,10 +70,13 @@ The relay takes a bounded peer waiting place and releases its general
 permit between reads. Without a peer runtime or a free waiting place it
 returns the original refusal. Each new selection reads the current group
 and verifies the owner. The relay rechecks caller identity and permissions
-before dispatch. It never forwards using an unverified binding, skips an
-untrusted member to reach another exit, or retries a submitted request on
-the basis of this setting. In particular, a 503 alone cannot prove a write
-is safe to repeat.
+before dispatch. If a current, ready directory proves that a member's
+owner is outside this relay's network, the group can immediately use a
+different, independently authorized, reachable exit. The old owner keeps
+its lease. Without an eligible exit the bounded discovery wait still
+applies. A failed trust check for a listed peer, an unreadable grant or
+a malformed owner fails closed. Direct device routes still require the
+exact owner. A 503 alone cannot prove a write is safe to repeat.
 
 See [the external consumer test](../scripts/consumer-smoke/README.md) for
 a pending POST and revocation during discovery.

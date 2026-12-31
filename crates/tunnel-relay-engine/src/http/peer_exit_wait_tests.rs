@@ -43,6 +43,7 @@ struct ProxyIngress {
     relays: TwoRelays,
     address: SocketAddr,
     router: axum::Router,
+    state: HttpState,
     admission: Arc<Semaphore>,
     scoped: Arc<ScopedAdmission>,
     /// Holds the grant reads of the ingress when a test asks for it.
@@ -197,7 +198,7 @@ impl ProxyIngress {
         });
         let router = axum::Router::new()
             .fallback(crate::http::forward::http_proxy_route)
-            .with_state(state);
+            .with_state(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let address = listener.local_addr().expect("address");
         let served = router.clone();
@@ -211,6 +212,7 @@ impl ProxyIngress {
             relays,
             address,
             router,
+            state,
             admission,
             scoped,
             gate,

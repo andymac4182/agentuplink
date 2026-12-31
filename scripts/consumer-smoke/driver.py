@@ -260,7 +260,9 @@ def main() -> int:
         executable_suffix = ".exe" if os.name == "nt" else ""
         thin_relay = target / "debug" / f"consumer-smoke-thin-relay{executable_suffix}"
         exit_cli = target / "debug" / f"consumer-smoke-exit-cli{executable_suffix}"
-        run([str(thin_relay), str(exit_cli)], cwd=outer)
+        # Registry 0.2.0 predates the split-directory selection contract.
+        overlap = ["--overlap"] if args.mode == "checkout" else []
+        run([str(thin_relay), str(exit_cli), *overlap], cwd=outer)
 
     print(f"external consumer smoke passed in {args.mode} mode", flush=True)
     return 0

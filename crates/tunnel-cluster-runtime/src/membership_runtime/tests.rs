@@ -497,6 +497,27 @@ fn ready_over(verifier: &MembershipVerifier, deadline: Instant) -> PassOutput {
     }
 }
 
+#[tokio::test]
+async fn only_a_ready_fresh_checkpoint_proves_a_group_owner_is_outside_the_directory() {
+    use crate::PeerBindingProvider as _;
+
+    let (runtime, verifier) =
+        evidence_runtime_for(&[(EVIDENCE_NODE, SERVED_SPKI), ("relay-b", SUCCESSOR_SPKI)]);
+    let mut owner = MembershipOwner::new(&runtime.shared);
+    let absent = || runtime.outside_directory("previous-relay");
+    assert!(!absent(), "no checkpoint yet");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    owner.conclude_pass(ready_over(&verifier, deadline));
+    assert!(absent());
+    assert!(!runtime.outside_directory("relay-b"));
+    assert!(!runtime.outside_directory(EVIDENCE_NODE));
+
+    owner.conclude_pass(missing_local_key_over(&verifier));
+    assert!(!absent(), "unready with a retained checkpoint");
+    owner.conclude_pass(ready_over(&verifier, Instant::now()));
+    assert!(!absent(), "trust deadline passed");
+}
+
 /// What a pass that verified everything and found the served key
 /// unapproved by this node's own record concludes.
 fn missing_local_key_over(verifier: &MembershipVerifier) -> PassOutput {

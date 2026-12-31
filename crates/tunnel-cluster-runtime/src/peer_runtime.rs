@@ -820,12 +820,56 @@ impl PeerRuntime {
         owner: tunnel_catalog::OwnerRead,
         since: crate::routing::AuthorityReadStart,
     ) -> Result<OwnerRoute, PeerRuntimeError> {
+        let (route, observed_at) = self.observed_read(scope, (owner, since)).await?;
+        self.bind_observed_route(scope, route, observed_at).await
+    }
+
+    async fn observed_read(
+        &self,
+        scope: OwnerScope,
+        (owner, since): OwnerReadAt,
+    ) -> Result<(OwnerRoute, DateTime<Utc>), PeerRuntimeError> {
         let observed_at = since.now();
         let route = self
             .router
             .route_read(scope, owner.0, observed_at, None)
             .await?;
-        self.bind_observed_route(scope, route, observed_at).await
+        Ok((route, observed_at))
+    }
+
+    /// Resolve one independently authorized group candidate. `None` means a
+    /// live, valid owner belongs to a node outside the current directory.
+    /// Never infer that from a failed lookup, an untrusted key, or another
+    /// boot of a listed node. Every routable owner uses the normal binding.
+    pub async fn resolve_group_member(
+        &self,
+        scope: OwnerScope,
+        read: Option<OwnerReadAt>,
+    ) -> Result<Option<OwnerRoute>, PeerRuntimeError> {
+        use crate::config::validate_cluster_identifier;
+        let (route, observed_at) = match read {
+            Some(read) => self.observed_read(scope, read).await?,
+            None => self.router.lookup_observed(scope, Utc::now(), None).await?,
+        };
+        if let OwnerRoute::Remote { owner, .. } = &route
+            && owner.token.node_id != self.source.node_id
+            && self.bindings.outside_directory(&owner.token.node_id)
+        {
+            if !self.is_ready() {
+                return Err(PeerRuntimeError::Membership(
+                    "peer route readiness is unavailable".into(),
+                ));
+            }
+            let token = &owner.token;
+            for id in [&token.node_id, &token.boot_id, &token.session_id] {
+                validate_cluster_identifier(id, "owner")
+                    .map_err(|_| OwnerRoutingError::MalformedOwner)?;
+            }
+            return Ok(None);
+        }
+        self.bind_observed_route(scope, route, observed_at)
+            .await
+            .map(Some)
     }
 
     /// Recheck the directory before a device attachment or a new filesystem
