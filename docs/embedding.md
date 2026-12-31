@@ -494,3 +494,12 @@ choose spans or inspect individual supervisor transitions. Use
 `ClientExtensions::with_http_observer` for per-exchange exit spans and
 byte counts. The host owns subscriber installation, export and bounded
 shutdown. Do not attach identity or request data to metric labels.
+
+To use OpenTelemetry 0.31, enable the optional `otel-metrics` feature on
+`tunnel-core`. Construct `observation::otel::MetricsRecorder::new(meter)`
+from your meter and pass its `recorder()` to either observer interface.
+Use `with_event_callback(meter, callback)` instead to log one bounded
+event per operation or drain. Gauge samples only update instruments.
+The adapter records operation counts, seconds, bytes, active exits and
+streams, and release counts by reason. Avoid a second metrics callback for
+the same samples. This feature does not install a provider or subscriber.

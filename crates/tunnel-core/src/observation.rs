@@ -7,6 +7,9 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "otel-metrics")]
+pub mod otel;
+
 macro_rules! vocabulary {
     ($name:ident { $($variant:ident => $label:literal),+ $(,)? }) => {
         /// Closed, low-cardinality values suitable for metric attributes.
@@ -56,6 +59,39 @@ pub enum Measurement {
     },
 }
 
+impl Measurement {
+    /// Convert an event or completed drain into the common event fields used
+    /// by host loggers. Active-load samples are gauges and return `None`.
+    ///
+    /// A drain has one normalized event: incomplete drains are errors, a
+    /// complete drain with cuts is forced, and a complete drain without cuts
+    /// succeeds. The returned byte count is zero for drains.
+    #[must_use]
+    pub const fn normalized_event(self) -> Option<(Operation, Outcome, Duration, u64)> {
+        match self {
+            Self::Event(operation, outcome, elapsed, bytes) => {
+                Some((operation, outcome, elapsed, bytes))
+            }
+            Self::Active { .. } => None,
+            Self::Drain {
+                elapsed,
+                cut,
+                complete,
+                ..
+            } => Some((
+                Operation::Drain,
+                match (complete, cut) {
+                    (false, _) => Outcome::Error,
+                    (true, 0) => Outcome::Success,
+                    (true, _) => Outcome::Forced,
+                },
+                elapsed,
+                0,
+            )),
+        }
+    }
+}
+
 /// Adapter for a host callback. Both the managed relay and the exit
 /// supervisor accept this observer. Use the original observer traits for
 /// raw lifecycle events or custom span construction.
@@ -86,5 +122,47 @@ mod tests {
             panic!("missing event");
         };
         assert_eq!((op.name(), result.name()), ("reconnect", "success"));
+    }
+
+    #[test]
+    fn normalized_events_report_drains_once_and_skip_load_samples() {
+        assert_eq!(
+            Measurement::Drain {
+                elapsed: Duration::from_millis(8),
+                idle: 2,
+                cut: 1,
+                complete: true,
+            }
+            .normalized_event(),
+            Some((
+                Operation::Drain,
+                Outcome::Forced,
+                Duration::from_millis(8),
+                0,
+            ))
+        );
+        assert_eq!(
+            Measurement::Drain {
+                elapsed: Duration::from_millis(9),
+                idle: 0,
+                cut: 0,
+                complete: false,
+            }
+            .normalized_event(),
+            Some((
+                Operation::Drain,
+                Outcome::Error,
+                Duration::from_millis(9),
+                0,
+            ))
+        );
+        assert_eq!(
+            Measurement::Active {
+                exits: 1,
+                streams: 2
+            }
+            .normalized_event(),
+            None
+        );
     }
 }

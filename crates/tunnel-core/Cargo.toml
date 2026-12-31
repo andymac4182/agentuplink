@@ -9,6 +9,11 @@ publish.workspace = true
 
 [dependencies]
 serde.workspace = true
+opentelemetry = { version = "0.31.0", optional = true, default-features = false, features = ["metrics"] }
+
+[features]
+default = []
+otel-metrics = ["dep:opentelemetry"]
 
 [dev-dependencies]
 toml.workspace = true
