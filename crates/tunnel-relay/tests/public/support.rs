@@ -29,6 +29,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
+#[cfg(feature = "http3")]
 use futures_util::StreamExt;
 use http::{Request, StatusCode, header};
 use http_body_util::{BodyExt, Full};
@@ -59,6 +60,7 @@ use crate::{cloudfront, provider::Provider};
 
 pub const DOMAIN: &str = "t3.test";
 /// The domain of a second shard, below the first one's.
+#[cfg(feature = "http3")]
 pub const SHARD: &str = "south.t3.test";
 pub const ENVIRONMENT_ID: &str = "env-one";
 /// The settings that T3 Connect gives a tenant's services, for one without it.
@@ -113,6 +115,7 @@ pub async fn start_proxy(to: Vec<u16>) -> String {
 }
 
 /// A proxy that leads to the port that is wanted when a connection comes.
+#[cfg(feature = "http3")]
 pub async fn start_steered_proxy(to: watch::Receiver<u16>) -> String {
     proxy_to(move || *to.borrow()).await
 }
@@ -196,6 +199,7 @@ impl Deployment {
     }
 
     /// The same, for a cluster.
+    #[cfg(feature = "http3")]
     pub async fn connecting_directly(settings: &str) -> Self {
         Self::build(DOMAIN, settings, "[public.connect]\n", false).await
     }
@@ -550,6 +554,7 @@ web_origins = ["https://app.example.test"]
     }
 
     /// Upload `pieces`, one every `gap`, and give the answer if one comes.
+    #[cfg(feature = "http3")]
     pub async fn upload_to(
         &self,
         address: SocketAddr,

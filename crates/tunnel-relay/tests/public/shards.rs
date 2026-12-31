@@ -14,18 +14,21 @@ use tunnel_exit_node::connector::Rejection;
 use tunnel_public::store::TenantState;
 
 use crate::{
-    beside::OWN_LISTENERS,
-    cluster::Relays,
     links::{connector, hostname, link},
-    passkeys::{self, Phone, is_consent},
+    passkeys::{self, Phone},
     sign_in::{WEB, text},
-    support::{Connector, DOMAIN, Deployment, ENVIRONMENT_ID, Host, SHARD, Tenant},
+    support::{Connector, DOMAIN, Deployment, ENVIRONMENT_ID, Host, Tenant},
 };
 
+#[cfg(feature = "http3")]
+use crate::{beside::OWN_LISTENERS, cluster::Relays, passkeys::is_consent, support::SHARD};
+
+#[cfg(feature = "http3")]
 const RELAYS: u8 = 3;
 
 /// One customer of a shard, with a passkey and a machine that is connected.
 struct Customer {
+    #[cfg(feature = "http3")]
     phone: Phone,
     session: String,
     host: Host,
@@ -43,6 +46,7 @@ impl Customer {
         let running = connector(home, &linked);
         running.ready().await;
         Self {
+            #[cfg(feature = "http3")]
             phone,
             session,
             host,
@@ -52,6 +56,7 @@ impl Customer {
     }
 
     /// What each relay of a shard says to a request for the machine.
+    #[cfg(feature = "http3")]
     async fn seen(&self, deployment: &Deployment, relays: &Relays) -> Vec<StatusCode> {
         let mut answers = Vec::new();
         let known = deployment.tenant("home").host;
@@ -69,6 +74,7 @@ impl Customer {
     }
 }
 
+#[cfg(feature = "http3")]
 async fn shard(domain: &'static str) -> (Deployment, Relays) {
     let mut deployment = Deployment::shard(domain, OWN_LISTENERS).await;
     let file = passkeys::file("home");
@@ -80,6 +86,7 @@ async fn shard(domain: &'static str) -> (Deployment, Relays) {
 
 /// The second one's domain is below the first one's, as when a server that
 /// was alone gets company and keeps its names.
+#[cfg(feature = "http3")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn two_shards_serve_customers_of_the_same_name_and_know_nothing_of_each_other() {

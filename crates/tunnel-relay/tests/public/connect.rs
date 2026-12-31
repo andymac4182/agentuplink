@@ -19,11 +19,14 @@ use tunnel_exit_node::connector::{self, ForwardError, ForwardOptions, Forwarder,
 
 use crate::{
     addresses::{add_home, join},
+    cloudfront, sign_in,
+    support::{Connector, DOMAIN, Deployment, Host, Tenant, free_port},
+};
+#[cfg(feature = "http3")]
+use crate::{
     beside::OWN_LISTENERS,
-    cloudfront,
     cluster::{Relays, boot, nodes},
-    sign_in,
-    support::{Connector, DOMAIN, Deployment, Host, Tenant, free_port, start_proxy},
+    support::start_proxy,
 };
 
 const SOON: Duration = Duration::from_secs(5);
@@ -715,6 +718,7 @@ async fn a_page_of_the_address_connects_and_no_other_page() {
     laptop.stop().await;
 }
 
+#[cfg(feature = "http3")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_device_on_one_relay_is_connected_to_through_another() {
@@ -748,6 +752,7 @@ async fn a_device_on_one_relay_is_connected_to_through_another() {
 
 /// While a cluster is updated, a relay may carry requests for its devices and
 /// no connections.  Those then go among the byte streams, as they did.
+#[cfg(feature = "http3")]
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn a_relay_from_before_connections_carries_them_as_before() {

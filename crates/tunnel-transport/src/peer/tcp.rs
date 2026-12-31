@@ -86,11 +86,13 @@ const MESSAGE_BYTES: usize = 64 * 1024;
 const UNSENT_BYTES: u32 = 128 * 1024;
 
 /// How one relay reaches another.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PeerCarrier {
-    /// HTTP/3 over QUIC. The default.
+    /// HTTP/3 over QUIC. The default when the HTTP/3 feature is enabled.
+    #[cfg_attr(feature = "http3", default)]
     Http3,
-    /// HTTP/2 over TLS on TCP.
+    /// HTTP/2 over TLS on TCP. The default in TCP-only builds.
+    #[cfg_attr(not(feature = "http3"), default)]
     Http2,
     /// One HTTP/1.1 WebSocket over TLS on TCP.
     Http1,
@@ -99,19 +101,6 @@ pub enum PeerCarrier {
     /// One unencrypted HTTP/1.1 WebSocket on TCP, with the relays' TLS
     /// inside it.
     Http1Plain,
-}
-
-impl Default for PeerCarrier {
-    fn default() -> Self {
-        #[cfg(feature = "http3")]
-        {
-            Self::Http3
-        }
-        #[cfg(not(feature = "http3"))]
-        {
-            Self::Http2
-        }
-    }
 }
 
 impl PeerCarrier {

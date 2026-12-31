@@ -41,6 +41,7 @@ mod many_machines;
 mod passkeys;
 #[path = "public/provider.rs"]
 mod provider;
+#[cfg(feature = "http3")]
 #[path = "public/races.rs"]
 mod races;
 #[cfg(unix)]

@@ -527,7 +527,7 @@ jobs:
           sudo systemctl mask redis-server.service
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends redis-server
-          cargo +1.100.1 test -p tunnel-relay --test public --locked -- --ignored
+          cargo +1.100.1 test -p tunnel-relay --features http3 --test public --locked -- --ignored
           cargo +1.100.1 test -p redis-transport --test mesh_redis_acceptance --locked -- --ignored
       - name: Test optional cache tiers and coordinated fills
         env:

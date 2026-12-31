@@ -15,11 +15,11 @@ pub(super) enum PeerEndpoint {
 
 impl PeerEndpoint {
     pub(super) fn has_quic(&self) -> bool {
-        #[cfg(feature = "http3")]
-        if matches!(self, Self::Quic(_)) {
-            return true;
+        match self {
+            #[cfg(feature = "http3")]
+            Self::Quic(_) => true,
+            Self::TcpOnly { .. } => false,
         }
-        false
     }
 
     pub(super) fn source_ip(&self) -> Option<std::net::IpAddr> {
