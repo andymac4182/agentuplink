@@ -31,7 +31,7 @@ use tunnel_catalog::{
 use tunnel_exit_node::oauth::{AccessTokenProvider, AuthError, DeviceCodeClient};
 use tunnel_relay::{
     EmbeddedHttpMount, EmbeddedIngress, HttpForwardServeConfig, RelayOptions, ServeConfig,
-    startup::{ClusterRelay, start_embedded_with_inputs},
+    startup::{ClusterRelay, start_embedded_cluster},
 };
 use tunnel_transport::{AcceptedSocketOptions, KeyProofVerifier, SpkiSha256, VerifiedOrigin};
 use uuid::Uuid;
@@ -211,16 +211,24 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         3,
         "fixture has three Redis primaries"
     );
-    let bootstrap = RedisCatalog::connect_partition_for_first_activation(
-        &redis.owner_url,
-        &namespace,
-        &incarnation,
-        redis.tls.clone(),
-    )
-    .await?;
-    bootstrap.activate_first_deployment_incarnation().await?;
-    bootstrap.provision_initial_catalog(&fixture).await?;
-    drop(bootstrap);
+    let open_bootstrap = || {
+        RedisCatalog::connect_partition_for_first_activation(
+            &redis.owner_url,
+            &namespace,
+            &incarnation,
+            redis.tls.clone(),
+        )
+    };
+    let (bootstrap_a, bootstrap_b, bootstrap_c) =
+        tokio::try_join!(open_bootstrap(), open_bootstrap(), open_bootstrap())?;
+    let (ready_a, ready_b, ready_c) = tokio::join!(
+        bootstrap_catalog(bootstrap_a, fixture.clone()),
+        bootstrap_catalog(bootstrap_b, fixture.clone()),
+        bootstrap_catalog(bootstrap_c, fixture.clone()),
+    );
+    ready_a?;
+    ready_b?;
+    ready_c?;
 
     let catalog_a = connect_catalog(&redis, &namespace, &incarnation).await?;
     let catalog_b = connect_catalog(&redis, &namespace, &incarnation).await?;
@@ -827,6 +835,17 @@ async fn connect_catalog(
     ))
 }
 
+async fn bootstrap_catalog(
+    catalog: RedisCatalog,
+    records: CatalogFixture,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    tunnel_relay::startup::ensure_embedded_catalog_ready_with(&catalog, || {
+        Ok::<_, tunnel_relay::startup::StartupError>(records)
+    })
+    .await?;
+    Ok(())
+}
+
 fn relay_config(
     node_id: &str,
     peer_port: u16,
@@ -884,11 +903,12 @@ async fn start_relay(
     }
     .exports()?
     .with_embedded_http_mounts(vec![mount, group_mount])?;
-    let (relay, _credentials) = start_embedded_with_inputs(
+    let relay = start_embedded_cluster(
         config,
         RelayOptions::new_with_caller_auth(caller_auth),
         catalog,
-        exports,
+        Some(exports),
+        None,
     )
     .await?;
     let ingress = relay

@@ -13,7 +13,9 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
-use tunnel_catalog::{CatalogConnectionFailure, RedisCatalog, SharedCatalog};
+use tunnel_catalog::{
+    CatalogConnectionFailure, CatalogError, CatalogFixture, RedisCatalog, SharedCatalog,
+};
 use tunnel_cluster::membership::TrustedPublisherKey;
 use tunnel_cluster_runtime::even_out::{EvenOut, LOOK};
 use tunnel_protocol::congestion::MasqueCongestion;
@@ -338,6 +340,70 @@ pub async fn open_catalog(config: &ServeConfig) -> Result<RedisCatalog, StartupE
     Ok(catalog)
 }
 
+/// Confirm that an embedded relay's catalog is active and provisioned.
+///
+/// Hosts call this when their own policy does not authorize first
+/// provisioning. It performs no writes.
+///
+/// A changed Redis run, incarnation mismatch, or an unprovisioned namespace
+/// remains fail-closed.
+pub async fn ensure_embedded_catalog_ready(catalog: &RedisCatalog) -> Result<(), StartupError> {
+    catalog.verify_authority_staged().await?;
+    catalog.ensure_provisioned().await?;
+    Ok(())
+}
+
+/// Confirm an embedded catalog is ready, lazily building and validating
+/// initial records only when this call observes an unbound namespace. Hosts
+/// must call this only after their own, time-limited policy authorizes first
+/// provisioning. Records are built before activation so invalid input cannot
+/// mutate Redis. Concurrent starters may build records, but only the activation
+/// winner attempts the atomic seed write; losers wait for its reservation.
+/// Neither activation nor seed writes are retried after an uncertain result.
+pub async fn ensure_embedded_catalog_ready_with<F>(
+    catalog: &RedisCatalog,
+    make_initial_records: F,
+) -> Result<(), StartupError>
+where
+    F: FnOnce() -> Result<CatalogFixture, StartupError> + Send,
+{
+    let mut seed_error = None;
+    if let Err(error) = catalog.verify_authority_staged().await {
+        if error.failure() != CatalogConnectionFailure::Unbound {
+            return Err(error.into());
+        }
+        let records = make_initial_records()?;
+        records.validate()?;
+        match catalog.activate_first_deployment_incarnation().await {
+            Ok(()) => {
+                if let Err(error) = catalog.provision_initial_catalog(&records).await {
+                    seed_error = Some(error);
+                }
+            }
+            // Another starter may have activated this namespace while this
+            // connection was checking it. The provisioned marker and final
+            // authority check distinguish that race from a stale deployment.
+            Err(CatalogError::Conflict(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+
+    // The seed marker and all records are committed atomically. Poll only
+    // this read-only marker; never repeat a seed after an ambiguous reply.
+    for delay in [50, 100, 200, 400, 800, 1600] {
+        if catalog.ensure_provisioned().await.is_ok() {
+            catalog.verify_authority_staged().await?;
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    if let Err(error) = catalog.ensure_provisioned().await {
+        return Err(seed_error.unwrap_or(error).into());
+    }
+    catalog.verify_authority_staged().await?;
+    Ok(())
+}
+
 /// [`open_catalog`] for a single relay that is about to serve.  If Redis
 /// restarted while no relay was running, the token this machine kept decides
 /// whether it came back with everything (T3C-47).
@@ -546,7 +612,91 @@ pub async fn start_embedded_with_inputs(
     catalog: Arc<RedisCatalog>,
     http_forward: HttpForwardExports,
 ) -> Result<(ClusterRelay, Arc<DeviceCredentials>), StartupError> {
+    start_host_cluster(config, options, catalog, Some(http_forward), None).await
+}
+
+/// Start an embedded cluster with a connected catalog. Fixed HTTP exports
+/// are optional. An explicit device CA replaces the configured CA file for
+/// both proofs and credential updates. Do not derive it from request data.
+/// Use [`start_embedded_with_inputs`] when the host needs the credential writer.
+pub async fn start_embedded_cluster(
+    config: &ServeConfig,
+    options: RelayOptions,
+    catalog: Arc<RedisCatalog>,
+    http_forward: Option<HttpForwardExports>,
+    device_ca: Option<&[u8]>,
+) -> Result<ClusterRelay, StartupError> {
+    start_host_cluster(config, options, catalog, http_forward, device_ca)
+        .await
+        .map(|(relay, _)| relay)
+}
+
+async fn start_host_cluster(
+    config: &ServeConfig,
+    options: RelayOptions,
+    catalog: Arc<RedisCatalog>,
+    http_forward: Option<HttpForwardExports>,
+    device_ca: Option<&[u8]>,
+) -> Result<(ClusterRelay, Arc<DeviceCredentials>), StartupError> {
     config.validate_embedded_inputs()?;
+    validate_embedded_catalog(config, &catalog)?;
+    if config.embedded.is_none() {
+        return Err("an embedded start requires the [embedded] table".into());
+    }
+    if config.cluster.is_none() {
+        return Err("an embedded start requires the [cluster] table".into());
+    }
+    if config.http_forward.is_some() {
+        return Err("host-supplied HTTP exports cannot be combined with [http_forward]".into());
+    }
+    if let Some(exports) = &http_forward {
+        validate_embedded_http_exports(exports)?;
+    }
+    if let Err(error) = catalog.ensure_provisioned().await {
+        let failure = CatalogConnectionFailure::classify(&error);
+        return Err(RedisConnectionError::CatalogConnectionFailed {
+            stage: match failure {
+                CatalogConnectionFailure::Unprovisioned => RedisConnectionStage::AuthorityIdentity,
+                _ => RedisConnectionStage::AuthorityConnection,
+            },
+            lane: None,
+            failure,
+        }
+        .into());
+    }
+    if let Some(which) = config.redis_transport {
+        eprintln!("{}", redis_transport::use_configured(&catalog, which).await);
+    }
+    let device_ca_pem = match device_ca {
+        Some(pem) => pem.to_vec(),
+        None => fs::read(&config.device_tls_client_ca)?,
+    };
+    let credentials_catalog = Arc::downgrade(&catalog);
+    let catalog_for_runtime: SharedCatalog = catalog.clone();
+    let mut relay = start_cluster_inner(
+        config,
+        options,
+        catalog_for_runtime,
+        ClusterListeners::Embedded {
+            device_ca_pem: device_ca_pem.clone(),
+        },
+        false,
+        http_forward,
+    )
+    .await?;
+    let credentials = Arc::new(DeviceCredentials::new(
+        credentials_catalog,
+        device_ca_pem,
+        relay.shutdown_token(),
+    ));
+    relay.device_credentials = Some(Arc::clone(&credentials));
+    Ok((relay, credentials))
+}
+
+fn validate_embedded_catalog(
+    config: &ServeConfig,
+    catalog: &RedisCatalog,
+) -> Result<(), StartupError> {
     if catalog.namespace() != config.redis_namespace
         || catalog.deployment_incarnation() != Some(config.deployment_incarnation.as_str())
         || config
@@ -564,52 +714,7 @@ pub async fn start_embedded_with_inputs(
     {
         return Err("the injected catalog does not match the embedded deployment".into());
     }
-    if config.embedded.is_none() {
-        return Err("an embedded start requires the [embedded] table".into());
-    }
-    if config.cluster.is_none() {
-        return Err("an embedded start requires the [cluster] table".into());
-    }
-    if config.http_forward.is_some() {
-        return Err("host-supplied HTTP exports cannot be combined with [http_forward]".into());
-    }
-    validate_embedded_http_exports(&http_forward)?;
-    if let Err(error) = catalog.ensure_provisioned().await {
-        let failure = CatalogConnectionFailure::classify(&error);
-        return Err(RedisConnectionError::CatalogConnectionFailed {
-            stage: match failure {
-                CatalogConnectionFailure::Unprovisioned => RedisConnectionStage::AuthorityIdentity,
-                _ => RedisConnectionStage::AuthorityConnection,
-            },
-            lane: None,
-            failure,
-        }
-        .into());
-    }
-    if let Some(which) = config.redis_transport {
-        eprintln!("{}", redis_transport::use_configured(&catalog, which).await);
-    }
-    let device_ca_pem = fs::read(&config.device_tls_client_ca)?;
-    let credentials_catalog = Arc::downgrade(&catalog);
-    let catalog_for_runtime: SharedCatalog = catalog.clone();
-    let mut relay = start_cluster_inner(
-        config,
-        options,
-        catalog_for_runtime,
-        ClusterListeners::Embedded {
-            device_ca_pem: device_ca_pem.clone(),
-        },
-        false,
-        Some(http_forward),
-    )
-    .await?;
-    let credentials = Arc::new(DeviceCredentials::new(
-        credentials_catalog,
-        device_ca_pem,
-        relay.shutdown_token(),
-    ));
-    relay.device_credentials = Some(Arc::clone(&credentials));
-    Ok((relay, credentials))
+    Ok(())
 }
 
 fn validate_embedded_http_exports(exports: &HttpForwardExports) -> Result<(), StartupError> {

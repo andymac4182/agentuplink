@@ -9,7 +9,9 @@ mod descriptors;
 
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tunnel_catalog::{RedisClusterConfig, RedisClusterNamespaceConfig, validate_redis_namespace};
+use tunnel_catalog::{
+    RedisCatalog, RedisClusterConfig, RedisClusterNamespaceConfig, validate_redis_namespace,
+};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 use tunnel_protocol::{
     HttpWindow,
@@ -852,6 +854,36 @@ impl EmbeddedRedisClusterBuilder {
             leave_seconds: 5,
             listener_max_connections: default_listener_max_connections(),
         }
+    }
+
+    /// Build from a connected namespace-routed Redis Cluster catalog.
+    ///
+    /// The seed must exactly match the catalog's validated endpoint policy.
+    /// Namespace and deployment incarnation are copied from the connection,
+    /// so the resulting relay config cannot silently select a different
+    /// catalog identity. Use [`Self::new`] for standalone Redis or a catalog
+    /// profile that does not use namespace routing.
+    pub fn from_catalog(
+        redis_url: impl Into<String>,
+        catalog: &RedisCatalog,
+        node_id: impl Into<String>,
+    ) -> Result<Self, ConfigError> {
+        let redis_url = redis_url.into();
+        let namespace_cluster = catalog
+            .namespace_cluster_policy(&redis_url)
+            .cloned()
+            .ok_or(ConfigError::Invalid(
+                "connected catalog does not use this namespace Redis Cluster seed",
+            ))?;
+        let incarnation = catalog
+            .deployment_incarnation()
+            .ok_or(ConfigError::Invalid(
+                "connected catalog has no deployment incarnation",
+            ))?;
+        Ok(
+            Self::new(redis_url, catalog.namespace(), incarnation, node_id)
+                .with_namespace_cluster(namespace_cluster),
+        )
     }
 
     /// Use a namespace-routed Redis Cluster rather than a standalone server.

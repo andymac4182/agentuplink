@@ -147,6 +147,20 @@ impl ProvisioningGroup {
         Ok(group)
     }
 
+    /// Require the exact tenant role for the creator of each member.
+    /// This does not change an existing membership or any grant.
+    pub fn require_creator_role(self, role: MembershipRole) -> Result<Self, ProvisioningError> {
+        if self
+            .plans
+            .iter()
+            .all(|plan| plan.records.memberships[0].role == role)
+        {
+            Ok(self)
+        } else {
+            Err(records_error("unexpected group creator role"))
+        }
+    }
+
     /// Add this group and optional explicitly authorized principals to a
     /// catalog fixture. Existing tenant records must match. An already-present
     /// member device is retained only when its exact credential is present;
@@ -178,11 +192,10 @@ impl ProvisioningGroup {
                     "group member credential is not currently valid",
                 ));
             }
-            if plan.credential_expires_at <= now
-                || grant
-                    .expires_at
-                    .as_ref()
-                    .is_some_and(|expiry| *expiry <= now)
+            if grant
+                .expires_at
+                .as_ref()
+                .is_some_and(|expiry| *expiry <= now)
                 || grant
                     .expires_at
                     .as_ref()
@@ -686,6 +699,13 @@ mod tests {
         let mut fixture = CatalogFixture::default();
         assert!(group.append_to(&mut fixture, [], expires).is_err());
         assert!(fixture.devices.is_empty());
+    }
+
+    #[test]
+    fn binding_creator_role_does_not_promote_the_group_caller() {
+        let group = || ProvisioningGroup::new([plan(1), plan(2)]).unwrap();
+        assert!(group().require_creator_role(MembershipRole::Member).is_ok());
+        assert!(group().require_creator_role(MembershipRole::Admin).is_err());
     }
 
     #[test]

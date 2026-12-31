@@ -514,3 +514,18 @@ authorized additional principals. Each principal receives at most the
 creator's operations and the earlier applicable expiry. Composition is
 atomic in memory and rejects existing services or grants. Persist the
 fixture only during initial provisioning. Never reseed a live catalog.
+
+## Concurrent cluster startup
+
+Use `startup::ensure_embedded_catalog_ready` for normal read-only startup.
+For explicitly authorized first provisioning, use
+`ensure_embedded_catalog_ready_with` with a side-effect-free fixture builder.
+Unbound starters may each build records. Only the activation winner seeds
+the catalog. A failed or interrupted first write requires operator recovery
+when the marker remains absent. Do not repeat a write on a lost reply.
+
+`EmbeddedRedisClusterBuilder::from_catalog` binds the configuration to a
+connected namespace cluster. `startup::start_embedded_cluster` accepts fixed
+HTTP exports and an optional trusted in-memory device CA. Omitting the CA
+uses the configured file. For a checked group use
+`ProvisioningGroup::require_creator_role` before composition to pin the role.
