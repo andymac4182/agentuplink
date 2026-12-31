@@ -3131,6 +3131,40 @@ while p99 rose from 2.20 to 2.62 ms.
 The published release met zero of eight fivefold checks. The checker
 uses the unrounded ratio of medians of the combined relay and exit totals.
 
+### The heap budget before consumer streams open
+
+The same [16 paired release samples](published-146843b7a-resource-samples.csv)
+also contain ready-state heap. The runner checks for zero consumer
+streams, one authenticated device session, two device sockets and empty
+relay queues and replay before and after this snapshot.
+
+| Workload | Published ready heap KiB | Published open heap KiB | 5× open heap limit KiB | Excess at ready KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 1,759.8 | 2,537.4 | 1,177.5 | 582.3 |
+| 64 × 1 KiB | 1,759.8 | 3,142.5 | 1,198.4 | 561.4 |
+
+Even if stream handling added zero heap, the measured ready state would
+exceed each workload's open-heap limit by 562–582 KiB. The goal needs
+reductions in both the authenticated ready state and allocations that
+grow with consumer connections.
+
+The earlier resumption-only allocation trace attributed 49,152 bytes
+to the Mio event collection in each process. The
+[current-thread I/O event experiment](experiments/current-thread-io-events.patch)
+exposes the Tokio event limit on the one-worker path in both binaries.
+Tokio 1.55.1 uses a default capacity of 1,024 on the measured build.
+On this Mac the allocation trace implies 48 bytes per slot. A capacity
+of 128 would save about 84 KiB combined if the allocation tracks that
+capacity. The smaller batch also changes when ready sockets are
+serviced, so switches, throughput, and tail latency need paired timing.
+
+Build the patch in an isolated worktree at `8a9a92ab4` through MBX.
+Use the same relay, exit, and fixture executables in both arms. In the
+candidate arm, launch the relay and exit with
+`AGENTUPLINK_PROFILE_IO_EVENTS=128` and `TOKIO_WORKER_THREADS=1`.
+Leave the probe variable unset in the control. Compare both workloads
+with the standard paired runner. The experiment is unbuilt and unmeasured.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
