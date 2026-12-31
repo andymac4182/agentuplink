@@ -1,5 +1,7 @@
 //! Real TLS and wire tests. No service, fixed port, or external network
 //! access is required.
+#![cfg(feature = "http3")]
+
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType};

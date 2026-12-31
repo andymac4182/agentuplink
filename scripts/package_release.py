@@ -28,6 +28,8 @@ def release_features(target, root=ROOT):
         if name not in published or device_only(name, root):
             raise ValueError(f"jemalloc-targets requires a published relay target: {name}")
     features = ["tunnel-exit-node/masque"]
+    if not device_only(target, root):
+        features.append("tunnel-relay/http3")
     if target in qualified:
         features.append("tunnel-relay/alloc-jemalloc")
     return ",".join(features)

@@ -202,8 +202,12 @@ jobs:
         run: |
           set -euo pipefail
           packages=()
-          for package in ${{ matrix.packages }}; do packages+=(-p "$package"); done
-          cargo +1.100.1 build --locked --release "${packages[@]}" --features client-napi/masque
+          features=(--features client-napi/masque)
+          for package in ${{ matrix.packages }}; do
+            packages+=(-p "$package")
+            if [[ "$package" == relay-napi ]]; then features+=(--features relay-napi/http3); fi
+          done
+          cargo +1.100.1 build --locked --release "${packages[@]}" "${features[@]}"
       - name: Build (Linux, against glibc 2.28)
         if: runner.os == 'Linux'
         # Why a container and not a cross-linker: the libraries link C code
@@ -250,8 +254,12 @@ jobs:
               echo "$libc" >&2
               [[ "$libc" =~ [^0-9.]2\.28$ ]]
               packages=()
-              for package in $NAPI_PACKAGES; do packages+=(-p "$package"); done
-              cargo +1.100.1 build --locked --release "${packages[@]}" --features client-napi/masque
+              features=(--features client-napi/masque)
+              for package in $NAPI_PACKAGES; do
+                packages+=(-p "$package")
+                if [[ "$package" == relay-napi ]]; then features+=(--features relay-napi/http3); fi
+              done
+              cargo +1.100.1 build --locked --release "${packages[@]}" "${features[@]}"
             '
       - name: Collect the libraries
         run: |

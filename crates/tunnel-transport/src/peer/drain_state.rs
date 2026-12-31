@@ -86,8 +86,10 @@ impl DrainOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DrainAbort {
     /// Writing GOAWAY failed with an HTTP/3 error.
+    #[cfg_attr(not(feature = "http3"), allow(dead_code))]
     GoAwayFailed,
     /// Writing GOAWAY did not finish before the shared deadline.
+    #[cfg_attr(not(feature = "http3"), allow(dead_code))]
     GoAwayDeadline,
     /// A pin revocation or connection-local emergency arrived while waiting
     /// for the HTTP/3 completion boundary.
@@ -194,7 +196,9 @@ pub(super) enum DrainEvent {
         planned_deadline_published: bool,
     },
     GoAwaySent,
+    #[cfg(feature = "http3")]
     GoAwayFailed,
+    #[cfg(feature = "http3")]
     GoAwayDeadline,
     H3Complete,
     H3Failed,
@@ -241,9 +245,11 @@ impl PeerConnectionDrain {
             },
 
             (Self::Planned(Step::Requested), Event::GoAwaySent) => Self::Planned(Step::GoAwaySent),
+            #[cfg(feature = "http3")]
             (Self::Planned(Step::Requested), Event::GoAwayFailed) => {
                 Self::Aborted(DrainAbort::GoAwayFailed)
             }
+            #[cfg(feature = "http3")]
             (Self::Planned(Step::Requested), Event::GoAwayDeadline) => {
                 Self::Aborted(DrainAbort::GoAwayDeadline)
             }

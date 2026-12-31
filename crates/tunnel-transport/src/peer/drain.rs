@@ -344,7 +344,7 @@ impl PeerServerDiagnostics {
             .filter_map(|cell| cell.borrow().clone())
             .filter(|connection| !connection.closed.superseded(&connection.connection))
             .map(|connection| {
-                let stats = connection.connection.stats().unwrap_or_default();
+                let stats = connection.connection.stats();
                 let drain = connection.drain.borrow().report();
                 let requests = connection.requests.snapshot();
                 PeerServerConnectionStats {
@@ -359,14 +359,14 @@ impl PeerServerDiagnostics {
                     error_streams: requests.errors,
                     available_stream_permits: connection.stream_permits.available_permits(),
                     max_stream_permits: connection.max_stream_permits,
-                    frame_tx_max_streams_bidi: stats.frame_tx.max_streams_bidi,
-                    frame_rx_max_streams_bidi: stats.frame_rx.max_streams_bidi,
-                    frame_tx_streams_blocked_bidi: stats.frame_tx.streams_blocked_bidi,
-                    frame_rx_streams_blocked_bidi: stats.frame_rx.streams_blocked_bidi,
-                    frame_tx_reset_stream: stats.frame_tx.reset_stream,
-                    frame_rx_reset_stream: stats.frame_rx.reset_stream,
-                    frame_tx_stop_sending: stats.frame_tx.stop_sending,
-                    frame_rx_stop_sending: stats.frame_rx.stop_sending,
+                    frame_tx_max_streams_bidi: stats.frame_tx_max_streams_bidi,
+                    frame_rx_max_streams_bidi: stats.frame_rx_max_streams_bidi,
+                    frame_tx_streams_blocked_bidi: stats.frame_tx_streams_blocked_bidi,
+                    frame_rx_streams_blocked_bidi: stats.frame_rx_streams_blocked_bidi,
+                    frame_tx_reset_stream: stats.frame_tx_reset_stream,
+                    frame_rx_reset_stream: stats.frame_rx_reset_stream,
+                    frame_tx_stop_sending: stats.frame_tx_stop_sending,
+                    frame_rx_stop_sending: stats.frame_rx_stop_sending,
                     planned_goaway_sent: drain.planned_goaway_sent,
                     forced_stream_cancellation: drain.forced_stream_cancellation,
                     forced_connection_close: drain.forced_connection_close,

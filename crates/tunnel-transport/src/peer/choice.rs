@@ -65,6 +65,7 @@ fn next_carrier_start(deadline: Instant, waiting: usize) -> Instant {
 
 /// How a client reaches a peer over one carrier.
 pub(super) enum Dialer {
+    #[cfg(feature = "http3")]
     Quic,
     Tcp(TcpDialer),
 }
@@ -72,6 +73,7 @@ pub(super) enum Dialer {
 impl Dialer {
     pub(super) const fn carrier(&self) -> PeerCarrier {
         match self {
+            #[cfg(feature = "http3")]
             Self::Quic => PeerCarrier::Http3,
             Self::Tcp(dialer) => dialer.carrier(),
         }
@@ -320,13 +322,13 @@ impl PoolAdapter for Choices {
 
 impl PeerClient {
     /// Reach destinations over `carriers`, the preferred one first, instead of
-    /// over HTTP/3 alone.
+    /// over the constructor's default carrier.
     ///
     /// `tls` is the relay's peer client configuration for TCP
     /// ([`crate::RotatingPeerIdentity::tcp_client_config`]). TCP connections
-    /// come from the address this client's QUIC endpoint is bound to. The next
-    /// carrier is used for a destination that the ones before it do not reach,
-    /// and never one that is not in the list.
+    /// come from the address this client's QUIC endpoint is bound to when it
+    /// has one. The next carrier is used for a destination that the ones
+    /// before it do not reach, and never one that is not in the list.
     ///
     /// # Errors
     /// The list is empty or names a carrier twice, or the configuration cannot
@@ -340,11 +342,22 @@ impl PeerClient {
         if carriers.is_empty() || carriers.iter().enumerate().any(twice) {
             return Err(PeerTransportError::InvalidLimits);
         }
-        let source = self.endpoint.local_addr().ok().map(|local| local.ip());
+        let source = self.endpoint.source_ip();
+        let has_quic = self.endpoint.has_quic();
         self.dialers = carriers
             .iter()
             .map(|carrier| match carrier {
-                PeerCarrier::Http3 => Ok(Dialer::Quic),
+                PeerCarrier::Http3 if has_quic => {
+                    #[cfg(feature = "http3")]
+                    {
+                        Ok(Dialer::Quic)
+                    }
+                    #[cfg(not(feature = "http3"))]
+                    {
+                        Err(PeerTransportError::Http3Unavailable)
+                    }
+                }
+                PeerCarrier::Http3 => Err(PeerTransportError::Http3Unavailable),
                 carrier => TcpDialer::new(*carrier, source, tls.clone()).map(Dialer::Tcp),
             })
             .collect::<Result<_, _>>()?;
@@ -434,7 +447,7 @@ impl PeerConnectionHandle {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3"))]
 mod tests {
     use super::*;
 

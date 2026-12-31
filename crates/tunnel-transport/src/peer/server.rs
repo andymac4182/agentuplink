@@ -1,48 +1,54 @@
 //! Peer server accept loop, incoming connection lifecycle, and request
 //! dispatch.
 
-use std::{
-    future::Future,
-    net::SocketAddr,
-    sync::{Arc, atomic::AtomicUsize},
-    time::Duration,
-};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 
+#[cfg(feature = "http3")]
 use bytes::Bytes;
-use mesh_transport::admission::{
-    AdmissionReservation, AdmissionResource, GlobalAdmissionReservation,
-};
-use mesh_transport::requests::{RequestGuard, RequestOutcome};
+use mesh_transport::admission::AdmissionResource;
+#[cfg(feature = "http3")]
+use mesh_transport::admission::{AdmissionReservation, GlobalAdmissionReservation};
+#[cfg(feature = "http3")]
+use mesh_transport::requests::RequestGuard;
+use mesh_transport::requests::RequestOutcome;
+#[cfg(feature = "http3")]
+use std::sync::atomic::AtomicUsize;
+#[cfg(feature = "http3")]
+use tokio::time::sleep_until;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
-    time::{Instant, sleep_until, timeout, timeout_at},
+    time::{Instant, timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "http3")]
 use super::{
-    ConnectionDrain, DiagnosticsSlot, DrainEvent, FORCED_JOIN_GRACE, PeerAdmissionDirectory,
-    PeerConnectionDrain, PeerLink, PeerRequestHandler, PeerRequestPolicy,
-    PeerServerConnectionDiagnostics, PeerServerDiagnostics, PeerServerStream, PeerShutdownMode,
-    PeerTcpListener, PeerTransportError, PeerTransportLimits, PlannedDrainSignal, PlannedDrainStep,
-    SharedPeerPins, VerifyPinSnapshot, configure_quic_connection, drain_peer_tasks,
-    drain_peer_tasks_with_grace, drain_peer_tasks_without_recording_task_errors, join_handle_until,
-    join_handle_until_bounded, map_probe_error, spawn_pin_watcher, stream_budgets, tcp,
+    ConnectionDrain, DrainEvent, FORCED_JOIN_GRACE, PeerConnectionDrain, PeerLink,
+    PeerServerConnectionDiagnostics, PeerServerStream, PlannedDrainStep, VerifyPinSnapshot,
+    configure_quic_connection, drain_peer_tasks_without_recording_task_errors, join_handle_until,
+    join_handle_until_bounded, map_probe_error, spawn_pin_watcher, stream_budgets,
     wire::{H3Tx, ServerRx, ServerTx},
 };
-use crate::{
-    peer_probe::{ApprovedPeerPins, verified_peer_identity},
-    peer_silence::LastLook,
-    tls::TlsIdentity,
+use super::{
+    DiagnosticsSlot, PeerAdmissionDirectory, PeerEndpoint, PeerRequestHandler, PeerRequestPolicy,
+    PeerServerDiagnostics, PeerShutdownMode, PeerTcpListener, PeerTransportError,
+    PeerTransportLimits, PlannedDrainSignal, SharedPeerPins, drain_peer_tasks,
+    drain_peer_tasks_with_grace, tcp,
 };
+use crate::peer_probe::ApprovedPeerPins;
+#[cfg(feature = "http3")]
+use crate::peer_probe::verified_peer_identity;
+#[cfg(feature = "http3")]
+use crate::{peer_silence::LastLook, tls::TlsIdentity};
 
-/// A server supervisor for authenticated, long-lived HTTP/3 peer requests.
+/// A server supervisor for authenticated, long-lived peer requests.
 pub struct PeerServer<P, H>
 where
     P: PeerRequestPolicy,
     H: PeerRequestHandler,
 {
-    endpoint: quinn::Endpoint,
+    endpoint: PeerEndpoint,
     pin_provider: SharedPeerPins,
     limits: PeerTransportLimits,
     /// Shared inbound and outbound peer accounting for this trust domain.
@@ -61,6 +67,7 @@ where
 /// actually sent rather than anything this side derived. Returning `None`
 /// when the handshake carried no server name keeps the observation honest
 /// instead of substituting a local default.
+#[cfg(feature = "http3")]
 pub(super) fn observed_server_name(connection: &quinn::Connection) -> Option<String> {
     connection
         .handshake_data()?
@@ -76,6 +83,7 @@ where
 {
     /// Construct a server over a Quinn endpoint configured with mandatory
     /// TLS 1.3 relay peer authentication.
+    #[cfg(feature = "http3")]
     pub fn new(
         endpoint: quinn::Endpoint,
         approved_pins: ApprovedPeerPins,
@@ -90,12 +98,65 @@ where
     /// Construct a server backed by caller-updated dynamic peer pin state.
     /// The initial snapshot may be empty, which rejects every peer until the
     /// caller publishes approved keys.
+    #[cfg(feature = "http3")]
     pub fn new_with_pin_provider(
         endpoint: quinn::Endpoint,
         pin_provider: SharedPeerPins,
         limits: PeerTransportLimits,
         policy: P,
         handler: H,
+    ) -> Result<Self, PeerTransportError> {
+        Self::new_with_endpoint(
+            PeerEndpoint::Quic(endpoint),
+            pin_provider,
+            limits,
+            policy,
+            handler,
+            None,
+        )
+    }
+
+    /// Construct a TCP-only peer server without a Quinn endpoint.
+    ///
+    /// The supplied listener decides which HTTP/1 and HTTP/2 carriers it
+    /// accepts. The listener must be configured with the peer TLS server
+    /// identity and credentials before construction.
+    pub fn new_http2(
+        listener: PeerTcpListener,
+        approved_pins: ApprovedPeerPins,
+        limits: PeerTransportLimits,
+        policy: P,
+        handler: H,
+    ) -> Result<Self, PeerTransportError> {
+        let pin_provider = SharedPeerPins::new(approved_pins)?;
+        Self::new_http2_with_pin_provider(listener, pin_provider, limits, policy, handler)
+    }
+
+    /// Construct a TCP-only peer server with caller-updated peer pins.
+    pub fn new_http2_with_pin_provider(
+        listener: PeerTcpListener,
+        pin_provider: SharedPeerPins,
+        limits: PeerTransportLimits,
+        policy: P,
+        handler: H,
+    ) -> Result<Self, PeerTransportError> {
+        Self::new_with_endpoint(
+            PeerEndpoint::TcpOnly { source_ip: None },
+            pin_provider,
+            limits,
+            policy,
+            handler,
+            Some(listener),
+        )
+    }
+
+    fn new_with_endpoint(
+        endpoint: PeerEndpoint,
+        pin_provider: SharedPeerPins,
+        limits: PeerTransportLimits,
+        policy: P,
+        handler: H,
+        tcp: Option<PeerTcpListener>,
     ) -> Result<Self, PeerTransportError> {
         limits.validate()?;
         let (diagnostics, diagnostics_slots) = PeerServerDiagnostics::new(limits.max_connections);
@@ -109,7 +170,7 @@ where
             handler: Arc::new(handler),
             diagnostics,
             diagnostics_slots,
-            tcp: None,
+            tcp,
         })
     }
 
@@ -205,6 +266,7 @@ where
 }
 
 /// Serve authenticated peer HTTP/3 requests until cancellation.
+#[cfg(feature = "http3")]
 pub async fn serve_peer<P, H>(
     endpoint: quinn::Endpoint,
     approved_pins: ApprovedPeerPins,
@@ -224,12 +286,14 @@ where
 
 /// A peer connection that has not completed its handshake.
 pub(super) enum Incoming {
+    #[cfg(feature = "http3")]
     Quic(Box<quinn::Incoming>),
     Tcp(tcp::Incoming),
 }
 
 /// A peer connection whose certificate chain has been verified.
 pub(super) enum Established {
+    #[cfg(feature = "http3")]
     Quic(quinn::Connection),
     Tcp(Box<tcp::Established>),
 }
@@ -239,6 +303,7 @@ impl Incoming {
     /// and its host over TCP, where every connection has a port of its own.
     pub(super) fn peer(&self) -> SocketAddr {
         match self {
+            #[cfg(feature = "http3")]
             Self::Quic(incoming) => incoming.remote_address(),
             Self::Tcp(incoming) => SocketAddr::new(incoming.peer, 0),
         }
@@ -247,6 +312,7 @@ impl Incoming {
     /// Close it before its handshake.
     pub(super) fn refuse(self) {
         match self {
+            #[cfg(feature = "http3")]
             Self::Quic(incoming) => incoming.refuse(),
             Self::Tcp(incoming) => drop(incoming),
         }
@@ -277,6 +343,7 @@ impl Incoming {
         limits: &PeerTransportLimits,
     ) -> Result<Established, PeerTransportError> {
         match self {
+            #[cfg(feature = "http3")]
             Self::Quic(incoming) => (*incoming)
                 .await
                 .map(Established::Quic)
@@ -308,9 +375,25 @@ pub(super) async fn accept_tcp(listener: Option<&PeerTcpListener>) -> tcp::Incom
     }
 }
 
+async fn accept_incoming(
+    endpoint: &PeerEndpoint,
+    tcp: Option<&PeerTcpListener>,
+) -> Option<Incoming> {
+    #[cfg(feature = "http3")]
+    if let PeerEndpoint::Quic(endpoint) = endpoint {
+        return tokio::select! {
+            incoming = endpoint.accept() => incoming.map(|incoming| Incoming::Quic(Box::new(incoming))),
+            incoming = accept_tcp(tcp) => Some(Incoming::Tcp(incoming)),
+        };
+    }
+    #[cfg(not(feature = "http3"))]
+    let _ = endpoint;
+    Some(Incoming::Tcp(accept_tcp(tcp).await))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_peer_inner<P, H>(
-    endpoint: quinn::Endpoint,
+    endpoint: PeerEndpoint,
     pin_provider: SharedPeerPins,
     limits: PeerTransportLimits,
     admission: Arc<PeerAdmissionDirectory>,
@@ -375,12 +458,7 @@ where
                     }
                 }
             }
-            incoming = async {
-                tokio::select! {
-                    incoming = endpoint.accept() => incoming.map(|incoming| Incoming::Quic(Box::new(incoming))),
-                    incoming = accept_tcp(tcp.as_ref()) => Some(Incoming::Tcp(incoming)),
-                }
-            } => {
+            incoming = accept_incoming(&endpoint, tcp.as_ref()) => {
                 let Some(incoming) = incoming else { break };
                 let permit = match permits.clone().try_acquire_owned() {
                     Ok(permit) => permit,
@@ -462,6 +540,7 @@ where
                         return Ok(());
                     };
                     match connection {
+                        #[cfg(feature = "http3")]
                         Established::Quic(connection) => {
                             serve_incoming_connection(
                                 connection,
@@ -508,7 +587,7 @@ where
     match requested_mode {
         PeerShutdownMode::Emergency => {
             child_cancel.cancel();
-            endpoint.close(quinn::VarInt::from_u32(0), b"peer shutdown");
+            endpoint.close(b"peer shutdown");
             let _ = drain_peer_tasks(
                 &mut tasks,
                 deadline,
@@ -522,13 +601,13 @@ where
             // Quinn Endpoint::close() also closes established connections.
             // Remove the server configuration first so existing H3
             // connections can send GOAWAY and drain independently.
-            endpoint.set_server_config(None);
+            endpoint.stop_accepting();
             planned.close_admission();
             planned.begin_drain(deadline);
             let _ = drain_planned_connections(&mut tasks, deadline, &mut supervisor_error).await;
             // All connection tasks have either drained or been joined/aborted
             // at the shared deadline before the endpoint is closed.
-            endpoint.close(quinn::VarInt::from_u32(0), b"peer planned drain");
+            endpoint.close(b"peer planned drain");
             child_cancel.cancel();
         }
     }
@@ -558,6 +637,7 @@ pub(super) async fn drain_planned_connections(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "http3")]
 pub(super) async fn serve_incoming_connection<P, H>(
     connection: quinn::Connection,
     pin_provider: &SharedPeerPins,
@@ -1053,6 +1133,7 @@ impl Place {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(feature = "http3")]
 pub(super) async fn handle_incoming_stream<P, H>(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     identity: TlsIdentity,

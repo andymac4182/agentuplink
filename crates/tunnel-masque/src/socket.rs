@@ -2,8 +2,12 @@
 //! lives in the stream between polls, so cancellation of a single next()
 //! cannot lose the first half of a capsule.
 
-use crate::{Error, Message, Role, WindowProfile, client::ClientGuard, codec};
-use bytes::{Buf, Bytes};
+#[cfg(feature = "http3")]
+use crate::client::ClientGuard;
+use crate::{Error, Message, Role, WindowProfile, codec};
+#[cfg(feature = "http3")]
+use bytes::Buf;
+use bytes::Bytes;
 use futures_util::{Sink, Stream, sink, stream};
 use progress::{Half, Progress};
 use std::{
@@ -16,17 +20,23 @@ mod progress;
 #[cfg(test)]
 mod tests;
 
+#[cfg(feature = "http3")]
 pub(crate) type ClientStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+#[cfg(feature = "http3")]
 pub(crate) type ServerStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
 enum Writer {
+    #[cfg(feature = "http3")]
     Client(h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>),
+    #[cfg(feature = "http3")]
     Server(h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>),
     H2(h2::SendStream<Bytes>),
 }
 
 enum Reader {
+    #[cfg(feature = "http3")]
     Client(h3::client::RequestStream<h3_quinn::RecvStream, Bytes>),
+    #[cfg(feature = "http3")]
     Server(h3::server::RequestStream<h3_quinn::RecvStream, Bytes>),
     H2(h2::RecvStream),
 }
@@ -34,12 +44,14 @@ enum Reader {
 impl Writer {
     async fn write(&mut self, body: Bytes, close: bool) -> Result<(), Error> {
         match self {
+            #[cfg(feature = "http3")]
             Self::Client(send) => {
                 send.send_data(body).await.map_err(|_| Error::Closed)?;
                 if close {
                     send.finish().await.map_err(|_| Error::Closed)?;
                 }
             }
+            #[cfg(feature = "http3")]
             Self::Server(send) => {
                 send.send_data(body).await.map_err(|_| Error::Closed)?;
                 if close {
@@ -72,6 +84,7 @@ impl Writer {
     }
 }
 
+#[cfg(feature = "http3")]
 fn copy(mut data: impl Buf) -> Bytes {
     data.copy_to_bytes(data.remaining())
 }
@@ -79,11 +92,13 @@ fn copy(mut data: impl Buf) -> Bytes {
 impl Reader {
     async fn receive(&mut self) -> Result<Option<Bytes>, Error> {
         match self {
+            #[cfg(feature = "http3")]
             Self::Client(stream) => stream
                 .recv_data()
                 .await
                 .map(|chunk| chunk.map(copy))
                 .map_err(|_| Error::Closed),
+            #[cfg(feature = "http3")]
             Self::Server(stream) => stream
                 .recv_data()
                 .await
@@ -213,6 +228,7 @@ impl Socket {
         self.window_profile = profile;
     }
 
+    #[cfg(feature = "http3")]
     pub(crate) fn client(
         stream: ClientStream,
         role: Role,
@@ -231,6 +247,7 @@ impl Socket {
         )
     }
 
+    #[cfg(feature = "http3")]
     pub(crate) fn server(stream: ServerStream, role: Role, limit: usize, addr: SocketAddr) -> Self {
         let (tx, rx) = stream.split();
         Self::new(

@@ -1,29 +1,27 @@
 //! The MASQUE listener accepts a single device association per mTLS
 //! connection. The public WebSocket and MASQUE paths share relay admission.
 
+use crate::{Error, Role, Socket, WindowProfile, WindowSettings, tcp};
+#[cfg(feature = "http3")]
 use crate::{
-    Error, HEADER_LIMIT, QuicProfile, RestartSecret, Role, SETUP, Socket, WindowProfile,
-    WindowSettings, apply_quic_window, handshake, quic_config, socket::ServerStream,
-    target::offer_port, tcp, tls::ServerTls, udp,
+    HEADER_LIMIT, QuicProfile, RestartSecret, SETUP, apply_quic_window, handshake, quic_config,
+    socket::ServerStream, target::offer_port, tls::ServerTls, udp,
 };
+#[cfg(feature = "http3")]
 use bytes::Bytes;
 use http::Response;
+#[cfg(feature = "http3")]
 use quinn::Endpoint;
-use std::{
-    collections::HashMap,
-    future::Future,
-    net::{IpAddr, SocketAddr},
-    pin::Pin,
-    sync::Arc,
-    time::Duration,
-};
-use tokio::{
-    sync::{Semaphore, watch},
-    task::JoinSet,
-    time::timeout,
-};
+#[cfg(feature = "http3")]
+use std::{collections::HashMap, net::IpAddr, time::Duration};
+use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc};
+use tokio::sync::watch;
+#[cfg(feature = "http3")]
+use tokio::{sync::Semaphore, task::JoinSet, time::timeout};
+#[cfg(feature = "http3")]
 use tokio_util::sync::CancellationToken;
 use tunnel_identity::TlsIdentity;
+#[cfg(feature = "http3")]
 use tunnel_rush::{Expected, HANDSHAKES};
 
 /// Invoked only after TLS and the fixed destination, method and profile have
@@ -54,6 +52,7 @@ impl Occupied {
 }
 
 pub(crate) enum Pending {
+    #[cfg(feature = "http3")]
     H3 {
         stream: Box<ServerStream>,
         connection: quinn::Connection,
@@ -130,6 +129,7 @@ impl Incoming {
         let response = refusal(status)?;
         match self.stream {
             Pending::H2 { stream, .. } => stream.reject(response),
+            #[cfg(feature = "http3")]
             Pending::H3 { mut stream, .. } => respond(&mut stream, response).await,
         }
     }
@@ -171,6 +171,7 @@ impl Incoming {
         .body(())
         .map_err(|_| Error::Protocol)?;
         match stream {
+            #[cfg(feature = "http3")]
             Pending::H3 {
                 mut stream,
                 connection,
@@ -217,6 +218,7 @@ fn refusal(status: u16) -> Result<Response<()>, Error> {
     builder.body(()).map_err(|_| Error::Protocol)
 }
 
+#[cfg(feature = "http3")]
 async fn respond(stream: &mut ServerStream, response: Response<()>) -> Result<(), Error> {
     timeout(SETUP, async {
         stream
@@ -230,6 +232,7 @@ async fn respond(stream: &mut ServerStream, response: Response<()>) -> Result<()
 }
 
 /// The places for connections that are being set up.
+#[cfg(feature = "http3")]
 struct Room {
     all: Arc<Semaphore>,
     /// Those that anyone can have. The rest is for the second connection of a
@@ -242,6 +245,7 @@ struct Room {
     expected: Expected,
 }
 
+#[cfg(feature = "http3")]
 impl Room {
     fn new(limit: usize) -> Self {
         Self {
@@ -296,6 +300,7 @@ impl Room {
 
 /// HTTP/3 device listener. Its credentials and UDP socket are completely
 /// separate from the private peer listener.
+#[cfg(feature = "http3")]
 pub struct Server {
     endpoint: Endpoint,
     local: SocketAddr,
@@ -303,6 +308,7 @@ pub struct Server {
     profile: WindowProfile,
 }
 
+#[cfg(feature = "http3")]
 impl Server {
     pub fn bind(
         addr: SocketAddr,
@@ -433,8 +439,10 @@ impl Server {
     }
 }
 
+#[cfg(feature = "http3")]
 type Driver = h3::server::Connection<h3_quinn::Connection, Bytes>;
 
+#[cfg(feature = "http3")]
 async fn next(driver: &mut Driver) -> Result<(http::Request<()>, ServerStream), Error> {
     driver
         .accept()
@@ -448,8 +456,10 @@ async fn next(driver: &mut Driver) -> Result<(http::Request<()>, ServerStream), 
 
 /// A connection whose device has asked for its association, or has been
 /// refused one.
+#[cfg(feature = "http3")]
 type Ready = (quinn::Connection, Driver, Option<Incoming>);
 
+#[cfg(feature = "http3")]
 async fn set_up(
     incoming: quinn::Incoming,
     // `None` for one that need not wait for its turn.
@@ -475,6 +485,7 @@ async fn set_up(
     .map_err(|_| Error::Transport)?
 }
 
+#[cfg(feature = "http3")]
 async fn associate(
     incoming: quinn::Incoming,
     second: Expected,
@@ -550,6 +561,7 @@ async fn associate(
     Ok((quic, driver, pending))
 }
 
+#[cfg(feature = "http3")]
 async fn connection(
     setup: Pin<Box<impl Future<Output = Result<Ready, Error>>>>,
     handler: Handler,
@@ -570,7 +582,7 @@ async fn connection(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3"))]
 mod tests {
     use super::*;
     use crate::udp::tests::{Breaking, End, breaking};

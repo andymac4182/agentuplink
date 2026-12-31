@@ -27,10 +27,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 
-use tokio::{
-    sync::watch,
-    time::{MissedTickBehavior, interval},
-};
+use tokio::sync::watch;
+#[cfg(feature = "http3")]
+use tokio::time::{MissedTickBehavior, interval};
 
 pub use mesh_transport::silence::PeerSilence;
 pub(crate) use mesh_transport::silence::{Heard, STEP, Unanswered};
@@ -38,6 +37,7 @@ pub(crate) use mesh_transport::silence::{Heard, STEP, Unanswered};
 /// Everything sent that a peer has to acknowledge.  Acknowledgements
 /// themselves are not among it: a connection that only answers its peer
 /// expects nothing back.
+#[cfg(feature = "http3")]
 fn asked(sent: &quinn::FrameStats) -> u64 {
     [
         sent.stream,
@@ -66,6 +66,7 @@ fn asked(sent: &quinn::FrameStats) -> u64 {
 
 /// Publish in `last_look` whether the connection is silent, and return once its
 /// peer is gone.  Never returns without `limits`.
+#[cfg(feature = "http3")]
 pub(crate) async fn until_gone(
     connection: &quinn::Connection,
     limits: Option<PeerSilence>,

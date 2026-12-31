@@ -1,9 +1,12 @@
+#[cfg(feature = "http3")]
 use rustls::{ClientConfig, ServerConfig};
+#[cfg(feature = "http3")]
 use std::sync::Arc;
 pub use tunnel_identity::*;
 
 /// Build a private relay HTTP/3 server configuration with mandatory peer
 /// client authentication and ALPN `h3`.
+#[cfg(feature = "http3")]
 pub fn load_peer_server_config_from_pem(
     certificate_pem: &[u8],
     private_key_pem: &[u8],
@@ -20,6 +23,7 @@ pub fn load_peer_server_config_from_pem(
 
 /// Build a private relay HTTP/3 client configuration with mandatory client
 /// authentication, server trust, and ALPN `h3`.
+#[cfg(feature = "http3")]
 pub fn load_peer_client_config_from_pem(
     certificate_pem: &[u8],
     private_key_pem: &[u8],
@@ -36,6 +40,7 @@ pub fn load_peer_client_config_from_pem(
 
 /// Wrap a TLS server configuration for Quinn.  The supplied configuration is
 /// expected to use TLS 1.3 and `max_early_data_size == 0`.
+#[cfg(feature = "http3")]
 pub fn load_quinn_server_config(
     tls: Arc<ServerConfig>,
 ) -> Result<quinn::ServerConfig, TlsConfigError> {
@@ -46,6 +51,7 @@ pub fn load_quinn_server_config(
 
 /// Wrap a TLS client configuration for Quinn.  The supplied configuration
 /// has early data and resumption disabled by the PEM helpers above.
+#[cfg(feature = "http3")]
 pub fn load_quinn_client_config(
     tls: Arc<ClientConfig>,
 ) -> Result<quinn::ClientConfig, TlsConfigError> {

@@ -230,6 +230,7 @@ impl ClusterRelay {
 /// another socket holds the port now, and the error says which of the
 /// relay's sockets was refused: an embedded relay binds no other, and its
 /// host saw only `Address already in use`.  The address is not echoed.
+#[cfg(feature = "http3")]
 fn bind_peer_socket(address: std::net::SocketAddr) -> Result<std::net::UdpSocket, StartupError> {
     std::net::UdpSocket::bind(address).map_err(|error| {
         format!(
@@ -274,6 +275,7 @@ fn report_peer_transports(dials: &[PeerCarrier], accepts: &[PeerCarrier]) {
 /// The socket holds what arrives while the relay is busy, and the system
 /// drops the rest. Its usual 200 KiB is less than one burst of a fast link,
 /// and QUIC slows down for every loss.
+#[cfg(feature = "http3")]
 fn peer_endpoint(
     config: Option<quinn::ServerConfig>,
     address: std::net::SocketAddr,
@@ -749,7 +751,9 @@ async fn start_cluster_inner(
         .await?;
     }
     let accepted = cluster.accepted_peer_transports();
+    #[cfg(feature = "http3")]
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
+    #[cfg(feature = "http3")]
     let peer_server_endpoint = if accepted.contains(&PeerCarrier::Http3) {
         let mut peer_server_config = peer_identity.quinn_server_config(&peer_ca)?;
         peer_limits.apply_to_server_config(&mut peer_server_config)?;
@@ -761,36 +765,45 @@ async fn start_cluster_inner(
         .iter()
         .any(|carrier| *carrier != PeerCarrier::Http3)
     {
-        Some(PeerTcpListener::new(
+        Some(PeerTcpListener::try_new(
             bind_peer_tcp(cluster.peer_bind).await?,
             match &registry {
                 Some(redis) => peer_identity.tcp_server_config_with_peer_trust(&redis.trust)?,
                 None => peer_identity.tcp_server_config(&peer_ca)?,
             },
             accepted,
-        ))
+        )?)
     } else {
         None
     };
     report_peer_transports(&cluster.peer_transport, accepted);
-    let mut peer_client_endpoint = peer_endpoint(None, client_bind)?;
-    if registry.is_none() {
-        let mut peer_client_config = peer_identity.quinn_client_config(&peer_ca)?;
-        peer_limits.apply_to_client_config(&mut peer_client_config)?;
-        peer_client_endpoint.set_default_client_config(peer_client_config);
-    }
+    #[cfg(feature = "http3")]
+    let peer_client = {
+        let mut endpoint = peer_endpoint(None, client_bind)?;
+        if registry.is_none() {
+            let mut client_config = peer_identity.quinn_client_config(&peer_ca)?;
+            peer_limits.apply_to_client_config(&mut client_config)?;
+            endpoint.set_default_client_config(client_config);
+        }
+        PeerClient::new_with_pin_provider(endpoint, pins.clone(), peer_limits.clone())?
+    };
+    #[cfg(not(feature = "http3"))]
+    let peer_client = PeerClient::new_http2_with_pin_provider(
+        pins.clone(),
+        peer_limits.clone(),
+        Some(cluster.peer_bind.ip()),
+    )?;
     let peer_admission = Arc::new(peer_limits.default_bidirectional_admission_directory()?);
-    let peer_client =
-        PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
-            .with_admission_directory(peer_admission)
-            .with_local_identity(Arc::clone(&peer_identity))
-            .with_carriers(
-                &cluster.peer_transport,
-                match &registry {
-                    Some(redis) => peer_identity.tcp_client_config_with_peer_trust(&redis.trust)?,
-                    None => peer_identity.tcp_client_config(&peer_ca)?,
-                },
-            )?;
+    let peer_client = peer_client
+        .with_admission_directory(peer_admission)
+        .with_local_identity(Arc::clone(&peer_identity))
+        .with_carriers(
+            &cluster.peer_transport,
+            match &registry {
+                Some(redis) => peer_identity.tcp_client_config_with_peer_trust(&redis.trust)?,
+                None => peer_identity.tcp_client_config(&peer_ca)?,
+            },
+        )?;
     let rekey = PeerRekey::new(
         Arc::clone(&peer_identity),
         Arc::clone(&membership),
@@ -879,6 +892,7 @@ async fn start_cluster_inner(
         .set_invalidation_callback(Some(membership_pin_callback(&membership, pins.clone())))
         .await;
     let peer_listener = PeerListenerConfig {
+        #[cfg(feature = "http3")]
         endpoint: peer_server_endpoint,
         tcp: peer_tcp_listener,
         pins: pins.clone(),
@@ -1563,6 +1577,7 @@ mod tests {
     /// the operating system's reason.  It also pins that the bind takes no
     /// address reuse: a second bind of a held port must fail, on every
     /// platform, or two relays could share one peer port.
+    #[cfg(feature = "http3")]
     #[test]
     fn an_occupied_peer_port_is_refused_and_the_error_names_the_peer_listener() {
         let held = std::net::UdpSocket::bind(("127.0.0.1", 0)).expect("a free UDP port");

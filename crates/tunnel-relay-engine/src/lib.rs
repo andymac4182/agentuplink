@@ -58,7 +58,7 @@ mod wire;
 mod authority_readiness_tests;
 #[cfg(test)]
 mod node_fence_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "http3"))]
 mod peer_runtime_probe_tests;
 
 /// The relay's own admission, for a program that tests its limits against it.

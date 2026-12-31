@@ -16,6 +16,7 @@ const PING: &[u8] = b"ping";
 const PRIOR_BINARY: &[u8] = b"prior-binary";
 
 #[test]
+#[cfg(feature = "http3")]
 #[ignore = "manual QUIC layout report"]
 fn idle_quic_layout() {
     use crate::tests::{layout, output_layout};

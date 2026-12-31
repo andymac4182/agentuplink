@@ -256,7 +256,7 @@ middle round. Exits with BBR had one round.
   traffic. It is the same code over HTTP/3.
 
 ```sh
-cargo build --release --locked -p tunnel-transport --example mesh_bench
+cargo build --release --locked -p tunnel-transport --features http3 --example mesh_bench
 sudo python3 scripts/mesh-bench.py --link 20:1 --rate 400 --buffer-ms 50 --rounds 3 \
   --variant "HTTP/3:http3 udp-buffer=4194304" --variant "HTTP/2:http2" --variant "HTTP/1.1:http1" \
   --variant "HTTP/3 BBR:http3 udp-buffer=4194304 cc=bbr" --variant "HTTP/2 BBR:http2 cc=bbr" \

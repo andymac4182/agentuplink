@@ -29,11 +29,12 @@ tracing = "0.1.45"
 tunnel-catalog = { path = "../tunnel-catalog" }
 tunnel-cluster = { path = "../tunnel-cluster" }
 tunnel-protocol = { path = "../tunnel-protocol" }
-tunnel-transport = { path = "../tunnel-transport" }
+tunnel-transport = { path = "../tunnel-transport", default-features = false }
 uuid = { version = "1.30.0", features = ["v4", "serde"] }
 zeroize = "1.9.2"
 
 [features]
+http3 = ["tunnel-transport/http3"]
 rolling-update = ["tunnel-cluster/rolling-update"]
 # E1-33: compiles in `DepartureBarrier`, a hold inside the graceful-departure
 # publication that the harness gate uses to sample what is true at the marker

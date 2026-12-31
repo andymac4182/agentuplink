@@ -1439,7 +1439,7 @@ mod fleet_maintenance_tests;
 #[path = "actor_lifecycle_tests.rs"]
 mod lifecycle_tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3"))]
 #[path = "actor_own_key_surrender_tests.rs"]
 mod own_key_surrender_tests;
 

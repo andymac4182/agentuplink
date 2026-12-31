@@ -3108,5 +3108,6 @@ async fn m6c40_a_start_whose_fence_write_landed_but_failed_leaves_no_fence() {
     );
 }
 
+#[cfg(feature = "http3")]
 #[path = "actor_shutdown_order_tests.rs"]
 mod shutdown_order_tests;

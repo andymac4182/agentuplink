@@ -9,6 +9,8 @@
 //! asserted **against the transport pin set** that every peer dial reads, not
 //! against the other views of readiness that were once its only inputs.
 
+#![cfg(feature = "http3")]
+
 use std::{
     collections::BTreeMap,
     net::SocketAddr,

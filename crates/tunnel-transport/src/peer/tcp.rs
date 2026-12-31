@@ -86,10 +86,9 @@ const MESSAGE_BYTES: usize = 64 * 1024;
 const UNSENT_BYTES: u32 = 128 * 1024;
 
 /// How one relay reaches another.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum PeerCarrier {
     /// HTTP/3 over QUIC. The default.
-    #[default]
     Http3,
     /// HTTP/2 over TLS on TCP.
     Http2,
@@ -100,6 +99,19 @@ pub enum PeerCarrier {
     /// One unencrypted HTTP/1.1 WebSocket on TCP, with the relays' TLS
     /// inside it.
     Http1Plain,
+}
+
+impl Default for PeerCarrier {
+    fn default() -> Self {
+        #[cfg(feature = "http3")]
+        {
+            Self::Http3
+        }
+        #[cfg(not(feature = "http3"))]
+        {
+            Self::Http2
+        }
+    }
 }
 
 impl PeerCarrier {
@@ -171,7 +183,7 @@ impl TcpDialer {
         mut tls: rustls::ClientConfig,
     ) -> Result<Self, PeerTransportError> {
         let alpn = match carrier {
-            PeerCarrier::Http3 => return Err(PeerTransportError::InvalidLimits),
+            PeerCarrier::Http3 => return Err(PeerTransportError::Http3Unavailable),
             PeerCarrier::Http1 => H1_ALPN,
             PeerCarrier::Http2 | PeerCarrier::Http2Plain | PeerCarrier::Http1Plain => H2_ALPN,
         };
@@ -319,6 +331,28 @@ impl PeerTcpListener {
             outer: TlsAcceptor::from(Arc::new(outer)),
             inner: TlsAcceptor::from(Arc::new(inner)),
         }
+    }
+
+    /// Validate and create a TCP listener for the requested peer carriers.
+    ///
+    /// # Errors
+    /// Returns PeerTransportError::Http3Unavailable when HTTP/3 is requested
+    /// from a build without the http3 feature, or
+    /// PeerTransportError::InvalidLimits for an empty or duplicated list.
+    pub fn try_new(
+        listener: TcpListener,
+        tls: rustls::ServerConfig,
+        carriers: &[PeerCarrier],
+    ) -> Result<Self, PeerTransportError> {
+        let twice = |(place, carrier)| carriers[..place].contains(carrier);
+        if carriers.is_empty() || carriers.iter().enumerate().any(twice) {
+            return Err(PeerTransportError::InvalidLimits);
+        }
+        #[cfg(not(feature = "http3"))]
+        if carriers.contains(&PeerCarrier::Http3) {
+            return Err(PeerTransportError::Http3Unavailable);
+        }
+        Ok(Self::new(listener, tls, carriers))
     }
 
     /// The bound address.

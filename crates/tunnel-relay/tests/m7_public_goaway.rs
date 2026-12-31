@@ -14,6 +14,8 @@
 //! This closes only the public forwarding boundary.  It does not claim the
 //! full three-relay rotation/I08 row or an actual adapter operation.
 
+#![cfg(feature = "http3")]
+
 use std::{
     cmp::min,
     collections::{BTreeMap, BTreeSet},

@@ -158,7 +158,7 @@ workers and a 256-byte request and 1,024-byte reply.
 
 The probes used Cargo's **unoptimized dev profile**. At the binary
 revision below, build with `CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
-cargo +1.100.1 build --locked -p tunnel-transport --example mesh_bench`.
+cargo +1.100.1 build --locked -p tunnel-transport --features http3 --example mesh_bench`.
 Set `BINARY` to the absolute path of `debug/examples/mesh_bench` under
 that target directory. The measured binary had SHA-256
 `68fe785a6aedc2c1512050809d6700a606e601dfe0ae849e64bf5773c777b6ed`. Use fresh output
@@ -257,7 +257,7 @@ calibration even at the same revision.
 export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
 rev=40f8da48b008c4d8ee2e28caefbf1e852d1e9d66
 test "$(git rev-parse HEAD)" = "$rev" || exit 1
-cargo +1.100.1 build --locked -p tunnel-transport --example mesh_bench || exit 1
+cargo +1.100.1 build --locked -p tunnel-transport --features http3 --example mesh_bench || exit 1
 binary="$(cd "${CARGO_TARGET_DIR:-target}/debug/examples" && pwd)/mesh_bench"
 
 # In the scripts checkout, in the same shell
