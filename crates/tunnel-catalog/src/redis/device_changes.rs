@@ -328,6 +328,11 @@ mod tests {
             ("SCRIPT_ISSUE_ATTACHMENT_TICKET", Nothing),
             ("SCRIPT_CONSUME_ATTACHMENT_TICKET", Nothing),
             ("SCRIPT_PUBLISH_MEMBERSHIP_DIRECTORY", Nothing),
+            // Registration only affects the peer directory. Reads prune expired leases.
+            ("CLAIM_PEER_LEASE_SCRIPT", Nothing),
+            ("RENEW_PEER_LEASE_SCRIPT", Nothing),
+            ("RELEASE_PEER_LEASE_SCRIPT", Nothing),
+            ("READ_PEER_LEASES_SCRIPT", Nothing),
             ("SCRIPT_DELETE_GROUP_PAGE", Nothing),
             ("SCRIPT_ADD_GROUP_PAGE", Nothing),
             // Reads, with a command that it is given.

@@ -2709,7 +2709,7 @@ mod tests {
     async fn open_socket_sets_tcp_nodelay() {
         use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
-        const PROTOCOL: &str = "agent-tunnel.test.v1";
+        const PROTOCOL: &str = crate::CONTROL_SUBPROTOCOL;
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind nodelay test listener");
@@ -2866,7 +2866,7 @@ mod tests {
             &url,
             tls,
             None,
-            "agent-tunnel.test.v1",
+            crate::CONTROL_SUBPROTOCOL,
             64 * 1024,
             &CancellationToken::new(),
         )

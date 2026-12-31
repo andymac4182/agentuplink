@@ -1136,7 +1136,7 @@ mod tests {
         use tungstenite::handshake::server::{ErrorResponse, Request, Response};
         #[allow(clippy::result_large_err)]
         fn select(_: &Request, mut response: Response) -> Result<Response, ErrorResponse> {
-            let name = http::HeaderValue::from_static("agent-tunnel.test.v1");
+            let name = http::HeaderValue::from_static(crate::CONTROL_SUBPROTOCOL);
             response
                 .headers_mut()
                 .insert("sec-websocket-protocol", name);
@@ -1369,7 +1369,7 @@ mod tests {
                 &url::Url::parse(&url).expect("url"),
                 transport,
                 None,
-                "agent-tunnel.test.v1",
+                crate::CONTROL_SUBPROTOCOL,
                 64 * 1024,
                 &tokio_util::sync::CancellationToken::new(),
             )
