@@ -196,6 +196,9 @@ rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"
 
 # A pending read must not defer cancellation until new bytes arrive.
 [patch.crates-io]
+# Apply the upstream RUSTSEC-2026-0733 fix for the optional ACP interop client.
+# Remove this pin when agent-client-protocol-http can resolve a fixed release.
+eventsource-stream = { git = "https://github.com/BrianHung/eventsource-stream.git", rev = "665393df292ced43b7932b67d54c79a68bebe301" }
 # h3 0.0.9 with our patch exposes validated remote GOAWAY to the bounded peer driver.
 h3 = { path = "vendor/h3" }
 h3-quinn = { path = "vendor/h3-quinn" }
