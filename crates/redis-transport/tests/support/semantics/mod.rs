@@ -5,6 +5,7 @@ use tokio::time::Instant;
 
 mod capabilities;
 mod collections;
+mod hash_expiry;
 mod keyspace;
 mod ranked;
 mod streams;
@@ -38,6 +39,7 @@ async fn run(mut client: Client<'_>, lane: &str) {
     streams::check(probe).await;
     ranked::check(probe).await;
     collections::check(probe).await;
+    hash_expiry::check(probe).await;
     // BIT ranges, expiry conditions and SORT_RO require Redis 7.
     if probe.capabilities.version >= Version(7, 0, 0) {
         strings::check(probe).await;
@@ -58,6 +60,31 @@ fn bulk<'a>(value: Value<'a>, command: &str) -> &'a [u8] {
     match value {
         Value::Bulk(bytes) => bytes,
         _ => panic!("{command} array item should be a RESP2 bulk string"),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ServerTime {
+    seconds: i64,
+    milliseconds: i64,
+}
+
+async fn server_time(p: &mut Probe<'_>) -> ServerTime {
+    let reply = p.run(&["TIME"]).await;
+    let parts = array(reply.value(), "TIME");
+    assert_eq!(parts.len(), 2, "TIME result fields");
+    let seconds = std::str::from_utf8(bulk(parts[0], "TIME seconds"))
+        .expect("TIME seconds should be UTF-8")
+        .parse::<i64>()
+        .expect("TIME seconds should be decimal");
+    let microseconds = std::str::from_utf8(bulk(parts[1], "TIME microseconds"))
+        .expect("TIME microseconds should be UTF-8")
+        .parse::<i64>()
+        .expect("TIME microseconds should be decimal");
+    assert!((0..1_000_000).contains(&microseconds));
+    ServerTime {
+        seconds,
+        milliseconds: seconds * 1_000 + microseconds / 1_000,
     }
 }
 

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use redis_transport::Value;
 
-use super::{Probe, array, bulk};
+use super::{Probe, ServerTime, array, bulk, server_time};
 
 const PREFIX: &str = "semantics:keyspace:";
 const SCAN_A: &str = "semantics:keyspace:scan:string:a";
@@ -44,12 +44,6 @@ impl ExpiryKind {
     }
 }
 
-#[derive(Clone, Copy)]
-struct ServerTime {
-    seconds: i64,
-    milliseconds: i64,
-}
-
 fn text(value: Value<'_>, command: &str) -> String {
     std::str::from_utf8(bulk(value, command))
         .unwrap_or_else(|_| panic!("{command} value should be UTF-8"))
@@ -60,23 +54,6 @@ fn integer(value: Value<'_>, command: &str) -> i64 {
     match value {
         Value::Integer(number) => number,
         _ => panic!("{command} should return a RESP2 integer"),
-    }
-}
-
-async fn server_time(p: &mut Probe<'_>) -> ServerTime {
-    let reply = p.run(&["TIME"]).await;
-    let parts = array(reply.value(), "TIME");
-    assert_eq!(parts.len(), 2, "TIME result fields");
-    let seconds = text(parts[0], "TIME seconds")
-        .parse::<i64>()
-        .expect("TIME seconds should be decimal");
-    let microseconds = text(parts[1], "TIME microseconds")
-        .parse::<i64>()
-        .expect("TIME microseconds should be decimal");
-    assert!((0..1_000_000).contains(&microseconds));
-    ServerTime {
-        seconds,
-        milliseconds: seconds * 1_000 + microseconds / 1_000,
     }
 }
 
