@@ -2587,7 +2587,11 @@ The release build on that revision produced the exit binary, then
 stopped below 1 GiB free before the relay binary linked. The guarded release retry completed in 15 minutes and 5 seconds.
 Strict workspace Clippy and the full locked workspace suite passed on
 `dfcb42dcb`. The suite ran with debug symbols disabled and reported
-7,259 passes and 478 ignored. The live M7 acceptance run remains open.
+7,259 passes and 478 ignored. Split local M7 validation passed 91 of
+92 gates, including the signed older-backup recovery drill using the
+pinned executables from `976828979`. The stalled-consumer cleanup
+case twice failed its scoped queue or replay observation after detecting
+the physical write timeout. The remaining downstream gates passed.
 
 ### Matched Mac release at dfcb42dcb
 
