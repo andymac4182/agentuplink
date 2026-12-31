@@ -40,9 +40,7 @@ pub(super) fn insert_bounded_sorted_by<T>(
 /// Order cursor keys by stream ID, preferring a pending unary echo only if an
 /// ID is unexpectedly present in both retained tables.
 pub(super) fn cursor_selection_order(left: &(u64, bool), right: &(u64, bool)) -> Ordering {
-    left.0
-        .cmp(&right.0)
-        .then_with(|| right.1.cmp(&left.1))
+    left.0.cmp(&right.0).then_with(|| right.1.cmp(&left.1))
 }
 
 /// Project an in-flight unary echo's connector direction. Its DATA records
@@ -98,7 +96,10 @@ mod tests {
             insert_bounded_sorted_by(&mut rows, row, 2, |left, right| left.0.cmp(&right.0));
         }
         assert_eq!(rows, vec![(0, 'c'), (1, 'a')]);
-        assert_eq!(cursor_selection_order(&(11, true), &(11, false)), Ordering::Less);
+        assert_eq!(
+            cursor_selection_order(&(11, true), &(11, false)),
+            Ordering::Less
+        );
 
         let mut none = Vec::new();
         insert_bounded_sorted_by(&mut none, 1, 0, usize::cmp);

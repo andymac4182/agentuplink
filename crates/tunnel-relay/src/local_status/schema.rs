@@ -162,10 +162,7 @@ pub(super) fn project(
     }
 }
 
-fn project_session(
-    session: &RelayStatusSessionSnapshot,
-    monotonic_now_ms: u64,
-) -> SessionStatus {
+fn project_session(session: &RelayStatusSessionSnapshot, monotonic_now_ms: u64) -> SessionStatus {
     let owner_write_unknown = session
         .owner_write_unknown
         .and_then(known_owner_write_cause);

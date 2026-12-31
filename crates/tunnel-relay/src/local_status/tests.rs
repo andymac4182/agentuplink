@@ -1,10 +1,10 @@
-use super::*;
-use chrono::Utc;
 #[cfg(unix)]
 use super::schema::{StatusErrorCode, WireResponse};
+use super::*;
+use chrono::Utc;
 use std::time::Duration;
 use tunnel_relay::{
-    MembershipSnapshot, MembershipReadiness, RelayStatusSessionSnapshot,
+    MembershipReadiness, MembershipSnapshot, RelayStatusSessionSnapshot,
     RelayStatusStreamCursorSnapshot, membership_runtime::RedactedMembershipSnapshot,
 };
 
@@ -103,7 +103,10 @@ fn uncertain_owner_write_reports_unknown_expiry() {
     let session = &projected.sessions[0];
     assert_eq!(session.owner_lease_status, OwnerLeaseStatus::Unknown);
     assert_eq!(session.owner_lease_remaining_ms, None);
-    assert_eq!(session.owner_write_unknown.as_deref(), Some("reply_timeout"));
+    assert_eq!(
+        session.owner_write_unknown.as_deref(),
+        Some("reply_timeout")
+    );
 }
 
 #[test]
@@ -249,22 +252,28 @@ fn maximum_legal_rows_encode_as_a_deterministic_bounded_success() {
             .memberships_total,
         32
     );
-    assert!(status.sessions_truncated
-        || status
+    assert!(
+        status.sessions_truncated
+            || status
+                .sessions
+                .iter()
+                .any(|session| session.stream_cursors_truncated)
+            || status
+                .membership
+                .as_ref()
+                .is_some_and(|membership| membership.memberships_truncated)
+    );
+    assert!(
+        status
             .sessions
             .iter()
-            .any(|session| session.stream_cursors_truncated)
-        || status
-            .membership
-            .as_ref()
-            .is_some_and(|membership| membership.memberships_truncated));
-    assert!(status
-        .sessions
-        .iter()
-        .all(|session| session.stream_cursors_total == MAX_CURSORS));
-    assert!(!first
-        .windows(b"SYNTHETIC_PUBLISHER_SECRET".len())
-        .any(|window| window == b"SYNTHETIC_PUBLISHER_SECRET"));
+            .all(|session| session.stream_cursors_total == MAX_CURSORS)
+    );
+    assert!(
+        !first
+            .windows(b"SYNTHETIC_PUBLISHER_SECRET".len())
+            .any(|window| window == b"SYNTHETIC_PUBLISHER_SECRET")
+    );
 }
 
 #[cfg(unix)]
@@ -336,7 +345,10 @@ mod unix_tests {
     fn peer_uid_check_refuses_another_user() {
         let uid = super::super::unix::test_effective_uid();
         assert!(super::super::unix::peer_is_authorized(uid, uid));
-        assert!(!super::super::unix::peer_is_authorized(uid.wrapping_add(1), uid));
+        assert!(!super::super::unix::peer_is_authorized(
+            uid.wrapping_add(1),
+            uid
+        ));
     }
 
     #[tokio::test]
@@ -359,13 +371,10 @@ mod unix_tests {
         let listener = UnixListener::bind(&path).expect("bind fake status socket");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod socket");
         let expected_uid = super::super::unix::test_effective_uid().wrapping_add(1);
-        let error = super::super::unix::query_for_uid(
-            &path,
-            expected_uid,
-            Duration::from_millis(100),
-        )
-            .await
-            .expect_err("server uid must be checked");
+        let error =
+            super::super::unix::query_for_uid(&path, expected_uid, Duration::from_millis(100))
+                .await
+                .expect_err("server uid must be checked");
         assert!(matches!(error, StatusClientError::Unauthorized));
         drop(listener);
     }
@@ -452,7 +461,10 @@ mod unix_tests {
         )
         .expect_err("injected metadata failure must be returned");
         assert_eq!(error.kind(), io::ErrorKind::Other);
-        assert!(!path.exists(), "the verified stale socket should be removed");
+        assert!(
+            !path.exists(),
+            "the verified stale socket should be removed"
+        );
         drop(listener);
     }
 

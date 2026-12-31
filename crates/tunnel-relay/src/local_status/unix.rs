@@ -48,14 +48,18 @@ impl StatusIpc {
             Ok(file) => file,
             Err(_) => {
                 drop(listener);
-                return Err(io::Error::other("relay status socket identity is unavailable"));
+                return Err(io::Error::other(
+                    "relay status socket identity is unavailable",
+                ));
             }
         };
         let socket_metadata = match socket_file.metadata() {
             Ok(metadata) => metadata,
             Err(_) => {
                 drop(listener);
-                return Err(io::Error::other("relay status socket identity is unavailable"));
+                return Err(io::Error::other(
+                    "relay status socket identity is unavailable",
+                ));
             }
         };
         if !socket_metadata.file_type().is_socket() || socket_metadata.uid() != uid {
@@ -73,7 +77,9 @@ impl StatusIpc {
         {
             cleanup_socket_if_matches(path, identity);
             drop(listener);
-            return Err(io::Error::other("relay status socket mode could not be set"));
+            return Err(io::Error::other(
+                "relay status socket mode could not be set",
+            ));
         }
         let metadata = match verify_bound_socket_path(path, identity, uid) {
             Ok(metadata) => metadata,
@@ -86,7 +92,9 @@ impl StatusIpc {
         if metadata.permissions().mode() & 0o077 != 0 {
             cleanup_socket_if_matches(path, identity);
             drop(listener);
-            return Err(io::Error::other("relay status socket permissions are unsafe"));
+            return Err(io::Error::other(
+                "relay status socket permissions are unsafe",
+            ));
         }
         Ok(Self {
             listener,
@@ -138,8 +146,7 @@ async fn answer(
         return write_response(&mut stream, Err(StatusErrorCode::InvalidRequest)).await;
     }
     let now = Instant::now();
-    if last_snapshot
-        .is_some_and(|last| now.saturating_duration_since(last) < MIN_SNAPSHOT_INTERVAL)
+    if last_snapshot.is_some_and(|last| now.saturating_duration_since(last) < MIN_SNAPSHOT_INTERVAL)
     {
         return write_response(&mut stream, Err(StatusErrorCode::RateLimited)).await;
     }
@@ -171,13 +178,11 @@ pub(super) fn encode_response(
     if is_within_response_limit(bytes.len()) {
         return Ok(bytes);
     }
-    let mut status = match std::mem::replace(
-        &mut response.result,
-        Err(StatusErrorCode::ResponseTooLarge),
-    ) {
-        Ok(status) => status,
-        Err(_) => return Ok(bytes),
-    };
+    let mut status =
+        match std::mem::replace(&mut response.result, Err(StatusErrorCode::ResponseTooLarge)) {
+            Ok(status) => status,
+            Err(_) => return Ok(bytes),
+        };
     loop {
         if !trim_one_row(&mut status) {
             break;
@@ -188,13 +193,11 @@ pub(super) fn encode_response(
         if is_within_response_limit(bytes.len()) {
             return Ok(bytes);
         }
-        status = match std::mem::replace(
-            &mut response.result,
-            Err(StatusErrorCode::ResponseTooLarge),
-        ) {
-            Ok(status) => status,
-            Err(_) => break,
-        };
+        status =
+            match std::mem::replace(&mut response.result, Err(StatusErrorCode::ResponseTooLarge)) {
+                Ok(status) => status,
+                Err(_) => break,
+            };
     }
     response.result = Err(StatusErrorCode::ResponseTooLarge);
     serde_json::to_vec(&response)
@@ -222,15 +225,15 @@ pub(super) async fn query_for_uid(
     check_path_length(path).map_err(|_| StatusClientError::InvalidPath)?;
     check_socket_file(path, effective_uid())?;
     tokio::time::timeout(timeout, async {
-        let mut stream = UnixStream::connect(path).await.map_err(|error| {
-            match error.kind() {
+        let mut stream = UnixStream::connect(path)
+            .await
+            .map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
                     StatusClientError::Absent
                 }
                 io::ErrorKind::PermissionDenied => StatusClientError::Unauthorized,
                 _ => StatusClientError::Io,
-            }
-        })?;
+            })?;
         let peer = stream.peer_cred().map_err(|_| StatusClientError::Io)?;
         if !peer_is_authorized(peer.uid(), expected_server_uid) {
             return Err(StatusClientError::Unauthorized);
@@ -354,7 +357,9 @@ pub(super) fn verify_bound_socket_path_with(
         || socket_identity(&metadata) != identity
     {
         cleanup_socket_if_matches(path, identity);
-        return Err(io::Error::other("relay status socket path changed after bind"));
+        return Err(io::Error::other(
+            "relay status socket path changed after bind",
+        ));
     }
     Ok(metadata)
 }

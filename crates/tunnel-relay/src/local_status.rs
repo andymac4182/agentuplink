@@ -4,13 +4,13 @@
 //! snapshots. It never serializes either internal snapshot directly.
 
 mod schema;
+#[cfg(test)]
+#[path = "local_status/tests.rs"]
+mod tests;
 #[cfg(unix)]
 mod unix;
 #[cfg(not(unix))]
 mod unsupported;
-#[cfg(test)]
-#[path = "local_status/tests.rs"]
-mod tests;
 
 use std::{io, path::Path, time::Duration};
 
@@ -23,8 +23,8 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_SOCKET_PATH_BYTES: usize = 100;
 
 pub use schema::{
-    MembershipRecordStatus, MembershipStatus, OwnerLeaseStatus, RelayLocalStatus,
-    SessionStatus, StatusClientError, StreamCursorStatus,
+    MembershipRecordStatus, MembershipStatus, OwnerLeaseStatus, RelayLocalStatus, SessionStatus,
+    StatusClientError, StreamCursorStatus,
 };
 
 /// The serving relay's existing typed snapshots. The status request has no
