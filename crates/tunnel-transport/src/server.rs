@@ -1,7 +1,7 @@
 //! Bounded TLS acceptor and Axum connection supervisor.
 
 use std::{sync::Arc, time::Duration};
-use tunnel_rush::{Expected, HANDSHAKES};
+use tunnel_rush::{Expected, HANDSHAKES, run_tcp_handshake};
 
 use axum::{Extension, Router};
 use hyper_util::{
@@ -1318,11 +1318,11 @@ async fn accept_tls<IO>(
     listener: &'static str,
 ) -> Option<TlsStream<IO>>
 where
-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let handshake = timeout(
         timeouts.handshake_timeout,
-        HANDSHAKES.run(acceptor.accept(stream)),
+        run_tcp_handshake(acceptor.accept(stream)),
     );
     match tokio::select! {
         _ = cancel.cancelled() => return None,

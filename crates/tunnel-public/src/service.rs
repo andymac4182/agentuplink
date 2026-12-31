@@ -33,7 +33,7 @@ use tower::ServiceExt;
 use tunnel_catalog::{AddressAccess, RedisCatalog};
 use tunnel_connector::{TICKET_HEADER, Ticket};
 use tunnel_identity::OnKeyProven;
-use tunnel_rush::HANDSHAKES;
+use tunnel_rush::{HANDSHAKES, run_tcp_handshake};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -484,7 +484,7 @@ async fn to_connect(
     if !may_start().await {
         return;
     }
-    let handshake = HANDSHAKES.run(TlsAcceptor::from(tls).accept(socket));
+    let handshake = run_tcp_handshake(TlsAcceptor::from(tls).accept(socket));
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
         return;
     };
@@ -530,7 +530,7 @@ async fn connection(
     if !may_start().await {
         return;
     }
-    let handshake = HANDSHAKES.run(TlsAcceptor::from(tls).accept(socket));
+    let handshake = run_tcp_handshake(TlsAcceptor::from(tls).accept(socket));
     let Ok(Ok(stream)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await else {
         return;
     };

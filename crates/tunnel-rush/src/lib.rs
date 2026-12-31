@@ -24,6 +24,9 @@ use mesh_cache::expiry::ExpiryHint;
 use tokio::{sync::watch, time::Instant};
 
 mod reservation;
+mod transient;
+
+pub use transient::run_tcp_handshake;
 
 /// So many start at any moment without a wait.
 const AT_ONCE: u64 = 64;

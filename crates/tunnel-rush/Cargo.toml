@@ -9,7 +9,7 @@ publish.workspace = true
 
 [dependencies]
 mesh-cache = { package = "meshmallow-cache", path = "../mesh-cache", default-features = false }
-tokio = { version = "1.55.1", features = ["sync", "time"] }
+tokio = { version = "1.55.1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1.55.1", features = ["macros", "rt", "test-util"] }
