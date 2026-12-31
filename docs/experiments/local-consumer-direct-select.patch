@@ -1,0 +1,36 @@
+diff --git a/crates/tunnel-relay-engine/src/http/consumer.rs b/crates/tunnel-relay-engine/src/http/consumer.rs
+index 2d7633011..4bc98f9e9 100644
+--- a/crates/tunnel-relay-engine/src/http/consumer.rs
++++ b/crates/tunnel-relay-engine/src/http/consumer.rs
+@@ -822,26 +822,17 @@ pub(super) async fn handle_consumer_stream(
+                     // the owner closing it.
+                     // The public WebSocket has no peer receive direction to
+                     // service while the write is outstanding.
+-                    let write = handle.write_echo_record(&registration, record);
+-                    tokio::pin!(write);
+-                    let result = match write_until_closed_or_expired(
+-                        write.as_mut(),
+-                        &registration.closed,
+-                        &mut expires,
+-                        std::future::pending::<std::convert::Infallible>(),
+-                    )
+-                    .await
+-                    {
+-                        BoundedStreamWrite::Completed(result) => result,
+-                        BoundedStreamWrite::StreamClosed => {
++                    let result = tokio::select! {
++                        biased;
++                        _ = registration.closed.cancelled() => {
+                             closure_cause = TaskClosureCause::StreamClosed;
+                             break 'connection;
+                         }
+-                        BoundedStreamWrite::Expired => {
++                        _ = &mut expires => {
+                             closure_cause = TaskClosureCause::Expired;
+                             break 'connection;
+                         }
+-                        BoundedStreamWrite::PeerEvent(event) => match event {},
++                        result = handle.write_echo_record(&registration, record) => result,
+                     };
+                     let response = match result {
+                         Ok(response) => response,

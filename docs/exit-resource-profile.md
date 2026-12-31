@@ -1385,6 +1385,27 @@ gain is 1.20× on that allocation and only 1.01–1.02× on whole open
 heap. The two series used different runs of `joint`. Do not multiply
 their ratios.
 
+#### Rechecking local write task storage
+
+The current callback at `1449afb7b` retains the separate local and
+forwarded upgrade branches. Its local handler still calls the generic
+write wait with a permanently pending peer event. Apply the
+[direct local write selection patch](experiments/local-consumer-direct-select.patch)
+to this revision to isolate the local write change. The biased
+selection polls stream closure, the existing expiry timer and finally
+the actor write in that order. Forwarded writes keep the peer event.
+Read and write admission, permit lifetimes and terminal diagnostics
+follow the same paths as the control.
+
+The earlier 512-byte-per-connection difference included multiple
+changes to the callback. Measure the task allocation separately for
+this patch before attributing any of that difference to the select.
+Run the closure and expiry regressions on the candidate, then use
+the same binaries per arm across the allocation trace and both
+authenticated paired workloads. The patch passes workspace formatting
+and applies to the pinned source. Compilation and runtime validation
+remain pending.
+
 #### Verification of local consumer tasks
 
 The first two new tests waited for a DATA frame when the fixture
