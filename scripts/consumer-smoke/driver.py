@@ -86,7 +86,8 @@ def write_external_workspace(source_dir: Path, destination: Path, checkout: Path
         (target / "Cargo.toml").write_text(
             render_template(manifest, checkout, mode), encoding="utf-8"
         )
-        shutil.copyfile(source / "src" / "main.rs", target / "src" / "main.rs")
+        for rust_source in (source / "src").glob("*.rs"):
+            shutil.copyfile(rust_source, target / "src" / rust_source.name)
 
     workspace = [
         "[workspace]",

@@ -1,0 +1,32 @@
+# External consumer test
+
+Use Python 3.11 or newer, Rust 1.100.1 and Redis 7 or newer with TLS
+(`redis-server` and `redis-cli`). Run from the checkout root on Linux or macOS.
+
+```sh
+python3 -I -B scripts/consumer-smoke/driver.py --checkout "$PWD" --mode checkout
+```
+
+The driver creates a disposable workspace outside this repository. The relay
+and exit CLI use the public crates from the same checkout. The test uses
+synthetic credentials on loopback. It starts three TLS Redis primaries and
+selects the owner of one hash-tagged catalog partition. The three embedded
+relays advertise private TCP listeners and discover one another using Redis
+membership. No membership server, shared signing key or pre-issued peer
+identity is involved.
+
+The test waits for six reachable routes. A single supervised exit connects
+through a TCP pass-through with viewer mTLS and independent device key
+proof. The fixture provisions the device in the catalog. A synthetic OAuth
+device flow supplies the HTTP caller token. The test sends GET and binary
+POST through a non-owner, checks refusals and credential isolation, then
+switches new connections to a third relay while the first drains. It requires
+the in-flight POST to finish once, the original CLI to reconnect, the new
+owner to serve traffic, and revocation to take effect.
+
+Checkout mode carries the workspace's vendored h3, h3-quinn, quinn-proto
+and tungstenite overrides in the disposable manifest. It never modifies
+upstream sources. To test the exact registry versions without paths or
+patches, use `--mode published`. The driver exits with status 77 while a
+required package is marked unpublishable. Once available, it generates a
+lockfile, checks the registry resolution and builds with `--locked`.

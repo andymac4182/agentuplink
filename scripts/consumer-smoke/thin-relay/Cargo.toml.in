@@ -21,7 +21,7 @@ tokio = { version = "1.55.1", features = ["full"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 tokio-util = { version = "0.7.20", features = ["rt"] }
 tunnel-catalog = { @TUNNEL_CATALOG_DEP@ }
-tunnel-exit-node = { @TUNNEL_EXIT_NODE_DEP@, default-features = false }
-tunnel-relay = { @TUNNEL_RELAY_DEP@, default-features = false }
+tunnel-exit-node = { @TUNNEL_EXIT_NODE_DEP@, default-features = false, features = ["rolling-update"] }
+tunnel-relay = { @TUNNEL_RELAY_DEP@, default-features = false, features = ["rolling-update"] }
 tunnel-transport = { @TUNNEL_TRANSPORT_DEP@ }
 uuid = { version = "1.30.0", features = ["v4"] }
