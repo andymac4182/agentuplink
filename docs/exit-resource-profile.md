@@ -2510,6 +2510,21 @@ All three arms measured 240 KiB of touched stack. This comparison
 uses stock `146843b7a` as its control. The clean-baseline gate
 requires a separate matched comparison.
 
+The relay accounts for the open-heap change. The medians below
+come from the same runs and report each process separately. With
+1.5 KiB the relay saves 76.6 KiB before consumer streams open and
+160.0 or 233.2 KiB while they are open. Exit heap changes stay
+within 3.1 KiB at every phase in this comparison.
+
+| Workload | Read floor | Relay ready KiB | Relay open KiB | Relay drained KiB |
+| --- | --- | ---: | ---: | ---: |
+| 32 × 16 KiB | Stock | 1,262.5 | 1,832.2 | 1,498.7 |
+| 32 × 16 KiB | 1.5 KiB | 1,185.9 | 1,672.2 | 1,421.5 |
+| 32 × 16 KiB | 3 KiB | 1,205.4 | 1,741.2 | 1,439.5 |
+| 64 × 1 KiB | Stock | 1,262.5 | 2,326.6 | 1,508.4 |
+| 64 × 1 KiB | 1.5 KiB | 1,185.9 | 2,093.4 | 1,435.3 |
+| 64 × 1 KiB | 3 KiB | 1,205.3 | 2,270.8 | 1,452.7 |
+
 #### Workspace checks for the 1.5 KiB floor
 
 The published 1.5 KiB patch applies to the checksum-pinned rustls
@@ -2522,8 +2537,13 @@ and its lockfile source entry. M1 authenticated echo and Redis AOF
 restart passed. Accelerated M2 passed all three rotations and all
 seven fault cases. Default M2 passed three 300-second rotations
 with 97,515 records emitted and received and zero replayed
-frames. M7, the matched clean-baseline comparison, and the
-production integration decision remain open.
+frames. M7 passed the first 11 gates through online authority
+publication. During the next Redis restart gate, Docker's container
+launch and read-only engine requests stopped responding. The run
+was stopped, and Docker Desktop was recovered with a forced stop
+and restart after its graceful restart timed out. The pinned Redis
+image ran successfully after recovery. The M7 rerun and the matched
+clean-baseline comparison remain open.
 
 ### Shared exit writer and replay storage
 
