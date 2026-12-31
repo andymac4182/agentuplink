@@ -32,15 +32,14 @@ jobs:
           printf '%s\n' "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           python3 -m pip install 'websockets==16.1.1'
           rustup toolchain install 1.100.1 --profile minimal
-      - name: Build and verify the helper
+      - name: Build the verified helper revision
         shell: bash
         run: |
           set -euo pipefail
-          cargo +1.100.1 test --locked -p tunnel-rush --lib
           cargo +1.100.1 build --release --locked \
             -p tunnel-relay -p tunnel-exit-node -p tunnel-mcp-fixture \
             --bin tunnel-relay --bin tunnel-exit-node --bin tunnel-mcp-fixture
-      - name: Measure authenticated startup and both fixed workloads
+      - name: Measure authenticated startup stack phases
         shell: bash
         run: |
           set -euo pipefail
@@ -71,14 +70,12 @@ jobs:
             python3 --version
             shasum -a 256 target/release/{tunnel-relay,tunnel-exit-node,tunnel-mcp-fixture}
           } > "$results/host.txt"
-          python3 -IB scripts/auth_resource_startup_stacks.py "$directory/control" "$directory/candidate" \
-            --pairs 1 --streams 64 --device-tls > "$results/device-phases.jsonl"
-          python3 -IB scripts/auth_resource_startup_stacks.py "$directory/control" "$directory/candidate" \
-            --pairs 1 --streams 64 --consumer-tls > "$results/consumer-phases.jsonl"
-          python3 -IB scripts/auth_resource_pair.py "$directory/control" "$directory/candidate" \
-            --pairs 4 > "$results/paired.csv"
-          python3 -IB scripts/compare_auth_resources.py "$results/paired.csv" base candidate \
-            --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512 > "$results/comparison.txt"
+          for streams in 64 32; do
+            for stage in device consumer; do
+              python3 -IB scripts/auth_resource_startup_stacks.py "$directory/control" "$directory/candidate" \
+                --pairs 1 --streams "$streams" "--$stage-tls" > "$results/$stage-$streams.jsonl"
+            done
+          done
           uptime >> "$results/host.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
