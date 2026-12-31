@@ -546,7 +546,16 @@ pub async fn start_embedded_with_inputs(
     catalog: Arc<RedisCatalog>,
     http_forward: HttpForwardExports,
 ) -> Result<(ClusterRelay, Arc<DeviceCredentials>), StartupError> {
-    config.validate()?;
+    config.validate_embedded_inputs()?;
+    if catalog.namespace() != config.redis_namespace
+        || catalog.deployment_incarnation() != Some(config.deployment_incarnation.as_str())
+        || config
+            .redis_cluster
+            .as_ref()
+            .is_some_and(|policy| catalog.partition() != Some(policy.partition.as_str()))
+    {
+        return Err("the injected catalog does not match the embedded deployment".into());
+    }
     if config.embedded.is_none() {
         return Err("an embedded start requires the [embedded] table".into());
     }

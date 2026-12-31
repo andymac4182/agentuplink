@@ -224,7 +224,7 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let files = tempfile::tempdir()?;
     let device_ca_file = write_credential(&files, "device-ca.pem", &device_ca.certificate.pem());
     let node_ports = free_peer_ports(3).await?;
-    let relay_a_config = parse_relay_config(
+    let relay_a_config = relay_config(
         "relay-a",
         node_ports[0],
         &node_ports,
@@ -232,9 +232,8 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         &namespace,
         &incarnation,
         &device_ca_file,
-        files.path(),
     )?;
-    let relay_b_config = parse_relay_config(
+    let relay_b_config = relay_config(
         "relay-b",
         node_ports[1],
         &node_ports,
@@ -242,9 +241,8 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         &namespace,
         &incarnation,
         &device_ca_file,
-        files.path(),
     )?;
-    let relay_c_config = parse_relay_config(
+    let relay_c_config = relay_config(
         "relay-c",
         node_ports[2],
         &node_ports,
@@ -252,7 +250,6 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         &namespace,
         &incarnation,
         &device_ca_file,
-        files.path(),
     )?;
 
     let (relay_a, ingress_a) = start_relay(
@@ -678,7 +675,7 @@ async fn connect_catalog(
     ))
 }
 
-fn parse_relay_config(
+fn relay_config(
     node_id: &str,
     peer_port: u16,
     all_peer_ports: &[u16],
@@ -686,59 +683,21 @@ fn parse_relay_config(
     namespace: &str,
     incarnation: &str,
     device_ca_path: &str,
-    files: &Path,
 ) -> Result<ServeConfig, Box<dyn Error + Send + Sync>> {
-    let allowed_ports = all_peer_ports
-        .iter()
-        .map(u16::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let verifier_socket = files.join(format!("{node_id}-unused-verifier.sock"));
-    let config = format!(
-        r#"
-redis_url = "{redis_url}"
-redis_namespace = "{namespace}"
-device_tls_client_ca = "{device_ca_path}"
-node_id = "{node_id}"
-deployment_incarnation = "{incarnation}"
-
-[embedded]
-relay_hostnames = ["localhost"]
-path_prefix = "/tunnel"
-
-[caller_verification]
-socket = "{}"
-verifier_uid = 1
-audience = "consumer-smoke-config"
-mode = "bearer"
-oidc_routes = []
-
-[[caller_verification.policy]]
-routes = ["http_forward"]
-kind = "service"
-mechanism = "synthetic"
-issuers = ["https://config-issuer.consumer-smoke.example.test"]
-scopes = ["http:invoke"]
-
-[cluster]
-deployment_id = "consumer-smoke-deployment"
-peer_bind = "127.0.0.1:{peer_port}"
-peer_transport = "http2"
-leave_seconds = 5
-membership_record_lifetime_seconds = 30
-membership_refresh_seconds = 10
-membership_reconcile_seconds = 3
-
-[cluster.endpoint_policy]
-allowed_ports = [{allowed_ports}]
-require_private_ip = true
-
-[cluster.redis_membership]
-advertise = "127.0.0.1:{peer_port}"
-"#,
-        verifier_socket.display(),
-    );
-    Ok(ServeConfig::parse(&config)?)
+    let address = SocketAddr::from(([127, 0, 0, 1], peer_port));
+    Ok(
+        tunnel_relay::EmbeddedRedisClusterBuilder::new(redis_url, namespace, incarnation, node_id)
+            .with_deployment_id("consumer-smoke-deployment")
+            .with_peer_bind(address)
+            .with_peer_advertise(address)
+            .with_allowed_peer_ports(all_peer_ports.to_vec())
+            .with_membership_timing(30, 10, 3)
+            .with_leave_seconds(5)
+            .with_relay_hostnames(vec!["localhost".into()])
+            .with_device_ca_path(device_ca_path)
+            .with_path_prefix("/tunnel")
+            .build()?,
+    )
 }
 
 async fn start_relay(

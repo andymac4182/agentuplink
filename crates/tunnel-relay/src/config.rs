@@ -25,7 +25,6 @@ use tunnel_relay_engine::{
     },
 };
 use tunnel_tcp_start::{Mode, TcpStart};
-#[cfg(test)]
 use tunnel_transport::PeerCarrier;
 
 use crate::redis_connection::RedisTlsMaterialPaths;
@@ -768,6 +767,258 @@ impl EmbeddedConfig {
     }
 }
 
+/// Build a typed [`ServeConfig`] for an embedded relay that registers its
+/// peer identity in the already connected Redis catalog.
+///
+/// This profile always uses TCP HTTP/2 for peer traffic. It does not need
+/// peer certificate, membership signer, checkpoint authority, or local
+/// membership state files. The host supplies caller verification through
+/// [`RelayOptions`] when starting the embedded relay.
+#[derive(Clone)]
+pub struct EmbeddedRedisClusterBuilder {
+    redis_url: String,
+    redis_namespace: String,
+    deployment_incarnation: String,
+    node_id: String,
+    deployment_id: Option<String>,
+    device_tls_client_ca: Option<PathBuf>,
+    redis_tls_root_ca_path: Option<PathBuf>,
+    peer_bind: Option<SocketAddr>,
+    advertise: Option<SocketAddr>,
+    allowed_peer_ports: Option<Vec<u16>>,
+    relay_hostnames: Vec<String>,
+    path_prefix: Option<String>,
+    drop_request_headers: Option<Vec<String>>,
+    membership_record_lifetime_seconds: u64,
+    membership_refresh_seconds: u64,
+    membership_reconcile_seconds: u64,
+    tolerated_unreachable_peers: usize,
+    leave_seconds: u64,
+    listener_max_connections: usize,
+}
+
+impl std::fmt::Debug for EmbeddedRedisClusterBuilder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("EmbeddedRedisClusterBuilder")
+            .field("redis_url", &"<redacted>")
+            .field("redis_namespace", &self.redis_namespace)
+            .field("deployment_incarnation", &self.deployment_incarnation)
+            .field("node_id", &self.node_id)
+            .field("peer_bind", &self.peer_bind)
+            .field("advertise", &self.advertise)
+            .field("relay_hostname_count", &self.relay_hostnames.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl EmbeddedRedisClusterBuilder {
+    /// Start with the catalog identity and unique local node identity.
+    ///
+    /// `redis_url` is retained for the same configuration validation as a
+    /// file-based relay. Startup still uses the caller's preconnected catalog
+    /// and does not open another connection from this value.
+    #[must_use]
+    pub fn new(
+        redis_url: impl Into<String>,
+        redis_namespace: impl Into<String>,
+        deployment_incarnation: impl Into<String>,
+        node_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            redis_url: redis_url.into(),
+            redis_namespace: redis_namespace.into(),
+            deployment_incarnation: deployment_incarnation.into(),
+            node_id: node_id.into(),
+            deployment_id: None,
+            device_tls_client_ca: None,
+            redis_tls_root_ca_path: None,
+            peer_bind: None,
+            advertise: None,
+            allowed_peer_ports: None,
+            relay_hostnames: Vec::new(),
+            path_prefix: None,
+            drop_request_headers: None,
+            membership_record_lifetime_seconds: 30,
+            membership_refresh_seconds: 8,
+            membership_reconcile_seconds: 2,
+            tolerated_unreachable_peers: 1,
+            leave_seconds: 5,
+            listener_max_connections: default_listener_max_connections(),
+        }
+    }
+
+    /// Override the cluster deployment identifier. Absent, the Redis
+    /// namespace is also the deployment identifier.
+    #[must_use]
+    pub fn with_deployment_id(mut self, deployment_id: impl Into<String>) -> Self {
+        self.deployment_id = Some(deployment_id.into());
+        self
+    }
+
+    /// The private TCP address on which this relay accepts peer HTTP/2.
+    #[must_use]
+    pub fn with_peer_bind(mut self, peer_bind: SocketAddr) -> Self {
+        self.peer_bind = Some(peer_bind);
+        self
+    }
+
+    /// The private TCP address this relay advertises to its peers.
+    #[must_use]
+    pub fn with_peer_advertise(mut self, advertise: SocketAddr) -> Self {
+        self.advertise = Some(advertise);
+        self
+    }
+
+    /// The peer destination ports permitted by the private endpoint policy.
+    /// Absent, only the advertised port is permitted.
+    #[must_use]
+    pub fn with_allowed_peer_ports(mut self, ports: Vec<u16>) -> Self {
+        self.allowed_peer_ports = Some(ports);
+        self
+    }
+
+    /// Host names to which device key proofs may be bound.
+    #[must_use]
+    pub fn with_relay_hostnames(mut self, relay_hostnames: Vec<String>) -> Self {
+        self.relay_hostnames = relay_hostnames;
+        self
+    }
+
+    /// Device CA file used by embedded key proof and registration.
+    #[must_use]
+    pub fn with_device_ca_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.device_tls_client_ca = Some(path.into());
+        self
+    }
+
+    /// Optional custom CA bundle for the caller's Redis TLS connection.
+    #[must_use]
+    pub fn with_redis_tls_root_ca_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.redis_tls_root_ca_path = Some(path.into());
+        self
+    }
+
+    /// Mount every embedded relay route under `prefix`.
+    #[must_use]
+    pub fn with_path_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.path_prefix = Some(prefix.into());
+        self
+    }
+
+    /// Replace the default forwarded-header removal list.
+    #[must_use]
+    pub fn with_drop_request_headers(mut self, headers: Vec<String>) -> Self {
+        self.drop_request_headers = Some(headers);
+        self
+    }
+
+    /// Set the bounded Redis peer lease and reconciliation intervals.
+    #[must_use]
+    pub fn with_membership_timing(
+        mut self,
+        record_lifetime_seconds: u64,
+        refresh_seconds: u64,
+        reconcile_seconds: u64,
+    ) -> Self {
+        self.membership_record_lifetime_seconds = record_lifetime_seconds;
+        self.membership_refresh_seconds = refresh_seconds;
+        self.membership_reconcile_seconds = reconcile_seconds;
+        self
+    }
+
+    /// How many other peers may be unreachable without refusing startup.
+    #[must_use]
+    pub fn with_tolerated_unreachable_peers(mut self, count: usize) -> Self {
+        self.tolerated_unreachable_peers = count;
+        self
+    }
+
+    /// How long ordered shutdown gives exits to move to other peers.
+    #[must_use]
+    pub fn with_leave_seconds(mut self, seconds: u64) -> Self {
+        self.leave_seconds = seconds;
+        self
+    }
+
+    /// Number of host ingress HTTP connections the embedded relay accepts.
+    #[must_use]
+    pub fn with_listener_max_connections(mut self, count: usize) -> Self {
+        self.listener_max_connections = count;
+        self
+    }
+
+    /// Construct and validate the ordinary relay configuration value.
+    ///
+    /// Pass this to [`crate::startup::start_embedded_with_inputs`] with the
+    /// host's verifier. No file-based caller authority is created here.
+    ///
+    /// # Errors
+    /// Missing required addresses or CA path, invalid Redis or peer settings,
+    /// invalid relay host names, or any other existing serve validation.
+    pub fn build(self) -> Result<ServeConfig, ConfigError> {
+        let peer_bind = self.peer_bind.ok_or(ConfigError::Invalid(
+            "embedded peer bind address is required",
+        ))?;
+        let advertise = self.advertise.ok_or(ConfigError::Invalid(
+            "embedded peer advertised address is required",
+        ))?;
+        let device_ca = self
+            .device_tls_client_ca
+            .ok_or(ConfigError::Invalid("embedded device CA path is required"))?;
+        let peer_ports = self
+            .allowed_peer_ports
+            .unwrap_or_else(|| vec![advertise.port()]);
+
+        // Only feed the required keys through Serde for the schema defaults.
+        // Set everything else directly, including paths and the redacted URL.
+        use serde::de::value::{Error, MapDeserializer};
+        let invalid = |_: Error| ConfigError::Invalid("invalid embedded configuration defaults");
+        let mut cluster = ClusterConfig::deserialize(MapDeserializer::new(
+            [
+                (
+                    "deployment_id",
+                    self.deployment_id
+                        .unwrap_or_else(|| self.redis_namespace.clone()),
+                ),
+                ("peer_bind", peer_bind.to_string()),
+            ]
+            .into_iter(),
+        ))
+        .map_err(invalid)?;
+        cluster.peer_transport = vec![PeerCarrier::Http2];
+        cluster.redis_membership =
+            Some(tunnel_cluster_runtime::config::RedisMembershipConfig { advertise });
+        cluster.endpoint_policy.allowed_ports = peer_ports;
+        cluster.membership_record_lifetime_seconds = self.membership_record_lifetime_seconds;
+        cluster.membership_refresh_seconds = self.membership_refresh_seconds;
+        cluster.membership_reconcile_seconds = self.membership_reconcile_seconds;
+        cluster.tolerated_unreachable_peers = self.tolerated_unreachable_peers;
+        cluster.leave_seconds = self.leave_seconds;
+        let mut config = ServeConfig::deserialize(MapDeserializer::new(std::iter::once((
+            "redis_namespace",
+            self.redis_namespace,
+        ))))
+        .map_err(invalid)?;
+        config.redis_url = self.redis_url;
+        config.node_id = self.node_id;
+        config.deployment_incarnation = self.deployment_incarnation;
+        config.device_tls_client_ca = device_ca;
+        config.redis_tls_root_ca_path = self.redis_tls_root_ca_path;
+        config.listener_max_connections = self.listener_max_connections;
+        config.cluster = Some(cluster);
+        config.embedded = Some(EmbeddedConfig {
+            relay_hostnames: self.relay_hostnames,
+            path_prefix: self.path_prefix,
+            drop_request_headers: self
+                .drop_request_headers
+                .unwrap_or_else(default_embedded_drop_request_headers),
+        });
+        config.validate_embedded_inputs()?;
+        Ok(config)
+    }
+}
+
 /// Whether `address` may carry the unauthenticated metrics listener: a
 /// loopback or private-network address, never an unspecified one.
 fn metrics_address_is_private(address: &SocketAddr) -> bool {
@@ -1244,6 +1495,21 @@ impl ServeConfig {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_inner(false)
+    }
+
+    /// The embedded host passes an actual verifier through RelayOptions.
+    /// Never relax the file-based path or ignore partial OIDC settings.
+    pub(crate) fn validate_embedded_inputs(&self) -> Result<(), ConfigError> {
+        let injected_only = self.embedded.is_some()
+            && self.caller_verification.is_none()
+            && self.oidc_issuer.is_empty()
+            && self.oidc_audience.is_empty()
+            && matches!(&self.oidc_jwks_path, OidcJwksSource::One(path) if path.as_os_str().is_empty());
+        self.validate_inner(injected_only)
+    }
+
+    fn validate_inner(&self, injected_only: bool) -> Result<(), ConfigError> {
         #[cfg(feature = "public")]
         self.validate_public()?;
         self.cloudfront_pins()?;
@@ -1275,6 +1541,7 @@ impl ServeConfig {
         }
         let own_listeners = self.has_own_listeners();
         let uses_oidc = own_listeners
+            && !injected_only
             && self
                 .caller_verification
                 .as_ref()
@@ -3271,6 +3538,83 @@ advertise = "10.0.0.2:8788"
         ] {
             assert!(ServeConfig::parse(&invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn typed_embedded_redis_builder_uses_existing_validation_without_key_files() {
+        let config = EmbeddedRedisClusterBuilder::new(
+            "rediss://redis.example.test:6379/0",
+            "agent-tunnel-test",
+            "incarnation-a",
+            "relay-a",
+        )
+        .with_peer_bind("0.0.0.0:8788".parse().unwrap())
+        .with_peer_advertise("10.0.0.2:8788".parse().unwrap())
+        .with_allowed_peer_ports(vec![8788, 8789, 8790])
+        .with_relay_hostnames(vec!["relay.example.test".into()])
+        .with_device_ca_path("device-ca.pem")
+        .with_drop_request_headers(vec!["x-forwarded-for".into(), "traceparent".into()])
+        .build()
+        .expect("typed embedded cluster config");
+
+        assert!(
+            config.validate().is_err(),
+            "standalone startup still needs OIDC"
+        );
+        let mut partial = config.clone();
+        partial.oidc_issuer = "https://issuer.example.test/".into();
+        assert!(partial.validate_embedded_inputs().is_err());
+        assert_eq!(config.node_id, "relay-a");
+        assert_eq!(config.redis_namespace, "agent-tunnel-test");
+        assert_eq!(config.device_tls_client_ca, PathBuf::from("device-ca.pem"));
+        let cluster = config.cluster.as_ref().expect("cluster settings");
+        assert_eq!(cluster.peer_transport, [PeerCarrier::Http2]);
+        assert_eq!(cluster.accepted_peer_transports(), [PeerCarrier::Http2]);
+        assert_eq!(
+            cluster.redis_membership.as_ref().unwrap().advertise,
+            "10.0.0.2:8788".parse().unwrap()
+        );
+        assert!(cluster.peer_tls_cert_chain.as_os_str().is_empty());
+        assert!(cluster.membership_signer_trust_path.is_none());
+        assert!(cluster.checkpoint_authority_endpoint.is_empty());
+        assert!(cluster.membership_version_state_path.as_os_str().is_empty());
+        let embedded = config.embedded.as_ref().expect("embedded settings");
+        assert_eq!(embedded.relay_hostnames, ["relay.example.test"]);
+        assert_eq!(
+            embedded.drop_request_headers,
+            ["x-forwarded-for", "traceparent"]
+        );
+    }
+
+    #[test]
+    fn typed_embedded_redis_builder_refuses_public_peers_and_bad_mount_policy() {
+        let base = || {
+            EmbeddedRedisClusterBuilder::new(
+                "rediss://redis.example.test:6379/0",
+                "agent-tunnel-test",
+                "incarnation-a",
+                "relay-a",
+            )
+            .with_peer_bind("0.0.0.0:8788".parse().unwrap())
+            .with_peer_advertise("10.0.0.2:8788".parse().unwrap())
+            .with_relay_hostnames(vec!["relay.example.test".into()])
+            .with_device_ca_path("device-ca.pem")
+        };
+
+        assert!(
+            base()
+                .with_peer_advertise("192.0.2.1:8788".parse().unwrap())
+                .build()
+                .is_err()
+        );
+        assert!(base().with_allowed_peer_ports(vec![8789]).build().is_err());
+        assert!(base().with_path_prefix("/bad/").build().is_err());
+        assert!(
+            base()
+                .with_drop_request_headers(vec!["authorization".into()])
+                .build()
+                .is_err()
+        );
     }
 
     fn valid_cluster_toml() -> String {
