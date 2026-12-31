@@ -1181,14 +1181,6 @@ impl Relay {
         options
             .validate()
             .map_err(|error| RelayError::Config(error.to_string()))?;
-        let peer_public_edge = match (&peer, &options.public_edge) {
-            (Some(_), Some(edge)) => {
-                let caller_auth = tunnel_catalog::CallerAuth::oidc(Arc::clone(&edge.verifier))
-                    .map_err(|error| RelayError::Config(error.to_string()))?;
-                Some((edge.clone(), Arc::new(caller_auth)))
-            }
-            _ => None,
-        };
         #[cfg(not(feature = "http3"))]
         if listener_options.device_masque_congestion
             != tunnel_protocol::congestion::MasqueCongestion::Cubic
@@ -1321,6 +1313,14 @@ impl Relay {
         listener_options: ListenerSocketOptions,
         node_fence: Arc<crate::node_fence::NodeFence>,
     ) -> Result<RunningRelay, RelayError> {
+        let peer_public_edge = match (&peer, &options.public_edge) {
+            (Some(_), Some(edge)) => {
+                let caller_auth = tunnel_catalog::CallerAuth::oidc(Arc::clone(&edge.verifier))
+                    .map_err(|error| RelayError::Config(error.to_string()))?;
+                Some((edge.clone(), Arc::new(caller_auth)))
+            }
+            _ => None,
+        };
         let handle =
             RelayHandle::spawn_with_node_fence(options.clone(), catalog.clone(), node_fence);
         let cancel = options.shutdown.clone();
