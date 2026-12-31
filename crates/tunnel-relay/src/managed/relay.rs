@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use http::StatusCode;
+use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at, timeout};
 use tracing::Instrument;
 
@@ -54,11 +55,26 @@ impl Engine for Generation {
         }
     }
 
-    async fn retire(self, limits: Limits, observer: &impl Observer) -> Result<(), &'static str> {
-        let report = drain(&self.relay.running, limits, observer).await;
+    async fn retire(
+        self,
+        limits: Limits,
+        observer: &impl Observer,
+        requests: watch::Sender<()>,
+    ) -> Result<(), &'static str> {
+        // A forwarding ingress can own zero exits. Retiring its peer client
+        // then would cut an admitted response on another relay. Run both
+        // waits concurrently so slow clients cannot extend the leave budget.
+        let started = Instant::now();
+        let (mut report, delivered) = drain_with_requests(
+            drain(&self.relay.running, limits, observer),
+            requests,
+            limits.leave,
+        )
+        .await;
+        report.elapsed = started.elapsed();
         observer.event(Event::Drained {
             report,
-            complete: complete(report),
+            complete: complete(report) && delivered,
         });
         // Keep peer forwarding and accepted connections alive throughout the
         // drain. Even on timeout, consume the cluster wrapper, not just its
@@ -83,6 +99,21 @@ impl Engine for Generation {
         });
         result
     }
+}
+
+async fn drain_with_requests<T>(
+    exits: impl Future<Output = T>,
+    requests: watch::Sender<()>,
+    leave: Duration,
+) -> (T, bool) {
+    let (result, delivered) = tokio::join!(exits, timeout(leave, requests.closed()));
+    if delivered.is_err() {
+        tracing::warn!(
+            pending = requests.receiver_count(),
+            "ingress drain deadline expired"
+        );
+    }
+    (result, delivered.is_ok())
 }
 
 fn complete(report: ExitDrainReport) -> bool {
@@ -156,4 +187,30 @@ fn completion_requires_exit_and_peer_confirmation() {
         peer_responses_pending: Some(1),
         ..report
     }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn ingress_without_local_exits_waits_for_the_last_forwarded_response() {
+    let (requests, first) = watch::channel(());
+    let second = first.clone();
+    let start = Instant::now();
+    let exiting = drain_with_requests(std::future::ready(()), requests, Duration::from_secs(12));
+    let deliver = async {
+        drop(first);
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        drop(second);
+    };
+    let (((), delivered), ()) = tokio::join!(exiting, deliver);
+    assert!(delivered);
+    assert_eq!(start.elapsed(), Duration::from_secs(4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_request_shares_the_actor_deadline() {
+    let (requests, _stalled) = watch::channel(());
+    let leave = Duration::from_secs(12);
+    let start = Instant::now();
+    let ((), delivered) = drain_with_requests(tokio::time::sleep(leave), requests, leave).await;
+    assert!(!delivered);
+    assert_eq!(start.elapsed(), leave);
 }

@@ -70,7 +70,8 @@ pub struct Limits {
     pub startup: Duration,
     /// Remaining initialization allowance after the host requests a stop.
     pub startup_grace: Duration,
-    /// Positive, at most 30 seconds. Includes outstanding peer writers.
+    /// Positive, at most 30 seconds. Includes outstanding peer writers and
+    /// the HTTP phase of connections handed to the retiring generation.
     pub leave: Duration,
     /// Time for ordered release, beacon cleanup and all cluster task joins.
     pub shutdown: Duration,
@@ -230,11 +231,26 @@ impl Gate {
     }
 }
 
+// The accept loop clones the route and its lease in a single watch borrow.
+// Withdrawal removes the last source of leases. Connections already accepted
+// retain theirs until serve_io returns, including the downstream response body.
+// Upgraded sessions are instead covered by the actor's exit drain.
+#[derive(Clone)]
+struct Published<R> {
+    route: R,
+    lease: watch::Receiver<()>,
+}
+
 trait Engine {
     type Route;
     fn route(&self, gate: Gate) -> Self::Route;
     async fn monitor(&self, observer: &impl Observer);
-    async fn retire(self, limits: Limits, observer: &impl Observer) -> Result<(), &'static str>;
+    async fn retire(
+        self,
+        limits: Limits,
+        observer: &impl Observer,
+        requests: watch::Sender<()>,
+    ) -> Result<(), &'static str>;
 }
 
 struct Lifecycle<T, O> {
@@ -275,7 +291,7 @@ impl<T: Send + Sync + 'static, O: Observer> Lifecycle<T, O> {
     async fn supervise<F, Fut, E, G>(
         &self,
         mut start: F,
-        publish: watch::Sender<Option<G::Route>>,
+        publish: watch::Sender<Option<Published<G::Route>>>,
     ) -> Result<(), E>
     where
         F: FnMut() -> Fut,
@@ -324,6 +340,7 @@ impl<T: Send + Sync + 'static, O: Observer> Lifecycle<T, O> {
                     return Err(error);
                 }
             };
+            let (requests, lease) = watch::channel(());
             let closed = CancellationToken::new();
             let close = closed.clone().drop_guard();
             let stopped = tokio::select! {
@@ -341,7 +358,7 @@ impl<T: Send + Sync + 'static, O: Observer> Lifecycle<T, O> {
                         }
                         if prior != Some(phase) {
                             let route = generation.route(self.gate(phase, &closed));
-                            drop(publish.send_replace(Some(route)));
+                            drop(publish.send_replace(Some(Published { route, lease: lease.clone() })));
                             if matches!(phase, Phase::Active(_)) {
                                 self.observer.event(Event::Active(began.elapsed()));
                             }
@@ -355,11 +372,12 @@ impl<T: Send + Sync + 'static, O: Observer> Lifecycle<T, O> {
             };
             drop(close);
             drop(publish.send_replace(None));
+            drop(lease);
             self.observer.event(Event::Inactive);
             // Never cancel cleanup on reactivation. The next iteration reads
             // the latest desired epoch only after all fenced leases are released.
             let result = generation
-                .retire(self.limits, &self.observer)
+                .retire(self.limits, &self.observer, requests)
                 .instrument(self.observer.span(Stage::Drain))
                 .await
                 .map_err(E::from);

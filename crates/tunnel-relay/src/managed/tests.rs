@@ -36,7 +36,13 @@ impl Engine for Fixture {
         }
     }
 
-    async fn retire(self, _: Limits, _: &impl Observer) -> Result<(), &'static str> {
+    async fn retire(
+        self,
+        _: Limits,
+        _: &impl Observer,
+        requests: watch::Sender<()>,
+    ) -> Result<(), &'static str> {
+        requests.closed().await;
         let (drained, confirmation) = oneshot::channel();
         self.retired.send((self.id, drained)).await.unwrap();
         confirmation
@@ -50,7 +56,7 @@ impl Engine for Fixture {
 struct Scenario {
     source: watch::Sender<Phase>,
     stop: CancellationToken,
-    routes: watch::Receiver<Option<(usize, Gate)>>,
+    routes: watch::Receiver<Option<Published<(usize, Gate)>>>,
     retired: mpsc::Receiver<(usize, Confirmation)>,
 }
 
@@ -62,7 +68,8 @@ impl Scenario {
             .await
             .unwrap()
             .clone()
-            .unwrap();
+            .unwrap()
+            .route;
         assert_eq!(id, expected);
         gate
     }
@@ -268,7 +275,7 @@ async fn closed_source_fails_closed_and_only_after_retirement() {
         observer: (),
         stop: CancellationToken::new(),
     };
-    let (publish, mut routes) = watch::channel(None::<(usize, Gate)>);
+    let (publish, mut routes) = watch::channel(None::<Published<(usize, Gate)>>);
     let (retired, mut receive) = mpsc::channel::<(usize, Confirmation)>(1);
     let start = || {
         ready(Ok::<_, &'static str>(Fixture {
@@ -283,7 +290,8 @@ async fn closed_source_fails_closed_and_only_after_retirement() {
             .await
             .unwrap()
             .clone()
-            .unwrap();
+            .unwrap()
+            .route;
         drop(source);
         assert!(!gate.allows(&Method::GET, "/work"));
         let (_, done) = receive.recv().await.unwrap();
@@ -374,4 +382,24 @@ async fn standby_listener_exposes_liveness_but_refuses_work_and_readiness() {
     .await
     .unwrap();
     result.unwrap();
+}
+
+#[tokio::test]
+async fn withdrawal_closes_admission_but_preserves_accepted_work_through_rollback() {
+    scenario(Phase::Active(0), Startup::Normal, async |s| {
+        let old = s.route(1).await;
+        let accepted = s.routes.borrow().clone().unwrap();
+        s.set(Phase::Inactive);
+        s.routes.wait_for(Option::is_none).await.unwrap();
+        s.set(Phase::Active(1));
+        assert!(!old.allows(&Method::GET, "/work"));
+        assert!(s.retired.try_recv().is_err());
+        drop(accepted);
+        s.retirement(1).await.send(true).unwrap();
+        assert!(s.route(2).await.allows(&Method::GET, "/work"));
+        s.stop.cancel();
+        s.retirement(2).await.send(true).unwrap();
+    })
+    .await
+    .unwrap();
 }

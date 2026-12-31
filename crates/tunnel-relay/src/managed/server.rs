@@ -13,11 +13,12 @@ use tokio::{
     time::timeout,
 };
 
+use super::Published;
 use crate::EmbeddedIngress;
 
 pub(super) async fn accept(
     listener: TcpListener,
-    routes: watch::Receiver<Option<EmbeddedIngress>>,
+    routes: watch::Receiver<Option<Published<EmbeddedIngress>>>,
     connections: usize,
 ) -> &'static str {
     let mut tasks = JoinSet::new();
@@ -36,7 +37,8 @@ pub(super) async fn accept(
                 let ingress = routes.borrow().clone();
                 tasks.spawn(async move {
                     if let Some(ingress) = ingress {
-                        let _ = ingress.serve_io(stream).await;
+                        let _ = ingress.route.serve_io(stream).await;
+                        drop(ingress.lease);
                     } else {
                         liveness_only(stream).await;
                     }
