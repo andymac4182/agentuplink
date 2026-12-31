@@ -53,6 +53,18 @@ show how the reserved slot changes bulk capacity and RPC contention under
 the original offered load. The eight-worker qualification still misses
 19 bulk floors under its frozen policy. Isolation remains opt-in.
 
+The paused bulk-only profile uses a 25 ms reader pause and 32 KiB per
+exchange. Dividing admitted slots times exchange bytes by the median
+verified throughput gives an effective cycle of 28.57 ms for both HTTP/2
+arms. The HTTP/3 cycles are 28.75 ms on the shared pool and 28.59 ms
+with isolation. At seven bulk slots, reaching the original 95% floor
+against the measured baseline medians would require cycles of at most
+26.32 ms for HTTP/2 and 26.48 ms for HTTP/3. A follow-up profile should
+attribute the roughly 2.1–2.3 ms per cycle that needs to be recovered.
+These figures are inferred from completed bytes in four-second windows.
+They include queue and window effects and do not identify a transport
+stage or replace the frozen paired comparison.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
