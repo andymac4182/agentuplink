@@ -100,6 +100,26 @@ may include wakes. Treat this as an overload observation only.
 
 [Per-second results and resource samples](shard-valkey-compact-20261231.json)
 
+### Relay-managed membership on the small cache
+
+Commit e9e5f3971 added distributed Redis membership. We built the
+ARM64 relay at d3acb1d5b and configured `[cluster.redis_membership]`.
+The temporary authority service was stopped and disabled before relay
+startup. Each relay reached the other two over HTTP/2 with mutual TLS.
+The fixture still used offline provisioning. The standard AWS template
+continued to allocate an authority host.
+
+The existing cache.t4g.small cluster had already seen the overload
+trial. The busiest node reported 0.087 CPU credits before the rerun
+and 0.213 at 15:40 AEST. All 60,000 wake calls completed, worst p99
+654 ms. At 1,250/s per c7g.large the three minimum seconds were zero,
+means were 518–520 and peaks were 1,320–1,335. Relay gauges still read
+20,000 sessions during the minute. Clients subsequently lost sessions.
+The cache history and software both changed from the previous run.
+This failure alone cannot establish the cost of distributed membership.
+
+[Per-second results and resource samples](shard-valkey-free-20261231.json)
+
 ## Published ARM64 release with 90-second parking
 
 For the lazy WebSocket profile merge the [capacity settings](../deploy/aws/relay-capacity.toml)
