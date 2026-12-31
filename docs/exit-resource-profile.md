@@ -2510,6 +2510,18 @@ All three arms measured 240 KiB of touched stack. This comparison
 uses stock `146843b7a` as its control. The clean-baseline gate
 requires a separate matched comparison.
 
+#### Workspace checks for the 1.5 KiB floor
+
+The published 1.5 KiB patch applies to the checksum-pinned rustls
+0.23.49 archive. A local source override on `64cbe0d48` passed
+workspace formatting, strict locked Clippy across all targets, and
+the locked workspace test suite on arm64 macOS. The suite reported
+7,279 passed, zero failed, and 479 ignored across 308 test groups.
+The isolated worktree changes only Cargo's local source override
+and its lockfile source entry. Live Redis acceptance is in progress.
+The matched clean-baseline comparison and the production integration
+decision remain open.
+
 ### Shared exit writer and replay storage
 
 The rebased prototype gives the exit carrier queue and sequence
