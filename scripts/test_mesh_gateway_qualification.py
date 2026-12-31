@@ -276,6 +276,27 @@ class Sources(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     resolve(bad)
 
+            snapshot["packages"]["mesh-cache"]["package_name"] = "meshmallow-cache"
+            renamed = git.replace("mesh-cache", "meshmallow-cache")
+            self.assertEqual(resolve(renamed + registry), {"mesh-cache": "0.1.0"})
+            with self.assertRaises(ValueError):
+                resolve(git + registry)
+
+    def test_renamed_cache_dependencies_keep_source_imports(self):
+        packages = GATE["GIT_PACKAGES"]["cache"]
+        snapshot = {
+            "packages": {name: {"package_name": name.replace("mesh-", "meshmallow-")}
+                         for name in packages},
+            "lock": b"",
+        }
+        template = GATE["ROOT"] / "tests" / "mesh-gateway-cache"
+        with TemporaryDirectory() as work:
+            root = Path(work) / "consumer"
+            GATE["materialize"](template, root, SOURCE, REVISION, snapshot, "cache")
+            deps = GATE["tomllib"].loads((root / "Cargo.toml").read_text())["dependencies"]
+            self.assertEqual(deps["mesh-coordination"]["package"], "meshmallow-coordination")
+            self.assertEqual(deps["mesh-cache-distributed"]["package"], "meshmallow-cache-distributed")
+
     @staticmethod
     def graph(kind, extra=(), other_git=(), features=None):
         http = kind == "http2"
@@ -298,7 +319,7 @@ class Sources(unittest.TestCase):
 
     def test_excludes_unused_adapters_and_feature_inflation(self):
         for kind in ["http2", "cache"]:
-            for extra in ["quinn", "h3", "redis-transport", "tunnel-relay", "mesh-test-support"]:
+            for extra in ["quinn", "h3", "redis-transport", "tunnel-relay", "mesh-test-support", "meshmallow-extra"]:
                 with self.subTest(kind=kind, extra=extra), self.assertRaises(ValueError):
                     self.graph(kind, extra=[extra])
             with self.assertRaises(ValueError):

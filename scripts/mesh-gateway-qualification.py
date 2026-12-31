@@ -90,9 +90,15 @@ def pinned_repository(repository, target, revision, env):
         shutil.rmtree(mirror)
 
 
-def prime_git_cache(root, env, source, revision, fixture):
+def package_names(snapshot):
+    """Map stable source directories to the Cargo names in this pinned release."""
+    return {name: item.get("package_name", name) for name, item in snapshot["packages"].items()}
+
+
+def prime_git_cache(root, env, source, revision, fixture, snapshot):
     """Ask Cargo for one local Git object before resolving registry crates offline."""
     name = "mesh-transport" if fixture == "http2" else "mesh-cache-distributed"
+    name = package_names(snapshot)[name]
     seed = root / "seed"
     seed.mkdir()
     (seed / "seeder.rs").write_text("", encoding="utf-8")
@@ -118,6 +124,11 @@ def materialize(template, root, source, revision, snapshot, fixture):
     if "__AGENTUPLINK_GIT__" not in text or "__AGENTUPLINK_REV__" not in text:
         raise ValueError("consumer template must use both pin placeholders")
     text = text.replace("__AGENTUPLINK_GIT__", source).replace("__AGENTUPLINK_REV__", revision)
+    # Keep the Rust imports stable even when the registry package was renamed.
+    names = package_names(snapshot)
+    for alias, package in names.items():
+        if alias != package:
+            text = text.replace(f'{alias} = {{ git = ', f'{alias} = {{ package = {json.dumps(package)}, git = ')
     manifest = tomllib.loads(text)
     if "workspace" not in manifest:
         text += "\n[workspace]\n"
@@ -129,6 +140,8 @@ def materialize(template, root, source, revision, snapshot, fixture):
         if name in snapshot["packages"]:
             if not isinstance(spec, dict) or spec.get("git") != source or spec.get("rev") != revision:
                 raise ValueError(f"{name} is not pinned to the selected Git commit")
+            if spec.get("package", name) != names[name]:
+                raise ValueError(f"wrong package for {name}")
         elif isinstance(spec, dict) and any(k in spec for k in ("git", "path", "workspace")):
             raise ValueError(f"unexpected source for {name}")
     spec = deps[required]
@@ -149,29 +162,34 @@ def locked_sources(lock, root_name, source, revision, snapshot):
         for p in tomllib.loads(snapshot["lock"].decode())["package"]
         if p.get("source", "").startswith("registry+")
     }
+    aliases = {package: alias for alias, package in package_names(snapshot).items()}
     inventory = {**snapshot["packages"], **snapshot["patches"]}
     resolved = {}
     for name, version, origin, checksum in BOUNDARY["lock_records"](lock):
         if origin is None and name == root_name:
             continue
-        if name in inventory:
-            if origin != expected or version != inventory[name]["version"]:
+        alias = aliases.get(name, name)
+        if alias in inventory:
+            if (name != inventory[alias].get("package_name", alias)
+                    or origin != expected or version != inventory[alias]["version"]):
                 raise ValueError(f"wrong source or version for {name}")
-            resolved[name] = version
+            resolved[alias] = version
         elif (name, version, origin, checksum) not in seed:
             raise ValueError(f"unrecorded package or checksum for {name} {version}")
     return dict(sorted(resolved.items()))
 
 
-def verify_graph(fixture, tree, metadata, packages):
-    names = {line.split()[0] for line in tree.splitlines() if line.strip()}
+def verify_graph(fixture, tree, metadata, packages, *, aliases=None):
+    aliases = aliases or {}
+    raw = {line.split()[0] for line in tree.splitlines() if line.strip()}
+    names = {aliases.get(name, name) for name in raw}
     expected = GIT_PACKAGES[fixture]
     if set(packages) != expected or not expected <= names:
         raise ValueError("normal graph and pinned workspace packages must match the fixture")
     forbidden = names & (QUIC | {"redis-transport", "redis"})
     consumer = "mesh-gateway-http2" if fixture == "http2" else "mesh-gateway-cache-fixture"
     forbidden.update(
-        name for name in names if name.startswith(("tunnel-", "mesh-"))
+        name for name in names if name.startswith(("tunnel-", "mesh-", "meshmallow-"))
         and name not in expected and name != consumer
     )
     if fixture == "http2":
@@ -181,7 +199,7 @@ def verify_graph(fixture, tree, metadata, packages):
     else:
         forbidden.update(names & {"h2", "tokio-rustls"})
         root, features = "mesh-cache-distributed", {"coordination"}
-    ids = [p["id"] for p in metadata["packages"] if p["name"] == root]
+    ids = [p["id"] for p in metadata["packages"] if aliases.get(p["name"], p["name"]) == root]
     enabled = [n["features"] for n in metadata["resolve"]["nodes"] if n["id"] in ids]
     if len(ids) != 1 or enabled != [sorted(features)]:
         raise ValueError(f"unexpected features or duplicate resolution for {root}")
@@ -197,7 +215,8 @@ def graph(root, env, fixture, source, revision, snapshot, root_name):
     packages = locked_sources(root / "Cargo.lock", root_name, source, revision, snapshot)
     tree = run(["cargo", "tree", "--offline", "--locked", "--edges", "normal",
                 "--prefix", "none", "--format", "{p}"], root, env)
-    names = verify_graph(fixture, tree, document, packages)
+    aliases = {package: alias for alias, package in package_names(snapshot).items()}
+    names = verify_graph(fixture, tree, document, packages, aliases=aliases)
     if root_name not in names:
         raise ValueError("the resolved graph lacks the fixture crate")
     # The lock includes a local file URL. Normalise only the already-verified
@@ -394,7 +413,7 @@ def qualify(args):
             work = Path(temporary)
             root = work / "consumer"
             name = materialize(template, root, source, revision, snapshot, args.fixture)
-            prime_git_cache(work, env, source, revision, args.fixture)
+            prime_git_cache(work, env, source, revision, args.fixture, snapshot)
             evidence = graph(root, env, args.fixture, source, revision, snapshot, name)
             before = (root / "Cargo.lock").read_bytes()
             result = run_fixture(root, env, args.fixture, revision, name)
