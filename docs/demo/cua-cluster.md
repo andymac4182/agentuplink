@@ -151,3 +151,23 @@ same owner through generation 2. Relay B and relay A matched 16 completed reques
 rotation and 23 after rotation. The former holder received HTTP 404. The
 second principal acquired and released a fresh lease on the same target in
 1,407 ms. The guest backend process and fixture state stayed stable.
+
+## Lost answer after rotation
+
+Set `M5_CUA_CLUSTER_LOST_ANSWER=1` on the same cluster command to run a
+third exchange in the fresh Linux guest. Run lease revocation and M5-C23
+recovery separately.
+
+After the two normal exchanges, the guest adapter arms a one-shot drop for
+the next successful button-click answer. The consumer acquires a fresh lease
+and checks the fixture before clicking once. It must receive HTTP 200 with
+`outcome=unknown`, `code=unknown_transport_lost` and `retryable=false`.
+It then verifies a fresh capture and releases the lease.
+
+The harness brackets the click with snapshots from the ingress and owner
+relays. Both histories must show one additional request with the same ID
+after the committed rotation. The guest must record one additional click,
+one dropped answer and unchanged fixture text. The extra artifacts are
+`lost-answer/consumer.json`, `lost-answer/backend.json` and
+`lost-answer/validation.json`. The final cluster proof carries the
+correlated request ID and `verdict.json` includes the subcase result.
