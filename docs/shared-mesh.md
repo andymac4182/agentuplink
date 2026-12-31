@@ -76,7 +76,7 @@ Published registry builds give external consumers the same package APIs.
 
 | Shared crate | Agent Uplink use |
 | --- | --- |
-| Meshmallow Cache | Byte admission in `tunnel-caller` and expiry hints in `tunnel-rush`. |
+| Meshmallow Cache | Byte admission in `tunnel-caller` and the exit queue, and expiry hints in `tunnel-rush`. |
 | Meshmallow HTTP | Body collection in `tunnel-http-bridge`, header filtering in `tunnel-public`, and peer body budgets in `tunnel-transport` and `tunnel-cluster-runtime`. |
 | `mesh-transport` | Peer admission, link pooling, carrier selection, and HTTP/2 and HTTP/3 primitives. `tunnel-transport` supplies Agent Uplink routing and identity integration. |
 | `ninep-wire` | Primitive binary readers and writers used by `tunnel-fs-ninep`. The tunnel adapter owns message, service and session policy. |
