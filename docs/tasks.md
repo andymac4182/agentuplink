@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-31T14:42:16+10:00
+Last updated: 2026-12-31T14:43:59+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2254,6 +2254,7 @@ addition to the issue-specific cases below.
 | E1-33-INT | [x] Recheck recovery after a held peer path is released under the [deployment profiles](m7-edge-cases.md#deployment-identity-extensions). | verified local | Codex | At `7e4023484`, the actual CLI held-cut case passed in 79.863 s, the embedded supervisor passed the same fault, and all 92 steps in the full M7 invocation passed with the original quiet-window and socket limits. This is the baseline before IDP-412. | 2026-12-31T10:00:26+10:00 |
 | M6-C102-INT | [x] Ship the [deployment templates](deployment-extensions.md) while keeping crate sources and Cargo example binaries out of archive discovery. | verified local | Codex | Real and pinned documentation path tests passed after distinguishing archive templates from Cargo examples. All 31 packaging tests and seven archive verification tests passed on Python 3.11 and 3.14. A local Linux arm64 release build at `7e4023484` passed all seven native archive checks and twelve planted defect controls. The verifier executed 25 CLI probes, including seven serving dry runs, from a clean ARM64 container. The installed relay also checked the combined caller and proxy profile without Cargo. | 2026-12-31T09:08:53+10:00 |
 | M7-HARNESS-INT | [ ] Recover workspace binaries removed between [M7 acceptance steps](m7-edge-cases.md#deployment-identity-extensions). | reopened, regression passed | Codex | The complete M7 run at `7e4023484` recovered a reclaimed harness before step 65. At `43838a432`, the harness remained executable but step 47 could not find the reclaimed exit executable. Before dispatch, check both the harness and the binaries it starts. The synthetic suite reproduces both forms of removal and checks original order and fail-fast behavior. The fix is on main at `5236c6ef5`. Workspace binaries staged outside the managed target passed steps 47–92 on `43838a432`. A fresh uninterrupted M7 invocation remains open. | — |
+| M7-415 | [ ] [Register autoscaled relay instances with workload identity and signed Redis membership](https://github.com/andymac4182/agentuplink/issues/415). | planned follow-up | — | Add an opt-in authority registration client and host workload-identity policy for independently advertised private TCP endpoints. Reuse signed checkpoint verification and fencing. Verify three external embedded relays, directed TCP paths, owner handoff, revocation, and refusal of stale or unapproved registrations on TLS Redis. | — |
 
 ## Redis Cluster catalog partitions
 
@@ -7267,3 +7268,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-31T14:36:11+10:00 | PERF-HOST-68 | partial verification | At `df444f5ba`, all 14 distributed cache engine tests passed on macOS, including the stalled replica-write cancellation test. Windows CI confirmation remains pending. |
 | 2026-12-31T14:41:18+10:00 | E1-105 | new scope | Compose host and product extensions and support typed caller policy on fixed embedded mounts. Consume the verified proxy marker only after successful fixture viewer verification. |
 | 2026-12-31T14:42:16+10:00 | E1-105 | new scope | Build and exercise both public APIs outside the source workspace with locked resolution and no fixture features. |
+| 2026-12-31T14:43:59+10:00 | M7-415 | new scope | Tracked workload-identity registration and advertised private endpoints as a follow-up to the published deployment extensions. The existing manual authority inventory remains the deployment path. |
