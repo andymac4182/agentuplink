@@ -2911,6 +2911,37 @@ before any device connected. Both relays reached 176 KiB immediately
 after this handshake, before any public HTTP request. Both listener
 paths can therefore reach the same relay stack size independently.
 
+#### Touched stack after a helper thread exits
+
+A [synthetic Darwin probe](experiments/transient-stack/measure.py) uses
+the same `vmmap` stack reader as the relay startup probe. A native
+thread with a 2 MiB stack goes through nested C callbacks, then waits
+until its stack has been sampled. The main thread joins it and takes
+another snapshot. The probe uses Python 3.13, opens no sockets and runs
+no Agent Uplink binaries.
+
+```sh
+python3 -IB docs/experiments/transient-stack/measure.py scripts
+```
+
+All three [phase samples](experiments/transient-stack/samples.jsonl)
+show 64 KiB on the process thread. The helper touched 224 KiB while
+alive, and its mapping was gone after join. This supports testing
+a short-lived worker for the device and public TLS handshakes. The
+measurements establish Darwin stack behavior for this synthetic
+process. The relay's Rust worker and session path still need a live
+comparison.
+
+A relay experiment should test both listeners independently and
+keep the existing handshake admission and deadlines. The handoff
+should return the verified TLS stream to the existing connection
+task, with the helper stack measured after the short-lived worker
+exits. The overload case must also show that admitted handshakes
+and established requests make progress together. Earlier separate
+handshake runtimes starved later connection work under load. Measure
+the unchanged two-socket steady state, bounded rotation and the
+standard authenticated resource pair before making a retention decision.
+
 #### Direct local consumer write selection
 
 On `dfcb42dcb`, the experiment polls closure, deadline and actor write

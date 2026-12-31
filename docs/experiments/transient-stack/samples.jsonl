@@ -1,0 +1,9 @@
+{"trial": 1, "phase": "ready", "stack_kib": 64.0, "stack_kib_by_thread": {"0": 64.0}, "live_threads": 1}
+{"trial": 1, "phase": "touched", "stack_kib": 288.0, "stack_kib_by_thread": {"0": 64.0, "1": 224.0}, "live_threads": 2}
+{"trial": 1, "phase": "joined", "stack_kib": 64.0, "stack_kib_by_thread": {"0": 64.0}, "live_threads": 1}
+{"trial": 2, "phase": "ready", "stack_kib": 64.0, "stack_kib_by_thread": {"0": 64.0}, "live_threads": 1}
+{"trial": 2, "phase": "touched", "stack_kib": 288.0, "stack_kib_by_thread": {"0": 64.0, "1": 224.0}, "live_threads": 2}
+{"trial": 2, "phase": "joined", "stack_kib": 64.0, "stack_kib_by_thread": {"0": 64.0}, "live_threads": 1}
+{"trial": 3, "phase": "ready", "stack_kib": 64.0, "stack_kib_by_thread": {"0": 64.0}, "live_threads": 1}
+{"trial": 3, "phase": "touched", "stack_kib": 288.0, "stack_kib_by_thread": {"0": 64.0, "1": 224.0}, "live_threads": 2}
+{"trial": 3, "phase": "joined", "stack_kib": 64.0, "stack_kib_by_thread": {"0": 64.0}, "live_threads": 1}
