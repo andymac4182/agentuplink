@@ -2674,6 +2674,29 @@ All three fixtures showed two relay threads at one second and one at
 thread exited. The relay total stayed at 176 KiB and the exit stayed at
 64 KiB. These idle probes are separate from the matched workload runs.
 
+#### Reproducing startup and steady stack measurements
+
+On macOS, use the same release exit and MCP fixture executables in both
+directories and vary the relay executable. The
+[startup stack probe](../scripts/auth_resource_startup_stacks.py) samples
+relay stack mappings after the metrics endpoint responds and before starting a
+device. It then measures both servers after an authenticated device is ready,
+with echo streams open, and after the streams drain. `--extra-idle` repeats
+the authenticated-ready sample after another 12 seconds to expose transient
+thread stacks. Use the same Python, TLS, and Redis fixture environment as
+the matched release comparison.
+
+```sh
+python3 -IB scripts/auth_resource_startup_stacks.py   /path/to/control /path/to/candidate --streams 64 --pairs 3 --extra-idle   > startup-stack-phases.jsonl
+```
+
+The probe verifies the payloads in 16 rounds per stream and emits stack
+measurements and verified exchange counts. Use the
+[matched resource runner](#checking-the-fivefold-goal) for timed comparisons.
+A harness smoke run used the same stock `a3d01b6fc` binaries in both arms
+and verified 2,048 exchanges. The relay used 144 KiB when listening after the
+metrics scrape and 176 KiB at authenticated readiness in both arms.
+
 #### Relay startup polling on a temporary thread
 
 The candidate polls the relay's startup future through the existing
