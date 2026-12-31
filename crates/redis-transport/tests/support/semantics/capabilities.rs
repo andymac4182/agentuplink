@@ -52,6 +52,71 @@ const FEATURES: &[(&str, Version)] = &[
     ("GEOSEARCHSTORE", Version(6, 2, 0)),
 ];
 
+pub(super) const ARRAYS: &[&str] = &[
+    "ARCOUNT",
+    "ARDEL",
+    "ARDELRANGE",
+    "ARGET",
+    "ARGETRANGE",
+    "ARGREP",
+    "ARINFO",
+    "ARINSERT",
+    "ARLASTITEMS",
+    "ARLEN",
+    "ARMGET",
+    "ARMSET",
+    "ARNEXT",
+    "AROP",
+    "ARRING",
+    "ARSCAN",
+    "ARSEEK",
+    "ARSET",
+];
+pub(super) const PATH_HASHES: &[&str] = &[
+    "PHDEL",
+    "PHGET",
+    "PHGETALL",
+    "PHMGET",
+    "PHMSET",
+    "PHPATHCOUNT",
+    "PHPATHDEL",
+    "PHPATHEXISTS",
+    "PHPATHSCAN",
+    "PHPREFIXES",
+    "PHSCAN",
+    "PHSET",
+];
+pub(super) const VECTOR_SETS: &[&str] = &[
+    "VADD",
+    "VCARD",
+    "VDIM",
+    "VEMB",
+    "VGETATTR",
+    "VINFO",
+    "VISMEMBER",
+    "VLINKS",
+    "VRANDMEMBER",
+    "VRANGE",
+    "VREM",
+    "VSETATTR",
+    "VSIM",
+];
+
+// Each multi-command probe requires its complete vocabulary. In particular,
+// VRANGE was added in 8.4, after the initial vector set commands in 8.0.
+fn features() -> impl Iterator<Item = (&'static str, Version)> {
+    let groups = [
+        (ARRAYS, Version(8, 8, 0)),
+        (PATH_HASHES, Version(9, 2, 0)),
+        (VECTOR_SETS, Version(8, 4, 0)),
+    ];
+    FEATURES.iter().copied().chain(
+        groups
+            .into_iter()
+            .flat_map(|(names, version)| names.iter().map(move |&name| (name, version))),
+    )
+}
+
 pub(super) struct Capabilities {
     pub(super) flavor: &'static str,
     pub(super) version: Version,
@@ -71,7 +136,7 @@ impl Capabilities {
             "stream probe requires Redis 5.0 or later; server reports {flavor} {version}"
         );
 
-        let commands: BTreeSet<_> = FEATURES.iter().map(|&(name, _)| base(name)).collect();
+        let commands: BTreeSet<_> = features().map(|(name, _)| base(name)).collect();
         let mut request = vec!["COMMAND", "INFO"];
         request.extend(commands.iter().copied());
         let reply = client.run(&request).await;
@@ -98,7 +163,7 @@ impl Capabilities {
         }
 
         let mut supported = HashSet::new();
-        for &(name, minimum) in FEATURES {
+        for (name, minimum) in features() {
             let Some(contexts) = advertised.get(base(name)) else {
                 continue;
             };
@@ -127,9 +192,13 @@ impl Capabilities {
         }
     }
 
+    pub(super) fn supports_all(&self, commands: &[&str]) -> bool {
+        commands.iter().all(|command| self.supports(command))
+    }
+
     pub(super) fn supports(&self, name: &str) -> bool {
         assert!(
-            FEATURES.iter().any(|&(feature, _)| feature == name),
+            features().any(|(feature, _)| feature == name),
             "unlisted semantic capability {name}"
         );
         self.supported.contains(name)

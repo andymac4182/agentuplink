@@ -1,8 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use redis_transport::Value;
-
-use super::{Probe, ServerTime, array, bulk, server_time};
+use super::{Probe, ServerTime, bulk, integer, scan, server_time};
 
 const PREFIX: &str = "semantics:keyspace:";
 const SCAN_A: &str = "semantics:keyspace:scan:string:a";
@@ -41,19 +39,6 @@ impl ExpiryKind {
             Self::AbsoluteSeconds => now.seconds + horizon_seconds,
             Self::AbsoluteMilliseconds => now.milliseconds + horizon_seconds * 1_000,
         }
-    }
-}
-
-fn text(value: Value<'_>, command: &str) -> String {
-    std::str::from_utf8(bulk(value, command))
-        .unwrap_or_else(|_| panic!("{command} value should be UTF-8"))
-        .to_owned()
-}
-
-fn integer(value: Value<'_>, command: &str) -> i64 {
-    match value {
-        Value::Integer(number) => number,
-        _ => panic!("{command} should return a RESP2 integer"),
     }
 }
 
@@ -254,7 +239,12 @@ async fn check_scans(p: &mut Probe<'_>) {
         .into_iter()
         .map(|s| s.as_bytes().to_vec())
         .collect::<HashSet<_>>();
-    let found = scan_members(p, "SCAN", None, SCAN_PATTERN).await;
+    let found = scan::members(
+        p,
+        &["SCAN"],
+        &["MATCH", SCAN_PATTERN, "COUNT", "16", "TYPE", "string"],
+    )
+    .await;
     assert_eq!(found, expected, "SCAN MATCH and TYPE contents");
 
     let hash = format!("{PREFIX}hscan");
@@ -265,7 +255,7 @@ async fn check_scans(p: &mut Probe<'_>) {
         3,
     )
     .await;
-    let hash_pairs = scan_pairs(p, "HSCAN", &hash, "field:*").await;
+    let hash_pairs = scan::pairs(p, &["HSCAN", &hash], &["MATCH", "field:*", "COUNT", "1"]).await;
     assert_eq!(
         hash_pairs,
         HashMap::from([
@@ -278,7 +268,7 @@ async fn check_scans(p: &mut Probe<'_>) {
     let set = format!("{PREFIX}sscan");
     p.integer(&["SADD", &set, "member:a", "member:b", "skip:c"], 3)
         .await;
-    let members = scan_members(p, "SSCAN", Some(&set), "member:*").await;
+    let members = scan::members(p, &["SSCAN", &set], &["MATCH", "member:*", "COUNT", "1"]).await;
     assert_eq!(
         members,
         HashSet::from([b"member:a".to_vec(), b"member:b".to_vec()]),
@@ -293,7 +283,7 @@ async fn check_scans(p: &mut Probe<'_>) {
         3,
     )
     .await;
-    let scores = scan_pairs(p, "ZSCAN", &zset, "member:*").await;
+    let scores = scan::pairs(p, &["ZSCAN", &zset], &["MATCH", "member:*", "COUNT", "1"]).await;
     assert_eq!(
         scores,
         HashMap::from([
@@ -302,77 +292,6 @@ async fn check_scans(p: &mut Probe<'_>) {
         ]),
         "ZSCAN MATCH members and scores"
     );
-}
-
-/// Iterate the cursor until zero. Empty pages and duplicate entries are legal.
-/// Keep each page intact so that a truncated field/value pair cannot borrow
-/// a value from the next reply.
-async fn scan(
-    p: &mut Probe<'_>,
-    command: &str,
-    key: Option<&str>,
-    pattern: &str,
-    mut visit: impl FnMut(Vec<Value<'_>>),
-) {
-    let mut cursor = "0".to_owned();
-    for _ in 0..64 {
-        let reply = match key {
-            Some(key) => {
-                p.run(&[command, key, &cursor, "MATCH", pattern, "COUNT", "1"])
-                    .await
-            }
-            None => {
-                p.run(&[
-                    command, &cursor, "MATCH", pattern, "COUNT", "16", "TYPE", "string",
-                ])
-                .await
-            }
-        };
-        let parts = array(reply.value(), command);
-        assert_eq!(parts.len(), 2, "{command} result fields");
-        cursor = text(parts[0], command);
-        visit(array(parts[1], command));
-        if cursor == "0" {
-            return;
-        }
-    }
-    panic!("{command} exceeded its fixed page bound");
-}
-
-async fn scan_members(
-    p: &mut Probe<'_>,
-    command: &str,
-    key: Option<&str>,
-    pattern: &str,
-) -> HashSet<Vec<u8>> {
-    let mut members = HashSet::new();
-    scan(p, command, key, pattern, |values| {
-        members.extend(values.into_iter().map(|v| bulk(v, command).to_vec()));
-    })
-    .await;
-    members
-}
-
-async fn scan_pairs(
-    p: &mut Probe<'_>,
-    command: &str,
-    key: &str,
-    pattern: &str,
-) -> HashMap<Vec<u8>, Vec<u8>> {
-    let mut pairs = HashMap::new();
-    scan(p, command, Some(key), pattern, |values| {
-        let (entries, remainder) = values.as_slice().as_chunks::<2>();
-        assert!(remainder.is_empty(), "{command} pair count");
-        for &[key, value] in entries {
-            let key = bulk(key, command).to_vec();
-            let value = bulk(value, command).to_vec();
-            if let Some(previous) = pairs.insert(key, value.clone()) {
-                assert_eq!(previous, value, "{command} repeated item changed");
-            }
-        }
-    })
-    .await;
-    pairs
 }
 
 async fn check_sort(p: &mut Probe<'_>) {
