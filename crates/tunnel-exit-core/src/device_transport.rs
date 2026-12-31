@@ -1247,14 +1247,12 @@ mod tests {
         let device_proof = Arc::clone(transport.key_proof.as_ref().expect("device proof"));
         let relay = Url::parse("wss://relay.example.test/v1/tunnel/control").expect("relay URL");
         transport.gateway_origin = WebSocketOrigin::from_url(&relay);
-        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let observed = Arc::clone(&calls);
+        let (observed, calls) = std::sync::mpsc::sync_channel(4);
         let transport = transport
             .with_viewer_identity_provider(Arc::new(move |url, role| {
                 observed
-                    .lock()
-                    .expect("provider calls")
-                    .push((url.path().to_owned(), role));
+                    .try_send((url.path().to_owned(), role))
+                    .expect("provider call limit");
                 Some(ViewerTlsIdentity::new(empty_client_tls()))
             }))
             .expect("dynamic viewer identity");
@@ -1292,7 +1290,7 @@ mod tests {
             &transport.tls
         ));
         assert_eq!(
-            *calls.lock().expect("provider calls"),
+            calls.try_iter().collect::<Vec<_>>(),
             vec![
                 ("/v1/tunnel/data".to_owned(), GatewayHandshakeRole::Data),
                 ("/v1/tunnel/data".to_owned(), GatewayHandshakeRole::Data),
