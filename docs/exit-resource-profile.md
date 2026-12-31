@@ -2589,9 +2589,11 @@ Strict workspace Clippy and the full locked workspace suite passed on
 `dfcb42dcb`. The suite ran with debug symbols disabled and reported
 7,259 passes and 478 ignored. Split local M7 validation passed 91 of
 92 gates, including the signed older-backup recovery drill using the
-pinned executables from `976828979`. The stalled-consumer cleanup
-case twice failed its scoped queue or replay observation after detecting
-the physical write timeout. The remaining downstream gates passed.
+pinned executables from `976828979`. The stalled-consumer case initially
+failed its queue or replay observation on two runs. A test-only device
+route hold made the same-stream observation deterministic and was
+released before checking the physical writer timeout. The corrected
+gate passed twice, completing all 92 gates across the split validation.
 
 ### Matched Mac release at dfcb42dcb
 

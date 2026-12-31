@@ -15,16 +15,19 @@ use super::{
 };
 use crate::acceptance::helpers::write_device_profile;
 use crate::{
-    ConnectionId, Direction, Harness, HarnessError, HarnessOptions, ManagedProcess,
-    OidcTokenOptions, ProxyConfig, ProxyHandle, Result, TcpProxy,
+    ConnectionId, Direction, FanoutProxyHandle, FanoutRouteFlow, Harness, HarnessError,
+    HarnessOptions, ManagedProcess, OidcTokenOptions, ProxyConfig, ProxyHandle, Result, TcpProxy,
 };
 use chrono::Utc;
 use futures_util::SinkExt;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-};
 use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+};
 use tempfile::tempdir;
 use tokio::{
     task::JoinHandle,
@@ -34,7 +37,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 use tunnel_core::RotationConfig;
 use tunnel_relay::{
-    ConsumerIngressKind, MembershipReadiness, PeerTransportDiagnosticEventSnapshot, RelaySnapshot,
+    ConsumerIngressKind, MembershipReadiness, PeerTransportDiagnosticEventSnapshot,
+    RelaySessionSnapshot, RelaySnapshot,
 };
 use uuid::Uuid;
 
@@ -56,6 +60,9 @@ const SIBLING_CANARY_ATTEMPTS: usize = 64;
 const SIBLING_CANARY_INTERVAL: Duration = Duration::from_secs(2);
 const SIBLING_CANARY_TIMEOUT: Duration = Duration::from_secs(3);
 const STALL_POLL: Duration = Duration::from_millis(50);
+// A full bounded echo probe identifies the exact opaque device data route from
+// payload-free fanout byte counters before the lifecycle baseline is sampled.
+const ECHO_CARRIER_IDENTIFICATION_BYTES: usize = 32 * 1024;
 const CLEANUP_STABLE_SAMPLES: u8 = 2;
 /// How long bytes under way may take to be acknowledged at the end. A stream
 /// that is stuck holds them for longer.
@@ -1236,6 +1243,17 @@ async fn run_phase(
     .await
     .map_err(|_| HarnessError::Timeout("lifecycle sibling baseline timed out".into()))??;
 
+    let echo_carrier_route_id = identify_lifecycle_echo_carrier(
+        &cluster.device_fanout,
+        resources
+            .stalled
+            .as_mut()
+            .ok_or_else(|| HarnessError::Process("lifecycle stalled stream was lost".into()))?,
+        canary.as_bytes(),
+        deadline,
+    )
+    .await?;
+
     let baseline_snapshot = snapshot_until(owner_relay, deadline, "owner baseline").await?;
     let baseline_ingress_snapshot =
         snapshot_until(ingress_relay, deadline, "ingress baseline").await?;
@@ -1295,7 +1313,6 @@ async fn run_phase(
             "lifecycle consumer proxy did not acknowledge the exact target-to-client pause".into(),
         ));
     }
-
     let stalled_payload = lifecycle_stalled_payload();
     let cancellation = CancellationToken::new();
     let target_started = Arc::new(AtomicBool::new(false));
@@ -1307,6 +1324,17 @@ async fn run_phase(
         .stalled
         .take()
         .ok_or_else(|| HarnessError::Process("lifecycle stalled stream was lost".into()))?;
+    // Hold only the identified device echo carrier long enough to take a
+    // same-stream owner queue/replay snapshot. The hold is released before
+    // observe_stall waits for the physical consumer writer timeout.
+    if !cluster
+        .device_fanout
+        .withhold_target_to_client(echo_carrier_route_id, true)?
+    {
+        return Err(HarnessError::Process(
+            "lifecycle device echo carrier closed before its scoped retention sample".into(),
+        ));
+    }
     let sibling_canary_count = Arc::new(AtomicUsize::new(0));
     let sibling_pump = tokio::spawn(pump_sibling_canaries(
         sibling,
@@ -1331,19 +1359,35 @@ async fn run_phase(
         proxy_id: stalled_proxy_id,
         trace: StallTrace::default(),
     };
-    let observation = observe_stall(
-        StallObservationContext {
-            relay: owner_relay,
-            ingress_relay,
-            device_id: device.id,
-            service_id,
-            stalled_stream_id,
-            baseline_response_write_timeout_count,
-            deadline,
-        },
+    let observation = match observe_retained_stream_during_echo_hold(
+        owner_relay,
+        &cluster.device_fanout,
+        echo_carrier_route_id,
+        device.id,
+        stalled_stream_id,
+        deadline,
         &mut active_stall,
     )
-    .await;
+    .await
+    {
+        Ok(queue_bytes_observed_before_physical_stall) => {
+            observe_stall(
+                StallObservationContext {
+                    relay: owner_relay,
+                    ingress_relay,
+                    device_id: device.id,
+                    service_id,
+                    stalled_stream_id,
+                    baseline_response_write_timeout_count,
+                    queue_bytes_observed_before_physical_stall,
+                    deadline,
+                },
+                &mut active_stall,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    };
     let mut teardown = active_stall.shutdown(consumer_proxy, deadline).await;
     if let Ok(teardown) = &mut teardown {
         resources.sibling = teardown.sibling.take();
@@ -1512,6 +1556,22 @@ async fn run_phase(
     })
 }
 
+fn lifecycle_stream_retains_bytes(session: &RelaySessionSnapshot, stream_id: u64) -> bool {
+    session.streams.iter().any(|stream| {
+        stream.stream_id == stream_id
+            && (stream.queue_bytes > 0 || stream.replay_bytes_relay_to_connector > 0)
+    })
+}
+
+fn lifecycle_echo_flow_matches_probe(
+    before: FanoutRouteFlow,
+    after: FanoutRouteFlow,
+    minimum_bytes: u64,
+) -> bool {
+    after.target_bytes.saturating_sub(before.target_bytes) >= minimum_bytes
+        && after.client_bytes.saturating_sub(before.client_bytes) >= minimum_bytes
+}
+
 fn lifecycle_session(
     snapshot: &RelaySnapshot,
     device_id: Uuid,
@@ -1541,6 +1601,70 @@ async fn snapshot_until(
                 "stream lifecycle {label} relay snapshot exceeded its deadline"
             ))
         })?
+}
+
+async fn identify_lifecycle_echo_carrier(
+    fanout: &FanoutProxyHandle,
+    stalled: &mut ConsumerStream,
+    canary: &[u8],
+    deadline: Instant,
+) -> Result<u64> {
+    let before_diagnostics = fanout.diagnostics();
+    let mut before = BTreeMap::new();
+    for route in before_diagnostics
+        .open
+        .iter()
+        .chain(before_diagnostics.closed.iter())
+    {
+        if let Some(flow) = fanout.route_flow(route.accept_index()) {
+            before.insert(route.accept_index(), flow);
+        }
+    }
+    if before.is_empty() {
+        return Err(HarnessError::Process(
+            "lifecycle owner device fanout has no observable route".into(),
+        ));
+    }
+
+    let probe = vec![b'e'; ECHO_CARRIER_IDENTIFICATION_BYTES];
+    timeout_at(deadline.into(), stalled.round_trip(&probe, canary))
+        .await
+        .map_err(|_| {
+            HarnessError::Timeout("lifecycle echo carrier identification timed out".into())
+        })??;
+    let minimum_bytes = u64::try_from(probe.len())
+        .map_err(|_| HarnessError::InvalidInput("lifecycle echo probe length overflow".into()))?;
+
+    loop {
+        let diagnostics = fanout.diagnostics();
+        let mut matching_routes = Vec::new();
+        for route in diagnostics.open.iter().chain(diagnostics.closed.iter()) {
+            let Some(after) = fanout.route_flow(route.accept_index()) else {
+                continue;
+            };
+            let before = before
+                .get(&route.accept_index())
+                .copied()
+                .unwrap_or_default();
+            if lifecycle_echo_flow_matches_probe(before, after, minimum_bytes) {
+                matching_routes.push(route.accept_index());
+            }
+        }
+        matching_routes.sort_unstable();
+        matching_routes.dedup();
+        match matching_routes.as_slice() {
+            [route_id] => return Ok(*route_id),
+            [] => {}
+            _ => {
+                return Err(HarnessError::Process(format!(
+                    "lifecycle echo probe crossed {} owner device routes",
+                    matching_routes.len()
+                )));
+            }
+        }
+        let remaining = remaining(deadline, "echo carrier identification")?;
+        sleep(STALL_POLL.min(remaining)).await;
+    }
 }
 
 async fn wait_for_proxy_connection(proxy: &ProxyHandle, deadline: Instant) -> Result<ConnectionId> {
@@ -1823,7 +1947,51 @@ struct StallObservationContext<'a> {
     service_id: Uuid,
     stalled_stream_id: u64,
     baseline_response_write_timeout_count: u64,
+    queue_bytes_observed_before_physical_stall: bool,
     deadline: Instant,
+}
+
+async fn observe_retained_stream_during_echo_hold(
+    relay: &super::ProductionRelay,
+    fanout: &FanoutProxyHandle,
+    echo_carrier_route_id: u64,
+    device_id: Uuid,
+    stalled_stream_id: u64,
+    deadline: Instant,
+    active: &mut ActiveStall,
+) -> Result<bool> {
+    let sample_deadline = deadline.min(Instant::now() + STALL_SEND_TIMEOUT);
+    let observed = async {
+        loop {
+            let snapshot = snapshot_until(relay, sample_deadline, "held echo carrier").await?;
+            active.trace.observe(&snapshot, device_id);
+            let session = lifecycle_session(&snapshot, device_id)?;
+            if lifecycle_stream_retains_bytes(session, stalled_stream_id) {
+                return Ok(true);
+            }
+            if Instant::now() >= sample_deadline {
+                return Ok(false);
+            }
+            let remaining = remaining(sample_deadline, "held echo carrier retention sample")?;
+            sleep(STALL_POLL.min(remaining)).await;
+        }
+    }
+    .await;
+
+    // Always release the device route, including snapshot and deadline errors.
+    let released = fanout.withhold_target_to_client(echo_carrier_route_id, false);
+    match (observed, released) {
+        (Ok(queue_bytes_observed), Ok(true)) => Ok(queue_bytes_observed),
+        (Err(error), Ok(true)) => Err(error),
+        (Ok(_), Ok(false)) => Err(HarnessError::Process(
+            "lifecycle device echo carrier disappeared before release".into(),
+        )),
+        (Err(error), Ok(false)) => Err(HarnessError::Process(format!(
+            "{error}; lifecycle device echo carrier disappeared before release"
+        ))),
+        (Ok(_), Err(error)) => Err(error),
+        (Err(primary), Err(release)) => Err(combine_errors(primary, release)),
+    }
 }
 
 async fn observe_stall(
@@ -1837,9 +2005,10 @@ async fn observe_stall(
         service_id,
         stalled_stream_id,
         baseline_response_write_timeout_count,
+        queue_bytes_observed_before_physical_stall,
         deadline,
     } = context;
-    let mut queue_bytes_observed = false;
+    let mut queue_bytes_observed = queue_bytes_observed_before_physical_stall;
     let mut response_write_timeout_observed = false;
     let mut response_write_timeout_count;
     loop {
@@ -1859,14 +2028,7 @@ async fn observe_stall(
                     && event.scope.ingress == ConsumerIngressKind::Forwarded
             });
         let session = lifecycle_session(&snapshot, device_id)?;
-        if let Some(stream) = session
-            .streams
-            .iter()
-            .find(|stream| stream.stream_id == stalled_stream_id)
-        {
-            queue_bytes_observed |=
-                stream.queue_bytes > 0 || stream.replay_bytes_relay_to_connector > 0;
-        }
+        queue_bytes_observed |= lifecycle_stream_retains_bytes(session, stalled_stream_id);
         // A producer can hit its four-second bound before the relay's
         // five-second physical response-write bound expires. Keep the path
         // paused and observe the typed writer result even after that producer
@@ -2286,9 +2448,12 @@ mod tests {
     use super::{
         ClientDiagnosticFields, LifecycleEvidence, classify_protocol_cause,
         classify_recovery_trigger, classify_transport_cause, collect_client_json_errors,
+        lifecycle_echo_flow_matches_probe, lifecycle_stream_retains_bytes,
         validate_lifecycle_evidence,
     };
+    use crate::FanoutRouteFlow;
     use crate::acceptance_test_support::assert_rejected;
+    use tunnel_relay::{RelaySessionSnapshot, RelayStreamSnapshot};
 
     fn valid_evidence() -> LifecycleEvidence {
         LifecycleEvidence {
@@ -2317,6 +2482,53 @@ mod tests {
             fanout_peak_open: 3,
             elapsed_ms: 1,
         }
+    }
+
+    #[test]
+    fn lifecycle_retention_observation_is_scoped_to_the_stalled_stream() {
+        let mut session = RelaySessionSnapshot {
+            queue_bytes: 64,
+            streams: vec![
+                RelayStreamSnapshot {
+                    stream_id: 11,
+                    queue_bytes: 32,
+                    ..Default::default()
+                },
+                RelayStreamSnapshot {
+                    stream_id: 12,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(lifecycle_stream_retains_bytes(&session, 11));
+        assert!(
+            !lifecycle_stream_retains_bytes(&session, 12),
+            "aggregate and sibling bytes cannot satisfy the target stream gate"
+        );
+
+        session.streams[0].queue_bytes = 0;
+        session.streams[0].replay_bytes_relay_to_connector = 32;
+        assert!(lifecycle_stream_retains_bytes(&session, 11));
+    }
+
+    #[test]
+    fn lifecycle_echo_carrier_requires_probe_bytes_in_both_directions() {
+        let before = FanoutRouteFlow::default();
+        let minimum_bytes = 32 * 1024;
+        let mut after = before;
+        after.target_bytes = minimum_bytes;
+        assert!(!lifecycle_echo_flow_matches_probe(
+            before,
+            after,
+            minimum_bytes
+        ));
+        after.client_bytes = minimum_bytes;
+        assert!(lifecycle_echo_flow_matches_probe(
+            before,
+            after,
+            minimum_bytes
+        ));
     }
 
     #[test]
