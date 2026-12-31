@@ -340,11 +340,48 @@ async fn a_recovery_longer_than_the_wait_ends_with_its_own_outcome() {
         .await;
 }
 
-/// The owner holds the OPEN past the end of the wait and then refuses it. The
-/// call must not be held a second time.
+/// A submitted OPEN may already be in the actor's freeze hold when the
+/// dispatch deadline wins. The ingress cannot assert a definite refusal.
+/// Releasing the freeze afterwards must not deliver the cancelled OPEN.
+#[cfg(feature = "rolling-update")]
+#[tokio::test]
+async fn dispatch_deadline_during_a_freeze_is_ambiguous_and_never_replays() {
+    let (mut stage, mut exit) = stage(1, Duration::from_millis(800)).await;
+    let call = stage.waiting(1).await.remove(0);
+    stage
+        .handle
+        .enter_rotation_freeze_for_test(exit.key.clone())
+        .await;
+    stage.held.clear();
+    let (status, body) = call.await.expect("an answer");
+    let error = body.get("error").unwrap_or(&body);
+    assert_eq!(status, 503);
+    assert_eq!(error["code"], "REVERSE_CHANNEL_INTERRUPTED");
+    assert_eq!(error["execution"], "unknown");
+    assert!(error["retryable"].as_bool() != Some(true));
+    stage
+        .handle
+        .leave_rotation_freeze_for_test(exit.key.clone())
+        .await;
+    assert!(exit.open_within(QUIET).await.is_none(), "no OPEN was sent");
+    let snapshot = stage.handle.snapshot().await.expect("snapshot");
+    assert_eq!(snapshot.rotation_freeze_hold.held, 1);
+    assert_eq!(snapshot.rotation_freeze_hold.currently_held, 0);
+    stage
+        .assert_nothing_is_held(&[(WaitOutcome::Unavailable, 1)])
+        .await;
+}
+
+/// Let the actor's 1.5s hold return its explicit refusal before a rolling
+/// dispatch deadline. The call must not be held a second time.
 #[tokio::test]
 async fn a_freeze_longer_than_the_wait_ends_with_the_freeze_answer() {
-    let (mut stage, mut exit) = stage(1, Duration::from_millis(800)).await;
+    let wait = if crate::relay_beacon::ROLLING_UPDATE {
+        Duration::from_millis(2500)
+    } else {
+        Duration::from_millis(800)
+    };
+    let (mut stage, mut exit) = stage(1, wait).await;
     let call = stage.waiting(1).await.remove(0);
     stage
         .handle
