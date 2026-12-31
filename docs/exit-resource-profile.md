@@ -2698,6 +2698,43 @@ Ring used more instructions in every pair on this code path.
 The result supports leaving the production AWS-LC backend in
 place. The measurements apply to this host and in-memory workload.
 
+#### Record packing and instruction cost
+
+The [packed record screen](tls-packed-record-samples.csv) uses the
+same optimized AWS-LC probe, verified TLS 1.3 suite and
+borrowed-plaintext path. It groups consecutive bytes into a larger
+buffer and checks all bytes after all three seals and opens. Each
+case processes the same total bytes per run for that logical payload
+size. The 24 samples cover four pairs per group size. They verified
+28,672 grouped iterations, totaling 61,440 logical payloads. The
+following counts divide by logical payloads rather than verified
+groups.
+
+| Logical payload | Payloads grouped | Instructions per logical payload | Reduction |
+| --- | ---: | ---: | ---: |
+| 1 KiB | 1 | 32,623.4 | 0.00% |
+| 1 KiB | 4 | 22,930.8 | 29.71% |
+| 1 KiB | 16 | 20,452.5 | 37.31% |
+| 16 KiB | 1 | 327,188.1 | 0.00% |
+| 16 KiB | 2 | 326,262.6 | 0.28% |
+| 16 KiB | 4 | 325,809.2 | 0.42% |
+
+The reduction is concentrated in 1 KiB payloads. At 16 KiB, each
+logical payload already fills a TLS record, so combining buffers
+saves less than 0.5%. This in-memory test groups bytes on all three
+legs. The relay can only group messages that share a connection.
+For the fixed echo workload that makes the shared device carrier
+the relevant place to test, with consumer connections continuing to
+carry their own TLS records. A useful prototype would group only
+already-ready frames and respect flush deadlines, byte charges and
+rotation barriers. The in-memory figures do not establish such a
+prototype's end-to-end savings.
+
+Run the [packing driver](experiments/compare-packed-records.py)
+with the same fixture checkout and optimized binary used for the
+backend screen. The driver captures instruction counts only in its
+CSV.
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)
