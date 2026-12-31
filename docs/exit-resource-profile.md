@@ -2749,6 +2749,23 @@ consumer TLS path and 111 on the device TLS path. Most relay
 run also sampled the AWS-LC GCM data path frequently. The table
 reports observed stack leaves, including time spent waiting within I/O.
 
+A second variant releases only storage adopted from a single owned
+large frame, keeping the normal output allocation for batches of
+smaller frames. All 52 standalone codec tests passed, including the
+specific small-frame batch capacity check. The [16 follow-up trials](published-device-websocket-owned-buffer-samples.csv) verified 393,216
+exchanges with the same setup.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 664,479 → 666,159 | 0.705 → 0.760 | 2,855 → 2,821 | 240 → 240 |
+| 64 × 1 KiB | 176,641 → 176,536 | 0.948 → 0.951 | 3,455 → 3,461 | 240 → 240 |
+
+The large-message heap fell by 33.4 KiB and instructions and
+switches rose in every pair. Median p99 rose from 1.74 to 1.86 ms.
+Small-message instructions and switches changed by less than 0.5%.
+Median p99 fell from 2.15 to 2.04 ms. The second variant was also
+discarded.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
