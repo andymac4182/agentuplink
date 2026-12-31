@@ -69,6 +69,28 @@ async fn check_keyspace_commands(p: &mut Probe<'_>) {
     check_randomkey(p).await;
     check_touch(p).await;
     check_dump_restore(p).await;
+    check_database_moves(p).await;
+}
+
+// The semantic gate starts a separate disposable Redis for each lane.
+// Restore the original database before the rest of the gate runs.
+async fn check_database_moves(p: &mut Probe<'_>) {
+    let (anchor, moving) = (
+        "semantics:keyspace:db:anchor",
+        "semantics:keyspace:db:moving",
+    );
+    p.status(&["SET", anchor, "db-zero"], "OK").await;
+    p.status(&["SET", moving, "relocated"], "OK").await;
+    p.integer(&["MOVE", moving, "1"], 1).await;
+    p.integer(&["MOVE", moving, "1"], 0).await;
+    p.null(&["GET", moving]).await;
+
+    p.status(&["SWAPDB", "0", "1"], "OK").await;
+    p.null(&["GET", anchor]).await;
+    p.bulk(&["GET", moving], "relocated").await;
+    p.status(&["SWAPDB", "0", "1"], "OK").await;
+    p.bulk(&["GET", anchor], "db-zero").await;
+    p.null(&["GET", moving]).await;
 }
 
 async fn check_keys(p: &mut Probe<'_>) {
