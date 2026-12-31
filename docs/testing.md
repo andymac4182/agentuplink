@@ -750,6 +750,23 @@ and persistent fields, `NX`, `XX`, `GT`, `LT`, `HGETDEL`, `HGETEX` and
 intact. Redis 7.2.17 and Valkey 8.1.13 advertised none of these commands and
 skipped those checks.
 
+[Script, function and blocking cases](evidence/mesh/resp2-semantics-20faf466c.json)
+at `20faf466c` passed all 38 cases on each of the five servers. The same
+Linux arm64 executable ran in all five containers. Redis 8.10.3 on macOS
+passed the 38 cases on both Rust 1.100.1 and 1.95.0.
+
+- Both lanes check the [Lua script and function results](../crates/redis-transport/tests/support/semantics/scripting.rs),
+  including loaded digests, read-only refusals with unchanged data, missing
+  scripts, library metadata, and removal of only the test library. Function
+  flags are RESP2 status strings.
+- [Blocking list, sorted-set and stream cases](../crates/redis-transport/tests/support/semantics/leased.rs)
+  require a lease. The timeout response is a null array, including for
+  `BRPOPLPUSH` and `BLMOVE`. A subsequent missing `GET` on the same lease
+  returns a null bulk string. Generic `MONITOR` fails before dispatch and the
+  lease still answers `PING`.
+- Only Redis 8.10.3 advertised `LMOVEM` and `BLMOVEM` in this matrix. The
+  tests verify the element order and the remaining contents of both lists.
+
 The real server supplies the top-level and nested `COMMAND` inventory.
 The routing test classifies each entry alone and in a pipeline. For
 every shared and leased entry the [framing fixture](../crates/redis-transport/tests/support/resp2_inventory.rs)
