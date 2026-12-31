@@ -1,0 +1,367 @@
+diff --git a/crates/tunnel-exit-core/src/lib.rs b/crates/tunnel-exit-core/src/lib.rs
+index c360e8ccc..8ede00fae 100644
+--- a/crates/tunnel-exit-core/src/lib.rs
++++ b/crates/tunnel-exit-core/src/lib.rs
+@@ -36,16 +36,13 @@ use std::{
+     error::Error,
+     fmt,
+     net::SocketAddr,
++    pin::Pin,
+     sync::{
+         Arc,
+         atomic::{AtomicBool, AtomicUsize, Ordering},
+     },
+-    time::{Duration, Instant, SystemTime},
+-};
+-#[cfg(feature = "masque")]
+-use std::{
+-    pin::Pin,
+     task::{Context, Poll},
++    time::{Duration, Instant, SystemTime},
+ };
+ use tokio::{
+     sync::{mpsc, oneshot, watch},
+@@ -354,20 +351,64 @@ impl futures_util::Sink<Message> for ClientWebSocket {
+ }
+ 
+ type ClientStream = futures_util::stream::SplitStream<ClientWebSocket>;
+-type ClientSink = futures_util::stream::SplitSink<ClientWebSocket, Message>;
++type SplitClientSink = futures_util::stream::SplitSink<ClientWebSocket, Message>;
+ type SupervisorJoin = JoinHandle<Result<(), CoreError>>;
+ 
++struct ClientSink {
++    inner: SplitClientSink,
++    #[cfg(feature = "masque")]
++    websocket: bool,
++}
++
++impl ClientSink {
++    fn uses_websocket(&self) -> bool {
++        #[cfg(feature = "masque")]
++        return self.websocket;
++        #[cfg(not(feature = "masque"))]
++        true
++    }
++}
++
++impl futures_util::Sink<Message> for ClientSink {
++    type Error = <SplitClientSink as futures_util::Sink<Message>>::Error;
++
++    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++        Pin::new(&mut self.get_mut().inner).poll_ready(cx)
++    }
++
++    fn start_send(self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
++        Pin::new(&mut self.get_mut().inner).start_send(item)
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
++    }
++
++    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++        Pin::new(&mut self.get_mut().inner).poll_close(cx)
++    }
++}
++
+ fn split_device_socket(socket: ClientWebSocket) -> (ClientSink, ClientStream) {
+     limit_unsent(&socket);
+     #[cfg(feature = "masque")]
+-    let socket = {
++    let (socket, websocket) = {
+         let mut socket = socket;
+         if let ClientWebSocket::Masque(inner) = &mut socket {
+             inner.enable_auto_pong();
+         }
+-        socket
++        let websocket = matches!(socket, ClientWebSocket::WebSocket(_));
++        (socket, websocket)
+     };
+-    socket.split()
++    let (inner, stream) = socket.split();
++    (
++        ClientSink {
++            inner,
++            #[cfg(feature = "masque")]
++            websocket,
++        },
++        stream,
++    )
+ }
+ 
+ fn limit_unsent(socket: &ClientWebSocket) {
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs b/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
+index 0db090e41..5d74666de 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/session_loop.rs
+@@ -709,6 +709,16 @@ async fn carrier_reader_loop(
+     .await;
+ }
+ 
++/// Bytes of an owned binary WebSocket message as sent by a masked client.
++pub(super) fn masked_websocket_bytes(payload_len: usize) -> usize {
++    payload_len
++        + match payload_len {
++            0..=125 => 6,
++            126..=65_535 => 8,
++            _ => 14,
++        }
++}
++
+ /// Send a queued frame, and with it what is queued behind it, up to about one
+ /// TLS record: many small frames then cost one write instead of one each. It
+ /// takes only what is there already, so a lone frame never waits. The command
+@@ -717,15 +727,30 @@ pub(super) async fn send_queued<S: futures_util::Sink<Message> + Unpin>(
+     sink: &mut S,
+     mut first: QueuedCarrierFrame,
+     queue: &mut mpsc::Receiver<CarrierCommand>,
++    websocket: bool,
+ ) -> Result<Option<CarrierCommand>, S::Error> {
++    let batch_bytes = |payload_len| {
++        if websocket {
++            masked_websocket_bytes(payload_len)
++        } else {
++            payload_len
++        }
++    };
++    let mut size = batch_bytes(first.bytes_len);
+     // The first frame owns the whole batch's reservation until flush or
+     // cancellation. All bytes were already charged against the same limit.
+     let mut after = None;
+     sink.feed(Message::Binary(std::mem::take(&mut first.bytes).into()))
+         .await?;
+-    while first.bytes_len < WRITE_BATCH_BYTES {
++    while size < WRITE_BATCH_BYTES {
+         match queue.try_recv() {
+             Ok(CarrierCommand::Frame(mut frame)) if Arc::ptr_eq(&first.budget, &frame.budget) => {
++                let next_size = batch_bytes(frame.bytes_len);
++                if websocket && size + next_size > WRITE_BATCH_BYTES {
++                    after = Some(CarrierCommand::Frame(frame));
++                    break;
++                }
++                size += next_size;
+                 first.bytes_len += std::mem::take(&mut frame.bytes_len);
+                 let bytes = std::mem::take(&mut frame.bytes);
+                 drop(frame);
+@@ -763,6 +788,7 @@ async fn carrier_writer_loop(
+     mut warm: Option<WarmWriting>,
+ ) {
+     let mut explicit_close = false;
++    let websocket = sink.uses_websocket();
+     // What followed the last batch in the queue. It goes before the queue.
+     let mut after_batch = None;
+     loop {
+@@ -840,7 +866,7 @@ async fn carrier_writer_loop(
+         };
+         match command {
+             CarrierCommand::Frame(frame) => {
+-                let write = send_queued(&mut sink, frame, &mut receiver);
++                let write = send_queued(&mut sink, frame, &mut receiver, websocket);
+                 let result = tokio::time::timeout(M2_WRITER_TIMEOUT, write).await;
+                 match result {
+                     // Real traffic uses the socket now, so filler is over for
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/tests/c240_actor_loop.rs b/crates/tunnel-exit-core/src/m2_runtime/tests/c240_actor_loop.rs
+index b6875048a..6b7056730 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/tests/c240_actor_loop.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/tests/c240_actor_loop.rs
+@@ -811,8 +811,8 @@ impl Fixture {
+             ),
+             None => (None, None),
+         };
+-        let (control_sink, control_stream) = control.split();
+-        let (data_sink, data_stream) = data.split();
++        let (control_sink, control_stream) = crate::split_device_socket(control);
++        let (data_sink, data_stream) = crate::split_device_socket(data);
+         let cancellation = CancellationToken::new();
+         let session = SessionInfo {
+             session_id: "session".to_owned(),
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/tests/read_gate_and_loop.rs b/crates/tunnel-exit-core/src/m2_runtime/tests/read_gate_and_loop.rs
+index ba0c4c61d..5bffaa595 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/tests/read_gate_and_loop.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/tests/read_gate_and_loop.rs
+@@ -162,8 +162,8 @@ async fn m6c120_read_gate_on_real_session_loop(with_prepare: bool) -> Result<(),
+     let _gate_guard = ControlWriterGateGuard(gate.clone());
+     let (control_client, mut control_peer) = test_websocket_pair().await?;
+     let (data_client, mut data_peer) = test_websocket_pair().await?;
+-    let (control_sink, control_stream) = control_client.split();
+-    let (data_sink, data_stream) = data_client.split();
++    let (control_sink, control_stream) = crate::split_device_socket(control_client);
++    let (data_sink, data_stream) = crate::split_device_socket(data_client);
+     let cancellation = CancellationToken::new();
+     let (readiness, _readiness_receiver) = watch::channel(Readiness::Connecting);
+     let (status, status_receiver) = watch::channel(ConnectionStatus::default());
+@@ -354,8 +354,8 @@ async fn pending_open_does_not_starve_cancel_on_real_session_control_loop() -> R
+ 
+     let (control_client, mut control_peer) = test_websocket_pair().await?;
+     let (data_client, mut data_peer) = test_websocket_pair().await?;
+-    let (control_sink, control_stream) = control_client.split();
+-    let (data_sink, data_stream) = data_client.split();
++    let (control_sink, control_stream) = crate::split_device_socket(control_client);
++    let (data_sink, data_stream) = crate::split_device_socket(data_client);
+     let cancellation = CancellationToken::new();
+     let (readiness, _readiness_receiver) = watch::channel(Readiness::Connecting);
+     let (status, _status_receiver) = watch::channel(ConnectionStatus::default());
+@@ -482,8 +482,8 @@ async fn an_owner_that_never_forgets_makes_the_session_give_up_with_a_typed_caus
+ -> Result<(), String> {
+     let (control_client, mut control_peer) = test_websocket_pair().await?;
+     let (data_client, mut data_peer) = test_websocket_pair().await?;
+-    let (control_sink, control_stream) = control_client.split();
+-    let (data_sink, data_stream) = data_client.split();
++    let (control_sink, control_stream) = crate::split_device_socket(control_client);
++    let (data_sink, data_stream) = crate::split_device_socket(data_client);
+     let cancellation = CancellationToken::new();
+     let (readiness, readiness_receiver) = watch::channel(Readiness::Connecting);
+     let (status, _status_receiver) = watch::channel(ConnectionStatus::default());
+@@ -596,8 +596,8 @@ async fn m6c196_retention_exhausted_at_the_live_limit_gives_up_after_the_streams
+ -> Result<(), String> {
+     let (control_client, mut control_peer) = test_websocket_pair().await?;
+     let (data_client, mut data_peer) = test_websocket_pair().await?;
+-    let (control_sink, control_stream) = control_client.split();
+-    let (data_sink, data_stream) = data_client.split();
++    let (control_sink, control_stream) = crate::split_device_socket(control_client);
++    let (data_sink, data_stream) = crate::split_device_socket(data_client);
+     let cancellation = CancellationToken::new();
+     let (readiness, readiness_receiver) = watch::channel(Readiness::Connecting);
+     let (status, _status_receiver) = watch::channel(ConnectionStatus::default());
+@@ -922,8 +922,8 @@ async fn paused_control_reads_pause_the_open_retention_give_up_clock() -> Result
+     let _gate_guard = ControlWriterGateGuard(gate.clone());
+     let (control_client, mut control_peer) = test_websocket_pair().await?;
+     let (data_client, mut data_peer) = test_websocket_pair().await?;
+-    let (control_sink, control_stream) = control_client.split();
+-    let (data_sink, data_stream) = data_client.split();
++    let (control_sink, control_stream) = crate::split_device_socket(control_client);
++    let (data_sink, data_stream) = crate::split_device_socket(data_client);
+     let cancellation = CancellationToken::new();
+     let (readiness, _readiness_receiver) = watch::channel(Readiness::Connecting);
+     let (status, _status_receiver) = watch::channel(ConnectionStatus::default());
+@@ -1187,8 +1187,8 @@ async fn a_stop_inside_the_forget_barrier_tick_is_reported_as_stopped_by_the_rea
+ 
+     let (control_client, _control_peer) = test_websocket_pair().await?;
+     let (data_client, _data_peer) = test_websocket_pair().await?;
+-    let (control_sink, control_stream) = control_client.split();
+-    let (data_sink, data_stream) = data_client.split();
++    let (control_sink, control_stream) = crate::split_device_socket(control_client);
++    let (data_sink, data_stream) = crate::split_device_socket(data_client);
+     let cancellation = CancellationToken::new();
+     let (readiness, readiness_receiver) = watch::channel(Readiness::Connecting);
+     let (status, _status_receiver) = watch::channel(ConnectionStatus::default());
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/tests/reserved_openings.rs b/crates/tunnel-exit-core/src/m2_runtime/tests/reserved_openings.rs
+index 37fd0f9f8..92503a6ce 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/tests/reserved_openings.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/tests/reserved_openings.rs
+@@ -1053,7 +1053,7 @@ async fn a_late_offer_of_its_own_is_left_out_and_the_session_goes_on() {
+         .try_send(Message::Text("after".into()))
+         .expect("the writer has room");
+     let (client, mut peer) = super::test_websocket_pair().await.expect("a socket");
+-    let (sink, _stream) = client.split();
++    let (sink, _stream) = crate::split_device_socket(client);
+     let (failure, mut failed) = mpsc::channel(1);
+     let stop = CancellationToken::new();
+     let writer = tokio::spawn(crate::writer_loop(
+diff --git a/crates/tunnel-exit-core/src/m2_runtime/tests/writer_batches.rs b/crates/tunnel-exit-core/src/m2_runtime/tests/writer_batches.rs
+index 9540c294e..68c0dd82e 100644
+--- a/crates/tunnel-exit-core/src/m2_runtime/tests/writer_batches.rs
++++ b/crates/tunnel-exit-core/src/m2_runtime/tests/writer_batches.rs
+@@ -58,7 +58,7 @@ fn a_lone_frame_is_written_at_once() {
+     let (_tx, mut queue) = mpsc::channel(8);
+     let mut socket = Socket::default();
+     // One poll: it waits for no second frame.
+-    let after = send_queued(&mut socket, frame(&budget, vec![7; 60]), &mut queue)
++    let after = send_queued(&mut socket, frame(&budget, vec![7; 60]), &mut queue, true)
+         .now_or_never()
+         .expect("a lone frame does not wait")
+         .expect("written");
+@@ -83,7 +83,7 @@ fn queued_frames_go_in_order_in_one_write_and_a_barrier_follows_them() {
+         .expect("room in the queue");
+     put(vec![100; 60]);
+     let mut socket = Socket::default();
+-    let after = send_queued(&mut socket, frame(&budget, vec![0; 60]), &mut queue)
++    let after = send_queued(&mut socket, frame(&budget, vec![0; 60]), &mut queue, true)
+         .now_or_never()
+         .expect("nothing blocks")
+         .expect("written");
+@@ -109,14 +109,15 @@ fn a_blocked_batch_counts_as_queued_until_it_is_written() {
+         ..Socket::default()
+     };
+     let first = frame(&budget, vec![1; 1024]);
+-    let mut write = Box::pin(send_queued(&mut socket, first, &mut queue));
++    let mut write = Box::pin(send_queued(&mut socket, first, &mut queue, true));
+     assert!(write.as_mut().now_or_never().is_none());
+     assert_eq!(budget.current(), 101 * 1024);
+     assert!(budget.carrier_drained.notified().now_or_never().is_none());
+     drop(write);
+     assert!(budget.carrier_drained.notified().now_or_never().is_some());
+-    // About one record was taken, and no more.
+-    assert_eq!(socket.fed.len() * 1024, crate::WRITE_BATCH_BYTES);
++    // The first 15 frames fit with their masked WebSocket headers. Dropping
++    // the blocked batch also releases the 16th frame deferred for a later write.
++    assert_eq!(socket.fed.len(), 15);
+     assert_eq!(budget.current(), 85 * 1024);
+ }
+ 
+@@ -128,7 +129,7 @@ fn a_frame_using_another_budget_stays_charged_until_its_own_write() {
+     tx.try_send(CarrierCommand::Frame(frame(&other, vec![1; 58])))
+         .unwrap();
+     let mut socket = Socket::default();
+-    let after = send_queued(&mut socket, frame(&first, vec![0; 60]), &mut queue)
++    let after = send_queued(&mut socket, frame(&first, vec![0; 60]), &mut queue, true)
+         .now_or_never()
+         .unwrap()
+         .unwrap();
+@@ -138,10 +139,55 @@ fn a_frame_using_another_budget_stays_charged_until_its_own_write() {
+     let Some(CarrierCommand::Frame(next)) = after else {
+         panic!("the next frame must follow the batch");
+     };
+-    send_queued(&mut socket, next, &mut queue)
++    send_queued(&mut socket, next, &mut queue, true)
+         .now_or_never()
+         .unwrap()
+         .unwrap();
+     assert_eq!(socket.flushed, [1, 2]);
+     assert_eq!(other.current(), 0);
+ }
++
++#[test]
++fn masked_headers_defer_the_next_frame_ahead_of_a_barrier() {
++    let budget = Arc::new(QueueBudget::new(1024 * 1024));
++    let (tx, mut queue) = mpsc::channel(4);
++    let first = frame(&budget, vec![0; crate::WRITE_BATCH_BYTES - 70]);
++    tx.try_send(CarrierCommand::Frame(frame(&budget, vec![1; 60])))
++        .unwrap();
++    tx.try_send(CarrierCommand::Barrier).unwrap();
++    let mut socket = Socket::default();
++    let after = send_queued(&mut socket, first, &mut queue, true)
++        .now_or_never()
++        .unwrap()
++        .unwrap();
++    assert_eq!(socket.flushed, [1]);
++    assert_eq!(budget.current(), 60);
++    let Some(CarrierCommand::Frame(next)) = after else {
++        panic!("the next frame must precede the barrier");
++    };
++    let after = send_queued(&mut socket, next, &mut queue, true)
++        .now_or_never()
++        .unwrap()
++        .unwrap();
++    assert!(matches!(after, Some(CarrierCommand::Barrier)));
++    assert_eq!(socket.flushed, [1, 2]);
++    assert_eq!(socket.fed[1], [1; 60]);
++    assert_eq!(budget.current(), 0);
++}
++
++#[test]
++fn a_message_carrier_keeps_its_existing_payload_batch_boundary() {
++    let budget = Arc::new(QueueBudget::new(1024 * 1024));
++    let (tx, mut queue) = mpsc::channel(2);
++    let first = frame(&budget, vec![0; crate::WRITE_BATCH_BYTES - 10]);
++    tx.try_send(CarrierCommand::Frame(frame(&budget, vec![1; 60])))
++        .unwrap();
++    let mut socket = Socket::default();
++    let after = send_queued(&mut socket, first, &mut queue, false)
++        .now_or_never()
++        .unwrap()
++        .unwrap();
++    assert!(after.is_none());
++    assert_eq!(socket.flushed, [2]);
++    assert_eq!(budget.current(), 0);
++}

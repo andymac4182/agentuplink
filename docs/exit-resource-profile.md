@@ -2856,6 +2856,25 @@ Apply the emission patch to `d6aa76c04` in an isolated worktree.
 Run `cargo run --locked -p tunnel-rush --example websocket_tls_emission`
 through MBX. All 32 cases verified all payloads on the arm64 Mac.
 
+#### Count the exit writer's masked WebSocket headers
+
+The [exit writer patch](experiments/exit-websocket-record-budget.patch)
+counts 6, 8 or 14 header bytes per binary frame, including the client
+mask. The socket selects the accounting when it splits the active
+carrier, so a MASQUE data carrier retains its payload-based batch
+limit. A refused addition keeps its reservation and goes first in
+the next batch. The first frame still sends immediately even if it
+requires more than one TLS record.
+
+Apply the patch to `8033e5afa`. Formatting passed and each of the
+default and MASQUE-enabled builds passed six focused writer tests
+through MBX. The tests cover masked headers at the batch boundary,
+FIFO order around barriers, queue charges while flush is blocked,
+and the existing payload limit for message carriers. These are
+in-memory tests. Compare both authenticated workloads on a quiet
+Mac to check the trade-off between TLS records, flushes and observed
+switches. Real-socket and rotation checks remain pending.
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)
