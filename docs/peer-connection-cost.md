@@ -342,6 +342,22 @@ per second was 15.14 µs idle and 54.68 µs active. Active CPU cost was
 91.13 µs per verified reply. Both endpoints and the load driver ran
 on the same host.
 
+The [Linux repeat at `6c7c4d410`](https://github.com/andymac4182/agentuplink/actions/runs/52980140586)
+verified 719,994 responses over 60 seconds with all 20,000 links
+replying. The average was 11,999.90 verified responses per second and
+the slowest second reached 11,835. Six offers were unsent. The run
+recorded zero errors and zero replies after the window. Scheduled-to-response
+latency was 1.107 ms at p50 and 2.834 ms at p99.
+
+| Per-pair cost | Idle | Active |
+| --- | ---: | ---: |
+| Process RSS (KiB) | 120.14 | 133.65 |
+| Process CPU (µs per second) | 13.82 | 50.15 |
+
+The active process used 83.58 µs of CPU per verified reply. These are
+single-run values from the hosted Linux runner using four Tokio workers,
+with both endpoints and the load driver on the same host.
+
 The ignored `sustained_peer_capacity` test keeps one authenticated
 HTTP/3 connection per destination and rotates 1 KiB echoes through all
 of them. The client and server share the process. This isolates the
