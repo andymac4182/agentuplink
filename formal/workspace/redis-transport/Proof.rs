@@ -444,7 +444,8 @@ fn stream_reads_block_only_before_streams() {
                 b"BLOCK",
                 b"0",
             ]
-            .into_iter(),
+            .iter()
+            .copied(),
         )
     } else {
         place_of(
@@ -456,7 +457,8 @@ fn stream_reads_block_only_before_streams() {
                 b"BLOCK",
                 b"0",
             ]
-            .into_iter(),
+            .iter()
+            .copied(),
         )
     };
     let expected = if block_before_streams {

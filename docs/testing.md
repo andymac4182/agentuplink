@@ -735,6 +735,21 @@ must return the expected server code at the reply stage with an answered
 outcome. Follow-up reads check that a rejected write left the data intact.
 Each server passed all 38 tests and the fixture cleanup check.
 
+[Queue, set, string and hash operations](evidence/mesh/resp2-semantics-0f688b4be.json)
+at `0f688b4be` passed the same 190 cases and five cleanup checks. Both lanes
+distinguish a null bulk string from a null array. They check list moves and
+the nested `LMPOP` result, set algebra, hash updates, binary `LCS IDX` matches
+and absolute key expiry times. One [feature table](../crates/redis-transport/tests/support/semantics/capabilities.rs)
+selects optional cases from the server version and `COMMAND INFO`.
+
+Redis 8.4.0, Redis 8.10.3 and Valkey 9.2.2 advertised all 12
+[hash-field commands](../crates/redis-transport/tests/support/semantics/hash_expiry.rs).
+Tests check relative and absolute deadlines against the server clock, missing
+and persistent fields, `NX`, `XX`, `GT`, `LT`, `HGETDEL`, `HGETEX` and
+`HSETEX`. Failed conditional writes leave the original fields and expiry
+intact. Redis 7.2.17 and Valkey 8.1.13 advertised none of these commands and
+skipped those checks.
+
 The real server supplies the top-level and nested `COMMAND` inventory.
 The routing test classifies each entry alone and in a pipeline. For
 every shared and leased entry the [framing fixture](../crates/redis-transport/tests/support/resp2_inventory.rs)
