@@ -119,7 +119,15 @@ pub async fn run_with_extensions<S: StopSource, O: Observer>(
     }
     extensions
         .validate(&options.config)
-        .map_err(SupervisorError::from_client)?;
+        .map_err(|error| match error {
+            // Conflicting credential sources are a host configuration error.
+            ClientError::Config(error) => SupervisorError {
+                cause: Cause::ConfigError,
+                message: error.to_string(),
+                retryable: false,
+            },
+            other => SupervisorError::from_client(other),
+        })?;
     let SupervisorOptions {
         mut config,
         reconnect,
