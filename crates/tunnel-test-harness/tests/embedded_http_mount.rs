@@ -179,10 +179,15 @@ async fn send(
             HeaderValue::from_str(value).expect("synthetic header value"),
         );
     }
-    let response = timeout(CONNECT_TIMEOUT, sender.send_request(request))
-        .await
-        .expect("HTTP response head arrives")
-        .expect("HTTP request completes");
+    // Collecting the last body does not guarantee that Hyper has made the
+    // HTTP/1 connection ready again. Keep both waits under one deadline.
+    let response = timeout(CONNECT_TIMEOUT, async {
+        sender.ready().await?;
+        sender.send_request(request).await
+    })
+    .await
+    .expect("HTTP response head arrives")
+    .expect("HTTP request completes");
     let status = response.status();
     let body = response
         .into_body()
