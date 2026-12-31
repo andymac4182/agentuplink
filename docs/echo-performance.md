@@ -1001,6 +1001,24 @@ and 3,511 encodings larger than 512 bytes. A separate stack-buffer
 prototype also saved one allocation on short messages but increased
 median encoding time by 7–17% on those cases and 42% on the long case.
 
+### Redis catalog allocation changes
+
+Catalog handles now share the connections, authority state and namespace
+storage. Per-handle incarnation configuration still belongs to the handle.
+Key construction reserves the final string once and writes its UUID and
+escaped components into that string.
+
+In the working-tree component comparison, a configured handle clone
+requested four allocations and 119 bytes. The shared-handle variant
+requested zero allocations across 100,000 clones per trial. This comparison
+isolates cloning from command execution. The matched release benchmarks
+above preceded the catalog commit.
+
+The published catalog change is `b371f7084`. The tested patch at
+`99b9a1750` passed strict catalog Clippy, 216 tests in the standard catalog
+suite and 28 live Redis catalog tests. The live checks include a clone test
+that verifies shared storage and independent incarnation configuration.
+
 ## Blocked writers and grant renewals
 
 These follow-up changes came after the isolated release comparison. They
