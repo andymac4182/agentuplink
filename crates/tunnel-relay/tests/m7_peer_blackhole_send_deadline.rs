@@ -52,7 +52,10 @@ use tunnel_cluster::{
 use tunnel_relay::{
     InboundPeerRequest, PeerBindingProvider, PeerIngressHandler, PeerRuntime, PeerRuntimeError,
     membership_runtime::PeerAdmissionCancellation,
-    peer_runtime::{PeerAdmissionCancellationFuture, PeerBindingFuture, PeerIngressHandlerFuture},
+    peer_runtime::{
+        ForwardHints, PeerAdmissionCancellationFuture, PeerBindingFuture, PeerIngressHandlerFuture,
+        PeerOpenDiagnostic,
+    },
     routing::{OwnerRoute, OwnerRouter, RelayIdentity},
 };
 use tunnel_transport::{
@@ -88,6 +91,7 @@ const MAX_RECORDS: usize = 64;
 const SEND_BUDGET_SLACK: Duration = Duration::from_secs(6);
 /// Budget for joining the pump after its send elapsed.
 const JOIN_BUDGET: Duration = Duration::from_secs(5);
+const RESPONSE_BOUND: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 struct BlackholeProvider {
@@ -205,22 +209,46 @@ impl PeerBindingProvider for BlackholeProvider {
 #[derive(Clone)]
 struct BlackholeHandler {
     accepted: Arc<AtomicUsize>,
+    blackholed_dispatches: Arc<AtomicUsize>,
+    sibling_dispatches: Arc<AtomicUsize>,
     accepted_notify: Arc<tokio::sync::Notify>,
 }
 
 impl PeerIngressHandler for BlackholeHandler {
     fn handle(&self, request: InboundPeerRequest) -> PeerIngressHandlerFuture {
         let accepted = Arc::clone(&self.accepted);
+        let blackholed_dispatches = Arc::clone(&self.blackholed_dispatches);
+        let sibling_dispatches = Arc::clone(&self.sibling_dispatches);
         let accepted_notify = Arc::clone(&self.accepted_notify);
         Box::pin(async move {
-            // Retaining the request without reading it is the blackhole: the
-            // stream stays admitted, nothing is consumed, and no response is
-            // produced.
-            let _request = request;
+            let blackholed = request.envelope().request_id == "m7-blackhole-open";
             accepted.fetch_add(1, Ordering::AcqRel);
-            accepted_notify.notify_waiters();
-            pending::<()>().await;
-            Ok(())
+            if blackholed {
+                blackholed_dispatches.fetch_add(1, Ordering::AcqRel);
+            } else {
+                sibling_dispatches.fetch_add(1, Ordering::AcqRel);
+            }
+            accepted_notify.notify_one();
+            if blackholed {
+                // Retaining the request without reading it is the blackhole:
+                // the stream stays admitted, nothing is consumed, and no
+                // response is produced.
+                let _request = request;
+                pending::<()>().await;
+                return Ok(());
+            }
+            let (mut send, mut recv) = request.split();
+            let record = recv.recv_message().await?.ok_or(PeerRuntimeError::Closed)?;
+            if record.kind() != PeerRecordKind::ConsumerChunk
+                || recv.recv_message().await?.is_some()
+            {
+                return Err(PeerRuntimeError::Closed);
+            }
+            let body = record.body().to_vec();
+            send.respond(http::StatusCode::OK).await?;
+            send.send_message(PeerRecordKind::ConsumerChunk, &body)
+                .await?;
+            send.finish().await
         })
     }
 }
@@ -296,6 +324,8 @@ struct BlackholeFixture {
     destination_binding: VerifiedPeerBinding,
     provider: BlackholeProvider,
     accepted: Arc<AtomicUsize>,
+    blackholed_dispatches: Arc<AtomicUsize>,
+    sibling_dispatches: Arc<AtomicUsize>,
     accepted_notify: Arc<tokio::sync::Notify>,
     max_stream_permits: usize,
     cancel: CancellationToken,
@@ -393,9 +423,13 @@ impl BlackholeFixture {
             DESTINATION_BOOT,
         ));
         let accepted = Arc::new(AtomicUsize::new(0));
+        let blackholed_dispatches = Arc::new(AtomicUsize::new(0));
+        let sibling_dispatches = Arc::new(AtomicUsize::new(0));
         let accepted_notify = Arc::new(tokio::sync::Notify::new());
         let handler = BlackholeHandler {
             accepted: Arc::clone(&accepted),
+            blackholed_dispatches: Arc::clone(&blackholed_dispatches),
+            sibling_dispatches: Arc::clone(&sibling_dispatches),
             accepted_notify: Arc::clone(&accepted_notify),
         };
         let server = PeerServer::new(
@@ -418,6 +452,8 @@ impl BlackholeFixture {
             destination_binding,
             provider,
             accepted,
+            blackholed_dispatches,
+            sibling_dispatches,
             accepted_notify,
             max_stream_permits,
             cancel,
@@ -567,13 +603,35 @@ struct PumpOutcome {
     follow_up_elapsed: Duration,
 }
 
-async fn run_case(fixture: &BlackholeFixture) -> Result<(), String> {
+#[derive(Clone, Copy)]
+enum Path {
+    Device,
+    ForwardedHttp,
+}
+
+async fn run_case(fixture: &BlackholeFixture, path: Path) -> Result<(), String> {
     let route = owner_route(&fixture.destination_binding);
-    let exchange = fixture
-        .source_runtime
-        .open(&route, health_envelope("m7-blackhole-open"))
-        .await
-        .map_err(|error| format!("blackhole stream open failed: {error}"))?;
+    let request = health_envelope("m7-blackhole-open");
+    let runtime = &fixture.source_runtime;
+    let (exchange, kind) = match path {
+        Path::Device => (
+            runtime.open(&route, request).await,
+            PeerRecordKind::CompleteDeviceData,
+        ),
+        Path::ForwardedHttp => (
+            runtime
+                .open_forwarded_http(
+                    &route,
+                    request,
+                    &PeerOpenDiagnostic::new(),
+                    ForwardHints::NONE,
+                    None,
+                )
+                .await,
+            PeerRecordKind::ConsumerChunk,
+        ),
+    };
+    let exchange = exchange.map_err(|error| format!("blackhole stream open failed: {error}"))?;
 
     // The handler must have taken the request without reading it before the
     // writer starts, so the stall is the peer's refusal to consume rather
@@ -605,20 +663,14 @@ async fn run_case(fixture: &BlackholeFixture) -> Result<(), String> {
     let pump: JoinHandle<Result<PumpOutcome, String>> = tokio::spawn(async move {
         for index in 0..MAX_RECORDS {
             let started = Instant::now();
-            match send
-                .send_message(PeerRecordKind::CompleteDeviceData, &body)
-                .await
-            {
+            match send.send_message(kind, &body).await {
                 Ok(()) => continue,
                 Err(error) => {
                     let blocked_send = started.elapsed();
                     // A cancelled stream must refuse further writes promptly
                     // instead of parking on the same blackhole again.
                     let follow_up_started = Instant::now();
-                    let follow_up = send
-                        .send_message(PeerRecordKind::CompleteDeviceData, &body)
-                        .await
-                        .err();
+                    let follow_up = send.send_message(kind, &body).await.err();
                     return Ok(PumpOutcome {
                         records_sent: index,
                         blocked_send,
@@ -646,6 +698,12 @@ async fn run_case(fixture: &BlackholeFixture) -> Result<(), String> {
 
     if outcome.records_sent == 0 {
         return Err("the writer failed before any record reached the wire".to_owned());
+    }
+    if fixture.blackholed_dispatches.load(Ordering::Acquire) != 1 {
+        return Err(format!(
+            "the blackholed forwarded request must have one actual dispatch witness: {}",
+            fixture.blackholed_dispatches.load(Ordering::Acquire)
+        ));
     }
     if !matches!(
         outcome.error,
@@ -723,13 +781,85 @@ async fn run_case(fixture: &BlackholeFixture) -> Result<(), String> {
         ));
     }
 
+    if matches!(path, Path::Device) {
+        return Ok(());
+    }
+
+    // A separate forwarded request can reuse the returned stream capacity.
+    // Its unique request ID and dispatch counter make a replay of the
+    // ambiguous blackholed request observable at the owner boundary.
+    let sibling = fixture
+        .source_runtime
+        .open_forwarded_http(
+            &route,
+            health_envelope("m7-blackhole-sibling"),
+            &PeerOpenDiagnostic::new(),
+            ForwardHints::NONE,
+            None,
+        )
+        .await
+        .map_err(|error| format!("blackhole sibling open failed: {error}"))?;
+    let (mut sibling_send, mut sibling_recv) = sibling.split();
+    sibling_send
+        .send_message(PeerRecordKind::ConsumerChunk, b"healthy sibling")
+        .await
+        .map_err(|error| format!("blackhole sibling request failed: {error}"))?;
+    sibling_send
+        .finish()
+        .await
+        .map_err(|error| format!("blackhole sibling request finish failed: {error}"))?;
+    let sibling_response = timeout(RESPONSE_BOUND, sibling_recv.accept_response())
+        .await
+        .map_err(|_| "blackhole sibling response head timed out".to_owned())?
+        .map_err(|error| format!("blackhole sibling response head failed: {error}"))?;
+    if sibling_response.status() != http::StatusCode::OK {
+        return Err(format!(
+            "blackhole sibling returned {}",
+            sibling_response.status()
+        ));
+    }
+    let sibling_record = sibling_recv
+        .recv_message()
+        .await
+        .map_err(|error| format!("blackhole sibling response record failed: {error}"))?
+        .ok_or_else(|| "blackhole sibling response ended before its body".to_owned())?;
+    if sibling_record.kind() != PeerRecordKind::ConsumerChunk
+        || sibling_record.body() != b"healthy sibling"
+        || sibling_recv
+            .recv_message()
+            .await
+            .map_err(|error| format!("blackhole sibling response end failed: {error}"))?
+            .is_some()
+    {
+        return Err("blackhole sibling response did not echo exactly".to_owned());
+    }
+    if fixture.blackholed_dispatches.load(Ordering::Acquire) != 1
+        || fixture.sibling_dispatches.load(Ordering::Acquire) != 1
+        || fixture.accepted.load(Ordering::Acquire) != 2
+    {
+        return Err(format!(
+            "owner dispatch witnesses prove no replay: blackholed={}, sibling={}, total={}",
+            fixture.blackholed_dispatches.load(Ordering::Acquire),
+            fixture.sibling_dispatches.load(Ordering::Acquire),
+            fixture.accepted.load(Ordering::Acquire),
+        ));
+    }
+
     Ok(())
 }
 
 #[tokio::test]
 async fn real_h3_blackholed_peer_record_send_is_bounded_cancelled_and_joined() {
     let fixture = BlackholeFixture::new();
-    let result = run_case(&fixture).await;
+    let result = run_case(&fixture, Path::Device).await;
     fixture.shutdown().await;
     result.expect("peer record send deadline regression");
+}
+
+#[tokio::test]
+async fn blackholed_forwarded_http_is_not_replayed_and_sibling_echoes() {
+    let fixture = BlackholeFixture::new();
+    let result = run_case(&fixture, Path::ForwardedHttp).await;
+    fixture.shutdown().await;
+    result.expect("forwarded HTTP cancellation and healthy sibling");
 }

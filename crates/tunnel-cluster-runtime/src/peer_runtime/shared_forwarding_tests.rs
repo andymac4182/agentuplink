@@ -8,8 +8,10 @@
 //! payload at the far end and the returned payload at the caller. A separate
 //! case drops a response after the owner callback has received the request,
 //! then checks single dispatch, permit recovery, and a usable sibling stream.
-//! These cases do not claim the multi-relay rotation, production owner actor,
-//! public gateway, blackhole, fallback, or performance gates.
+//! The multi-carrier case blackholes the first HTTP/3 handshake and proves
+//! approved HTTP/2 fallback before owner dispatch. These cases do not claim
+//! production startup, Redis ownership, the public gateway, post-dispatch
+//! carrier replay behavior, or performance gates.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -28,6 +30,7 @@ use rcgen::{
     KeyPair, KeyUsagePurpose, SanType,
 };
 use tokio::{
+    net::{TcpListener, UdpSocket},
     sync::{Notify, mpsc},
     task::JoinHandle,
     time::timeout,
@@ -46,9 +49,9 @@ use tunnel_cluster::{
     peer_frame::PeerRecordKind,
 };
 use tunnel_transport::{
-    ApprovedPeerPins, PeerClient, PeerDestination, PeerServer, PeerTransportError,
-    PeerTransportLimits, RotatingPeerIdentity, StagedPeerIdentity,
-    load_peer_client_config_from_pem, load_peer_server_config_from_pem, spki_sha256_from_der,
+    ApprovedPeerPins, PeerCarrier, PeerClient, PeerDestination, PeerServer, PeerTcpListener,
+    PeerTransportError, PeerTransportLimits, RotatingPeerIdentity, StagedPeerIdentity,
+    load_peer_client_config_from_pem, spki_sha256_from_der,
 };
 
 use crate::{
@@ -287,26 +290,46 @@ struct SeenForward {
 
 #[tokio::test]
 async fn forwarded_http_round_trip_crosses_peer_runtime_and_transport_facades() {
-    round_trip(false).await;
+    round_trip(Scenario::Normal).await;
 }
 
 #[tokio::test]
 async fn local_link_retirement_before_dispatch_preserves_the_proven_route() {
-    timeout(Duration::from_secs(12), round_trip(true))
-        .await
-        .expect("replacement deadline");
-}
-
-async fn round_trip(replace: bool) {
-    round_trip_with_response_loss(replace, false).await;
+    timeout(
+        Duration::from_secs(12),
+        round_trip(Scenario::ReplaceBeforeDispatch),
+    )
+    .await
+    .expect("replacement deadline");
 }
 
 #[tokio::test]
 async fn forwarded_http_response_loss_after_owner_receives_request_is_not_retried() {
-    round_trip_with_response_loss(false, true).await;
+    round_trip(Scenario::LoseResponse).await;
 }
 
-async fn round_trip_with_response_loss(replace: bool, lose_first_response: bool) {
+#[tokio::test]
+async fn forwarded_http_uses_approved_http2_after_http3_handshake_blackhole() {
+    timeout(
+        Duration::from_secs(12),
+        round_trip(Scenario::BlackholeHttp3),
+    )
+    .await
+    .expect("carrier fallback deadline");
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Scenario {
+    Normal,
+    ReplaceBeforeDispatch,
+    LoseResponse,
+    BlackholeHttp3,
+}
+
+async fn round_trip(scenario: Scenario) {
+    let replace = scenario == Scenario::ReplaceBeforeDispatch;
+    let lose_first_response = scenario == Scenario::LoseResponse;
+    let blackhole_http3 = scenario == Scenario::BlackholeHttp3;
     let pki = FixturePki::new();
     let source_leaf = pki.issue_peer(SOURCE_NODE);
     let owner_leaf = pki.issue_peer(OWNER_NODE);
@@ -314,24 +337,42 @@ async fn round_trip_with_response_loss(replace: bool, lose_first_response: bool)
     let owner_chain = pki.chain(&owner_leaf);
     let limits = PeerTransportLimits {
         max_streams_per_connection: if replace || lose_first_response { 1 } else { 4 },
+        handshake_timeout: if blackhole_http3 {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(2)
+        },
         stream_timeout: Duration::from_secs(2),
         idle_timeout: Duration::from_secs(2),
         drain_timeout: Duration::from_secs(1),
         ..PeerTransportLimits::default()
     };
 
-    let mut server_config = load_peer_server_config_from_pem(
+    let owner_identity = RotatingPeerIdentity::from_pem(
         owner_chain.as_bytes(),
         owner_leaf.private_key_pem.as_bytes(),
         pki.ca_pem.as_bytes(),
     )
-    .expect("fixture server mTLS config");
+    .expect("fixture owner identity");
+    let (fallback_listener, blackholed_udp) = if blackhole_http3 {
+        let (tcp, udp) = fallback_sockets().await;
+        (Some(tcp), Some(udp))
+    } else {
+        (None, None)
+    };
+    let fallback_address = fallback_listener
+        .as_ref()
+        .map(|tcp| tcp.local_addr().unwrap());
+    let mut server_config = owner_identity
+        .quinn_server_config(pki.ca_pem.as_bytes())
+        .expect("fixture server mTLS config");
     limits
         .apply_to_server_config(&mut server_config)
         .expect("fixture server limits");
     let server_endpoint = quinn::Endpoint::server(server_config, ([127, 0, 0, 1], 0).into())
         .expect("fixture server endpoint");
-    let owner_address = server_endpoint.local_addr().expect("fixture owner address");
+    let owner_address = fallback_address
+        .unwrap_or_else(|| server_endpoint.local_addr().expect("fixture owner address"));
 
     let mut source_endpoint =
         quinn::Endpoint::client(([127, 0, 0, 1], 0).into()).expect("fixture source endpoint");
@@ -344,7 +385,7 @@ async fn round_trip_with_response_loss(replace: bool, lose_first_response: bool)
         .unwrap()
     };
     let identity = RotatingPeerIdentity::new(stage());
-    let mut source_config = if replace {
+    let mut source_config = if replace || blackhole_http3 {
         identity.quinn_client_config(pki.ca_pem.as_bytes()).unwrap()
     } else {
         load_peer_client_config_from_pem(
@@ -377,18 +418,26 @@ async fn round_trip_with_response_loss(replace: bool, lose_first_response: bool)
         source_binding.clone(),
         owner_binding.clone(),
     ]));
-    let source_client = PeerClient::new(
+    let mut source_client = PeerClient::new(
         source_endpoint,
         ApprovedPeerPins::new([spki_sha256_from_der(&owner_leaf.der).expect("fixture owner pin")])
             .expect("fixture source pins"),
         limits.clone(),
     )
     .expect("fixture source peer client");
-    let source_client = if replace {
-        source_client.with_local_identity(identity.clone())
-    } else {
-        source_client
-    };
+    if replace || blackhole_http3 {
+        source_client = source_client.with_local_identity(identity.clone());
+    }
+    if blackhole_http3 {
+        source_client = source_client
+            .with_carriers(
+                &[PeerCarrier::Http3, PeerCarrier::Http2],
+                identity
+                    .tcp_client_config(pki.ca_pem.as_bytes())
+                    .expect("fixture source TCP mTLS config"),
+            )
+            .expect("fixture approved HTTP/3 and HTTP/2 carriers");
+    }
     let owner_client = PeerClient::new(
         owner_endpoint,
         ApprovedPeerPins::new(
@@ -525,6 +574,18 @@ async fn round_trip_with_response_loss(replace: bool, lose_first_response: bool)
         owner_handler,
     )
     .expect("fixture peer server");
+    let server = if let Some(listener) = fallback_listener {
+        let tcp = PeerTcpListener::new(
+            listener,
+            owner_identity
+                .tcp_server_config(pki.ca_pem.as_bytes())
+                .expect("fixture owner TCP mTLS config"),
+            &[PeerCarrier::Http2],
+        );
+        server.with_tcp(tcp)
+    } else {
+        server
+    };
     let server_cancel = CancellationToken::new();
     let server_task: JoinHandle<Result<(), PeerTransportError>> =
         tokio::spawn(server.serve(server_cancel.clone()));
@@ -604,8 +665,7 @@ async fn round_trip_with_response_loss(replace: bool, lose_first_response: bool)
             "local refusal withdrew the healthy successor"
         );
     }
-    // The owner request receive and caller response receive below both enter
-    // mesh_transport::h3_body through the production peer stream facade.
+    // Enter the same production forwarding facade for both carriers.
     let exchange = source_runtime
         .open_forwarded_http(
             &route,
@@ -616,6 +676,32 @@ async fn round_trip_with_response_loss(replace: bool, lose_first_response: bool)
         )
         .await
         .expect("production forwarded-open entry point");
+    if blackhole_http3 {
+        let mut packet = [0_u8; 2_048];
+        timeout(
+            Duration::from_secs(2),
+            blackholed_udp
+                .as_ref()
+                .expect("fallback UDP blackhole")
+                .recv_from(&mut packet),
+        )
+        .await
+        .expect("blackholed HTTP/3 carrier packet deadline")
+        .expect("blackholed HTTP/3 carrier packet");
+        let stats = source_runtime
+            .route_pool_stats(&route)
+            .await
+            .expect("fallback peer route pool stats");
+        assert_eq!(stats.carrier, PeerCarrier::Http2);
+        assert_eq!(
+            source_runtime
+                .peer_pool_stats()
+                .await
+                .pooled_connections
+                .len(),
+            1
+        );
+    }
     let (mut send, mut recv) = exchange.split();
     send.send_message(PeerRecordKind::ConsumerChunk, payload)
         .await
@@ -779,4 +865,20 @@ async fn round_trip_with_response_loss(replace: bool, lose_first_response: bool)
         .shutdown()
         .await
         .expect("owner runtime shutdown");
+}
+
+/// TCP and UDP allocate ephemeral ports independently. Keep both sockets
+/// bound once a shared loopback port is available.
+async fn fallback_sockets() -> (TcpListener, UdpSocket) {
+    for _ in 0..16 {
+        let tcp = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("HTTP/2 listener");
+        match UdpSocket::bind(tcp.local_addr().unwrap()).await {
+            Ok(udp) => return (tcp, udp),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(e) => panic!("HTTP/3 blackhole: {e}"),
+        }
+    }
+    panic!("could not reserve a common HTTP/2 and HTTP/3 port");
 }

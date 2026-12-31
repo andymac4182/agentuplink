@@ -47,7 +47,9 @@ use tunnel_relay::{
     MembershipPeerIdentity, MembershipReadiness, MembershipRecordSource, MembershipRuntime,
     MembershipRuntimeConfig, MembershipRuntimeHandle, PeerBindingProvider, PeerIngressHandler,
     PeerRuntime, PeerRuntimeError,
-    peer_runtime::{InboundPeerRequest, PeerExchangeRecv},
+    peer_runtime::{
+        ForwardHints, InboundPeerRequest, PeerExchange, PeerExchangeRecv, PeerOpenDiagnostic,
+    },
     routing::{OwnerRoute, OwnerRouter, RelayIdentity},
 };
 use tunnel_test_harness::{CertificateMaterial, FixturePki};
@@ -69,6 +71,7 @@ const DESTINATION_BOOT_ID: &str = "m7-live-destination-boot";
 const PUBLISHER_KEY_ID: &str = "m7-live-membership-publisher";
 const RECONCILE_BOUND: Duration = Duration::from_secs(2);
 const RESPONSE_BOUND: Duration = Duration::from_secs(2);
+const HELD_WITHDRAWAL_REQUEST_ID: &str = "m7-live-held-withdrawal";
 
 #[derive(Clone)]
 struct DirectoryState {
@@ -189,6 +192,7 @@ impl CheckpointAuthority for SignedDirectoryAuthority {
 struct HoldingHandler {
     accepted: Arc<AtomicUsize>,
     release: CancellationToken,
+    held_before_response: Arc<tokio::sync::Notify>,
 }
 
 impl PeerIngressHandler for HoldingHandler {
@@ -198,20 +202,34 @@ impl PeerIngressHandler for HoldingHandler {
     ) -> tunnel_relay::peer_runtime::PeerIngressHandlerFuture {
         let accepted = Arc::clone(&self.accepted);
         let release = self.release.clone();
+        let held_before_response = Arc::clone(&self.held_before_response);
         Box::pin(async move {
             if request.envelope().route != InternalRoute::Health
                 || !matches!(&request.envelope().request, InternalRequest::Health(_))
+                || request.request().uri().path() != "/internal/v1/health"
             {
                 return Err(PeerRuntimeError::Closed);
             }
+            let held_withdrawal = request.envelope().request_id == HELD_WITHDRAWAL_REQUEST_ID;
             let (mut send, mut recv) = request.split();
             let Some(record) = recv.recv_message().await? else {
                 return Err(PeerRuntimeError::Closed);
             };
-            if record.kind() != PeerRecordKind::ConsumerChunk {
+            if record.kind() != PeerRecordKind::ConsumerChunk
+                || record.body() != b"m7-live-probe"
+                || recv.recv_message().await?.is_some()
+            {
                 return Err(PeerRuntimeError::Closed);
             }
             accepted.fetch_add(1, Ordering::AcqRel);
+            if held_withdrawal {
+                // The request has reached the relay's forwarding callback,
+                // which is the dispatch witness, but the owner has not sent a
+                // response head.  The live membership withdrawal must close
+                // this admitted H3 request without reopening it.
+                held_before_response.notify_one();
+                release.cancelled().await;
+            }
             send.respond(StatusCode::OK).await?;
             send.send_message(PeerRecordKind::ConsumerChunk, b"m7-live-accepted")
                 .await?;
@@ -241,6 +259,7 @@ struct LiveFixture {
     unapproved_pin: SpkiSha256,
     source_endpoint: SocketAddr,
     release: CancellationToken,
+    held_before_response: Arc<tokio::sync::Notify>,
     server_cancel: CancellationToken,
     server_task: JoinHandle<Result<(), PeerTransportError>>,
     handler: HoldingHandler,
@@ -451,9 +470,11 @@ impl LiveFixture {
         };
 
         let release = CancellationToken::new();
+        let held_before_response = Arc::new(tokio::sync::Notify::new());
         let handler = HoldingHandler {
             accepted: Arc::new(AtomicUsize::new(0)),
             release: release.clone(),
+            held_before_response: Arc::clone(&held_before_response),
         };
         let server_handler = old_runtime.server_handler(handler.clone());
         let server = PeerServer::new_with_pin_provider(
@@ -484,6 +505,7 @@ impl LiveFixture {
             unapproved_pin,
             source_endpoint: old_address,
             release,
+            held_before_response,
             server_cancel,
             server_task,
             handler,
@@ -528,59 +550,15 @@ async fn m7_signed_membership_rotation_closes_old_h3_and_preserves_new_sibling()
     result.expect("signed membership live rotation");
 }
 
-async fn exercise_rotation(fixture: &LiveFixture) -> Result<(), String> {
-    let mut old_stream = open_and_read_ack(
-        &fixture.old_runtime,
-        &fixture.old_route,
-        health_envelope(
-            OLD_BOOT_ID,
-            fixture.old_route.owner_token().clone(),
-            "old-initial",
-        ),
-    )
-    .await?;
-    let mut new_stream = open_and_read_ack(
-        &fixture.new_runtime,
-        &fixture.new_route,
-        health_envelope(
-            NEW_BOOT_ID,
-            fixture.new_route.owner_token().clone(),
-            "new-initial",
-        ),
-    )
-    .await?;
-    if fixture.handler.accepted.load(Ordering::Acquire) != 2 {
-        return Err("old and new overlap clients must both reach the owner".to_owned());
-    }
-    let unapproved_result = open_and_read_ack(
-        &fixture.unapproved_runtime,
-        &fixture.old_route,
-        health_envelope(
-            UNAPPROVED_BOOT_ID,
-            fixture.old_route.owner_token().clone(),
-            "unapproved-initial",
-        ),
-    )
-    .await;
-    if unapproved_result.is_ok() {
-        return Err("unapproved source SPKI reached the H3 owner".to_owned());
-    }
-    if fixture.handler.accepted.load(Ordering::Acquire) != 2 {
-        return Err("unapproved source must be rejected before owner dispatch".to_owned());
-    }
-    let source_snapshot = fixture
-        .membership
-        .snapshot()
-        .memberships
-        .into_iter()
-        .find(|membership| membership.node_id == SOURCE_NODE)
-        .ok_or_else(|| "source snapshot entry missing".to_owned())?;
-    if source_snapshot
-        .spki_sha256
-        .contains(&fixture.unapproved_pin.to_hex())
-    {
-        return Err("unapproved SPKI appeared in signed source snapshot".to_owned());
-    }
+#[tokio::test]
+async fn m7_shared_forwarded_http_is_not_replayed_after_live_identity_withdrawal() {
+    let fixture = LiveFixture::start().await;
+    let result = exercise_forwarded_withdrawal(&fixture).await;
+    fixture.shutdown().await;
+    result.expect("shared forwarded HTTP live identity withdrawal");
+}
+
+async fn exercise_forwarded_withdrawal(fixture: &LiveFixture) -> Result<(), String> {
     let old_admission = fixture
         .membership
         .admit_peer(MembershipPeerIdentity::new(
@@ -589,8 +567,64 @@ async fn exercise_rotation(fixture: &LiveFixture) -> Result<(), String> {
             fixture.old_pin.to_hex(),
         ))
         .await
-        .map_err(|error| format!("old overlap admission failed: {error}"))?;
+        .map_err(|error| format!("old forwarded admission failed: {error}"))?;
+    let held_envelope = health_envelope(
+        OLD_BOOT_ID,
+        fixture.old_route.owner_token().clone(),
+        HELD_WITHDRAWAL_REQUEST_ID,
+    );
+    let mut held_response =
+        open_forwarded_request(&fixture.old_runtime, &fixture.old_route, held_envelope).await?;
+    timeout(RESPONSE_BOUND, fixture.held_before_response.notified())
+        .await
+        .map_err(|_| "held forwarded request did not reach the owner callback".to_owned())?;
+    if fixture.handler.accepted.load(Ordering::Acquire) != 1 {
+        return Err("held request must have exactly one production dispatch witness".to_owned());
+    }
 
+    withdraw_original_pin(fixture).await?;
+    if !old_admission.is_invalidated() {
+        return Err("live identity withdrawal did not invalidate the old admission".to_owned());
+    }
+
+    let withdrawn = timeout(RESPONSE_BOUND, held_response.accept_response())
+        .await
+        .map_err(|_| "withdrawn held request did not release in bound".to_owned())?;
+    if withdrawn.is_ok() {
+        return Err("withdrawn held request unexpectedly received response headers".to_owned());
+    }
+    if fixture.handler.accepted.load(Ordering::Acquire) != 1 {
+        return Err(format!(
+            "withdrawn held request was replayed before the successor request: {} dispatches",
+            fixture.handler.accepted.load(Ordering::Acquire)
+        ));
+    }
+
+    // Releasing the held callback lets its already-dispatched stream unwind.
+    // A new request from the currently approved identity is then admitted
+    // once, proving that the gate did not merely disable peer forwarding.
+    fixture.release.cancel();
+    let replacement = open_forwarded_request(
+        &fixture.new_runtime,
+        &fixture.new_route,
+        health_envelope(
+            NEW_BOOT_ID,
+            fixture.new_route.owner_token().clone(),
+            "m7-live-forwarded-successor",
+        ),
+    )
+    .await?;
+    drop(read_ack(replacement).await?);
+    if fixture.handler.accepted.load(Ordering::Acquire) != 2 {
+        return Err(format!(
+            "successor path must add one dispatch without replay: {} total",
+            fixture.handler.accepted.load(Ordering::Acquire)
+        ));
+    }
+    Ok(())
+}
+
+async fn withdraw_original_pin(fixture: &LiveFixture) -> Result<(), String> {
     let reads_before_rotation = fixture.directory.reads();
     let rotation_started = Instant::now();
     let new_record = signed_record(
@@ -658,6 +692,73 @@ async fn exercise_rotation(fixture: &LiveFixture) -> Result<(), String> {
     {
         return Err("removed old key remained admissible after signed reconciliation".to_owned());
     }
+    Ok(())
+}
+
+async fn exercise_rotation(fixture: &LiveFixture) -> Result<(), String> {
+    let mut old_stream = open_and_read_ack(
+        &fixture.old_runtime,
+        &fixture.old_route,
+        health_envelope(
+            OLD_BOOT_ID,
+            fixture.old_route.owner_token().clone(),
+            "old-initial",
+        ),
+    )
+    .await?;
+    let mut new_stream = open_and_read_ack(
+        &fixture.new_runtime,
+        &fixture.new_route,
+        health_envelope(
+            NEW_BOOT_ID,
+            fixture.new_route.owner_token().clone(),
+            "new-initial",
+        ),
+    )
+    .await?;
+    if fixture.handler.accepted.load(Ordering::Acquire) != 2 {
+        return Err("old and new overlap clients must both reach the owner".to_owned());
+    }
+    let unapproved_result = open_and_read_ack(
+        &fixture.unapproved_runtime,
+        &fixture.old_route,
+        health_envelope(
+            UNAPPROVED_BOOT_ID,
+            fixture.old_route.owner_token().clone(),
+            "unapproved-initial",
+        ),
+    )
+    .await;
+    if unapproved_result.is_ok() {
+        return Err("unapproved source SPKI reached the H3 owner".to_owned());
+    }
+    if fixture.handler.accepted.load(Ordering::Acquire) != 2 {
+        return Err("unapproved source must be rejected before owner dispatch".to_owned());
+    }
+    let source_snapshot = fixture
+        .membership
+        .snapshot()
+        .memberships
+        .into_iter()
+        .find(|membership| membership.node_id == SOURCE_NODE)
+        .ok_or_else(|| "source snapshot entry missing".to_owned())?;
+    if source_snapshot
+        .spki_sha256
+        .contains(&fixture.unapproved_pin.to_hex())
+    {
+        return Err("unapproved SPKI appeared in signed source snapshot".to_owned());
+    }
+    let old_admission = fixture
+        .membership
+        .admit_peer(MembershipPeerIdentity::new(
+            SOURCE_NODE,
+            OLD_BOOT_ID,
+            fixture.old_pin.to_hex(),
+        ))
+        .await
+        .map_err(|error| format!("old overlap admission failed: {error}"))?;
+
+    withdraw_original_pin(fixture).await?;
     if !old_admission.is_invalidated() {
         return Err("old active admission was not invalidated by signed key removal".to_owned());
     }
@@ -772,13 +873,10 @@ async fn open_and_read_ack(
         .open(route, envelope)
         .await
         .map_err(|error| format!("peer open failed: {error}"))?;
-    let (mut send, mut recv) = exchange.split();
-    send.send_message(PeerRecordKind::ConsumerChunk, b"m7-live-probe")
-        .await
-        .map_err(|error| format!("peer request body failed: {error}"))?;
-    send.finish()
-        .await
-        .map_err(|error| format!("peer request finish failed: {error}"))?;
+    read_ack(send_probe(exchange).await?).await
+}
+
+async fn read_ack(mut recv: PeerExchangeRecv) -> Result<PeerExchangeRecv, String> {
     let record = timeout(RESPONSE_BOUND, recv.recv_message())
         .await
         .map_err(|_| "peer response timed out".to_owned())?
@@ -787,6 +885,35 @@ async fn open_and_read_ack(
     if record.kind() != PeerRecordKind::ConsumerChunk || record.body() != b"m7-live-accepted" {
         return Err("unexpected live membership acknowledgement".to_owned());
     }
+    Ok(recv)
+}
+
+async fn open_forwarded_request(
+    runtime: &Arc<PeerRuntime>,
+    route: &OwnerRoute,
+    envelope: RequestEnvelope,
+) -> Result<PeerExchangeRecv, String> {
+    let exchange = runtime
+        .open_forwarded_http(
+            route,
+            envelope,
+            &PeerOpenDiagnostic::new(),
+            ForwardHints::NONE,
+            None,
+        )
+        .await
+        .map_err(|error| format!("forwarded peer open failed: {error}"))?;
+    send_probe(exchange).await
+}
+
+async fn send_probe(exchange: PeerExchange) -> Result<PeerExchangeRecv, String> {
+    let (mut send, recv) = exchange.split();
+    send.send_message(PeerRecordKind::ConsumerChunk, b"m7-live-probe")
+        .await
+        .map_err(|error| format!("forwarded peer request body failed: {error}"))?;
+    send.finish()
+        .await
+        .map_err(|error| format!("forwarded peer request finish failed: {error}"))?;
     Ok(recv)
 }
 
