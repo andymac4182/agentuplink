@@ -33,7 +33,7 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{
-    ClientCapabilities, ClientJsonRpcMessage, ElicitRequestParams, ElicitResult, ElicitationAction,
+    ClientJsonRpcMessage, ElicitRequestParams, ElicitResult, ElicitationAction,
     ElicitationCapability, FormElicitationCapability, ProgressNotificationParam, ProtocolVersion,
 };
 use rmcp::service::NotificationContext;
@@ -1255,14 +1255,14 @@ impl ClientHandler for GateClient {
         if let Some(protocol) = &self.protocol {
             info = info.with_protocol_version(protocol.clone());
         }
+        // rmcp also checks this capability before dispatching an embedded
+        // 2026 form input. Only 2025 permits standalone server requests.
+        info.capabilities.elicitation =
+            Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
         if self.protocol.as_ref() == Some(&ProtocolVersion::V_2025_11_25) {
             #[allow(deprecated)]
             {
-                let mut capabilities = ClientCapabilities::default();
-                capabilities.sampling = Some(Default::default());
-                capabilities.elicitation =
-                    Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
-                info.capabilities = capabilities;
+                info.capabilities.sampling = Some(Default::default());
             }
         }
         info
@@ -1535,6 +1535,19 @@ impl HttpBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_client_profiles_can_answer_form_inputs_but_neither_accepts_urls() {
+        for client in [GateClient::default(), GateClient::legacy()] {
+            let form = client
+                .get_info()
+                .capabilities
+                .elicitation
+                .expect("form inputs");
+            assert!(form.supports_form());
+            assert!(!form.supports_url());
+        }
+    }
 
     /// M3-36: each I/O site of the `crash` case names itself.
     #[tokio::test]

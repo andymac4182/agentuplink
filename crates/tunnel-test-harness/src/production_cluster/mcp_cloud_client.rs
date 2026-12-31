@@ -47,6 +47,7 @@
 //! All payloads, credentials and processes are synthetic.
 
 mod mrtr;
+mod streaming;
 mod surface;
 pub(super) mod wire;
 pub use mrtr::MrtrEvidence;
@@ -407,22 +408,6 @@ pub fn mid_stream_position(observation: &HttpRotationObservation) -> bool {
     held_position(observation)
         && observation.response.heads == 1
         && observation.response.body_bytes > 0
-}
-
-fn expected_stream_digest(label: &str) -> String {
-    use sha2::Digest;
-    let mut digest = sha2::Sha256::new();
-    for message in expected_stream_messages(label) {
-        digest.update(message.as_bytes());
-        digest.update(b"\n");
-    }
-    wire::hex_digest(&digest.finalize())
-}
-
-fn expected_stream_messages(label: &str) -> Vec<String> {
-    (0..STREAM_EVENTS)
-        .map(|index| tunnel_mcp_fixture::stream_event_message(label, index, STREAM_EVENT_BYTES))
-        .collect()
 }
 
 /// Validate every rule; the first violated rule is named.
@@ -810,7 +795,10 @@ pub fn validate_mcp_cloud_client_evidence(evidence: &McpCloudClientEvidence) -> 
         checks.extend([
             (
                 format!("{name} streaming: every event byte-exact and in order"),
-                s.events_received == STREAM_EVENTS && s.events_exact_in_order && s.result_exact,
+                s.events_received == STREAM_EVENTS
+                    && s.events_exact_in_order
+                    && s.wire.progress_values.iter().copied().eq(1..=STREAM_EVENTS)
+                    && s.result_exact,
             ),
             (
                 format!("{name} streaming: the open stream spanned three rotations"),
@@ -2166,7 +2154,8 @@ impl Gate<'_> {
         let label = combo.label("stream");
         // M0-09: the fixture's 4 KiB pseudo-random stream events are the
         // gate's distinctive response payloads; record them before the call.
-        for message in expected_stream_messages(&label) {
+        let expected = streaming::expected_stream_messages(&label);
+        for message in &expected {
             crate::c11_capture::record_payload_sentinel(message.as_bytes())?;
         }
         let stream_before = combo.invocations("stream");
@@ -2210,7 +2199,13 @@ impl Gate<'_> {
                     None => self.rotations_completed().await?,
                 };
                 let observation = self
-                    .wait_observation(&label, evidence.stream_id, &evidence.operation_id, since, mid_stream_position)
+                    .wait_observation(
+                        &label,
+                        evidence.stream_id,
+                        &evidence.operation_id,
+                        since,
+                        mid_stream_position,
+                    )
                     .await?;
                 after = Some(observation.rotation);
                 evidence.observations.push(observation);
@@ -2231,41 +2226,16 @@ impl Gate<'_> {
                     handler.progress().len() as u64 >= STREAM_EVENTS
                 })
                 .await;
-            let progress = handler.progress();
-            evidence.events_received = progress.len() as u64;
-            let expected = expected_stream_messages(&label);
-            #[allow(clippy::cast_precision_loss)]
-            let mismatch = progress.iter().zip(expected.iter()).enumerate().find(
-                |(index, ((value, message), expected))| {
-                    *value != (*index + 1) as f64 || message.as_deref() != Some(expected.as_str())
-                },
-            );
-            // Wire order is authoritative: rmcp may run notification
-            // handlers concurrently, so the handler proves the multiset.
-            let wire_counts = ledger.counts();
-            let mut received = progress
-                .iter()
-                .filter_map(|(_, message)| message.clone())
-                .collect::<Vec<_>>();
-            received.sort_unstable();
-            let mut sorted_expected = expected.clone();
-            sorted_expected.sort_unstable();
-            evidence.handler_order_exact = progress.len() == expected.len() && mismatch.is_none();
-            evidence.events_exact_in_order = received == sorted_expected
-                && wire_counts.progress_values == (1..=STREAM_EVENTS).collect::<Vec<_>>()
-                && wire_counts.progress_digest == expected_stream_digest(&label);
-            if let Some((index, ((value, message), expected))) = mismatch {
-                // Payload-free: the index and which field differed.
-                #[allow(clippy::cast_precision_loss)]
-                let value_ok = *value == (index + 1) as f64;
+            evidence.observe_progress(handler.progress(), &expected, &ledger.counts());
+            if !evidence.events_exact_in_order {
                 eprintln!(
-                    "MCP cloud-client {label}: first stream mismatch at event {index}: value_ok={value_ok} message_ok={} message_len={:?} expected_len={}",
-                    message.as_deref() == Some(expected.as_str()),
-                    message.as_ref().map(String::len),
-                    expected.len()
+                    "MCP cloud-client {label}: incomplete or inconsistent progress ({} callbacks)",
+                    evidence.events_received
                 );
             }
-            let records = self.stream_records(evidence.stream_id, &evidence.operation_id, WAIT).await;
+            let records = self
+                .stream_records(evidence.stream_id, &evidence.operation_id, WAIT)
+                .await;
             evidence.device_error = records.error(false);
             evidence.ingress_error = records.error(true);
             Ok::<_, HarnessError>(())
@@ -3004,7 +2974,10 @@ mod tests {
                 children_spawned: u64::from(stdio && current),
                 device_error: None,
                 ingress_error: None,
-                wire: counts(&[("tools/call:stream", 1)], &[("tools/call:stream", 1)]),
+                wire: WireCounts {
+                    progress_values: (1..=STREAM_EVENTS).collect(),
+                    ..counts(&[("tools/call:stream", 1)], &[("tools/call:stream", 1)])
+                },
             },
             mrtr: MrtrEvidence {
                 tool_invocations: if current { 2 } else { 1 },
@@ -3475,6 +3448,9 @@ mod tests {
             }),
             ("stream order", |e| {
                 e.combos[1].streaming.events_exact_in_order = false
+            }),
+            ("stream wire order", |e| {
+                e.combos[2].streaming.wire.progress_values.swap(0, 1);
             }),
             ("stream result", |e| {
                 e.combos[2].streaming.result_exact = false
