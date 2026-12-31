@@ -18,6 +18,8 @@ test "$expected_count" -gt 0
 run_case() {
   name=$1
   fail_gate=${2:-}
+  evict_after=${3:-}
+  evict_binary=${4:-tunnel-test-harness}
   root="$tmp/$name"
   stubbin="$root/bin"
   target="$root/custom-target"
@@ -60,6 +62,17 @@ printf 'harness\t%s\tmarker=%s\tcwd=%s\tbin=%s\n' "$*" "${M7_DISPATCH_MARKER:-un
 if [ "${M7_FAIL_GATE:-}" = "${1:-}" ]; then
   exit 37
 fi
+if [ -n "${M7_EVICT_AFTER:-}" ] && [ "$M7_EVICT_AFTER" = "$1" ]; then
+  # Only executables in this case's synthetic target can be removed.
+  test "$0" = "$CARGO_TARGET_DIR/target-triple/debug/tunnel-test-harness"
+  case "$M7_EVICT_BINARY" in tunnel-test-harness|tunnel-exit-node) ;; *) exit 89 ;; esac
+  rm -f "${0%/*}/$M7_EVICT_BINARY"
+fi
+case "${1:-}" in
+  verify-m7-production)
+    test -x "${0%/*}/tunnel-exit-node"
+    ;;
+esac
 if [ "${M7_MISSING_PASS_LINE:-}" != "${1:-}" ]; then
   case "${1:-}" in
     verify-m2|verify-m2-default) printf '%s\n' 'M2 continuous traffic passed: synthetic' ;;
@@ -68,6 +81,10 @@ if [ "${M7_MISSING_PASS_LINE:-}" != "${1:-}" ]; then
 fi
 HARNESS
     chmod +x "$artifact"
+    for sibling in tunnel-exit-node tunnel-deadman tunnel-mcp-fixture tunnel-acp-fixture; do
+      printf '#!/bin/sh\nexit 0\n' > "${artifact%/*}/$sibling"
+      chmod +x "${artifact%/*}/$sibling"
+    done
     if [ "$emit_artifact" -eq 1 ] && [ "${M7_NO_ARTIFACT:-0}" -eq 0 ]; then
       printf '{"reason":"compiler-artifact","target":{"name":"tunnel-test-harness","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$artifact"
     fi
@@ -107,6 +124,8 @@ STUB
       M7_STUB_LOG="$log" \
       M7_DISPATCH_MARKER="marker-$name" \
       M7_FAIL_GATE="$fail_gate" \
+      M7_EVICT_AFTER="$evict_after" \
+      M7_EVICT_BINARY="$evict_binary" \
       M7_TARGET_SUBDIR=target-triple \
       PATH="$stubbin:$PATH" \
       sh "$script" >"$root/stdout.log" 2>"$root/stderr.log"
@@ -120,17 +139,21 @@ STUB
     last_gate=$(awk -F '\t' '$1 == "harness" {last=$2} END {print last}' "$log")
     test "$last_gate" = "$fail_gate"
   else
-    test "$status" -eq 0
+    if [ "$status" -ne 0 ]; then
+      printf 'dispatch case %s exited %s\n' "$name" "$status" >&2
+      tail -n 3 "$root/stderr.log" >&2
+      return 1
+    fi
     actual_count=$(awk -F '\t' '$1 == "harness" {count++} END {print count + 0}' "$log")
     test "$actual_count" -eq "$((expected_count + 1))"
 
     # Every source cargo-run gate reaches the direct artifact in the same order.
-    python3 - "$script" "$log" "$repo" <<'PY'
+    python3 - "$script" "$log" "$repo" "$name" <<'PY'
 import re
 import sys
 from pathlib import Path
 
-script, log, repo = map(Path, sys.argv[1:])
+script, log, repo = map(Path, sys.argv[1:4])
 expected = re.findall(
     r"^[ \t]+cargo run --locked -p tunnel-test-harness -- ([^\n]+)$",
     script.read_text(),
@@ -149,19 +172,23 @@ for line in log.read_text().splitlines():
     directories.append(fields[3])
     executables.append(fields[4])
 assert actual == ["redis-lane-restart", *expected], (len(actual), len(expected), actual[:3], expected[:3])
-assert markers == ["marker=marker-success"] * len(actual)
+assert markers == [f"marker=marker-{sys.argv[4]}"] * len(actual)
 assert directories == [f"cwd={repo}"] * len(actual)
 assert executables and all("/custom-target/target-triple/debug/tunnel-test-harness" in path for path in executables)
 PY
 
     # Workspace build, refresh before the Redis helper and refresh again
     # after the remaining integration tests replace the artifact.
-    test "$(awk -F '\t' '$1 == "cargo" && $2 == "build --locked --workspace --bins --message-format=json-render-diagnostics" {count++} END {print count + 0}' "$log")" -eq 3
+    builds=3
+    if [ -n "$evict_after" ]; then builds=4; fi
+    test "$(awk -F '\t' '$1 == "cargo" && $2 == "build --locked --workspace --bins --message-format=json-render-diagnostics" {count++} END {print count + 0}' "$log")" -eq "$builds"
     test "$(awk -F '\t' '$1 == "cargo" && $2 !~ /^(test |build --locked --workspace --bins )/ {count++} END {print count + 0}' "$log")" -eq 0
   fi
 }
 
 run_case success
+run_case reclaimed '' verify-e1-33-held-cut-embedded
+run_case reclaimed-sibling '' verify-m7-cluster tunnel-exit-node
 run_case failure verify-m7-production
 
 run_workspace_case() {
