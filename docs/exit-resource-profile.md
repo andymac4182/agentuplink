@@ -2977,14 +2977,17 @@ existing timeout still includes its wait to submit, and a closed
 reply cancels that caller's handoff. Multi-worker runtimes keep the
 ordinary handshake path.
 
-All ten locked `tunnel-rush` tests passed on the arm64 Mac. One test
+All eleven locked `tunnel-rush` tests passed on the arm64 Mac. One test
 holds a future pending while another completes on the same native
 helper, then cancels the first and observes its future drop. Another
 exchanges bytes through an in-memory duplex stream, waits for the
 idle job queue to close, and verifies that the next handshake runs
-on a new helper thread. The stack effect and fairness with real
-authenticated sockets, including connection turnover, remain to be
-measured.
+on a new helper thread. A rustls integration test over a duplex
+stream then verifies mutual TLS 1.3, passes the authenticated server
+stream back to the caller for a payload read, and confirms rejection
+of a client without a certificate. The stack effect and fairness
+with real authenticated sockets, including connection turnover,
+remain to be measured.
 
 For isolated same-binary attribution, use the same pinned release
 relay, exit, and fixture in both directories. In the candidate

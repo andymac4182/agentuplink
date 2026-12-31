@@ -1,18 +1,36 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 4dba7fc1e..a5f740e32 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4924,7 +4924,10 @@ name = "tunnel-rush"
+ version = "0.1.0"
+ dependencies = [
+  "meshmallow-cache",
++ "rcgen",
++ "rustls",
+  "tokio",
++ "tokio-rustls",
+ ]
+ 
+ [[package]]
 diff --git a/crates/tunnel-rush/Cargo.toml b/crates/tunnel-rush/Cargo.toml
-index be6dacd54..25e573b9d 100644
+index be6dacd54..4c409b13c 100644
 --- a/crates/tunnel-rush/Cargo.toml
 +++ b/crates/tunnel-rush/Cargo.toml
-@@ -12,7 +12,7 @@ mesh-cache = { package = "meshmallow-cache", path = "../mesh-cache", default-fea
+@@ -12,7 +12,10 @@ mesh-cache = { package = "meshmallow-cache", path = "../mesh-cache", default-fea
  tokio = { version = "1.55.1", features = ["macros", "rt", "sync", "time"] }
  
  [dev-dependencies]
 -tokio = { version = "1.55.1", features = ["macros", "rt", "test-util"] }
++rcgen.workspace = true
++rustls.workspace = true
++tokio-rustls.workspace = true
 +tokio = { version = "1.55.1", features = ["io-util", "macros", "rt", "test-util"] }
  
  [lints]
  workspace = true
 diff --git a/crates/tunnel-rush/src/transient.rs b/crates/tunnel-rush/src/transient.rs
-index a6e9018fb..9d35331db 100644
+index a6e9018fb..ffb6e15bf 100644
 --- a/crates/tunnel-rush/src/transient.rs
 +++ b/crates/tunnel-rush/src/transient.rs
 @@ -1,24 +1,38 @@
@@ -74,7 +92,7 @@ index a6e9018fb..9d35331db 100644
          run_on_helper(handshake).await
      } else {
          handshake.await
-@@ -40,56 +56,153 @@ async fn run_on_helper<T>(
+@@ -40,56 +56,249 @@ async fn run_on_helper<T>(
  where
      T: Send + 'static,
  {
@@ -217,11 +235,6 @@ index a6e9018fb..9d35331db 100644
          assert!(timeout(limit, released).await.unwrap().is_err());
 -        assert_eq!(
 -            timeout(limit, run_on_helper(async { Ok(7) }))
--                .await
--                .unwrap()
--                .unwrap(),
--            7
--        );
 +    }
 +
 +    #[tokio::test]
@@ -257,5 +270,105 @@ index a6e9018fb..9d35331db 100644
 +            .unwrap()
 +            .unwrap();
 +        assert_ne!(handled.unwrap(), replacement);
++    }
++
++    fn identity(
++        name: &str,
++    ) -> (
++        rustls::pki_types::CertificateDer<'static>,
++        rustls::pki_types::PrivateKeyDer<'static>,
++    ) {
++        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
++        let certificate = rcgen::CertificateParams::new(vec![name.to_owned()])
++            .unwrap()
++            .self_signed(&key)
++            .unwrap();
++        (
++            certificate.der().clone(),
++            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
++        )
++    }
++
++    #[tokio::test]
++    async fn helper_returns_a_verified_tls_stream_and_rejects_a_missing_client_identity() {
++        use rustls::pki_types::ServerName;
++        use std::sync::Arc;
++
++        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
++        let (server_certificate, server_key) = identity("localhost");
++        let (client_certificate, client_key) = identity("fixture-device");
++
++        let mut device_roots = rustls::RootCertStore::empty();
++        device_roots.add(client_certificate.clone()).unwrap();
++        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
++            Arc::new(device_roots),
++            provider.clone(),
++        )
++        .build()
++        .unwrap();
++        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
++            .with_protocol_versions(&[&rustls::version::TLS13])
++            .unwrap()
++            .with_client_cert_verifier(verifier)
++            .with_single_cert(vec![server_certificate.clone()], server_key)
++            .unwrap();
++        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
++
++        let mut relay_roots = rustls::RootCertStore::empty();
++        relay_roots.add(server_certificate).unwrap();
++        let client = rustls::ClientConfig::builder_with_provider(provider)
++            .with_protocol_versions(&[&rustls::version::TLS13])
++            .unwrap()
++            .with_root_certificates(relay_roots);
++        let anonymous = client.clone().with_no_client_auth();
++        let identified = client
++            .with_client_auth_cert(vec![client_certificate.clone()], client_key)
++            .unwrap();
++
++        let limit = Duration::from_secs(10);
++        for (configured_client, trusted) in [(anonymous, false), (identified, true)] {
++            let (left, right) = duplex(4096);
++            let connector = tokio_rustls::TlsConnector::from(Arc::new(configured_client));
++            let connected = connector.connect(ServerName::try_from("localhost").unwrap(), left);
++            let accepted = run_on_helper(acceptor.accept(right));
++            let (accepted, connected) = timeout(limit, async { tokio::join!(accepted, connected) })
++                .await
++                .unwrap();
++            if trusted {
++                let mut server = accepted.unwrap();
++                let mut client = connected.unwrap();
++                assert_eq!(
++                    server.get_ref().1.peer_certificates().unwrap(),
++                    &[client_certificate.clone()],
++                );
++                assert_eq!(
++                    server.get_ref().1.protocol_version(),
++                    Some(rustls::ProtocolVersion::TLSv1_3),
++                );
++                let received = timeout(limit, async {
++                    let mut bytes = [0; 4];
++                    let (write, read) =
++                        tokio::join!(client.write_all(b"ping"), server.read_exact(&mut bytes));
++                    write.unwrap();
++                    read.unwrap();
++                    bytes
++                })
+                 .await
+-                .unwrap()
+-                .unwrap(),
+-            7
+-        );
++                .unwrap();
++                assert_eq!(&received, b"ping");
++            } else {
++                let error = accepted.err().expect("TLS accepted an anonymous client");
++                assert_eq!(
++                    error
++                        .get_ref()
++                        .and_then(|cause| cause.downcast_ref::<rustls::Error>()),
++                    Some(&rustls::Error::NoCertificatesPresented),
++                );
++            }
++        }
      }
  }
