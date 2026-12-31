@@ -1397,14 +1397,31 @@ the actor write in that order. Forwarded writes keep the peer event.
 Read and write admission, permit lifetimes and terminal diagnostics
 follow the same paths as the control.
 
-The earlier 512-byte-per-connection difference included multiple
-changes to the callback. Measure the task allocation separately for
-this patch before attributing any of that difference to the select.
-Run the closure and expiry regressions on the candidate, then use
-the same binaries per arm across the allocation trace and both
-authenticated paired workloads. The patch passes workspace formatting
-and applies to the pinned source. Compilation and runtime validation
-remain pending.
+The earlier 512-byte-per-connection allocation difference included
+multiple callback changes. This isolated patch passes workspace
+formatting and compiles on arm64 macOS. Five focused wait tests
+passed in the patched tree. They cover the existing close, expiry,
+completed write and peer-event rules in the shared helper. The
+local WebSocket handler still needs real-socket verification.
+
+The pinned compiler's development-profile layout reports the following
+sizes for the same base revision, with only the patch varied.
+
+| Type | Control, bytes | Candidate, bytes |
+| --- | ---: | ---: |
+| Local handler future | 1,584 | 1,112 |
+| Local upgrade task cell | 2,944 | 2,432 |
+| Forwarded upgrade task cell | 7,680 | 7,680 |
+
+The cell sizes are the compiler's `tokio::runtime::task::core::Cell`
+for each Axum upgrade on the current-thread scheduler. To reproduce,
+run `RUSTC_BOOTSTRAP=tunnel_relay_engine CARGO_PROFILE_DEV_DEBUG=0
+cargo rustc -p tunnel-relay-engine --lib --locked --offline --
+-Zprint-type-sizes` with and without the patch. The compiler sizes
+imply 16 KiB less task storage at 32 streams and 32 KiB at 64 streams
+before allocator rounding. Verify actual allocation classes, whole
+open heap and latency in the matched release comparison before
+considering retention.
 
 #### Verification of local consumer tasks
 
