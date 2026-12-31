@@ -696,6 +696,11 @@ passed the signed older-backup recovery drill, saturation through
 non-owner ingress, all eight C11 diagnostics cases and all ten OG-02
 correlation cases.
 
+The same pinned revision passed workspace formatting, strict Clippy
+for all workspace targets and the complete locked workspace test
+run. The test run reported 7,257 passed and 478 ignored
+across 308 batches, including doctests, and exited at 2026-12-31T18:54:30+10:00.
+
 ## Reproduction
 
 Use the repository toolchain, a local Redis executable, OpenSSL and Python
