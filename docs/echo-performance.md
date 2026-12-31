@@ -689,8 +689,12 @@ and the online authority case. On its twelfth gate, Cargo could not
 write the Redis build artifact because the shared volume was full.
 After disk space recovered, the same build passed the three-relay
 saturation case and all ten OG-02 diagnostic cases using the prebuilt
-harness. The remaining M7 gates resumed from gate 12 on the same
-revision.
+harness. The continuation ran gates 12 through 92 on the same revision
+and exited successfully at 2026-12-31T18:16:52+10:00. The logs match all
+92 registered gates in order across the two runs. The continuation
+passed the signed older-backup recovery drill, saturation through
+non-owner ingress, all eight C11 diagnostics cases and all ten OG-02
+correlation cases.
 
 ## Reproduction
 
