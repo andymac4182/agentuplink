@@ -50,8 +50,8 @@
 //! All payloads, credentials and processes are synthetic.
 
 pub(super) mod mrtr;
-pub(super) mod wire;
 mod surface;
+pub(super) mod wire;
 pub use surface::McpSurfaceEvidence;
 
 use std::collections::BTreeMap;
@@ -697,11 +697,12 @@ pub fn validate_mcp_cloud_client_evidence(evidence: &McpCloudClientEvidence) -> 
             ),
             (
                 format!("{name} surface: selected {subscription_method} accepted the resource URI"),
-                surface.subscription_method == subscription_method
-                    && surface.subscription_accepted,
+                surface.subscription_method == subscription_method && surface.subscription_accepted,
             ),
             (
-                format!("{name} surface: selected subscription delivered the exact resource update"),
+                format!(
+                    "{name} surface: selected subscription delivered the exact resource update"
+                ),
                 surface.resource_update_received
                     && surface.wire.post(subscription_method) >= 1
                     && surface.wire.error(subscription_method) == 0,
@@ -2907,9 +2908,7 @@ mod tests {
             .posts
             .insert("tools/call:mrtr".to_owned(), if current { 2 } else { 1 });
         if current {
-            mrtr_wire
-                .results
-                .insert("tools/call:mrtr".to_owned(), 2);
+            mrtr_wire.results.insert("tools/call:mrtr".to_owned(), 2);
         } else {
             mrtr_wire.errors.insert("tools/call:mrtr".to_owned(), 1);
         }
@@ -3024,11 +3023,14 @@ mod tests {
                         ("resources/read", 2),
                         ("prompts/list", 1),
                         ("prompts/get", 1),
-                        (if current {
-                            "subscriptions/listen"
-                        } else {
-                            "resources/subscribe"
-                        }, 1),
+                        (
+                            if current {
+                                "subscriptions/listen"
+                            } else {
+                                "resources/subscribe"
+                            },
+                            1,
+                        ),
                         ("tools/call:touch", u64::from(!current)),
                     ],
                     &[
@@ -3376,25 +3378,22 @@ mod tests {
                 wire.elicitation_requests_on_standalone_streams = 1;
             }),
             ("elicitation response ID mismatch", |e| {
-                e.combos[1].server_requests.clients[0].wire.elicitation_response_ids[0] =
-                    "99".to_owned();
+                e.combos[1].server_requests.clients[0]
+                    .wire
+                    .elicitation_response_ids[0] = "99".to_owned();
             }),
             ("unmatched server response ID", |e| {
-                e.combos[1]
-                    .server_requests
-                    .clients[0]
+                e.combos[1].server_requests.clients[0]
                     .wire
                     .unmatched_client_response_ids
                     .push("99".to_owned());
             }),
             ("sampling and elicitation IDs collide", |e| {
                 let client = &mut e.combos[1].server_requests.clients[0];
-                client.wire.elicitation_request_ids[0] =
-                    client.wire.server_request_ids[0].clone();
+                client.wire.elicitation_request_ids[0] = client.wire.server_request_ids[0].clone();
                 client.elicitation_handler_request_ids[0] =
                     client.wire.server_request_ids[0].clone();
-                client.wire.elicitation_response_ids[0] =
-                    client.wire.server_request_ids[0].clone();
+                client.wire.elicitation_response_ids[0] = client.wire.server_request_ids[0].clone();
             }),
             ("2026 elicitation reached the client", |e| {
                 let wire = &mut e.combos[0].server_requests.clients[0].wire;

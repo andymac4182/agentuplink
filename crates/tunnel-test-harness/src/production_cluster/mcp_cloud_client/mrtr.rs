@@ -14,8 +14,8 @@ pub(super) async fn run(gate: &Gate<'_>, combo: &Combo) -> Result<MrtrEvidence> 
         .with_arguments(arguments(json!({"label": label})));
     let response = timeout(WAIT, client.call_tool(params)).await;
     Gate::close(client, &ledger).await;
-    let response = response
-        .map_err(|_| crate::HarnessError::Timeout("MRTR request timed out".into()))?;
+    let response =
+        response.map_err(|_| crate::HarnessError::Timeout("MRTR request timed out".into()))?;
 
     let current = combo.current();
     let expected = tunnel_mcp_fixture::mrtr::completion(&label);

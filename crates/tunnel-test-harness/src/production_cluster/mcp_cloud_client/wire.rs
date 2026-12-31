@@ -33,9 +33,8 @@ use futures_util::StreamExt;
 use futures_util::stream::BoxStream;
 use http::{HeaderName, HeaderValue};
 use rmcp::model::{
-    ClientCapabilities, ClientJsonRpcMessage, ElicitRequestParams, ElicitResult,
-    ElicitationAction, ElicitationCapability, FormElicitationCapability,
-    ProgressNotificationParam, ProtocolVersion,
+    ClientCapabilities, ClientJsonRpcMessage, ElicitRequestParams, ElicitResult, ElicitationAction,
+    ElicitationCapability, FormElicitationCapability, ProgressNotificationParam, ProtocolVersion,
 };
 use rmcp::service::NotificationContext;
 use rmcp::transport::UnixSocketHttpClient;
@@ -1176,6 +1175,9 @@ struct HandlerState {
     logs: AppendLog<serde_json::Value>,
     server_request_ids: AppendLog<String>,
     elicitation_request_ids: AppendLog<String>,
+    // Only counts and a mismatch bit. Never retain arbitrary resource URIs.
+    resource_updates: AtomicU64,
+    unexpected_resource: AtomicBool,
     changed: Notify,
 }
 
@@ -1216,6 +1218,14 @@ impl GateClient {
         self.state.elicitation_request_ids.snapshot()
     }
 
+    pub fn resource_updates(&self) -> u64 {
+        self.state.resource_updates.load(Ordering::Acquire)
+    }
+
+    pub fn exact_resource_update(&self) -> bool {
+        self.resource_updates() == 1 && !self.state.unexpected_resource.load(Ordering::Acquire)
+    }
+
     /// Wait, bounded, until `ready` holds for the recorded notifications.
     pub async fn wait_for(&self, bound: Duration, ready: impl Fn(&Self) -> bool) -> bool {
         timeout(bound, async {
@@ -1245,10 +1255,8 @@ impl ClientHandler for GateClient {
             {
                 let mut capabilities = ClientCapabilities::default();
                 capabilities.sampling = Some(Default::default());
-                capabilities.elicitation = Some(
-                    ElicitationCapability::new()
-                        .with_form(FormElicitationCapability::new()),
-                );
+                capabilities.elicitation =
+                    Some(ElicitationCapability::new().with_form(FormElicitationCapability::new()));
                 info.capabilities = capabilities;
             }
         }
@@ -1292,16 +1300,30 @@ impl ClientHandler for GateClient {
                 None,
             ));
         };
-        self.state.elicitation_request_ids.push(
-            serde_json::to_string(&context.id).unwrap_or_default(),
-        );
+        self.state
+            .elicitation_request_ids
+            .push(serde_json::to_string(&context.id).unwrap_or_default());
         self.state.changed.notify_waiters();
-        Ok(ElicitResult::new(ElicitationAction::Accept).with_content(
-            serde_json::json!({
+        Ok(
+            ElicitResult::new(ElicitationAction::Accept).with_content(serde_json::json!({
                 "label": label,
                 "answer": format!("synthetic-answer:{label}"),
-            }),
-        ))
+            })),
+        )
+    }
+
+    async fn on_resource_updated(
+        &self,
+        params: rmcp::model::ResourceUpdatedNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        if params.uri != tunnel_mcp_fixture::RESOURCE_TEXT_URI {
+            self.state
+                .unexpected_resource
+                .store(true, Ordering::Release);
+        }
+        self.state.resource_updates.fetch_add(1, Ordering::AcqRel);
+        self.state.changed.notify_waiters();
     }
 
     async fn on_progress(

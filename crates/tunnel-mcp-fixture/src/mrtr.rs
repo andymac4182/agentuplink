@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
+use rmcp::ErrorData;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, InputRequest,
-    InputRequiredResult, InputRequests,
+    InputRequests, InputRequiredResult,
 };
-use rmcp::ErrorData;
 
 pub const TOOL_NAME: &str = "mrtr";
 
@@ -119,7 +119,10 @@ mod tests {
             panic!("first round must ask for input");
         };
         let expected_state = request_state(label);
-        assert_eq!(required.request_state.as_deref(), Some(expected_state.as_str()));
+        assert_eq!(
+            required.request_state.as_deref(),
+            Some(expected_state.as_str())
+        );
         let requests = required.input_requests.expect("input requests present");
         assert_eq!(requests.len(), 1);
         assert!(matches!(
@@ -152,19 +155,16 @@ mod tests {
         let label = "stdio-mcp-2026";
         let expected = expected_input_response(label).expect("synthetic response serializes");
         let responses = BTreeMap::from([("other-input".to_owned(), expected.clone())]);
-        assert!(handle(&params(
-            label,
-            Some(request_state(label)),
-            Some(responses),
-        ))
-        .is_err());
+        assert!(handle(&params(label, Some(request_state(label)), Some(responses),)).is_err());
 
         let responses = BTreeMap::from([(input_key(label), expected)]);
-        assert!(handle(&params(
-            label,
-            Some("synthetic-mrtr-v1:other".to_owned()),
-            Some(responses),
-        ))
-        .is_err());
+        assert!(
+            handle(&params(
+                label,
+                Some("synthetic-mrtr-v1:other".to_owned()),
+                Some(responses),
+            ))
+            .is_err()
+        );
     }
 }

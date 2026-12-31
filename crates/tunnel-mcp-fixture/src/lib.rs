@@ -54,8 +54,8 @@ use std::time::Duration;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, DiscoverResult,
-    ElicitRequest, ElicitRequestParams, ElicitationAction, ElicitationSchema, GetPromptRequestParams,
-    GetPromptResponse, GetPromptResult, Implementation,
+    ElicitRequest, ElicitRequestParams, ElicitationAction, ElicitationSchema,
+    GetPromptRequestParams, GetPromptResponse, GetPromptResult, Implementation,
     InitializeRequestParams, InitializeResult, ListPromptsResult, ListResourcesResult,
     ListToolsResult, PaginatedRequestParams, ProgressNotificationParam, Prompt, PromptArgument,
     PromptMessage, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
@@ -940,9 +940,9 @@ fn argument_bool(request: &CallToolRequestParams, name: &str) -> bool {
 
 fn is_2026_server_request_refusal(error: &ErrorData) -> bool {
     error.code == rmcp::model::ErrorCode::INVALID_REQUEST
-        && error.message.starts_with(
-            "server-to-client requests are not allowed on protocol 2026-07-28",
-        )
+        && error
+            .message
+            .starts_with("server-to-client requests are not allowed on protocol 2026-07-28")
 }
 
 /// A label argument reduced to ASCII letters and digits (it names files).
@@ -1192,15 +1192,13 @@ impl ServerHandler for FixtureServer {
                     )))
                     .await;
                 let text = match (sampling, elicitation) {
-                    (
-                        Ok(sampling),
-                        Ok(rmcp::model::ClientResult::ElicitResult(elicitation)),
-                    ) if elicitation.action == ElicitationAction::Accept
-                        && elicitation.content
-                            == Some(serde_json::json!({
-                                "label": label,
-                                "answer": format!("synthetic-answer:{label}"),
-                            })) =>
+                    (Ok(sampling), Ok(rmcp::model::ClientResult::ElicitResult(elicitation)))
+                        if elicitation.action == ElicitationAction::Accept
+                            && elicitation.content
+                                == Some(serde_json::json!({
+                                    "label": label,
+                                    "answer": format!("synthetic-answer:{label}"),
+                                })) =>
                     {
                         format!(
                             "accepted:{label}:{}:elicited:synthetic-answer:{label}",
