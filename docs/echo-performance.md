@@ -8,9 +8,13 @@ versions, platform and system allocator. The revised build used a copy of that
 tree with the changes under test applied. A checkout of the commit alone does
 not reproduce the starting tree.
 
-The common JSON control encoder reservation is on main. The concurrent
-throughput and memory figures below still describe the measured working
-tree. The remaining Rust changes are being reconciled with current main.
+The three echo fixes and the relay, exit, framing, and transport allocation
+changes are on main in `21bbf2e86`. The figures below describe the measured
+working tree before the port. The port passed 263 protocol tests and strict
+workspace Clippy at `7acdc356e`. After incorporating the relay status socket,
+strict all-target Clippy passed for the relay engine and exit node at
+`1949fe7b1`. The final rebase kept the patch identical. A release comparison
+against the published commit's parent and further live acceptance are pending.
 
 ## Flow control and refusal
 
