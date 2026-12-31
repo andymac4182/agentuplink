@@ -34,7 +34,12 @@ gate "M4 filesystem gate 6: the real TypeScript client against real relay and de
 # Unlike gate 6, this loads the actual pinned framework packages. Dependency
 # installation is a separate prerequisite so a missing framework cannot be
 # mistaken for an adapter passing against a local substitute.
+TUNNEL_TEST_FS_ADAPTERS_ROTATION_INGRESS=owner \
 gate "M4-68: four installed frameworks across an actual 300-second rotation and grant revocation" \
+  cargo run --locked -p tunnel-test-harness -- verify-m4-fs-adapters-rotation
+
+TUNNEL_TEST_FS_ADAPTERS_ROTATION_INGRESS=peer \
+gate "M4-84: the same installed-framework rotation and revocation through non-owner ingress" \
   cargo run --locked -p tunnel-test-harness -- verify-m4-fs-adapters-rotation
 
 gate "M6-C200: the real TypeScript client against a real relay listener at its connection limit" \

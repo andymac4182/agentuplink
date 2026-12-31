@@ -31,7 +31,12 @@ cargo run --locked -p tunnel-test-harness -- verify-m4-fs-adapters-rotation
 The Redis endpoint must be an authorized test primary. The harness creates
 an isolated namespace and removes only its own catalog data. The gate is
 registered in `scripts/m4-harness-verify.sh`; its Linux CI job installs the
-exact framework dependencies first. Existing platform checks remain present.
+exact framework dependencies first. The script runs the 300-second workload
+once per ingress mode. For a standalone peer run, set
+`TUNNEL_TEST_FS_ADAPTERS_ROTATION_INGRESS=peer` before the harness command.
+The owner-local mode is the standalone default. The peer mode checks that
+the ingress has no owner session and the owner reads authenticated peer
+chunks for the eight workload sessions before waiting for rotation.
 Allow a quiet fixture/build window: the scenario has a 480-second bound plus
 bounded setup and joined cleanup. A missed staging window is a failure, not
 a reason to retry mutations, force rotation, or accelerate the policy.
