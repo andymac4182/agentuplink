@@ -107,9 +107,16 @@ fn run_on_unix() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let status = runtime.block_on(async_main());
+    let status = runtime.block_on(main_task());
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
     status
+}
+
+// Release the temporary used to construct the command before polling it.
+#[cfg(unix)]
+#[inline(never)]
+fn main_task() -> impl Future<Output = ExitCode> {
+    Box::pin(async_main())
 }
 
 async fn async_main() -> ExitCode {
@@ -1046,7 +1053,7 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
     // completes, because dropping the runtime waits for blocking tasks.
     let mut stop = StopSignals::install()?;
     let serving = tokio::select! {
-        started = start_serving(path) => started?,
+        started = startup_task(path) => started?,
         signal = stop.recv() => {
             return Err(ServeInterrupted { signal: signal?, phase: ServePhase::Startup }.into());
         }
@@ -1101,6 +1108,14 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
         }
         Serving::Cluster(cluster) => cluster.run_until_stopped(&mut stop).await,
     }
+}
+
+// The startup future holds the catalog and listener setup state. Release
+// that allocation when startup completes, before waiting for shutdown.
+// Keep the construction frame off the stack while polling the handshake.
+#[inline(never)]
+fn startup_task(path: &Path) -> impl Future<Output = Result<Serving, Box<dyn Error>>> {
+    Box::pin(start_serving(path))
 }
 
 /// A relay that finished startup and is serving.
