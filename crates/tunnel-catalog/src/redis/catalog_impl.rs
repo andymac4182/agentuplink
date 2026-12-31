@@ -17,6 +17,10 @@ use crate::{
 
 #[async_trait]
 impl Catalog for RedisCatalog {
+    fn redis_peer_registry(self: std::sync::Arc<Self>) -> Option<std::sync::Arc<RedisCatalog>> {
+        Some(self)
+    }
+
     async fn resolve_device(
         &self,
         spki_fingerprint: &str,

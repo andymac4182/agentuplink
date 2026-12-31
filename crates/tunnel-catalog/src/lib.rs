@@ -42,12 +42,13 @@ pub use recovery::{
     RecoveryPolicy, SignedRecoveryApproval, TrustedRecoveryKey, VerifiedRecoveryApproval,
 };
 pub use redis::{
-    AddressAccess, AddressAddition, DurableCatalogObservation, LANE_CONNECTIONS, MAX_ADDRESS_NAME,
-    MAX_REDIS_NAMESPACE_BYTES, PublicAddress, REDIS_OPERATION_TIMEOUT, RedisCatalog,
-    RedisClusterConfig, RedisLaneCarrier, RedisLaneDiagnostics, RedisMembershipPublisher,
-    RedisRunRebind, RedisTlsOptions, RedisTransport, RedisTransportDiagnostics, RestartWitness,
-    redis_partition_prefix, validate_device_addition, validate_redis_namespace,
-    validate_service_addition, validate_user_addition,
+    AddressAccess, AddressAddition, DurableCatalogObservation, LANE_CONNECTIONS, LivePeerLease,
+    MAX_ADDRESS_NAME, MAX_PEER_LEASE_TTL, MAX_PEER_LEASES, MAX_REDIS_NAMESPACE_BYTES, PeerLease,
+    PublicAddress, REDIS_OPERATION_TIMEOUT, RedisCatalog, RedisClusterConfig, RedisLaneCarrier,
+    RedisLaneDiagnostics, RedisMembershipPublisher, RedisRunRebind, RedisTlsOptions,
+    RedisTransport, RedisTransportDiagnostics, RestartWitness, redis_partition_prefix,
+    validate_device_addition, validate_redis_namespace, validate_service_addition,
+    validate_user_addition,
 };
 pub use tunnel_authority_core::{
     CallerContextError, CallerKind, CallerPrincipal, MAX_CALLER_ISSUER_NAMESPACES,
@@ -89,6 +90,14 @@ pub fn wall_clock_since(started: DateTime<Utc>) -> DateTime<Utc> {
 /// same authoritative operation where possible.
 #[async_trait]
 pub trait Catalog: Send + Sync {
+    /// Return the Redis-backed peer registry when this erased catalog is a
+    /// [`RedisCatalog`]. Embedded runtimes use this hook to share the already
+    /// connected, incarnation-bound catalog instead of opening another Redis
+    /// connection. Process-local catalogs keep the default `None`.
+    fn redis_peer_registry(self: std::sync::Arc<Self>) -> Option<std::sync::Arc<RedisCatalog>> {
+        None
+    }
+
     /// Resolve a certificate's SPKI fingerprint to its currently usable
     /// device credential.  Expired, revoked, disabled, and unknown credentials
     /// resolve to `Ok(None)` so callers cannot accidentally treat them as live.

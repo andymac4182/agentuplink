@@ -35,6 +35,7 @@ mod lane;
 mod leases;
 mod membership;
 mod once;
+mod peer_leases;
 mod queries;
 mod recovery;
 mod recovery_fleet;
@@ -79,6 +80,7 @@ pub(crate) use lane::{
     CONTINUITY_MISMATCH, NAMESPACE_UNBOUND, PERSISTENCE_UNSOUND, RUN_BINDING_CHANGED,
 };
 pub use membership::RedisMembershipPublisher;
+pub use peer_leases::{LivePeerLease, MAX_PEER_LEASE_TTL, MAX_PEER_LEASES, PeerLease};
 #[cfg(test)]
 use queries::parse_device_summaries;
 use queries::{
