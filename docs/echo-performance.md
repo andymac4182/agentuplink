@@ -8,10 +8,9 @@ versions, platform and system allocator. The revised build used a copy of that
 tree with the changes under test applied. A checkout of the commit alone does
 not reproduce the starting tree.
 
-This checkpoint publishes the benchmark drivers, measurements and local
-validation results. The measured Rust sources were captured in the local
-working tree. Incorporating those changes into the current main branch
-requires reconciling intervening changes to the same code.
+The common JSON control encoder reservation is on main. The concurrent
+throughput and memory figures below still describe the measured working
+tree. The remaining Rust changes are being reconciled with current main.
 
 ## Flow control and refusal
 
@@ -553,6 +552,16 @@ bytes in these samples are totals over the run. The memory tests use
   The saving in allocation traffic came with a small footprint change
   and more complex request capacity accounting. The prototype stays
   outside the shipped path. [Unary buffer samples](echo-unary-buffer-samples.csv)
+- **Releasing HTTP body chunks during collection.** A bounded collector
+  released each consumed network chunk while building the body.
+  It agreed with the existing collector on 480 combinations of chunk
+  boundaries, length hints, trailers and interrupted bodies. At 64 KiB,
+  requested bytes per POST rose 0.5% and peak physical footprint went
+  from 26.70 to 27.41 MiB. At 4 KiB, peak physical footprint fell from
+  14.04 to 13.79 MiB, while throughput was 2,080 versus 1,425 replies/s.
+  The bench used four pairs per payload and the host was busy. The
+  measured savings did not justify changing body collection.
+  [Unary buffer samples](echo-unary-buffer-samples.csv)
 - **Writer storage.** Reserving 10 bytes for the WebSocket header
   (`wshdr`), reserving 80 bytes to include queued control data
   (`wsfused`) and extending thread scratch to 66 KiB (`wslong`) all
