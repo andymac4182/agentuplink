@@ -2437,6 +2437,30 @@ Use the same pinned exit and MCP fixture for both arms and run
 same [resource checker](#checking-the-fivefold-goal) checks the complete
 matrix against either a local control or the clean goal baseline.
 
+#### Quiet-host repeat of adaptive TLS reads
+
+The [16 repeat samples](buffered-tls-resource-repeat.csv) use the
+same pinned control and candidate executables. Four alternating
+pairs at each workload verified 393,216 exchanges. The
+[host and hashes](buffered-tls-resource-repeat-host.txt) record the
+physical Mac and load, from 2.64 to 3.38 during the two-CPU
+reservation.
+
+| Workload | Instructions/exchange | Kernel switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 668,783 → 646,193 | 0.811 → 0.784 | 2,536 → 2,383 | 240 → 240 | 16,027 → 17,216 | 2.17 → 1.89 |
+| 64 × 1 KiB | 176,381 → 176,181 | 0.962 → 0.954 | 3,131 → 2,903 | 240 → 240 | 28,907 → 28,875 | 2.10 → 2.28 |
+
+Open heap fell in every pair again. At 32 streams, instructions
+fell in all four pairs and p99 improved in three. At 64 streams,
+median p99 again rose, with increases in three pairs. The median
+paired difference in Unix calls was −2.51 per exchange at 32
+streams and +0.20 at 64. These counters do not identify socket
+reads. A larger compact-read floor could fit more than one small
+TLS record before another read. Compare it against both the
+1,536-byte prototype and the published control before retention.
+The full correctness and transport gates remain open.
+
 ### Shared exit writer and replay storage
 
 The rebased prototype gives the exit carrier queue and sequence
