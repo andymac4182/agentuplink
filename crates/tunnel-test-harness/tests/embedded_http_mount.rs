@@ -203,9 +203,8 @@ fn write_fixture_file(directory: &tempfile::TempDir, name: &str, contents: &[u8]
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
             .expect("restrict synthetic credential file");
     }
-    path.to_str()
-        .expect("temporary fixture path is valid UTF-8")
-        .to_owned()
+    // Quote the path as a TOML basic string, including Windows separators.
+    serde_json::to_string(&path).expect("temporary fixture path is valid UTF-8")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -515,14 +514,14 @@ device_id = "{device_id}"
 relay_url = "wss://localhost:{}/tunnel/v1/tunnel/control"
 
 [credentials]
-client_certificate = "{}"
-private_key = "{}"
-server_ca = "{}"
+client_certificate = {}
+private_key = {}
+server_ca = {}
 
 [connection]
 device_auth = "key-proof"
-tls_client_certificate = "{}"
-tls_client_key = "{}"
+tls_client_certificate = {}
+tls_client_key = {}
 attachment_ticket_header = "x-example-attachment"
 
 [exports."{}"]

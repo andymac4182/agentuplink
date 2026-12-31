@@ -1472,19 +1472,22 @@ device_canary = "fixture-one"
             Some("x-session-ticket")
         );
 
+        let profiles = std::env::current_dir()
+            .expect("working directory")
+            .join("profiles");
         let resolved = RuntimeConfig::parse(&format!(
             "{}\n[connection]\ndevice_auth = \"key-proof\"\ntls_client_certificate = \"viewer.pem\"\ntls_client_key = \"viewer-key.pem\"\n",
             valid_toml()
         ))
         .expect("profile")
-        .resolve_relative_to("/profiles");
+        .resolve_relative_to(&profiles);
         assert_eq!(
             resolved.connection.tls_client_certificate.as_deref(),
-            Some(Path::new("/profiles/viewer.pem"))
+            Some(profiles.join("viewer.pem").as_path())
         );
         assert_eq!(
             resolved.connection.tls_client_key.as_deref(),
-            Some(Path::new("/profiles/viewer-key.pem"))
+            Some(profiles.join("viewer-key.pem").as_path())
         );
     }
 

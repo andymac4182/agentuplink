@@ -113,14 +113,22 @@ fn pins(leaves: &[&Leaf]) -> SharedPeerPins {
 /// Both sockets at one port, held from here on.  Another test can have the
 /// port that one of them was given for the other.
 async fn at_one_port() -> TestResult<(UdpSocket, TcpListener)> {
-    loop {
+    for attempt in 1..=32 {
         let tcp = TcpListener::bind("127.0.0.1:0").await?;
         match UdpSocket::bind(tcp.local_addr()?).await {
             Ok(udp) => return Ok((udp, tcp)),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                // A free TCP port can be exclusive or reserved for UDP on
+                // Windows (WSAEACCES). Never retry a transport operation.
+                let conflict = error.kind() == std::io::ErrorKind::AddrInUse
+                    || (cfg!(windows) && error.raw_os_error() == Some(10013));
+                if !conflict || attempt == 32 {
+                    return Err(error.into());
+                }
+            }
         }
     }
+    unreachable!("the final bind attempt always returns")
 }
 
 fn quic_endpoint(config: quinn::ServerConfig, socket: UdpSocket) -> TestResult<quinn::Endpoint> {
