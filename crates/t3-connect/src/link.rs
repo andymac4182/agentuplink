@@ -1,6 +1,8 @@
 //! Linking an environment to an account, and what an environment does with
 //! its own link afterwards.
 
+mod address;
+
 use crate::contract::{
     base64url,
     claims::{Capability, LinkProof, TunnelAction, TunnelProof, environment_principal},
@@ -17,18 +19,19 @@ use crate::contract::{
         TunnelRecoveryResponse,
     },
 };
+use address::AddressChange;
 use aws_lc_rs::constant_time::verify_slices_are_equal;
 use chrono::{DateTime, Utc};
-use tunnel_catalog::{AddressAccess, PublicAddress};
+use tunnel_catalog::PublicAddress;
 use tunnel_connector::LoopbackOrigin;
-use tunnel_public::tenant::{Reserved, Wanted};
+use tunnel_public::{StoreError, store::Batch};
 
 use crate::{
     app::App,
     machines,
     records::{
-        Credential, EnvironmentIdentity, EnvironmentOwner, LinkChange, LinkMode, LinkOutcome,
-        UnlinkOutcome,
+        Credential, Endpoint, EnvironmentIdentity, EnvironmentOwner, LinkChange, LinkMode,
+        LinkOutcome, UnlinkOutcome,
     },
     tokens,
 };
@@ -45,32 +48,6 @@ fn refused(reason: LinkProofReason) -> ApiError {
 /// An origin the connector will dial.
 fn loopback(origin: &Origin) -> Option<LoopbackOrigin> {
     LoopbackOrigin::new(&origin.local_http_host, origin.local_http_port.get()).ok()
-}
-
-/// The address of an environment.  T3 Code signs its own people in, so
-/// everyone reaches it.
-async fn reserve(
-    app: &App,
-    user_id: &str,
-    endpoint_key: &str,
-    origin: LoopbackOrigin,
-) -> Result<PublicAddress, ApiError> {
-    let wanted = Wanted {
-        name: endpoint_key,
-        account: user_id,
-        origin,
-        access: AddressAccess::Service,
-        hold: "",
-        device: None,
-    };
-    match app.reserve(&wanted).await? {
-        Reserved::Address(address) => Ok(address),
-        Reserved::Limit => Err(ApiError::LinkLimit {
-            max_tunnels: app.settings.max_tunnels_per_user,
-        }),
-        // The name is a digest of this account and environment.
-        Reserved::Taken => Err(ApiError::Internal),
-    }
 }
 
 /// When a proof can no longer pass its checks, so its replay record may go.
@@ -163,16 +140,8 @@ pub(crate) async fn link(
     } else {
         None
     };
-    let endpoint_key = app.endpoint_key(user_id, &proof.environment_id);
-    let renewal_address = if renew_only && origin.is_none() {
-        app.named_address(&endpoint_key).await?
-    } else {
-        None
-    };
-    let present = app
-        .store
-        .environment(user_id, &proof.environment_id)
-        .await?;
+    let mut observed = app.observe(user_id, &proof.environment_id).await?;
+    let present = &observed.link;
     if present
         .as_ref()
         .is_some_and(|link| link.public_key != public_key)
@@ -180,7 +149,7 @@ pub(crate) async fn link(
         return Err(refused(LinkProofReason::EnvironmentKeyMismatch));
     }
     let mode = if renew_only {
-        let Some(existing) = &present else {
+        let Some(existing) = present else {
             return Err(refused(LinkProofReason::LinkRemoved));
         };
         LinkMode::Renew {
@@ -190,60 +159,91 @@ pub(crate) async fn link(
         LinkMode::Ordinary
     };
 
-    let (address, endpoint) = match origin {
-        Some(origin) => (
-            Some(reserve(app, user_id, &endpoint_key, origin).await?),
-            app.endpoint(&endpoint_key)?,
-        ),
-        None => {
-            if let Some(address) = renewal_address {
-                app.end(address.device_id).await?;
-            } else if !renew_only {
-                app.end_named(&endpoint_key).await?;
-            }
-            (None, proof.endpoint.clone())
-        }
-    };
-    // The machine leaves the account it was linked to.  Its address there
-    // ends before the record of it does, so that nothing is left behind.
-    if !renew_only
-        && let Some(owner) = app.store.environment_owner(&identity.digest()).await?
-        && owner.user_id != user_id
-    {
-        app.end_named(&app.endpoint_key(&owner.user_id, &owner.environment_id))
-            .await?;
+    let mut batch = Batch::default();
+    let owner = app
+        .store
+        .watch_owner(&identity.digest(), &mut batch)
+        .await?;
+    if renew_only && !owner.as_ref().is_some_and(|o| o.user_id == user_id) {
+        return Err(refused(LinkProofReason::LinkRemoved));
     }
+    // Bind an account switch to the same owner and previous device that the
+    // account CAS will remove. A later switch back gets its own device.
+    let previous = if let Some(previous) = owner.filter(|o| o.user_id != user_id) {
+        let old = app
+            .observe(&previous.user_id, &previous.environment_id)
+            .await?;
+        old.watch(&mut batch);
+        if old
+            .link
+            .as_ref()
+            .is_some_and(|l| l.public_key == public_key)
+        {
+            app.device_for(&previous.user_id, &old.name).await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let endpoint = if origin.is_some() {
+        app.endpoint(&observed.name)?
+    } else {
+        proof.endpoint.clone()
+    };
     let (credential, stored) = new_credential(&identity)?;
+    let plan = match AddressChange::plan(app, user_id, &mut observed, origin, &mut batch).await {
+        Err(ApiError::Store)
+            if renew_only
+                && !same_generation(app, user_id, identity.environment_id, &observed).await? =>
+        {
+            return Err(refused(LinkProofReason::LinkRemoved));
+        }
+        result => result?,
+    };
     let outcome = app
         .store
-        .link(&LinkChange {
-            user_id,
-            identity,
-            label: &proof.descriptor.label,
-            capabilities: wanted,
-            endpoint: &endpoint,
-            endpoint_key: address.as_ref().map(|address| address.name.as_str()),
-            machine: machines::runs_on(app, identity).await,
-            credential: stored,
-            now,
-            mode,
-        })
-        .await?;
+        .link_in(
+            &LinkChange {
+                user_id,
+                identity,
+                label: &proof.descriptor.label,
+                capabilities: wanted,
+                endpoint: &endpoint,
+                endpoint_key: origin.map(|_| observed.name.as_str()),
+                machine: machines::runs_on(app, identity).await,
+                credential: stored,
+                now,
+                mode,
+            },
+            Some(batch),
+        )
+        .await;
     let environment = match outcome {
-        LinkOutcome::Linked {
-            environment,
-            taken_from,
-        } => {
-            // Another account may have linked it since it was looked up.
-            if let Some(other) = taken_from {
-                app.end_named(&app.endpoint_key(&other, &proof.environment_id))
-                    .await?;
-            }
-            environment
+        Ok(LinkOutcome::Linked { environment, .. }) => environment,
+        Ok(LinkOutcome::OtherKey) => {
+            plan.discard(app, &observed).await?;
+            return Err(refused(LinkProofReason::EnvironmentKeyMismatch));
         }
-        LinkOutcome::OtherKey => return Err(refused(LinkProofReason::EnvironmentKeyMismatch)),
-        LinkOutcome::LinkRemoved => return Err(refused(LinkProofReason::LinkRemoved)),
+        Ok(LinkOutcome::LinkRemoved) => {
+            plan.discard(app, &observed).await?;
+            return Err(refused(LinkProofReason::LinkRemoved));
+        }
+        Err(StoreError::Contended) => {
+            plan.discard(app, &observed).await?;
+            if renew_only
+                && !same_generation(app, user_id, identity.environment_id, &observed).await?
+            {
+                return Err(refused(LinkProofReason::LinkRemoved));
+            }
+            return Err(ApiError::Store);
+        }
+        Err(error) => return Err(error.into()),
     };
+    if let Some(address) = previous {
+        app.end(address.device_id).await?;
+    }
+    let address = plan.apply(app).await?;
     Ok(LinkResponse {
         ok: true,
         cloud_user_id: user_id.to_owned(),
@@ -258,39 +258,57 @@ pub(crate) async fn link(
     })
 }
 
-/// Unlink an environment. A conditional unlink captures its current tunnel,
-/// removes the link with the account CAS, then ends that captured device only
-/// when the CAS succeeds.
+async fn same_generation(
+    app: &App,
+    user: &str,
+    environment: &str,
+    before: &Endpoint,
+) -> Result<bool, ApiError> {
+    let after = app.store.environment(user, environment).await?;
+    Ok(
+        after.as_ref().map(|link| link.linked_at)
+            == before.link.as_ref().map(|link| link.linked_at),
+    )
+}
+
+/// Remove the link and its device assignment together. No cleanup path
+/// resolves the name again after the account changes.
 pub(crate) async fn unlink(
     app: &App,
     user_id: &str,
     environment_id: &str,
     linked_at: Option<&str>,
 ) -> Result<bool, ApiError> {
-    let endpoint_key = app.endpoint_key(user_id, environment_id);
-    let captured_address = if let Some(expected) = linked_at {
-        let current = app.store.environment(user_id, environment_id).await?;
-        if !current
+    let observed = app.observe(user_id, environment_id).await?;
+    if let Some(expected) = linked_at
+        && !observed
+            .link
             .as_ref()
-            .is_some_and(|environment| iso(environment.linked_at) == expected)
+            .is_some_and(|link| iso(link.linked_at) == expected)
+    {
+        return Ok(false);
+    }
+    let address = app.device_for(user_id, &observed.name).await?;
+    let mut batch = Batch::default();
+    observed.forget(&mut batch);
+    if observed.link.is_none() {
+        // Legacy unconditional cleanup can remove an orphan only while
+        // the name is still unlinked and its reservation is unchanged.
+        if let Some(address) = address
+            && app.store.commit(batch).await?
         {
-            return Ok(false);
+            app.end(address.device_id).await?;
         }
-        app.named_address(&endpoint_key).await?
-    } else {
-        // Keep the legacy unlink's endpoint and cleanup ordering intact.
-        app.end_named(&endpoint_key).await?;
-        None
-    };
-    match app.store.unlink(user_id, environment_id, linked_at).await? {
-        UnlinkOutcome::Unlinked(environment) => {
-            if let Some(address) = captured_address {
-                // Do not resolve the name again after the account CAS: a
-                // relink may already have installed a successor under it.
+        return Ok(false);
+    }
+    match app
+        .store
+        .unlink_in(user_id, environment_id, linked_at, Some(batch))
+        .await
+    {
+        Ok(UnlinkOutcome::Unlinked(environment)) => {
+            if let Some(address) = address {
                 app.end(address.device_id).await?;
-            } else if linked_at.is_none() {
-                // The host may have asked for its address back in between.
-                app.end_named(&endpoint_key).await?;
             }
             let identity = EnvironmentIdentity {
                 environment_id,
@@ -299,16 +317,14 @@ pub(crate) async fn unlink(
             machines::unlinked(app, identity).await?;
             Ok(true)
         }
-        UnlinkOutcome::NotLinked => {
-            if linked_at.is_none() {
-                // Keep cleanup for the unconditional legacy unlink path.
-                app.end_named(&endpoint_key).await?;
-            }
+        Ok(UnlinkOutcome::NotLinked | UnlinkOutcome::Stale) => Ok(false),
+        Err(StoreError::Contended)
+            if linked_at.is_some()
+                && !same_generation(app, user_id, environment_id, &observed).await? =>
+        {
             Ok(false)
         }
-        // A relink can win after the preflight read. The store leaves it and
-        // the captured endpoint in place.
-        UnlinkOutcome::Stale => Ok(false),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -428,16 +444,26 @@ async fn verify_tunnel_claim(
 async fn managed_link(
     app: &App,
     owner: &EnvironmentOwner,
-) -> Result<Option<(String, ManagedEndpoint)>, ApiError> {
-    let link = app
-        .store
-        .environment(&owner.user_id, &owner.environment_id)
-        .await?;
-    let endpoint_key = app.endpoint_key(&owner.user_id, &owner.environment_id);
-    let endpoint = app.endpoint(&endpoint_key)?;
-    Ok(link
-        .filter(|link| link.public_key == owner.public_key && link.endpoint == endpoint)
-        .map(|link| (endpoint_key, link.endpoint)))
+    batch: &mut Batch,
+) -> Result<Option<(Endpoint, ManagedEndpoint)>, ApiError> {
+    let identity = EnvironmentIdentity {
+        environment_id: &owner.environment_id,
+        public_key: &owner.public_key,
+    };
+    let current = app.store.watch_owner(&identity.digest(), batch).await?;
+    if !current.is_some_and(|current| {
+        current.user_id == owner.user_id && current.credential == owner.credential
+    }) {
+        return Ok(None);
+    }
+    let observed = app.observe(&owner.user_id, &owner.environment_id).await?;
+    let endpoint = app.endpoint(&observed.name)?;
+    let matches = observed.link.as_ref().is_some_and(|link| {
+        link.public_key == owner.public_key
+            && link.endpoint == endpoint
+            && link.endpoint_key.as_ref() == Some(&observed.name)
+    });
+    Ok(matches.then_some((observed, endpoint)))
 }
 
 /// A host that starts up says which tunnel it still has.  `true` when it
@@ -448,16 +474,24 @@ pub(crate) async fn register_tunnel(
     claim: &TunnelClaim<'_>,
 ) -> Result<bool, ApiError> {
     let origin = verify_tunnel_claim(app, owner, claim, Utc::now()).await?;
-    let Some((endpoint_key, _)) = managed_link(app, owner).await? else {
+    let mut batch = Batch::default();
+    let Some((observed, _)) = managed_link(app, owner, &mut batch).await? else {
         return Ok(false);
     };
-    let address = app.address(&endpoint_key).await?;
-    let claimed =
-        address.filter(|address| Some(address.device_id.to_string().as_str()) == claim.tunnel_id);
-    match claimed {
-        Some(mut address) => Ok(app.move_to(&mut address, origin).await?),
-        None => Ok(false),
+    let Some(mut address) = app.address(&observed.name).await? else {
+        return Ok(false);
+    };
+    if address.account != owner.user_id
+        || !observed.owns(address.device_id)
+        || Some(address.device_id.to_string().as_str()) != claim.tunnel_id
+    {
+        return Ok(false);
     }
+    observed.assign(&mut batch, Some(address.device_id))?;
+    if !app.store.commit(batch).await? {
+        return Ok(false);
+    }
+    Ok(app.move_to(&mut address, origin).await?)
 }
 
 /// A host whose tunnel was released, or whose token was refused, gets it
@@ -469,13 +503,15 @@ pub(crate) async fn recover_tunnel(
 ) -> Result<TunnelRecoveryResponse, ApiError> {
     const DENIED: ApiError = ApiError::Auth(AuthReason::NotAuthorized);
     let origin = verify_tunnel_claim(app, owner, claim, Utc::now()).await?;
-    let (endpoint_key, endpoint) = managed_link(app, owner).await?.ok_or(DENIED)?;
-    let address = reserve(app, &owner.user_id, &endpoint_key, origin).await?;
-    // Whoever unlinked it in the meantime found no address to end.
-    if managed_link(app, owner).await?.is_none() {
-        app.end(address.device_id).await?;
+    let mut batch = Batch::default();
+    let (mut observed, endpoint) = managed_link(app, owner, &mut batch).await?.ok_or(DENIED)?;
+    let plan =
+        AddressChange::plan(app, &owner.user_id, &mut observed, Some(origin), &mut batch).await?;
+    if !app.store.commit(batch).await? {
+        plan.discard(app, &observed).await?;
         return Err(DENIED);
     }
+    let address = plan.apply(app).await?.ok_or(ApiError::Internal)?;
     Ok(TunnelRecoveryResponse {
         endpoint,
         endpoint_runtime: endpoint_runtime(app, &address),
@@ -489,6 +525,23 @@ pub(crate) async fn release_tunnel(
     user_id: &str,
     environment_id: &str,
 ) -> Result<(), ApiError> {
-    app.end_named(&app.endpoint_key(user_id, environment_id))
-        .await
+    let observed = app.observe(user_id, environment_id).await?;
+    let address = app.device_for(user_id, &observed.name).await?;
+    let mut batch = Batch::default();
+    if observed
+        .link
+        .as_ref()
+        .is_some_and(|l| l.endpoint_key.as_ref() == Some(&observed.name))
+    {
+        observed.assign(&mut batch, None)?;
+    } else {
+        observed.forget(&mut batch);
+    }
+    if !app.store.commit(batch).await? {
+        return Err(ApiError::Store);
+    }
+    if let Some(address) = address {
+        app.end(address.device_id).await?;
+    }
+    Ok(())
 }

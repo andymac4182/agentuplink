@@ -2,6 +2,7 @@
 
 mod account;
 mod activity;
+mod endpoint;
 mod host_request;
 
 use std::ops::Deref;
@@ -13,6 +14,7 @@ pub use account::{
     LinkOutcome, TunnelOwner, UnlinkOutcome,
 };
 pub use activity::Device;
+pub(crate) use endpoint::{Allocation, Endpoint};
 pub use host_request::{CreateOutcome, HostRequest, NewHostRequest, TransitionOutcome};
 
 /// The store of one tenant, with this contract's records in it.

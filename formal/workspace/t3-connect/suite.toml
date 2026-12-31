@@ -2,7 +2,12 @@ theorems = [
     "HostRequestRetention.next_request_determines_the_eviction_group",
     "HostRequestRetention.one_behind_eviction_stays_with_sender",
     "HostRequestRetention.a_smaller_network_keeps_its_own_requests",
+    "EndpointOwnership.new_link_never_adopts",
+    "EndpointOwnership.assigned_device_is_exact",
+    "EndpointOwnership.pending_or_released_never_reused",
+    "EndpointOwnership.legacy_device_requires_managed_link",
 ]
 
 [harnesses]
 pending_eviction_counts_the_incoming_request = 4
+endpoint_reuse_requires_a_managed_link_and_device_ownership = 5

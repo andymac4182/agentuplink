@@ -78,14 +78,6 @@ impl App {
         Ok(served.then_some((owner, environment)))
     }
 
-    /// End the address of this name with its device.
-    pub(crate) async fn end_named(&self, endpoint_key: &str) -> Result<(), ApiError> {
-        if let Some(address) = self.named_address(endpoint_key).await? {
-            self.end(address.device_id).await?;
-        }
-        Ok(())
-    }
-
     /// Capture the exact device that currently owns this name.
     pub(crate) async fn named_address(
         &self,

@@ -124,11 +124,11 @@ pub enum UnlinkOutcome {
 }
 
 impl Records {
-    fn account_key(&self, user_id: &str) -> String {
+    pub(super) fn account_key(&self, user_id: &str) -> String {
         self.key("account", &[user_id])
     }
 
-    fn owner_key(&self, identity_digest: &str) -> String {
+    pub(super) fn owner_key(&self, identity_digest: &str) -> String {
         format!("{}environment:{identity_digest}", self.singleton(""))
     }
 
@@ -191,10 +191,21 @@ impl Records {
     /// Link an environment, replace its credential, and take it away from
     /// any other account that holds the same identity.
     pub async fn link(&self, change: &LinkChange<'_>) -> Result<LinkOutcome, StoreError> {
+        self.link_in(change, None).await
+    }
+
+    /// An endpoint plan is tied to its original account and device. Unlike a
+    /// plain document edit it cannot be retried against a new snapshot.
+    pub(crate) async fn link_in(
+        &self,
+        change: &LinkChange<'_>,
+        mut endpoint: Option<Batch>,
+    ) -> Result<LinkOutcome, StoreError> {
         let identity_digest = change.identity.digest();
         let owner_key = self.owner_key(&identity_digest);
         let account_key = self.account_key(change.user_id);
-        for _ in 0..ATTEMPTS {
+        let attempts = if endpoint.is_some() { 1 } else { ATTEMPTS };
+        for _ in 0..attempts {
             let (owner, loaded) = self
                 .load_pair::<EnvironmentOwner, Account>(
                     (&owner_key, "environment"),
@@ -220,7 +231,7 @@ impl Records {
             {
                 return Ok(LinkOutcome::LinkRemoved);
             }
-            let mut batch = Batch::default();
+            let mut batch = endpoint.take().unwrap_or_default();
             batch.unchanged_raw(&owner_key, owner.raw);
             batch.unchanged_raw(&account_key, loaded.raw);
             let mut hold_webhooks = existing.as_ref().is_some_and(|link| link.hold_webhooks);
@@ -323,6 +334,7 @@ impl Records {
     fn forget_endpoint(&self, batch: &mut Batch, endpoint_key: Option<&str>) {
         if let Some(endpoint_key) = endpoint_key {
             batch.delete(&self.endpoint_key(endpoint_key));
+            batch.delete(&self.endpoint_device_key(endpoint_key));
             batch.delete(&self.held_key(endpoint_key));
         }
     }
@@ -335,8 +347,20 @@ impl Records {
         environment_id: &str,
         linked_at: Option<&str>,
     ) -> Result<UnlinkOutcome, StoreError> {
+        self.unlink_in(user_id, environment_id, linked_at, None)
+            .await
+    }
+
+    pub(crate) async fn unlink_in(
+        &self,
+        user_id: &str,
+        environment_id: &str,
+        linked_at: Option<&str>,
+        mut endpoint: Option<Batch>,
+    ) -> Result<UnlinkOutcome, StoreError> {
         let account_key = self.account_key(user_id);
-        for _ in 0..ATTEMPTS {
+        let attempts = if endpoint.is_some() { 1 } else { ATTEMPTS };
+        for _ in 0..attempts {
             let loaded = self.load_account(user_id).await?;
             let mut account = loaded.value.unwrap_or_default();
             let Some(link) = account.environments.remove(environment_id) else {
@@ -358,7 +382,7 @@ impl Records {
             let owner = self
                 .load::<EnvironmentOwner>(&owner_key, "environment")
                 .await?;
-            let mut batch = Batch::default();
+            let mut batch = endpoint.take().unwrap_or_default();
             batch.unchanged_raw(&account_key, loaded.raw);
             batch.unchanged_raw(&owner_key, owner.raw);
             batch.set_owned(&account_key, encode(&account)?);
