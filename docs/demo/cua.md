@@ -202,6 +202,15 @@ rotation, through the non-owner relay. Both commands record
 `tunnel-cancel/validation.json` and include its verdict in the run result.
 Use a separate guest run for lost-answer, revocation, or M5-C23 recovery.
 
+For backend process loss, set `M5_CUA_PROCESS_LOSS=1` on
+`scripts/m5-cua-demo.sh`. After the ordinary exchange, the guest adapter
+confirms one synthetic click and signals the supervisor while holding the
+reply. The consumer must receive an explicit non-retryable unknown outcome.
+The runner checks that the same device process survives, the backend
+generation changes, the old lease is gone, and a fresh capture and lease
+work. The guest click counter must advance once. The fault verdict is
+written to `process-loss/validation.json`.
+
 The consumer acquires a lease and captures the fixture through the relay.
 A file scoped to this run asks the guest wrapper to stop its own child.
 The check requires a matching exit record, a new backend generation on
