@@ -59,11 +59,17 @@ verified throughput gives an effective cycle of 28.57 ms for both HTTP/2
 arms. The HTTP/3 cycles are 28.75 ms on the shared pool and 28.59 ms
 with isolation. At seven bulk slots, reaching the original 95% floor
 against the measured baseline medians would require cycles of at most
-26.32 ms for HTTP/2 and 26.48 ms for HTTP/3. A follow-up profile should
-attribute the roughly 2.1–2.3 ms per cycle that needs to be recovered.
-These figures are inferred from completed bytes in four-second windows.
-They include queue and window effects and do not identify a transport
-stage or replace the frozen paired comparison.
+26.32 ms for HTTP/2 and 26.48 ms for HTTP/3. These cycle estimates
+come from completed bytes in four-second windows.
+
+The [recorded open and exchange samples](evidence/mesh-mixed/same-binary-2c4eee0a9.paused-open-attribution.json) separate admission
+delay from completed exchange time. In the four isolated windows per
+carrier, the median of the mean submission-to-open interval was 4.13 ms
+on HTTP/2 and 4.21 ms on HTTP/3. The shared pool spent 0.03 ms and
+0.04 ms in that interval. Subtracting the means within each window
+leaves approximately 28.4–28.6 ms after opening in both arms. The sample
+cohort includes requests submitted inside the window and verified
+during drain. Throughput still credits only in-window completions.
 
 ## Eight-stream holdout
 
