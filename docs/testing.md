@@ -767,6 +767,12 @@ passed the 38 cases on both Rust 1.100.1 and 1.95.0.
 - Only Redis 8.10.3 advertised `LMOVEM` and `BLMOVEM` in this matrix. The
   tests verify the element order and the remaining contents of both lists.
 
+[Array, vector set and path hash cases](evidence/mesh/resp2-semantics-f8ac9eb49.json)
+at `f8ac9eb49` passed all 38 tests and cleanup on each of the five Linux
+arm64 servers. The probe checks arrays on Redis 8.10.3, vector sets on
+Redis 8.4.0 and 8.10.3, and path hashes on Valkey 9.2.2. It checks both
+shared and leased connections for every available family.
+
 The real server supplies the top-level and nested `COMMAND` inventory.
 The routing test classifies each entry alone and in a pipeline. For
 every shared and leased entry the [framing fixture](../crates/redis-transport/tests/support/resp2_inventory.rs)
