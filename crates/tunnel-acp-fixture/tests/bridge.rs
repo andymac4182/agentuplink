@@ -813,7 +813,7 @@ async fn a_session_cannot_be_selected_through_another_connection() {
 
     let second_connection = initialize(&export, &profile).await;
     let second_stream = send(&export, &profile, get_connection(&second_connection)).await;
-    let _second = open_session(
+    let second = open_session(
         &export,
         &profile,
         &second_connection,
@@ -821,6 +821,11 @@ async fn a_session_cannot_be_selected_through_another_connection() {
         second_stream,
     )
     .await;
+
+    // Each child allocates IDs from the same starting point. Only the
+    // first child has a second session. Keep both connection streams open.
+    assert_eq!(first.id, second.id);
+    assert_ne!(foreign_session, second.id);
 
     let unknown_session_get = get()
         .header(headers::ACP_CONNECTION_ID, &second_connection)
@@ -834,24 +839,26 @@ async fn a_session_cannot_be_selected_through_another_connection() {
     );
 
     let before = export.diagnostics().prompts_accepted;
-    let foreign_session_post = post()
-        .header(headers::ACP_CONNECTION_ID, &second_connection)
-        .header(headers::ACP_SESSION_ID, &foreign_session)
-        .body(json_body(&json!({
-            "jsonrpc": "2.0",
-            "id": "prompt-foreign-session",
-            "method": "session/prompt",
-            "params": {
-                "sessionId": foreign_session,
-                "prompt": [{"type": "text", "text": "ok"}],
-            },
-        })))
-        .expect("request");
-    assert_eq!(
-        send(&export, &profile, foreign_session_post).await.status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(export.diagnostics().prompts_accepted, before);
+    for params in [
+        json!({"prompt": [{"type": "text", "text": "ok"}]}),
+        json!({"sessionId": foreign_session, "prompt": [{"type": "text", "text": "ok"}]}),
+    ] {
+        let foreign_session_post = post()
+            .header(headers::ACP_CONNECTION_ID, &second_connection)
+            .header(headers::ACP_SESSION_ID, &foreign_session)
+            .body(json_body(&json!({
+                "jsonrpc": "2.0",
+                "id": "prompt-foreign-session",
+                "method": "session/prompt",
+                "params": params,
+            })))
+            .expect("request");
+        assert_eq!(
+            send(&export, &profile, foreign_session_post).await.status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(export.diagnostics().prompts_accepted, before);
+    }
 
     export.shutdown();
 }
