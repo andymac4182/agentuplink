@@ -2901,6 +2901,22 @@ Apply the example patch to a detached worktree at `8033e5afa` and
 run `cargo run -p tunnel-exit-core --example masked_websocket_tls_emission
 --locked --offline` through MBX.
 
+#### Matched comparison of both device writers
+
+The relay and exit record-budget patches apply together to clean
+`146843b7a`. Formatting and patch checks passed on that combined
+tree. The lockfile and vendored sources match the control.
+
+Build the patched relay and exit once from that tree. Use the
+published `146843b7a` relay and exit as control, and use the exact
+same MCP fixture executable in both arms. Run the standard paired
+profile with four alternating pairs at each workload. This measures
+the effect of changing both directions of the device carrier together.
+If the change is retained, compare that release against clean
+`1b1c6975b` with the fivefold checker and run the live transport and
+rotation gates. The combined build and authenticated comparison are
+queued for a released physical Mac slot.
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)
