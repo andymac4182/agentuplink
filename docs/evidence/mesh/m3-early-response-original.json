@@ -1,0 +1,33 @@
+{
+  "device": {
+    "cancel_received": false,
+    "error": "StreamInterrupted",
+    "local_progress_expired": false,
+    "request_fin_received": false,
+    "request_framing_invalid": false
+  },
+  "fixture": {
+    "remaining_chunks_wait_for_matching_rotation": true,
+    "upload_chunk_bytes": 50000,
+    "upload_chunks": 4
+  },
+  "owner": {
+    "cancel_sent": false,
+    "request_body_bytes": 50000,
+    "request_body_records": 3,
+    "request_end_records": 0,
+    "reset_deferred_by_freeze": false,
+    "reset_generation": 6,
+    "reset_reason": 4004,
+    "reset_sequence": 5,
+    "response_body_bytes": 10,
+    "response_head_records": 1
+  },
+  "revision": "b6967e341d4b8d9c5b70108b438c5e9636748235",
+  "rotation_observation": {
+    "matching_observation": false,
+    "wait_started_after_rotation": 5
+  },
+  "schema_version": 1,
+  "source_log_sha256": "b9932da2f674fb3c28ccd54b999a6f11064b7ef6c5def7c6c8c9c05de58216a6"
+}
