@@ -2697,6 +2697,36 @@ Instruction counts fell in three of four 1 KiB pairs, with a 0.7%
 median reduction. Switches and p99 rose on both workloads. The
 candidate was discarded after the paired measurements.
 
+#### Device WebSocket write buffer reuse
+
+The relay's Axum sockets use the patched tungstenite 0.29.0. The
+0.30.0 codec serves the exit's device client and the explicit peer
+WebSocket adapter. The experiment reuses unique owned payload storage
+for messages of at least 16 KiB, retaining the client mask and the
+existing write limits. This first variant releases a buffer of at least
+16 KiB after writing all bytes. Only the 0.30.0 dependency source changes
+in the locked graph relative to the published `dfcb42dcb` build.
+
+The [32 paired samples](published-device-websocket-write-samples.csv)
+verified 786,432 exchanges with one worker per server and the same
+fixture executable. Each series uses four alternating pairs per
+workload. The table gives control-to-candidate medians.
+
+| Series | Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+| --- | --- | ---: | ---: | ---: | ---: |
+| First | 32 × 16 KiB | 680,262 → 673,810 | 0.821 → 0.819 | 2,855 → 2,811 | 240 → 240 |
+| Repeat | 32 × 16 KiB | 676,907 → 672,780 | 0.855 → 0.834 | 2,857 → 2,810 | 240 → 240 |
+| First | 64 × 1 KiB | 182,059 → 179,928 | 1.270 → 1.109 | 3,457 → 3,445 | 240 → 240 |
+| Repeat | 64 × 1 KiB | 176,492 → 178,579 | 0.993 → 1.086 | 3,458 → 3,441 | 240 → 240 |
+
+Open heap fell in every pair. Instructions fell in six of eight
+16 KiB pairs. The first series' small-message switch reduction
+reversed on repeat, and small-message throughput dropped by 7.0%
+on repeat. Median bulk throughput rose in both series, while bulk
+p99 rose from 1.93 to 1.98 ms and from 1.90 to 2.06 ms respectively.
+The 51 standalone codec tests passed, including exact masked wire
+format and partial writes. Keep the first variant out of the product.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
