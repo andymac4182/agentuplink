@@ -2561,6 +2561,16 @@ passed on the same integration. The production ports still need a
 fresh matched comparison, workspace tests and Redis acceptance. The earlier isolated profiling results
 cover different source snapshots.
 
+### Workspace verification on the published revision
+
+On `03b40ac9`, `cargo test --workspace --locked` finished compiling
+in 49 minutes and 42 seconds. Six test groups passed before the disk
+guard interrupted the run with less than 1 GiB free. A retry stopped
+at the same floor while rebuilding reclaimed artifacts. These were
+storage interruptions. The full workspace test command has no passing
+result on this revision yet. Redis acceptance is being checked
+separately using a smaller harness build without debug symbols.
+
 ### Checking the fivefold goal
 
 Run the comparison with an explicit target to report the limit and
