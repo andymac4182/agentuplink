@@ -96,6 +96,7 @@ static_resources:
   clusters:
     - name: hosts
       type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
       connect_timeout: 1s
       lb_policy: ROUND_ROBIN
       common_lb_config:
@@ -117,6 +118,7 @@ static_resources:
               - endpoint: { address: { socket_address: { address: host.docker.internal, port_value: @PORT_2@ } } }
     - name: host_0
       type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
       connect_timeout: 1s
       load_assignment:
         cluster_name: host_0
@@ -125,6 +127,7 @@ static_resources:
               - endpoint: { address: { socket_address: { address: host.docker.internal, port_value: @PORT_0@ } } }
     - name: host_1
       type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
       connect_timeout: 1s
       load_assignment:
         cluster_name: host_1
@@ -133,6 +136,7 @@ static_resources:
               - endpoint: { address: { socket_address: { address: host.docker.internal, port_value: @PORT_1@ } } }
     - name: host_2
       type: STRICT_DNS
+      dns_lookup_family: V4_ONLY
       connect_timeout: 1s
       load_assignment:
         cluster_name: host_2
