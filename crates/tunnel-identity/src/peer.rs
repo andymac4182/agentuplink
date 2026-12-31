@@ -1,12 +1,16 @@
 //! TLS credentials and resolver-based configurations for relay peers.
 //! Credential loading is independent of transport, enrollment and membership.
 
-use std::{fmt, sync::Arc};
+use std::{fmt, net::IpAddr, sync::Arc, time::Duration};
 
+use rcgen::{
+    CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65,
+    SanType,
+};
 use rustls::{
     client::ResolvesClientCert,
     crypto::CryptoProvider,
-    pki_types::{CertificateDer, UnixTime},
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime},
     server::ResolvesServerCert,
     sign::{CertifiedKey, SingleCertAndKey},
 };
@@ -56,16 +60,21 @@ pub enum PeerIdentityError {
     /// peer CA, or is outside its validity window, or lacks client usage.
     #[error("peer identity certificate does not verify against the peer CA: {0}")]
     Untrusted(String),
+    /// The requested self-signed peer identity is outside the bounded policy.
+    #[error("self-signed peer identity request is invalid")]
+    InvalidSelfSignedRequest,
 }
 
 /// A validated peer identity that is not yet serving.
 ///
-/// The certificate chains to the local peer CA, matches the private key and
-/// names a relay peer. The live slot must still check node continuity and
-/// server-name coverage. The relay must also verify signed membership.
+/// The certificate and private key match, the leaf uses ML-DSA-65, and its
+/// URI SAN names a relay peer. It may be operator-CA-backed or self-signed;
+/// the live slot checks node continuity and server-name coverage, while the
+/// transport selects the corresponding peer trust policy.
 pub struct StagedPeerIdentity {
     certified: Arc<CertifiedKey>,
     identity: TlsIdentity,
+    certificate_der: Vec<u8>,
 }
 
 impl fmt::Debug for StagedPeerIdentity {
@@ -79,6 +88,105 @@ impl fmt::Debug for StagedPeerIdentity {
 }
 
 impl StagedPeerIdentity {
+    /// Generate a fresh self-signed ML-DSA-65 peer identity in memory.
+    ///
+    /// The leaf carries the exact peer node URI SAN and every supplied DNS or
+    /// IP SAN. It is suitable for one bounded rotation; call this again and pass
+    /// the result to [`RotatingPeerIdentity::install`] before the current
+    /// certificate expires. The private key is never serialized.
+    pub fn self_signed_peer(
+        node_id: impl Into<String>,
+        server_names: impl IntoIterator<Item = String>,
+        validity: Duration,
+    ) -> Result<Self, PeerIdentityError> {
+        let node_id = node_id.into();
+        if !valid_peer_node_id(&node_id)
+            || validity < Duration::from_secs(60)
+            || validity > Duration::from_secs(365 * 24 * 60 * 60)
+        {
+            return Err(PeerIdentityError::InvalidSelfSignedRequest);
+        }
+        let server_names: Vec<String> = server_names.into_iter().collect();
+        if server_names.is_empty() || server_names.len() > 32 {
+            return Err(PeerIdentityError::InvalidSelfSignedRequest);
+        }
+        let mut unique_names = std::collections::BTreeSet::new();
+        if server_names
+            .iter()
+            .any(|name| !unique_names.insert(name.to_ascii_lowercase()))
+        {
+            return Err(PeerIdentityError::InvalidSelfSignedRequest);
+        }
+
+        let now = time::OffsetDateTime::now_utc();
+        let lifetime = time::Duration::seconds(
+            i64::try_from(validity.as_secs())
+                .map_err(|_| PeerIdentityError::InvalidSelfSignedRequest)?,
+        )
+        .checked_add(time::Duration::nanoseconds(i64::from(
+            validity.subsec_nanos(),
+        )))
+        .ok_or(PeerIdentityError::InvalidSelfSignedRequest)?;
+        let not_after = now
+            .checked_add(lifetime)
+            .ok_or(PeerIdentityError::InvalidSelfSignedRequest)?;
+        let mut params = CertificateParams::new(server_names.clone())
+            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
+        params.not_before = now - time::Duration::minutes(5);
+        params.not_after = not_after;
+        params
+            .distinguished_name
+            .push(DnType::CommonName, node_id.as_str());
+        params.subject_alt_names.push(SanType::URI(
+            format!("urn:agent-tunnel:peer:{node_id}")
+                .try_into()
+                .map_err(|_| PeerIdentityError::InvalidSelfSignedRequest)?,
+        ));
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+
+        let key_pair = KeyPair::generate_for(&PKCS_ML_DSA_65)
+            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
+        let certificate = params
+            .self_signed(&key_pair)
+            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
+        let certificate_der = certificate.der().as_ref().to_vec();
+        let chain = vec![certificate.der().clone()];
+        validate_ml_dsa_65_certificate_chain(&chain)
+            .map_err(|error| PeerIdentityError::CertificatePolicy(error.to_string()))?;
+
+        let provider = aws_lc_rs_provider();
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+        let signing_key = provider
+            .key_provider
+            .load_private_key(private_key)
+            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
+        let certified = CertifiedKey::new(chain, signing_key);
+        certified
+            .keys_match()
+            .map_err(|_| PeerIdentityError::KeyMismatch)?;
+        let identity = parse_leaf_identity(&certified.cert)
+            .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
+        if !identity.role().is_peer() || identity.role_id() != node_id {
+            return Err(PeerIdentityError::DifferentNode);
+        }
+        if server_names.iter().any(|name| {
+            !identity
+                .subject_alt_names()
+                .contains(&server_name_san(name))
+        }) {
+            return Err(PeerIdentityError::InvalidSelfSignedRequest);
+        }
+        Ok(Self {
+            certified: Arc::new(certified),
+            identity,
+            certificate_der,
+        })
+    }
+
     /// Parse and validate a certificate chain and private key.
     ///
     /// The leaf must verify as a client certificate against the relay's
@@ -114,10 +222,17 @@ impl StagedPeerIdentity {
         // Only shorten the wire representation after every check has
         // seen the original chain, including the operator's CA check.
         verify_against_peer_ca(&certified.cert, peer_ca_pem, &provider)?;
+        let certificate_der = certified
+            .cert
+            .first()
+            .ok_or_else(|| PeerIdentityError::Unusable("empty certificate chain".into()))?
+            .as_ref()
+            .to_vec();
         certified.cert = without_own_roots(certified.cert);
         Ok(Self {
             certified: Arc::new(certified),
             identity,
+            certificate_der,
         })
     }
 
@@ -151,12 +266,14 @@ fn verify_against_peer_ca(
 }
 
 /// Credential for a TLS resolver. Startup accepts the same certificates as
-/// rustls' single-certificate configuration. A replacement must instead come
-/// from a [`StagedPeerIdentity`], which checks the role, key and peer CA.
+/// rustls' single-certificate configuration. Replacements come from a
+/// [`StagedPeerIdentity`], which checks role and key consistency and may use
+/// either the configured peer CA or an explicit self-signed peer identity.
 pub struct PeerCredential {
     resolver: SingleCertAndKey,
     spki: SpkiSha256,
     identity: Option<TlsIdentity>,
+    certificate_der: Vec<u8>,
 }
 
 impl PeerCredential {
@@ -181,6 +298,7 @@ impl PeerCredential {
             .cert
             .first()
             .ok_or_else(|| PeerIdentityError::Unusable("empty certificate chain".into()))?;
+        let certificate_der = leaf.as_ref().to_vec();
         let spki = crate::tls::spki_sha256_from_der(leaf.as_ref())
             .map_err(|error| PeerIdentityError::Unusable(error.to_string()))?;
         let identity = parse_leaf_identity(&certified.cert).ok();
@@ -189,6 +307,7 @@ impl PeerCredential {
             resolver: certified.into(),
             spki,
             identity,
+            certificate_der,
         })
     }
 
@@ -209,6 +328,12 @@ impl PeerCredential {
     pub fn identity(&self) -> Option<&TlsIdentity> {
         self.identity.as_ref()
     }
+
+    /// The exact leaf DER presented by the current resolver.
+    #[must_use]
+    pub fn certificate_der(&self) -> &[u8] {
+        &self.certificate_der
+    }
 }
 
 impl From<StagedPeerIdentity> for PeerCredential {
@@ -217,8 +342,34 @@ impl From<StagedPeerIdentity> for PeerCredential {
             resolver: staged.certified.into(),
             spki: staged.identity.spki_sha256(),
             identity: Some(staged.identity),
+            certificate_der: staged.certificate_der,
         }
     }
+}
+
+fn valid_peer_node_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn server_name_san(value: &str) -> crate::SanName {
+    let Ok(address) = value.parse::<IpAddr>() else {
+        return crate::SanName::Dns(value.to_owned());
+    };
+    let bytes: Vec<u8> = match address {
+        IpAddr::V4(address) => address.octets().to_vec(),
+        IpAddr::V6(address) => address.octets().to_vec(),
+    };
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    crate::SanName::Ip(encoded)
 }
 
 /// Build a TLS 1.3 peer server using the caller's live certificate resolver.

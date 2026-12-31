@@ -16,7 +16,7 @@
 //! relay, which gates the switch on a verified signed membership record that
 //! approves the successor's SPKI (see `docs/cluster.md`).
 
-use std::{fmt, sync::Arc};
+use std::{fmt, sync::Arc, time::Duration};
 
 use rustls::{
     SignatureScheme,
@@ -28,6 +28,7 @@ use tokio::sync::watch;
 use tunnel_identity::peer::{self, PeerCredential};
 pub use tunnel_identity::peer::{PeerIdentityError, StagedPeerIdentity};
 
+use crate::peer_trust::PeerTrust;
 use crate::tls::{
     SanName, SpkiSha256, TlsConfigError, TlsIdentity, load_quinn_client_config,
     load_quinn_server_config,
@@ -69,6 +70,22 @@ impl RotatingPeerIdentity {
     #[must_use]
     pub fn new(initial: StagedPeerIdentity) -> Arc<Self> {
         Self::start(initial.into())
+    }
+
+    /// Generate a fresh self-signed ML-DSA-65 peer identity in memory.
+    ///
+    /// The resulting leaf names `node_id` in its peer URI SAN and every
+    /// supplied DNS or IP name in its SANs. Use [`Self::current_certificate_der`]
+    /// and [`Self::current_spki`] to publish the exact leaf and pin to the
+    /// authoritative peer roster. A later certificate can be generated with
+    /// [`StagedPeerIdentity::self_signed_peer`] and installed before this
+    /// leaf expires.
+    pub fn from_self_signed_peer(
+        node_id: impl Into<String>,
+        server_names: impl IntoIterator<Item = String>,
+        validity: Duration,
+    ) -> Result<Arc<Self>, PeerIdentityError> {
+        StagedPeerIdentity::self_signed_peer(node_id, server_names, validity).map(Self::new)
     }
 
     fn start(credential: PeerCredential) -> Arc<Self> {
@@ -113,6 +130,12 @@ impl RotatingPeerIdentity {
     #[must_use]
     pub fn current_spki(&self) -> SpkiSha256 {
         self.current_slot().credential.spki_sha256()
+    }
+
+    /// Return the exact current leaf DER for authoritative roster publication.
+    #[must_use]
+    pub fn current_certificate_der(&self) -> Vec<u8> {
+        self.current_slot().credential.certificate_der().to_vec()
     }
 
     /// The generation new handshakes present.  It starts at 1 and increases
@@ -205,6 +228,51 @@ impl RotatingPeerIdentity {
     ) -> Result<rustls::ClientConfig, TlsConfigError> {
         let tls = peer::client_config(server_ca_pem, Arc::new(ClientResolver(self.clone())))?;
         Ok(Arc::unwrap_or_clone(tls))
+    }
+
+    /// Build a TLS 1.3 HTTP/2 peer server that trusts exact, live roster
+    /// certificates supplied by [`PeerTrust`]. Client authentication is
+    /// mandatory, the leaf and SPKI pin must match the current roster, and
+    /// resumption is disabled so lease expiry is checked on every handshake.
+    pub fn tcp_server_config_with_peer_trust(
+        self: &Arc<Self>,
+        trust: &Arc<PeerTrust>,
+    ) -> Result<rustls::ServerConfig, TlsConfigError> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(TlsConfigError::Rustls)?
+            .with_client_cert_verifier(trust.client_cert_verifier())
+            .with_cert_resolver(Arc::new(ServerResolver(self.clone())));
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+        config.max_early_data_size = 0;
+        config.send_tls13_tickets = 0;
+        config.send_half_rtt_data = false;
+        Ok(config)
+    }
+
+    /// Build a TLS 1.3 HTTP/2 peer client that trusts exact, live roster
+    /// certificates supplied by [`PeerTrust`]. It presents this identity,
+    /// disables early data and session resumption, and rechecks the roster
+    /// lease for every new handshake.
+    pub fn tcp_client_config_with_peer_trust(
+        self: &Arc<Self>,
+        trust: &Arc<PeerTrust>,
+    ) -> Result<rustls::ClientConfig, TlsConfigError> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(TlsConfigError::Rustls)?
+            .dangerous()
+            .with_custom_certificate_verifier(trust.server_cert_verifier())
+            .with_client_cert_resolver(Arc::new(ClientResolver(self.clone())));
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        config.resumption = rustls::client::Resumption::disabled();
+        config.enable_early_data = false;
+        Ok(config)
     }
 }
 

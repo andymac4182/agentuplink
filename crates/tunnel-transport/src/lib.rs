@@ -14,6 +14,7 @@ mod peer;
 mod peer_identity;
 mod peer_probe;
 mod peer_silence;
+mod peer_trust;
 mod quiet_tls;
 pub use quiet_tls::{QuietTlsStream, TlsAcceptor as DeviceTlsAcceptor, TlsStream};
 pub use tunnel_identity::pem;
@@ -48,6 +49,10 @@ pub use peer_probe::{
     serve_peer_probe,
 };
 pub use peer_silence::PeerSilence;
+pub use peer_trust::{
+    ApprovedPeerCertificate, MAX_APPROVED_PEER_CERTIFICATE_BYTES, MAX_APPROVED_PEER_CERTIFICATES,
+    PeerTrust, PeerTrustError,
+};
 pub use room::{ConnectionStanding, MAX_WAITING};
 #[cfg(feature = "tls-refusal-diagnostics")]
 pub use server::refusals::tls_refusals;

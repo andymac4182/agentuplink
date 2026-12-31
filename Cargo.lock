@@ -4652,6 +4652,7 @@ dependencies = [
  "rustls-webpki",
  "sha2",
  "thiserror 2.0.27",
+ "time",
  "x509-parser",
 ]
 
