@@ -138,6 +138,18 @@ impl RedisClusterNamespaceConfig {
         Ok(config)
     }
 
+    /// True for the same suffix and primary restriction. A callback is
+    /// equivalent only to itself (including a clone of its configuration).
+    #[must_use]
+    pub fn same_policy(&self, other: &Self) -> bool {
+        self.allowed_host_suffix == other.allowed_host_suffix
+            && match (&self.primary_filter, &other.primary_filter) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+
     /// Restrict discovered primary endpoints further, on every discovery and
     /// recovery. This never widens the configured suffix or changes seed
     /// validation. For DNS-only deployments Redis may advertise an IP with a
@@ -303,6 +315,15 @@ impl ClusterConnector {
             config,
             connection_config: connection_config(REDIS_CONNECT_TIMEOUT),
         })
+    }
+
+    pub(super) fn namespace_policy(&self, url: &str) -> Option<&RedisClusterNamespaceConfig> {
+        let ClusterRoutingConfig::Namespace(route) = &self.config else {
+            return None;
+        };
+        route.validate_endpoint(url).ok()?;
+        let info = catalog_connection_info(url).ok()?;
+        (tls_host_port(info.addr())? == tls_host_port(self.seed_info.addr())?).then_some(route)
     }
 
     pub(super) fn partition(&self) -> Option<&str> {

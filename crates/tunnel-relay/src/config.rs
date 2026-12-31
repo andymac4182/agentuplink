@@ -9,7 +9,7 @@ mod descriptors;
 
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tunnel_catalog::{RedisClusterConfig, validate_redis_namespace};
+use tunnel_catalog::{RedisClusterConfig, RedisClusterNamespaceConfig, validate_redis_namespace};
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
 use tunnel_protocol::{
     HttpWindow,
@@ -214,6 +214,10 @@ pub struct ServeConfig {
     /// partition. Absent, the existing standalone Redis profile is used.
     #[serde(default)]
     pub redis_cluster: Option<RedisClusterConfig>,
+    /// Only the typed embedded builder can supply a preconnected namespace
+    /// cluster. This profile cannot be selected from a standalone file.
+    #[serde(skip)]
+    pub(crate) embedded_namespace_cluster: Option<RedisClusterNamespaceConfig>,
     #[serde(default)]
     pub redis_tls_root_ca_path: Option<PathBuf>,
     #[serde(default)]
@@ -776,6 +780,7 @@ impl EmbeddedConfig {
 /// [`RelayOptions`] when starting the embedded relay.
 #[derive(Clone)]
 pub struct EmbeddedRedisClusterBuilder {
+    namespace_cluster: Option<RedisClusterNamespaceConfig>,
     redis_url: String,
     redis_namespace: String,
     deployment_incarnation: String,
@@ -826,6 +831,7 @@ impl EmbeddedRedisClusterBuilder {
         node_id: impl Into<String>,
     ) -> Self {
         Self {
+            namespace_cluster: None,
             redis_url: redis_url.into(),
             redis_namespace: redis_namespace.into(),
             deployment_incarnation: deployment_incarnation.into(),
@@ -846,6 +852,15 @@ impl EmbeddedRedisClusterBuilder {
             leave_seconds: 5,
             listener_max_connections: default_listener_max_connections(),
         }
+    }
+
+    /// Use a namespace-routed Redis Cluster rather than a standalone server.
+    /// Supply the policy used to open the catalog. Startup checks the exact TLS
+    /// seed, namespace, deployment incarnation and policy against that catalog.
+    #[must_use]
+    pub fn with_namespace_cluster(mut self, policy: RedisClusterNamespaceConfig) -> Self {
+        self.namespace_cluster = Some(policy);
+        self
     }
 
     /// Override the cluster deployment identifier. Absent, the Redis
@@ -1000,6 +1015,7 @@ impl EmbeddedRedisClusterBuilder {
             self.redis_namespace,
         ))))
         .map_err(invalid)?;
+        config.embedded_namespace_cluster = self.namespace_cluster;
         config.redis_url = self.redis_url;
         config.node_id = self.node_id;
         config.deployment_incarnation = self.deployment_incarnation;
@@ -1592,7 +1608,16 @@ impl ServeConfig {
         redis_tls_material
             .validate_shape()
             .map_err(ConfigError::Invalid)?;
-        if let Some(path) = &self.redis_url_path {
+        if let Some(route) = &self.embedded_namespace_cluster {
+            if !injected_only || self.redis_cluster.is_some() || self.redis_url_path.is_some() {
+                return Err(ConfigError::Invalid(
+                    "namespace cluster requires an injected embedded catalog and a single seed",
+                ));
+            }
+            route
+                .validate_endpoint(&self.redis_url)
+                .map_err(|_| ConfigError::Invalid("invalid embedded Redis Cluster seed"))?;
+        } else if let Some(path) = &self.redis_url_path {
             if !self.redis_url.is_empty() {
                 return Err(ConfigError::Invalid(
                     "specify either redis_url or redis_url_path",
@@ -1626,6 +1651,8 @@ impl ServeConfig {
             redis_cluster
                 .validate()
                 .map_err(|_| ConfigError::Invalid("invalid [redis_cluster] profile"))?;
+        }
+        if self.redis_cluster.is_some() || self.embedded_namespace_cluster.is_some() {
             if self.redis_restart_continuity_seconds.is_some()
                 || self.redis_restart_witness_path.is_some()
             {
@@ -3537,6 +3564,40 @@ advertise = "10.0.0.2:8788"
                 .to_owned(),
         ] {
             assert!(ServeConfig::parse(&invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn embedded_namespace_cluster_checks_managed_seed_without_weakening_standalone() {
+        let build = |url: &str| {
+            EmbeddedRedisClusterBuilder::new(url, "test", "incarnation", "relay-a")
+                .with_peer_bind("0.0.0.0:8788".parse().unwrap())
+                .with_peer_advertise("10.0.0.2:8788".parse().unwrap())
+                .with_relay_hostnames(vec!["relay.example.test".into()])
+                .with_device_ca_path("device-ca.pem")
+        };
+        let route = RedisClusterNamespaceConfig::new("tenant.use1.cache.amazonaws.com").unwrap();
+        let url = "rediss://clustercfg.cluster.tenant.use1.cache.amazonaws.com:6379/0";
+        assert!(build(url).build().is_err());
+        let mut config = build(url)
+            .with_namespace_cluster(route.clone())
+            .build()
+            .unwrap();
+        assert!(config.validate().is_err());
+        config.redis_url_path = Some("redis.txt".into());
+        assert!(config.validate_embedded_inputs().is_err());
+        for invalid in [
+            url.replace("tenant", "other"),
+            url.replace("/0", "/1"),
+            url.replace("rediss", "redis"),
+            url.replace("cluster.", "cluster-ro."),
+        ] {
+            assert!(
+                build(&invalid)
+                    .with_namespace_cluster(route.clone())
+                    .build()
+                    .is_err()
+            );
         }
     }
 

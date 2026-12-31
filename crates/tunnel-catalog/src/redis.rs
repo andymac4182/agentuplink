@@ -353,6 +353,13 @@ impl RedisCatalog {
         &self.recovery_scope
     }
 
+    /// Return the active namespace routing policy only for the verified
+    /// TLS seed host and port. Standalone and named partitions return None.
+    #[must_use]
+    pub fn namespace_cluster_policy(&self, seed: &str) -> Option<&RedisClusterNamespaceConfig> {
+        self.cluster_router.as_ref()?.namespace_policy(seed)
+    }
+
     /// Explicit named cluster partition selected for this catalog, if any.
     pub fn partition(&self) -> Option<&str> {
         self.cluster_router

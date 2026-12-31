@@ -550,6 +550,14 @@ pub async fn start_embedded_with_inputs(
     if catalog.namespace() != config.redis_namespace
         || catalog.deployment_incarnation() != Some(config.deployment_incarnation.as_str())
         || config
+            .embedded_namespace_cluster
+            .as_ref()
+            .is_some_and(|policy| {
+                catalog
+                    .namespace_cluster_policy(&config.redis_url)
+                    .is_none_or(|active| !active.same_policy(policy))
+            })
+        || config
             .redis_cluster
             .as_ref()
             .is_some_and(|policy| catalog.partition() != Some(policy.partition.as_str()))
