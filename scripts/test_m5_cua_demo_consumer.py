@@ -664,6 +664,140 @@ c23_wait_for_replacement "$address_file"
                 if process.stderr:
                     process.stderr.close()
 
+    @unittest.skipIf(os.name == "nt", "POSIX guest wrapper process control")
+    def test_process_loss_marker_is_generation_scoped_and_records_replacement(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            stubs = root / "bin"
+            stubs.mkdir()
+            uname = stubs / "uname"
+            uname.write_text("#!/bin/sh\nprintf 'Linux\\n'\n")
+            uname.chmod(0o755)
+            curl = stubs / "curl"
+            curl.write_text("#!/bin/sh\nexit 0\n")
+            curl.chmod(0o755)
+            pid_file = root / "server.pids"
+            server_start = root / "cua-server-start"
+            server_start.write_text(
+                "#!/bin/sh\n"
+                "echo $$ >>\"$FAKE_PID_FILE\"\n"
+                "exec python3 -c 'import signal,time,sys; "
+                "signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0)); time.sleep(60)'\n"
+            )
+            server_start.chmod(0o755)
+            source = (Path(demo.__file__).resolve().parent.parent
+                      / "tests/cua-fixture/cua-backend-supervised.sh").read_text()
+            source = source.replace("/usr/local/bin/cua-server-start", f'"{server_start}"')
+            wrapper = root / "cua-backend-supervised.sh"
+            wrapper.write_text(source)
+            wrapper.chmod(0o755)
+
+            address = root / "backend.address"
+            nonce = "fedcba987654"
+            prefix = Path(f"{address}.m5-process-loss-{nonce}")
+            marker = Path(f"{prefix}.success")
+            generation_file = Path(f"{prefix}.generation")
+            env = dict(os.environ, PATH=f"{stubs}{os.pathsep}{os.environ.get('PATH', '')}",
+                       FAKE_PID_FILE=str(pid_file))
+
+            def start_wrapper(address_file, run_nonce):
+                return subprocess.Popen(
+                    [str(wrapper), str(address_file), "native", "--m5-process-loss-nonce", run_nonce],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    env=env, start_new_session=True,
+                )
+
+            def wait_until(predicate, process, timeout=5):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    if predicate():
+                        return
+                    if process.poll() is not None:
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(predicate(), "condition did not become true before timeout")
+
+            def publish_marker(value):
+                tmp = Path(f"{marker}.tmp")
+                tmp.write_text(value + "\n")
+                os.replace(tmp, marker)
+
+            process = None
+            replacement = None
+            try:
+                process = start_wrapper(address, nonce)
+                wait_until(lambda: address.exists() and generation_file.exists() and pid_file.exists(), process)
+                old_generation = generation_file.read_text().strip()
+                self.assertRegex(old_generation, r"^[0-9a-f]{32}$")
+                old_pid = int(pid_file.read_text().splitlines()[-1])
+
+                publish_marker(f"click-success {nonce} {'0' * 32}")
+                wait_until(lambda: not marker.exists(), process)
+                self.assertIsNone(process.poll(), "mismatched marker must not stop the wrapper")
+                os.kill(old_pid, 0)
+
+                publish_marker(f"click-success {nonce} {old_generation}\n")
+                wait_until(lambda: not marker.exists(), process)
+                self.assertIsNone(process.poll(), "extra newline must not arm process loss")
+                os.kill(old_pid, 0)
+
+                publish_marker(f"click-success {nonce} {old_generation}")
+                self.assertEqual(process.wait(timeout=5), 0)
+                retired = Path(f"{prefix}.retired-{old_generation}")
+                self.assertEqual(retired.read_text().split(), [nonce, old_generation, "signaled", "0"])
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(old_pid, 0)
+
+                stale_address = root / "stale.address"
+                stale_nonce = "0123456789ab"
+                stale_marker = Path(f"{stale_address}.m5-process-loss-{stale_nonce}.success")
+                stale_marker.write_text(f"click-success {stale_nonce} {'1' * 32}\n")
+                stale_start = subprocess.run(
+                    [str(wrapper), str(stale_address), "native", "--m5-process-loss-nonce", stale_nonce],
+                    capture_output=True, text=True, env=env, timeout=5,
+                )
+                self.assertEqual(stale_start.returncode, 2)
+                self.assertIn("stale M5 process-loss success marker", stale_start.stderr)
+                self.assertEqual(len(pid_file.read_text().splitlines()), 1)
+
+                replacement = start_wrapper(address, nonce)
+                wait_until(
+                    lambda: generation_file.exists()
+                    and generation_file.read_text().strip() != old_generation
+                    and Path(f"{prefix}.replacement-{old_generation}").exists()
+                    and len(pid_file.read_text().splitlines()) == 2,
+                    replacement,
+                )
+                new_generation = generation_file.read_text().strip()
+                new_pid = int(pid_file.read_text().splitlines()[-1])
+                self.assertRegex(new_generation, r"^[0-9a-f]{32}$")
+                self.assertNotEqual(old_generation, new_generation)
+                evidence = Path(f"{prefix}.replacement-{old_generation}").read_text().split()
+                self.assertEqual(evidence, [nonce, old_generation, new_generation, "replacement"])
+
+                publish_marker(f"click-success {nonce} {new_generation}")
+                time.sleep(0.2)
+                self.assertIsNone(replacement.poll(), "one-shot replacement must ignore later markers")
+                os.kill(new_pid, 0)
+            finally:
+                for child in (replacement, process):
+                    if child is not None and child.poll() is None:
+                        try:
+                            os.killpg(child.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            child.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            os.killpg(child.pid, signal.SIGKILL)
+                            child.wait(timeout=3)
+                for child in (replacement, process):
+                    if child is not None:
+                        if child.stdout:
+                            child.stdout.close()
+                        if child.stderr:
+                            child.stderr.close()
+
 
 if __name__ == "__main__":
     unittest.main()
