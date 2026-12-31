@@ -2952,7 +2952,45 @@ recovery drill across three relays and both diagnostics gates.
 
 The dependency patch applies byte-for-byte to the publication base.
 The local acceptance counts describe the tested tree above. The
-clean-baseline comparison remains open.
+[published release comparison](#matched-mac-release-at-146843b7a)
+measures the clean-baseline gap separately.
+
+### Matched Mac release at 146843b7a
+
+The [16 paired release samples](published-146843b7a-resource-samples.csv)
+compare `146843b7a` with clean `1b1c6975b`. Both builds used the
+same MCP fixture and one configured worker per server. Four alternating
+pairs per workload verified all 393,216 authenticated exchanges.
+
+The two-CPU MBX reservation used arm64 macOS 27.0, Redis 8.10.3 and
+the fixture with OpenSSL 3.6.4. The captured UTC timestamps run from
+15:16:52 to 15:21:18 on 2026-12-31. The one-minute host
+load was 4.73 at the start and 3.49 at the end. Other builds were
+active at the beginning of the reservation.
+
+| Workload | Metric | Clean baseline | Published release | Reduction | Lower pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | Retired instructions per exchange | 782,554 | 675,979 | 1.16× | 4/4 |
+| 32 × 16 KiB | Kernel context switches per exchange | 1.870 | 0.886 | 2.11× | 4/4 |
+| 32 × 16 KiB | Open heap KiB | 5,887 | 2,537 | 2.32× | 4/4 |
+| 32 × 16 KiB | Touched stack KiB | 544 | 240 | 2.27× | 4/4 |
+| 64 × 1 KiB | Retired instructions per exchange | 214,252 | 176,580 | 1.21× | 4/4 |
+| 64 × 1 KiB | Kernel context switches per exchange | 1.146 | 0.987 | 1.16× | 4/4 |
+| 64 × 1 KiB | Open heap KiB | 5,992 | 3,143 | 1.91× | 4/4 |
+| 64 × 1 KiB | Touched stack KiB | 544 | 240 | 2.27× | 4/4 |
+
+| Workload | Exchanges/s, clean → published | p99 ms, clean → published |
+| --- | ---: | ---: |
+| 32 × 16 KiB | 2,261 → 15,604 | 82.92 → 2.15 |
+| 64 × 1 KiB | 25,352 → 25,945 | 2.20 → 2.62 |
+
+The 32-stream context-switch reduction ranged from 1.81× to 2.76×
+across pairs. Every pair was lower. The switch-count spread remains open
+for quiet-host verification. At 64 streams, median throughput rose 2.3%
+while p99 rose from 2.20 to 2.62 ms.
+
+The published release met zero of eight fivefold checks. The checker
+uses the unrounded ratio of medians of the combined relay and exit totals.
 
 ### Checking the fivefold goal
 
