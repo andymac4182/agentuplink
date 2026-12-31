@@ -7,8 +7,8 @@
 //! profile directory, credentials held only in memory) run the **same** loop.
 //! What differs between hosts is an argument of [`run`](crate::supervisor::run), never a second copy:
 //!
-//! * **Stop requests** arrive through a [`StopSource`](crate::supervisor::StopSource). The CLI implements
-//!   it over SIGINT and SIGTERM; an embedder uses [`StopChannel`](crate::supervisor::StopChannel) or
+//! * **Stop requests** arrive through a [`StopSource`](crate::supervisor::StopSource). The CLI installs
+//!   [`StopSignals`] for SIGINT and SIGTERM; an embedder uses [`StopChannel`](crate::supervisor::StopChannel) or
 //!   [`TokenStop`](crate::supervisor::TokenStop). A `disconnect` request on the supervisor socket, when
 //!   [`SupervisorIpcMode::ProfileLockAndSocket`](crate::supervisor::SupervisorIpcMode::ProfileLockAndSocket) is selected, is merged in
 //!   here as [`StopRequest::Disconnect`](crate::supervisor::StopRequest::Disconnect).
@@ -42,7 +42,9 @@ use crate::{
 
 mod options;
 mod phase;
+mod signals;
 mod status;
+pub use signals::{BoundedStop, StopSignals};
 
 #[allow(unused_imports)]
 use options::*;

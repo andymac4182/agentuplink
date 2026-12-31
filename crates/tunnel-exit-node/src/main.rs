@@ -26,7 +26,7 @@ use tunnel_exit_node::{
     ConnectConfig,
     credentials::{create_csr, import_certificate},
     renewal::{self, RenewalError},
-    supervisor::{self, Cause, OfflineStop, StopRequest, SupervisorIpcMode, SupervisorOptions},
+    supervisor::{self, Cause, OfflineStop, StopSignals, SupervisorIpcMode, SupervisorOptions},
 };
 
 /// A terminal failure of any command. The type, with its closed `Cause` and
@@ -841,90 +841,6 @@ async fn doctor_supervisor_ipc(path: &Path) -> doctor::CapabilityCheck {
             status: "failed",
             code: error.code(),
         },
-    }
-}
-
-/// The process's stop requests, armed **before** anything else `connect`
-/// does (task rows M6-C23 and M6-C27).
-///
-/// Before this, the only handler was a `tokio::signal::ctrl_c()` future
-/// created inside the post-connect select loop. Until that line ran, SIGINT
-/// kept the disposition the process inherited and SIGTERM always did: a
-/// signal during the TLS/WebSocket handshake either killed the process with
-/// no output (default disposition) or was ignored until the handshake
-/// deadline reported `DEADLINE_EXCEEDED` (inherited `SIG_IGN`), and SIGTERM
-/// killed it in every phase.
-///
-/// **Inherited `SIG_IGN` is overridden, deliberately.** Installing a handler
-/// replaces whatever disposition the process inherited, so a `tunnel-exit-node`
-/// started as a background job of a non-interactive shell (which sets SIGINT
-/// and SIGQUIT to ignored) now stops on SIGINT too. The reasons, and the
-/// alternative that was rejected, are in `docs/runtime.md` ("Stopping
-/// `connect` and `serve`"); in short, a stop request that is silently ignored for ten
-/// seconds and then reported as a deadline is the defect M6-C27 recorded, and
-/// a process that must survive a terminal's Ctrl-C belongs in its own session
-/// or under a service manager, not behind an inherited disposition. SIGHUP is
-/// **not** handled, so `nohup` keeps working.
-struct StopSignals {
-    #[cfg(unix)]
-    interrupt: tokio::signal::unix::Signal,
-    #[cfg(unix)]
-    terminate: tokio::signal::unix::Signal,
-    #[cfg(windows)]
-    ctrl_c: tokio::signal::windows::CtrlC,
-}
-
-impl StopSignals {
-    fn install() -> Result<Self, CliError> {
-        let signal_error = |error: std::io::Error| CliError {
-            cause: Cause::SignalError,
-            message: format!("could not install the stop-signal handlers: {error}"),
-            retryable: false,
-        };
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            Ok(Self {
-                interrupt: signal(SignalKind::interrupt()).map_err(signal_error)?,
-                terminate: signal(SignalKind::terminate()).map_err(signal_error)?,
-            })
-        }
-        #[cfg(windows)]
-        {
-            Ok(Self {
-                ctrl_c: tokio::signal::windows::ctrl_c().map_err(signal_error)?,
-            })
-        }
-    }
-}
-
-/// The CLI's stop requests are the process's signals. The third spelling,
-/// `tunnel-exit-node disconnect` on the supervisor socket (M0-03), is merged
-/// in by the library loop, which owns that socket (task row E1-07).
-impl supervisor::StopSource for StopSignals {
-    /// Wait for the next stop request. Cancel-safe, so it can sit in a
-    /// `select!` loop without losing a delivery.
-    async fn recv(&mut self) -> Result<StopRequest, CliError> {
-        let closed = || CliError {
-            cause: Cause::SignalError,
-            message: "the stop-signal stream closed".to_owned(),
-            retryable: false,
-        };
-        #[cfg(unix)]
-        {
-            tokio::select! {
-                received = self.interrupt.recv() => received.map(|()| StopRequest::Interrupt).ok_or_else(closed),
-                received = self.terminate.recv() => received.map(|()| StopRequest::Terminate).ok_or_else(closed),
-            }
-        }
-        #[cfg(windows)]
-        {
-            self.ctrl_c
-                .recv()
-                .await
-                .map(|()| StopRequest::Interrupt)
-                .ok_or_else(closed)
-        }
     }
 }
 
