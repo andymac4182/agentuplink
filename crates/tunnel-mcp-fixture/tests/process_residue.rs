@@ -61,7 +61,10 @@ const SETTLE: Duration = Duration::from_millis(500);
 
 /// The fixture executable, built beside this test binary.
 fn fixture_binary() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_tunnel-mcp-fixture"))
+    std::env::var_os("TUNNEL_MCP_FIXTURE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_tunnel-mcp-fixture")),
+        PathBuf::from,
+    )
 }
 
 /// The two places [`tunnel_deadman::sentinel_path`] looks, read straight off

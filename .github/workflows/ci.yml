@@ -408,6 +408,7 @@ jobs:
         run: |
           set -euo pipefail
           sh scripts/test_m6_shutdown_dispatch.sh
+          sh scripts/test_m3_harness_dispatch.sh
           sh scripts/test_m7_harness_dispatch.sh
           cargo +1.100.1 test --locked -p tunnel-transport --test e1_peer_liveness mesh_bursts -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/mesh-bursts.log"
           for mode in delayed impaired; do

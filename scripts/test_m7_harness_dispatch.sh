@@ -86,7 +86,9 @@ HARNESS
       chmod +x "${artifact%/*}/$sibling"
     done
     if [ "$emit_artifact" -eq 1 ] && [ "${M7_NO_ARTIFACT:-0}" -eq 0 ]; then
-      printf '{"reason":"compiler-artifact","target":{"name":"tunnel-test-harness","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$artifact"
+      for binary in tunnel-test-harness tunnel-exit-node tunnel-deadman tunnel-mcp-fixture tunnel-acp-fixture; do
+        printf '{"reason":"compiler-artifact","target":{"name":"%s","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$binary" "${artifact%/*}/$binary"
+      done
     fi
     ;;
 esac
@@ -225,7 +227,11 @@ run_workspace_case() {
   actual_gates=$(awk -F '\t' '$1 == "harness" {print $2}' "$log" | paste -sd '|' -)
   test "$actual_gates" = "$expected_gates"
   if [ -n "$expected_gates" ]; then
-    awk -F '\t' '$1 == "harness" && $5 !~ /custom-target\/target-triple\/debug\/tunnel-test-harness$/ {exit 1}' "$log"
+    if [ "$milestone" = m3 ]; then
+      awk -F '\t' '$1 == "harness" && $5 !~ /m3-gate-executables\.[^\/]+\/tunnel-test-harness$/ {exit 1}' "$log"
+    else
+      awk -F '\t' '$1 == "harness" && $5 !~ /custom-target\/target-triple\/debug\/tunnel-test-harness$/ {exit 1}' "$log"
+    fi
   fi
 }
 

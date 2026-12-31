@@ -14,6 +14,10 @@ if [ -z "${TUNNEL_CATALOG_REDIS_URL:-}" ]; then
   export TUNNEL_CATALOG_REDIS_URL="$TEST_REDIS_URL"
 fi
 
+# MCP can respawn its backend well into the run. Keep the selected binaries
+# independent of Cargo's target lifetime for every process gate in this run.
+gate_stage_dir=$(mktemp -d "${TMPDIR:-/tmp}/m3-gate-executables.XXXXXX")
+trap 'rm -rf "$gate_stage_dir"' EXIT
 . "$(dirname -- "$0")/harness-gates.sh"
 
 gate "build locked workspace binaries" \
@@ -40,12 +44,13 @@ gate "M3-04 MCP session isolation, concurrent correlation, unknown outcomes, rev
 # These tests `exec` the `tunnel-mcp-fixture` and `tunnel-deadman` binaries and
 # `cargo test --test` builds neither (M3-19), so they depend on the workspace
 # `--bins` build above having already refreshed them.  Do not reorder them.
+TUNNEL_MCP_FIXTURE_BIN="$gate_stage_dir/tunnel-mcp-fixture" \
+TUNNEL_DEADMAN_BIN="$gate_stage_dir/tunnel-deadman" \
 gate "M3-09 stdio export process-tree residue: two escaping descendants, the in-group control, and a SIGKILLed supervisor" \
   cargo test --locked -p tunnel-mcp-fixture --test process_residue -- --test-threads=1
 
 # The harness unit tests use a different Cargo feature graph. Run them
-# after all gates that need the workspace binaries so an intervening build
-# cannot reclaim those binaries before the MCP gates.
+# after all process gates to keep their workspace build separate.
 gate "M3 negotiated HTTP credit, mixed peers, saturation, recovery and rotation" \
   cargo test --locked -p tunnel-test-harness --lib negotiated_http_window_ -- --ignored --test-threads=1 --nocapture
 

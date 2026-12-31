@@ -6,7 +6,12 @@ gate_script=${gate_script%.sh}
 gate_harness=
 
 build_gate_harness() {
-  gate_harness=$(python3 -I -B "$(dirname -- "$0")/build-test-harness.py" --workspace)
+  if [ -n "${gate_stage_dir:-}" ]; then
+    gate_harness=$(python3 -I -B "$(dirname -- "$0")/build-test-harness.py" \
+      --workspace --stage-dir "$gate_stage_dir")
+  else
+    gate_harness=$(python3 -I -B "$(dirname -- "$0")/build-test-harness.py" --workspace)
+  fi
 }
 
 require_gate_binaries() {
