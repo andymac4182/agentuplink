@@ -28,7 +28,7 @@
 //!   verifies the profile rejects both requests before they reach the client;
 //! * `resources-prompts-subscriptions`: list and read text and binary
 //!   resources, render a prompt and observe a subscribed resource update;
-//! * `mrtr`: 2026 fulfills a synthetic input request and retries the tool
+//! * `mrtr`: 2026 answers sampling, elicitation and roots inputs, then retries the tool
 //!   through the relay; 2025 rejects the 2026-only intermediate result;
 //! * `cancellation`: a running call cancelled by the client; the server
 //!   observes the cancellation, no result is delivered, the stdio child's
@@ -43,15 +43,13 @@
 //! * `streaming`: 48 progress events of 4 KiB each, gated so the owner
 //!   observes the open response at three distinct rotations, byte-exact and
 //!   in order, with one dispatch.
-//! * `resources-prompts-subscriptions`: list and read both resources, list
-//!   and render the prompt, then receive an update through the subscription
-//!   method selected by each profile.
 //!
 //! All payloads, credentials and processes are synthetic.
 
-pub(super) mod mrtr;
+mod mrtr;
 mod surface;
 pub(super) mod wire;
+pub use mrtr::MrtrEvidence;
 pub use surface::McpSurfaceEvidence;
 
 use std::collections::BTreeMap;
@@ -142,7 +140,6 @@ const MEMBERSHIP_RECORD_LIFETIME: Duration = Duration::from_secs(60);
 const PROCESS_EXIT_BOUND: Duration = Duration::from_secs(15);
 /// What this gate does not exercise; recorded in the evidence and docs.
 pub const NOT_COVERED: &[&str] = &[
-    "MRTR elicitation and roots/list input variants (M3-13)",
     "Last-Event-ID resume across the cluster: by decision the stdio export offers none, and the Streamable HTTP export forwards the header to its backend; both are pinned by tunnel-mcp-fixture tests, not by this gate (M3-10)",
     "process-group kill for a Streamable HTTP backend, which the device does not own",
     "session isolation, concurrent correlation, lost acknowledgements and revocation: covered by verify-m3-mcp-isolation (M3-04), not by this gate",
@@ -291,23 +288,6 @@ pub struct StreamingEvidence {
     pub children_spawned: u64,
     pub device_error: Option<String>,
     pub ingress_error: Option<String>,
-    pub wire: WireCounts,
-}
-
-/// The 2026 input-required round trip and the 2025 profile refusal.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct MrtrEvidence {
-    /// The fixture runs once for the initial request and once for the retry
-    /// on 2026; the legacy profile must stop after its initial request.
-    pub tool_invocations: u64,
-    /// The fixture emits this completion only after validating the matching
-    /// `inputResponses` entry and the exact echoed `requestState`.
-    pub follow_up_result_exact: bool,
-    /// Whether the client handler received the request under its exact
-    /// synthetic `inputRequests` key.
-    pub input_request_handler_id_exact: bool,
-    /// Whether the 2025 profile refused the 2026-only intermediate result.
-    pub legacy_profile_refused: bool,
     pub wire: WireCounts,
 }
 
@@ -492,7 +472,7 @@ pub fn validate_mcp_cloud_client_evidence(evidence: &McpCloudClientEvidence) -> 
         ),
         (
             "not-covered list recorded".into(),
-            evidence.not_covered.len() == NOT_COVERED.len(),
+            evidence.not_covered == NOT_COVERED,
         ),
     ];
     let mut checks: Vec<(String, bool)> = Vec::new();
@@ -663,97 +643,8 @@ pub fn validate_mcp_cloud_client_evidence(evidence: &McpCloudClientEvidence) -> 
             ),
             server_request_profile,
         ));
-        let surface = &combo.surface;
-        let subscription_method = if current {
-            "subscriptions/listen"
-        } else {
-            "resources/subscribe"
-        };
-        let expected_surface_posts = if current { 7 } else { 8 };
-        let surface_posts = surface.wire.posts.values().sum::<u64>();
-        checks.extend([
-            (
-                format!("{name} surface: resources/list and both resource reads are exact"),
-                surface.resources_list_exact
-                    && surface.text_resource_exact
-                    && surface.blob_resource_exact
-                    && surface.wire.post("resources/list") >= 1
-                    && surface.wire.result("resources/list") == 1
-                    && surface.wire.error("resources/list") == 0
-                    && surface.wire.post("resources/read") >= 2
-                    && surface.wire.result("resources/read") == 2
-                    && surface.wire.error("resources/read") == 0,
-            ),
-            (
-                format!("{name} surface: prompts/list and prompts/get are exact"),
-                surface.prompts_list_exact
-                    && surface.prompt_get_exact
-                    && surface.wire.post("prompts/list") >= 1
-                    && surface.wire.result("prompts/list") == 1
-                    && surface.wire.error("prompts/list") == 0
-                    && surface.wire.post("prompts/get") >= 1
-                    && surface.wire.result("prompts/get") == 1
-                    && surface.wire.error("prompts/get") == 0,
-            ),
-            (
-                format!("{name} surface: selected {subscription_method} accepted the resource URI"),
-                surface.subscription_method == subscription_method && surface.subscription_accepted,
-            ),
-            (
-                format!(
-                    "{name} surface: selected subscription delivered the exact resource update"
-                ),
-                surface.resource_update_received
-                    && surface.wire.post(subscription_method) >= 1
-                    && surface.wire.error(subscription_method) == 0,
-            ),
-            (
-                format!("{name} surface: profile-specific subscription completion"),
-                if current {
-                    surface.touch_result_exact.is_none()
-                        && surface.subscription_ended_cleanly == Some(true)
-                        && surface.wire.post("resources/subscribe") == 0
-                        && surface.wire.post("tools/call:touch") == 0
-                } else {
-                    surface.touch_result_exact == Some(true)
-                        && surface.subscription_ended_cleanly.is_none()
-                        && surface.wire.result("resources/subscribe") == 1
-                        && surface.wire.error("resources/subscribe") == 0
-                        && surface.wire.post("subscriptions/listen") == 0
-                        && surface.wire.post("tools/call:touch") >= 1
-                        && surface.wire.result("tools/call:touch") == 1
-                        && surface.wire.error("tools/call:touch") == 0
-                },
-            ),
-            (
-                format!("{name} surface: every extra POST was a bounded not-dispatched retry"),
-                surface_posts == expected_surface_posts + surface.wire.not_dispatched_retries,
-            ),
-        ]);
-        let mrtr = &combo.mrtr;
-        if current {
-            checks.extend([(
-                format!("{name} MRTR: one input request and one correlated follow-up"),
-                mrtr.tool_invocations == 2
-                    && mrtr.follow_up_result_exact
-                    && mrtr.input_request_handler_id_exact
-                    && !mrtr.legacy_profile_refused
-                    && mrtr.wire.post("tools/call:mrtr") == 2
-                    && mrtr.wire.result("tools/call:mrtr") == 2
-                    && mrtr.wire.error("tools/call:mrtr") == 0,
-            )]);
-        } else {
-            checks.extend([(
-                format!("{name} MRTR: 2025 profile rejects the intermediate result"),
-                mrtr.tool_invocations == 1
-                    && mrtr.legacy_profile_refused
-                    && !mrtr.follow_up_result_exact
-                    && !mrtr.input_request_handler_id_exact
-                    && mrtr.wire.post("tools/call:mrtr") == 1
-                    && mrtr.wire.result("tools/call:mrtr") == 0
-                    && mrtr.wire.error("tools/call:mrtr") == 1,
-            )]);
-        }
+        checks.extend(combo.surface.checks(&name, current));
+        checks.push(combo.mrtr.check(&name, current));
         let c = &combo.cancellation;
         checks.extend([
             (
@@ -3019,6 +2910,7 @@ mod tests {
                 wire: counts(
                     &[
                         (lifecycle, 1),
+                        ("notifications/initialized", u64::from(!current)),
                         ("resources/list", 1),
                         ("resources/read", 2),
                         ("prompts/list", 1),
@@ -3038,6 +2930,8 @@ mod tests {
                         ("resources/read", 2),
                         ("prompts/list", 1),
                         ("prompts/get", 1),
+                        (lifecycle, 1),
+                        ("subscriptions/listen", u64::from(current)),
                         ("resources/subscribe", u64::from(!current)),
                         ("tools/call:touch", u64::from(!current)),
                     ],
@@ -3115,7 +3009,7 @@ mod tests {
             mrtr: MrtrEvidence {
                 tool_invocations: if current { 2 } else { 1 },
                 follow_up_result_exact: current,
-                input_request_handler_id_exact: current,
+                handler_ids_match_profile: true,
                 legacy_profile_refused: !current,
                 wire: mrtr_wire,
             },
@@ -3162,6 +3056,16 @@ mod tests {
         let mut unsent = open;
         unsent.request_fin_sequenced = false;
         assert!(!held_position(&unsent));
+    }
+
+    #[test]
+    fn a_freeze_retry_does_not_duplicate_the_logical_resource_request() {
+        let mut evidence = passing();
+        for combo in &mut evidence.combos {
+            combo.surface.wire.not_dispatched_retries = 1;
+            combo.surface.wire.not_dispatched_refusals = 1;
+        }
+        validate_mcp_cloud_client_evidence(&evidence).expect("the client retries below note_post");
     }
 
     #[test]
@@ -3292,6 +3196,57 @@ mod tests {
                 e.combos[2].discovery.tools_list_dispatches = 0
             }),
             ("tools", |e| e.combos[2].discovery.tools_complete = false),
+            ("missing text resource", |e| {
+                e.combos[0].surface.text_resource_exact = false
+            }),
+            ("incorrect blob bytes", |e| {
+                e.combos[1].surface.blob_resource_exact = false
+            }),
+            ("prompt arguments missing", |e| {
+                e.combos[2].surface.prompts_list_exact = false
+            }),
+            ("incorrect greeting", |e| {
+                e.combos[3].surface.prompt_get_exact = false
+            }),
+            ("legacy subscribe in current profile", |e| {
+                e.combos[2].surface.subscription_method = "resources/subscribe".into();
+            }),
+            ("subscription rejected", |e| {
+                e.combos[1].surface.subscription_accepted = false
+            }),
+            ("update not delivered", |e| {
+                e.combos[3].surface.resource_update_received = false
+            }),
+            ("missing terminal result", |e| {
+                e.combos[0].surface.subscription_ended_cleanly = None
+            }),
+            ("no touch", |e| {
+                e.combos[1].surface.touch_result_exact = None
+            }),
+            ("duplicate resource read", |e| {
+                let wire = &mut e.combos[0].surface.wire;
+                wire.posts.insert("resources/read".into(), 3);
+                wire.not_dispatched_retries = 1;
+                wire.not_dispatched_refusals = 1;
+            }),
+            ("foreign method in place of lifecycle", |e| {
+                let wire = &mut e.combos[1].surface.wire;
+                wire.posts.remove("initialize");
+                wire.posts.insert("server/discover".into(), 1);
+            }),
+            ("incorrect omitted coverage", |e| {
+                e.not_covered[0] = "unrelated".into()
+            }),
+            ("MRTR unexpected extra call", |e| {
+                e.combos[0]
+                    .mrtr
+                    .wire
+                    .posts
+                    .insert("tools/call:mrtr".into(), 3);
+            }),
+            ("MRTR wrong request ID", |e| {
+                e.combos[2].mrtr.handler_ids_match_profile = false
+            }),
             ("MRTR follow-up missing", |e| {
                 e.combos[0].mrtr.tool_invocations = 1;
             }),

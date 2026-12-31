@@ -1175,6 +1175,7 @@ struct HandlerState {
     logs: AppendLog<serde_json::Value>,
     server_request_ids: AppendLog<String>,
     elicitation_request_ids: AppendLog<String>,
+    root_request_ids: AppendLog<String>,
     // Only counts and a mismatch bit. Never retain arbitrary resource URIs.
     resource_updates: AtomicU64,
     unexpected_resource: AtomicBool,
@@ -1216,6 +1217,10 @@ impl GateClient {
 
     pub fn elicitation_request_ids(&self) -> Vec<String> {
         self.state.elicitation_request_ids.snapshot()
+    }
+
+    pub fn root_request_ids(&self) -> Vec<String> {
+        self.state.root_request_ids.snapshot()
     }
 
     pub fn resource_updates(&self) -> u64 {
@@ -1281,6 +1286,21 @@ impl ClientHandler for GateClient {
             rmcp::model::SamplingMessage::assistant_text(format!("answer:{label}")),
             format!("synthetic-model:{label}"),
         ))
+    }
+
+    // The pinned SDK supports a roots/list input in a multi-round request.
+    // This synthetic URI never names or probes a real directory.
+    #[allow(deprecated)]
+    async fn list_roots(
+        &self,
+        context: rmcp::service::RequestContext<RoleClient>,
+    ) -> std::result::Result<rmcp::model::ListRootsResult, rmcp::ErrorData> {
+        self.state
+            .root_request_ids
+            .push(serde_json::to_string(&context.id).unwrap_or_default());
+        Ok(rmcp::model::ListRootsResult::new(vec![
+            rmcp::model::Root::new("file:///synthetic-mcp-root"),
+        ]))
     }
 
     async fn create_elicitation(

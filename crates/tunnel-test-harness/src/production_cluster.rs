@@ -301,7 +301,9 @@ pub use mcp_cloud_client::{
     CancellationEvidence as McpCancellationEvidence, CrashEvidence as McpCrashEvidence,
     DiscoveryEvidence as McpDiscoveryEvidence, HeldRotationEvidence as McpHeldRotationEvidence,
     MCP_CASES, MCP_GATE_ROTATION, McpCloudClientEvidence, McpComboEvidence, McpSurfaceEvidence,
-    NotificationEvidence as McpNotificationEvidence, StreamingEvidence as McpStreamingEvidence,
+    MrtrEvidence as McpMrtrEvidence, NotificationEvidence as McpNotificationEvidence,
+    ServerRequestClientEvidence as McpServerRequestClientEvidence,
+    ServerRequestEvidence as McpServerRequestEvidence, StreamingEvidence as McpStreamingEvidence,
     WireCounts as McpWireCounts, validate_mcp_cloud_client_evidence,
     verify as verify_mcp_cloud_client,
 };

@@ -938,6 +938,19 @@ fn argument_bool(request: &CallToolRequestParams, name: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn form_input(label: &str) -> Result<ElicitRequestParams, ErrorData> {
+    let schema = ElicitationSchema::builder()
+        .required_string("label")
+        .required_string("answer")
+        .build()
+        .map_err(|reason| ErrorData::internal_error(reason, None))?;
+    Ok(ElicitRequestParams::FormElicitationParams {
+        meta: None,
+        message: format!("synthetic:{label}"),
+        requested_schema: schema,
+    })
+}
+
 fn is_2026_server_request_refusal(error: &ErrorData) -> bool {
     error.code == rmcp::model::ErrorCode::INVALID_REQUEST
         && error
@@ -1173,15 +1186,7 @@ impl ServerHandler for FixtureServer {
                 )
                 .with_system_prompt(format!("synthetic:{label}"));
                 let sampling = context.peer.create_message(params).await;
-                let elicitation = ElicitRequestParams::FormElicitationParams {
-                    meta: None,
-                    message: format!("synthetic:{label}"),
-                    requested_schema: ElicitationSchema::builder()
-                        .required_string("label")
-                        .required_string("answer")
-                        .build()
-                        .map_err(|reason| ErrorData::internal_error(reason, None))?,
-                };
+                let elicitation = form_input(&label)?;
                 // The pinned rmcp SDK gates its convenience method behind the
                 // optional `elicitation` feature.  This typed peer request uses
                 // the same SDK request path and protocol-version enforcement,

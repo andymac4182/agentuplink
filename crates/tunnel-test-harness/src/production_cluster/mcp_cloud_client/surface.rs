@@ -36,6 +36,65 @@ pub struct McpSurfaceEvidence {
     pub wire: WireCounts,
 }
 
+impl McpSurfaceEvidence {
+    pub(super) fn checks(&self, name: &str, current: bool) -> [(String, bool); 4] {
+        let wire = &self.wire;
+        let lifecycle = if current {
+            "server/discover"
+        } else {
+            "initialize"
+        };
+        let subscription = if current {
+            "subscriptions/listen"
+        } else {
+            "resources/subscribe"
+        };
+        let success = |method: &str, count| {
+            wire.post(method) == count && wire.result(method) == count && wire.error(method) == 0
+        };
+        // note_post runs once outside the HTTP retry loop. Refusals and
+        // resends are checked across cases independently of these counts.
+        let expected_posts = if current { 7 } else { 9 };
+        let exact_posts = wire
+            .posts
+            .values()
+            .try_fold(0_u64, |sum, n| sum.checked_add(*n));
+        [
+            (
+                format!("{name} surface: resource list, text and blob"),
+                self.resources_list_exact
+                    && self.text_resource_exact
+                    && self.blob_resource_exact
+                    && success("resources/list", 1)
+                    && success("resources/read", 2),
+            ),
+            (
+                format!("{name} surface: prompt list and message"),
+                self.prompts_list_exact
+                    && self.prompt_get_exact
+                    && success("prompts/list", 1)
+                    && success("prompts/get", 1),
+            ),
+            (
+                format!("{name} surface: {subscription} and exact resource update"),
+                self.subscription_method == subscription
+                    && self.subscription_accepted
+                    && self.resource_update_received
+                    && success(subscription, 1)
+                    && self.touch_result_exact == (!current).then_some(true)
+                    && self.subscription_ended_cleanly == current.then_some(true)
+                    && success("tools/call:touch", u64::from(!current)),
+            ),
+            (
+                format!("{name} surface: {lifecycle} and exact logical request counts"),
+                success(lifecycle, 1)
+                    && wire.post("notifications/initialized") == u64::from(!current)
+                    && exact_posts == Some(expected_posts),
+            ),
+        ]
+    }
+}
+
 /// Use the same client lifecycle, retry limit and joined drains as the other cases.
 pub(super) async fn exercise(gate: &Gate<'_>, combo: &Combo) -> Result<McpSurfaceEvidence> {
     let (client, handler, ledger) = gate.connect(combo).await?;
