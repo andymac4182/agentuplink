@@ -201,6 +201,35 @@ impl Capsules {
         }
     }
 
+    // A single DATA payload can stay in the caller's buffer. Only commit
+    // the parse if this read has no trailing capsule or partial next header.
+    fn direct_data(&mut self, wire: &[u8]) -> Option<(usize, usize)> {
+        if !self.input.is_empty() {
+            return None;
+        }
+        let (left, last, header_len) = match self.state {
+            State::Type => {
+                let (kind, type_len) = integers::decode(wire)?;
+                if !matches!(kind, DATA | FINAL_DATA) {
+                    return None;
+                }
+                let (length, length_len) = integers::decode(wire.get(type_len..)?)?;
+                (length, kind == FINAL_DATA, type_len + length_len)
+            }
+            State::Data { left, last } => (left, last, 0),
+            _ => return None,
+        };
+        let payload_len = wire.len().checked_sub(header_len)?;
+        if payload_len == 0 || payload_len as u64 > left {
+            return None;
+        }
+        self.state = State::Data {
+            left: left - payload_len as u64,
+            last,
+        };
+        Some((header_len, payload_len))
+    }
+
     fn take(&mut self, most: u64) -> Option<Bytes> {
         let length = usize::try_from(most)
             .unwrap_or(usize::MAX)
@@ -280,12 +309,31 @@ impl<S: AsyncRead + Unpin> AsyncRead for CapsuleIo<S> {
                 Some(Piece::End) => this.ended = true,
                 Some(Piece::Datagram(_)) => {}
                 None => {
-                    let mut bytes = [0; MAX_WRITE];
-                    let mut more = ReadBuf::new(&mut bytes);
+                    // Large destinations can receive DATA directly. Keep a
+                    // bounded staging area for small caller buffers.
+                    const SMALL: usize = 512;
+                    let mut small;
+                    let capacity = buffer.remaining().min(MAX_WRITE);
+                    let direct = capacity >= SMALL;
+                    let mut more = ReadBuf::new(if direct {
+                        buffer.initialize_unfilled_to(capacity)
+                    } else {
+                        small = [0; SMALL];
+                        &mut small
+                    });
                     ready!(Pin::new(&mut this.inner).poll_read(cx, &mut more))?;
                     if more.filled().is_empty() {
                         // Only FINAL_DATA is an orderly end.
                         return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                    }
+                    if direct
+                        && let Some((header, payload)) = this.capsules.direct_data(more.filled())
+                    {
+                        if header != 0 {
+                            more.filled_mut().copy_within(header.., 0);
+                        }
+                        buffer.advance(payload);
+                        return Poll::Ready(Ok(()));
                     }
                     this.capsules.push(more.filled());
                 }
@@ -360,6 +408,84 @@ mod tests {
         }
         assert!(capsules.is_whole());
         Ok(pieces)
+    }
+
+    #[tokio::test]
+    async fn direct_read_copies_one_data_payload_into_the_caller_buffer() {
+        let payload = vec![7; 1024];
+        let wire = data(DATA, &payload);
+        let mut reader = CapsuleIo::new(wire.as_ref());
+        let mut output = vec![0; 2048];
+        let length = reader.read(&mut output).await.unwrap();
+        assert_eq!(length, payload.len());
+        assert_eq!(&output[..length], payload.as_slice());
+    }
+
+    #[tokio::test]
+    async fn direct_reads_preserve_varint_length_boundaries() {
+        for length in [63, 64, 1024, 16_383, 16_384, 16_385] {
+            let payload = vec![length as u8; length];
+            let wire = data(DATA, &payload);
+            let mut reader = CapsuleIo::new(wire.as_ref());
+            let mut received = vec![0; length];
+            reader.read_exact(&mut received).await.unwrap();
+            assert_eq!(received, payload, "length={length}");
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_reads_preserve_coalesced_capsules_and_zero_length_data() {
+        let wire = [
+            data(DATA, b""),
+            data(DATA, b"body"),
+            datagram(b"ignored"),
+            data(FINAL_DATA, b""),
+        ]
+        .concat();
+        let mut reader = CapsuleIo::new(wire.as_slice());
+        let mut output = [0; 1024];
+        let length = reader.read(&mut output).await.unwrap();
+        assert_eq!(&output[..length], b"body");
+        assert_eq!(reader.read(&mut output).await.unwrap(), 0);
+        assert_eq!(reader.read(&mut output).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn direct_reads_preserve_a_filled_prefix_and_split_headers() {
+        let (mut peer, stream) = tokio::io::duplex(2048);
+        let mut reader = CapsuleIo::new(stream);
+        let wire = data(FINAL_DATA, &[7; 1024]);
+        peer.write_all(&wire[..2]).await.unwrap();
+        let mut storage = vec![0; 2048];
+        let mut buffer = ReadBuf::new(&mut storage);
+        buffer.put_slice(b"prefix");
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(
+            Pin::new(&mut reader)
+                .poll_read(&mut cx, &mut buffer)
+                .is_pending()
+        );
+        assert_eq!(buffer.filled(), b"prefix");
+        peer.write_all(&wire[2..]).await.unwrap();
+        assert!(matches!(
+            Pin::new(&mut reader).poll_read(&mut cx, &mut buffer),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(&buffer.filled()[..6], b"prefix");
+        assert_eq!(&buffer.filled()[6..], &[7; 1024]);
+        assert_eq!(reader.read(&mut storage).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_truncated_direct_data_body_is_not_orderly_eof() {
+        let wire = data(FINAL_DATA, &[7; 1024]);
+        let mut reader = CapsuleIo::new(&wire[..1000]);
+        let mut storage = vec![0; 2048];
+        assert_eq!(reader.read(&mut storage).await.unwrap(), 997);
+        assert_eq!(
+            reader.read(&mut storage).await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
     }
 
     #[test]

@@ -179,7 +179,7 @@ variation. Cross-series timing comparisons are unreliable.
 
 ## CONNECT-TCP capsule decoding
 
-Build the capsule example (`crates/tunnel-connector/examples/capsule_cost.rs`)
+Build the [capsule example](../crates/tunnel-connector/examples/capsule_cost.rs)
 with both implementations and identical flags. For the local comparison,
 the optimized probe included the production capsule source directly and
 linked the same release dependencies. Repeat in alternating order.
@@ -2529,6 +2529,21 @@ metrics fell in all four. The stack target requires another 54.7%
 reduction from 240 KiB. Instructions and switches need roughly
 74–78% further reductions in this series. The open heap gap ranges
 from 47.9% to 58.2%.
+
+### Connector and response-reader integration
+
+The main-branch port adds direct reads for a single CONNECT-TCP DATA
+capsule, demand-driven polling of forwarded response bodies, and reusable
+read and short-frame scratch buffers. The direct capsule path uses the
+existing varint helper. The earlier component ratios describe a variant
+that also changed the helper. The exact main-branch port needs a new
+paired measurement. Its standalone capsule probe built and ran.
+
+Formatting, strict Clippy for both packages and 641 locked connector
+and exit-core library tests passed on the port based on `93d49b39`.
+The tests covered split and coalesced capsules, truncated payloads,
+held short frames, EOF cleanup, and reader cancellation. Workspace
+and Redis acceptance remain open.
 
 ### Checking the fivefold goal
 
