@@ -1,4 +1,4 @@
-name: TLS helper macOS measurement
+name: Combined relay startup stack measurement
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   authenticated-stack:
-    if: github.ref == 'refs/heads/perf/transient-tls-helper-validation'
+    if: github.ref == 'refs/heads/perf/combined-relay-stack-validation'
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -32,7 +32,7 @@ jobs:
           printf '%s\n' "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           python3 -m pip install 'websockets==16.1.1'
           rustup toolchain install 1.100.1 --profile minimal
-      - name: Build the verified helper revision
+      - name: Build the helper with the optional runtime handoff
         shell: bash
         run: |
           set -euo pipefail
@@ -52,9 +52,10 @@ jobs:
               ln -s "$PWD/target/release/$application" "$directory/candidate/$application"
             fi
           done
+          export AGENTUPLINK_PROFILE_TLS_HELPER=1
           cat > "$directory/candidate/tunnel-relay" <<'SH'
           #!/bin/sh
-          export AGENTUPLINK_PROFILE_TLS_HELPER=1
+          export AGENTUPLINK_PROFILE_RELAY_BOOTSTRAP=1
           directory=$(dirname "$0")
           exec "$directory/../control/tunnel-relay" "$@"
           SH
@@ -80,7 +81,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: tls-helper-authenticated-results
+          name: combined-relay-stack-results
           path: ${{ runner.temp }}/tls-stack/results/
           if-no-files-found: ignore
           retention-days: 14

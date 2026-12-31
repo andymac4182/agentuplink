@@ -6,17 +6,18 @@ use std::{
     collections::BTreeSet,
     error::Error,
     ffi::{OsStr, OsString},
-    fs,
+    fmt, fs,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::atomic::AtomicBool,
 };
 
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
 use tunnel_relay::{ServeConfig, ServeFile};
 
 use super::{
-    ServeInterrupted, ServePhase, Serving, StopSignal, StopSignals, drain_unless_interrupted,
-    start_serving_file,
+    ServeInterrupted, ServePhase, Serving, StopSignal, StopSignals, boxed,
+    drain_unless_interrupted, handoff_to_main, start_serving_file, startup,
 };
 
 const MAX_PARTITIONS: usize = 16;
@@ -42,6 +43,33 @@ struct Profile {
     path: PathBuf,
     file: ServeFile,
     slot: u16,
+}
+
+/// The partition command keeps the startup result while it drains any
+/// profiles that already started. Store only Send state across that await,
+/// but retain the typed stop error so the CLI still exits with 130.
+#[derive(Debug)]
+enum PartitionServeError {
+    Interrupted(ServeInterrupted),
+    Message(String),
+}
+
+impl fmt::Display for PartitionServeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Interrupted(error) => fmt::Display::fmt(error, formatter),
+            Self::Message(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl Error for PartitionServeError {}
+
+fn partition_serve_error(error: Box<dyn Error>) -> PartitionServeError {
+    match error.downcast::<ServeInterrupted>() {
+        Ok(error) => PartitionServeError::Interrupted(*error),
+        Err(error) => PartitionServeError::Message(error.to_string()),
+    }
 }
 
 // Validate all files before the first credential read or bind. Retain each
@@ -134,7 +162,7 @@ pub(super) fn check(args: &[OsString]) -> Result<(), Box<dyn Error>> {
 
 // Join every drain even if an earlier one failed. RunningRelay::shutdown
 // closes its listeners and bounds its actor, owner cleanup and task joins.
-async fn shutdown(all: Vec<Serving>) -> Result<(), Box<dyn Error>> {
+async fn shutdown(all: Vec<Serving>) -> Result<(), startup::StartupError> {
     let results = join_all(all.into_iter().map(|serving| async move {
         match serving {
             Serving::Single {
@@ -158,7 +186,7 @@ async fn shutdown(all: Vec<Serving>) -> Result<(), Box<dyn Error>> {
                 let drained = running
                     .shutdown()
                     .await
-                    .map_err(|e| Box::new(e) as Box<dyn Error>);
+                    .map_err(|error| Box::new(error) as startup::StartupError);
                 let joined = match proxy_ingress {
                     Some(listener) => listener.finish().await,
                     None => Ok(()),
@@ -173,14 +201,17 @@ async fn shutdown(all: Vec<Serving>) -> Result<(), Box<dyn Error>> {
     results.into_iter().collect()
 }
 
-pub(super) async fn serve(args: &[OsString]) -> Result<(), Box<dyn Error>> {
+pub(super) async fn serve(
+    args: &[OsString],
+    handoff: Option<&AtomicBool>,
+) -> Result<(), Box<dyn Error>> {
     let mut stop = StopSignals::install()?;
     eprintln!("{} starting", tunnel_relay::build_identity::line());
     let profiles = read_profiles(args)?;
     let mut running = Vec::with_capacity(profiles.len());
     let mut failures = FuturesUnordered::new();
     let mut first = StopSignal::Terminate;
-    let result: Result<(), Box<dyn Error>> = async {
+    let result = async {
         for profile in profiles {
             let started = tokio::select! {
                 result = start_serving_file(&profile.path, &profile.file) => result?,
@@ -211,21 +242,46 @@ pub(super) async fn serve(args: &[OsString]) -> Result<(), Box<dyn Error>> {
             "tunnel-relay serving {} Redis Cluster partitions",
             running.len()
         );
+        handoff_to_main(handoff).await;
         tokio::select! {
             signal = stop.recv() => first = signal?,
             _ = failures.next() => return Err("a serving partition stopped unexpectedly".into()),
         }
         Ok(())
     }
-    .await;
+    .await
+    .map_err(partition_serve_error);
     drop(failures);
-    let drained = drain_unless_interrupted(&mut stop, first, shutdown(running)).await;
-    result.and(drained)
+    let drained = drain_unless_interrupted(&mut stop, first, async {
+        shutdown(running).await.map_err(boxed)
+    })
+    .await
+    .map_err(partition_serve_error);
+    match result.and(drained) {
+        Ok(()) => Ok(()),
+        Err(PartitionServeError::Interrupted(error)) => Err(Box::new(error)),
+        Err(PartitionServeError::Message(message)) => Err(message.into()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partition_stop_error_keeps_its_interrupt_type_across_the_drain() {
+        let converted = partition_serve_error(Box::new(ServeInterrupted {
+            signal: StopSignal::Terminate,
+            phase: ServePhase::PartitionStartup,
+        }));
+        assert!(matches!(
+            converted,
+            PartitionServeError::Interrupted(ServeInterrupted {
+                signal: StopSignal::Terminate,
+                phase: ServePhase::PartitionStartup,
+            })
+        ));
+    }
 
     fn profile(partition: &str, index: u16) -> String {
         let base = include_str!("../../../examples/m1-relay.toml")

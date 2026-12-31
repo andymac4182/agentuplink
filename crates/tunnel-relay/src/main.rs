@@ -37,9 +37,15 @@ use std::{
     error::Error,
     ffi::{OsStr, OsString},
     fs,
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
     time::Duration,
 };
 
@@ -101,14 +107,146 @@ fn main() -> ExitCode {
 
 #[cfg(unix)]
 fn run_on_unix() -> ExitCode {
+    // One worker selects Tokio's current-thread scheduler. Give `serve`
+    // ownership of the bootstrap poll on a temporary thread, then move the
+    // runtime and the same pinned command future back to the process thread
+    // once every configured profile has started. The multi-worker path and
+    // every other command keep their existing runtime/thread arrangement.
+    if env::var("AGENTUPLINK_PROFILE_RELAY_BOOTSTRAP").as_deref() == Ok("1")
+        && env::var("TOKIO_WORKER_THREADS").as_deref() == Ok("1")
+        && env::args_os().nth(1).as_deref() == Some(OsStr::new("serve"))
+    {
+        let args = env::args_os().skip(1).collect::<Vec<_>>();
+        if is_serve_invocation(&args) {
+            return run_single_worker_serve(args);
+        }
+    }
+    run_with_runtime(main_task)
+}
+
+#[cfg(unix)]
+fn is_serve_invocation(args: &[OsString]) -> bool {
+    if args
+        .iter()
+        .any(|arg| arg == OsStr::new("--help") || arg == OsStr::new("-h"))
+    {
+        return false;
+    }
+    match args {
+        [command, flag, _path]
+            if command == OsStr::new("serve") && flag == OsStr::new("--config") =>
+        {
+            true
+        }
+        [
+            command,
+            config_flag,
+            _config_path,
+            status_flag,
+            _status_path,
+        ] if command == OsStr::new("serve")
+            && config_flag == OsStr::new("--config")
+            && status_flag == OsStr::new("--status-socket") =>
+        {
+            true
+        }
+        [command, rest @ ..] if command == OsStr::new("serve") && rest.len() >= 4 => true,
+        _ => false,
+    }
+}
+
+#[cfg(unix)]
+fn run_single_worker_serve(args: Vec<OsString>) -> ExitCode {
+    let startup = std::thread::Builder::new()
+        .name("tunnel-relay-serve-bootstrap".to_owned())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || start_single_worker_serve(args));
+    let startup = match startup {
+        Ok(startup) => startup,
+        // Keep the existing serving path available if the operating system
+        // cannot create the short-lived bootstrap thread.
+        Err(_) => return run_with_runtime(main_task),
+    };
+    let (runtime, startup) = match startup.join() {
+        Ok(Ok(startup)) => startup,
+        Ok(Err(error)) => return runtime_start_error(&error),
+        Err(panic) => std::panic::resume_unwind(panic),
+    };
+    let status = match startup {
+        RelayStartup::Ready(task) => runtime.block_on(task),
+        RelayStartup::Finished(status) => status,
+    };
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
+    status
+}
+
+#[cfg(unix)]
+type RelayMainTask = Pin<Box<dyn Future<Output = ExitCode> + Send>>;
+
+#[cfg(unix)]
+enum RelayStartup {
+    Ready(RelayMainTask),
+    Finished(ExitCode),
+}
+
+#[cfg(unix)]
+enum BootstrapProgress {
+    Serving,
+    Finished(ExitCode),
+}
+
+#[cfg(unix)]
+fn start_single_worker_serve(
+    args: Vec<OsString>,
+) -> std::io::Result<(tokio::runtime::Runtime, RelayStartup)> {
+    let runtime = threads::runtime(1)?;
+    let ready = Arc::new(AtomicBool::new(false));
+    let mut task = main_task_with_handoff(args, Arc::clone(&ready));
+    let progress = runtime.block_on(std::future::poll_fn(|context| {
+        poll_bootstrap(&mut task, &ready, context)
+    }));
+    let startup = match progress {
+        BootstrapProgress::Serving => RelayStartup::Ready(task),
+        BootstrapProgress::Finished(status) => RelayStartup::Finished(status),
+    };
+    Ok((runtime, startup))
+}
+
+#[cfg(unix)]
+fn poll_bootstrap(
+    task: &mut RelayMainTask,
+    ready: &AtomicBool,
+    context: &mut Context<'_>,
+) -> Poll<BootstrapProgress> {
+    match task.as_mut().poll(context) {
+        Poll::Ready(status) => Poll::Ready(BootstrapProgress::Finished(status)),
+        Poll::Pending if ready.load(Ordering::Acquire) => Poll::Ready(BootstrapProgress::Serving),
+        Poll::Pending => Poll::Pending,
+    }
+}
+
+#[cfg(unix)]
+fn main_task_with_handoff(args: Vec<OsString>, ready: Arc<AtomicBool>) -> RelayMainTask {
+    Box::pin(async_serve_main(args, ready))
+}
+
+#[cfg(unix)]
+fn runtime_start_error(error: &std::io::Error) -> ExitCode {
+    eprintln!("tunnel-relay: could not start the async runtime: {error}");
+    ExitCode::FAILURE
+}
+
+#[cfg(unix)]
+fn run_with_runtime<F>(start: impl FnOnce() -> F) -> ExitCode
+where
+    F: Future<Output = ExitCode>,
+{
     let runtime = match threads::runtime(threads::processors()) {
         Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("tunnel-relay: could not start the async runtime: {error}");
-            return ExitCode::FAILURE;
-        }
+        Err(error) => return runtime_start_error(&error),
     };
-    let status = runtime.block_on(main_task());
+    let task = start();
+    let status = runtime.block_on(task);
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_BOUND);
     status
 }
@@ -132,7 +270,49 @@ async fn async_main() -> ExitCode {
     }
     debug_assert!(tunnel_transport::process_provider_is_aws_lc_rs());
     init_tracing();
-    match run().await {
+    report_main_result(run().await)
+}
+
+#[cfg(unix)]
+async fn async_serve_main(args: Vec<OsString>, ready: Arc<AtomicBool>) -> ExitCode {
+    if let Err(error) = tunnel_transport::install_process_crypto_provider() {
+        eprintln!("tunnel: {error}");
+        return ExitCode::FAILURE;
+    }
+    debug_assert!(tunnel_transport::process_provider_is_aws_lc_rs());
+    init_tracing();
+    report_main_result(run_serve_command(&args, &ready).await)
+}
+
+#[cfg(unix)]
+async fn run_serve_command(args: &[OsString], ready: &AtomicBool) -> Result<(), Box<dyn Error>> {
+    match args {
+        [command, flag, path]
+            if command == OsStr::new("serve") && flag == OsStr::new("--config") =>
+        {
+            serve(Path::new(path), None, Some(ready)).await
+        }
+        [command, config_flag, config_path, socket_flag, socket_path]
+            if command == OsStr::new("serve")
+                && config_flag == OsStr::new("--config")
+                && socket_flag == OsStr::new("--status-socket") =>
+        {
+            serve(
+                Path::new(config_path),
+                Some(Path::new(socket_path)),
+                Some(ready),
+            )
+            .await
+        }
+        [command, rest @ ..] if command == OsStr::new("serve") && rest.len() >= 4 => {
+            redis_partitions::serve(rest, Some(ready)).await
+        }
+        _ => Err("serve bootstrap received an invalid command".into()),
+    }
+}
+
+fn report_main_result(result: Result<(), Box<dyn Error>>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("tunnel-relay: {error}");
@@ -211,7 +391,7 @@ impl StopSignals {
     }
 
     /// Wait for the next stop request. Cancel-safe.
-    async fn recv(&mut self) -> Result<StopSignal, Box<dyn Error>> {
+    async fn recv(&mut self) -> std::io::Result<StopSignal> {
         #[cfg(unix)]
         let received = tokio::select! {
             received = self.interrupt.recv() => received.map(|()| StopSignal::Interrupt),
@@ -219,7 +399,7 @@ impl StopSignals {
         };
         #[cfg(windows)]
         let received = self.ctrl_c.recv().await.map(|()| StopSignal::Interrupt);
-        received.ok_or_else(|| "the stop-signal stream closed".into())
+        received.ok_or_else(|| std::io::Error::other("the stop-signal stream closed"))
     }
 }
 
@@ -240,6 +420,40 @@ enum ServePhase {
         name: &'static str,
         first: StopSignal,
     },
+}
+
+/// A one-poll barrier between startup and the steady serving loop. The
+/// bootstrap thread observes `ready` only after this future has yielded, then
+/// returns the still-pinned parent future and runtime to the process thread.
+/// The next poll continues the same `StopSignals` and serving state there.
+struct StartupHandoffPoint<'a> {
+    ready: &'a AtomicBool,
+    yielded: bool,
+}
+
+impl Future for StartupHandoffPoint<'_> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if this.yielded {
+            return Poll::Ready(());
+        }
+        this.yielded = true;
+        this.ready.store(true, Ordering::Release);
+        context.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+async fn handoff_to_main(ready: Option<&AtomicBool>) {
+    if let Some(ready) = ready {
+        StartupHandoffPoint {
+            ready,
+            yielded: false,
+        }
+        .await;
+    }
 }
 
 impl std::fmt::Display for ServeInterrupted {
@@ -383,17 +597,17 @@ async fn run() -> Result<(), Box<dyn Error>> {
         [command, flag, path]
             if command == OsStr::new("serve") && flag == OsStr::new("--config") =>
         {
-            serve(Path::new(path), None).await?;
+            serve(Path::new(path), None, None).await?;
         }
         [command, config_flag, config_path, socket_flag, socket_path]
             if command == OsStr::new("serve")
                 && config_flag == OsStr::new("--config")
                 && socket_flag == OsStr::new("--status-socket") =>
         {
-            serve(Path::new(config_path), Some(Path::new(socket_path))).await?;
+            serve(Path::new(config_path), Some(Path::new(socket_path)), None).await?;
         }
         [command, rest @ ..] if rest.len() >= 4 && command == OsStr::new("serve") => {
-            redis_partitions::serve(rest).await?;
+            redis_partitions::serve(rest, None).await?;
         }
         [command, flag, path]
             if command == OsStr::new("status") && flag == OsStr::new("--socket") =>
@@ -1058,7 +1272,11 @@ async fn recover(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn serve(path: &Path, status_socket: Option<&Path>) -> Result<(), Box<dyn Error>> {
+async fn serve(
+    path: &Path,
+    status_socket: Option<&Path>,
+    handoff: Option<&AtomicBool>,
+) -> Result<(), Box<dyn Error>> {
     let mut stop = StopSignals::install()?;
     // Bind the opt-in local endpoint before startup opens public listeners.
     // An invalid path therefore fails before the relay can begin serving.
@@ -1077,6 +1295,7 @@ async fn serve(path: &Path, status_socket: Option<&Path>) -> Result<(), Box<dyn 
             return Err(ServeInterrupted { signal: signal?, phase: ServePhase::Startup }.into());
         }
     };
+    handoff_to_main(handoff).await;
     match serving {
         Serving::Single {
             running,
@@ -1120,7 +1339,7 @@ async fn serve(path: &Path, status_socket: Option<&Path>) -> Result<(), Box<dyn 
                 continuity.stop();
             }
             if let Some(proxy_ingress) = &mut proxy_ingress {
-                proxy_ingress.stop_accepting().await?;
+                proxy_ingress.stop_accepting().await.map_err(boxed)?;
             }
             drain_unless_interrupted(&mut stop, signal, async move {
                 #[cfg(feature = "public")]
@@ -1131,7 +1350,7 @@ async fn serve(path: &Path, status_socket: Option<&Path>) -> Result<(), Box<dyn 
             })
             .await?;
             if let Some(proxy_ingress) = proxy_ingress {
-                proxy_ingress.finish().await?;
+                proxy_ingress.finish().await.map_err(boxed)?;
             }
             eprintln!("tunnel-relay stopped: signal={}", signal.name());
             Ok(())
@@ -1231,7 +1450,7 @@ impl ProxyTerminatedListener {
         })
     }
 
-    async fn stop_accepting(&mut self) -> Result<(), Box<dyn Error>> {
+    async fn stop_accepting(&mut self) -> Result<(), startup::StartupError> {
         self.stop.cancel();
         if let Some(stopped) = self.stopped_accepting.take() {
             stopped.await.map_err(|error| {
@@ -1241,7 +1460,7 @@ impl ProxyTerminatedListener {
         Ok(())
     }
 
-    async fn finish(self) -> Result<(), Box<dyn Error>> {
+    async fn finish(self) -> Result<(), startup::StartupError> {
         self.task.await??;
         Ok(())
     }
@@ -1373,35 +1592,38 @@ async fn start_when_redis_can_be_used(
     let mut waiting: Option<tunnel_public::health::Waiting> = None;
     let mut said = None;
     loop {
-        let error = match open_authority(&file.config).await {
-            Ok(authority) => {
-                // The relay needs the address now.
-                if let Some(waiting) = waiting.take() {
-                    waiting.end().await;
-                }
-                match start_with(path, file, caller_auth.clone(), authority).await {
-                    Ok(serving) => {
-                        if said.is_some() {
-                            eprintln!("tunnel-relay: Redis can be used; serving");
-                        }
-                        return Ok(serving);
+        let class = {
+            let error = match open_authority(&file.config).await {
+                Ok(authority) => {
+                    // The relay needs the address now.
+                    if let Some(waiting) = waiting.take() {
+                        waiting.end().await;
                     }
-                    Err(error) => error,
+                    match start_with(path, file, caller_auth.clone(), authority).await {
+                        Ok(serving) => {
+                            if said.is_some() {
+                                eprintln!("tunnel-relay: Redis can be used; serving");
+                            }
+                            return Ok(serving);
+                        }
+                        Err(error) => error,
+                    }
                 }
+                Err(error) => boxed(error),
+            };
+            let Some(class) = redis_trouble(error.as_ref()) else {
+                return Err(error);
+            };
+            if said != Some(class) {
+                eprintln!(
+                    "tunnel-relay: {error}; not serving (class={class}), trying again every {} s{}",
+                    AUTHORITY_RETRY.as_secs(),
+                    what_to_do(class)
+                );
+                said = Some(class);
             }
-            Err(error) => error,
+            class
         };
-        let Some(class) = redis_trouble(error.as_ref()) else {
-            return Err(error);
-        };
-        if said != Some(class) {
-            eprintln!(
-                "tunnel-relay: {error}; not serving (class={class}), trying again every {} s{}",
-                AUTHORITY_RETRY.as_secs(),
-                what_to_do(class)
-            );
-            said = Some(class);
-        }
         match &waiting {
             Some(waiting) => waiting.because(class),
             None => {
@@ -1472,7 +1694,7 @@ impl Error for ContinuityRefused {}
 /// The restart witness could not be written at the start.  Where nobody asked
 /// for one by name the relay serves without: it must not end because a new
 /// version wants to write where an older one never did.
-fn without_witness(config: &ServeConfig) -> Result<(), Box<dyn Error>> {
+fn without_witness(config: &ServeConfig) -> Result<(), startup::StartupError> {
     let why = cannot_keep_witness(config);
     if config.redis_restart_witness_path.is_some() {
         return Err(why.into());
@@ -1497,7 +1719,7 @@ fn cannot_keep_witness(config: &ServeConfig) -> String {
     )
 }
 
-async fn open_authority(config: &ServeConfig) -> Result<Authority, Box<dyn Error>> {
+async fn open_authority(config: &ServeConfig) -> Result<Authority, startup::StartupError> {
     // M6-C34: `open_catalog` refuses a namespace that was activated but never
     // provisioned, before anything below (continuity token, cluster records,
     // listeners) can write to it and make `provision-catalog` refuse it as
@@ -1506,8 +1728,7 @@ async fn open_authority(config: &ServeConfig) -> Result<Authority, Box<dyn Error
         startup::open_serving_catalog(config).await
     } else {
         startup::open_catalog(config).await
-    }
-    .map_err(boxed)?;
+    }?;
     // M6-C65: a single relay may adopt a restarted Redis run the namespace
     // allows; a cluster relay never does (recovery stays the cluster's path).
     if config.cluster.is_none() && config.redis_cluster.is_none() {
@@ -1596,7 +1817,7 @@ async fn start_serving_file(path: &Path, file: &ServeFile) -> Result<Serving, Bo
     if let Some(public) = &config.public {
         return start_when_redis_can_be_used(path, file, public, caller_auth).await;
     }
-    let authority = open_authority(config).await?;
+    let authority = open_authority(config).await.map_err(boxed)?;
     start_with(path, file, caller_auth, authority).await
 }
 
@@ -1795,7 +2016,7 @@ async fn start_listeners(
             Err(error) => {
                 // The other relays must see this one leave.
                 let _ = relay.shutdown().await;
-                return Err(error);
+                return Err(boxed(error));
             }
         };
         return Ok(Serving::Cluster(ClusterServing {
@@ -1832,13 +2053,11 @@ async fn start_public(
     config: &ServeConfig,
     running: &tunnel_relay::RunningRelay,
     catalog: Arc<RedisCatalog>,
-) -> Result<Option<tunnel_public::Service>, Box<dyn Error>> {
+) -> Result<Option<tunnel_public::Service>, startup::StartupError> {
     if config.public.is_none() {
         return Ok(None);
     }
-    let service = tunnel_relay::public::start(config, running, catalog)
-        .await
-        .map_err(boxed)?;
+    let service = tunnel_relay::public::start(config, running, catalog).await?;
     eprintln!("tunnel-relay public listening: {}", service.address());
     if let [first, others @ ..] = service.left_out() {
         let others = match others.len() {
@@ -1868,7 +2087,7 @@ async fn single(
         Err(error) => {
             // Its addresses are wanted again if this is tried again.
             let _ = running.shutdown().await;
-            return Err(error);
+            return Err(boxed(error));
         }
     };
     let continuity = continuity.map(|(catalog, interval)| {
@@ -2302,6 +2521,36 @@ fn print_help() {
            remove-address --config PATH --label NAME --name ADDRESS\n\
                                   End an address and revoke its device."
     );
+}
+
+#[cfg(all(test, unix))]
+mod startup_handoff_tests {
+    use super::*;
+    use std::task::Waker;
+
+    #[test]
+    fn bootstrap_returns_at_the_one_shot_ready_yield_and_retains_the_task() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let future_ready = Arc::clone(&ready);
+        let continued = Arc::new(AtomicBool::new(false));
+        let future_continued = Arc::clone(&continued);
+        let mut task: RelayMainTask = Box::pin(async move {
+            handoff_to_main(Some(&future_ready)).await;
+            future_continued.store(true, Ordering::Release);
+            std::future::pending::<ExitCode>().await
+        });
+        let mut context = Context::from_waker(Waker::noop());
+
+        assert!(matches!(
+            poll_bootstrap(&mut task, &ready, &mut context),
+            Poll::Ready(BootstrapProgress::Serving)
+        ));
+        assert!(ready.load(Ordering::Acquire));
+        assert!(!continued.load(Ordering::Acquire));
+
+        assert!(matches!(task.as_mut().poll(&mut context), Poll::Pending));
+        assert!(continued.load(Ordering::Acquire));
+    }
 }
 
 #[cfg(test)]
