@@ -203,3 +203,10 @@ failures across 273 suites. The Linux run exercised both the asymmetric
 TCP healing and stalled replica cancellation regressions. The
 [separate three-relay acceptance job](https://github.com/andymac4182/agentuplink/actions/runs/52994400209/job/164084781890)
 tracks M7 recovery.
+
+The [M7 rerun at `e8e933c05`](https://github.com/andymac4182/agentuplink/actions/runs/52994400209/job/164084781890)
+passed the three-relay older-backup recovery drill and all 94 gates in
+`scripts/m7-harness-verify.sh`. The Linux workspace job on the same revision
+also passed the held-port and exact listener release regression. The earlier
+[failed recovery attempt](https://github.com/andymac4182/agentuplink/actions/runs/52985333489/job/164054330130)
+reported only the temporary evidence directory.
