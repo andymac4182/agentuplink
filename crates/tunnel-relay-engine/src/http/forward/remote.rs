@@ -950,7 +950,23 @@ pub(crate) async fn handle_peer_http_stream(
     )
     .with_watch(watch_exit)
     .with_body_zstd(body_zstd);
-    let up_in = tokio::spawn(pump_inbound_shared(hop_reader, up_tx));
+    let request_trace =
+        crate::http_forward_diagnostics::exchange_log_enabled().then(|| request_id.clone());
+    let up_in = tokio::spawn(async move {
+        let end = pump_inbound_shared(hop_reader, up_tx).await;
+        if let Some(request_id) = request_trace
+            && end != InboundEnd::Finished
+        {
+            tracing::warn!(
+                target: "tunnel_relay::http_forward_exchange",
+                phase = "http_forward_owner_request_ingress_ended",
+                request_id,
+                stream_id,
+                ?end,
+            );
+        }
+        end
+    });
     let up_out = tokio::spawn(pump_outbound(
         up_rx,
         FinObserved {
