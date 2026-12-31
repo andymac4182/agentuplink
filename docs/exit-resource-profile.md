@@ -3186,8 +3186,20 @@ failed `tunnel-sealed-app --test phone` because
 `another_key_in_the_machines_place_stops_the_app` received an open
 response. The cause of each failure remains undetermined.
 The [dedicated hosted Mac run](https://github.com/andymac4182/agentuplink/actions/runs/53004597859)
-for the enabled multiplexed helper has started its build. The matched
-measurements and acceptance on the enabled path remain pending.
+at `57374140e` passed the helper unit tests and release build. The
+first control fixture reached authenticated traffic on a
+`VirtualMac2,1` running macOS 26.7.3. The resource profiler rejected
+its sample because the retired-instruction counter did not advance.
+The uploaded artifact has an empty stage report and no matched
+resource rows. The failure occurred before the enabled arm ran.
+
+The startup probe now collects verified workload, ready, open and
+closed stack phases independently of the timed process counters.
+The full resource profiler still rejects a non-advancing instruction
+sample. The [follow-up hosted job](https://github.com/andymac4182/agentuplink/actions/runs/53012511750)
+uses the same helper code and runs both startup attribution probes
+at each stream count. The normal release gate still needs both
+workloads on a Mac where the process instruction counter advances.
 
 The [multiplexed helper follow-up](experiments/multiplexed-tls-stack.patch)
 removes the single-handshake wait. Apply it after the isolated
