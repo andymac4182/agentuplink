@@ -1,5 +1,29 @@
 use super::*;
 
+impl RecoveryRuntime {
+    pub(super) fn peer_input(&self, stream_id: u64) -> Option<&ResumeDirectionState> {
+        let position = self
+            .begin
+            .roster
+            .stream_ids
+            .binary_search(&stream_id)
+            .ok()?;
+        self.remote_snapshots[Direction::RelayToConnector.index()]
+            .get(position)
+            .filter(|entry| entry.stream_id == stream_id)
+    }
+
+    /// Replay and reconciliation have ended. Exact duplicate requests
+    /// bind to the retained roster, progress IDs and the response journal.
+    fn release_replay_state(&mut self) {
+        self.local_snapshots = Default::default();
+        self.remote_snapshots = Default::default();
+        self.remote_ready_snapshots = Default::default();
+        self.readiness = None;
+        self.replay = None;
+    }
+}
+
 impl M2Actor {
     pub(super) fn carrier_role(&self, key: &CarrierKey) -> CarrierRole {
         if self.active.key == *key {
@@ -232,9 +256,13 @@ impl M2Actor {
                     ClientError::Protocol(format!("recovery transport loss rejected: {error}"))
                 })?;
         } else if self.rotation.phase() != RotationPhase::Recovering {
-            let current = self.rotation.status().attempt.ok_or_else(|| {
-                ClientError::Protocol("recovery begin without a rotation anchor".to_owned())
-            })?;
+            let current = self
+                .rotation
+                .attempt_status()
+                .map(|a| a.identity.clone())
+                .ok_or_else(|| {
+                    ClientError::Protocol("recovery begin without a rotation anchor".to_owned())
+                })?;
             self.rotation
                 .transport_lost(&current, now, RecoveryReason::OldTransportLost)
                 .map_err(|error| {
@@ -310,9 +338,9 @@ impl M2Actor {
             deadline_ms: episode_deadline_ms,
             authenticated_closed_connection_ids: previous_authenticated_closed_ids,
             local_snapshots,
-            remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
-            remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
-            local_plans: BTreeMap::new(),
+            remote_snapshots: Default::default(),
+            remote_ready_snapshots: Default::default(),
+            readiness: None,
             replay: None,
             attempt_deadline_ms: None,
         };
@@ -320,10 +348,10 @@ impl M2Actor {
         if self.recovery.is_none() {
             self.remember_owner_began_recovery(begin.attempt.old_generation);
         }
-        self.recovery = Some(recovery);
+        self.recovery = Some(Box::new(recovery));
         self.recovery_requested = false;
         self.apply_admission(AdmissionEvent::Freeze);
-        self.queue_recovery_response(ControlMessage::RecoveryClosed(local_closed))?;
+        self.queue_recovery_response(&ControlMessage::RecoveryClosed(local_closed))?;
         self.publish_status();
         Ok(())
     }
@@ -357,7 +385,6 @@ impl M2Actor {
         self.rotation_journal = None;
         self.rotation_journal_attempt = None;
         self.rotation_journal_deadline_ms = None;
-        self.rotation_reply_cache.clear();
     }
 
     pub(super) fn handle_recovery_closed(
@@ -470,8 +497,8 @@ impl M2Actor {
     pub(super) fn local_resume_snapshots(
         &self,
         roster: &tunnel_protocol::rotation_control::StreamRoster,
-    ) -> Result<[BTreeMap<u64, ResumeDirectionState>; 2], ClientError> {
-        let mut snapshots = [BTreeMap::new(), BTreeMap::new()];
+    ) -> Result<[Vec<ResumeDirectionState>; 2], ClientError> {
+        let mut snapshots = std::array::from_fn(|_| Vec::with_capacity(roster.stream_ids.len()));
         for stream_id in &roster.stream_ids {
             let stream = self.streams.get(stream_id).ok_or_else(|| {
                 ClientError::Protocol(format!(
@@ -485,7 +512,7 @@ impl M2Actor {
                     snapshot.direction(direction),
                 )
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
-                snapshots[direction.index()].insert(*stream_id, state);
+                snapshots[direction.index()].push(state);
             }
         }
         Ok(snapshots)
@@ -495,12 +522,12 @@ impl M2Actor {
         &mut self,
         drained: RotateDrained,
     ) -> Result<(), ClientError> {
-        let Some(current) = self.rotation.status().attempt else {
+        let Some(current) = self.rotation.attempt_status() else {
             return Err(ClientError::Protocol(
                 "ROTATE_DRAINED without an attempt".to_owned(),
             ));
         };
-        if current != drained.attempt {
+        if current.identity != &drained.attempt {
             return Err(ClientError::Protocol(
                 "ROTATE_DRAINED attempt mismatch".to_owned(),
             ));
@@ -537,12 +564,12 @@ impl M2Actor {
         &mut self,
         commit: RotateCommit,
     ) -> Result<(), ClientError> {
-        let Some(current) = self.rotation.status().attempt else {
+        let Some(current) = self.rotation.attempt_status() else {
             return Err(ClientError::Protocol(
                 "ROTATE_COMMIT without an attempt".to_owned(),
             ));
         };
-        if current != commit.attempt {
+        if current.identity != &commit.attempt {
             return Err(ClientError::Protocol(
                 "ROTATE_COMMIT attempt mismatch".to_owned(),
             ));
@@ -1247,15 +1274,16 @@ impl M2Actor {
             })
             .collect::<Vec<_>>();
         let snapshot = FenceSnapshot::new(quiesce.roster.snapshot_id.clone(), entries);
+        let fence = Arc::new(snapshot.clone());
         self.rotation
-            .frozen(
+            .frozen_shared(
                 &quiesce.attempt,
-                snapshot.clone(),
+                Arc::clone(&fence),
                 Direction::ConnectorToRelay,
                 now,
             )
             .map_err(|error| ClientError::Protocol(format!("local freeze rejected: {error}")))?;
-        self.local_fence = Some(snapshot.clone());
+        self.local_fence = Some(fence);
         let response = ControlMessage::RotateFrozen(RotateFrozen {
             message_id: message_id(),
             reply_to: quiesce.message_id.clone(),
@@ -1283,17 +1311,17 @@ impl M2Actor {
             ));
         }
         let now = self.now_ms();
-        let peer_fence_message_id = frozen.message_id.clone();
+        let fence = Arc::new(frozen.snapshot);
         self.rotation
-            .frozen(
+            .frozen_shared(
                 &frozen.attempt,
-                frozen.snapshot.clone(),
+                Arc::clone(&fence),
                 Direction::RelayToConnector,
                 now,
             )
             .map_err(|error| ClientError::Protocol(format!("peer freeze rejected: {error}")))?;
-        self.peer_fence = Some(frozen.snapshot);
-        self.peer_fence_message_id = Some(peer_fence_message_id);
+        self.peer_fence = Some(fence);
+        self.peer_fence_message_id = Some(frozen.message_id);
         self.maybe_send_drain_proof()?;
         self.publish_status();
         Ok(())
@@ -1303,16 +1331,22 @@ impl M2Actor {
         if self.sent_drain_proof || self.rotation.phase() != RotationPhase::Draining {
             return Ok(());
         }
-        let Some(fence) = self.peer_fence.clone() else {
+        let Some(fence) = self.peer_fence.as_ref() else {
             return Ok(());
         };
-        let mut acks = Vec::with_capacity(fence.entries.len());
-        for entry in &fence.entries {
-            let ack = match self.streams.get(&entry.stream_id) {
-                Some(stream) => stream
+        // A fresh carrier frame can retry this proof while another stream
+        // is still behind its fence. Keep a blocked retry allocation-free.
+        let received = |stream_id| {
+            self.streams.get(&stream_id).map(|stream| {
+                stream
                     .sequence
                     .direction(Direction::RelayToConnector)
-                    .recv_contiguous(),
+                    .recv_contiguous()
+            })
+        };
+        for entry in &fence.entries {
+            let ack = match received(entry.stream_id) {
+                Some(cursor) => cursor,
                 // Task row M6-C195: the owner fenced a stream this connector
                 // holds no state for, at zero.  Two cases reach here: an OPEN
                 // in the QUIESCE roster that this connector refused (its
@@ -1335,8 +1369,18 @@ impl M2Actor {
             if ack < entry.last_emitted {
                 return Ok(());
             }
-            acks.push(StreamAck::new(entry.stream_id, ack));
         }
+        // No yield or mutation separates validation and publication.
+        let acks = fence
+            .entries
+            .iter()
+            .map(|entry| {
+                StreamAck::new(
+                    entry.stream_id,
+                    received(entry.stream_id).unwrap_or_default(),
+                )
+            })
+            .collect();
         let digest = fence
             .digest_with_limit(self.max_roster_entries)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
@@ -1348,8 +1392,8 @@ impl M2Actor {
         );
         let attempt = self
             .rotation
-            .status()
-            .attempt
+            .attempt_status()
+            .map(|a| a.identity.clone())
             .ok_or_else(|| ClientError::Protocol("missing rotation attempt".to_owned()))?;
         let reply_to = self
             .peer_fence_message_id
@@ -1374,12 +1418,12 @@ impl M2Actor {
         &mut self,
         retire: RotateRetire,
     ) -> Result<(), ClientError> {
-        let Some(current) = self.rotation.status().attempt else {
+        let Some(current) = self.rotation.attempt_status() else {
             return Err(ClientError::Protocol(
                 "ROTATE_RETIRE without an attempt".to_owned(),
             ));
         };
-        if current != retire.attempt {
+        if current.identity != &retire.attempt {
             return Err(ClientError::Protocol(
                 "ROTATE_RETIRE attempt mismatch".to_owned(),
             ));
@@ -1507,7 +1551,7 @@ impl M2Actor {
     /// reply would come after the deadline, where an owner from before
     /// M6-C860 ends the session.  The owner completes the attempt without it.
     pub(super) async fn force_retire_at_overlap_deadline(&mut self) -> Result<(), ClientError> {
-        let Some(attempt) = self.rotation.status().attempt else {
+        let Some(attempt) = self.rotation.attempt_status().map(|a| a.identity.clone()) else {
             return Ok(());
         };
         self.force_close_retiring_carrier(&attempt).await?;
@@ -1544,12 +1588,12 @@ impl M2Actor {
         &mut self,
         complete: RotateComplete,
     ) -> Result<(), ClientError> {
-        let Some(current) = self.rotation.status().attempt else {
+        let Some(current) = self.rotation.attempt_status() else {
             return Err(ClientError::Protocol(
                 "ROTATE_COMPLETE without an attempt".to_owned(),
             ));
         };
-        if current != complete.attempt
+        if current.identity != &complete.attempt
             || complete.snapshot_id
                 != self
                     .local_fence
@@ -1637,12 +1681,12 @@ impl M2Actor {
                 "ROTATE_ABORT reply correlation mismatch".to_owned(),
             ));
         }
-        let Some(current) = self.rotation.status().attempt else {
+        let Some(current) = self.rotation.attempt_status() else {
             return Err(ClientError::Protocol(
                 "ROTATE_ABORT without an attempt".to_owned(),
             ));
         };
-        if current != abort.attempt {
+        if current.identity != &abort.attempt {
             return Err(ClientError::Protocol(
                 "ROTATE_ABORT attempt mismatch".to_owned(),
             ));
@@ -1709,9 +1753,9 @@ impl M2Actor {
         let response = ControlMessage::RotateAborted(RotateAborted {
             message_id: message_id(),
             reply_to: abort.message_id.clone(),
+            closed_connection_id: abort.attempt.new_connection_id.clone(),
             attempt: abort.attempt,
             reason: abort.reason,
-            closed_connection_id: current.new_connection_id,
         });
         let response_message_id = response.message_id().to_owned();
         self.phase_ids.pending_abort_reply = Some(response_message_id);
@@ -1729,12 +1773,12 @@ impl M2Actor {
         &mut self,
         aborted: RotateAborted,
     ) -> Result<(), ClientError> {
-        let Some(current) = self.rotation.status().attempt else {
+        let Some(current) = self.rotation.attempt_status() else {
             return Err(ClientError::Protocol(
                 "ROTATE_ABORTED without an active abort attempt".to_owned(),
             ));
         };
-        if current != aborted.attempt {
+        if current.identity != &aborted.attempt {
             return Err(ClientError::Protocol(
                 "ROTATE_ABORTED attempt mismatch".to_owned(),
             ));
@@ -1775,11 +1819,13 @@ impl M2Actor {
     pub(super) async fn handle_resume(&mut self, resume: Resume) -> Result<(), ClientError> {
         let index = resume.direction.index();
         let now = self.now_ms();
-        let entries = resume
-            .entries
-            .iter()
-            .map(|entry| (entry.stream_id, entry.clone()))
-            .collect::<BTreeMap<_, _>>();
+        let matches_roster = |ids: &[u64]| {
+            resume
+                .entries
+                .iter()
+                .map(|entry| entry.stream_id)
+                .eq(ids.iter().copied())
+        };
         if self.recovery.is_none() {
             let Some(completed) = self.completed_recovery.as_ref() else {
                 return Err(ClientError::Protocol(
@@ -1791,7 +1837,7 @@ impl M2Actor {
                 || resume.snapshot_id != completed.begin.roster.snapshot_id
                 || resume.remaining_ms == 0
                 || resume.remaining_ms > MAX_ROTATION_RECOVERY_TIMEOUT_MS
-                || entries.keys().copied().collect::<Vec<_>>() != completed.begin.roster.stream_ids
+                || !matches_roster(&completed.begin.roster.stream_ids)
             {
                 return Err(ClientError::Protocol(
                     "RESUME does not bind the completed recovery episode".to_owned(),
@@ -1812,10 +1858,10 @@ impl M2Actor {
                 ));
             }
             let deadline_ms = completed.deadline_ms;
-            let observed = self
-                .observe_recovery_message(&ControlMessage::Resume(resume.clone()), deadline_ms)?;
+            let request = ControlMessage::Resume(resume);
+            let observed = self.observe_recovery_message(&request, deadline_ms)?;
             if !matches!(observed, JournalObservation::New) {
-                self.resend_recovery_reply(&ControlMessage::Resume(resume))?;
+                self.resend_recovery_reply(&request)?;
                 return Ok(());
             }
             return Err(ClientError::Protocol(
@@ -1844,14 +1890,14 @@ impl M2Actor {
                     .snapshot_reply_id(index)
                     .is_some_and(|message_id| message_id == resume.reply_to)
             };
-            (recovery.begin.roster.stream_ids.clone(), valid_reply)
+            (&recovery.begin.roster.stream_ids, valid_reply)
         };
         if !valid_reply {
             return Err(ClientError::Protocol(
                 "RESUME reply_to does not bind the recovery stage".to_owned(),
             ));
         }
-        if entries.keys().copied().collect::<Vec<_>>() != expected_stream_ids {
+        if !matches_roster(expected_stream_ids) {
             return Err(ClientError::Protocol(
                 "RESUME entries do not match the immutable roster".to_owned(),
             ));
@@ -1876,83 +1922,56 @@ impl M2Actor {
             .as_ref()
             .expect("recovery context was checked above")
             .deadline_ms;
-        let observed =
-            self.observe_recovery_message(&ControlMessage::Resume(resume.clone()), deadline_ms)?;
-        if !matches!(observed, JournalObservation::New) {
-            self.resend_recovery_reply(&ControlMessage::Resume(resume))?;
-            return Ok(());
+        let request = ControlMessage::Resume(resume);
+        if self.observe_recovery_message(&request, deadline_ms)? != JournalObservation::New {
+            return self.resend_recovery_reply(&request);
         }
+        let ControlMessage::Resume(resume) = request else {
+            unreachable!("journaled a RESUME request")
+        };
+        let recovery = self
+            .recovery
+            .as_mut()
+            .expect("recovery context checked above");
+        let (request_id, entries) = match resume.stage {
+            ResumeStage::Snapshot => (
+                recovery.progress.snapshot_request_id(index),
+                &mut recovery.remote_snapshots[index],
+            ),
+            ResumeStage::Ready => (
+                recovery.progress.ready_request_id(index),
+                &mut recovery.remote_ready_snapshots[index],
+            ),
+        };
+        if let Some(existing) = request_id {
+            if existing != resume.message_id || entries != &resume.entries {
+                let detail = match resume.stage {
+                    ResumeStage::Snapshot => "duplicate RESUME snapshot changed its message",
+                    ResumeStage::Ready => "duplicate RESUME ready changed its message",
+                };
+                return Err(ClientError::Protocol(detail.to_owned()));
+            }
+            return self.resend_recovery_reply(&ControlMessage::Resume(resume));
+        }
+        let event = match resume.stage {
+            ResumeStage::Snapshot => RecoveryEvent::SnapshotRequested {
+                index,
+                request_id: resume.message_id,
+            },
+            ResumeStage::Ready => RecoveryEvent::ReadyRequested {
+                index,
+                request_id: resume.message_id,
+            },
+        };
+        recovery
+            .progress
+            .transition(event)
+            .map_err(|illegal| ClientError::Protocol(illegal.detail()))?;
+        *entries = resume.entries;
         match resume.stage {
-            ResumeStage::Snapshot => {
-                let duplicate = {
-                    let recovery = self
-                        .recovery
-                        .as_mut()
-                        .expect("recovery context checked above");
-                    if let Some(existing_id) = recovery.progress.snapshot_request_id(index) {
-                        if existing_id == resume.message_id
-                            && recovery.remote_snapshots[index] == entries
-                        {
-                            true
-                        } else {
-                            return Err(ClientError::Protocol(
-                                "duplicate RESUME snapshot changed its message".to_owned(),
-                            ));
-                        }
-                    } else {
-                        recovery
-                            .progress
-                            .transition(RecoveryEvent::SnapshotRequested {
-                                index,
-                                request_id: resume.message_id.clone(),
-                            })
-                            .map_err(|illegal| ClientError::Protocol(illegal.detail()))?;
-                        recovery.remote_snapshots[index] = entries;
-                        false
-                    }
-                };
-                if duplicate {
-                    self.resend_recovery_reply(&ControlMessage::Resume(resume))?;
-                    return Ok(());
-                }
-                self.maybe_prepare_recovery_plans(true).await?;
-            }
-            ResumeStage::Ready => {
-                let duplicate = {
-                    let recovery = self
-                        .recovery
-                        .as_mut()
-                        .expect("recovery context checked above");
-                    if let Some(existing_id) = recovery.progress.ready_request_id(index) {
-                        if existing_id == resume.message_id
-                            && recovery.remote_ready_snapshots[index] == entries
-                        {
-                            true
-                        } else {
-                            return Err(ClientError::Protocol(
-                                "duplicate RESUME ready changed its message".to_owned(),
-                            ));
-                        }
-                    } else {
-                        recovery
-                            .progress
-                            .transition(RecoveryEvent::ReadyRequested {
-                                index,
-                                request_id: resume.message_id.clone(),
-                            })
-                            .map_err(|illegal| ClientError::Protocol(illegal.detail()))?;
-                        recovery.remote_ready_snapshots[index] = entries;
-                        false
-                    }
-                };
-                if duplicate {
-                    self.resend_recovery_reply(&ControlMessage::Resume(resume))?;
-                    return Ok(());
-                }
-                self.maybe_finish_recovery().await?;
-            }
+            ResumeStage::Snapshot => self.maybe_prepare_recovery_plans(true).await,
+            ResumeStage::Ready => self.maybe_finish_recovery().await,
         }
-        Ok(())
     }
 
     pub(super) fn handle_resumed(&mut self, _resumed: Resumed) -> Result<(), ClientError> {
@@ -1993,10 +2012,52 @@ impl M2Actor {
                 return self.drive_recovery_replay();
             }
         }
-        let fresh = !queue_replay && recovery.progress.both_ready_received();
-        let peer_snapshots = self.recovery_peer_snapshots(fresh)?;
-        let mut plans = BTreeMap::new();
-        for (&stream_id, peer) in &peer_snapshots {
+        enum Preparation<'a> {
+            Snapshot(ReplayBuilder<'a>),
+            Ready(RecoveryReadiness),
+        }
+        let roster = &recovery.begin.roster;
+        let (peer, mut preparation) = if queue_replay {
+            let builder = ReplayBuilder::new(
+                &roster.stream_ids,
+                Direction::ConnectorToRelay,
+                self.max_roster_entries,
+            )
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            (&recovery.remote_snapshots, Preparation::Snapshot(builder))
+        } else {
+            if !recovery.progress.both_ready_received() {
+                return Err(ClientError::Protocol(
+                    "recovery READY pair missing".to_owned(),
+                ));
+            }
+            let check = self
+                .rotation
+                .recovery_readiness(&recovery.begin.attempt, roster)
+                .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            (&recovery.remote_ready_snapshots, Preparation::Ready(check))
+        };
+        let mut announcements: [Vec<tunnel_protocol::rotation_control::ReplayRange>; 2] =
+            Default::default();
+        for (position, &stream_id) in recovery.begin.roster.stream_ids.iter().enumerate() {
+            let snapshot = |direction: Direction| {
+                peer[direction.index()]
+                    .get(position)
+                    .filter(|entry| entry.stream_id == stream_id)
+                    .map(ResumeDirectionState::to_direction_snapshot)
+                    .ok_or_else(|| {
+                        ClientError::Protocol(format!(
+                            "recovery peer snapshot omitted stream {stream_id}"
+                        ))
+                    })
+            };
+            let peer_snapshot = StreamSnapshot {
+                stream_id,
+                directions: [
+                    snapshot(Direction::RelayToConnector)?,
+                    snapshot(Direction::ConnectorToRelay)?,
+                ],
+            };
             let stream = self.streams.get(&stream_id).ok_or_else(|| {
                 ClientError::Protocol(format!(
                     "recovery roster contains unknown stream {stream_id}"
@@ -2004,37 +2065,67 @@ impl M2Actor {
             })?;
             let ranges = stream
                 .sequence
-                .reconcile_ranges(peer)
+                .reconcile_ranges(&peer_snapshot)
                 .map_err(|error| ClientError::Protocol(error.to_string()))?;
-            let verdict = ValidatedRecovery::from_sequence_ranges(&ranges)
-                .map_err(|error| ClientError::Protocol(error.to_string()))?;
-            plans.insert(stream_id, verdict);
+            match &mut preparation {
+                Preparation::Snapshot(builder) => {
+                    let checked = builder
+                        .push(&ranges)
+                        .map_err(|error| ClientError::Protocol(error.to_string()))?;
+                    for range in checked.into_iter().flatten() {
+                        let entries = &mut announcements[range.direction.index()];
+                        if entries.is_empty() {
+                            entries.reserve_exact(roster.stream_ids.len() - position);
+                        }
+                        entries.push(tunnel_protocol::rotation_control::ReplayRange {
+                            stream_id: range.stream_id,
+                            direction: range.direction,
+                            from: range.first_sequence,
+                            through: range.last_sequence,
+                        });
+                    }
+                }
+                Preparation::Ready(check) => check
+                    .push(&ranges)
+                    .map_err(|error| ClientError::Protocol(error.to_string()))?,
+            }
         }
-        let cursor = queue_replay
-            .then(|| {
-                ReplayCursor::new_with_limit(
-                    &plans,
-                    Direction::ConnectorToRelay,
-                    self.max_roster_entries,
+        let (cursor, readiness) = match preparation {
+            Preparation::Snapshot(builder) => {
+                for entries in &mut announcements {
+                    if entries.capacity() > 2 * entries.len() {
+                        entries.shrink_to_fit();
+                    }
+                }
+                (
+                    Some(
+                        builder
+                            .finish()
+                            .map_err(|error| ClientError::Protocol(error.to_string()))?,
+                    ),
+                    None,
                 )
-            })
-            .transpose()
-            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+            }
+            Preparation::Ready(check) => (None, Some(check)),
+        };
         // Every entry and replay range is valid. A rejected later stream
         // must never prune an earlier stream's retained prefix.
-        for (stream_id, peer) in peer_snapshots {
+        for (position, &stream_id) in recovery.begin.roster.stream_ids.iter().enumerate() {
             let stream = self.streams.get_mut(&stream_id).expect("validated roster");
             for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
                 stream
                     .sequence
-                    .apply_ack(direction, peer.direction(direction).recv_contiguous)
+                    .apply_ack(direction, peer[direction.index()][position].recv_contiguous)
                     .map_err(|error| ClientError::Protocol(error.to_string()))?;
             }
         }
         let recovery = self.recovery.as_mut().expect("recovery checked above");
-        recovery.local_plans = plans;
+        recovery.readiness = readiness;
         if let Some(cursor) = cursor {
-            recovery.replay = Some(cursor);
+            recovery.replay = Some(RecoveryReplay {
+                cursor,
+                announcements,
+            });
             // Reserve the validated missing DATA only after applying the
             // peer's cumulative ACKs. A write parked before the snapshot
             // must not displace it, or be interrupted if it still fits.
@@ -2080,7 +2171,7 @@ impl M2Actor {
                 .recovery
                 .as_ref()
                 .and_then(|r| r.replay.as_ref())
-                .and_then(ReplayCursor::pending)
+                .and_then(|replay| replay.cursor.pending())
             else {
                 break;
             };
@@ -2123,66 +2214,27 @@ impl M2Actor {
                 .as_mut()
                 .and_then(|r| r.replay.as_mut())
                 .expect("cursor supplied this sequence")
+                .cursor
                 .advance();
         }
         Ok(())
     }
 
-    pub(super) fn recovery_peer_snapshots(
-        &self,
-        ready_snapshots: bool,
-    ) -> Result<BTreeMap<u64, StreamSnapshot>, ClientError> {
-        let recovery = self
-            .recovery
-            .as_ref()
-            .ok_or_else(|| ClientError::Protocol("missing recovery state".to_owned()))?;
-        let peer_entries = if ready_snapshots {
-            &recovery.remote_ready_snapshots
-        } else {
-            &recovery.remote_snapshots
-        };
-        let mut snapshots = BTreeMap::new();
-        for stream_id in &recovery.begin.roster.stream_ids {
-            let relay_to_connector = peer_entries[Direction::RelayToConnector.index()]
-                .get(stream_id)
-                .ok_or_else(|| {
-                    ClientError::Protocol(format!(
-                        "recovery peer snapshot omitted stream {stream_id}"
-                    ))
-                })?;
-            let connector_to_relay = peer_entries[Direction::ConnectorToRelay.index()]
-                .get(stream_id)
-                .ok_or_else(|| {
-                    ClientError::Protocol(format!(
-                        "recovery peer snapshot omitted stream {stream_id}"
-                    ))
-                })?;
-            snapshots.insert(
-                *stream_id,
-                StreamSnapshot {
-                    stream_id: *stream_id,
-                    directions: [
-                        relay_to_connector.to_direction_snapshot(),
-                        connector_to_relay.to_direction_snapshot(),
-                    ],
-                },
-            );
-        }
-        Ok(snapshots)
-    }
-
     /// Journal the same encoding the writer will use. A refused journal
     /// entry must not publish a new attestation. Only advance the phase
     /// when the control queue or its bounded spill has accepted the reply.
-    pub(super) fn queue_recovery_response(
-        &mut self,
-        message: ControlMessage,
-    ) -> Result<(), ClientError> {
+    fn queue_recovery_response(&mut self, message: &ControlMessage) -> Result<(), ClientError> {
         let request_id = message
             .reply_to()
             .ok_or_else(|| ClientError::Protocol("missing recovery request id".to_owned()))?;
-        let encoded = self.encode_control_message_for_session(&message)?;
-        self.complete_recovery_message(request_id, &encoded.clone().into_data())?;
+        let now = self.now_ms();
+        let encoded = Self::journal_reply(
+            self.control_journal.as_mut(),
+            request_id,
+            message,
+            self.max_roster_entries,
+            now,
+        )?;
         self.send_critical_message(encoded, None)?;
         let ControlMessage::Resumed(reply) = message else {
             // RECOVERY_CLOSED has no direction or snapshot phase.
@@ -2193,9 +2245,9 @@ impl M2Actor {
             ResumeStage::Snapshot => RecoveryEvent::SnapshotReplied {
                 index,
                 reply_id: reply.message_id.clone(),
-                reply,
+                reply: (),
             },
-            ResumeStage::Ready => RecoveryEvent::ReadyReplied { index, reply },
+            ResumeStage::Ready => RecoveryEvent::ReadyReplied { index, reply: () },
         };
         self.recovery
             .as_mut()
@@ -2208,7 +2260,7 @@ impl M2Actor {
     pub(super) fn send_recovery_snapshot_replies(&mut self) -> Result<(), ClientError> {
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
             let index = direction.index();
-            let recovery = self.recovery.as_ref().expect("replay prepared");
+            let recovery = self.recovery.as_mut().expect("replay prepared");
             if recovery.progress.snapshot_replied(index) {
                 continue;
             }
@@ -2216,29 +2268,40 @@ impl M2Actor {
                 .progress
                 .snapshot_request_id(index)
                 .ok_or_else(|| ClientError::Protocol("recovery SNAPSHOT missing".to_owned()))?;
-            let replay = recovery
-                .local_plans
-                .values()
-                .flat_map(ValidatedRecovery::replay_ranges)
-                .filter(|range| range.direction == direction)
-                .map(|range| tunnel_protocol::rotation_control::ReplayRange {
-                    stream_id: range.stream_id,
-                    direction,
-                    from: range.first_sequence,
-                    through: range.last_sequence,
-                })
-                .collect();
-            let reply = Resumed {
+            let replay = std::mem::take(
+                &mut recovery
+                    .replay
+                    .as_mut()
+                    .expect("prepared snapshot")
+                    .announcements[index],
+            );
+            let message = ControlMessage::Resumed(Resumed {
                 message_id: message_id(),
                 reply_to: reply_to.to_owned(),
                 attempt: recovery.begin.attempt.clone(),
                 snapshot_id: recovery.begin.roster.snapshot_id.clone(),
                 stage: ResumeStage::Snapshot,
                 direction,
-                entries: recovery.local_snapshots[index].values().cloned().collect(),
+                entries: std::mem::take(&mut recovery.local_snapshots[index]),
                 replay,
+            });
+            // Lend the frozen roster to the synchronous encoder. Restore it
+            // before propagating any refusal. The activation checks still
+            // need those exact fences even if a later send must be retried.
+            let queued = self.queue_recovery_response(&message);
+            let ControlMessage::Resumed(reply) = message else {
+                unreachable!()
             };
-            self.queue_recovery_response(ControlMessage::Resumed(reply))?;
+            let recovery = self.recovery.as_mut().expect("replay prepared");
+            recovery.local_snapshots[index] = reply.entries;
+            if let Err(error) = queued {
+                recovery
+                    .replay
+                    .as_mut()
+                    .expect("prepared snapshot")
+                    .announcements[index] = reply.replay;
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -2247,16 +2310,22 @@ impl M2Actor {
         let Some(recovery) = self.recovery.as_ref() else {
             return false;
         };
-        for stream_id in &recovery.begin.roster.stream_ids {
+        for (position, stream_id) in recovery.begin.roster.stream_ids.iter().enumerate() {
             let Some(stream) = self.streams.get(stream_id) else {
                 return false;
             };
             for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
                 let index = direction.index();
-                let Some(peer_snapshot) = recovery.remote_snapshots[index].get(stream_id) else {
+                let Some(peer_snapshot) = recovery.remote_snapshots[index]
+                    .get(position)
+                    .filter(|entry| entry.stream_id == *stream_id)
+                else {
                     return false;
                 };
-                let Some(local_snapshot) = recovery.local_snapshots[index].get(stream_id) else {
+                let Some(local_snapshot) = recovery.local_snapshots[index]
+                    .get(position)
+                    .filter(|entry| entry.stream_id == *stream_id)
+                else {
                     return false;
                 };
                 let state = stream.sequence.direction(direction);
@@ -2290,9 +2359,7 @@ impl M2Actor {
                 && recovery
                     .replay
                     .as_ref()
-                    .and_then(ReplayCursor::pending)
-                    .is_none()
-                && recovery.local_plans.len() == recovery.begin.roster.stream_ids.len()
+                    .is_some_and(|replay| replay.cursor.pending().is_none())
         });
         if !ready_to_finish || self.candidate.is_none() {
             return Ok(());
@@ -2320,41 +2387,22 @@ impl M2Actor {
                     .map_err(|illegal| ClientError::Protocol(illegal.detail()))?;
             }
         }
-        let (attempt, roster, remote_ready_message_ids, already_ready) = {
-            let recovery = self
-                .recovery
-                .as_ref()
-                .ok_or_else(|| ClientError::Protocol("recovery state disappeared".to_owned()))?;
-            (
-                recovery.begin.attempt.clone(),
-                recovery.begin.roster.clone(),
-                [0, 1].map(|index| recovery.progress.ready_request_id(index).map(str::to_owned)),
-                [0, 1].map(|index| recovery.progress.ready_replied(index)),
-            )
-        };
-        let verdicts = {
-            let recovery = self
-                .recovery
-                .as_ref()
-                .ok_or_else(|| ClientError::Protocol("recovery state disappeared".to_owned()))?;
-            let mut verdicts = Vec::new();
-            for stream_id in &roster.stream_ids {
-                let plan = recovery.local_plans.get(stream_id).ok_or_else(|| {
-                    ClientError::Protocol(format!("missing recovery plan for stream {stream_id}"))
-                })?;
-                if !plan.is_ready() {
-                    return Ok(());
-                }
-                verdicts.push(plan.clone());
-            }
-            verdicts
-        };
-        let recovery_attempt_started_at_ms = self.rotation.status().started_at_ms;
-        let recovery_attempt_deadline_ms = self.rotation.status().deadline_ms;
-        let recovery_attempt = self
+        let recovery = self
             .recovery
             .as_ref()
-            .map(|recovery| recovery.begin.attempt_no);
+            .ok_or_else(|| ClientError::Protocol("recovery state disappeared".to_owned()))?;
+        let readiness = recovery
+            .readiness
+            .as_ref()
+            .ok_or_else(|| ClientError::Protocol("recovery READY check missing".to_owned()))?;
+        if !readiness.is_ready() {
+            return Ok(());
+        }
+        let attempt = recovery.begin.attempt.clone();
+        let recovery_attempt = Some(recovery.begin.attempt_no);
+        let status = self.rotation.attempt_status();
+        let recovery_attempt_started_at_ms = status.map(|a| a.started_at_ms);
+        let recovery_attempt_deadline_ms = status.map(|a| a.deadline_ms);
         let candidate = self
             .candidate
             .take()
@@ -2386,32 +2434,42 @@ impl M2Actor {
         // (measured on hosted Linux).  Taken after the reissue, READY carries
         // at least what any update does.
         self.reissue_active_receive_controls()?;
-        let frozen_snapshots = self.local_resume_snapshots(&roster)?;
+        let recovery = self
+            .recovery
+            .as_ref()
+            .ok_or_else(|| ClientError::Protocol("recovery state disappeared".to_owned()))?;
+        let mut frozen_snapshots = self.local_resume_snapshots(&recovery.begin.roster)?;
         self.rotation
-            .reconcile_validated(&attempt, verdicts, self.now_ms())
+            .reconcile_ready(
+                &attempt,
+                recovery.readiness.as_ref().expect("checked readiness"),
+                self.now_ms(),
+            )
             .map_err(|error| {
                 ClientError::Protocol(format!("recovery activation rejected: {error}"))
             })?;
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
             let index = direction.index();
-            if already_ready[index] {
+            let recovery = self.recovery.as_ref().expect("active recovery");
+            if recovery.progress.ready_replied(index) {
                 continue;
             }
-            let Some(reply_to) = remote_ready_message_ids[index].clone() else {
+            let Some(reply_to) = recovery.progress.ready_request_id(index) else {
                 continue;
             };
-            self.queue_recovery_response(ControlMessage::Resumed(Resumed {
+            self.queue_recovery_response(&ControlMessage::Resumed(Resumed {
                 message_id: message_id(),
-                reply_to,
+                reply_to: reply_to.to_owned(),
                 attempt: attempt.clone(),
-                snapshot_id: roster.snapshot_id.clone(),
+                snapshot_id: recovery.begin.roster.snapshot_id.clone(),
                 stage: ResumeStage::Ready,
                 direction,
-                entries: frozen_snapshots[index].values().cloned().collect(),
+                entries: std::mem::take(&mut frozen_snapshots[index]),
                 replay: Vec::new(),
             }))?;
         }
-        if let Some(completed) = self.recovery.take() {
+        if let Some(mut completed) = self.recovery.take() {
+            completed.release_replay_state();
             self.completed_recovery = Some(completed);
         }
         // The completed journal retains its immutable attestation and digest,
@@ -2713,10 +2771,8 @@ impl M2Actor {
         }
         if self
             .rotation
-            .status()
-            .attempt
-            .as_ref()
-            .is_none_or(|current| current != &attempt)
+            .attempt_status()
+            .is_none_or(|current| current.identity != &attempt)
         {
             return Err(ClientError::Protocol(
                 "candidate closure attempt no longer matches rotation".to_owned(),
@@ -2840,7 +2896,7 @@ impl M2Actor {
                 .pending_candidate
                 .as_ref()
                 .map(|pending| pending.attempt.clone())
-                .or_else(|| self.rotation.status().attempt)
+                .or_else(|| self.rotation.attempt_status().map(|a| a.identity.clone()))
                 .ok_or_else(|| {
                     ClientError::Protocol("candidate closed without an attempt".to_owned())
                 })?;
@@ -2931,7 +2987,7 @@ impl M2Actor {
 
     /// Abort the task of every HTTP and filesystem exchange.
     pub(super) fn give_up_exchanges(&self) {
-        let exchanges = self.streams.values().filter_map(|s| s.http.as_ref());
+        let exchanges = self.streams.values().filter_map(|s| s.http.as_deref());
         exchanges.for_each(DeviceHttpState::abort_task);
     }
 

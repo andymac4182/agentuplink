@@ -86,8 +86,8 @@ impl M2Actor {
                 .as_ref()
                 .is_some_and(|candidate| candidate.key == *key)
             && self.recovery.as_ref().is_some_and(|recovery| {
-                recovery.remote_snapshots[Direction::RelayToConnector.index()]
-                    .get(&frame.stream_id)
+                recovery
+                    .peer_input(frame.stream_id)
                     .is_some_and(|peer| frame.sequence <= peer.last_emitted)
             })
         {
@@ -117,8 +117,8 @@ impl M2Actor {
         };
         let input = Direction::RelayToConnector;
         let mut missing = 0usize;
-        for (id, peer) in &recovery.remote_snapshots[input.index()] {
-            let Some(stream) = self.streams.get(id) else {
+        for peer in &recovery.remote_snapshots[input.index()] {
+            let Some(stream) = self.streams.get(&peer.stream_id) else {
                 continue;
             };
             let receive = stream.sequence.direction(input);
@@ -305,7 +305,7 @@ impl M2Actor {
     ) -> Result<(), ClientError> {
         match event {
             CarrierEvent::Message { key, message } => {
-                self.handle_carrier_message(key, *message).await
+                self.handle_carrier_message(key, message).await
             }
             CarrierEvent::ReaderClosed {
                 key,
@@ -344,10 +344,8 @@ impl M2Actor {
                     },
                 ) || self
                     .rotation
-                    .status()
-                    .attempt
-                    .as_ref()
-                    .is_some_and(|attempt| attempt_key_is_tracked(&key, attempt))
+                    .attempt_status()
+                    .is_some_and(|attempt| attempt_key_is_tracked(&key, attempt.identity))
                     || self.completed_rotation.as_ref().is_some_and(|completed| {
                         self.now_ms() < completed.deadline_ms
                             && attempt_key_is_tracked(&key, &completed.attempt)
@@ -543,10 +541,10 @@ impl M2Actor {
         // Replaying a contiguous or buffered sequence cannot cost another
         // byte. The sequence layer still checks the fingerprint and ACK.
         // A new RESET can use the critical reserve even with a full data lane.
-        let sequence = frame.sequence;
+        let incoming = stream.sequence.direction(direction);
         let refused = payload_bytes > 0
-            && sequence > stream.sequence.direction(direction).recv_contiguous()
-            && !stream.buffered_sequences.contains(&sequence)
+            && frame.sequence > incoming.recv_contiguous()
+            && !incoming.is_buffered(frame.sequence)
             && !self.inbound_frame_fits(&key, frame);
         let Some(mut stream) = self.streams.get_mut(&stream_id) else {
             return self.send_raw_reset(&key, stream_id, M2_RESET_PROTOCOL, 0);
@@ -573,15 +571,6 @@ impl M2Actor {
             .sequence
             .receive_owned_held_frame(direction, held)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
-        if disposition == tunnel_protocol::ReceiveDisposition::Buffered {
-            stream.buffered_sequences.push(sequence);
-        } else if !stream.buffered_sequences.is_empty() {
-            let state = stream.sequence.direction(direction);
-            if state.reorder_len() < stream.buffered_sequences.len() {
-                let through = state.recv_contiguous();
-                stream.buffered_sequences.retain(|seq| *seq > through);
-            }
-        }
         if refused && !dropping && disposition != tunnel_protocol::ReceiveDisposition::Duplicate {
             self.http_overload(stream_id).await?;
             let Some(current) = self.streams.get_mut(&stream_id) else {
@@ -821,8 +810,8 @@ impl M2Actor {
                     self.candidate
                         .as_ref()
                         .is_some_and(|candidate| candidate.key == key)
-                        && recovery.remote_snapshots[Direction::RelayToConnector.index()]
-                            .get(&stream_id)
+                        && recovery
+                            .peer_input(stream_id)
                             .is_some_and(|peer| peer.last_emitted == received_cursor)
                 });
             // While the answer to an HTTP request is still to come, its first
@@ -850,6 +839,7 @@ impl M2Actor {
         }
         if released_receive_bytes > 0 {
             self.defer_window_update(&key, stream_id, released_receive_bytes)?;
+            self.expedite_echo_credit(&key, stream_id)?;
         }
         self.maybe_send_drain_proof()?;
         // Recovery READY may arrive before the peer's retained replay.  A
@@ -935,6 +925,55 @@ impl M2Actor {
         Ok(())
     }
 
+    /// A relay reserves credit for a whole echo record before sending its
+    /// first frame. Return accumulated credit before the next maximum record
+    /// can stall on the maintenance tick. For a smaller negotiated window,
+    /// keep coalescing until at least half of that window has been spent.
+    pub(super) fn expedite_echo_credit(
+        &mut self,
+        key: &CarrierKey,
+        stream_id: u64,
+    ) -> Result<(), ClientError> {
+        if self.active.key != *key || self.admission.writes_frozen() || self.recovery.is_some() {
+            return Ok(());
+        }
+        let Some(stream) = self.streams.get(&stream_id) else {
+            return Ok(());
+        };
+        if !stream.is_streaming() || !stream.auth.is_current() {
+            return Ok(());
+        }
+        let incoming = stream.sequence.direction(Direction::RelayToConnector);
+        if incoming.receive_terminal_sequence() == Some(incoming.recv_contiguous()) {
+            return Ok(());
+        }
+        let remaining = incoming
+            .receive_credit()
+            .saturating_sub(incoming.received_bytes());
+        let maximum = (M2_RECORD_HEADER_BYTES + M2_MAX_RECORD_BYTES) as u64;
+        if remaining >= maximum {
+            return Ok(());
+        }
+        let Some(pending) = self.active.pending_controls.get_mut(&stream_id) else {
+            return Ok(());
+        };
+        let Some(limit) = pending.window_limit else {
+            return Ok(());
+        };
+        let released = limit.saturating_sub(incoming.receive_credit());
+        if released < remaining && limit.saturating_sub(incoming.received_bytes()) < maximum {
+            return Ok(());
+        }
+        // This early retry follows retained same-stream output. Normal
+        // maintenance and carrier reissue must still deliver cumulative
+        // controls independently, including while output is credit-blocked.
+        pending.retry_on_capacity = true;
+        if !has_pending_output_for_stream(&self.pending_outputs, stream_id) {
+            self.flush_pending_carrier_controls_matching(key, Some(stream_id))?;
+        }
+        Ok(())
+    }
+
     pub(super) fn defer_window_update(
         &mut self,
         key: &CarrierKey,
@@ -990,8 +1029,7 @@ impl M2Actor {
     /// writer can still fail before putting that frame on the socket.  The
     /// new carrier therefore receives the current cumulative ACK and credit
     /// again; both are monotonic and idempotent on the wire.
-    pub(super) fn snapshot_receive_controls(&self) -> BTreeMap<u64, PendingCarrierControl> {
-        let mut snapshot = BTreeMap::new();
+    fn merge_receive_controls(&mut self) {
         for (&stream_id, stream) in self.streams.iter() {
             if self
                 .pending_forgets
@@ -1008,13 +1046,9 @@ impl M2Actor {
             if direction.receive_credit() > 0 {
                 control.record_window_limit(direction.receive_credit());
             }
-            for carrier in [
-                Some(&self.active),
-                self.candidate.as_ref(),
-                self.retiring.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
+            for carrier in [self.candidate.as_ref(), self.retiring.as_ref()]
+                .into_iter()
+                .flatten()
             {
                 let Some(pending) = carrier.pending_controls.get(&stream_id) else {
                     continue;
@@ -1022,10 +1056,13 @@ impl M2Actor {
                 control.absorb(*pending);
             }
             if !control.is_empty() {
-                snapshot.insert(stream_id, control);
+                self.active
+                    .pending_controls
+                    .entry(stream_id)
+                    .or_default()
+                    .absorb(control);
             }
         }
-        snapshot
     }
 
     /// Make a recovery candidate the active carrier and return the carrier
@@ -1047,56 +1084,54 @@ impl M2Actor {
     }
 
     pub(super) fn reissue_active_receive_controls(&mut self) -> Result<(), ClientError> {
-        let snapshot = self.snapshot_receive_controls();
-        let stream_ids = snapshot.keys().copied().collect::<Vec<_>>();
-        for (stream_id, pending) in snapshot {
-            self.active
-                .pending_controls
-                .entry(stream_id)
-                .or_default()
-                .absorb(pending);
-        }
+        self.merge_receive_controls();
         let active_key = self.active.key.clone();
         self.flush_pending_carrier_controls_for_key(&active_key)?;
         // Retiring debt is cleared per stream and per control kind.  A
         // bounded active queue may accept stream A's cumulative ACK while
         // retaining stream B's controls. Retry either carrier with the same
         // cumulative limit even if the other writer made progress first.
-        for stream_id in stream_ids {
-            let active_pending = self
-                .active
-                .pending_controls
-                .get(&stream_id)
-                .copied()
-                .unwrap_or_default();
-            if let Some(retiring) = self.retiring.as_mut()
-                && let Some(control) = retiring.pending_controls.get_mut(&stream_id)
-            {
-                if active_pending.acknowledged.is_none() {
+        if let Some(retiring) = self.retiring.as_mut() {
+            retiring.pending_controls.retain(|id, control| {
+                // Use the same live, unforgotten stream set as the merge.
+                // Debt outside that set still belongs to the old carrier.
+                if !self.streams.contains_key(id)
+                    || self
+                        .pending_forgets
+                        .get(id)
+                        .is_some_and(|pending| !pending.proof.pending())
+                {
+                    return true;
+                }
+                let active = self
+                    .active
+                    .pending_controls
+                    .get(id)
+                    .copied()
+                    .unwrap_or_default();
+                if active.acknowledged.is_none() {
                     control.acknowledged = None;
                 }
-                if active_pending.window_limit.is_none() {
+                if active.window_limit.is_none() {
                     control.window_limit = None;
                 }
-                let control_empty = control.is_empty();
-                if control_empty {
-                    retiring.pending_controls.remove(&stream_id);
-                }
-            }
+                !control.is_empty()
+            });
         }
         Ok(())
     }
 
     pub(super) fn flush_pending_carrier_controls(&mut self) -> Result<(), ClientError> {
-        let mut keys = Vec::new();
-        if let Some(retiring) = self.retiring.as_ref() {
-            keys.push(retiring.key.clone());
-        }
-        keys.push(self.active.key.clone());
-        if let Some(candidate) = self.candidate.as_ref() {
-            keys.push(candidate.key.clone());
-        }
-        for key in keys {
+        // At most three carriers can coexist. Most ticks have no debt:
+        // avoid allocating a list or cloning idle connection IDs.
+        let due =
+            |carrier: &Carrier| (!carrier.pending_controls.is_empty()).then(|| carrier.key.clone());
+        let keys = [
+            self.retiring.as_ref().and_then(due),
+            due(&self.active),
+            self.candidate.as_ref().and_then(due),
+        ];
+        for key in keys.into_iter().flatten() {
             self.flush_pending_carrier_controls_for_key(&key)?;
         }
         Ok(())
@@ -1125,19 +1160,17 @@ impl M2Actor {
         if is_recovery_placeholder(key) {
             return Ok(());
         }
-        // Most early retries target one stream. Avoid allocating and
-        // walking the entire map in that case.
-        let stream_ids = match (only, self.carrier_for_key(key)) {
-            (None, Some(carrier)) => carrier.pending_controls.keys().copied().collect::<Vec<_>>(),
-            _ => Vec::new(),
-        };
-        for stream_id in only.into_iter().chain(stream_ids) {
-            let Some(pending) = self
-                .carrier_for_key_mut(key)
-                .and_then(|carrier| carrier.pending_controls.get_mut(&stream_id))
-            else {
-                continue;
-            };
+        // Advancing the lower bound before trying the writer visits every
+        // entry once, even if that entry is removed or the writer is full.
+        // A single-stream retry is just a closed one-element range.
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        let mut lower = only.map_or(Unbounded, Included);
+        let upper = lower;
+        while let Some((&stream_id, pending)) = self
+            .carrier_for_key_mut(key)
+            .and_then(|carrier| carrier.pending_controls.range_mut((lower, upper)).next())
+        {
+            lower = Excluded(stream_id);
             // On success the entry is removed. A rejected ACK or window
             // stays on its original carrier for the next available slot.
             pending.retry_on_capacity = true;
@@ -1151,11 +1184,9 @@ impl M2Actor {
 
             if let Some(acknowledged) = pending.acknowledged {
                 let frame = Frame::ack(self.session.epoch, key.generation, stream_id, acknowledged);
-                let encoded = frame
-                    .encode()
-                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
-                match self.queue_reserved_carrier_bytes(key, encoded) {
-                    Ok(()) => {
+                match self.reserve_feedback(key, &frame) {
+                    Ok((permit, item)) => {
+                        permit.send(CarrierCommand::Frame(item));
                         if let Some(carrier) = self.carrier_for_key_mut(key)
                             && let Some(control) = carrier.pending_controls.get_mut(&stream_id)
                             && control.acknowledged == Some(acknowledged)
@@ -1181,37 +1212,20 @@ impl M2Actor {
                 let limit = limit.max(current_credit);
                 let frame =
                     Frame::window_update(self.session.epoch, key.generation, stream_id, limit);
-                let encoded = frame
-                    .encode()
-                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
-                let encoded_len = encoded.len();
-                let (permit, budget) = match self.reserve_carrier_frame(key, encoded_len, false) {
+                let (permit, item) = match self.reserve_feedback(key, &frame) {
                     Ok(reservation) => reservation,
                     Err(ClientError::QueueLimit) => continue,
                     Err(error) => return Err(error),
                 };
-                {
-                    let Some(stream) = self.streams.get_mut(&stream_id) else {
-                        budget.release(encoded_len);
-                        drop(permit);
-                        return Err(ClientError::Protocol(
-                            "window update for unknown stream".to_owned(),
-                        ));
-                    };
-                    if let Err(error) = stream
-                        .sequence
-                        .send_frame(Direction::ConnectorToRelay, &frame)
-                    {
-                        budget.release(encoded_len);
-                        drop(permit);
-                        return Err(ClientError::Protocol(error.to_string()));
-                    }
-                }
-                permit.send(CarrierCommand::Frame(QueuedCarrierFrame {
-                    bytes: encoded,
-                    bytes_len: encoded_len,
-                    budget,
-                }));
+                self.streams
+                    .get_mut(&stream_id)
+                    .ok_or_else(|| {
+                        ClientError::Protocol("window update for unknown stream".to_owned())
+                    })?
+                    .sequence
+                    .send_frame(Direction::ConnectorToRelay, &frame)
+                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
+                permit.send(CarrierCommand::Frame(item));
                 if let Some(carrier) = self.carrier_for_key_mut(key)
                     && let Some(control) = carrier.pending_controls.get_mut(&stream_id)
                     && control.window_limit == pending.window_limit
@@ -1233,6 +1247,26 @@ impl M2Actor {
             }
         }
         Ok(())
+    }
+
+    /// Leave feedback as counters until the bounded writer can take it.
+    /// Dropping the item releases its charge on any later protocol error.
+    fn reserve_feedback(
+        &self,
+        key: &CarrierKey,
+        frame: &Frame,
+    ) -> Result<(mpsc::OwnedPermit<CarrierCommand>, QueuedCarrierFrame), ClientError> {
+        let bytes_len = frame.encoded_len();
+        let (permit, budget) = self.reserve_carrier_frame(key, bytes_len, false)?;
+        let mut item = QueuedCarrierFrame {
+            bytes: Vec::new(),
+            bytes_len,
+            budget,
+        };
+        item.bytes = frame
+            .encode()
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        Ok((permit, item))
     }
 
     pub(super) fn send_raw_reset(
@@ -1381,14 +1415,24 @@ impl M2Actor {
         } else if streaming {
             self.dispatch_stream_records(stream_id, payload).await
         } else {
-            let canary = self
-                .streams
-                .get(&stream_id)
-                .and_then(|stream| stream.export.device_canary.clone())
-                .unwrap_or_default();
-            let mut output = Vec::with_capacity(canary.len().saturating_add(payload.len()));
-            output.extend_from_slice(canary.as_bytes());
-            output.extend_from_slice(&payload);
+            let canary = stream.device_canary.as_deref().unwrap_or_default();
+            let output = if canary.is_empty() {
+                payload
+            } else if canary.len() <= payload.capacity() - payload.len() {
+                // Owned DATA often has the frame header's space left over.
+                // Keep that allocation through splitting and replay.
+                let mut output = payload;
+                let len = output.len();
+                output.resize(len + canary.len(), 0);
+                output.copy_within(..len, canary.len());
+                output[..canary.len()].copy_from_slice(canary.as_bytes());
+                output
+            } else {
+                let mut output = Vec::with_capacity(canary.len().saturating_add(payload.len()));
+                output.extend_from_slice(canary.as_bytes());
+                output.extend_from_slice(&payload);
+                output
+            };
             self.emit_echo_responses(stream_id, [output]).await
         }
     }
@@ -1408,17 +1452,16 @@ impl M2Actor {
             let Some(stream) = self.streams.get_mut(&stream_id) else {
                 return Ok(());
             };
-            let canary = stream.export.device_canary.clone().unwrap_or_default();
             parse_echo_records(
                 &mut stream.record_buffer,
                 &mut stream.record_expected,
-                &canary,
-                &payload,
+                stream.device_canary.as_deref().unwrap_or_default(),
+                payload,
             )
         };
         let Ok(responses) = responses else {
             if let Some(stream) = self.streams.get_mut(&stream_id) {
-                stream.record_buffer.clear();
+                stream.record_buffer = Vec::new();
                 stream.record_expected = None;
             }
             self.end_authorization_at_own_reset(stream_id);
@@ -1555,53 +1598,58 @@ impl M2Actor {
             .max_queue_frames
             .max(1)
             .saturating_sub(self.pending_outputs.len());
-        if slots == 0 {
-            // Only the direct path dispatches with no FIFO slot. Reuse
-            // the accepted input slot for the prepared batch. Its first
-            // prefix leaves in this turn, with the rest charged in place.
-            let stream = self.streams.get_mut(&stream_id).expect("confirmed echo");
-            stream.pending_bytes += bytes;
-            stream
-                .pending
-                .push_front(BufferedInput::EchoSuffix(Box::new(DeferredOutput {
-                    head: PendingOutput {
-                        stream_id,
-                        kind: FrameKind::Data,
-                        payload: responses.as_ref().concat(),
-                        reset_reason: None,
-                    },
-                    remaining: Vec::new(),
-                })));
-            return Ok(());
-        }
         let chunks = responses
             .as_ref()
             .iter()
             .map(|r| r.len().div_ceil(MAX_PAYLOAD_LEN))
             .sum::<usize>();
         if chunks > slots {
-            // One input may complete many length-prefixed records. Under
-            // frame pressure keep its bounded response batch in one slot.
-            // The FIFO splits it before sequencing, never on replay.
+            // Keep the batch in a single slot. A maximum response needs
+            // two frames but already owns the complete allocation. For
+            // several records only append the ones after the first.
+            let mut records = responses.into_iter();
+            let mut payload = records.next().expect("nonempty response batch");
+            payload.reserve_exact(bytes - payload.len());
+            for record in records {
+                payload.extend_from_slice(&record);
+            }
             let mut output = PendingOutput {
                 stream_id,
                 kind: FrameKind::Data,
-                payload: responses.as_ref().concat(),
+                payload,
                 reset_reason: None,
             };
+            if slots == 0 {
+                // Only the direct path dispatches with no FIFO slot. Reuse
+                // the accepted input slot for the prepared batch. Its first
+                // prefix leaves in this turn, with the rest charged in place.
+                let stream = self.streams.get_mut(&stream_id).expect("confirmed echo");
+                stream.pending_bytes += bytes;
+                stream
+                    .pending
+                    .push_front(BufferedInput::EchoSuffix(Box::new(DeferredOutput {
+                        head: output,
+                        remaining: Vec::new(),
+                    })));
+                return Ok(());
+            }
             return self
                 .emit_or_defer_with(&mut output, OutputReservation::AcceptedInput)
                 .await;
         }
         debug_assert_eq!(self.unframed_echo_bytes, 0);
         self.unframed_echo_bytes = bytes;
-        for response in responses {
-            for chunk in response.chunks(MAX_PAYLOAD_LEN) {
-                self.unframed_echo_bytes -= chunk.len();
+        for mut response in responses {
+            // The head already owns the large allocation. Split off only
+            // the short tail of a maximum record with its length and canary.
+            let tail =
+                (response.len() > MAX_PAYLOAD_LEN).then(|| response.split_off(MAX_PAYLOAD_LEN));
+            for payload in std::iter::once(response).chain(tail) {
+                self.unframed_echo_bytes -= payload.len();
                 let mut pending = PendingOutput {
                     stream_id,
                     kind: FrameKind::Data,
-                    payload: chunk.to_vec(),
+                    payload,
                     reset_reason: None,
                 };
                 if let Err(error) = self
@@ -1692,7 +1740,7 @@ impl M2Actor {
             // to one maximum-size record) is not held until the owner's
             // STREAM_FORGET, which refuses a stream that still holds one
             // (task row E1-31).
-            stream.record_buffer.clear();
+            stream.record_buffer = Vec::new();
             stream.record_expected = None;
         }
         // A same-stream output already retained for the carrier must be sent
@@ -1986,8 +2034,10 @@ impl M2Actor {
     /// RESET can abort the unsequenced suffix when credit is exhausted.
     pub(super) fn next_pending_output(&self) -> Option<(usize, usize)> {
         let mut blocked = BTreeSet::new();
-        for (index, output) in self.pending_outputs.iter().enumerate() {
-            if blocked.contains(&output.stream_id) {
+        let mut first_blocked = None;
+        let mut entries = self.pending_outputs.iter().enumerate();
+        while let Some((index, output)) = entries.next() {
+            if first_blocked == Some(output.stream_id) || blocked.contains(&output.stream_id) {
                 // A cancelled peer may never send another WINDOW_UPDATE.
                 // RESET consumes no DATA credit. Once sequenced, the
                 // ordinary terminal check discards only unsent DATA/FIN.
@@ -2010,7 +2060,17 @@ impl M2Actor {
             {
                 let room = stream.echo_data_room();
                 if room == 0 {
-                    blocked.insert(output.stream_id);
+                    if index == 0 {
+                        // Credit and replay room are per stream. No DATA in
+                        // this run can pass its head. Still examine every
+                        // following terminal, including a cancelling RESET.
+                        first_blocked = Some(output.stream_id);
+                        if self.pending_outputs.front_data > 1 {
+                            entries.nth(self.pending_outputs.front_data - 2);
+                        }
+                    } else {
+                        blocked.insert(output.stream_id);
+                    }
                     continue;
                 }
                 return Some((index, len.min(room)));
@@ -2132,8 +2192,9 @@ impl M2Actor {
         (slots <= self.active.tx.max_capacity() && !self.active.tx.is_closed()).then_some(slots)
     }
 
-    /// Retry only controls actually refused by this writer. Ordinary DATA
-    /// ACKs can still coalesce. Do not pass a retained same-stream prefix.
+    /// Retry controls refused by this writer or urgent feedback held behind
+    /// same-stream output. Ordinary DATA ACKs can still coalesce. Do not pass
+    /// a retained same-stream prefix.
     pub(super) fn next_control_retry(&self) -> Option<u64> {
         self.active
             .pending_controls
@@ -2209,7 +2270,7 @@ impl M2Actor {
             if self
                 .streams
                 .get(&id)
-                .and_then(|stream| stream.http.as_ref())
+                .and_then(|stream| stream.http.as_deref())
                 .is_some_and(DeviceHttpState::ready_for_writer_retry)
                 && !has_pending_output_for_stream(&self.pending_outputs, id)
             {
@@ -2337,11 +2398,7 @@ impl M2Actor {
         index: usize,
         mut prefix: usize,
     ) -> Result<Option<u64>, ClientError> {
-        let mut output = self
-            .pending_outputs
-            .0
-            .remove(index)
-            .expect("selected pending output");
+        let mut output = self.pending_outputs.take_at(index);
         let len = output.payload.len();
         if output.kind == FrameKind::Data {
             prefix = self.deferred_data_prefix(prefix);
@@ -2358,13 +2415,16 @@ impl M2Actor {
                     self.pending_output_bytes -=
                         len - prefix + output.remaining.iter().map(Vec::len).sum::<usize>();
                 } else if output.advance(prefix) {
-                    self.pending_outputs.0.insert(index, output);
+                    self.pending_outputs.restore_at(index, output);
+                }
+                if index == 0 {
+                    self.pending_outputs.refresh_front();
                 }
                 Ok(Some(id))
             }
             Err(ClientError::QueueLimit) => {
                 self.pending_output_bytes += prefix;
-                self.pending_outputs.0.insert(index, output);
+                self.pending_outputs.restore_at(index, output);
                 Ok(None)
             }
             Err(error) => Err(error),

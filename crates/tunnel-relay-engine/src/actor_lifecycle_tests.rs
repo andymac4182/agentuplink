@@ -1321,12 +1321,12 @@ async fn cleanup_wakes_rearm_across_commands_and_idle_waits() {
         for _ in 0..16 {
             handle.snapshot().await.expect("running relay");
         }
-        let stale = super::SessionKey {
+        let stale = Arc::new(super::SessionIdentity {
             tenant_id: Uuid::from_u128(1),
             device_id: Uuid::from_u128(2),
             session_id: "stale".to_owned(),
             epoch,
-        };
+        });
         let place = handle.terminal_cleanup.place().expect("free slot");
         drop(handle.control_cleanup_guard(stale, Some(place)));
         assert_eq!(handle.terminal_cleanup.tx.capacity(), free - 1);
@@ -1353,12 +1353,12 @@ async fn a_command_goes_before_the_second_batch_of_ended_sockets() {
         Arc::new(HeldCatalog::new()),
         Duration::from_secs(30),
     );
-    let stale = super::SessionKey {
+    let stale = super::SessionKey::new(super::SessionIdentity {
         tenant_id: Uuid::from_u128(1),
         device_id: Uuid::from_u128(2),
         session_id: "stale".to_owned(),
         epoch: 1,
-    };
+    });
     handle.snapshot().await.expect("the relay runs");
     let guards: Vec<_> = std::iter::from_fn(|| handle.terminal_cleanup.place())
         .map(|place| handle.control_cleanup_guard(stale.clone(), Some(place)))
@@ -1419,12 +1419,12 @@ async fn a_command_does_not_wait_for_an_endless_row_of_ended_sockets() {
         .map(|_| {
             let (handle, stop, ended) = (handle.clone(), stop.clone(), ended.clone());
             tokio::spawn(async move {
-                let stale = super::SessionKey {
+                let stale = super::SessionKey::new(super::SessionIdentity {
                     tenant_id: Uuid::from_u128(1),
                     device_id: Uuid::from_u128(2),
                     session_id: "stale".to_owned(),
                     epoch: 1,
-                };
+                });
                 while !stop.is_cancelled() {
                     for _ in 0..super::TERMINAL_CLEANUP_BATCH {
                         let Some(place) = handle.terminal_cleanup.place() else {

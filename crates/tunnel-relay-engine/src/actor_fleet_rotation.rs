@@ -277,12 +277,12 @@ mod tests {
     use uuid::Uuid;
 
     fn key(index: usize) -> SessionKey {
-        SessionKey {
+        SessionKey::new(crate::actor::SessionIdentity {
             tenant_id: Uuid::from_u128(1),
             device_id: Uuid::from_u128(index as u128 + 1),
             session_id: format!("fleet-{index}"),
             epoch: 1,
-        }
+        })
     }
 
     fn scope(index: usize) -> DeviceScope {

@@ -19,7 +19,8 @@ use uuid::Uuid;
 
 use super::{
     ControlOutbound, DataCarrier, DataOutbound, DispatchRequest, EchoOutcome, RelayActor,
-    SessionKey, runtime::CarrierContext, stream_identity_tests::admitted_control_actor, wire,
+    SessionIdentity, SessionKey, runtime::CarrierContext,
+    stream_identity_tests::admitted_control_actor, wire,
 };
 
 const SESSION_ID: &str = "challenge-mismatch";
@@ -102,12 +103,12 @@ fn fixture() -> Fixture {
             valid_until: now + Duration::minutes(5),
             read_started_at: now,
         },
-        key: SessionKey {
+        key: SessionKey::new(SessionIdentity {
             tenant_id,
             device_id,
             session_id: SESSION_ID.to_owned(),
             epoch: 1,
-        },
+        }),
     }
 }
 

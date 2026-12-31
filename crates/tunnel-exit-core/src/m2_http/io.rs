@@ -114,7 +114,7 @@ impl M2Actor {
         let writable = self.streams.get(&stream_id).is_some_and(|stream| {
             stream
                 .http
-                .as_ref()
+                .as_deref()
                 .is_some_and(DeviceHttpState::accepts_write)
                 && !stream.output.fin()
                 && !stream.output.reset()
@@ -279,7 +279,7 @@ impl M2Actor {
         let parked = self
             .streams
             .get(&stream_id)
-            .and_then(|stream| stream.http.as_ref())
+            .and_then(|stream| stream.http.as_deref())
             .and_then(DeviceHttpState::parked_len);
         if let Some(len) = parked {
             if !self.http_write_fits(stream_id, len, true) {
@@ -288,7 +288,7 @@ impl M2Actor {
             let Some((data, reply)) = self
                 .streams
                 .get_mut(&stream_id)
-                .and_then(|stream| stream.http.as_mut())
+                .and_then(|stream| stream.http.as_deref_mut())
                 .and_then(DeviceHttpState::take_parked)
             else {
                 return Ok(());
@@ -326,7 +326,7 @@ impl M2Actor {
         let Some(reply) = self
             .streams
             .get_mut(&stream_id)
-            .and_then(|stream| stream.http.as_mut())
+            .and_then(|stream| stream.http.as_deref_mut())
             .and_then(DeviceHttpState::take_deferred_finish)
         else {
             return Ok(());
@@ -404,7 +404,7 @@ impl M2Actor {
             .filter(|(_, stream)| {
                 stream
                     .http
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(DeviceHttpState::awaits_retry)
             })
             .map(|(stream_id, _)| *stream_id)
@@ -775,7 +775,7 @@ impl M2Actor {
             if let Some(reply) = self
                 .streams
                 .get_mut(&stream_id)
-                .and_then(|stream| stream.http.as_mut())
+                .and_then(|stream| stream.http.as_deref_mut())
                 .and_then(DeviceHttpState::take_due_reader)
             {
                 self.http_read(stream_id, reply).await?;

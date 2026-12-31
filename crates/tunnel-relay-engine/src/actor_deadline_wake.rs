@@ -41,34 +41,8 @@ pub(super) struct DeadlineWakes {
     by_session: IssuedMap<SessionKey, (Instant, u64)>,
     /// The same wakes by instant.  Holds exactly one element for each entry
     /// of `by_session`.
-    order: BTreeSet<(Instant, u64, SessionKeyOrd)>,
+    order: BTreeSet<(Instant, u64, SessionKey)>,
     sequence: u64,
-}
-
-/// A [`SessionKey`] in a total order, for the ordered index only.
-#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
-struct SessionKeyOrd(uuid::Uuid, uuid::Uuid, String, u64);
-
-impl From<&SessionKey> for SessionKeyOrd {
-    fn from(key: &SessionKey) -> Self {
-        Self(
-            key.tenant_id,
-            key.device_id,
-            key.session_id.clone(),
-            key.epoch,
-        )
-    }
-}
-
-impl From<SessionKeyOrd> for SessionKey {
-    fn from(key: SessionKeyOrd) -> Self {
-        Self {
-            tenant_id: key.0,
-            device_id: key.1,
-            session_id: key.2,
-            epoch: key.3,
-        }
-    }
 }
 
 impl DeadlineWakes {
@@ -98,13 +72,13 @@ impl DeadlineWakes {
         self.remove(key);
         self.sequence = self.sequence.wrapping_add(1);
         self.by_session.insert(key.clone(), (at, self.sequence));
-        self.order.insert((at, self.sequence, key.into()));
+        self.order.insert((at, self.sequence, key.clone()));
     }
 
     /// Forget the wake of `key`: its session closed.
     pub(super) fn remove(&mut self, key: &SessionKey) {
-        if let Some((at, sequence)) = self.by_session.remove(key) {
-            self.order.remove(&(at, sequence, key.into()));
+        if let Some((owned, (at, sequence))) = self.by_session.remove_entry(key) {
+            self.order.remove(&(at, sequence, owned));
         }
     }
 
@@ -119,7 +93,6 @@ impl DeadlineWakes {
             let Some((_, _, key)) = self.order.pop_first() else {
                 break;
             };
-            let key = SessionKey::from(key);
             self.by_session.remove(&key);
             due.push(key);
         }

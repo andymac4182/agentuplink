@@ -15,8 +15,8 @@ impl M2Actor {
     ) -> StreamCursorReport {
         // The order is relay to connector, then connector to relay. Only the
         // current attempt may lend its fences to the status projection.
-        let peer = self.peer_fence.as_ref().filter(|_| peer_frozen);
-        let local = self.local_fence.as_ref().filter(|_| local_frozen);
+        let peer = self.peer_fence.as_deref().filter(|_| peer_frozen);
+        let local = self.local_fence.as_deref().filter(|_| local_frozen);
         let entry = |index: usize, stream_id, stream: Option<&M2Stream>| {
             let progress = |direction, fence: Option<&FenceSnapshot>, drained: bool| {
                 let state = stream.map(|stream| stream.sequence.direction(direction));

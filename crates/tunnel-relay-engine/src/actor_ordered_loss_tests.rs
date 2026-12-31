@@ -1,8 +1,8 @@
 //! The socket reader can enqueue its last frame before its disconnect,
 //! then stop the writer before the actor processes either command.
 use super::stream_identity_tests::{
-    m4_37_opened_echo_stream, m4_37_session_close_code, m6c160_drain_kinds, session_attempt,
-    test_rotation_runtime,
+    m4_37_echo_grant, m4_37_opened_echo_stream, m4_37_session_close_code, m6c160_drain_kinds,
+    session_attempt, test_rotation_runtime,
 };
 use super::*;
 
@@ -66,7 +66,12 @@ impl Fixture {
         let key = self.data.carrier.session.clone();
         let first = self.stream_mut();
         let consumer = first.consumer.clone();
-        let grant = first.grant.clone();
+        let grant = m4_37_echo_grant(
+            &consumer,
+            key.device_id,
+            first.service_id,
+            chrono::Utc::now(),
+        );
         let expires = first.consumer_expires_at;
         let (send, mut reply) = oneshot::channel();
         self.actor.open_echo_stream(
@@ -173,7 +178,7 @@ impl Fixture {
             recovery.snapshot_reply_ids[index] = Some(format!("snapshot-{index}"));
             let entry = ResumeDirectionState::from_sequence_snapshot(id, peer.direction(direction))
                 .expect("peer snapshot");
-            recovery.remote_snapshots[index].insert(id, entry);
+            recovery.remote_snapshots[index].push(entry);
         }
         (attempt.new_generation, rx)
     }
@@ -194,12 +199,6 @@ impl Fixture {
         let peer = StreamState::new(self.stream.stream_id, wire::M2_INITIAL_WINDOW_BYTES as u64)
             .expect("peer stream")
             .snapshot();
-        let plan = self
-            .stream_mut()
-            .sequence
-            .reconcile_ranges(&peer)
-            .expect("history");
-        let verdict = ValidatedRecovery::from_sequence_ranges(&plan).expect("verdict");
         let (generation, rx) = self.attach_candidate(8, &peer);
         if let Some((stream_id, sequence)) = overtaking {
             let context = &self.actor.sessions[&key.scope()]
@@ -239,7 +238,7 @@ impl Fixture {
         ] {
             recovery.progress.on_event(event).expect("READY pair");
         }
-        self.actor.activate_recovery(&key, vec![verdict]).await;
+        self.actor.activate_recovery(&key).await;
         assert_eq!(self.actor.sessions[&key.scope()].generation, generation);
         rx
     }
@@ -625,17 +624,6 @@ async fn check_replay_pressure(capacity: usize, reserve: usize) {
 /// after the real candidate ACK has allowed the actor to send READY.
 async fn activate_after_replay(f: &mut Fixture, peers: &[StreamSnapshot], generation: u64) {
     let key = f.data.carrier.session.clone();
-    let session = &f.actor.sessions[&key.scope()];
-    let verdicts = peers
-        .iter()
-        .map(|peer| {
-            let plan = session.streams[&peer.stream_id]
-                .sequence
-                .reconcile_ranges(peer)
-                .expect("same history");
-            ValidatedRecovery::from_sequence_ranges(&plan).expect("verdict")
-        })
-        .collect();
     let recovery = f
         .actor
         .session_mut(&key)
@@ -653,14 +641,14 @@ async fn activate_after_replay(f: &mut Fixture, peers: &[StreamSnapshot], genera
             let id = peer.stream_id;
             let entry = ResumeDirectionState::from_sequence_snapshot(id, peer.direction(direction))
                 .unwrap();
-            recovery.ready_remote_snapshots[index].insert(id, entry);
+            recovery.ready_remote_snapshots[index].push(entry);
         }
         recovery
             .progress
             .on_event(RecoveryEvent::RemoteReady(index))
             .unwrap();
     }
-    f.actor.activate_recovery(&key, verdicts).await;
+    f.actor.activate_recovery(&key).await;
     assert_eq!(f.actor.sessions[&key.scope()].generation, generation);
 }
 
@@ -710,8 +698,7 @@ async fn borrowed_replay_leaves_the_siblings_advertised_receive_space_available(
     let recovery = rotation.recovery.as_mut().unwrap();
     let snapshot = returning.snapshot();
     for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-        recovery.remote_snapshots[direction.index()].insert(
-            other,
+        recovery.remote_snapshots[direction.index()].push(
             ResumeDirectionState::from_sequence_snapshot(other, snapshot.direction(direction))
                 .unwrap(),
         );

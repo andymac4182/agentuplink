@@ -576,7 +576,7 @@ mod actor_tests {
     use super::Captured;
     use crate::actor::{
         ConsumerStreamRegistration, ControlRegistration, DataCarrier, DataOutbound, RelayActor,
-        RuntimeProfile, SessionKey, runtime::CarrierContext,
+        RuntimeProfile, SessionIdentity, SessionKey, runtime::CarrierContext,
         stream_identity_tests::admitted_control_actor,
     };
 
@@ -646,12 +646,12 @@ mod actor_tests {
                 owner_epoch: 1,
                 last_seen_at: Some(now),
             };
-            let key = SessionKey {
+            let key = SessionKey::new(SessionIdentity {
                 tenant_id,
                 device_id,
                 session_id: format!("m7c160-session-{tenant}-{device}"),
                 epoch: 1,
-            };
+            });
             let (mut single, control) = admitted_control_actor(identity, key.clone());
             let (data_tx, data_rx) = mpsc::channel(single.options.limits.max_queue_messages);
             let mut session = single

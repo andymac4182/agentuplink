@@ -147,11 +147,11 @@ async fn m6_c427_live_reader_and_reset_signal_agree_after_reclamation() {
         let stream = &fixture.session().streams[&STREAM_ID];
         let registration = actor::HttpStreamRegistration {
             base: actor::ConsumerStreamRegistration {
+                echo_window: None,
                 key: key.clone(),
                 stream_id: STREAM_ID,
                 operation_id: OPERATION_ID.to_owned(),
                 closed: stream.closed.clone(),
-                admission_lease: stream.admission_lease.clone(),
                 open_refusal: stream.open_refusal.clone(),
                 place: None,
             },

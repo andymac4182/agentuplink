@@ -5,7 +5,7 @@ use tunnel_catalog::DeviceIdentity;
 use uuid::Uuid;
 
 use super::stream_identity_tests::admitted_control_actor;
-use super::{DeviceScope, RelayActor, SessionKey};
+use super::{DeviceScope, RelayActor, SessionIdentity, SessionKey};
 
 fn identity(
     tenant_id: Uuid,
@@ -33,12 +33,12 @@ fn identity(
 }
 
 fn key(tenant_id: Uuid, device_id: Uuid, session_id: &str) -> SessionKey {
-    SessionKey {
+    SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: session_id.to_owned(),
         epoch: 1,
-    }
+    })
 }
 
 fn take_session(identity: DeviceIdentity, key: &SessionKey) -> Box<super::DeviceSession> {

@@ -1,5 +1,37 @@
 use super::super::*;
 
+/// Only a fresh command crosses the mailbox. The two retries come from
+/// the current stream's FIFO inside one synchronous actor turn.
+enum WriteSource<'a> {
+    Command(StreamWriteTarget),
+    /// A single head has priority over the tail still in the FIFO.
+    Parked(&'a SessionKey, u64),
+    /// Part of a detached batch. Follow any earlier records that reparked.
+    Confirmed(&'a SessionKey, u64),
+}
+
+/// Charge a parked record before changing the FIFO. Public ingress
+/// normally parks at most one item, which the queue holds inline.
+fn reserve_pending_record(
+    stream: &mut M2Stream,
+    budget: &QueueBudget,
+    bytes: usize,
+    max_pending_operations: usize,
+    max_queue_bytes: usize,
+) -> bool {
+    let Some(total) = stream.pending_record_bytes.checked_add(bytes) else {
+        return false;
+    };
+    if stream.pending_records.len() >= max_pending_operations
+        || total > max_queue_bytes
+        || !reserve_m2_bytes(budget, stream, bytes)
+    {
+        return false;
+    }
+    stream.pending_record_bytes = total;
+    true
+}
+
 impl RelayActor {
     /// Build, sequence and queue one relay->connector terminal frame on the
     /// session's current data carrier.  Returns false only on a genuine
@@ -209,6 +241,7 @@ impl RelayActor {
     /// Queue one length-prefixed application record without waiting for a
     /// socket writer.  The shared queue budget charges every encoded frame;
     /// a dropped/retired candidate therefore cannot create a second budget.
+    #[cfg(test)]
     pub(in crate::actor) fn write_echo_stream(
         &mut self,
         key: SessionKey,
@@ -217,18 +250,47 @@ impl RelayActor {
         body: Vec<u8>,
         response: impl Into<StreamWriteReply>,
     ) {
-        self.write_echo_stream_inner(key, stream_id, operation_id, body, response.into(), false);
+        self.write_echo_stream_inner(
+            StreamWriteTarget::Owned(key, stream_id, operation_id),
+            body.into(),
+            response.into(),
+        );
     }
 
     pub(in crate::actor) fn write_echo_stream_inner(
         &mut self,
-        key: SessionKey,
-        stream_id: u64,
-        operation_id: String,
-        body: Vec<u8>,
+        target: StreamWriteTarget,
+        body: StreamWriteBody,
         response: StreamWriteReply,
-        from_pending_credit: bool,
     ) {
+        self.write_stream_record(WriteSource::Command(target), body, response);
+    }
+
+    pub(in crate::actor) fn write_confirmed_records(
+        &mut self,
+        key: &SessionKey,
+        stream_id: u64,
+        records: impl Iterator<Item = PendingConsumerRecord>,
+    ) {
+        for (body, response) in records {
+            self.write_stream_record(WriteSource::Confirmed(key, stream_id), body, response);
+        }
+    }
+
+    fn write_stream_record(
+        &mut self,
+        source: WriteSource<'_>,
+        body: StreamWriteBody,
+        response: StreamWriteReply,
+    ) {
+        let (key, stream_id, operation_id) = match &source {
+            WriteSource::Command(target) => {
+                let (key, id, operation) = target.parts();
+                (key, id, Some(operation))
+            }
+            WriteSource::Parked(key, id) | WriteSource::Confirmed(key, id) => (*key, *id, None),
+        };
+        let from_pending_credit = matches!(source, WriteSource::Parked(..));
         if body.len() > wire::MAX_BODY_BYTES {
             let _ = response.send(Err(EchoOutcome::Failure {
                 code: "BODY_LIMIT",
@@ -240,7 +302,7 @@ impl RelayActor {
         let [standard_records, large_records] =
             [false, true].map(|large| self.options.limits.records_per_stream(large));
         let configured_queue_bytes = self.options.limits.max_queue_bytes;
-        let Some(session) = self.session_mut(&key) else {
+        let Some(session) = self.session_mut(key) else {
             let _ = response.send(Err(EchoOutcome::Failure {
                 code: "DEVICE_OFFLINE",
                 execution: "not_dispatched",
@@ -291,7 +353,7 @@ impl RelayActor {
         // A released stream (its `closed` fired: a refused OPEN, M6-C210, or
         // a consumer close of a pending OPEN) takes no new record, as its
         // read side delivers nothing more.
-        if stream.operation_id != operation_id
+        if operation_id.is_some_and(|id| stream.operation_id != id)
             || stream.terminal
             || locally_ended
             || stream.closed.is_cancelled()
@@ -332,104 +394,60 @@ impl RelayActor {
             && http_stream::waits(&queue_budget, body.len())
             && let StreamWriteReply::Http(reply) | StreamWriteReply::HttpLast(reply) = response
         {
+            // The pump crosses a task boundary and needs the full identity.
+            let (key, operation_id) = match source {
+                WriteSource::Command(target) => {
+                    let (key, _, operation_id) = target.into_parts();
+                    (key, operation_id)
+                }
+                WriteSource::Confirmed(key, _) => (key.clone(), stream.operation_id.clone()),
+                WriteSource::Parked(..) => unreachable!("parked heads stay inside the actor"),
+            };
             let _ = reply.send(HttpWrite::wait(
                 key,
                 operation_id,
-                body,
+                body.into_vec(),
                 queue_budget,
                 stream.closed.clone(),
             ));
             return;
         }
-        if writer_frozen {
-            // docs/protocol.md "Freeze each writer": from QUIESCE until the
-            // candidate is activated by COMMITTED (or the old carrier resumes
-            // after a coordinated ABORTED), and throughout recovery, the
-            // relay->connector writer emits no sequenced frame.  Hold the
-            // record in the existing bounded FIFO, charged to the session queue
-            // budget, and flush it on the writable carrier afterwards with the
-            // continuing sequence.  The record is never emitted on the frozen
-            // carrier and never silently dropped; the bound produces the same
-            // typed capacity refusal used elsewhere.
-            if stream.pending_records.len() >= max_pending_operations
-                || stream.pending_record_bytes.saturating_add(body.len()) > max_queue_bytes
-                || !reserve_m2_bytes(&queue_budget, stream, body.len())
-            {
+        // A frozen or recovering carrier, a pending authorization or a
+        // record already parked for credit owns the next slot. Keep the
+        // whole write behind it until the same stream can emit in order.
+        // A retry has already taken its place off the front of this FIFO.
+        let Some(data_tx) = data_tx.filter(|_| {
+            !writer_frozen
+                && stream
+                    .authorized_until
+                    .is_some_and(|deadline| deadline > Instant::now())
+                && stream.early_http_room(body.len())
+                && (from_pending_credit || stream.pending_records.is_empty())
+        }) else {
+            if reserve_pending_record(
+                stream,
+                &queue_budget,
+                body.parked_bytes(),
+                max_pending_operations,
+                max_queue_bytes,
+            ) {
+                // The grant can expire between selecting a parked head and
+                // checking it here. A renewal must see the same FIFO.
+                if from_pending_credit {
+                    stream.pending_records.push_front((body, response));
+                } else {
+                    stream.pending_records.push_back((body, response));
+                }
+            } else {
                 let _ = response.send(Err(EchoOutcome::Failure {
                     code: "RESOURCE_EXHAUSTED",
                     execution: "not_dispatched",
                 }));
-            } else {
-                stream.pending_record_bytes =
-                    stream.pending_record_bytes.saturating_add(body.len());
-                stream.pending_records.push_back((body, response));
-            }
-            return;
-        }
-        if stream
-            .authorized_until
-            .is_none_or(|deadline| deadline <= Instant::now())
-            || !stream.early_http_room(body.len())
-        {
-            if stream.pending_records.len() >= max_pending_operations
-                || stream.pending_record_bytes.saturating_add(body.len()) > max_queue_bytes
-                || !reserve_m2_bytes(&queue_budget, stream, body.len())
-            {
-                let _ = response.send(Err(EchoOutcome::Failure {
-                    code: "RESOURCE_EXHAUSTED",
-                    execution: "not_dispatched",
-                }));
-            } else {
-                stream.pending_record_bytes =
-                    stream.pending_record_bytes.saturating_add(body.len());
-                stream.pending_records.push_back((body, response));
-            }
-            return;
-        }
-        let Some(data_tx) = data_tx else {
-            if stream.pending_records.len() >= max_pending_operations
-                || stream.pending_record_bytes.saturating_add(body.len()) > max_queue_bytes
-                || !reserve_m2_bytes(&queue_budget, stream, body.len())
-            {
-                let _ = response.send(Err(EchoOutcome::Failure {
-                    code: "RESOURCE_EXHAUSTED",
-                    execution: "not_dispatched",
-                }));
-            } else {
-                stream.pending_record_bytes =
-                    stream.pending_record_bytes.saturating_add(body.len());
-                stream.pending_records.push_back((body, response));
             }
             return;
         };
-        // A record already held for credit or a recovering carrier owns the
-        // next logical response slot.  Queue subsequent writes behind it so
-        // the public consumer cannot overtake the blocked prefix.
-        if !from_pending_credit && !stream.pending_records.is_empty() {
-            if stream.pending_records.len() >= max_pending_operations
-                || stream.pending_record_bytes.saturating_add(body.len()) > max_queue_bytes
-                || !reserve_m2_bytes(&queue_budget, stream, body.len())
-            {
-                let _ = response.send(Err(EchoOutcome::Failure {
-                    code: "RESOURCE_EXHAUSTED",
-                    execution: "not_dispatched",
-                }));
-            } else {
-                stream.pending_record_bytes =
-                    stream.pending_record_bytes.saturating_add(body.len());
-                stream.pending_records.push_back((body, response));
-            }
-            return;
-        }
         let prefix_len = if raw { 0 } else { 4 };
         let Some(record_len) = body.len().checked_add(prefix_len) else {
-            let _ = response.send(Err(EchoOutcome::Failure {
-                code: "BODY_LIMIT",
-                execution: "not_dispatched",
-            }));
-            return;
-        };
-        let Ok(record_len_u32) = u32::try_from(body.len()) else {
             let _ = response.send(Err(EchoOutcome::Failure {
                 code: "BODY_LIMIT",
                 execution: "not_dispatched",
@@ -450,22 +468,21 @@ impl RelayActor {
             .is_some_and(|attempted| attempted <= send_direction.send_credit())
             && (!raw || Self::http_chunk_fits_replay(send_direction, record_len));
         if !record_fits_credit {
-            // Attribution only: the record is parked exactly as before, and
-            // this marker records *why* it is parked so a terminal reached
-            // while it is still parked can name delayed credit instead of a
-            // generic close.  It changes no admission or queue decision.
-            stream.credit_held = true;
-            if stream.pending_records.len() >= max_pending_operations
-                || stream.pending_record_bytes.saturating_add(body.len()) > max_queue_bytes
-                || !reserve_m2_bytes(&queue_budget, stream, body.len())
-            {
+            if !reserve_pending_record(
+                stream,
+                &queue_budget,
+                body.parked_bytes(),
+                max_pending_operations,
+                max_queue_bytes,
+            ) {
                 let _ = response.send(Err(EchoOutcome::Failure {
                     code: "RESOURCE_EXHAUSTED",
                     execution: "not_dispatched",
                 }));
             } else {
-                stream.pending_record_bytes =
-                    stream.pending_record_bytes.saturating_add(body.len());
+                // Attribute a later terminal to credit only if this write
+                // was actually parked. A refusal never enters the FIFO.
+                stream.credit_held = true;
                 let parked = stream.pending_record_bytes;
                 if let Some(http) = stream.http.as_mut() {
                     http.note_parked(parked);
@@ -476,6 +493,7 @@ impl RelayActor {
         }
 
         if raw {
+            let body = body.into_vec();
             let starts_early = stream.reserved_http()
                 && stream.admission.open_pending()
                 && stream.send_bytes == 0
@@ -509,21 +527,27 @@ impl RelayActor {
                             .data_limit()
                             .saturating_sub(queue_budget.used())
                             >= tunnel_protocol::HEADER_LEN;
+                    let finish_operation = room_for_fin.then(|| stream.operation_id.clone());
                     if starts_early {
                         let count = &mut self.http_maintenance.openings[2];
                         *count = count.saturating_add(1);
                     }
-                    self.http_maintenance.clear_writer_held(&key, stream_id);
+                    self.http_maintenance.clear_writer_held(key, stream_id);
                     self.record_application_dispatch();
-                    self.note_freeze_data(&key, DataWay::Request, generation, stream_id);
+                    self.note_freeze_data(key, DataWay::Request, generation, stream_id);
                     match response {
-                        StreamWriteReply::HttpLast(reply)
-                            if room_for_fin
-                                && !self.http_maintenance.is_writer_held_session(&key)
-                                && !reply.is_closed() =>
-                        {
-                            let queued = self.finish_http_stream(&key, stream_id, &operation_id);
-                            let _ = reply.send(Ok(HttpWrite::Finished(queued)));
+                        StreamWriteReply::HttpLast(reply) => {
+                            let outcome = if let Some(operation) = finish_operation
+                                && !self.http_maintenance.is_writer_held_session(key)
+                                && !reply.is_closed()
+                            {
+                                HttpWrite::Finished(
+                                    self.finish_http_stream(key, stream_id, &operation),
+                                )
+                            } else {
+                                HttpWrite::Accepted
+                            };
+                            let _ = reply.send(Ok(outcome));
                         }
                         reply => {
                             let _ = reply.send(Ok(Vec::new()));
@@ -566,12 +590,13 @@ impl RelayActor {
             // credit-held record, and is retried in order after every
             // command and on the tick until the writer takes it.  Nothing is
             // sequenced, so there is no gap and nothing to replay.
-            if stream.pending_records.len() < max_pending_operations
-                && stream.pending_record_bytes.saturating_add(body.len()) <= max_queue_bytes
-                && reserve_m2_bytes(&queue_budget, stream, body.len())
-            {
-                stream.pending_record_bytes =
-                    stream.pending_record_bytes.saturating_add(body.len());
+            if reserve_pending_record(
+                stream,
+                &queue_budget,
+                body.len(),
+                max_pending_operations,
+                max_queue_bytes,
+            ) {
                 let parked = stream.pending_record_bytes;
                 let first_park = stream.http.as_mut().is_some_and(|http| {
                     http.note_parked(parked);
@@ -585,8 +610,10 @@ impl RelayActor {
                 // Either this record came off the head of the FIFO for a
                 // retry, or the FIFO was empty (a later write queues behind
                 // a non-empty one above): the head is its place either way.
-                stream.pending_records.push_front((body, response));
-                self.http_maintenance.note_writer_held(&key, stream_id);
+                stream
+                    .pending_records
+                    .push_front((StreamWriteBody::Vector(body), response));
+                self.http_maintenance.note_writer_held(key, stream_id);
                 if first_park {
                     self.http_maintenance.writer_parks_total =
                         self.http_maintenance.writer_parks_total.saturating_add(1);
@@ -612,16 +639,17 @@ impl RelayActor {
         // records were due at once, as after a handover on a busy machine.
         // Nothing is sequenced for a parked record.
         if echo_waits_for_writer(data_tx, record_len) {
-            if stream.pending_records.len() < max_pending_operations
-                && stream.pending_record_bytes.saturating_add(body.len()) <= max_queue_bytes
-                && reserve_m2_bytes(&queue_budget, stream, body.len())
-            {
-                stream.pending_record_bytes =
-                    stream.pending_record_bytes.saturating_add(body.len());
+            if reserve_pending_record(
+                stream,
+                &queue_budget,
+                body.parked_bytes(),
+                max_pending_operations,
+                max_queue_bytes,
+            ) {
                 stream
                     .pending_records
                     .push_front((body, StreamWriteReply::Echo(response)));
-                self.http_maintenance.note_writer_held(&key, stream_id);
+                self.http_maintenance.note_writer_held(key, stream_id);
             } else {
                 let _ = response.send(Err(EchoOutcome::Failure {
                     code: "RESOURCE_EXHAUSTED",
@@ -630,119 +658,23 @@ impl RelayActor {
             }
             return;
         }
-        let mut record = Vec::with_capacity(record_len);
-        record.extend_from_slice(&record_len_u32.to_be_bytes());
-        record.extend_from_slice(&body);
-        // Sequence reservation and enqueue are one transaction for the whole
-        // record (docs/m7-edge-cases.md EC-030): the sequence numbers are
-        // taken on a candidate copy of the stream state, the stream and
-        // session budgets are reserved for every chunk, and the writer slots
-        // are reserved for every chunk before any frame is handed to the
-        // carrier.  A refusal at any step releases everything and leaves
-        // `last_emitted` and `sent_bytes` exactly where they were, so a frame
-        // the carrier never accepted can neither consume a sequence number
-        // (which would leave a permanent gap the connector waits on forever)
-        // nor leave a partial record on the wire.
-        let mut candidate_sequence = stream.sequence.clone();
-        let mut encoded_chunks =
-            Vec::with_capacity(record.len().div_ceil(tunnel_protocol::MAX_PAYLOAD_LEN));
-        let mut reserved_stream_bytes = 0usize;
-        let mut failure: Option<EchoOutcome> = None;
-        for chunk in record.chunks(tunnel_protocol::MAX_PAYLOAD_LEN) {
-            let Some(sequence) = candidate_sequence
-                .direction(Direction::RelayToConnector)
-                .last_emitted()
-                .checked_add(1)
-            else {
-                failure = Some(EchoOutcome::Failure {
-                    code: "STREAM_LIMIT",
-                    execution: "not_dispatched",
-                });
-                break;
-            };
-            let ack = candidate_sequence
-                .direction(Direction::ConnectorToRelay)
-                .recv_contiguous();
-            let frame = Frame::data(
-                key.epoch,
-                generation,
-                stream_id,
-                sequence,
-                ack,
-                chunk.to_vec(),
-            );
-            if !reserve_m2_bytes(&queue_budget, stream, chunk.len()) {
-                failure = Some(EchoOutcome::Failure {
-                    code: "RESOURCE_EXHAUSTED",
-                    execution: "not_dispatched",
-                });
-                break;
-            }
-            reserved_stream_bytes = reserved_stream_bytes.saturating_add(chunk.len());
-            if candidate_sequence
-                .send_frame(Direction::RelayToConnector, &frame)
-                .is_err()
-            {
-                failure = Some(EchoOutcome::Failure {
-                    code: "RESOURCE_EXHAUSTED",
-                    execution: "not_dispatched",
-                });
-                break;
-            }
-            match frame.encode() {
-                Ok(encoded) => encoded_chunks.push(encoded),
-                Err(_) => {
-                    failure = Some(EchoOutcome::Failure {
-                        code: "FRAME_LIMIT",
-                        execution: "not_dispatched",
-                    });
-                    break;
-                }
-            }
-        }
-        if failure.is_none() {
-            let total_queued_bytes = encoded_chunks.iter().map(Vec::len).sum::<usize>();
-            if !queue_budget.reserve_data(total_queued_bytes) {
-                queue_budget.pressure().record_data_refusal();
-                failure = Some(EchoOutcome::Failure {
-                    code: "RESOURCE_EXHAUSTED",
-                    execution: "not_dispatched",
-                });
-            } else {
-                match data_tx.try_reserve_many(encoded_chunks.len()) {
-                    Ok(permits) => {
-                        let pressure = queue_budget.pressure();
-                        for (permit, encoded) in permits.zip(encoded_chunks.drain(..)) {
-                            let bytes = encoded.len();
-                            permit.send(DataOutbound::Binary(QueuedBytes::new(
-                                encoded,
-                                queue_budget.clone(),
-                            )));
-                            pressure.record_data_enqueue(bytes);
-                        }
-                        pressure.latch_data_depth(data_occupancy(data_tx).in_use);
-                    }
-                    Err(_) => {
-                        queue_budget.release(total_queued_bytes);
-                        queue_budget.pressure().record_data_refusal();
-                        failure = Some(EchoOutcome::Failure {
-                            code: "REVERSE_CHANNEL_UNAVAILABLE",
-                            execution: "not_dispatched",
-                        });
-                    }
-                }
-            }
-        }
-        if let Some(outcome) = failure {
-            release_m2_bytes(&queue_budget, stream, reserved_stream_bytes);
+        let body_len = body.len();
+        if let Err(outcome) = echo::publish(
+            stream,
+            &queue_budget,
+            data_tx,
+            key.epoch,
+            generation,
+            stream_id,
+            body,
+        ) {
             let _ = response.send(Err(outcome));
             return;
         }
-        stream.sequence = candidate_sequence;
-        stream.send_bytes = stream.send_bytes.saturating_add(body.len());
+        stream.send_bytes = stream.send_bytes.saturating_add(body_len);
         stream.response_records.push_back(response);
         self.record_application_dispatch();
-        self.note_freeze_data(&key, DataWay::Request, generation, stream_id);
+        self.note_freeze_data(key, DataWay::Request, generation, stream_id);
     }
 
     /// Whether one raw HTTP chunk fits the stream's retained replay capacity.
@@ -773,7 +705,7 @@ impl RelayActor {
         stream_id: u64,
     ) {
         loop {
-            let Some((body_len, record_fits_credit, operation_id, needs_writer)) = self
+            let Some((record_fits_credit, needs_writer)) = self
                 .session_for(key)
                 .and_then(|session| {
                     // While the writer is frozen at its rotation fence, held
@@ -828,13 +760,11 @@ impl RelayActor {
                     };
                     let record_len = u64::try_from(record_len).ok()?;
                     Some((
-                        body.len(),
                         fits_replay
                             && direction
                                 .sent_bytes()
                                 .checked_add(record_len)
                                 .is_some_and(|attempted| attempted <= direction.send_credit()),
-                        stream.operation_id.clone(),
                         needs_writer,
                     ))
                 })
@@ -851,35 +781,37 @@ impl RelayActor {
                 return;
             }
 
-            let Some((body, response)) = self.session_mut(key).and_then(|session| {
-                let queue_budget = session.queue_budget.clone();
-                let stream = session.streams.get_mut(&stream_id)?;
-                let pending = stream.pending_records.pop_front()?;
-                // The head record the credit decision parked is admitted now,
-                // so the delayed-credit marker no longer describes this
-                // stream.  `write_echo_stream_inner` re-arms it below if the
-                // next record is parked for credit again.
-                stream.credit_held = false;
-                stream.pending_record_bytes = stream.pending_record_bytes.saturating_sub(body_len);
-                release_m2_bytes(&queue_budget, stream, body_len);
-                Some(pending)
-            }) else {
-                return;
-            };
-            self.write_echo_stream_inner(
-                key.clone(),
-                stream_id,
-                operation_id,
-                body,
-                response,
-                true,
-            );
-            // The writer queue is still full and the record went back to the
-            // head (M6-C190): the next retry is after a later command.
-            if self.http_maintenance.is_writer_held(key, stream_id) {
+            if !self.retry_pending_head(key, stream_id)
+                || self.http_maintenance.is_writer_held(key, stream_id)
+            {
                 return;
             }
         }
+    }
+
+    /// Retry just the selected head. The write rechecks authorization and
+    /// takes a fresh queue charge if the head must wait for a renewal.
+    pub(in crate::actor) fn retry_pending_head(
+        &mut self,
+        key: &SessionKey,
+        stream_id: u64,
+    ) -> bool {
+        let Some(session) = self.session_mut(key) else {
+            return false;
+        };
+        let Some(stream) = session.streams.get_mut(&stream_id) else {
+            return false;
+        };
+        let Some((body, response)) = stream.pending_records.pop_front() else {
+            return false;
+        };
+        // The retry sets this again if credit still blocks the head.
+        stream.credit_held = false;
+        let bytes = body.parked_bytes();
+        stream.pending_record_bytes = stream.pending_record_bytes.saturating_sub(bytes);
+        release_m2_bytes(&session.queue_budget, stream, bytes);
+        self.write_stream_record(WriteSource::Parked(key, stream_id), body, response);
+        true
     }
 
     /// Retry every stream whose head record a full writer queue parked
@@ -948,14 +880,14 @@ impl RelayActor {
             Some((false, _) | (_, 0)) => return,
             Some(_) => {}
         }
-        let stream_ids: Vec<u64> = self
-            .http_maintenance
-            .writer_held
-            .get(key)
-            .map(|streams| streams.iter().copied().collect())
-            .unwrap_or_default();
-        for stream_id in stream_ids {
-            self.http_maintenance.clear_writer_held(key, stream_id);
+        // Only the current stream can repark during this synchronous retry.
+        // Pop in order, keeping even the last stream's set for that case.
+        // A blocked head costs one retry regardless of the waiting tail.
+        while let Some(streams) = self.http_maintenance.writer_held.get_mut(key) {
+            let Some(stream_id) = streams.pop_first() else {
+                self.http_maintenance.writer_held.remove(key);
+                break;
+            };
             self.retry_pending_echo_records(key, stream_id);
             self.flush_pending_terminal(key, stream_id);
             if self.http_maintenance.is_writer_held(key, stream_id) {
@@ -1047,7 +979,7 @@ impl RelayActor {
                 stream
                     .admission
                     .apply(AdmissionEvent::RegistrationDropped { cause });
-                stream.admission_lease.cancel();
+                stream.open_refusal.claim_admission();
                 // EC-061 ordering: every guard that decides this release has
                 // already passed, and the release is the next statement.  A
                 // closure tuple with a lower sequence is therefore provably

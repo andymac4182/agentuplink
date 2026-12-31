@@ -190,12 +190,12 @@ mod tests {
                     let mut socket = DeviceSocket::WebSocket(Box::new(socket));
                     let (link, cancel) = WarmLink::for_test();
                     let carrier = CarrierKey {
-                        session: SessionKey {
+                        session: SessionKey::new(crate::actor::SessionIdentity {
                             tenant_id: Uuid::nil(),
                             device_id: Uuid::nil(),
                             session_id: "warm".to_owned(),
                             epoch: 1,
-                        },
+                        }),
                         generation: 2,
                         connection_id: "candidate".to_owned(),
                     };

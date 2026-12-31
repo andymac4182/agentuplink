@@ -147,7 +147,7 @@ async fn retiring_connector_actor_with(
             now,
         )
         .expect("local drain proof is accepted");
-    actor.local_fence = Some(local_fence.clone());
+    actor.local_fence = Some(Arc::new(local_fence.clone()));
     actor.phase_ids.local_drained = Some("drained".to_owned());
 
     let commit = RotateCommit {
@@ -1486,7 +1486,7 @@ fn m6c195_draining_actor(
             now,
         )
         .expect("local fence is accepted");
-    actor.local_fence = Some(local_fence);
+    actor.local_fence = Some(Arc::new(local_fence));
     actor.phase_ids.local_frozen = Some("connector-frozen".to_owned());
     (
         actor,
@@ -2152,6 +2152,7 @@ pub(super) async fn c274_finish_recovery(
         .progress = RecoveryProgress::finished_for_test("c274-combined");
     let (carrier, receiver) = c274_carrier(successor);
     actor.candidate = Some(carrier);
+    rotation_and_recovery::prepare_completed_empty_handshake(actor).await;
     actor
         .maybe_finish_recovery()
         .await
@@ -2455,6 +2456,88 @@ async fn c274_a_rotation_after_a_carrier_loss_in_quiescing_completes() {
     .await;
 }
 
+#[tokio::test]
+async fn completed_rotation_replays_one_shared_reply_and_suppresses_one_way_retries() {
+    let (mut actor, active, mut control) = c274_actor_recovered_from_a_loss_in_quiescing().await;
+    let _live = c274_complete_a_fresh_rotation(
+        &mut actor,
+        active,
+        &mut control,
+        C274QuiesceOrder::CandidateInstalledFirst,
+    )
+    .await;
+    let now = actor.now_ms();
+    let completed = actor.completed_rotation.as_mut().expect("retained attempt");
+    let attempt = completed.attempt.clone();
+    let journal = &mut completed.journal;
+    let expected = journal
+        .response_bytes("c274-fresh-quiesce", now)
+        .unwrap()
+        .unwrap()
+        .clone();
+    let retired = journal.response("c274-fresh-retire", now).unwrap().unwrap();
+    let retired = decode_control(retired).unwrap();
+    assert_eq!(
+        journal.response("c274-fresh-complete", now).unwrap(),
+        Some(&[][..])
+    );
+    let charge = journal.used_bytes();
+    let rotations = actor.rotations_completed;
+    let carrier = actor.active.key.clone();
+    let request = RotateQuiesce {
+        message_id: "c274-fresh-quiesce".to_owned(),
+        reply_to: "c274-fresh-prepare".to_owned(),
+        attempt: attempt.clone(),
+        roster: tunnel_protocol::rotation_control::StreamRoster::new("c274-fresh-snapshot", vec![]),
+        remaining_ms: 5000,
+    };
+    actor
+        .handle_control(ControlMessage::RotateQuiesce(request.clone()))
+        .await
+        .unwrap();
+    let sent = control
+        .try_recv()
+        .expect("exact cached FROZEN")
+        .message
+        .clone()
+        .into_data();
+    assert_eq!(sent, expected);
+    assert_eq!(sent.as_ptr(), expected.as_ptr());
+    actor
+        .handle_control(ControlMessage::RotateComplete(RotateComplete {
+            message_id: "c274-fresh-complete".to_owned(),
+            reply_to: retired.message_id().to_owned(),
+            attempt,
+            snapshot_id: "c274-fresh-snapshot".to_owned(),
+            forced: false,
+            reason: None,
+        }))
+        .await
+        .unwrap();
+    let conflicting = RotateQuiesce {
+        remaining_ms: 4000,
+        ..request
+    };
+    assert!(
+        actor
+            .handle_control(ControlMessage::RotateQuiesce(conflicting))
+            .await
+            .is_err()
+    );
+    assert!(control.is_empty());
+    assert_eq!(
+        actor
+            .completed_rotation
+            .as_ref()
+            .unwrap()
+            .journal
+            .used_bytes(),
+        charge
+    );
+    assert_eq!(actor.rotations_completed, rotations);
+    assert_eq!(actor.active.key, carrier);
+}
+
 /// Task row M6-C274, QUIESCE read first.  Before the fix the held
 /// QUIESCE made the next rotation's own QUIESCE a "semantic duplicate"
 /// with a changed message ID.
@@ -2573,7 +2656,7 @@ async fn c274_a_deferred_retire_does_not_survive_a_carrier_loss_in_retiring() {
     old_carrier_task.await.expect("old carrier task joins");
     assert!(actor.retiring.is_none());
     assert!(
-        actor.rotation_reply_cache.is_empty(),
+        actor.rotation_journal.is_none(),
         "the superseded attempt's cached replies are released with its journal"
     );
 

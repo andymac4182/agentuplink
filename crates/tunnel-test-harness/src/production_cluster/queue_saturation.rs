@@ -39,7 +39,8 @@
 //! before reading the next WebSocket message, and caps its reassembly buffer
 //! at `MAX_BODY_BYTES + 4`, so a consumer cannot pipeline a second record.
 //! Physical data-queue residency from consumer DATA is therefore bounded by
-//! the **data byte limit** (the session budget minus the control reservation),
+//! the **data byte limit** (the session budget minus the control reservation).
+//! Before applying echo pacing, the upper bound is
 //!
 //! ```text
 //! entries(B) = min(64, floor(4_063_232 / charge(B))) * frames(B)
@@ -115,16 +116,16 @@
 //!          = 64 - ceil(absorbed_wire_bytes / wire_bytes_per_record)
 //! ```
 //!
-//! Larger records absorb fewer frames, so the record size is pushed as high as
-//! the reserved byte floor allows.  With a floor of `4 MiB / 4 = 1_048_576`
-//! bytes the admissible charge is `(4_194_304 - 1_048_576) / 64 = 49_152` bytes
-//! per record, so `B <= 24_540`.  `B = 20_000` keeps a comfortable margin:
+//! Larger records absorb fewer frames. For large records the in-flight window
+//! holds half of the data byte limit until the reply arrives. The blackhole
+//! holds every reply, so the test needs `64 * charge(B) <= 2_031_616`. This
+//! permits bodies up to 15,836 bytes. The fixture uses 15,800 bytes:
 //!
 //! ```text
-//! charge(20_000)           = 40_072 bytes, 1 frame, 20_068 wire bytes
-//! 64 streams * 40_072      = 2_564_608 bytes = 61.1% of the 4 MiB budget
-//! reserved byte headroom   = 1_629_696 bytes  (>= 32 * the 32 KiB control bound)
-//! per-stream credit        = 131_072 / 20_004 = 6 records, 1 in flight
+//! charge(15_800)           = 31_672 bytes, 1 frame, 15_868 wire bytes
+//! 64 streams * 31_672      = 2_027_008 bytes
+//! reserved byte headroom  = 2_167_296 bytes  (>= 32 * the 32 KiB control bound)
+//! per-stream credit       = 131_072 / 15_804 = 8 records, 1 in flight
 //! ```
 //!
 //! The gate asserts the exact configured quantity (all 64 in-flight records
@@ -185,7 +186,11 @@ const RECORD_PREFIX_BYTES: usize = 4;
 const M2_INITIAL_WINDOW_BYTES: usize = 128 * 1024;
 
 /// Derived workload.  See the module derivation above.
-const SATURATION_RECORD_BYTES: usize = 20_000;
+const SATURATION_RECORD_BYTES: usize = 15_800;
+const _: () = assert!(
+    EXPECTED_MAX_STREAMS_PER_DEVICE * charge_per_record(SATURATION_RECORD_BYTES)
+        <= EXPECTED_DATA_BYTES_LIMIT / 2
+);
 
 /// Wire bytes the kernel socket buffers and the paused proxy may absorb before
 /// the owner's physical writer blocks.
@@ -196,7 +201,7 @@ const SATURATION_RECORD_BYTES: usize = 20_000;
 /// that can be simultaneously resident in the bounded channel.  The gate
 /// measures the absorbed count from relay diagnostics and requires it to stay
 /// under this bound rather than assuming any particular buffer size.
-const MAX_ABSORBED_WIRE_BYTES: usize = 1024 * 1024;
+const MAX_ABSORBED_WIRE_BYTES: usize = 768 * 1024;
 
 /// Hard floor on simultaneous physical residency, expressed in configured
 /// terms: at least a quarter of the bounded data channel must be physically
@@ -210,7 +215,7 @@ const MIN_RESIDENT_FRAMES: usize = EXPECTED_QUEUE_MESSAGES / 4;
 /// One quarter of the configured budget is `1_048_576` bytes, which is 32
 /// times the `max_control_bytes` 32 KiB control bound: room for 32 maximum
 /// control messages queued simultaneously.  The derived workload leaves
-/// `2_141_696` bytes, twice that floor.
+/// `2_167_296` bytes, twice that floor.
 const MIN_SATURATION_HEADROOM_BYTES: usize = EXPECTED_QUEUE_BYTES_LIMIT / 4;
 
 /// The receive buffer the device proxy requests on its relay-facing sockets,
@@ -242,7 +247,7 @@ const PAUSED_TARGET_RECEIVE_BUFFER_BYTES: u32 = 128 * 1024;
 /// left 15 to 27 frames resident against the floor of 32.  Pinning it here
 /// bounds that absorption.  Together with the locked proxy receive buffer the
 /// kernel can hold at most about 96 KiB + 256 KiB on Linux (each request is
-/// doubled), fewer than 18 of the 64 records, so at least 46 stay resident
+/// doubled), at most 23 of the 64 records, so at least 41 stay resident
 /// against the floor of 32; macOS holds half that.  48 KiB rather than 4 KiB
 /// keeps the device path's windows near the loopback MSS instead of far below
 /// it (M7-C104).
@@ -2426,8 +2431,8 @@ mod tests {
     /// documented reserved byte capacity.
     #[test]
     fn derived_workload_saturates_the_reachable_bound_with_reserved_capacity() {
-        assert_eq!(charge_per_record(SATURATION_RECORD_BYTES), 40_072);
-        assert_eq!(wire_bytes_per_record(SATURATION_RECORD_BYTES), 20_068);
+        assert_eq!(charge_per_record(SATURATION_RECORD_BYTES), 31_672);
+        assert_eq!(wire_bytes_per_record(SATURATION_RECORD_BYTES), 15_868);
         assert_eq!(frames_per_record(SATURATION_RECORD_BYTES), 1);
         assert_eq!(
             reachable_entries(
@@ -2437,7 +2442,7 @@ mod tests {
             ),
             EXPECTED_MAX_STREAMS_PER_DEVICE
         );
-        assert_eq!(records_per_stream_by_credit(SATURATION_RECORD_BYTES), 6);
+        assert_eq!(records_per_stream_by_credit(SATURATION_RECORD_BYTES), 8);
         // The workload's full data charge stays inside the data byte limit, so
         // at its peak the whole control reservation is still available.
         assert!(
@@ -2452,8 +2457,8 @@ mod tests {
         assert_eq!(M2_INITIAL_WINDOW_BYTES, 128 * 1024);
         let charge_at_peak =
             EXPECTED_MAX_STREAMS_PER_DEVICE * charge_per_record(SATURATION_RECORD_BYTES);
-        assert_eq!(charge_at_peak, 2_564_608);
-        assert_eq!(EXPECTED_QUEUE_BYTES_LIMIT - charge_at_peak, 1_629_696);
+        assert_eq!(charge_at_peak, 2_027_008);
+        assert_eq!(EXPECTED_QUEUE_BYTES_LIMIT - charge_at_peak, 2_167_296);
         // Reserved byte capacity must stay above the floor, which is itself 32
         // times the 32 KiB control bound.
         assert_eq!(MIN_SATURATION_HEADROOM_BYTES, 1_048_576);
@@ -2464,7 +2469,7 @@ mod tests {
         // enough absorbed frames to leave residency above the configured floor.
         assert_eq!(
             EXPECTED_MAX_STREAMS_PER_DEVICE * wire_bytes_per_record(SATURATION_RECORD_BYTES),
-            1_284_352
+            1_015_552
         );
         assert!(
             EXPECTED_MAX_STREAMS_PER_DEVICE * wire_bytes_per_record(SATURATION_RECORD_BYTES)
@@ -2472,14 +2477,14 @@ mod tests {
         );
         let worst_absorbed_frames =
             MAX_ABSORBED_WIRE_BYTES / wire_bytes_per_record(SATURATION_RECORD_BYTES);
-        assert_eq!(worst_absorbed_frames, 52);
+        assert_eq!(worst_absorbed_frames, 49);
         assert!(
             EXPECTED_MAX_STREAMS_PER_DEVICE - worst_absorbed_frames < MIN_RESIDENT_FRAMES,
             "the absorption bound is looser than the residency floor, so the floor is the binding requirement"
         );
         assert_eq!(MIN_RESIDENT_FRAMES, 32);
-        // The record size is at the top of the band the reserved byte floor
-        // allows, which minimises absorbed frames.
+        // Stay within both the in-flight window and the control byte floor.
+        assert!(charge_at_peak <= EXPECTED_DATA_BYTES_LIMIT / 2);
         assert!(
             EXPECTED_MAX_STREAMS_PER_DEVICE * charge_per_record(SATURATION_RECORD_BYTES)
                 <= EXPECTED_QUEUE_BYTES_LIMIT - MIN_SATURATION_HEADROOM_BYTES
@@ -2505,7 +2510,7 @@ mod tests {
             workload_charge_per_record_bytes: charge_per_record(SATURATION_RECORD_BYTES),
             workload_frames_per_record: 1,
             workload_streams: EXPECTED_MAX_STREAMS_PER_DEVICE,
-            workload_records_per_stream_by_credit: 6,
+            workload_records_per_stream_by_credit: 8,
             workload_reachable_entries: EXPECTED_MAX_STREAMS_PER_DEVICE,
             route_maximum_reachable_entries: EXPECTED_MAX_STREAMS_PER_DEVICE,
             streams_admitted: EXPECTED_MAX_STREAMS_PER_DEVICE,
@@ -2520,10 +2525,10 @@ mod tests {
             reachable_bound_saturated: true,
             reserved_free_data_slots_at_peak: EXPECTED_QUEUE_MESSAGES - 43,
             reserved_data_slot_accepted_at_peak: true,
-            queue_bytes_high_water: 43 * 40_072,
-            data_bytes_high_water: 43 * 40_072,
-            control_bytes_available_at_data_peak: EXPECTED_QUEUE_BYTES_LIMIT - 43 * 40_072,
-            queue_bytes_headroom_at_peak: EXPECTED_QUEUE_BYTES_LIMIT - 2_564_608,
+            queue_bytes_high_water: 43 * 31_672,
+            data_bytes_high_water: 43 * 31_672,
+            control_bytes_available_at_data_peak: EXPECTED_QUEUE_BYTES_LIMIT - 43 * 31_672,
+            queue_bytes_headroom_at_peak: EXPECTED_QUEUE_BYTES_LIMIT - 2_027_008,
             control_queue_depth_at_peak: 1,
             control_queue_depth_high_water: 4,
             control_queue_refusals: 0,

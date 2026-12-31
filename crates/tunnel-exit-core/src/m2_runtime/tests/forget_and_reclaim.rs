@@ -3,32 +3,28 @@ use super::*;
 #[test]
 fn parser_consumes_a_complete_record_in_one_outer_frame() {
     let mut buffer = Vec::new();
-    let mut expected = None;
-    let responses = parse_echo_records(&mut buffer, &mut expected, "canary", &record(b"abc"))
+    let responses = parse_echo_records(&mut buffer, &mut None, "canary", record(b"abc"))
         .expect("complete record parses");
     assert_eq!(responses.len(), 1);
     assert_eq!(&responses[0][..4], &(9_u32.to_be_bytes()));
     assert_eq!(&responses[0][4..], b"canaryabc");
     assert!(buffer.is_empty());
-    assert_eq!(expected, None);
 }
 
 #[test]
 fn parser_retains_split_header_and_payload_until_complete() {
     let encoded = record(b"split");
     let mut buffer = Vec::new();
-    let mut expected = None;
     assert!(
-        parse_echo_records(&mut buffer, &mut expected, "", &encoded[..2])
+        parse_echo_records(&mut buffer, &mut None, "", encoded[..2].to_vec())
             .expect("header fragment parses")
             .is_empty()
     );
-    let responses = parse_echo_records(&mut buffer, &mut expected, "", &encoded[2..])
+    let responses = parse_echo_records(&mut buffer, &mut None, "", encoded[2..].to_vec())
         .expect("payload fragment parses");
     assert_eq!(responses.len(), 1);
     assert_eq!(&responses[0][..], &record(b"split"));
     assert!(buffer.is_empty());
-    assert_eq!(expected, None);
 }
 
 #[test]
@@ -37,13 +33,30 @@ fn parser_consumes_coalesced_and_empty_records() {
     payload.extend_from_slice(&record(b""));
     payload.extend_from_slice(&record(b"third"));
     let mut buffer = Vec::new();
-    let mut expected = None;
-    let responses = parse_echo_records(&mut buffer, &mut expected, "x", &payload)
-        .expect("coalesced records parse");
+    let responses =
+        parse_echo_records(&mut buffer, &mut None, "x", payload).expect("coalesced records parse");
     assert_eq!(responses.len(), 3);
     assert_eq!(&responses[1][..], &record(b"x"));
     assert!(buffer.is_empty());
-    assert_eq!(expected, None);
+}
+
+#[test]
+fn parser_compacts_complete_records_and_keeps_only_the_fragmented_suffix() {
+    let first = record(b"first");
+    let second = record(b"second");
+    let mut buffer = Vec::new();
+
+    let mut first_batch = first.clone();
+    first_batch.extend_from_slice(&second[..2]);
+    let responses = parse_echo_records(&mut buffer, &mut None, "x", first_batch)
+        .expect("complete record and split next header parse");
+    assert_eq!(responses.as_slice(), [record(b"xfirst")]);
+    assert_eq!(buffer, second[..2]);
+
+    let responses = parse_echo_records(&mut buffer, &mut None, "x", second[2..].to_vec())
+        .expect("fragmented record completes");
+    assert_eq!(responses.as_slice(), [record(b"xsecond")]);
+    assert!(buffer.is_empty());
 }
 
 #[test]
@@ -52,12 +65,80 @@ fn parser_accepts_maximum_record_and_canary() {
     let canary = "c".repeat(M2_MAX_CANARY_BYTES);
     let encoded = record(&body);
     let mut buffer = Vec::new();
-    let mut expected = None;
-    let responses = parse_echo_records(&mut buffer, &mut expected, &canary, &encoded)
+    let responses = parse_echo_records(&mut buffer, &mut None, &canary, encoded)
         .expect("maximum bounded record parses");
     assert_eq!(responses.len(), 1);
     assert_eq!(responses[0].len(), M2_MAX_STREAM_RESPONSE_BYTES);
     assert!(buffer.is_empty());
+}
+
+#[test]
+fn echo_parser_moves_the_only_record_and_releases_large_reassembly_storage() {
+    let mut buffer = Vec::new();
+    let mut data = record(b"one");
+    data.reserve_exact(2);
+    let storage = data.as_ptr();
+    let records = parse_echo_records(&mut buffer, &mut None, "xy", data).unwrap();
+    assert!(!records.spilled());
+    assert_eq!(records[0].as_ptr(), storage);
+    assert_eq!(records[0], record(b"xyone"));
+    assert_eq!(buffer.capacity(), 0);
+
+    let data = record(&vec![0xA5; M2_MAX_RECORD_BYTES]);
+    for split in [1, 4, MAX_PAYLOAD_LEN - 1, MAX_PAYLOAD_LEN] {
+        assert!(
+            parse_echo_records(&mut buffer, &mut None, "xy", data[..split].to_vec())
+                .unwrap()
+                .is_empty()
+        );
+        let records =
+            parse_echo_records(&mut buffer, &mut None, "xy", data[split..].to_vec()).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(&records[0][4..6], b"xy");
+        assert_eq!(&records[0][6..], &data[4..]);
+        assert_eq!(buffer.capacity(), 0);
+    }
+}
+
+#[test]
+fn tiny_incomplete_suffix_does_not_pin_a_full_echo_frame() {
+    let mut input = record(&vec![1; MAX_PAYLOAD_LEN - 5]);
+    input.push(0);
+    let mut buffer = Vec::new();
+    let records = parse_echo_records(&mut buffer, &mut None, "", input).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(buffer, [0]);
+    assert!(buffer.capacity() < 1024);
+}
+
+#[tokio::test]
+async fn unary_echo_reuses_owned_data_for_a_canary_that_fits() {
+    for canary in ["", "π!", "a-longer-canary"] {
+        let (mut actor, _active_key, _carrier, _control) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = test_stream();
+        stream.operation = "echo".to_owned();
+        stream.device_canary = Some(canary.into());
+        stream.auth.transition(AuthEvent::Confirm).expect("confirm");
+        actor.streams.insert(1, stream);
+
+        let body = b"\x00\xffecho";
+        let mut input = Vec::with_capacity(body.len() + 3);
+        input.extend_from_slice(body);
+        let ptr = input.as_ptr();
+        actor.dispatch_payload(1, input).await.expect("echo");
+        let reply = actor.streams[&1]
+            .sequence
+            .direction(Direction::ConnectorToRelay)
+            .retained_frame(1)
+            .expect("valid sequence")
+            .expect("unacknowledged reply");
+        if canary.len() <= 3 {
+            assert_eq!(reply.payload.as_ptr(), ptr);
+        }
+        assert_eq!(&reply.payload[..canary.len()], canary.as_bytes());
+        assert_eq!(&reply.payload[canary.len()..], body);
+    }
 }
 
 #[tokio::test]
@@ -66,7 +147,7 @@ async fn non_stream_echo_maximum_body_with_canary_stays_within_credit() {
         test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
     let mut stream = test_stream();
     stream.operation = "echo".to_owned();
-    stream.export.device_canary = Some("c".repeat(M2_MAX_CANARY_BYTES));
+    stream.device_canary = Some("c".repeat(M2_MAX_CANARY_BYTES).into_boxed_str());
     stream.auth.transition(AuthEvent::Confirm).expect("confirm");
     stream.sequence = StreamState::with_credits(
         1,
@@ -106,9 +187,126 @@ async fn non_stream_echo_maximum_body_with_canary_stays_within_credit() {
 #[test]
 fn parser_rejects_record_length_above_bound() {
     let mut buffer = Vec::new();
-    let mut expected = None;
     let invalid = (M2_MAX_RECORD_BYTES as u32 + 1).to_be_bytes();
-    assert!(parse_echo_records(&mut buffer, &mut expected, "", &invalid).is_err());
+    assert!(parse_echo_records(&mut buffer, &mut None, "", invalid.to_vec()).is_err());
+}
+
+#[tokio::test]
+async fn late_oversized_record_discards_earlier_echoes_and_resets_the_stream() {
+    let (mut actor, _active_key, mut carrier_receiver, _control_receiver) =
+        test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    let mut stream = test_stream();
+    stream.auth.transition(AuthEvent::Confirm).expect("confirm");
+    actor.streams.insert(1, stream);
+
+    let mut payload = record(b"valid-before-error");
+    payload.extend_from_slice(&(M2_MAX_RECORD_BYTES as u32 + 1).to_be_bytes());
+    actor
+        .dispatch_stream_records(1, payload)
+        .await
+        .expect("malformed record is answered with a stream reset");
+
+    let mut frames = Vec::new();
+    while let Ok(command) = carrier_receiver.try_recv() {
+        if let CarrierCommand::Frame(frame) = command {
+            frames.push(Frame::decode(&frame.bytes).expect("carrier frame decodes"));
+        }
+    }
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, FrameKind::Reset);
+    assert_eq!(
+        frames[0].reset_reason().expect("reset reason decodes"),
+        Some(M2_RESET_RECORD_LIMIT)
+    );
+    assert_eq!(actor.unframed_echo_bytes, 0);
+    assert!(actor.pending_outputs.is_empty());
+}
+
+#[tokio::test]
+async fn complete_echo_responses_keep_order_and_release_the_unframed_charge() {
+    let (mut actor, _active_key, mut carrier_receiver, _control_receiver) =
+        test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    let mut stream = test_stream();
+    stream.device_canary = Some("x".into());
+    stream.auth.transition(AuthEvent::Confirm).expect("confirm");
+    actor.streams.insert(1, stream);
+
+    let payload = [record(b"first"), record(b"second")].concat();
+    actor
+        .dispatch_stream_records(1, payload)
+        .await
+        .expect("bounded echo batch emits");
+
+    let mut frames = Vec::new();
+    while let Ok(command) = carrier_receiver.try_recv() {
+        if let CarrierCommand::Frame(frame) = command {
+            frames.push(Frame::decode(&frame.bytes).expect("carrier frame decodes"));
+        }
+    }
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0].sequence, 1);
+    assert_eq!(frames[1].sequence, 2);
+    assert_eq!(
+        [frames[0].payload.as_slice(), frames[1].payload.as_slice()].concat(),
+        [record(b"xfirst"), record(b"xsecond")].concat()
+    );
+    assert_eq!(actor.unframed_echo_bytes, 0);
+    assert!(actor.pending_outputs.is_empty());
+}
+
+#[tokio::test]
+async fn frozen_single_frame_echo_moves_its_response_into_the_pending_queue() {
+    let (mut actor, _active_key, _carrier_receiver, _control_receiver) =
+        test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    let mut stream = test_stream();
+    stream.auth.transition(AuthEvent::Confirm).expect("confirm");
+    actor.streams.insert(1, stream);
+    actor.admission.apply(AdmissionEvent::Freeze);
+
+    let response = record(b"owned response");
+    let response_ptr = response.as_ptr();
+    let response_len = response.len();
+    actor
+        .emit_echo_responses(1, [response])
+        .await
+        .expect("frozen writer queues the response");
+
+    assert_eq!(actor.pending_outputs.len(), 1);
+    assert_eq!(actor.pending_outputs[0].payload.as_ptr(), response_ptr);
+    assert_eq!(actor.pending_outputs[0].payload, record(b"owned response"));
+    assert_eq!(actor.pending_output_bytes, response_len);
+    assert_eq!(actor.unframed_echo_bytes, 0);
+}
+
+#[tokio::test]
+async fn the_last_fifo_slot_reuses_the_response_before_splitting_it() {
+    for extra_record in [false, true] {
+        let (mut actor, _active_key, _carrier_receiver, _control_receiver) =
+            test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+        let mut stream = test_stream();
+        stream.auth.transition(AuthEvent::Confirm).unwrap();
+        actor.streams.insert(1, stream);
+        actor.config.limits.max_queue_frames = 1;
+        actor.admission.apply(AdmissionEvent::Freeze);
+
+        let mut first = record(&vec![7; MAX_PAYLOAD_LEN]);
+        let tail = record(b"last");
+        if extra_record {
+            first.reserve_exact(tail.len());
+        }
+        let address = first.as_ptr();
+        let mut responses = vec![first];
+        if extra_record {
+            responses.push(tail);
+        }
+        let expected = responses.concat();
+        actor.emit_echo_responses(1, responses).await.unwrap();
+        assert_eq!(actor.pending_outputs.len(), 1);
+        assert_eq!(actor.pending_outputs[0].payload.as_ptr(), address);
+        assert_eq!(actor.pending_outputs[0].payload, expected);
+        assert_eq!(actor.pending_output_bytes, expected.len());
+        assert_eq!(actor.unframed_echo_bytes, 0);
+    }
 }
 
 /// `totals` recounts everything in a debug build and compares, so each
@@ -2538,6 +2736,46 @@ fn receive_credit_is_reissued_after_old_writer_debt() {
 }
 
 #[test]
+fn single_and_full_feedback_retries_preserve_debt_through_the_last_stream_id() {
+    let (mut actor, key, mut rx, _control) = test_actor_with_carrier(1);
+    let ids = [1, 11, u64::MAX];
+    for &id in &ids {
+        let mut stream = test_stream();
+        stream.sequence = StreamState::new(id, 1024).unwrap();
+        actor.streams.insert(id, stream);
+        actor.defer_ack(&key, id, 1).unwrap();
+    }
+    actor
+        .flush_pending_carrier_controls_matching(&key, Some(11))
+        .unwrap();
+    assert_eq!(actor.active.pending_controls.len(), 2);
+    let charged = actor.data_budget.current();
+    assert_eq!(charged, tunnel_protocol::HEADER_LEN);
+    for expected in [11, 1, u64::MAX] {
+        // The occupied writer should keep every remaining entry on its
+        // original carrier without spending more of the session budget.
+        actor.flush_pending_carrier_controls_for_key(&key).unwrap();
+        assert_eq!(actor.data_budget.current(), charged);
+        assert!(
+            actor
+                .active
+                .pending_controls
+                .values()
+                .all(|p| p.retry_on_capacity)
+        );
+        let CarrierCommand::Frame(item) = rx.try_recv().unwrap() else {
+            panic!("expected ACK")
+        };
+        assert_eq!(Frame::decode(&item.bytes).unwrap().stream_id, expected);
+        drop(item);
+        assert_eq!(actor.data_budget.current(), 0);
+        actor.flush_pending_carrier_controls_for_key(&key).unwrap();
+    }
+    assert!(actor.active.pending_controls.is_empty());
+    assert!(rx.is_empty());
+}
+
+#[test]
 fn partial_receive_control_migration_clears_only_accepted_stream_debt() {
     let (mut actor, old_key, _old_receiver, _control_receiver) =
         test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
@@ -2744,7 +2982,7 @@ async fn rotate_commit_hands_off_after_closed_old_writer() {
             now,
         )
         .expect("local drain proof is accepted");
-    actor.local_fence = Some(local_fence.clone());
+    actor.local_fence = Some(Arc::new(local_fence.clone()));
     actor.phase_ids.local_drained = Some("drained".to_owned());
 
     let commit = RotateCommit {
@@ -2880,4 +3118,28 @@ fn first_recovery_trigger_is_specific_and_stable() {
             active_key.generation,
         )
     );
+}
+
+#[test]
+fn reassembly_keeps_the_original_header_through_many_small_fragments() {
+    let mut buffer = Vec::new();
+    let mut wire = record(b"first");
+    wire.extend(record(b"abcdefgh"));
+    wire.extend(record(b""));
+    let mut output = Vec::new();
+    for &byte in &wire {
+        output.extend(parse_echo_records(&mut buffer, &mut None, "!", vec![byte]).unwrap());
+    }
+    assert_eq!(
+        output,
+        [record(b"!first"), record(b"!abcdefgh"), record(b"!")]
+    );
+    assert!(buffer.is_empty());
+    let over = (M2_MAX_RECORD_BYTES as u32 + 1).to_be_bytes();
+    assert!(
+        parse_echo_records(&mut buffer, &mut None, "", over[..3].to_vec())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(parse_echo_records(&mut buffer, &mut None, "", over[3..].to_vec()).is_err());
 }

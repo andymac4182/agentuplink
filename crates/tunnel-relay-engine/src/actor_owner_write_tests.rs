@@ -32,8 +32,8 @@ use uuid::Uuid;
 use super::stream_identity_tests::{admitted_control_actor, shared_device_fixture};
 use super::{
     AUTHORITY_UNAVAILABLE, Command, DispatchRequest, EchoOutcome, MaintenanceAuthorityCategory,
-    MaintenanceAuthorityFailure, MaintenanceAuthorityOperation, RelayActor, SessionKey,
-    maintenance_authority_category,
+    MaintenanceAuthorityFailure, MaintenanceAuthorityOperation, RelayActor, SessionIdentity,
+    SessionKey, maintenance_authority_category,
 };
 
 /// The owner lease the fixture claims and the actor is configured with.
@@ -422,12 +422,12 @@ async fn owned_session_fixture(session_id: &str) -> Fixture {
         })
         .await
         .expect("claim the session owner");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: session_id.to_owned(),
         epoch: claim.token.epoch,
-    };
+    });
     let (mut actor, registration) = admitted_control_actor(identity, key.clone());
     actor.catalog = Arc::clone(&catalog) as SharedCatalog;
     actor.options.owner_lease = OWNER_LEASE;
@@ -1392,10 +1392,10 @@ async fn an_identity_recheck_result_cannot_touch_a_replacement_session() {
         .await;
     let command = identity_recheck_command(&mut fixture.actor, &key).await;
 
-    let replacement_key = SessionKey {
+    let replacement_key = SessionKey::new(SessionIdentity {
         session_id: "identity-recheck-successor".to_owned(),
-        ..key.clone()
-    };
+        ..(*key).clone()
+    });
     let (mut donor, _registration) =
         admitted_control_actor(identity.clone(), replacement_key.clone());
     let replacement = donor

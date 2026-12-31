@@ -10,18 +10,18 @@ use super::stream_identity_tests::admitted_control_actor;
 use super::{
     DeviceScope, LeaseMaintenance, MAX_MAINTENANCE_AUTHORITY_IN_FLIGHT, MAX_RECHECKS_IN_FLIGHT,
     MaintenanceAuthorityCategory, MaintenanceAuthorityFailure, MaintenanceAuthorityOperation,
-    MaintenanceBacklog, MaintenanceEpochKey, MaintenanceQueueOrigin, RelayActor, SessionKey,
-    UnknownOwnerWrite, maintenance_recheck_order, maintenance_recheck_target,
+    MaintenanceBacklog, MaintenanceEpochKey, MaintenanceQueueOrigin, RelayActor, SessionIdentity,
+    SessionKey, UnknownOwnerWrite, maintenance_recheck_order, maintenance_recheck_target,
     select_maintenance_rechecks,
 };
 
 pub(super) fn key(index: usize) -> SessionKey {
-    SessionKey {
+    SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(0xF100),
         device_id: Uuid::from_u128(0xF200 + index as u128),
         session_id: format!("fleet-maintenance-{index}"),
         epoch: 1,
-    }
+    })
 }
 
 fn epoch_key(index: usize) -> MaintenanceEpochKey {
@@ -30,6 +30,62 @@ fn epoch_key(index: usize) -> MaintenanceEpochKey {
         last_lease_renewal: Instant::now(),
         owner_write_unknown: false,
         settled: false,
+    }
+}
+
+#[test]
+fn shared_keys_still_compare_the_complete_identity_in_both_indexes() {
+    let current = key(3);
+    let equivalent = key(3);
+    assert!(!std::sync::Arc::ptr_eq(&current, &equivalent));
+    let mut other = current.clone();
+    std::sync::Arc::make_mut(&mut other).session_id.push('x');
+    let mut queue = MaintenanceBacklog::default();
+    assert!(queue.enqueue_recheck(current.clone(), 2));
+    assert!(!queue.enqueue_recheck(equivalent.clone(), 2));
+    assert!(queue.enqueue_recheck(other.clone(), 2));
+    assert_eq!(queue.pop_next().unwrap().0, current);
+    assert_eq!(queue.pop_next().unwrap().0, other);
+    let now = tokio::time::Instant::now();
+    let mut wakes = super::deadline_wake::DeadlineWakes::default();
+    wakes.arm(now, &current);
+    wakes.arm(now, &other);
+    wakes.remove(&equivalent);
+    assert_eq!(wakes.take_due(now), [other]);
+}
+
+#[test]
+fn maintenance_partition_keeps_due_order_and_unsettled_rechecks() {
+    let age = std::time::Duration::from_secs(5);
+    let now = Instant::now() + age;
+    for mask in 0..64 {
+        let mut epoch: Vec<_> = (0..6).map(epoch_key).collect();
+        let mut due = Vec::new();
+        let mut rechecks = Vec::new();
+        for (i, candidate) in epoch.iter_mut().enumerate() {
+            candidate.last_lease_renewal = now;
+            candidate.settled = i % 3 == 0;
+            if mask & (1 << i) != 0 {
+                if i % 2 == 0 {
+                    candidate.owner_write_unknown = true;
+                } else {
+                    candidate.last_lease_renewal = now - age;
+                }
+                due.push(candidate.scope.clone());
+            } else if !candidate.settled {
+                rechecks.push(candidate.scope.clone());
+            }
+        }
+        let first = super::partition_renewals(&mut epoch, now, age);
+        assert!(epoch[first..].iter().map(|k| &k.scope).eq(&due));
+        let mut actual: Vec<_> = epoch[..first]
+            .iter()
+            .filter(|k| !k.settled)
+            .map(|k| k.scope.clone())
+            .collect();
+        actual.sort_unstable();
+        rechecks.sort_unstable();
+        assert_eq!(actual, rechecks);
     }
 }
 
@@ -348,7 +404,7 @@ fn start_maintenance_epoch_skips_stale_and_queued_keys_in_circular_order() {
         .maintenance_backlog
         .rechecks
         .iter()
-        .map(SessionKey::scope)
+        .map(|key| key.scope())
         .collect::<Vec<_>>();
     let expected =
         reference_recheck_selection(&(0..8).collect::<Vec<_>>(), Some(&key(3).scope()), 8);
@@ -364,7 +420,7 @@ fn start_maintenance_epoch_skips_stale_and_queued_keys_in_circular_order() {
         .maintenance_backlog
         .rechecks
         .iter()
-        .map(SessionKey::scope)
+        .map(|key| key.scope())
         .collect::<Vec<_>>();
     let expected = reference_recheck_selection(
         &(0..8).chain([99]).collect::<Vec<_>>(),
@@ -386,7 +442,7 @@ fn start_maintenance_epoch_skips_stale_and_queued_keys_in_circular_order() {
         .maintenance_backlog
         .rechecks
         .iter()
-        .map(SessionKey::scope)
+        .map(|key| key.scope())
         .collect::<Vec<_>>();
     let expected = std::iter::once(key(0).scope())
         .chain(
@@ -423,7 +479,7 @@ fn recheck_prefix_fills_past_missing_and_duplicate_keys_and_preserves_due_priori
             .maintenance_backlog
             .rechecks
             .iter()
-            .map(SessionKey::scope)
+            .map(|key| key.scope())
             .collect::<Vec<_>>(),
         (0..80)
             .filter(|i| *i != 2 && *i != 4)
@@ -857,10 +913,10 @@ async fn stale_keys_are_discarded_without_dispatching_replaced_sessions() {
         .sessions
         .remove(&old_key.scope())
         .expect("old synthetic session");
-    let replacement_key = SessionKey {
+    let replacement_key = SessionKey::new(SessionIdentity {
         session_id: "fleet-maintenance-replacement".to_owned(),
-        ..old_key.clone()
-    };
+        ..(*old_key).clone()
+    });
     let (mut donor, _registration) =
         admitted_control_actor(identity(&replacement_key, 2), replacement_key.clone());
     let replacement = donor

@@ -29,8 +29,8 @@ pub(super) async fn control(
     viewer_binding: Option<Extension<VerifiedViewerBinding>>,
     origin: Option<Extension<VerifiedOrigin>>,
     proven: Option<Extension<OnKeyProven>>,
-    headers: HeaderMap,
     upgrade: WebSocketUpgrade,
+    OwnedHeaders(headers): OwnedHeaders,
 ) -> Response {
     if let Some(response) = cluster_unready_response(&state) {
         return response;
@@ -88,8 +88,8 @@ pub(super) async fn data(
     viewer_binding: Option<Extension<VerifiedViewerBinding>>,
     origin: Option<Extension<VerifiedOrigin>>,
     proven: Option<Extension<OnKeyProven>>,
-    headers: HeaderMap,
     upgrade: WebSocketUpgrade,
+    OwnedHeaders(headers): OwnedHeaders,
 ) -> Response {
     // Every refusal this handler returns, here and below, is given before
     // the attachment ticket is redeemed: the ticket is only parsed from the
@@ -128,8 +128,7 @@ pub(super) async fn data(
                 .strip_prefix("Bearer ")
                 .or_else(|| value.strip_prefix("bearer "))
         })
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or("");
     if ticket.is_empty()
         || ticket.len() > MAX_CONTROL_BYTES.saturating_sub(7)
         || !ticket.bytes().all(|b| b.is_ascii_graphic() && b != b',')
@@ -148,6 +147,7 @@ pub(super) async fn data(
             Ok(admission) => admission,
             Err(response) => return *response,
         };
+    let ticket = ticket.to_owned();
     let setup = Box::new(DeviceSocketSetup {
         admission,
         proven,
@@ -1148,7 +1148,7 @@ impl ControlSocketTask {
             },
             ControlEvent::Outbound(Some(crate::actor::ControlOutbound::Text(text))) => {
                 let (text, charge) = text.into_parts();
-                (Message::Text(text.into()), Some(charge))
+                (Message::Text(text), Some(charge))
             }
             ControlEvent::Outbound(Some(crate::actor::ControlOutbound::Close) | None) => {
                 let _ = self.write(Message::Close(None)).await;
@@ -1495,7 +1495,7 @@ impl DataSocketTask {
         let deliver = |inbound: warm::Inbound, bytes: bytes::Bytes| async move {
             match inbound {
                 warm::Inbound::Frame => {
-                    let _ = handle.inbound_data(Arc::clone(carrier), bytes).await;
+                    let _ = handle.inbound_data_owned(Arc::clone(carrier), bytes).await;
                 }
                 warm::Inbound::Filler => {}
                 warm::Inbound::BothDone => handle.warm_ready(carrier),
@@ -1565,12 +1565,16 @@ impl DataSocketTask {
                                 deliver(warm::Inbound::Frame, bytes).await;
                                 continue;
                             }
-                            let mut batch = crate::actor::InboundBatch::new(&bytes);
+                            let mut batch = crate::actor::InboundBatch::new_owned(bytes);
                             while !draining.is_cancelled()
                                 && let Some(Some(Ok(Message::Binary(bytes)))) = &after_frames
                                 && batch.has_room(bytes.len())
                             {
-                                batch.push(bytes);
+                                let Some(Some(Ok(Message::Binary(bytes)))) = after_frames.take()
+                                else {
+                                    unreachable!("the batch condition inspected this message");
+                                };
+                                batch.push_owned(bytes);
                                 after_frames = socket.ready_frame().await;
                             }
                             let _ = handle.inbound_frames(Arc::clone(carrier), batch).await;

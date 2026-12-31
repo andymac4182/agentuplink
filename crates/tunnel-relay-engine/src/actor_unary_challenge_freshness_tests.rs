@@ -23,8 +23,8 @@ use tunnel_protocol::{AuthorizationChallenge, ControlMessage};
 use uuid::Uuid;
 
 use super::{
-    Command, ControlOutbound, DataCarrier, DispatchRequest, EchoOutcome, RelayActor, SessionKey,
-    SharedCatalog,
+    Command, ControlOutbound, DataCarrier, DispatchRequest, EchoOutcome, RelayActor,
+    SessionIdentity, SessionKey, SharedCatalog,
     runtime::CarrierContext,
     stream_identity_tests::{admitted_control_actor, shared_device_fixture},
     wire,
@@ -77,12 +77,12 @@ pub(super) async fn admitted_six_seconds_ago() -> Admitted {
         .await
         .expect("admission read")
         .expect("admission grant");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "m6c180-session".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, mut registration) = admitted_control_actor(identity, key.clone());
     actor.catalog = Arc::new(catalog.clone()) as SharedCatalog;
     let (data_tx, data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
@@ -101,19 +101,22 @@ pub(super) async fn admitted_six_seconds_ago() -> Admitted {
             consumer: consumer.clone(),
             device_id,
             service_id,
-            grant: grant.clone(),
+            // Supply the old read at admission. A pending unary echo now
+            // retains its proof without keeping the catalog read itself.
+            grant: GrantSnapshot {
+                read_started_at: grant.read_started_at - Duration::seconds(6),
+                ..grant.clone()
+            },
             body: b"m6c180-synthetic".to_vec(),
             consumer_expires_at: Utc::now() + Duration::minutes(5),
             response,
         })
         .await;
-    actor
-        .sessions
-        .get_mut(&key.scope())
-        .and_then(|session| session.pending.get_mut(&STREAM_ID))
-        .expect("pending unary echo")
-        .grant
-        .read_started_at = grant.read_started_at - Duration::seconds(6);
+    assert!(
+        actor.sessions[&key.scope()]
+            .pending
+            .contains_key(&STREAM_ID)
+    );
     let _ = control_messages(&mut registration.rx);
     Admitted {
         actor,
@@ -164,6 +167,7 @@ async fn m6c180_a_unary_challenge_after_the_admission_read_bound_is_authorized_f
          read, not refused as revoked (M6-C180)",
     );
     assert_eq!(current.revision, admitted.grant.revision);
+    assert!(current.read_started_at >= admitted.grant.read_started_at);
     assert!(
         current.valid_until > Utc::now(),
         "the fresh read carries a live validity window"

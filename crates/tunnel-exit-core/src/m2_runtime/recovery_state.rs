@@ -19,8 +19,9 @@
 //!
 //! `Begun` is entered by `handle_recovery_begin`, which builds the runtime
 //! and sends this connector's `RECOVERY_CLOSED`.  Activation is not an event
-//! here: `maybe_finish_recovery` moves the whole runtime to
-//! `completed_recovery`, where it is retained to the episode deadline.
+//! here. `maybe_finish_recovery` releases the snapshots, replay cursor
+//! and plans. It retains the identity and progress in `completed_recovery`
+//! until the episode deadline, with exact replies in the control journal.
 //!
 //! RESUME leg, once per direction:
 //!

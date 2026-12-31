@@ -250,7 +250,7 @@ impl RelayActor {
         key: &SessionKey,
         reply_to: Option<String>,
         reason: &str,
-        request: Option<ControlMessage>,
+        request: Option<&ControlMessage>,
     ) -> RotationStart {
         // An idle identity recheck cannot issue an attachment ticket or
         // turn into a rotation attempt while fresh authority is pending.
@@ -267,7 +267,7 @@ impl RelayActor {
                 .session_for(key)
                 .is_some_and(|session| session.owner_fencing.is_cluster())
         {
-            self.start_catalog_rotation(key, reply_to, reason, request)
+            self.start_catalog_rotation(key, reply_to, reason, request.cloned())
         } else {
             self.start_rotation_local(key, reply_to, reason)
         };
@@ -437,7 +437,11 @@ impl RelayActor {
             if let Err(error) = rotation.state.prepare(attempt.clone(), now_ms) {
                 return Self::rotation_prepare_failure(error);
             }
-            let journal_deadline = rotation.state.status().deadline_ms.unwrap_or(now_ms);
+            let journal_deadline = rotation
+                .state
+                .attempt_status()
+                .map(|a| a.deadline_ms)
+                .unwrap_or(now_ms);
             let Ok(journal) = ControlJournal::new(
                 tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
                 journal_bytes,
@@ -618,7 +622,11 @@ impl RelayActor {
             // previous overlap deadline before its policy timer fires; using
             // that stale journal would silently drop the connector's phase
             // acknowledgements as expired.
-            let journal_deadline = rotation.state.status().deadline_ms.unwrap_or(now_ms);
+            let journal_deadline = rotation
+                .state
+                .attempt_status()
+                .map(|a| a.deadline_ms)
+                .unwrap_or(now_ms);
             let Ok(journal) = ControlJournal::new(
                 tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES,
                 journal_bytes,
@@ -681,15 +689,18 @@ impl RelayActor {
                 authority: TicketAuthority::Relay,
             },
         );
-        let journal_response = encoded.clone();
-        if queue_control(&control_tx, &budget, encoded).is_err() {
+        // The caller may need these same bytes for a connector request.
+        // A scheduled start only drops the extra handle.
+        let journal_response = axum::extract::ws::Utf8Bytes::from(encoded);
+        let Ok(slot) = reserve_control_slot(&control_tx, &budget, journal_response.clone()) else {
             // The connector can never learn about this consumed attempt.
             // Fail closed with the same typed outcome as the catalog-ticket
             // path instead of leaving the machine `Preparing` without an
             // attempt the abort/deadline paths could act on.
             self.tickets.remove(&ticket);
             return RotationStart::Failed("ROTATION_PREPARE_QUEUE");
-        }
+        };
+        slot.send();
         let new_generation = attempt.new_generation;
         if let Some(session) = self.session_mut(key)
             && let Some(rotation) = session.rotation.as_mut()
@@ -699,7 +710,7 @@ impl RelayActor {
             rotation.snapshot_id.clear();
             rotation.old_connection_id = session.connection_id.clone();
             rotation.prepare_message_id = prepare_message_id.clone();
-            rotation.last_message_id = prepare_message_id.clone();
+            rotation.last_message_id = prepare_message_id;
             rotation.abort.reset();
             rotation.peer_message_id = reply_to.unwrap_or_default();
             Self::clear_phase_message_ids(rotation);
@@ -839,8 +850,7 @@ impl RelayActor {
             .map(|rotation| {
                 rotation
                     .state
-                    .status()
-                    .deadline_ms
+                    .overlap_deadline_ms()
                     .unwrap_or(monotonic_millis())
                     .saturating_sub(monotonic_millis())
             })
@@ -890,11 +900,11 @@ impl RelayActor {
             authority: TicketAuthority::Catalog,
         };
         self.tickets.insert(expected.value.clone(), expected);
-        if queue_control(&control_tx, &budget, encoded.clone()).is_err() {
+        let Ok(mut slot) = reserve_control_slot(&control_tx, &budget, encoded) else {
             self.tickets.remove(&ticket.ticket);
             self.close_session(key, "ROTATION_PREPARE_QUEUE").await;
             return;
-        }
+        };
         let mut journal_error = None;
         let mut recovery_prepare_sent = false;
         if let Some(session) = self.session_mut(key)
@@ -907,15 +917,14 @@ impl RelayActor {
             }
             rotation.prepare_message_id = prepare_id.clone();
             rotation.last_message_id = prepare_id;
-            if pending.request.is_none()
-                && Self::complete_rotation_reply(rotation, &prepare, &encoded).is_err()
-            {
+            if pending.request.is_none() && slot.journal_reply(rotation, &prepare).is_err() {
                 journal_error = Some("ROTATION_JOURNAL_PREPARE");
             }
         }
         if journal_error.is_none()
             && let Some(request) = pending.request
-            && let Err(error) = self.record_rotation_request_response(key, &request, &encoded)
+            && let Err(error) =
+                self.record_rotation_request_response(key, &request, slot.queued.as_bytes())
         {
             tracing::warn!(
                 device_id = %key.device_id,
@@ -927,9 +936,13 @@ impl RelayActor {
             journal_error = Some("ROTATION_JOURNAL_REQUEST");
         }
         if let Some(reason) = journal_error {
+            drop(slot);
             self.protocol_failure(key, reason).await;
-        } else if recovery_prepare_sent {
-            self.arm_recovery_candidate_wake(key);
+        } else {
+            slot.send();
+            if recovery_prepare_sent {
+                self.arm_recovery_candidate_wake(key);
+            }
         }
     }
 
@@ -1140,7 +1153,7 @@ impl RelayActor {
                 return;
             }
             let snapshot_id = wire::random_token();
-            let roster = StreamRoster::new(snapshot_id.clone(), stream_ids);
+            let roster = StreamRoster::new(snapshot_id, stream_ids);
             let now_ms = monotonic_millis();
             let mut prepared_state = rotation.state.clone();
             if prepared_state
@@ -1151,16 +1164,11 @@ impl RelayActor {
             }
             let remaining_ms = rotation
                 .state
-                .status()
-                .deadline_ms
+                .overlap_deadline_ms()
                 .unwrap_or(now_ms)
                 .saturating_sub(now_ms);
-            let quiesce = wire::rotate_quiesce(
-                &rotation.prepare_message_id,
-                attempt.clone(),
-                roster.clone(),
-                remaining_ms,
-            );
+            let quiesce =
+                wire::rotate_quiesce(&rotation.prepare_message_id, attempt, roster, remaining_ms);
             let Some(active) = session.active_carrier.as_ref() else {
                 return;
             };
@@ -1345,8 +1353,7 @@ impl RelayActor {
             Err(TryRecvError::Empty)
                 if rotation
                     .state
-                    .status()
-                    .deadline_ms
+                    .overlap_deadline_ms()
                     .is_none_or(|deadline| monotonic_millis() < deadline) =>
             {
                 return;
@@ -1400,13 +1407,14 @@ impl RelayActor {
         let snapshot =
             Self::build_fence_snapshot(session, &rotation.snapshot_id, Direction::RelayToConnector);
         if let Err(error) = self.with_rotation_mut(key, |_session, rotation| {
-            rotation.state.frozen(
+            let snapshot = Arc::new(snapshot);
+            rotation.state.frozen_shared(
                 attempt,
-                snapshot.clone(),
+                Arc::clone(&snapshot),
                 Direction::RelayToConnector,
                 monotonic_millis(),
             )?;
-            rotation.fences.record_own(snapshot.clone()).map_err(|_| {
+            rotation.fences.record_own(snapshot).map_err(|_| {
                 tunnel_protocol::rotation::RotationError::ConflictingFrozenFence {
                     direction: Direction::RelayToConnector,
                 }
@@ -1476,12 +1484,12 @@ impl RelayActor {
                 // Refused, counted and reported before.
                 return Ok(());
             }
-            let status = rotation.state.status();
-            if status.phase == RotationPhase::Retiring {
+            let phase = rotation.state.phase();
+            if phase == RotationPhase::Retiring {
                 return Self::queue_owed_rotation_retire(session, rotation);
             }
-            if status.phase == RotationPhase::Draining && rotation.frozen_message_id.is_empty() {
-                let source = rotation.peer_message_id.clone();
+            if phase == RotationPhase::Draining && rotation.frozen_message_id.is_empty() {
+                let source = &rotation.peer_message_id;
                 if source.is_empty() {
                     return Err(tunnel_protocol::rotation::RotationError::MissingAttempt);
                 }
@@ -1494,34 +1502,34 @@ impl RelayActor {
                         direction: Direction::RelayToConnector,
                     },
                 )?;
-                let message = wire::rotate_frozen(&source, attempt, snapshot);
+                let message = wire::rotate_frozen(source, attempt, snapshot);
                 let encoded = Self::encode_control_for_session(session, &message)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-                let slot = Self::rotation_control_slot(session, rotation, encoded)?;
-                Self::complete_rotation_reply(rotation, &message, slot.text())
+                let mut slot = Self::rotation_control_slot(session, rotation, encoded)?;
+                slot.journal_reply(rotation, &message)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 slot.send();
                 session.mark_freeze(FreezeStep::OwnFrozen);
                 rotation.frozen_message_id = message.message_id().to_owned();
                 rotation.last_message_id = message.message_id().to_owned();
             }
-            if status.phase == RotationPhase::Draining
-                && !status.drain_proofs[Direction::ConnectorToRelay.index()]
+            if phase == RotationPhase::Draining
+                && !rotation.state.attempt_status().is_some_and(|attempt| {
+                    attempt.drain_proofs[Direction::ConnectorToRelay.index()]
+                })
             {
                 let direction = Direction::ConnectorToRelay;
-                let Some(fences) = rotation.fences.remote(direction.index()).cloned() else {
+                let Some(fences) = rotation.fences.remote(direction.index()) else {
                     return Ok::<(), tunnel_protocol::rotation::RotationError>(());
                 };
-                let fence_digest = fences
-                    .digest_with_limit(session.max_roster_entries)
-                    .map_err(|_| {
-                        tunnel_protocol::rotation::RotationError::FenceDigestUnavailable
-                    })?;
-                let mut acks = Vec::with_capacity(fences.entries.len());
-                for fence in &fences.entries {
-                    let acknowledged = session
+                // Old-carrier frames can arrive one at a time after FROZEN.
+                // Until every cursor reaches its fence there is no proof to
+                // encode. Keep checking the absolute deadline and let the
+                // machine reject any cursor above its fence.
+                let acknowledged = |id: u64| {
+                    session
                         .streams
-                        .get(&fence.stream_id)
+                        .get(&id)
                         .map(|stream| {
                             stream
                                 .sequence
@@ -1531,44 +1539,64 @@ impl RelayActor {
                         .or_else(|| {
                             session
                                 .pending
-                                .get(&fence.stream_id)
+                                .get(&id)
                                 .map(|pending| pending.response_sequence)
                         })
                         .or_else(|| {
                             // Finished during this freeze (M7-C93).
-                            session
-                                .unary_tombstones
-                                .get(&fence.stream_id)
-                                .map(|tombstone| {
-                                    tombstone.fence_sequence(Direction::ConnectorToRelay)
-                                })
+                            session.unary_tombstones.get(&id).map(|tombstone| {
+                                tombstone.fence_sequence(Direction::ConnectorToRelay)
+                            })
                         })
-                        .unwrap_or_default();
-                    acks.push(tunnel_protocol::rotation_control::StreamAck::new(
-                        fence.stream_id,
-                        acknowledged,
-                    ));
-                }
-                let proven_through_fence = acks
+                        .unwrap_or_default()
+                };
+                // Match validate_ack_cursors: the first unequal entry
+                // decides whether to wait or report a cursor above its fence.
+                let waiting = fences
+                    .entries
                     .iter()
-                    .zip(&fences.entries)
-                    .all(|(ack, fence)| ack.acknowledged >= fence.last_emitted);
+                    .find_map(|entry| {
+                        let ack = acknowledged(entry.stream_id);
+                        (ack != entry.last_emitted).then_some(ack < entry.last_emitted)
+                    })
+                    .unwrap_or(false);
+                if waiting
+                    && rotation
+                        .state
+                        .overlap_deadline_ms()
+                        .is_some_and(|deadline| monotonic_millis() < deadline)
+                {
+                    return Ok(());
+                }
+                let fence_digest = fences
+                    .digest_with_limit(session.max_roster_entries)
+                    .map_err(|_| {
+                        tunnel_protocol::rotation::RotationError::FenceDigestUnavailable
+                    })?;
+                let acks = fences
+                    .entries
+                    .iter()
+                    .map(|entry| {
+                        tunnel_protocol::rotation_control::StreamAck::new(
+                            entry.stream_id,
+                            acknowledged(entry.stream_id),
+                        )
+                    })
+                    .collect();
                 let proof =
                     DrainProof::new(rotation.snapshot_id.clone(), fence_digest, direction, acks);
                 let attempt = rotation
                     .attempt
                     .clone()
                     .ok_or(tunnel_protocol::rotation::RotationError::MissingAttempt)?;
-                if !proven_through_fence {
-                    // The usual case while old frames still arrive. The state
-                    // refuses it and records nothing.
+                if waiting {
+                    // The budget elapsed with frames still missing. Keep the
+                    // state machine's deadline transition on the live state.
                     return rotation.state.drained(&attempt, proof, monotonic_millis());
                 }
                 // A proof counts only once the DRAINED that carries it is in
                 // the control queue. Otherwise COMMIT could go out without
                 // it, and nothing would send it later.
-                let mut proven = rotation.state.clone();
-                proven.drained(&attempt, proof.clone(), monotonic_millis())?;
                 // The connector's DRAINED may arrive before the relay has
                 // observed enough ACK progress for its own proof. That
                 // inbound message updates `peer_message_id`, but this
@@ -1579,27 +1607,37 @@ impl RelayActor {
                     .peer_pins
                     .frozen
                     .get()
-                    .map(str::to_owned)
                     .ok_or(tunnel_protocol::rotation::RotationError::MissingAttempt)?;
-                let message = wire::rotate_drained(&source, attempt, proof);
+                let message = wire::rotate_drained(source, attempt, proof);
                 let encoded = Self::encode_control_for_session(session, &message)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-                let slot = Self::rotation_control_slot(session, rotation, encoded)?;
-                Self::complete_rotation_reply(rotation, &message, slot.text())
+                // The encoded message now owns the wire representation.
+                // Move its cursor list into the staged state exactly once.
+                let ControlMessage::RotateDrained(drained) = message else {
+                    unreachable!("rotate_drained produces DRAINED");
+                };
+                let mut proven = rotation.state.clone();
+                proven.drained(&drained.attempt, drained.proof, monotonic_millis())?;
+                let mut slot = Self::rotation_control_slot(session, rotation, encoded)?;
+                slot.journal_reply_ids(rotation, Some(&drained.reply_to), &drained.message_id)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 rotation.state = proven;
                 slot.send();
-                rotation.last_message_id = message.message_id().to_owned();
+                rotation.last_message_id = drained.message_id;
             }
 
-            let status = rotation.state.status();
-            if status.phase == RotationPhase::Committing && !status.commit_sent {
+            if rotation.state.phase() == RotationPhase::Committing
+                && !rotation
+                    .state
+                    .attempt_status()
+                    .is_some_and(|attempt| attempt.commit_sent)
+            {
                 session.mark_freeze(FreezeStep::BothProofs);
                 let attempt = rotation
                     .attempt
                     .clone()
                     .ok_or(tunnel_protocol::rotation::RotationError::MissingAttempt)?;
-                let drain_set = rotation.state.drain_set(&attempt)?;
+                let drain_set = rotation.state.drain_set_ref(&attempt)?;
                 drain_set
                     .validate_with_limit(session.max_roster_entries)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
@@ -1621,15 +1659,15 @@ impl RelayActor {
                         direction: Direction::ConnectorToRelay,
                     },
                 ];
-                let source = rotation.peer_message_id.clone();
+                let source = &rotation.peer_message_id;
                 if source.is_empty() {
                     return Err(tunnel_protocol::rotation::RotationError::MissingAttempt);
                 }
-                let message = wire::rotate_commit(&source, attempt, &rotation.snapshot_id, refs);
+                let message = wire::rotate_commit(source, attempt, &rotation.snapshot_id, refs);
                 let encoded = Self::encode_control_for_session(session, &message)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-                let slot = Self::rotation_control_slot(session, rotation, encoded)?;
-                Self::complete_rotation_reply(rotation, &message, slot.text())
+                let mut slot = Self::rotation_control_slot(session, rotation, encoded)?;
+                slot.journal_reply(rotation, &message)
                     .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
                 rotation.state = committed;
                 slot.send();
@@ -1637,11 +1675,8 @@ impl RelayActor {
                 rotation.commit_message_id = message.message_id().to_owned();
                 rotation.last_message_id = message.message_id().to_owned();
                 let status_after_commit = rotation.state.status();
-                rotation.completed_rotation_diagnostics = Self::rotation_diagnostics_for(
-                    rotation,
-                    &status_after_commit,
-                    Some(&drain_set),
-                );
+                rotation.completed_rotation_diagnostics =
+                    Self::rotation_diagnostics_for(rotation, &status_after_commit);
                 // Both drain proofs are complete and the roster is still
                 // frozen, so every HTTP stream captured at QUIESCE is still
                 // present: record its position with the attempt's fences and
@@ -1674,7 +1709,7 @@ impl RelayActor {
     /// so it counts no refusal.
     pub(super) fn control_queue_fits(session: &DeviceSession, bytes: usize) -> bool {
         let budget = &session.queue_budget;
-        session.control_tx.capacity() > 0 && budget.used().saturating_add(bytes) <= budget.limit
+        session.control_tx.capacity() > 0 && budget.used().saturating_add(bytes) <= budget.limit()
     }
 
     /// Queue the RETIRE of an activated candidate unless it is already out.
@@ -1688,8 +1723,7 @@ impl RelayActor {
         if !rotation.retire_message_id.is_empty()
             || rotation
                 .state
-                .status()
-                .deadline_ms
+                .overlap_deadline_ms()
                 .is_none_or(|deadline_ms| monotonic_millis() >= deadline_ms)
         {
             return Ok(());
@@ -1702,8 +1736,8 @@ impl RelayActor {
         let message = wire::rotate_retire(source, attempt, &rotation.snapshot_id);
         let encoded = Self::encode_rotation_control(rotation, &message)
             .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-        let slot = Self::rotation_control_slot(session, rotation, encoded)?;
-        Self::complete_rotation_reply(rotation, &message, slot.text())
+        let mut slot = Self::rotation_control_slot(session, rotation, encoded)?;
+        slot.journal_reply(rotation, &message)
             .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
         slot.send();
         rotation.retire_message_id = message.message_id().to_owned();
@@ -1837,9 +1871,7 @@ impl RelayActor {
         now: u64,
         max_roster_entries: usize,
     ) -> RotationJournalDecision {
-        let Ok(canonical) =
-            wire::encode_control_message_with_roster_limit(message, max_roster_entries)
-        else {
+        let Ok(canonical) = CanonicalRequest::new(message, max_roster_entries) else {
             return RotationJournalDecision::Error(JournalError::OversizedMessage);
         };
         Self::prune_rotation_tombstones(rotation, now);
@@ -1858,46 +1890,21 @@ impl RelayActor {
         } else {
             &mut rotation.journal
         };
-        match journal.observe(message.idempotency_key(), canonical.as_bytes(), now) {
+        match journal.observe_request(canonical, now) {
             Ok(JournalObservation::New) => RotationJournalDecision::New,
             Ok(JournalObservation::PendingDuplicate) => RotationJournalDecision::PendingDuplicate,
             Ok(JournalObservation::CompletedDuplicate) => {
-                match journal.responses(message.idempotency_key(), now) {
-                    Ok(Some(responses)) => RotationJournalDecision::CompletedDuplicate(
-                        responses
-                            .into_iter()
-                            .map(|response| response.to_vec())
-                            .collect(),
-                    ),
-                    Ok(None) => RotationJournalDecision::PendingDuplicate,
+                match journal.response_handles(message.idempotency_key(), now) {
+                    Ok(responses) if responses.len() == 0 => {
+                        RotationJournalDecision::PendingDuplicate
+                    }
+                    Ok(responses) => {
+                        RotationJournalDecision::CompletedDuplicate(responses.cloned().collect())
+                    }
                     Err(error) => RotationJournalDecision::Error(error),
                 }
             }
             Err(error) => RotationJournalDecision::Error(error),
-        }
-    }
-
-    /// Cache the exact encoded reply for an inbound journaled message.  Some
-    /// rotation replies reference an owner-generated message rather than an
-    /// inbound request; `MissingMessage` is therefore intentionally benign.
-    /// Every other journal failure remains visible to the caller so a reply
-    /// cannot silently lose its idempotency record.
-    pub(super) fn complete_rotation_reply(
-        rotation: &mut RotationRuntime,
-        response: &ControlMessage,
-        encoded: &str,
-    ) -> Result<(), JournalError> {
-        let Some(reply_to) = response.reply_to().filter(|value| !value.is_empty()) else {
-            return Ok(());
-        };
-        match rotation.journal.append_response(
-            reply_to,
-            response.message_id(),
-            encoded.as_bytes(),
-            monotonic_millis(),
-        ) {
-            Ok(()) | Err(JournalError::MissingMessage) => Ok(()),
-            Err(error) => Err(error),
         }
     }
 
@@ -1919,7 +1926,7 @@ impl RelayActor {
         &mut self,
         key: &SessionKey,
         request: &ControlMessage,
-        response: &str,
+        response: &[u8],
     ) -> Result<(), JournalError> {
         // The request is retained as the canonical idempotency fingerprint.
         // Use the authenticated session profile here as well as on the
@@ -1930,7 +1937,7 @@ impl RelayActor {
             .session_for(key)
             .map(|session| session.max_roster_entries)
             .ok_or(JournalError::MissingMessage)?;
-        let canonical = wire::encode_control_message_with_roster_limit(request, max_roster_entries)
+        let canonical = CanonicalRequest::new(request, max_roster_entries)
             .map_err(|_| JournalError::OversizedMessage)?;
         let Some(session) = self.session_mut(key) else {
             return Err(JournalError::MissingMessage);
@@ -1939,10 +1946,7 @@ impl RelayActor {
             return Err(JournalError::MissingMessage);
         };
         let now = monotonic_millis();
-        match rotation
-            .journal
-            .observe(request.idempotency_key(), canonical.as_bytes(), now)?
-        {
+        match rotation.journal.observe_request(canonical, now)? {
             JournalObservation::New => {}
             JournalObservation::PendingDuplicate | JournalObservation::CompletedDuplicate => {
                 return Err(JournalError::ConflictingMessage);
@@ -1950,7 +1954,7 @@ impl RelayActor {
         }
         rotation
             .journal
-            .complete(request.idempotency_key(), response.as_bytes(), now)
+            .complete(request.idempotency_key(), response, now)
     }
 
     /// Whether `message` is the ROTATE_RETIRED this session still waits for.
@@ -2138,9 +2142,10 @@ impl RelayActor {
             return;
         }
         let result = self.with_rotation_mut(key, |_session, rotation| {
-            rotation.state.frozen(
+            let snapshot = Arc::new(frozen.snapshot);
+            rotation.state.frozen_shared(
                 &frozen.attempt,
-                frozen.snapshot.clone(),
+                Arc::clone(&snapshot),
                 direction,
                 monotonic_millis(),
             )?;
@@ -2149,13 +2154,13 @@ impl RelayActor {
             }
             rotation
                 .fences
-                .record_remote(direction.index(), frozen.snapshot.clone())
+                .record_remote(direction.index(), snapshot)
                 .map_err(
                     |_| tunnel_protocol::rotation::RotationError::ConflictingFrozenFence {
                         direction,
                     },
                 )?;
-            rotation.peer_message_id = frozen.message_id.clone();
+            rotation.peer_message_id = frozen.message_id;
             Ok::<(), tunnel_protocol::rotation::RotationError>(())
         });
         if let Err(error) = result {
@@ -2213,13 +2218,13 @@ impl RelayActor {
         let result = self.with_rotation_mut(key, |_session, rotation| {
             rotation
                 .state
-                .drained(&drained.attempt, drained.proof.clone(), monotonic_millis())?;
+                .drained(&drained.attempt, drained.proof, monotonic_millis())?;
             if !rotation.peer_pins.drained.pin(&drained.message_id) {
                 return Err(tunnel_protocol::rotation::RotationError::AttemptMismatch);
             }
             // The coordinator's COMMIT must reply to the connector's proof
             // when that proof is the event that completes both directions.
-            rotation.peer_message_id = drained.message_id.clone();
+            rotation.peer_message_id = drained.message_id;
             Ok::<(), tunnel_protocol::rotation::RotationError>(())
         });
         if let Err(error) = result {
@@ -2456,8 +2461,8 @@ impl RelayActor {
             };
             let encoded = Self::encode_rotation_control(rotation, &message)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-            let slot = Self::rotation_control_slot(session, rotation, encoded)?;
-            match Self::complete_rotation_reply(rotation, &message, slot.text()) {
+            let mut slot = Self::rotation_control_slot(session, rotation, encoded)?;
+            match slot.journal_reply(rotation, &message) {
                 Ok(()) => {}
                 // A deadline-forced retirement, or a COMPLETE that a full
                 // control queue refused for that long, comes after this
@@ -2866,7 +2871,7 @@ impl RelayActor {
                 retired_unpublished = true;
                 return Ok::<(), tunnel_protocol::rotation::RotationError>(());
             }
-            let Some(deadline_ms) = rotation.state.status().deadline_ms else {
+            let Some(deadline_ms) = rotation.state.attempt_status().map(|a| a.deadline_ms) else {
                 // An abort must end before the attempt's deadline. The
                 // connector ends its session there without the owner's
                 // ABORTED, so an owed one is of no use after it.
@@ -3159,8 +3164,7 @@ impl RelayActor {
                 let attempt = rotation.attempt.clone()?;
                 let remaining_ms = rotation
                     .state
-                    .status()
-                    .deadline_ms
+                    .overlap_deadline_ms()
                     .unwrap_or_default()
                     .saturating_sub(monotonic_millis());
                 Some((
@@ -3261,8 +3265,8 @@ impl RelayActor {
             };
             let encoded = Self::encode_rotation_control(rotation, &response)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
-            let slot = Self::rotation_control_slot(session, rotation, encoded)?;
-            Self::complete_rotation_reply(rotation, &response, slot.text())
+            let mut slot = Self::rotation_control_slot(session, rotation, encoded)?;
+            slot.journal_reply(rotation, &response)
                 .map_err(|_| tunnel_protocol::rotation::RotationError::Closed)?;
             slot.send();
             Self::retain_rotation_tombstone(rotation);

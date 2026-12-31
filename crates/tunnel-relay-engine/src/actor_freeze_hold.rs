@@ -57,10 +57,7 @@
 //! bound refusal are the only places the distinct scheduled-freeze reason is
 //! spoken; the fault refusals keep their existing bodies.
 
-use std::{
-    collections::{HashMap, VecDeque},
-    time::Duration,
-};
+use std::{collections::HashMap, time::Duration};
 
 // The hold's clock is tokio's, so a paused-time test drives the real deadline.
 use tokio::time::Instant;
@@ -243,7 +240,7 @@ pub(crate) const ROTATION_FREEZE_ECHO_CODE: &str = "ROTATION_FREEZE";
 /// The relay-wide hold: one FIFO per device and the counters.
 #[derive(Default)]
 pub(super) struct FreezeHold {
-    queues: IssuedMap<DeviceScope, VecDeque<HeldOpen>>,
+    queues: IssuedMap<DeviceScope, Vec<HeldOpen>>,
     // Ordinary and matched local proxy requests keep their relative FIFO order.
     // Account them separately so one busy exit cannot fill the ordinary hold.
     budgets: [HoldBudget; 2],
@@ -304,33 +301,23 @@ impl FreezeHold {
         now: Instant,
     ) -> u64 {
         let scope = key.scope();
-        let queue = self.take(&scope);
-        if queue.is_empty() {
-            return 0;
-        }
-        let mut keep = VecDeque::with_capacity(queue.len());
-        let mut refused = Vec::new();
-        for held in queue {
-            let revoked = held.key == *key
+        let mut queue = self.take(&scope);
+        let mut count = 0;
+        for held in queue.extract_if(.., |held| {
+            held.key == *key
                 && matches!(
                     &held.kind,
                     HeldKind::Stream { consumer, service_id, .. }
                         if consumer.principal_id == principal && *service_id == service
-                );
-            if revoked {
-                refused.push(held);
-            } else {
-                keep.push_back(held);
-            }
-        }
-        self.restore(scope, keep);
-        let count = refused.len();
-        for held in refused {
+                )
+        }) {
             self.record_wait(&held, now);
             self.counters.refused_on_revocation += 1;
             held.refuse(HoldRefusal::Revoked);
+            count += 1;
         }
-        count as u64
+        self.restore(scope, queue);
+        count
     }
 
     /// Drop held OPENs whose consumer has gone. Nothing was dispatched for
@@ -353,7 +340,7 @@ impl FreezeHold {
         }
     }
 
-    fn counts(queue: &VecDeque<HeldOpen>) -> [usize; 2] {
+    fn counts(queue: &[HeldOpen]) -> [usize; 2] {
         let large = queue.iter().filter(|held| held.busy_proxy).count();
         [queue.len() - large, large]
     }
@@ -406,21 +393,27 @@ impl FreezeHold {
             return Some(held);
         }
         *budget.tenants.entry(scope.tenant_id).or_default() += 1;
-        self.queues.entry(scope).or_default().push_back(held);
+        self.queues
+            .entry(scope)
+            .or_insert_with(|| Vec::with_capacity(1))
+            .push(held);
         budget.total += 1;
         self.counters.held += 1;
         None
     }
 
-    fn take(&mut self, scope: &DeviceScope) -> VecDeque<HeldOpen> {
+    fn take(&mut self, scope: &DeviceScope) -> Vec<HeldOpen> {
         let queue = self.queues.remove(scope).unwrap_or_default();
         self.forget(scope, Self::counts(&queue));
         queue
     }
 
-    fn restore(&mut self, scope: DeviceScope, queue: VecDeque<HeldOpen>) {
+    fn restore(&mut self, scope: DeviceScope, mut queue: Vec<HeldOpen>) {
         if queue.is_empty() {
             return;
+        }
+        if queue.capacity() > 4 && queue.len() <= queue.capacity() / 4 {
+            queue.shrink_to(queue.len() * 2);
         }
         for (count, budget) in Self::counts(&queue).into_iter().zip(&mut self.budgets) {
             if count > 0 {
@@ -485,7 +478,24 @@ impl RelayActor {
     /// on the maintenance tick and when the earliest hold deadline passes.
     pub(super) fn service_held_opens(&mut self, now: Instant) {
         if !self.freeze_hold.is_empty() {
-            let scopes: Vec<DeviceScope> = self.freeze_hold.queues.keys().cloned().collect();
+            // This runs after every command. A queue still waiting on
+            // the same freeze needs no work or temporary scope storage.
+            let scopes: Vec<_> = self
+                .freeze_hold
+                .queues
+                .iter()
+                .filter_map(|(scope, queue)| {
+                    if let Some(session) = self.sessions.get(scope)
+                        && attempt_frozen(session)
+                        && queue.iter().all(|held| {
+                            held.key == session.key && now < held.deadline && !held.is_closed()
+                        })
+                    {
+                        return None;
+                    }
+                    Some(scope.clone())
+                })
+                .collect();
             for scope in scopes {
                 self.service_held_scope(&scope, now);
             }
@@ -511,70 +521,45 @@ impl RelayActor {
     /// Settle the held OPENs of one device against its current session.
     pub(super) fn service_held_scope(&mut self, scope: &DeviceScope, now: Instant) {
         self.freeze_hold.sweep_cancelled(scope);
-        // Most passes while a device rotates have nothing to release.
-        // Avoid copying a whole FIFO on every unrelated actor command.
-        if let Some(session) = self.sessions.get(scope)
-            && attempt_frozen(session)
-            && self.freeze_hold.queues.get(scope).is_some_and(|queue| {
-                queue
-                    .iter()
-                    .all(|held| held.key == session.key && now < held.deadline)
-            })
-        {
-            return;
-        }
-        let queue = self.freeze_hold.take(scope);
+        let mut queue = self.freeze_hold.take(scope);
         if queue.is_empty() {
             return;
         }
-        let mut keep = VecDeque::with_capacity(queue.len());
-        let mut readmit = Vec::new();
-        for held in queue {
-            let session = self
-                .sessions
-                .get(scope)
-                .filter(|session| session.key == held.key);
-            match session {
-                None => {
-                    // The device session ended (or was replaced) while the
-                    // request was held. Nothing reached the device, so the
-                    // answer is a `not_dispatched` refusal; a successor
-                    // session never inherits a held request.  With no session
-                    // left the device is offline (M6-C147); with a successor
-                    // it is connected and the request may simply be retried.
-                    let refusal = if self.sessions.contains_key(scope) {
-                        HoldRefusal::SessionReplaced
-                    } else {
-                        HoldRefusal::SessionEnded
-                    };
-                    self.freeze_hold.record_wait(&held, now);
-                    self.freeze_hold.counters.released_on_session_loss += 1;
-                    held.refuse(refusal);
-                }
-                Some(session) if attempt_frozen(session) => {
-                    if now >= held.deadline {
-                        self.freeze_hold.record_wait(&held, now);
-                        self.freeze_hold.counters.refused_after_bound += 1;
-                        held.refuse(HoldRefusal::RotationFreeze);
-                    } else {
-                        keep.push_back(held);
-                    }
-                }
-                Some(session) => {
-                    // The attempt's freeze is over. `Retiring` is reached only
-                    // through COMMITTED and `Recovering` only through a fault;
-                    // `Active` here means the abort completed.
-                    let release = match session.rotation.as_ref().map(|r| r.state.phase()) {
-                        Some(RotationPhase::Retiring) => Release::Commit,
-                        Some(RotationPhase::Recovering) => Release::Recovery,
-                        _ => Release::Abort,
-                    };
-                    readmit.push((held, release));
-                }
+        // All survivors belong to one session in one phase. Remove
+        // stale and expired entries in order, then return or consume
+        // the original FIFO without a second queue of held requests.
+        let session = self.sessions.get(scope).map(Box::as_ref);
+        let frozen = session.is_some_and(attempt_frozen);
+        for held in queue.extract_if(.., |held| {
+            session.is_none_or(|current| current.key != held.key)
+                || (frozen && now >= held.deadline)
+        }) {
+            self.freeze_hold.record_wait(&held, now);
+            if session.is_some_and(|current| current.key == held.key) {
+                self.freeze_hold.counters.refused_after_bound += 1;
+                held.refuse(HoldRefusal::RotationFreeze);
+            } else {
+                // A successor never inherits an OPEN. Report offline only
+                // if no session remains for the device (M6-C147).
+                self.freeze_hold.counters.released_on_session_loss += 1;
+                held.refuse(if session.is_some() {
+                    HoldRefusal::SessionReplaced
+                } else {
+                    HoldRefusal::SessionEnded
+                });
             }
         }
-        self.freeze_hold.restore(scope.clone(), keep);
-        for (held, release) in readmit {
+        let Some(session) = session else { return };
+        if frozen {
+            self.freeze_hold.restore(scope.clone(), queue);
+            return;
+        }
+        let release = match session.rotation.as_ref().map(|r| r.state.phase()) {
+            Some(RotationPhase::Retiring) => Release::Commit,
+            Some(RotationPhase::Recovering) => Release::Recovery,
+            _ => Release::Abort,
+        };
+        for held in queue {
             self.freeze_hold.record_wait(&held, now);
             match release {
                 Release::Commit => self.freeze_hold.counters.released_on_commit += 1,
@@ -627,10 +612,10 @@ impl RelayActor {
     /// Answer every remaining held request at relay shutdown. Sessions are
     /// closed first, so each one is a session loss.
     pub(super) fn release_held_opens_at_shutdown(&mut self) {
-        let scopes: Vec<DeviceScope> = self.freeze_hold.queues.keys().cloned().collect();
         let now = Instant::now();
-        for scope in scopes {
-            for held in self.freeze_hold.take(&scope) {
+        for (scope, queue) in std::mem::take(&mut self.freeze_hold.queues) {
+            self.freeze_hold.forget(&scope, FreezeHold::counts(&queue));
+            for held in queue {
                 if held.is_closed() {
                     self.freeze_hold.counters.cancelled += 1;
                     continue;

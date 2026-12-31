@@ -37,8 +37,8 @@ use uuid::Uuid;
 use super::{
     CarrierKey, Command, ConsumerStreamRegistration, ControlOutbound, ControlRegistration,
     DataCarrier, DataOutbound, DataRegistration, DeviceSession, M2Stream, PendingCatalogTicket,
-    RelayActor, RelayError, RotationRuntime, RuntimeProfile, SessionKey, TerminalCleanup, Ticket,
-    monotonic_millis,
+    RelayActor, RelayError, RotationRuntime, RuntimeProfile, SessionIdentity, SessionKey,
+    TerminalCleanup, Ticket, monotonic_millis,
     runtime::{self, CarrierContext},
     stream_identity_tests::{
         admitted_control_actor, enable_active_rotation, session_attempt, shared_device_fixture,
@@ -154,12 +154,12 @@ impl PendingOpenFixture {
             owner_epoch: 1,
             last_seen_at: Some(now),
         };
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id,
             device_id,
             session_id: format!("{label}-session"),
             epoch: 1,
-        };
+        });
         let (mut actor, control) = admitted_control_actor(identity, key.clone());
         let (data_tx, data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         let carrier = CarrierKey {
@@ -269,7 +269,7 @@ impl PendingOpenFixture {
         assert!(!stream.terminal);
         assert!(!stream.terminal_fin_failure);
         assert!(!stream.closed.is_cancelled());
-        assert!(!stream.admission_lease.is_cancelled());
+        assert!(!stream.open_refusal.admission_claimed());
         assert_eq!(stream.budget_bytes, 0);
         assert!(zero_sequence_state(&stream.sequence.snapshot()));
     }
@@ -357,7 +357,7 @@ impl PendingOpenFixture {
         assert!(!stream.terminal_fin_failure);
         assert!(stream.closed.is_cancelled());
         assert!(
-            stream.admission_lease.is_cancelled(),
+            stream.open_refusal.admission_claimed(),
             "the unclaimed-lease expiry must not fire a second reclamation"
         );
         assert_eq!(stream.budget_bytes, 0);
@@ -858,7 +858,7 @@ async fn pending_recovery_queues_exact_forget_before_an_atomic_control_pair() {
     // retry spends only the remainder of the original episode deadline.
     let budget = fixture.session().queue_budget.clone();
     assert_eq!(budget.used(), 0);
-    assert!(budget.reserve_control(budget.limit));
+    assert!(budget.reserve_control(budget.limit()));
     let deadline = fixture
         .session()
         .rotation
@@ -875,7 +875,7 @@ async fn pending_recovery_queues_exact_forget_before_an_atomic_control_pair() {
         None
     );
     assert_eq!(control_rx.capacity(), 2);
-    budget.release(budget.limit);
+    budget.release(budget.limit());
     assert_eq!(
         fixture
             .actor
@@ -1108,12 +1108,12 @@ impl CandidateFixture {
             })
             .await
             .expect("claim owner");
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id,
             device_id,
             session_id,
             epoch: claim.token.epoch,
-        };
+        });
         let device = catalog
             .resolve_device(&spki, Utc::now())
             .await
@@ -1857,11 +1857,11 @@ async fn candidate_ticket_result_after_session_epoch_change_installs_nothing_on_
         .await
         .expect("successor claim");
     assert_eq!(successor_claim.token.epoch, old_key.epoch + 1);
-    let successor_key = SessionKey {
+    let successor_key = SessionKey::new(SessionIdentity {
         session_id: successor_session_id,
         epoch: successor_claim.token.epoch,
-        ..old_key.clone()
-    };
+        ..(*old_key).clone()
+    });
     let successor_device = fixture
         .catalog
         .resolve_device(&spki, Utc::now())
@@ -2095,12 +2095,12 @@ async fn session_waiting_for_its_first_data_socket()
         })
         .await
         .expect("claim owner");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id,
         epoch: claim.token.epoch,
-    };
+    });
     let device = catalog
         .resolve_device(&spki, Utc::now())
         .await

@@ -101,8 +101,7 @@ impl RelayActor {
                             rotation.candidate = None;
                         } else if rotation
                             .state
-                            .status()
-                            .deadline_ms
+                            .overlap_deadline_ms()
                             .is_some_and(|deadline_ms| now_ms >= deadline_ms)
                         {
                             // The absolute overlap budget already elapsed
@@ -144,8 +143,7 @@ impl RelayActor {
                             if !candidate_failure && phase != RotationPhase::Aborting {
                                 let remaining_ms = rotation
                                     .state
-                                    .status()
-                                    .deadline_ms
+                                    .overlap_deadline_ms()
                                     .unwrap_or(now_ms)
                                     .saturating_sub(now_ms);
                                 // Physical candidate loss is an unsolicited
@@ -248,37 +246,22 @@ impl RelayActor {
                 );
                 match wire::encode_control_message_with_roster_limit(&message, max_roster_entries) {
                     Ok(encoded) => {
-                        let queued = self
-                            .session_for(&key)
-                            .map(|session| {
-                                queue_control(
-                                    &session.control_tx,
-                                    &session.queue_budget,
-                                    encoded.clone(),
-                                )
-                                .is_ok()
-                            })
-                            .unwrap_or(false);
-                        if queued {
-                            if let Some(session) = self.session_mut(&key)
-                                && let Some(rotation) = session.rotation.as_mut()
-                            {
-                                if Self::complete_rotation_reply(rotation, &message, &encoded)
-                                    .is_err()
-                                {
-                                    candidate_failure = true;
-                                } else {
-                                    // This loss is what moved the attempt
-                                    // into `Aborting`, so no abort was
-                                    // queued for it before.
-                                    let _ = rotation.abort.on_event(AbortEvent::Queued(
-                                        message.message_id().to_owned(),
-                                    ));
-                                    rotation.last_message_id = message.message_id().to_owned();
-                                }
-                            } else {
-                                candidate_failure = true;
-                            }
+                        if let Some(session) = self.session_mut(&key)
+                            && let Some(rotation) = session.rotation.as_mut()
+                            && let Ok(mut slot) = reserve_control_slot(
+                                &session.control_tx,
+                                &session.queue_budget,
+                                encoded,
+                            )
+                            && slot.journal_reply(rotation, &message).is_ok()
+                        {
+                            slot.send();
+                            // This loss moved the attempt into Aborting, so
+                            // no abort was queued for it before.
+                            let _ = rotation
+                                .abort
+                                .on_event(AbortEvent::Queued(message.message_id().to_owned()));
+                            rotation.last_message_id = message.message_id().to_owned();
                         } else {
                             candidate_failure = true;
                         }
@@ -585,13 +568,13 @@ impl RelayActor {
             }
             queue_budget.release(stream.budget_bytes);
             stream.budget_bytes = 0;
-            for (_, waiter) in stream.pending_records.drain(..) {
+            for (_, waiter) in stream.pending_records.drain() {
                 let _ = waiter.send(Err(EchoOutcome::Failure {
                     code: "REVERSE_CHANNEL_INTERRUPTED",
                     execution: "unknown",
                 }));
             }
-            for waiter in stream.response_records.drain(..) {
+            for waiter in stream.response_records.drain() {
                 let _ = waiter.send(Err(EchoOutcome::Failure {
                     code: "REVERSE_CHANNEL_INTERRUPTED",
                     execution: "unknown",
@@ -905,7 +888,6 @@ impl RelayActor {
     pub(super) fn rotation_diagnostics_for(
         rotation: &RotationRuntime,
         status: &RotationStatus,
-        completed_drain_set: Option<&DrainSet>,
     ) -> Option<RelayRotationSnapshot> {
         if rotation.snapshot_id.is_empty() && rotation.attempt.is_none() {
             return None;
@@ -924,12 +906,10 @@ impl RelayActor {
                 })
                 .unwrap_or_default()
         };
-        let drain_set = completed_drain_set.cloned().or_else(|| {
-            rotation
-                .attempt
-                .as_ref()
-                .and_then(|attempt| rotation.state.drain_set(attempt).ok())
-        });
+        let drain_set = rotation
+            .attempt
+            .as_ref()
+            .and_then(|attempt| rotation.state.drain_set_ref(attempt).ok());
         let ack_sequences = |proof: Option<&DrainProof>| {
             proof
                 .map(|proof| {
@@ -954,14 +934,10 @@ impl RelayActor {
                 rotation.fences.remote(Direction::ConnectorToRelay.index()),
             ),
             relay_ack_sequences: ack_sequences(
-                drain_set
-                    .as_ref()
-                    .map(|drain_set| &drain_set.relay_to_connector),
+                drain_set.map(|drain_set| &drain_set.relay_to_connector),
             ),
             connector_ack_sequences: ack_sequences(
-                drain_set
-                    .as_ref()
-                    .map(|drain_set| &drain_set.connector_to_relay),
+                drain_set.map(|drain_set| &drain_set.connector_to_relay),
             ),
             writer_barrier_flushed: status.writers_frozen,
             candidate_ready: status.candidate_ready,
@@ -1098,7 +1074,7 @@ impl RelayActor {
                     return rotation.completed_rotation_diagnostics.clone();
                 }
                 let status = status.as_ref()?;
-                Self::rotation_diagnostics_for(rotation, status, None)
+                Self::rotation_diagnostics_for(rotation, status)
             });
             // In-use slots of the bounded outbound channels, taken from the
             // live senders. Sender permits count as in use along with queued
@@ -1159,7 +1135,7 @@ impl RelayActor {
                     replay_bytes_relay_to_connector: stream_replay_bytes,
                     queue_bytes: stream.budget_bytes,
                     terminal: stream.terminal,
-                    admission_claimed: stream.admission_lease.is_cancelled(),
+                    admission_claimed: stream.open_refusal.admission_claimed(),
                     authorization_failure_code: stream.authorization_failure_code,
                     authorization_in_flight: stream.authorization_in_flight,
                     authorization_started_at_ms: stream.authorization_started_at_ms,
@@ -2002,8 +1978,39 @@ pub(super) struct ControlSlot<'a> {
 }
 
 impl ControlSlot<'_> {
-    pub(super) fn text(&self) -> &str {
-        self.queued.text()
+    /// The queue reservation exists before the first reply becomes
+    /// replayable. Even an expired, forced COMPLETE keeps its original text.
+    pub(super) fn journal_reply(
+        &mut self,
+        rotation: &mut RotationRuntime,
+        response: &ControlMessage,
+    ) -> Result<(), JournalError> {
+        self.journal_reply_ids(rotation, response.reply_to(), response.message_id())
+    }
+
+    pub(super) fn journal_reply_ids(
+        &mut self,
+        rotation: &mut RotationRuntime,
+        reply_to: Option<&str>,
+        message_id: &str,
+    ) -> Result<(), JournalError> {
+        let Some(request) = reply_to.filter(|value| !value.is_empty()) else {
+            return Ok(());
+        };
+        let text = &mut self.queued.0.content;
+        let mut encoded = bytes::Bytes::from(std::mem::take(text));
+        let result = rotation.journal.append_shared_response(
+            request,
+            message_id,
+            &mut encoded,
+            monotonic_millis(),
+        );
+        *text = encoded.try_into().expect("journal preserves UTF-8");
+        // A reply to an owner-generated message has no inbound entry.
+        match result {
+            Err(JournalError::MissingMessage) => Ok(()),
+            other => other,
+        }
     }
 
     pub(super) fn send(self) {
@@ -2017,7 +2024,7 @@ impl ControlSlot<'_> {
 pub(super) fn reserve_control_slot<'a>(
     sender: &'a mpsc::Sender<ControlOutbound>,
     budget: &'a QueueBudget,
-    text: String,
+    text: impl std::ops::Deref<Target = str> + Into<axum::extract::ws::Utf8Bytes>,
 ) -> Result<ControlSlot<'a>, QueueRefusal> {
     if !budget.reserve_control(text.len()) {
         budget.pressure().record_control_refusal();
@@ -2100,55 +2107,77 @@ pub(super) fn queue_sequence_update(
     frame: Frame,
     use_control_reserve: bool,
 ) -> bool {
+    try_queue_sequence_update(sender, budget, sequence, frame, use_control_reserve).is_ok()
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum SequenceUpdateError {
+    Invalid,
+    Refused(QueueRefusal),
+}
+
+/// The inline RESET reply must distinguish an invalid sequence, a blocked
+/// writer (retry) and an unannounced disconnect (fence).
+pub(super) fn try_queue_sequence_update(
+    sender: &mpsc::Sender<DataOutbound>,
+    budget: &QueueBudget,
+    sequence: &mut StreamState,
+    frame: Frame,
+    use_control_reserve: bool,
+) -> Result<(), SequenceUpdateError> {
+    use SequenceUpdateError::{Invalid, Refused};
     debug_assert!(matches!(
         frame.kind,
         FrameKind::Fin | FrameKind::Reset | FrameKind::WindowUpdate
     ));
-    let Ok(encoded) = frame.encode() else {
-        return false;
-    };
-    let reserved = if use_control_reserve {
-        budget.reserve_control(encoded.len())
-    } else {
-        budget.reserve_data(encoded.len())
-    };
-    if !reserved {
-        budget.pressure().record_data_refusal();
-        return false;
-    }
+    let encoded = frame.encode().map_err(|_| Invalid)?;
     let bytes = encoded.len();
-    let queued = QueuedBytes::new(encoded, budget.clone());
-    let Ok(permit) = sender.try_reserve() else {
-        budget.pressure().record_data_refusal();
-        return false;
-    };
-    // An ordinary RESET needs its encoded bytes in the data lane. Its
-    // two-byte replay reason has separate reserved capacity. Charging the
-    // reason first would turn the final 66 or 67 free bytes into a refusal.
     let retained = if frame.kind == FrameKind::Reset {
         frame.payload.len()
     } else {
         0
     };
-    if retained != 0 && !budget.reserve_control(retained) {
+    // A peer RESET reply has two charges in the same lane. An ordinary
+    // RESET must reserve its data-lane writer bytes first: charging the
+    // reason first would turn the last 66 or 67 bytes into a refusal.
+    let reserved = if use_control_reserve {
+        budget.reserve_control(bytes + retained)
+    } else {
+        budget.reserve_data(bytes)
+    };
+    if !reserved {
         budget.pressure().record_data_refusal();
-        return false;
+        return Err(Refused(QueueRefusal::Budget));
     }
-    if sequence
-        .send_owned_frame(Direction::RelayToConnector, frame)
-        .is_err()
-    {
-        if retained != 0 {
+    let queued = QueuedBytes::new(encoded, budget.clone());
+    if !use_control_reserve && retained > 0 && !budget.reserve_control(retained) {
+        budget.pressure().record_data_refusal();
+        return Err(Refused(QueueRefusal::Budget));
+    }
+    let permit = sender.try_reserve().map_err(|error| {
+        budget.pressure().record_data_refusal();
+        if retained > 0 {
             budget.release(retained);
         }
-        return false;
-    }
+        Refused(match error {
+            mpsc::error::TrySendError::Full(_) => QueueRefusal::Full,
+            mpsc::error::TrySendError::Closed(_) => QueueRefusal::Closed,
+        })
+    })?;
+    sequence
+        .send_owned_frame(Direction::RelayToConnector, frame)
+        .map_err(|_| {
+            if retained > 0 {
+                budget.release(retained);
+            }
+            Invalid
+        })?;
     permit.send(DataOutbound::Binary(queued));
     budget.pressure().record_data_enqueue(bytes);
     budget
         .pressure()
         .latch_data_depth(data_occupancy(sender).in_use);
-    true
+    Ok(())
 }
 
 pub(super) fn queue_data(

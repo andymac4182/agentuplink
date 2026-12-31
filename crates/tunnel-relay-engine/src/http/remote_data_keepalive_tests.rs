@@ -294,12 +294,12 @@ impl SplitIngress {
             fixture,
             ingress,
             data,
-            key: crate::actor::SessionKey {
+            key: crate::actor::SessionKey::new(crate::actor::SessionIdentity {
                 tenant_id: tenant_id(),
                 device_id: device_id(),
                 session_id: control.session_id,
                 epoch: control.epoch,
-            },
+            }),
             attached,
             _control_rx: control.rx,
         }
@@ -442,12 +442,12 @@ async fn mpath10_both_relays_read_a_carrier_that_they_cannot_write_to() {
     };
     let snapshot = wait_snapshot(&owner, attached).await;
     let session = find_session(&snapshot, device_id()).expect("the session");
-    let key = crate::actor::SessionKey {
+    let key = crate::actor::SessionKey::new(crate::actor::SessionIdentity {
         tenant_id: tenant_id(),
         device_id: device_id(),
         session_id: session.session_id.clone(),
         epoch: session.epoch,
-    };
+    });
     // Fill the owner's queue, the stream between the relays, and the socket.
     let mut queued = 0;
     while timeout(
@@ -693,12 +693,12 @@ async fn a_revoked_exit_behind_another_relay_gets_no_queued_frame() {
         find_session(snapshot, device_id()).is_some_and(|session| session.sockets == 2)
     })
     .await;
-    let key = crate::actor::SessionKey {
+    let key = crate::actor::SessionKey::new(crate::actor::SessionIdentity {
         tenant_id: tenant_id(),
         device_id: device_id(),
         session_id: control.session_id.clone(),
         epoch: control.epoch,
-    };
+    });
     let mut waiting = fixture
         .handle
         .queue_data_for_test(key.clone(), vec![vec![7; FRAME]; FRAMES])
@@ -942,12 +942,12 @@ async fn a_planned_stop_sends_everything_whatever_the_ingress_says_meanwhile() {
             find_session(snapshot, device_id()).is_some_and(|session| session.sockets == 2)
         })
         .await;
-        let key = crate::actor::SessionKey {
+        let key = crate::actor::SessionKey::new(crate::actor::SessionIdentity {
             tenant_id: tenant_id(),
             device_id: device_id(),
             session_id: control.session_id.clone(),
             epoch: control.epoch,
-        };
+        });
         let handle = &fixture.handle;
         handle
             .queue_data_for_test(key.clone(), vec![vec![7; FRAME]; FRAMES])
@@ -998,12 +998,12 @@ async fn a_frame_refused_by_a_planned_stop_does_not_cost_the_exit_its_queue() {
         find_session(snapshot, device_id()).is_some_and(|session| session.sockets == 2)
     })
     .await;
-    let key = crate::actor::SessionKey {
+    let key = crate::actor::SessionKey::new(crate::actor::SessionIdentity {
         tenant_id: tenant_id(),
         device_id: device_id(),
         session_id: control.session_id.clone(),
         epoch: control.epoch,
-    };
+    });
     let handle = &fixture.handle;
     handle
         .queue_data_for_test(key.clone(), vec![vec![7; FRAME]; FRAMES])

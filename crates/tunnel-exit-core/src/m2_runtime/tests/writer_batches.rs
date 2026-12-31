@@ -112,8 +112,36 @@ fn a_blocked_batch_counts_as_queued_until_it_is_written() {
     let mut write = Box::pin(send_queued(&mut socket, first, &mut queue));
     assert!(write.as_mut().now_or_never().is_none());
     assert_eq!(budget.current(), 101 * 1024);
+    assert!(budget.carrier_drained.notified().now_or_never().is_none());
     drop(write);
+    assert!(budget.carrier_drained.notified().now_or_never().is_some());
     // About one record was taken, and no more.
     assert_eq!(socket.fed.len() * 1024, crate::WRITE_BATCH_BYTES);
     assert_eq!(budget.current(), 85 * 1024);
+}
+
+#[test]
+fn a_frame_using_another_budget_stays_charged_until_its_own_write() {
+    let first = Arc::new(QueueBudget::new(1024));
+    let other = Arc::new(QueueBudget::new(1024));
+    let (tx, mut queue) = mpsc::channel(2);
+    tx.try_send(CarrierCommand::Frame(frame(&other, vec![1; 58])))
+        .unwrap();
+    let mut socket = Socket::default();
+    let after = send_queued(&mut socket, frame(&first, vec![0; 60]), &mut queue)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(socket.fed, [vec![0; 60]]);
+    assert_eq!(first.current(), 0);
+    assert_eq!(other.current(), 58);
+    let Some(CarrierCommand::Frame(next)) = after else {
+        panic!("the next frame must follow the batch");
+    };
+    send_queued(&mut socket, next, &mut queue)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(socket.flushed, [1, 2]);
+    assert_eq!(other.current(), 0);
 }

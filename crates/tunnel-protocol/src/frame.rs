@@ -4,6 +4,7 @@
 //! fragmentation is therefore outside this codec; callers must provide the
 //! complete message to [`Frame::decode`].
 
+use bytes::{Buf, Bytes};
 use core::fmt;
 
 /// The protocol major version implemented by this crate.
@@ -281,6 +282,10 @@ impl Frame {
 
     /// Validate all framing and kind-specific invariants.
     pub fn validate(&self) -> Result<(), FrameError> {
+        self.validate_with_payload(&self.payload)
+    }
+
+    fn validate_with_payload(&self, payload: &[u8]) -> Result<(), FrameError> {
         if self.version != PROTOCOL_MAJOR {
             return Err(FrameError::UnsupportedVersion(self.version));
         }
@@ -290,9 +295,9 @@ impl Frame {
         if self.stream_id == 0 {
             return Err(FrameError::ZeroStreamId);
         }
-        if self.payload.len() > MAX_PAYLOAD_LEN {
+        if payload.len() > MAX_PAYLOAD_LEN {
             return Err(FrameError::PayloadTooLarge {
-                length: self.payload.len(),
+                length: payload.len(),
                 maximum: MAX_PAYLOAD_LEN,
             });
         }
@@ -310,7 +315,7 @@ impl Frame {
                 if self.sequence == 0 {
                     return Err(FrameError::ZeroSequence { kind: self.kind });
                 }
-                if !self.payload.is_empty() {
+                if !payload.is_empty() {
                     return Err(FrameError::UnexpectedPayload { kind: self.kind });
                 }
                 if self.window != 0 {
@@ -321,7 +326,7 @@ impl Frame {
                 if self.sequence != 0 {
                     return Err(FrameError::UnexpectedSequence { kind: self.kind });
                 }
-                if !self.payload.is_empty() {
+                if !payload.is_empty() {
                     return Err(FrameError::UnexpectedPayload { kind: self.kind });
                 }
                 if self.window != 0 {
@@ -332,7 +337,7 @@ impl Frame {
                 if self.sequence != 0 {
                     return Err(FrameError::UnexpectedSequence { kind: self.kind });
                 }
-                if !self.payload.is_empty() {
+                if !payload.is_empty() {
                     return Err(FrameError::UnexpectedPayload { kind: self.kind });
                 }
                 if self.ack != 0 {
@@ -343,11 +348,11 @@ impl Frame {
                 if self.sequence == 0 {
                     return Err(FrameError::ZeroSequence { kind: self.kind });
                 }
-                if self.payload.len() != 2 {
+                if payload.len() != 2 {
                     return Err(FrameError::InvalidPayloadLength {
                         kind: self.kind,
                         expected: 2,
-                        actual: self.payload.len(),
+                        actual: payload.len(),
                     });
                 }
                 if self.window != 0 {
@@ -366,27 +371,46 @@ impl Frame {
 
     /// Encode this frame in network byte order.
     pub fn encode(&self) -> Result<Vec<u8>, FrameError> {
-        self.validate()?;
-        self.encode_validated(self.epoch, self.generation)
+        self.encode_for_carrier(self.epoch, self.generation)
+    }
+
+    /// Encode a borrowed DATA payload directly into the wire allocation.
+    /// The caller can keep its original bytes charged until the writer
+    /// accepts this frame and any terminal frame that must accompany it.
+    pub fn encode_data(
+        epoch: u64,
+        generation: u64,
+        stream_id: u64,
+        sequence: u64,
+        ack: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, FrameError> {
+        Self::data(epoch, generation, stream_id, sequence, ack, Vec::new())
+            .encode_with_payload(epoch, generation, payload)
     }
 
     /// Encode this validated frame for a replacement carrier. Logical stream
     /// and sequence fields remain unchanged; only the authenticated carrier
     /// epoch and generation are substituted in the wire header.
     pub fn encode_for_carrier(&self, epoch: u64, generation: u64) -> Result<Vec<u8>, FrameError> {
-        self.validate()?;
-        self.encode_validated(epoch, generation)
+        self.encode_with_payload(epoch, generation, &self.payload)
     }
 
-    fn encode_validated(&self, epoch: u64, generation: u64) -> Result<Vec<u8>, FrameError> {
+    fn encode_with_payload(
+        &self,
+        epoch: u64,
+        generation: u64,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, FrameError> {
+        self.validate_with_payload(payload)?;
         let payload_len =
-            u32::try_from(self.payload.len()).map_err(|_| FrameError::PayloadTooLarge {
-                length: self.payload.len(),
+            u32::try_from(payload.len()).map_err(|_| FrameError::PayloadTooLarge {
+                length: payload.len(),
                 maximum: MAX_PAYLOAD_LEN,
             })?;
         // Initialize only the fixed header. The payload is written exactly
         // once when appended, without zeroing a full DATA frame first.
-        let mut encoded = Vec::with_capacity(HEADER_LEN + self.payload.len());
+        let mut encoded = Vec::with_capacity(HEADER_LEN + payload.len());
         encoded.resize(HEADER_LEN, 0);
         encoded[0..4].copy_from_slice(&MAGIC);
         encoded[4] = self.version;
@@ -401,12 +425,63 @@ impl Frame {
         encoded[44..52].copy_from_slice(&self.ack.to_be_bytes());
         encoded[52..60].copy_from_slice(&self.window.to_be_bytes());
         encoded[60..64].copy_from_slice(&payload_len.to_be_bytes());
-        encoded.extend_from_slice(&self.payload);
+        encoded.extend_from_slice(payload);
         Ok(encoded)
     }
 
     /// Decode one complete frame and reject trailing or truncated bytes.
     pub fn decode(encoded: &[u8]) -> Result<Self, FrameError> {
+        Self::decode_with(encoded, |bytes| bytes[HEADER_LEN..].to_vec())
+    }
+
+    /// Decode an owned WebSocket message, reusing its allocation when that
+    /// allocation is unique and reasonably sized for the payload. The fixed
+    /// header is compacted away in place; shared or oversized backing buffers
+    /// fall back to a bounded payload copy. Framing is validated before the
+    /// owned input is consumed.
+    pub fn decode_owned(encoded: Bytes) -> Result<Self, FrameError> {
+        Self::decode_with(encoded, |wire| {
+            let len = wire.len() - HEADER_LEN;
+            if len == 0 {
+                return Vec::new();
+            }
+            let mut owned = match wire.try_into_mut() {
+                Ok(owned) => owned,
+                Err(shared) => {
+                    // Reuse the copy for a short suffix. For a medium
+                    // payload, stay within the next 64-byte boundary and
+                    // cap spare space at 1/32. Leave aligned and tiny
+                    // payloads alone. A full frame can use the entire
+                    // header's worth of space, as in the unique path.
+                    let capacity = if len >= 256 * HEADER_LEN {
+                        len + HEADER_LEN
+                    } else if len >= 16 * HEADER_LEN {
+                        len.next_multiple_of(HEADER_LEN).min(len + len / 32)
+                    } else {
+                        len
+                    };
+                    let mut payload = Vec::with_capacity(capacity);
+                    payload.extend_from_slice(&shared[HEADER_LEN..]);
+                    return payload;
+                }
+            };
+            owned.advance(HEADER_LEN);
+            let payload = Vec::from(owned);
+            // Check the full allocation after conversion. An advanced slice
+            // can hide a large consumed prefix from BytesMut::capacity().
+            if payload.capacity() > (2 * len + HEADER_LEN).min(MAX_FRAME_LEN) {
+                payload.as_slice().to_vec()
+            } else {
+                payload
+            }
+        })
+    }
+
+    fn decode_with<B: AsRef<[u8]>>(
+        wire: B,
+        take_payload: impl FnOnce(B) -> Vec<u8>,
+    ) -> Result<Self, FrameError> {
+        let encoded = wire.as_ref();
         if encoded.len() < HEADER_LEN {
             return Err(FrameError::Truncated {
                 minimum: HEADER_LEN,
@@ -468,7 +543,7 @@ impl Frame {
             sequence: u64::from_be_bytes(encoded[36..44].try_into().expect("slice length")),
             ack: u64::from_be_bytes(encoded[44..52].try_into().expect("slice length")),
             window: u64::from_be_bytes(encoded[52..60].try_into().expect("slice length")),
-            payload: encoded[HEADER_LEN..].to_vec(),
+            payload: take_payload(wire),
         };
         frame.validate()?;
         Ok(frame)
@@ -607,6 +682,20 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_data_matches_owned_encoding_and_refusals() {
+        for len in [0, 1, MAX_PAYLOAD_LEN, MAX_PAYLOAD_LEN + 1] {
+            let payload = vec![0xab; len];
+            for (stream_id, sequence) in [(0, 1), (7, 0), (7, 1), (u64::MAX, u64::MAX)] {
+                let frame = Frame::data(13, 17, stream_id, sequence, 19, payload.clone());
+                assert_eq!(
+                    Frame::encode_data(13, 17, stream_id, sequence, 19, &payload),
+                    frame.encode(),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn golden_data_header_is_network_order_and_fixed_width() {
         let frame = sample_data(vec![0xaa, 0xbb]);
         let encoded = frame.encode().expect("valid frame");
@@ -652,6 +741,81 @@ mod tests {
             too_large.encode(),
             Err(FrameError::PayloadTooLarge { .. })
         ));
+    }
+
+    #[test]
+    fn owned_decode_reuses_a_unique_bounded_wire_allocation() {
+        let frame = sample_data(vec![0x3c; 32 * 1024]);
+        let encoded = frame.encode().expect("valid frame");
+        let wire_allocation = encoded.as_ptr();
+        let decoded = Frame::decode_owned(Bytes::from(encoded)).expect("owned decode");
+
+        assert_eq!(decoded, frame);
+        assert_eq!(decoded.payload.as_ptr(), wire_allocation);
+        assert!(decoded.payload.capacity() <= MAX_FRAME_LEN);
+    }
+
+    #[test]
+    fn shared_decode_leaves_bounded_room_for_a_short_suffix() {
+        for len in [1, 64, 1024, 16 * 1024, MAX_PAYLOAD_LEN] {
+            let frame = sample_data(vec![0x3c; len]);
+            let wire = Bytes::from(frame.encode().unwrap());
+            let mut decoded = Frame::decode_owned(wire.clone()).unwrap();
+            assert_eq!(decoded, frame);
+            assert!(decoded.payload.capacity() <= len + len / 256);
+            assert!(decoded.payload.capacity() <= MAX_FRAME_LEN);
+            if len >= 16 * 1024 {
+                let base = decoded.payload.as_ptr();
+                decoded.payload.extend_from_slice(&[0; HEADER_LEN]);
+                assert_eq!(decoded.payload.as_ptr(), base);
+            }
+            assert_eq!(Frame::decode(&wire).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn medium_shared_payload_can_grow_within_the_next_header_boundary() {
+        for len in [1_023, 1_024, 1_028, 1_087, 2_048, 4_100, 16_383] {
+            let frame = sample_data(vec![0xa1; len]);
+            let wire = Bytes::from(frame.encode().unwrap());
+            let mut decoded = Frame::decode_owned(wire.clone()).unwrap();
+            let capacity = decoded.payload.capacity();
+            assert_eq!(decoded, frame);
+            assert!(capacity <= len + len / 32);
+            assert!(capacity <= len.next_multiple_of(HEADER_LEN));
+            if len < 1_024 || len.is_multiple_of(HEADER_LEN) {
+                assert_eq!(capacity, len);
+            }
+            if matches!(len, 1_028 | 4_100) {
+                let base = decoded.payload.as_ptr();
+                decoded.payload.extend_from_slice(&[0; 32]);
+                assert_eq!(decoded.payload.as_ptr(), base);
+                assert_eq!(decoded.payload.capacity(), capacity);
+            }
+            assert_eq!(Frame::decode(&wire).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn owned_decode_does_not_pin_a_consumed_prefix() {
+        let frame = sample_data(vec![1; 16]);
+        let mut wire = vec![0; MAX_FRAME_LEN];
+        wire.extend(frame.encode().unwrap());
+        let mut bytes = Bytes::from(wire);
+        bytes.advance(MAX_FRAME_LEN);
+        let decoded = Frame::decode_owned(bytes).unwrap();
+        assert_eq!(decoded, frame);
+        assert!(decoded.payload.capacity() <= HEADER_LEN + 32);
+    }
+
+    #[test]
+    fn owned_decode_preserves_borrowed_decoder_errors() {
+        let mut encoded = sample_data(vec![1, 2, 3]).encode().expect("valid frame");
+        encoded[11] = 1;
+        let borrowed_error = Frame::decode(&encoded).expect_err("reserved byte is invalid");
+        let owned_error =
+            Frame::decode_owned(Bytes::from(encoded)).expect_err("owned input stays invalid");
+        assert_eq!(owned_error, borrowed_error);
     }
 
     #[test]

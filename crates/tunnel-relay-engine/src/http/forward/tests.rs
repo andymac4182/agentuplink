@@ -338,12 +338,12 @@ async fn m6c190_a_refused_actor_write_resets_the_stream() {
         RelayHandle::refusing_http_writes_for_test("REVERSE_CHANNEL_UNAVAILABLE");
     let writer = ActorWriter {
         handle: Arc::new(handle),
-        key: SessionKey {
+        key: Arc::new(crate::actor::SessionIdentity {
             tenant_id: Uuid::from_u128(1),
             device_id: Uuid::from_u128(2),
             session_id: "m6c190-session".to_owned(),
             epoch: 1,
-        },
+        }),
         stream_id: 7,
         operation_id: "m6c190-operation".to_owned(),
         mode: ActorWriteMode::Http,
@@ -392,12 +392,12 @@ async fn m6c190_a_filesystem_writer_does_not_reset_on_a_refused_write() {
     let (handle, mut ops) = RelayHandle::refusing_http_writes_for_test("AUTHORIZATION_EXPIRED");
     let registration_writer = ActorWriter {
         handle: Arc::new(handle),
-        key: SessionKey {
+        key: Arc::new(crate::actor::SessionIdentity {
             tenant_id: Uuid::from_u128(1),
             device_id: Uuid::from_u128(2),
             session_id: "m6c190-fs-session".to_owned(),
             epoch: 1,
-        },
+        }),
         stream_id: 9,
         operation_id: "m6c190-fs-operation".to_owned(),
         mode: ActorWriteMode::Filesystem,
@@ -2915,7 +2915,7 @@ mod waiting_size_tests {
             ("service", size3(http_forward_route)),
             ("devices", size4(super::super::list_devices)),
             ("services", size5(super::super::list_services)),
-            ("echo", size6(super::super::echo)),
+            ("echo", size4(super::super::echo)),
             ("stream", size6(super::super::echo_stream)),
             ("descriptor", size6(super::super::fs::serve_descriptor)),
             ("session", size7(super::super::fs::upgrade_session)),

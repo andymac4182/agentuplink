@@ -208,7 +208,7 @@ fn fs_report_claim_done_then_retirement_is_exactly_once() {
 use tunnel_http_bridge::ResetSignal;
 use tunnel_protocol::reset_reason;
 
-fn state() -> (DeviceHttpState, ResetSignal, ()) {
+fn state() -> (Box<DeviceHttpState>, ResetSignal, ()) {
     let (notifier, signal) = reset_signal_pair();
     let freeze = PauseController::new(false);
     (
@@ -542,12 +542,12 @@ fn the_freeze_is_published_to_the_exchange_clock() {
     assert!(!signal.is_paused());
 }
 
-fn http_stream(state: Option<DeviceHttpState>) -> M2Stream {
+fn http_stream(state: Option<Box<DeviceHttpState>>) -> M2Stream {
     let started = Instant::now();
     let deadline = DualDeadline::new(started, SystemTime::now(), Duration::from_secs(1))
         .expect("test deadline");
     M2Stream {
-        export: crate::LocalServiceDescriptor::default(),
+        device_canary: None,
         operation_id: "operation".to_owned(),
         service_id: "service".to_owned(),
         operation: HTTP_FORWARD_OPERATION.to_owned(),
@@ -567,8 +567,7 @@ fn http_stream(state: Option<DeviceHttpState>) -> M2Stream {
             },
         },
         sequence: StreamState::new(1, 1024).expect("test sequence"),
-        buffered_sequences: Vec::new(),
-        pending: VecDeque::new(),
+        pending: Default::default(),
         pending_bytes: 0,
         record_buffer: Vec::new(),
         record_expected: None,

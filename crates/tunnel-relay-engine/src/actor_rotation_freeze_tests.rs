@@ -9,7 +9,7 @@
 //! I/O and no wall-clock waiting.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::BTreeSet,
     time::{Duration as StdDuration, Instant},
 };
 
@@ -36,7 +36,7 @@ use super::stream_identity_tests::{
 };
 use super::{
     CarrierKey, ControlOutbound, DataCarrier, DataOutbound, DeviceChallenge, DeviceSession,
-    DispatchRequest, EchoOutcome, M2Stream, RelayActor, SessionKey, runtime, wire,
+    DispatchRequest, EchoOutcome, M2Stream, RelayActor, SessionIdentity, SessionKey, runtime, wire,
 };
 
 const STREAM_ID: u64 = 7;
@@ -138,11 +138,14 @@ fn fixture_stream(
         request_id: None,
         service_id,
         consumer: consumer.clone(),
-        grant: grant.clone(),
+        grant: crate::actor::grant_digests::GrantDigests::default()
+            .bind_stream(grant.clone(), None)
+            .0,
         sequence,
         response_bytes: Vec::new(),
-        response_records: VecDeque::new(),
+        response_records: Default::default(),
         orphaned_response_records: 0,
+        echo_credit_owed: 0,
         credit_reissue_pending: false,
         late_response_records: 0,
         send_bytes: 0,
@@ -155,7 +158,7 @@ fn fixture_stream(
         authorization_started_at_ms: None,
         authorization_deadline_ms: None,
         authorization_admission_deadline_ms: None,
-        pending_records: VecDeque::new(),
+        pending_records: Default::default(),
         pending_record_bytes: 0,
         budget_bytes: 0,
         terminal: false,
@@ -170,7 +173,6 @@ fn fixture_stream(
             crate::actor::StreamAdmission::Admitted
         },
         closed: CancellationToken::new(),
-        admission_lease: CancellationToken::new(),
         admission_deadline: Instant::now() + StdDuration::from_secs(60),
         authorization_failure_code: None,
         http: None,
@@ -234,12 +236,12 @@ impl FreezeFixture {
             owner_epoch: 1,
             last_seen_at: Some(now),
         };
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id,
             device_id,
             session_id: format!("freeze-{label}"),
             epoch: 1,
-        };
+        });
         let (mut actor, registration) = admitted_control_actor(identity, key.clone());
         let owner_id = runtime::owner_id(
             &actor
@@ -1121,10 +1123,12 @@ async fn writer_barrier_wake_requires_matching_carrier_and_pending_one_shot() {
     for alter in 0..6 {
         let mut stale = active.clone();
         match alter {
-            0 => stale.session.tenant_id = Uuid::nil(),
-            1 => stale.session.device_id = Uuid::nil(),
-            2 => stale.session.session_id.push('x'),
-            3 => stale.session.epoch += 1,
+            0 => std::sync::Arc::make_mut(&mut stale.session).tenant_id = Uuid::nil(),
+            1 => std::sync::Arc::make_mut(&mut stale.session).device_id = Uuid::nil(),
+            2 => std::sync::Arc::make_mut(&mut stale.session)
+                .session_id
+                .push('x'),
+            3 => std::sync::Arc::make_mut(&mut stale.session).epoch += 1,
             4 => stale.generation += 1,
             _ => stale.connection_id.push('x'),
         }
@@ -4924,6 +4928,59 @@ async fn rejected_unary_echo_open_is_forgotten_with_no_stream_evidence() {
     );
 }
 
+#[tokio::test]
+async fn unary_echo_releases_sent_storage_and_adopts_the_first_reply_allocation() {
+    let mut fixture = FreezeFixture::new("unary-storage", false);
+    let initial = fixture.session().queued_bytes;
+    let request = vec![0x51; wire::MAX_BODY_BYTES];
+    let (stream_id, operation_id, open_id, mut receiver) = fixture.admit_unary_echo(&request).await;
+    let pending = &fixture.session().pending[&stream_id];
+    assert_eq!(pending.operation_id, operation_id);
+    assert_eq!(pending.forget.open_message_id, open_id);
+    assert_eq!(pending.body, request);
+    assert_eq!(fixture.session().queued_bytes, initial + request.len());
+
+    fixture.authorize_unary_echo(stream_id);
+    let sent = drain_data(&mut fixture.old_rx);
+    assert!(
+        matches!(sent.as_slice(), [Observed::Frame(data), Observed::Frame(fin)]
+        if data.kind == FrameKind::Data && data.payload == request && fin.kind == FrameKind::Fin)
+    );
+    assert_eq!(fixture.session().pending[&stream_id].body.capacity(), 0);
+    assert_eq!(fixture.session().queued_bytes, initial);
+
+    let generation = fixture.attempt.old_generation;
+    let wire = Frame::data(1, generation, stream_id, 1, 2, request.clone())
+        .encode()
+        .unwrap();
+    let held = tunnel_protocol::sequence::HeldFrame::decode_owned(wire.into()).unwrap();
+    let allocation = held.frame().payload.as_ptr();
+    fixture
+        .actor
+        .inbound_prepared_data(&fixture.old_carrier, Ok(held))
+        .await;
+    let pending = &fixture.session().pending[&stream_id];
+    assert_eq!(pending.response_body.as_ptr(), allocation);
+    assert_eq!(pending.response_body, request);
+    assert_eq!(fixture.session().queued_bytes, initial + request.len());
+
+    let suffix = vec![0x23; super::MAX_ECHO_RESPONSE_EXTRA_BYTES];
+    fixture
+        .connector_frame(Frame::data(1, generation, stream_id, 2, 2, suffix.clone()))
+        .await;
+    let expected = [request, suffix].concat();
+    let body = &fixture.session().pending[&stream_id].response_body;
+    assert_eq!(body, &expected);
+    assert!(body.capacity() < wire::MAX_BODY_BYTES * 2);
+    assert_eq!(fixture.session().queued_bytes, initial + expected.len());
+
+    fixture
+        .connector_frame(Frame::fin(1, generation, stream_id, 3, 2))
+        .await;
+    assert_eq!(fixture.session().queued_bytes, initial);
+    assert!(matches!(receiver.try_recv(), Ok(EchoOutcome::Success(bytes)) if bytes == expected));
+}
+
 /// M7-C93: a unary echo dispatched before QUIESCE has emitted DATA and FIN,
 /// so its relay fence is the FIN.  Before M7-C93 it was fenced at the DATA
 /// sequence and the connector failed the session with "acknowledgement 2 is
@@ -7867,12 +7924,12 @@ async fn m4_47_a_unary_request_refused_by_a_full_writer_is_not_dispatched() {
 async fn an_exit_with_only_old_streams_is_let_go_first() {
     for old_one in [true, false] {
         let mut fixture = FreezeFixture::new("leaving-order", false);
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id: Uuid::from_u128(1),
             device_id: Uuid::from_u128(2),
             session_id: "other".to_owned(),
             epoch: 1,
-        };
+        });
         let identity = super::stream_identity_tests::ec061_identity(&key, Utc::now());
         let (mut other, _control) = admitted_control_actor(identity, key.clone());
         let mut session = other.sessions.remove(&key.scope()).expect("session");

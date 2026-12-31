@@ -3,7 +3,7 @@
 /// `ROTATION_FREEZE`; every other end keeps the codeless close.
 #[test]
 fn m6c210_an_echo_stream_refused_by_a_rotation_freeze_closes_try_again_later() {
-    match super::consumer_stream_close(Some(crate::actor::ROTATION_FREEZE_ECHO_CODE), None) {
+    match super::consumer_stream_close(Some(crate::actor::ROTATION_FREEZE_ECHO_CODE), None, false) {
         Message::Close(Some(frame)) => {
             assert_eq!(frame.code, 1013);
             assert_eq!(frame.code, super::ROTATION_FREEZE_STREAM_CLOSE_CODE);
@@ -12,7 +12,7 @@ fn m6c210_an_echo_stream_refused_by_a_rotation_freeze_closes_try_again_later() {
         other => panic!("unexpected close {other:?}"),
     }
     assert!(matches!(
-        super::consumer_stream_close(None, None),
+        super::consumer_stream_close(None, None, false),
         Message::Close(None)
     ));
 }
@@ -71,7 +71,7 @@ async fn m6c214_an_unavailable_owner_is_503_peer_unavailable_retryable() {
 #[test]
 fn m6c215_an_echo_stream_refused_outside_a_freeze_closes_with_its_code() {
     for (refusal, code) in [("RESOURCE_EXHAUSTED", 1013), ("DEVICE_REJECTED", 1011)] {
-        match super::consumer_stream_close(Some(refusal), None) {
+        match super::consumer_stream_close(Some(refusal), None, false) {
             Message::Close(Some(frame)) => {
                 assert_eq!(frame.code, code, "{refusal}");
                 assert_eq!(frame.reason.as_str(), refusal);
@@ -82,7 +82,7 @@ fn m6c215_an_echo_stream_refused_outside_a_freeze_closes_with_its_code() {
     for other in [None, Some("AUTHORIZATION_REVOKED")] {
         assert!(
             matches!(
-                super::consumer_stream_close(other, None),
+                super::consumer_stream_close(other, None, false),
                 Message::Close(None)
             ),
             "{other:?}"
@@ -98,6 +98,7 @@ fn m4c47_admitted_echo_queue_exhaustion_closes_resource_exhausted() {
     match super::consumer_stream_close(
         None,
         Some(crate::runtime::StreamTerminalCause::QueueExhausted),
+        false,
     ) {
         Message::Close(Some(frame)) => {
             assert_eq!(frame.code, 1013);
@@ -106,9 +107,48 @@ fn m4c47_admitted_echo_queue_exhaustion_closes_resource_exhausted() {
         other => panic!("unexpected close {other:?}"),
     }
     assert!(matches!(
-        super::consumer_stream_close(None, None),
+        super::consumer_stream_close(None, None, false),
         Message::Close(None)
     ));
+}
+
+#[test]
+fn echo_write_overload_requires_pre_dispatch_proof_on_both_ingresses() {
+    use crate::{actor::EchoOutcome, runtime::StreamTerminalCause};
+    for (code, execution, overload) in [
+        ("RESOURCE_EXHAUSTED", "not_dispatched", true),
+        ("RESOURCE_EXHAUSTED", "unknown", false),
+        ("REVERSE_CHANNEL_UNAVAILABLE", "not_dispatched", false),
+    ] {
+        let error = EchoOutcome::Failure { code, execution };
+        assert_eq!(super::pre_dispatch_echo_overload(&error), overload);
+        let expected = overload.then_some((1013, "RESOURCE_EXHAUSTED"));
+        for (refusal, terminal, want) in [
+            (None, None, expected),
+            (None, Some(StreamTerminalCause::DelayedCredit), None),
+            (
+                None,
+                Some(StreamTerminalCause::QueueExhausted),
+                Some((1013, "RESOURCE_EXHAUSTED")),
+            ),
+            (
+                Some("DEVICE_REJECTED"),
+                None,
+                Some((1011, "DEVICE_REJECTED")),
+            ),
+            (Some("AUTHORIZATION_REVOKED"), None, None),
+        ] {
+            let Message::Close(local) = super::consumer_stream_close(refusal, terminal, overload)
+            else {
+                panic!("expected a close");
+            };
+            let peer = super::owner_consumer_close_record(refusal, terminal, overload)
+                .map(|body| super::forwarded_refusal_close(&body).expect("valid peer close"));
+            for frame in [local, peer] {
+                assert_eq!(frame.as_ref().map(|f| (f.code, f.reason.as_str())), want);
+            }
+        }
+    }
 }
 
 /// M4-47: the one-hop echo owner reuses the existing typed peer Close
@@ -120,16 +160,18 @@ fn m4c47_forwarded_echo_queue_exhaustion_uses_the_existing_close_record() {
     let body = super::owner_consumer_close_record(
         None,
         Some(crate::runtime::StreamTerminalCause::QueueExhausted),
+        false,
     )
     .expect("queue exhaustion is coded");
     let frame = super::forwarded_refusal_close(&body).expect("one-hop close is typed");
     assert_eq!(frame.code, 1013);
     assert_eq!(frame.reason.as_str(), "RESOURCE_EXHAUSTED");
-    assert!(super::owner_consumer_close_record(None, None).is_none());
+    assert!(super::owner_consumer_close_record(None, None, false).is_none());
     assert_eq!(
         super::owner_consumer_close_record(
             Some("RESOURCE_EXHAUSTED"),
             Some(crate::runtime::StreamTerminalCause::QueueExhausted),
+            false,
         ),
         super::open_refusal_close_record(Some("RESOURCE_EXHAUSTED")),
     );
@@ -875,7 +917,7 @@ fn the_remote_consumer_phase_transition_table_is_exact() {
         let reading = || RemoteConsumerPhase::Reading { turn };
         let holding = || RemoteConsumerPhase::Holding {
             turn,
-            frame: vec![7, 8],
+            frame: bytes::Bytes::from_static(&[7, 8]),
         };
         let next = turn.flipped();
         assert_eq!(
@@ -883,11 +925,11 @@ fn the_remote_consumer_phase_transition_table_is_exact() {
             Ok((RemoteConsumerPhase::Reading { turn: next }, None))
         );
         assert_eq!(
-            reading().on_step(Step::Hold(vec![7, 8])),
+            reading().on_step(Step::Hold(bytes::Bytes::from_static(&[7, 8]))),
             Ok((
                 RemoteConsumerPhase::Holding {
                     turn: next,
-                    frame: vec![7, 8]
+                    frame: bytes::Bytes::from_static(&[7, 8])
                 },
                 None
             ))
@@ -906,7 +948,7 @@ fn the_remote_consumer_phase_transition_table_is_exact() {
             Ok((
                 RemoteConsumerPhase::Holding {
                     turn: next,
-                    frame: vec![7, 8]
+                    frame: bytes::Bytes::from_static(&[7, 8])
                 },
                 None
             ))
@@ -916,11 +958,11 @@ fn the_remote_consumer_phase_transition_table_is_exact() {
             holding().on_step(Step::Slot("slot")),
             Ok((
                 RemoteConsumerPhase::Reading { turn: next },
-                Some(("slot", vec![7, 8]))
+                Some(("slot", bytes::Bytes::from_static(&[7, 8])))
             ))
         );
         assert_eq!(
-            holding().on_step(Step::Hold(vec![9])),
+            holding().on_step(Step::Hold(bytes::Bytes::from_static(&[9]))),
             Err(RemoteConsumerRefused::AlreadyHolding)
         );
         assert_eq!(
@@ -936,7 +978,7 @@ fn the_remote_consumer_phase_transition_table_is_exact() {
         RemoteConsumerPhase::Reading { turn: Local },
         RemoteConsumerPhase::Holding {
             turn: Remote,
-            frame: vec![1],
+            frame: bytes::Bytes::from_static(&[1]),
         },
     ] {
         assert_eq!(
@@ -947,7 +989,7 @@ fn the_remote_consumer_phase_transition_table_is_exact() {
     let closing = || RemoteConsumerPhase::Closing(end());
     for step in [
         Step::Continue,
-        Step::Hold(vec![1]),
+        Step::Hold(bytes::Bytes::from_static(&[1])),
         Step::Slot("slot"),
         Step::End(end()),
     ] {
@@ -1919,4 +1961,20 @@ mod consumer_authentication_status_tests {
                 .contains_key(super::super::header::WWW_AUTHENTICATE)
         );
     }
+}
+
+#[tokio::test]
+async fn final_header_extraction_moves_the_original_map_with_all_values() {
+    use axum::{body::Body, extract::FromRequest};
+    let request = axum::http::Request::builder()
+        .header("x-example", "one")
+        .header("x-example", "two")
+        .body(Body::empty())
+        .unwrap();
+    let original = std::ptr::from_ref(&request.headers()["x-example"]);
+    let super::OwnedHeaders(headers) = super::OwnedHeaders::from_request(request, &())
+        .await
+        .unwrap();
+    assert_eq!(std::ptr::from_ref(&headers["x-example"]), original);
+    assert!(headers.get_all("x-example").iter().eq(["one", "two"]));
 }

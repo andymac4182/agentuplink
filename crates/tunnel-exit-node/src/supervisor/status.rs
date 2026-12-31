@@ -47,10 +47,12 @@ where
                 if changed.is_err() {
                     break SessionWatchEnd::StatusStopped;
                 }
-                let current = status.borrow_and_update().clone();
-                on_status(&current);
-                if emitter.observe(&current, tokio::time::Instant::now()) {
-                    emit(&current);
+                // Keep a single owned copy for both consumers and any
+                // trailing event. Release the watch borrow before callbacks.
+                let print = emitter.observe(&status.borrow_and_update(), tokio::time::Instant::now());
+                on_status(&emitter.last_observed);
+                if print {
+                    emit(&emitter.last_observed);
                 }
             }
             () = tokio::time::sleep_until(trailing.unwrap_or_else(tokio::time::Instant::now)),
@@ -62,10 +64,10 @@ where
             }
         }
     };
-    let current = status.borrow_and_update().clone();
-    on_status(&current);
-    if emitter.finish(&current) {
-        emit(&current);
+    let print = emitter.finish(&status.borrow_and_update());
+    on_status(&emitter.last_observed);
+    if print {
+        emit(&emitter.last_observed);
     }
     end
 }
@@ -214,6 +216,42 @@ impl ConnectStatusEmitter {
         }
     }
 
+    /// The watch may change on every turn while only its counters change.
+    fn remember(&mut self, current: &crate::ConnectionStatus) {
+        let previous = &mut self.last_observed;
+        *previous = crate::ConnectionStatus {
+            phase: refreshed(&mut previous.phase, &current.phase),
+            session_id: refreshed(&mut previous.session_id, &current.session_id),
+            owner_id: refreshed(&mut previous.owner_id, &current.owner_id),
+            active_connection_id: refreshed(
+                &mut previous.active_connection_id,
+                &current.active_connection_id,
+            ),
+            candidate_connection_id: refreshed(
+                &mut previous.candidate_connection_id,
+                &current.candidate_connection_id,
+            ),
+            rotation_id: refreshed(&mut previous.rotation_id, &current.rotation_id),
+            open_journal_stream_ids: refreshed(
+                &mut previous.open_journal_stream_ids,
+                &current.open_journal_stream_ids,
+            ),
+            recovery_closed_connection_ids: refreshed(
+                &mut previous.recovery_closed_connection_ids,
+                &current.recovery_closed_connection_ids,
+            ),
+            recovery_old_connection_id: refreshed(
+                &mut previous.recovery_old_connection_id,
+                &current.recovery_old_connection_id,
+            ),
+            recovery_successor_connection_id: refreshed(
+                &mut previous.recovery_successor_connection_id,
+                &current.recovery_successor_connection_id,
+            ),
+            ..*current
+        };
+    }
+
     /// Record `current`; `true` means print it now.
     pub(super) fn observe(
         &mut self,
@@ -223,7 +261,7 @@ impl ConnectStatusEmitter {
         let other = should_emit_connect_status(&self.last_observed, current);
         let refusals =
             Self::reportable(current) && current.open_refusals_sent != self.printed_refusals;
-        self.last_observed = current.clone();
+        self.remember(current);
         let window_open = self
             .refusal_rate
             .printed_at()
@@ -261,7 +299,7 @@ impl ConnectStatusEmitter {
         let other = should_emit_connect_status(&self.last_observed, current);
         let refusals =
             Self::reportable(current) && current.open_refusals_sent != self.printed_refusals;
-        self.last_observed = current.clone();
+        self.remember(current);
         if other || refusals {
             self.mark_printed(tokio::time::Instant::now(), refusals);
             return true;
@@ -369,5 +407,50 @@ pub(super) fn closed_session_error(
             retryable: true,
         },
         Err(error) => SupervisorError::from_client(error),
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn counter_updates_reuse_the_watch_copy_and_track_identity_changes() {
+        let mut current = crate::ConnectionStatus {
+            phase: "active".to_owned(),
+            session_id: Some("session".to_owned()),
+            active_connection_id: Some("old".to_owned()),
+            control_local_addr: Some("127.0.0.1:1".parse().unwrap()),
+            open_journal_stream_ids: vec![1, 3, 5],
+            ..Default::default()
+        };
+        let mut emitter = ConnectStatusEmitter::new(&current);
+        let buffers = |s: &crate::ConnectionStatus| {
+            (
+                s.phase.as_ptr(),
+                s.session_id.as_ref().unwrap().as_ptr(),
+                s.active_connection_id.as_ref().unwrap().as_ptr(),
+                s.open_journal_stream_ids.as_ptr(),
+            )
+        };
+        let original = buffers(&emitter.last_observed);
+        current.received_sequences = 100;
+        current.queue_bytes = 1024;
+        current.open_journal_stream_ids[2] = 7;
+        assert!(!emitter.observe(&current, tokio::time::Instant::now()));
+        assert_eq!(buffers(&emitter.last_observed), original);
+        assert_eq!(emitter.last_observed, current);
+
+        current.active_connection_id = Some("new".to_owned());
+        current.candidate_connection_id = Some("candidate".to_owned());
+        current
+            .recovery_closed_connection_ids
+            .push("old".to_owned());
+        assert!(emitter.observe(&current, tokio::time::Instant::now()));
+        assert_eq!(emitter.last_observed, current);
+        current.candidate_connection_id = None;
+        current.recovery_closed_connection_ids.clear();
+        assert!(emitter.finish(&current));
+        assert_eq!(emitter.last_observed, current);
     }
 }

@@ -313,22 +313,50 @@ impl<'de> Deserialize<'de> for OpenRefusalsSent {
     }
 }
 
+/// Reuse an owned field while rebuilding a status snapshot. The remaining
+/// counters are copied by struct update, so a new non-Copy field cannot be
+/// forgotten when the snapshot grows.
+pub(crate) fn refreshed<T: Clone + Default>(previous: &mut T, current: &T) -> T {
+    previous.clone_from(current);
+    std::mem::take(previous)
+}
+
 impl From<&crate::ConnectionStatus> for SessionStatus {
     fn from(status: &crate::ConnectionStatus) -> Self {
-        Self {
-            phase: status.phase.clone(),
-            session_id: status.session_id.clone(),
+        let mut snapshot = Self::default();
+        snapshot.refresh(status);
+        snapshot
+    }
+}
+
+impl SessionStatus {
+    /// Update every field without allocating a new set of identifiers for
+    /// every change to the counters.
+    pub(crate) fn refresh(&mut self, status: &crate::ConnectionStatus) {
+        *self = Self {
+            phase: refreshed(&mut self.phase, &status.phase),
+            session_id: refreshed(&mut self.session_id, &status.session_id),
             owner_id: status
                 .owner_id
                 .as_deref()
                 .filter(|id| valid_owner_digest(id))
-                .map(str::to_owned),
+                .map(|id| {
+                    let mut previous = self.owner_id.take().unwrap_or_default();
+                    id.clone_into(&mut previous);
+                    previous
+                }),
             epoch: status.epoch,
             active_generation: status.active_generation,
-            active_connection_id: status.active_connection_id.clone(),
+            active_connection_id: refreshed(
+                &mut self.active_connection_id,
+                &status.active_connection_id,
+            ),
             candidate_generation: status.candidate_generation,
-            candidate_connection_id: status.candidate_connection_id.clone(),
-            rotation_id: status.rotation_id.clone(),
+            candidate_connection_id: refreshed(
+                &mut self.candidate_connection_id,
+                &status.candidate_connection_id,
+            ),
+            rotation_id: refreshed(&mut self.rotation_id, &status.rotation_id),
             rotations_completed: status.rotations_completed,
             recoveries_completed: Some(status.recoveries_completed),
             socket_receive_timeouts: status.socket_receive_timeouts,
@@ -355,7 +383,7 @@ impl From<&crate::ConnectionStatus> for SessionStatus {
             recovery_attempt_deadline_ms: status.recovery_attempt_deadline_ms,
             recovery_episode_deadline_ms: status.recovery_episode_deadline_ms,
             open_refusals_sent: Some(OpenRefusalsSent(status.open_refusals_sent)),
-        }
+        };
     }
 }
 

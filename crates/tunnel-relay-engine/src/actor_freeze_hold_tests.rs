@@ -679,6 +679,46 @@ async fn a_unary_echo_held_past_the_bound_is_refused_with_rotation_freeze() {
     assert_eq!(fixture.hold().refused_after_bound, 1);
 }
 
+#[tokio::test(start_paused = true)]
+async fn removing_expired_and_cancelled_opens_preserves_fifo_and_budget() {
+    let mut fixture = FreezeFixture::new("hold-mixed", false);
+    fixture.quiesce();
+    let mut first = fixture.open();
+    let mut expired = Vec::new();
+    let mut held = synthetic_held(&fixture, &mut expired);
+    held.deadline = Instant::now();
+    assert!(
+        fixture
+            .actor
+            .freeze_hold
+            .try_hold(fixture.key.scope(), held, MAX_HELD_PER_DEVICE)
+            .is_none()
+    );
+    let cancelled = fixture.open();
+    let mut last = fixture.open();
+    drop(cancelled);
+    fixture.actor.service_held_opens(Instant::now());
+    assert!(matches!(
+        expired[0].try_recv(),
+        Ok(EchoOutcome::Failure {
+            code: freeze_hold::ROTATION_FREEZE_ECHO_CODE,
+            execution: "not_dispatched"
+        })
+    ));
+    let hold = fixture.hold();
+    assert_eq!(hold.currently_held, 2);
+    assert_eq!(hold.cancelled, 1);
+    assert_eq!(hold.refused_after_bound, 1);
+    assert_waiting(&mut first, "first still held");
+    assert_waiting(&mut last, "last still held");
+    fixture.commit_rotation().await;
+    assert_eq!(admitted(&mut first, "first"), STREAM_ID + 1);
+    assert_eq!(admitted(&mut last, "last"), STREAM_ID + 2);
+    assert_eq!(fixture.hold().currently_held, 0);
+    assert_eq!(fixture.hold().admitted_after_hold, 2);
+    assert_partition(fixture.hold());
+}
+
 #[tokio::test]
 async fn a_unary_echo_cancelled_during_the_hold_dispatches_nothing() {
     let mut fixture = FreezeFixture::new("hold-echo-cancel", false);
@@ -714,7 +754,7 @@ async fn a_successor_session_never_inherits_a_held_open() {
             .sessions
             .get_mut(&fixture.key.scope())
             .expect("fixture session");
-        session.key.session_id = "hold-successor-next".to_owned();
+        std::sync::Arc::make_mut(&mut session.key).session_id = "hold-successor-next".to_owned();
         session.rotation = None;
     }
     fixture.actor.service_held_opens(Instant::now());

@@ -79,6 +79,26 @@ pub(super) struct MaintenanceEpochKey {
     pub(super) settled: bool,
 }
 
+/// Return the start of the due suffix. A write with an unknown
+/// outcome needs an authoritative read even if its lease is still fresh.
+pub(super) fn partition_renewals(
+    epoch: &mut [MaintenanceEpochKey],
+    now: Instant,
+    renewal_age: Duration,
+) -> usize {
+    let mut first_due = epoch.len();
+    for i in (0..epoch.len()).rev() {
+        let candidate = &epoch[i];
+        if candidate.owner_write_unknown
+            || now.saturating_duration_since(candidate.last_lease_renewal) >= renewal_age
+        {
+            first_due -= 1;
+            epoch.swap(i, first_due);
+        }
+    }
+    first_due
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum MaintenanceQueueOrigin {
     Due,
@@ -671,17 +691,11 @@ impl RelayActor {
         let owner_lease = self.options.owner_lease;
         let backlog_capacity = self.maintenance_backlog_capacity();
         let now = Instant::now();
-        // Most idle sessions only need a recheck. Keep their original
-        // allocation and extract just the less frequent lease work.
-        let mut renewals: Vec<_> = epoch
-            .extract_if(.., |candidate| {
-                candidate.owner_write_unknown
-                    || now.saturating_duration_since(candidate.last_lease_renewal)
-                        >= owner_lease / 3
-            })
-            .collect();
-        let mut rechecks = epoch;
-        rechecks.retain(|candidate| !candidate.settled);
+        // Queue renewals from the end of the same allocation. Walking
+        // backwards preserves their input order, including equal lease
+        // times. Rechecks are selected by scope, independent of input order.
+        let first_due = partition_renewals(&mut epoch, now, owner_lease / 3);
+        let renewals = &mut epoch[first_due..];
         // A single epoch partitions distinct session scopes. Its own
         // renewals cannot overlap the rechecks. Only a previous backlog
         // can preempt the prefix under normal operation.
@@ -701,8 +715,10 @@ impl RelayActor {
             }
         }
 
-        let target = maintenance_recheck_target(eligible, rechecks.len());
-        self.start_rechecks(rechecks, target, had_backlog);
+        epoch.truncate(first_due);
+        epoch.retain(|candidate| !candidate.settled);
+        let target = maintenance_recheck_target(eligible, epoch.len());
+        self.start_rechecks(epoch, target, had_backlog);
         self.pump_maintenance();
     }
 
@@ -1067,7 +1083,7 @@ impl RelayActor {
                     .iter()
                     .filter(|(_, stream)| {
                         !stream.terminal
-                            && !stream.admission_lease.is_cancelled()
+                            && !stream.open_refusal.admission_claimed()
                             && now >= stream.admission_deadline
                     })
                     .map(|(stream_id, stream)| (*stream_id, stream.operation_id.clone()))

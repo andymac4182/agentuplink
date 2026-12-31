@@ -10,12 +10,12 @@ use crate::device_liveness::{Received, Watched};
 use crate::{
     AuthContext, AuthEvent, BufferedInput, ClientError, ClientSink, ClientStream, ClientWebSocket,
     ConnectionHandle, ConnectionLifecycle, ConnectionStatus, DualDeadline, ExportKind,
-    LocalServiceDescriptor, OutboundQueue, QueueBudget, Readiness, SessionConfig,
-    SessionConnectOptions, SessionInfo, TcpPath, WriterFailure, WriterTestGate,
-    ask_for_a_sign_of_life, configured_services, data_url_for, encode_control, message_id,
-    message_size, open_socket, open_socket_noting_refusal, receive_data_ready, receive_welcome,
-    sanitize_error, send_control_direct, session_failure_result, socket_local_addr,
-    split_device_socket, tcp_path, while_connecting, writer_loop,
+    OutboundQueue, QueueBudget, Readiness, SessionConfig, SessionConnectOptions, SessionInfo,
+    TcpPath, WriterFailure, WriterTestGate, ask_for_a_sign_of_life, configured_services,
+    data_url_for, encode_control, message_id, message_size, open_socket,
+    open_socket_noting_refusal, receive_data_ready, receive_welcome, sanitize_error,
+    send_control_direct, session_failure_result, socket_local_addr, split_device_socket, tcp_path,
+    while_connecting, writer_loop,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::{
@@ -31,17 +31,18 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use tokio_util::sync::CancellationToken;
 use tunnel_protocol::control::{MAX_METADATA_VALUE_BYTES, MAX_ROTATION_RECOVERY_TIMEOUT_MS};
 use tunnel_protocol::control_journal::{
-    ControlJournal, MAX_JOURNAL_BYTES, MAX_JOURNAL_ENTRIES, Observation as JournalObservation,
+    CanonicalRequest, ControlJournal, MAX_JOURNAL_BYTES, MAX_JOURNAL_ENTRIES,
+    Observation as JournalObservation, RequestFingerprint,
 };
 use tunnel_protocol::open_refusal::{self, OpenRefusal};
-use tunnel_protocol::replay::{REPLAY_BATCH, ReplayCursor};
+use tunnel_protocol::replay::{REPLAY_BATCH, ReplayBuilder, ReplayCursor};
 use tunnel_protocol::rotation::{
-    ClosureEvidence, RecoveryReason, RotationConfig, RotationPhase, RotationSide, RotationState,
-    ValidatedRecovery,
+    ClosureEvidence, RecoveryReadiness, RecoveryReason, RotationConfig, RotationPhase,
+    RotationSide, RotationState,
 };
 use tunnel_protocol::rotation_control::{
     DataAttachmentPurpose, FenceSnapshot, RecoveryBegin, RecoveryClosed, RecoverySide, Resume,
@@ -463,7 +464,7 @@ enum CarrierMessage {
 impl From<Message> for CarrierMessage {
     fn from(message: Message) -> Self {
         match message {
-            Message::Binary(bytes) => Self::Binary(HeldFrame::decode(&bytes)),
+            Message::Binary(bytes) => Self::Binary(HeldFrame::decode_owned(bytes)),
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Self::Keepalive,
             Message::Text(_) => Self::Text,
             Message::Close(_) => Self::Close,
@@ -490,6 +491,10 @@ impl std::fmt::Debug for QueuedCarrierFrame {
 
 impl Drop for QueuedCarrierFrame {
     fn drop(&mut self) {
+        // A batched frame transferred its reservation to the first frame.
+        if self.bytes_len == 0 {
+            return;
+        }
         self.budget.release(self.bytes_len);
         // The actor is the only waiter. One permit covers any number of
         // completed writes, including one before the next select is polled.
@@ -501,7 +506,9 @@ impl Drop for QueuedCarrierFrame {
 enum CarrierEvent {
     Message {
         key: CarrierKey,
-        message: Box<CarrierMessage>,
+        // The candidate variants already reserve space for an entire
+        // rotation identity. Use that space instead of boxing each DATA.
+        message: CarrierMessage,
     },
     ReaderClosed {
         key: CarrierKey,
@@ -835,7 +842,9 @@ struct RecoveryRuntime {
     local_closed: RecoveryClosed,
     /// The closure pair, the candidate PREPARE, both RESUME legs and the
     /// fresh reconciliation, advanced only by `RecoveryProgress::transition`.
-    progress: RecoveryProgress<RecoveryClosed, Resumed>,
+    // Only the journal owns the encoded RESUMED replies. These legs
+    // record whether each one reached the bounded control writer.
+    progress: RecoveryProgress<RecoveryClosed, ()>,
     deadline_ms: u64,
     /// The current recovery candidate's bounded attachment/phase deadline.
     /// This is separate from the immutable episode deadline and survives the
@@ -852,15 +861,24 @@ struct RecoveryRuntime {
     /// map for stale-event rejection but are omitted from the next bounded
     /// wire closure list.
     authenticated_closed_connection_ids: BTreeSet<String>,
-    local_snapshots: [BTreeMap<u64, ResumeDirectionState>; 2],
-    remote_snapshots: [BTreeMap<u64, ResumeDirectionState>; 2],
+    // Each list is validated against the same immutable roster in order.
+    // Its position identifies the stream across all six snapshots.
+    local_snapshots: [Vec<ResumeDirectionState>; 2],
+    remote_snapshots: [Vec<ResumeDirectionState>; 2],
     /// Fresh peer snapshots carried by the READY pair.  The initial
     /// snapshots above remain immutable recovery obligations and are never
     /// re-used as mutable ACK state after replay starts.
-    remote_ready_snapshots: [BTreeMap<u64, ResumeDirectionState>; 2],
-    local_plans: BTreeMap<u64, ValidatedRecovery>,
+    remote_ready_snapshots: [Vec<ResumeDirectionState>; 2],
+    /// Only the fresh READY pair can supply this proof.
+    readiness: Option<RecoveryReadiness>,
     /// Created once from the immutable SNAPSHOT pair, never from a retry.
-    replay: Option<ReplayCursor>,
+    replay: Option<RecoveryReplay>,
+}
+
+struct RecoveryReplay {
+    cursor: ReplayCursor,
+    /// Released one direction at a time as the journal takes ownership.
+    announcements: [Vec<tunnel_protocol::rotation_control::ReplayRange>; 2],
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -920,7 +938,6 @@ struct RotationJournalTombstone {
     deadline_ms: u64,
     prepare_message_id: Option<String>,
     journal: ControlJournal,
-    replies: BTreeMap<String, ControlMessage>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1004,22 +1021,69 @@ impl DeferredOutput {
 }
 
 #[derive(Debug, Default)]
-struct PendingOutputs(VecDeque<DeferredOutput>);
+struct PendingOutputs {
+    queue: VecDeque<DeferredOutput>,
+    // A known prefix of DATA for the first stream. Zero is always safe:
+    // it just makes the selector examine every entry.
+    front_data: usize,
+}
 
 impl std::ops::Deref for PendingOutputs {
     type Target = VecDeque<DeferredOutput>;
 
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.queue
     }
 }
 
 impl PendingOutputs {
     fn push_back(&mut self, head: PendingOutput) {
-        self.0.push_back(DeferredOutput {
+        self.push_deferred(DeferredOutput {
             head,
             remaining: Vec::new(),
         });
+    }
+
+    fn push_deferred(&mut self, output: DeferredOutput) {
+        if self.front_data == self.len()
+            && output.kind == FrameKind::Data
+            && self
+                .front()
+                .is_none_or(|first| first.stream_id == output.stream_id)
+        {
+            self.front_data += 1;
+        }
+        self.queue.push_back(output);
+    }
+
+    fn take_at(&mut self, index: usize) -> DeferredOutput {
+        let output = self.queue.remove(index).expect("selected pending output");
+        if index < self.front_data {
+            self.front_data -= 1;
+        }
+        output
+    }
+
+    // Only used to put the same output (or its unsent suffix) back in
+    // its original slot. A refusal never scans the following stream.
+    fn restore_at(&mut self, index: usize, output: DeferredOutput) {
+        if index == 0 && output.kind == FrameKind::Data {
+            self.front_data += 1;
+        }
+        self.queue.insert(index, output);
+    }
+
+    fn refresh_front(&mut self) {
+        if self.front_data == 0
+            && let Some(first) = self.front()
+        {
+            self.front_data = self
+                .iter()
+                .take_while(|entry| {
+                    entry.kind == FrameKind::Data && entry.stream_id == first.stream_id
+                })
+                .count();
+        }
     }
 }
 
@@ -1029,13 +1093,28 @@ impl PendingOutputs {
 #[derive(Debug)]
 struct PendingAuthorization {
     opened_message_id: String,
-    challenge_message_id: String,
+    // A reserved HTTP opening uses its existing anchor and sends no challenge.
+    challenge_message_id: Option<uuid::Uuid>,
+    blocked_echo: Option<EchoPairBytes>,
     challenge_id: String,
     nonce: String,
     permission_digest: String,
     grant_revision: u64,
     auth_deadline: DualDeadline,
 }
+
+/// Only lengths survive a failed atomic write. Both validated control
+/// messages are at most 32 KiB, and the UUID and lengths together fit in
+/// the old message ID's String slot on 64-bit targets.
+#[derive(Clone, Copy, Debug)]
+struct EchoPairBytes {
+    opened: u16,
+    challenge: u16,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () =
+    assert!(size_of::<(Option<uuid::Uuid>, Option<EchoPairBytes>)>() <= size_of::<String>());
 
 /// A reservation held by one pending HTTP OPEN.  One anchor may authorize
 /// every strictly later stream slot in its bounded range; this state only
@@ -1184,7 +1263,7 @@ fn pending_open_budget_max(max_streams: usize, max_queue_bytes: usize) -> usize 
 
 /// Estimate the retained heap for one decoded OPEN plus the authorization
 /// strings that may be prepared before its atomic response pair is admitted.
-/// The canonical wire bytes are charged separately by OpenJournal; this pool
+/// OpenJournal separately charges the full canonical wire length; this pool
 /// covers the second parsed representation and allocator/container headroom.
 fn pending_open_retained_bytes(open: &Open) -> Option<usize> {
     let open_string_bytes = [
@@ -1245,27 +1324,24 @@ const M2_OPEN_JOURNAL_SMALL_256_ENTRIES: usize = crate::config::HTTP_OPEN_SMALL_
 const M2_RETIRED_STREAM_RANGES: usize = MAX_JOURNAL_ENTRIES + 64;
 // The journal retains encoded wire messages and deadline metadata rather than
 // parsed response trees. Keep a conservative fixed charge for the enclosing
-// BTree/String/Vec/Message allocations in addition to their encoded bytes.
+// indexes, identities and message metadata in addition to their encoded bytes.
 const M2_OPEN_JOURNAL_ENTRY_OVERHEAD: usize = 256;
 const M2_OPEN_JOURNAL_RESPONSE_OVERHEAD: usize = 256;
 
 #[derive(Clone, Debug)]
 enum OpenJournalState {
     Pending,
-    Completed {
-        // Retain the exact outbound wire messages so replay does not retain
-        // an uncharged parsed control tree or regenerate response identities.
-        responses: Vec<Message>,
-        deadlines: Vec<Option<DualDeadline>>,
-    },
+    // OPENED or REJECTED is the sole replayable message. The initial
+    // authorization challenge has its own deadline and must never replay.
+    Completed(Utf8Bytes),
     Tombstone,
 }
 
 #[derive(Debug)]
 struct OpenJournalEntry {
-    canonical: Vec<u8>,
-    operation_id: String,
-    /// The fixed request charge admitted by `observe`, retained so that
+    canonical: RequestFingerprint,
+    operation_id: Box<str>,
+    /// The fixed request charge admitted by `observe_request`, retained so that
     /// reclamation releases exactly what the entry reserved.
     request_bytes: usize,
     response_bytes: usize,
@@ -1276,10 +1352,7 @@ struct OpenJournalEntry {
 enum OpenJournalObservation {
     New,
     PendingDuplicate,
-    CompletedDuplicate {
-        responses: Vec<Message>,
-        deadlines: Vec<Option<DualDeadline>>,
-    },
+    CompletedDuplicate(Utf8Bytes),
     Tombstone,
 }
 
@@ -1294,12 +1367,14 @@ enum OpenJournalError {
 
 #[derive(Debug)]
 struct OpenJournal {
-    entries: BTreeMap<String, OpenJournalEntry>,
+    entries: BTreeMap<Arc<str>, OpenJournalEntry>,
     /// The message IDs of each stream's entries, in the order they arrived.
     /// The first reserves its stream for the whole session, also once it is
     /// rejected or compacted. Every OPEN, STREAM_FORGET and status asks by
     /// stream, and the journal can hold thousands of entries.
-    by_stream: BTreeMap<u64, Vec<String>>,
+    /// Share the ID with the primary index and keep the usual single
+    /// request inline. Several requests may still name the same stream.
+    by_stream: BTreeMap<u64, smallvec::SmallVec<[Arc<str>; 1]>>,
     active_entries: usize,
     tombstones: usize,
     used_bytes: usize,
@@ -1330,10 +1405,26 @@ impl OpenJournal {
         }
     }
 
+    #[cfg(test)]
     fn observe(
         &mut self,
         message_id: &str,
         canonical: &[u8],
+        stream_id: u64,
+        operation_id: &str,
+    ) -> Result<OpenJournalObservation, OpenJournalError> {
+        self.observe_request(
+            message_id,
+            RequestFingerprint::from_encoded(canonical),
+            stream_id,
+            operation_id,
+        )
+    }
+
+    fn observe_request(
+        &mut self,
+        message_id: &str,
+        canonical: RequestFingerprint,
         stream_id: u64,
         operation_id: &str,
     ) -> Result<OpenJournalObservation, OpenJournalError> {
@@ -1343,13 +1434,9 @@ impl OpenJournal {
             }
             return Ok(match &entry.state {
                 OpenJournalState::Pending => OpenJournalObservation::PendingDuplicate,
-                OpenJournalState::Completed {
-                    responses,
-                    deadlines,
-                } => OpenJournalObservation::CompletedDuplicate {
-                    responses: responses.clone(),
-                    deadlines: deadlines.clone(),
-                },
+                OpenJournalState::Completed(response) => {
+                    OpenJournalObservation::CompletedDuplicate(response.clone())
+                }
                 OpenJournalState::Tombstone => OpenJournalObservation::Tombstone,
             });
         }
@@ -1363,17 +1450,18 @@ impl OpenJournal {
         }
         let charge = M2_OPEN_JOURNAL_ENTRY_OVERHEAD
             .checked_add(message_id.len())
-            .and_then(|value| value.checked_add(canonical.len()))
+            .and_then(|value| value.checked_add(canonical.encoded_len()))
             .and_then(|value| value.checked_add(operation_id.len()))
             .ok_or(OpenJournalError::Capacity)?;
         if charge > self.max_bytes.saturating_sub(self.used_bytes) {
             return Err(OpenJournalError::Capacity);
         }
+        let message_id: Arc<str> = Arc::from(message_id);
         self.entries.insert(
-            message_id.to_owned(),
+            Arc::clone(&message_id),
             OpenJournalEntry {
-                canonical: canonical.to_vec(),
-                operation_id: operation_id.to_owned(),
+                canonical,
+                operation_id: operation_id.into(),
                 request_bytes: charge,
                 response_bytes: 0,
                 state: OpenJournalState::Pending,
@@ -1382,17 +1470,20 @@ impl OpenJournal {
         self.by_stream
             .entry(stream_id)
             .or_default()
-            .push(message_id.to_owned());
+            .push(message_id);
         self.active_entries += 1;
         self.used_bytes += charge;
         Ok(OpenJournalObservation::New)
     }
 
-    fn ensure_response_capacity(
+    fn response_charge(
         &self,
         message_id: &str,
-        response_bytes: usize,
-    ) -> Result<(), OpenJournalError> {
+        encoded_len: usize,
+    ) -> Result<usize, OpenJournalError> {
+        let response_bytes = M2_OPEN_JOURNAL_RESPONSE_OVERHEAD
+            .checked_add(encoded_len)
+            .ok_or(OpenJournalError::Capacity)?;
         let Some(entry) = self.entries.get(message_id) else {
             return Err(OpenJournalError::MissingMessage);
         };
@@ -1402,58 +1493,34 @@ impl OpenJournal {
         if response_bytes > self.max_bytes.saturating_sub(self.used_bytes) {
             return Err(OpenJournalError::Capacity);
         }
-        Ok(())
+        Ok(response_bytes)
     }
 
-    fn complete(
-        &mut self,
-        message_id: &str,
-        responses: Vec<Message>,
-        deadlines: Vec<Option<DualDeadline>>,
-        response_bytes: usize,
-    ) -> Result<(), OpenJournalError> {
-        if responses.is_empty() || responses.len() != deadlines.len() {
-            return Err(OpenJournalError::ConflictingResponse);
-        }
-        self.ensure_response_capacity(message_id, response_bytes)?;
+    fn complete(&mut self, message_id: &str, response: Utf8Bytes) -> Result<(), OpenJournalError> {
+        let response_bytes = self.response_charge(message_id, response.len())?;
         let entry = self
             .entries
             .get_mut(message_id)
             .ok_or(OpenJournalError::MissingMessage)?;
         entry.response_bytes = response_bytes;
-        entry.state = OpenJournalState::Completed {
-            responses,
-            deadlines,
-        };
+        entry.state = OpenJournalState::Completed(response);
         self.used_bytes += response_bytes;
         Ok(())
     }
 
     fn compact(&mut self, message_id: &str) -> Result<(), OpenJournalError> {
-        if !self.entries.contains_key(message_id) {
+        let Some(entry) = self.entries.get_mut(message_id) else {
             return Ok(());
-        }
-        if self
-            .entries
-            .get(message_id)
-            .is_some_and(|entry| matches!(&entry.state, OpenJournalState::Tombstone))
-        {
+        };
+        if matches!(entry.state, OpenJournalState::Tombstone) {
             return Ok(());
         }
         if self.tombstones >= self.max_entries {
             return Err(OpenJournalError::TombstoneCapacity);
         }
-        let released = {
-            let entry = self
-                .entries
-                .get_mut(message_id)
-                .expect("OPEN journal entry was checked above");
-            let released = entry.response_bytes;
-            entry.response_bytes = 0;
-            entry.state = OpenJournalState::Tombstone;
-            released
-        };
-        self.used_bytes = self.used_bytes.saturating_sub(released);
+        self.used_bytes = self.used_bytes.saturating_sub(entry.response_bytes);
+        entry.response_bytes = 0;
+        entry.state = OpenJournalState::Tombstone;
         self.active_entries = self.active_entries.saturating_sub(1);
         self.tombstones += 1;
         Ok(())
@@ -1470,22 +1537,20 @@ impl OpenJournal {
     ///
     /// Returns the number of released entries.
     fn release_matching(&mut self, stream_id: u64, operation_id: &str) -> usize {
-        let Some(retained) = self.by_stream.remove(&stream_id) else {
+        let Some(retained) = self.by_stream.get_mut(&stream_id) else {
             return 0;
         };
-        let (matching, others): (Vec<_>, Vec<_>) = retained.into_iter().partition(|message_id| {
-            self.entries
-                .get(message_id)
-                .is_some_and(|entry| entry.operation_id == operation_id)
-        });
-        if !others.is_empty() {
-            self.by_stream.insert(stream_id, others);
-        }
         let mut released = 0;
-        for message_id in matching {
-            let Some(entry) = self.entries.remove(&message_id) else {
-                continue;
+        retained.retain(|id| {
+            let std::collections::btree_map::Entry::Occupied(slot) =
+                self.entries.entry(Arc::clone(id))
+            else {
+                return true;
             };
+            if slot.get().operation_id.as_ref() != operation_id {
+                return true;
+            }
+            let entry = slot.remove();
             self.used_bytes = self
                 .used_bytes
                 .saturating_sub(entry.request_bytes)
@@ -1496,6 +1561,12 @@ impl OpenJournal {
                 self.active_entries = self.active_entries.saturating_sub(1);
             }
             released += 1;
+            false
+        });
+        if retained.is_empty() {
+            self.by_stream.remove(&stream_id);
+        } else if retained.len() <= retained.capacity() / 4 {
+            retained.shrink_to_fit();
         }
         released
     }
@@ -1506,15 +1577,15 @@ impl OpenJournal {
 
     /// The distinct stream IDs of the retained entries, lowest first, at
     /// most `limit` of them.
-    fn stream_ids(&self, limit: usize) -> Vec<u64> {
-        self.by_stream.keys().copied().take(limit).collect()
+    fn stream_ids(&self, limit: usize) -> impl Iterator<Item = u64> + '_ {
+        self.by_stream.keys().copied().take(limit)
     }
 
     fn stream_message_is_reserved_by_other(&self, stream_id: u64, message_id: &str) -> bool {
         self.by_stream
             .get(&stream_id)
             .and_then(|retained| retained.first())
-            .is_some_and(|first_message_id| first_message_id != message_id)
+            .is_some_and(|first_message_id| first_message_id.as_ref() != message_id)
     }
 
     fn retained_operation_matches(&self, stream_id: u64, operation_id: &str) -> Option<bool> {
@@ -1523,7 +1594,7 @@ impl OpenJournal {
         for entry in retained.iter().filter_map(|id| self.entries.get(id)) {
             if !matches!(&entry.state, OpenJournalState::Tombstone) {
                 found = true;
-                if entry.operation_id == operation_id {
+                if entry.operation_id.as_ref() == operation_id {
                     return Some(true);
                 }
             }
@@ -1626,20 +1697,21 @@ impl RetiredStreamIds {
     }
 }
 
-/// A refresh challenge prepared before the bounded control writer had room.
-/// The challenge and its absolute deadline are retained so a retry neither
-/// refreshes the authorization window nor marks a stream in-flight before its
-/// challenge is actually queued.
-#[derive(Debug)]
+/// One validated, encoded challenge. Retries share the original wire bytes
+/// and deadline. The stream takes the nonce and ID only on queue admission.
 struct PendingAuthorizationRefresh {
-    challenge: AuthorizationChallenge,
+    stream_id: u64,
+    challenge_id: String,
+    nonce: String,
+    encoded: Message,
     auth_deadline: DualDeadline,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct PendingCarrierControl {
-    /// Only an actual refusal arms the early wake. Unattempted ACKs
-    /// continue to coalesce until a terminal, read or maintenance turn.
+    /// A writer refusal or urgent feedback waiting behind same-stream output
+    /// arms the early wake. Other ACKs continue to coalesce until a terminal,
+    /// read or maintenance turn.
     retry_on_capacity: bool,
     acknowledged: Option<u64>,
     /// An absolute limit, including bytes released since the last send.
@@ -1805,18 +1877,17 @@ fn should_ack_incoming_frame(kind: FrameKind) -> bool {
 
 #[derive(Debug)]
 struct M2Stream {
-    export: LocalServiceDescriptor,
+    // The sole export property needed after OPEN. Capture its value
+    // once at admission and keep the same canary through every refresh.
+    device_canary: Option<Box<str>>,
     operation_id: String,
     service_id: String,
     operation: String,
     auth: AuthContext,
     sequence: StreamState,
-    /// Only sequence numbers that the receive layer buffered above a gap.
-    /// Its bounded reorder table owns the bytes and validates duplicates.
-    /// Keep the keys here so a full queue can recognize already charged
-    /// frames without cloning the history or discarding a new payload.
-    buffered_sequences: Vec<u64>,
-    pending: VecDeque<BufferedInput>,
+    /// Contiguous input awaiting authorization. Frames above a gap still
+    /// belong to the sequence layer and are charged only there.
+    pending: tunnel_protocol::StreamQueue<BufferedInput>,
     pending_bytes: usize,
     record_buffer: Vec<u8>,
     record_expected: Option<usize>,
@@ -1827,7 +1898,7 @@ struct M2Stream {
     output: OutputState,
     /// Present for a raw bidirectional stream — `http-forward/1` or a
     /// filesystem 9P session; see `m2_http`.
-    http: Option<DeviceHttpState>,
+    http: Option<Box<DeviceHttpState>>,
     /// Present only for a filesystem stream: the live authorization the
     /// provider reads before every host call.
     ///
@@ -1849,6 +1920,10 @@ struct M2Stream {
     peer_reset_discarded_record: bool,
 }
 
+// A DATA frame usually completes exactly one record. Spill only when
+// several records arrive in one frame.
+type EchoResponses = smallvec::SmallVec<[Vec<u8>; 1]>;
+
 /// Consume as many complete length-prefixed echo records as are available.
 /// The buffer is the logical stream reassembly buffer, so an outer DATA frame
 /// may contain a record tail, a complete record, and the start of the next
@@ -1857,35 +1932,45 @@ fn parse_echo_records(
     buffer: &mut Vec<u8>,
     expected: &mut Option<usize>,
     canary: &str,
-    payload: &[u8],
-) -> Result<Vec<Vec<u8>>, ()> {
-    buffer.extend_from_slice(payload);
-    let mut responses = Vec::new();
+    payload: Vec<u8>,
+) -> Result<EchoResponses, ()> {
+    if buffer.is_empty() {
+        *buffer = payload;
+    } else {
+        // Four final bytes complete a maximum record. Avoid doubling the
+        // allocation for this tail, and make room for the canary once.
+        if buffer.len().saturating_add(payload.len()) >= MAX_PAYLOAD_LEN {
+            buffer.reserve_exact(payload.len() + canary.len());
+        }
+        buffer.extend_from_slice(&payload);
+    }
+    let mut responses = EchoResponses::new();
     let mut response_bytes = 0_usize;
+    let mut cursor = 0;
     loop {
+        let available = buffer.len() - cursor;
         let record_length = match *expected {
             Some(length) => length,
             None => {
-                if buffer.len() < M2_RECORD_HEADER_BYTES {
+                if available < M2_RECORD_HEADER_BYTES {
                     break;
                 }
+                let header = &buffer[cursor..cursor + M2_RECORD_HEADER_BYTES];
                 let length =
-                    u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+                    u32::from_be_bytes(header.try_into().expect("complete record header")) as usize;
                 if length > M2_MAX_RECORD_BYTES {
                     return Err(());
                 }
-                *expected = Some(length);
                 length
             }
         };
         let complete_length = M2_RECORD_HEADER_BYTES.saturating_add(record_length);
-        if buffer.len() < complete_length {
+        if available < complete_length {
+            *expected = Some(record_length);
             break;
         }
-        let record = buffer[M2_RECORD_HEADER_BYTES..complete_length].to_vec();
-        buffer.drain(..complete_length);
         *expected = None;
-        let response_length = canary.len().saturating_add(record.len());
+        let response_length = canary.len().saturating_add(record_length);
         if response_length > M2_MAX_RECORD_BYTES.saturating_add(M2_MAX_CANARY_BYTES) {
             return Err(());
         }
@@ -1894,11 +1979,41 @@ fn parse_echo_records(
         if response_bytes > M2_MAX_RESPONSE_BATCH_BYTES {
             return Err(());
         }
+        if cursor == 0 && available == complete_length {
+            // Reuse the received allocation, leaving no full-size buffer
+            // pinned to a quiet stream. No following record can fail.
+            let mut response = std::mem::take(buffer);
+            if !canary.is_empty() {
+                response.reserve_exact(canary.len());
+                response.resize(total_response_length, 0);
+                let start = M2_RECORD_HEADER_BYTES + canary.len();
+                response.copy_within(M2_RECORD_HEADER_BYTES..complete_length, start);
+                response[..M2_RECORD_HEADER_BYTES]
+                    .copy_from_slice(&(response_length as u32).to_be_bytes());
+                response[M2_RECORD_HEADER_BYTES..start].copy_from_slice(canary.as_bytes());
+            }
+            responses.push(response);
+            return Ok(responses);
+        }
         let mut response = Vec::with_capacity(total_response_length);
         response.extend_from_slice(&(response_length as u32).to_be_bytes());
         response.extend_from_slice(canary.as_bytes());
-        response.extend_from_slice(&record);
+        let body_start = cursor + M2_RECORD_HEADER_BYTES;
+        let body_end = cursor + complete_length;
+        response.extend_from_slice(&buffer[body_start..body_end]);
         responses.push(response);
+        cursor += complete_length;
+    }
+    if cursor > 0 {
+        let remaining = buffer.len() - cursor;
+        if remaining == 0 {
+            *buffer = Vec::new();
+        } else if remaining < buffer.capacity() / 2 {
+            *buffer = buffer[cursor..].to_vec();
+        } else {
+            buffer.copy_within(cursor.., 0);
+            buffer.truncate(remaining);
+        }
     }
     if buffer.len() > M2_MAX_REASSEMBLY_BYTES {
         return Err(());
@@ -1930,7 +2045,7 @@ impl M2Stream {
     }
 
     fn canary_len(&self) -> usize {
-        self.export.device_canary.as_ref().map_or(0, String::len)
+        self.device_canary.as_deref().map_or(0, str::len)
     }
 
     /// Count only the extra bytes that completing this input would
@@ -2142,18 +2257,17 @@ struct M2Actor {
     /// next one. Only on a session that negotiated it.
     candidate_warm: Option<CandidateWarm>,
     warm_totals: Arc<WarmTotals>,
-    recovery: Option<RecoveryRuntime>,
+    recovery: Option<Box<RecoveryRuntime>>,
     /// Retain the completed recovery handshake until its immutable episode
     /// deadline so duplicate READY/SNAPSHOT requests can be answered from the
     /// same bounded messages after activation.
-    completed_recovery: Option<RecoveryRuntime>,
+    completed_recovery: Option<Box<RecoveryRuntime>>,
     control_journal: Option<ControlJournal>,
     rotation_journal: Option<ControlJournal>,
     rotation_journal_attempt: Option<RotationAttemptIdentity>,
     rotation_journal_deadline_ms: Option<u64>,
     rotation_prepare_message_id: Option<String>,
     phase_ids: RotationPhaseMessageIds,
-    rotation_reply_cache: BTreeMap<String, ControlMessage>,
     completed_rotation: Option<RotationJournalTombstone>,
     recovery_requested: bool,
     /// The first active-carrier terminal event that started this recovery
@@ -2217,8 +2331,8 @@ struct M2Actor {
     unframed_echo_bytes: usize,
     // Smallest expansion waiting in an already charged input queue.
     pending_echo_growth: Option<usize>,
-    peer_fence: Option<FenceSnapshot>,
-    local_fence: Option<FenceSnapshot>,
+    peer_fence: Option<Arc<FenceSnapshot>>,
+    local_fence: Option<Arc<FenceSnapshot>>,
     sent_drain_proof: bool,
     quiesce: QuiesceStep<RotateQuiesce>,
     pending_retire: Option<RotateRetire>,

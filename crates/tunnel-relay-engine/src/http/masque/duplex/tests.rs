@@ -184,12 +184,12 @@ mod carrier_handoff {
 
     fn carrier() -> Arc<CarrierKey> {
         Arc::new(CarrierKey {
-            session: SessionKey {
+            session: SessionKey::new(crate::actor::SessionIdentity {
                 tenant_id: Uuid::nil(),
                 device_id: Uuid::nil(),
                 session_id: "session".to_owned(),
                 epoch: 1,
-            },
+            }),
             generation: 1,
             connection_id: "connection".to_owned(),
         })

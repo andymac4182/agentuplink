@@ -10,10 +10,11 @@
 //! retained-state recovery without allowing either operation to replay an
 //! application effect automatically.
 
+use bytes::Bytes;
 use core::fmt;
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, VecDeque},
+    collections::VecDeque,
     hash::{BuildHasher, RandomState},
     sync::LazyLock,
 };
@@ -101,6 +102,25 @@ impl Default for SequenceLimits {
     }
 }
 
+/// Store only validated limits in each direction. The public inputs
+/// remain usize so oversized values are rejected before narrowing.
+#[derive(Clone, Copy, Debug)]
+struct CheckedLimits {
+    max_replay_frames: u8,
+    max_reorder_frames: u8,
+    max_replay_bytes: u32,
+    max_reorder_bytes: u32,
+}
+
+const _: () = {
+    assert!(MAX_REPLAY_FRAMES <= u8::MAX as usize);
+    assert!(MAX_REORDER_FRAMES <= u8::MAX as usize);
+    // Validated occupancy includes two reserved terminal bytes. Compute
+    // projections in usize and narrow only after enforcing those bounds.
+    assert!(MAX_REPLAY_BYTES <= u32::MAX as usize - 2);
+    assert!(MAX_REORDER_BYTES <= u32::MAX as usize - 2);
+};
+
 impl SequenceLimits {
     /// Construct explicit bounds for replay and receive-side buffering.
     #[must_use]
@@ -118,7 +138,7 @@ impl SequenceLimits {
         }
     }
 
-    fn validate(self) -> Result<(), SequenceError> {
+    fn validate(self) -> Result<CheckedLimits, SequenceError> {
         for (field, requested, maximum) in [
             (
                 "max_replay_frames",
@@ -145,7 +165,12 @@ impl SequenceLimits {
                 });
             }
         }
-        Ok(())
+        Ok(CheckedLimits {
+            max_replay_frames: self.max_replay_frames as u8,
+            max_reorder_frames: self.max_reorder_frames as u8,
+            max_replay_bytes: self.max_replay_bytes as u32,
+            max_reorder_bytes: self.max_reorder_bytes as u32,
+        })
     }
 }
 
@@ -266,6 +291,18 @@ impl HeldFrame {
         // Frame::decode already validates the complete frame. Do not repeat
         // that work here before preparing the immutable handoff.
         let frame = Frame::decode(encoded)?;
+        Ok(Self::from_decoded(frame))
+    }
+
+    /// Decode an owned carrier message, reusing its bounded backing
+    /// allocation when possible. The borrowed decoder remains available for
+    /// transient callers that do not transfer ownership.
+    pub fn decode_owned(encoded: Bytes) -> Result<Self, FrameError> {
+        let frame = Frame::decode_owned(encoded)?;
+        Ok(Self::from_decoded(frame))
+    }
+
+    fn from_decoded(frame: Frame) -> Self {
         let fingerprint = if frame.kind == FrameKind::Data
             && frame.payload.len() >= PRECOMPUTE_FINGERPRINT_BYTES
         {
@@ -273,7 +310,7 @@ impl HeldFrame {
         } else {
             HeldFrameFingerprint::Lazy
         };
-        Ok(Self { frame, fingerprint })
+        Self { frame, fingerprint }
     }
 
     /// Carrier metadata and any retained payload. To apply the original
@@ -281,6 +318,14 @@ impl HeldFrame {
     #[must_use]
     pub fn frame(&self) -> &Frame {
         &self.frame
+    }
+
+    /// Consume a decoded frame for a receiver that performs its own
+    /// sequence checks. Omitted DATA must never look like an empty payload.
+    /// Reordering and replay still require the original held frame.
+    #[must_use]
+    pub fn into_complete_frame(self) -> Option<Frame> {
+        (!self.data_omitted()).then_some(self.frame)
     }
 
     #[must_use]
@@ -301,21 +346,87 @@ impl HeldFrame {
     }
 }
 
+/// A successful preflight describes the exact mutation. No more checks
+/// can fail after accepting credit or releasing abandoned DATA.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReceivePlan {
+    Buffer {
+        position: usize,
+    },
+    Advance {
+        through: u64,
+        terminal: Option<Terminal>,
+    },
+}
+
 /// A gap still needs its original identity after a local stream failure
 /// releases the DATA payload. Never hash an emptied frame as a duplicate.
-#[derive(Clone, Debug)]
+/// All buffered frames have the stream's ID and a validated version, zero
+/// flags and zero window. Keep the original carrier across a handover.
+/// The fingerprint already holds the kind and both halves of the ACK.
+#[derive(Clone)]
 struct ReorderedFrame {
-    frame: Frame,
+    epoch: u64,
+    generation: u64,
+    sequence: u64,
+    payload: Vec<u8>,
     fingerprint: FrameFingerprint,
 }
 
-const RECEIVE_HISTORY_LIMIT: usize = 128;
+impl ReorderedFrame {
+    fn from_validated(frame: Cow<'_, Frame>, fingerprint: FrameFingerprint, discard: bool) -> Self {
+        Self {
+            epoch: frame.epoch,
+            generation: frame.generation,
+            sequence: frame.sequence,
+            payload: if discard && frame.kind == FrameKind::Data {
+                Vec::new()
+            } else {
+                frame.into_owned().payload
+            },
+            fingerprint,
+        }
+    }
+
+    fn into_frame(self, stream_id: u64) -> Frame {
+        let fp = self.fingerprint;
+        Frame::new(
+            fp.recent.kind,
+            self.epoch,
+            self.generation,
+            stream_id,
+            self.sequence,
+            u64::from(fp.upper_ack) << 32 | u64::from(fp.recent.lower_ack),
+            0,
+            self.payload,
+        )
+    }
+}
+
+impl fmt::Debug for ReorderedFrame {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReorderedFrame")
+            .field("sequence", &self.sequence)
+            .field("kind", &self.fingerprint.recent.kind)
+            .field("payload_len", &self.payload.len())
+            .finish_non_exhaustive()
+    }
+}
+
+// Replay and delivery both append contiguous frames and drain a prefix.
+// Retain room for ordinary one/two-frame exchanges without keeping a burst's
+// entire backing allocation. Shrink geometrically to avoid copying on each ACK.
+fn trim_drained<T>(frames: &mut VecDeque<T>) {
+    if frames.capacity() > 4 && frames.len() <= frames.capacity() / 4 {
+        frames.shrink_to((2 * frames.len()).max(2));
+    }
+}
 
 /// A bounded view of one direction's sequence, credit, and retained-frame
 /// state.
 #[derive(Clone, Debug)]
 pub struct DirectionState {
-    limits: SequenceLimits,
+    limits: CheckedLimits,
     last_emitted: u64,
     peer_acked: u64,
     recv_contiguous: u64,
@@ -324,37 +435,39 @@ pub struct DirectionState {
     sent_bytes: u64,
     receive_credit: u64,
     received_bytes: u64,
+    // A terminal is always at the corresponding cursor. FIN can
+    // advance only to a RESET, which replaces it. Snapshot fields stay
+    // explicit so a peer must still prove both sequence numbers.
     send_terminal: Option<Terminal>,
-    send_terminal_sequence: Option<u64>,
     receive_terminal: Option<Terminal>,
-    receive_terminal_sequence: Option<u64>,
-    /// Fingerprints of the most recent contiguous receive suffix. Payload
-    /// bytes are never retained here.
+    /// Fingerprints of the recent contiguous receive suffix. Payload bytes
+    /// are never retained here.
     fingerprints: RecentFrames,
-    /// The high ACK word is zero for common short streams. Keep it in a
-    /// separate table so regular DATA history stores only its full hash.
-    upper_acks: Option<Box<[u32; RECEIVE_HISTORY_LIMIT]>>,
+    upper_acks: Option<Box<[u32; Self::MAX_RETAINED_FINGERPRINTS]>>,
     /// Unacknowledged frames retained for recovery replay.
-    replay: BTreeMap<u64, Frame>,
-    replay_bytes: usize,
+    replay: VecDeque<Frame>,
+    replay_bytes: u32,
     /// Frames received above the contiguous cursor.
-    reorder: BTreeMap<u64, ReorderedFrame>,
-    reorder_bytes: usize,
+    // Sorted by sequence. Reserve a single frame on the first gap. A
+    // deque also handles runs arriving at either end without moving the
+    // rest. Middle insertions are bounded by MAX_REORDER_FRAMES + 2.
+    reorder: VecDeque<ReorderedFrame>,
+    reorder_bytes: u32,
     /// The adapter has irrevocably abandoned this direction. Sequence,
     /// terminal, credit and duplicate checks still apply until FORGET.
     discarding_data: bool,
     /// Contiguous frames retained until the adapter confirms handoff.
-    ready: BTreeMap<u64, Frame>,
-    ready_bytes: usize,
+    ready: VecDeque<Frame>,
+    ready_bytes: u32,
 }
 
 impl DirectionState {
     /// Maximum duplicate metadata retained per direction. Retaining a bounded
     /// digest history detects changed immediate/recent duplicates without
     /// retaining application payloads.
-    pub const MAX_RETAINED_FINGERPRINTS: usize = RECEIVE_HISTORY_LIMIT;
+    pub const MAX_RETAINED_FINGERPRINTS: usize = 128;
 
-    fn new(send_credit: u64, receive_credit: u64, limits: SequenceLimits) -> Self {
+    fn new(send_credit: u64, receive_credit: u64, limits: CheckedLimits) -> Self {
         Self {
             limits,
             last_emitted: 0,
@@ -366,24 +479,27 @@ impl DirectionState {
             receive_credit,
             received_bytes: 0,
             send_terminal: None,
-            send_terminal_sequence: None,
             receive_terminal: None,
-            receive_terminal_sequence: None,
             fingerprints: RecentFrames::new(),
             upper_acks: None,
-            replay: BTreeMap::new(),
+            replay: VecDeque::new(),
             replay_bytes: 0,
-            reorder: BTreeMap::new(),
+            reorder: VecDeque::new(),
             reorder_bytes: 0,
             discarding_data: false,
-            ready: BTreeMap::new(),
+            ready: VecDeque::new(),
             ready_bytes: 0,
         }
     }
 
     #[must_use]
     pub const fn limits(&self) -> SequenceLimits {
-        self.limits
+        SequenceLimits::new(
+            self.limits.max_replay_frames as usize,
+            self.limits.max_replay_bytes as usize,
+            self.limits.max_reorder_frames as usize,
+            self.limits.max_reorder_bytes as usize,
+        )
     }
 
     #[must_use]
@@ -433,7 +549,11 @@ impl DirectionState {
 
     #[must_use]
     pub const fn send_terminal_sequence(&self) -> Option<u64> {
-        self.send_terminal_sequence
+        if self.send_terminal.is_some() {
+            Some(self.last_emitted)
+        } else {
+            None
+        }
     }
 
     #[must_use]
@@ -443,7 +563,11 @@ impl DirectionState {
 
     #[must_use]
     pub const fn receive_terminal_sequence(&self) -> Option<u64> {
-        self.receive_terminal_sequence
+        if self.receive_terminal.is_some() {
+            Some(self.recv_contiguous)
+        } else {
+            None
+        }
     }
 
     #[must_use]
@@ -453,13 +577,13 @@ impl DirectionState {
 
     #[must_use]
     pub const fn replay_bytes(&self) -> usize {
-        self.replay_bytes
+        self.replay_bytes as usize
     }
 
     /// Return the oldest retained replay sequence, if any.
     #[must_use]
     pub fn replay_floor(&self) -> Option<u64> {
-        self.replay.keys().next().copied()
+        self.replay.front().map(|frame| frame.sequence)
     }
 
     #[must_use]
@@ -467,9 +591,30 @@ impl DirectionState {
         self.reorder.len()
     }
 
+    /// Whether this exact sequence already occupies a reorder slot.
+    /// Adapters use this before charging for new out-of-order payloads.
+    /// A repeat must still pass the usual identity and ACK checks.
+    #[must_use]
+    pub fn is_buffered(&self, sequence: u64) -> bool {
+        self.gap_position(sequence).is_ok()
+    }
+
+    fn gap_position(&self, sequence: u64) -> Result<usize, usize> {
+        // Both duplicates and runs appended on either end are common
+        // across a carrier replacement. No search for an empty queue.
+        let Some(last) = self.reorder.back() else {
+            return Err(0);
+        };
+        if sequence > last.sequence {
+            return Err(self.reorder.len());
+        }
+        self.reorder
+            .binary_search_by_key(&sequence, |pending| pending.sequence)
+    }
+
     #[must_use]
     pub const fn reorder_bytes(&self) -> usize {
-        self.reorder_bytes
+        self.reorder_bytes as usize
     }
 
     /// Whether the adapter has abandoned all further DATA in this direction.
@@ -481,18 +626,20 @@ impl DirectionState {
     fn abandon_data(&mut self) -> usize {
         self.discarding_data = true;
         let mut discarded = 0;
-        self.ready.retain(|_, frame| {
-            if frame.kind != FrameKind::Data {
-                return true;
+        self.ready.retain(|frame| {
+            if frame.kind == FrameKind::Data {
+                discarded += frame.payload.len();
+                false
+            } else {
+                true
             }
-            discarded += frame.payload.len();
-            false
         });
-        self.ready_bytes -= discarded;
-        for pending in self.reorder.values_mut() {
-            if pending.frame.kind == FrameKind::Data {
-                let len = std::mem::take(&mut pending.frame.payload).len();
-                self.reorder_bytes -= len;
+        self.ready.shrink_to_fit();
+        self.ready_bytes -= discarded as u32;
+        for pending in &mut self.reorder {
+            if pending.fingerprint.recent.kind == FrameKind::Data {
+                let len = std::mem::take(&mut pending.payload).len();
+                self.reorder_bytes -= len as u32;
                 discarded += len;
             }
         }
@@ -507,19 +654,19 @@ impl DirectionState {
 
     #[must_use]
     pub const fn ready_bytes(&self) -> usize {
-        self.ready_bytes
+        self.ready_bytes as usize
     }
 
     /// Return a bounded, sequence-ordered copy of frames ready for delivery.
     /// Calling this method does not mark the frames delivered.
     #[must_use]
     pub fn ready_frames(&self) -> Vec<Frame> {
-        self.ready.values().cloned().collect()
+        self.ready.iter().cloned().collect()
     }
 
     /// Borrow ready records in sequence order without cloning payloads.
     pub fn ready_iter(&self) -> impl Iterator<Item = &Frame> {
-        self.ready.values()
+        self.ready.iter()
     }
 
     fn apply_ack(&mut self, ack: u64) -> Result<(), SequenceError> {
@@ -552,63 +699,95 @@ impl DirectionState {
         Ok(())
     }
 
-    fn emit(&mut self, frame: Cow<'_, Frame>) -> Result<(), SequenceError> {
-        match frame.kind {
-            FrameKind::Ack | FrameKind::WindowUpdate => {
-                debug_assert_eq!(frame.sequence, 0);
-                Ok(())
-            }
-            FrameKind::Data | FrameKind::Fin | FrameKind::Reset => {
-                self.validate_send_terminal(frame.kind)?;
-                let expected =
-                    self.last_emitted
-                        .checked_add(1)
-                        .ok_or(SequenceError::CounterExhausted {
-                            counter: "last_emitted",
-                        })?;
-                if frame.sequence != expected {
-                    return Err(SequenceError::SequenceNotNext {
-                        expected,
-                        actual: frame.sequence,
-                    });
-                }
+    fn send_projection(&self) -> SendProjection {
+        SendProjection {
+            last_emitted: self.last_emitted,
+            sent_bytes: self.sent_bytes,
+            replay_frames: self.replay.len(),
+            replay_bytes: self.replay_bytes(),
+        }
+    }
 
-                let attempted = if frame.kind == FrameKind::Data {
-                    self.sent_bytes.checked_add(frame.payload.len() as u64)
-                } else {
-                    Some(self.sent_bytes)
-                };
-                let attempted = attempted.ok_or(SequenceError::CounterExhausted {
+    /// Validate against the counters after earlier frames in this same
+    /// transaction, without copying any replay, delivery or gap payloads.
+    /// Only DATA can precede another frame in a transaction.
+    fn project_emit(
+        &self,
+        projection: &mut SendProjection,
+        frame: &Frame,
+    ) -> Result<(), SequenceError> {
+        self.validate_send_terminal(frame.kind)?;
+        let expected =
+            projection
+                .last_emitted
+                .checked_add(1)
+                .ok_or(SequenceError::CounterExhausted {
+                    counter: "last_emitted",
+                })?;
+        if frame.sequence != expected {
+            return Err(SequenceError::SequenceNotNext {
+                expected,
+                actual: frame.sequence,
+            });
+        }
+        if frame.kind == FrameKind::Data {
+            let attempted = projection
+                .sent_bytes
+                .checked_add(frame.payload.len() as u64)
+                .ok_or(SequenceError::CounterExhausted {
                     counter: "sent_bytes",
                 })?;
-                if frame.kind == FrameKind::Data && attempted > self.send_credit {
-                    return Err(SequenceError::CreditExceeded {
-                        limit: self.send_credit,
-                        attempted,
-                    });
-                }
-                self.ensure_replay_capacity(&frame)?;
-
-                if frame.kind == FrameKind::Data {
-                    self.sent_bytes = attempted;
-                }
-                self.last_emitted = frame.sequence;
-                match frame.kind {
-                    FrameKind::Fin => {
-                        self.send_terminal = Some(Terminal::Fin);
-                        self.send_terminal_sequence = Some(frame.sequence);
-                    }
-                    FrameKind::Reset => {
-                        self.send_terminal =
-                            Some(Terminal::Reset(frame.reset_reason()?.unwrap_or(0)));
-                        self.send_terminal_sequence = Some(frame.sequence);
-                    }
-                    FrameKind::Data | FrameKind::Ack | FrameKind::WindowUpdate => {}
-                }
-                self.replay_bytes += frame.payload.len();
-                self.replay.insert(frame.sequence, frame.into_owned());
-                Ok(())
+            if attempted > self.send_credit {
+                return Err(SequenceError::CreditExceeded {
+                    limit: self.send_credit,
+                    attempted,
+                });
             }
+            projection.sent_bytes = attempted;
+        }
+        let extra = if matches!(frame.kind, FrameKind::Fin | FrameKind::Reset) {
+            2
+        } else {
+            0
+        };
+        let count =
+            projection
+                .replay_frames
+                .checked_add(1)
+                .ok_or(SequenceError::CounterExhausted {
+                    counter: "replay_frames",
+                })?;
+        let bytes = projection
+            .replay_bytes
+            .checked_add(frame.payload.len())
+            .ok_or(SequenceError::CounterExhausted {
+                counter: "replay_bytes",
+            })?;
+        let limits = self.limits();
+        if count > limits.max_replay_frames.saturating_add(extra)
+            || bytes > limits.max_replay_bytes.saturating_add(extra)
+        {
+            return Err(SequenceError::ReplayBufferFull {
+                frames: projection.replay_frames,
+                bytes: projection.replay_bytes,
+            });
+        }
+        projection.last_emitted = frame.sequence;
+        projection.replay_frames = count;
+        projection.replay_bytes = bytes;
+        Ok(())
+    }
+
+    fn commit_emit(&mut self, projected: SendProjection, first: Frame, second: Option<Frame>) {
+        if self.replay.capacity() == 0 {
+            self.replay.reserve_exact(projected.replay_frames);
+        }
+        self.last_emitted = projected.last_emitted;
+        self.sent_bytes = projected.sent_bytes;
+        self.replay_bytes = projected.replay_bytes as u32;
+        self.replay.push_back(first);
+        if let Some(frame) = second {
+            self.replay.push_back(frame);
         }
     }
 
@@ -620,46 +799,19 @@ impl DirectionState {
         }
     }
 
-    fn ensure_replay_capacity(&self, frame: &Frame) -> Result<(), SequenceError> {
-        let frame_count = self.replay.len();
-        let payload_len = frame.payload.len();
-        let is_terminal = matches!(frame.kind, FrameKind::Fin | FrameKind::Reset);
-        let count_limit = self
-            .limits
-            .max_replay_frames
-            .saturating_add(if is_terminal { 2 } else { 0 });
-        let bytes_limit =
-            self.limits
-                .max_replay_bytes
-                .saturating_add(if is_terminal { 2 } else { 0 });
-        let projected_count =
-            frame_count
-                .checked_add(1)
-                .ok_or(SequenceError::CounterExhausted {
-                    counter: "replay_frames",
-                })?;
-        let projected_bytes =
-            self.replay_bytes
-                .checked_add(payload_len)
-                .ok_or(SequenceError::CounterExhausted {
-                    counter: "replay_bytes",
-                })?;
-        if projected_count > count_limit || projected_bytes > bytes_limit {
-            return Err(SequenceError::ReplayBufferFull {
-                frames: frame_count,
-                bytes: self.replay_bytes,
-            });
-        }
-        Ok(())
-    }
-
     fn prune_replay(&mut self) {
-        while let Some(entry) = self.replay.first_entry() {
-            if *entry.key() > self.peer_acked {
-                break;
-            }
-            self.replay_bytes -= entry.remove().payload.len();
+        while self
+            .replay
+            .front()
+            .is_some_and(|frame| frame.sequence <= self.peer_acked)
+        {
+            let frame = self
+                .replay
+                .pop_front()
+                .expect("first replay sequence exists");
+            self.replay_bytes -= frame.payload.len() as u32;
         }
+        trim_drained(&mut self.replay);
     }
 
     fn receive(
@@ -671,10 +823,9 @@ impl DirectionState {
             return Ok((ReceiveDisposition::Accepted, 0));
         }
         let fingerprint = held.resolve(&frame);
-        let disposition = self.preflight_receive(&frame, &fingerprint, held.is_omitted())?;
-        if disposition == ReceiveDisposition::Duplicate {
-            return Ok((disposition, 0));
-        }
+        let Some(plan) = self.preflight_receive(&frame, &fingerprint, held.is_omitted())? else {
+            return Ok((ReceiveDisposition::Duplicate, 0));
+        };
 
         // Charge the original wire length exactly once, including a gap
         // whose payload has already been dropped. Duplicate, framing, ACK,
@@ -685,58 +836,58 @@ impl DirectionState {
         } else {
             0
         };
-        if disposition == ReceiveDisposition::Buffered {
-            let retained = if self.discarding_data && frame.kind == FrameKind::Data {
-                Frame {
-                    payload: Vec::new(),
-                    ..*frame
+        let disposition = match plan {
+            ReceivePlan::Buffer { position } => {
+                let pending =
+                    ReorderedFrame::from_validated(frame, fingerprint, self.discarding_data);
+                self.reorder_bytes += pending.payload.len() as u32;
+                if self.reorder.capacity() == 0 {
+                    self.reorder.reserve_exact(1);
                 }
-            } else {
-                frame.into_owned()
-            };
-            self.reorder_bytes += retained.payload.len();
-            self.reorder.insert(
-                retained.sequence,
-                ReorderedFrame {
-                    frame: retained,
-                    fingerprint,
-                },
-            );
-        } else {
-            self.accept_contiguous(frame, fingerprint)?;
-            self.drain_reorder()?;
-        }
+                self.reorder.insert(position, pending);
+                ReceiveDisposition::Buffered
+            }
+            ReceivePlan::Advance { through, terminal } => {
+                self.receive_terminal = terminal;
+                self.advance(frame, fingerprint, through);
+                ReceiveDisposition::Accepted
+            }
+        };
         Ok((disposition, discarded))
     }
 
     /// Validate the complete contiguous promotion before mutating any
     /// metadata or retaining payload bytes. This keeps receive atomic without
-    /// cloning the bounded fingerprint history on every frame.
+    /// cloning the bounded history on every frame. A verified duplicate
+    /// needs no mutation here, so it returns no plan.
     fn preflight_receive(
         &self,
         frame: &Frame,
         digest: &FrameFingerprint,
         omitted: bool,
-    ) -> Result<ReceiveDisposition, SequenceError> {
+    ) -> Result<Option<ReceivePlan>, SequenceError> {
         if frame.sequence <= self.recv_contiguous {
-            if let Some(previous) = self.fingerprints.get(self.recv_contiguous, frame.sequence)
-                && (previous != digest.recent()
-                    || self.upper_ack(frame.sequence) != digest.upper_ack())
+            let previous = self.fingerprints.get(self.recv_contiguous, frame.sequence);
+            if let Some(previous) = previous
+                && (previous != digest.recent || self.upper_ack(frame.sequence) != digest.upper_ack)
             {
                 return Err(SequenceError::DuplicateConflict {
                     sequence: frame.sequence,
                 });
             }
-            return Ok(ReceiveDisposition::Duplicate);
+            return Ok(None);
         }
-        if let Some(previous) = self.reorder.get(&frame.sequence) {
-            if &previous.fingerprint != digest {
+        let position = match self.gap_position(frame.sequence) {
+            Ok(index) if &self.reorder[index].fingerprint == digest => {
+                return Ok(None);
+            }
+            Ok(_) => {
                 return Err(SequenceError::DuplicateConflict {
                     sequence: frame.sequence,
                 });
             }
-            return Ok(ReceiveDisposition::Duplicate);
-        }
+            Err(position) => position,
+        };
 
         let expected =
             self.recv_contiguous
@@ -751,129 +902,149 @@ impl DirectionState {
                     actual: frame.sequence,
                 });
             }
-            self.validate_receive_terminal(frame.kind)?;
+            Self::project_receive_terminal(self.receive_terminal, frame.kind, &frame.payload)?;
             self.ensure_receive_capacity(frame, omitted)?;
-            return Ok(ReceiveDisposition::Buffered);
+            return Ok(Some(ReceivePlan::Buffer { position }));
         }
 
-        let mut cursor = self.recv_contiguous;
-        let mut terminal = self.receive_terminal;
         // A contiguous discarded frame uses no slot. Gaps still need
         // bounded metadata until their missing prefixes arrive. Promotion
         // moves previously charged frames and never increases occupancy.
         if !(frame.kind == FrameKind::Data && (self.discarding_data || omitted)) {
             self.ensure_receive_capacity(frame, false)?;
         }
-        let mut current = Some(frame);
-        while let Some(candidate) = current {
-            let candidate_expected =
-                cursor
-                    .checked_add(1)
-                    .ok_or(SequenceError::CounterExhausted {
-                        counter: "recv_contiguous",
-                    })?;
-            if candidate.sequence != candidate_expected {
-                return Err(SequenceError::SequenceGap {
-                    expected: candidate_expected,
-                    actual: candidate.sequence,
-                });
+        let mut cursor = frame.sequence;
+        let mut terminal =
+            Self::project_receive_terminal(self.receive_terminal, frame.kind, &frame.payload)?;
+        for next in &self.reorder {
+            if cursor.checked_add(1) != Some(next.sequence) {
+                break;
             }
-            match terminal {
-                None => {}
-                Some(Terminal::Fin) if candidate.kind == FrameKind::Reset => {}
-                Some(previous) => {
-                    return Err(SequenceError::AfterTerminal {
-                        kind: candidate.kind,
-                        terminal: previous,
-                    });
-                }
-            }
-            cursor = candidate.sequence;
-            match candidate.kind {
-                FrameKind::Fin => terminal = Some(Terminal::Fin),
-                FrameKind::Reset => {
-                    terminal = Some(Terminal::Reset(candidate.reset_reason()?.unwrap_or(0)))
-                }
-                FrameKind::Data | FrameKind::Ack | FrameKind::WindowUpdate => {}
-            }
-            let next_sequence = cursor.checked_add(1);
-            current = next_sequence
-                .and_then(|sequence| self.reorder.get(&sequence))
-                .map(|pending| &pending.frame);
+            terminal = Self::project_receive_terminal(
+                terminal,
+                next.fingerprint.recent.kind,
+                &next.payload,
+            )?;
+            cursor = next.sequence;
         }
-        Ok(ReceiveDisposition::Accepted)
+        Ok(Some(ReceivePlan::Advance {
+            through: cursor,
+            terminal,
+        }))
     }
 
-    fn validate_receive_terminal(&self, kind: FrameKind) -> Result<(), SequenceError> {
-        match self.receive_terminal {
-            None => Ok(()),
-            Some(Terminal::Fin) if kind == FrameKind::Reset => Ok(()),
-            Some(terminal) => Err(SequenceError::AfterTerminal { kind, terminal }),
+    /// Preflight and promotion must apply the same terminal transitions.
+    /// A discarded DATA payload never changes the kind or a RESET reason.
+    fn project_receive_terminal(
+        previous: Option<Terminal>,
+        kind: FrameKind,
+        payload: &[u8],
+    ) -> Result<Option<Terminal>, SequenceError> {
+        if let Some(terminal) = previous
+            && !(terminal == Terminal::Fin && kind == FrameKind::Reset)
+        {
+            return Err(SequenceError::AfterTerminal { kind, terminal });
         }
-    }
-
-    fn accept_contiguous(
-        &mut self,
-        frame: Cow<'_, Frame>,
-        fingerprint: FrameFingerprint,
-    ) -> Result<(), SequenceError> {
-        self.validate_receive_terminal(frame.kind)?;
-        let expected =
-            self.recv_contiguous
-                .checked_add(1)
-                .ok_or(SequenceError::CounterExhausted {
-                    counter: "recv_contiguous",
-                })?;
-        if frame.sequence != expected {
-            return Err(SequenceError::SequenceGap {
-                expected,
-                actual: frame.sequence,
-            });
-        }
-        self.recv_contiguous = frame.sequence;
-        self.retain_fingerprint(frame.sequence, fingerprint);
-        match frame.kind {
-            FrameKind::Fin => {
-                self.receive_terminal = Some(Terminal::Fin);
-                self.receive_terminal_sequence = Some(frame.sequence);
-            }
+        Ok(match kind {
+            FrameKind::Fin => Some(Terminal::Fin),
             FrameKind::Reset => {
-                self.receive_terminal = Some(Terminal::Reset(frame.reset_reason()?.unwrap_or(0)));
-                self.receive_terminal_sequence = Some(frame.sequence);
+                let reason = payload
+                    .try_into()
+                    .map_err(|_| FrameError::InvalidPayloadLength {
+                        kind,
+                        expected: 2,
+                        actual: payload.len(),
+                    })?;
+                Some(Terminal::Reset(u16::from_be_bytes(reason)))
             }
-            FrameKind::Data | FrameKind::Ack | FrameKind::WindowUpdate => {}
-        }
-        if !self.discarding_data || frame.kind != FrameKind::Data {
-            self.ready_bytes += frame.payload.len();
-            self.ready.insert(frame.sequence, frame.into_owned());
-        }
-        Ok(())
+            FrameKind::Data | FrameKind::Ack | FrameKind::WindowUpdate => None,
+        })
     }
 
-    fn drain_reorder(&mut self) -> Result<(), SequenceError> {
-        loop {
-            let Some(expected) = self.recv_contiguous.checked_add(1) else {
-                // u64::MAX is a valid final sequence. There cannot be a
-                // later sequenced frame, so the exhausted cursor is a stable
-                // terminal state rather than an error for this drain.
-                return Ok(());
-            };
-            let Some(pending) = self.reorder.remove(&expected) else {
-                return Ok(());
-            };
-            self.reorder_bytes -= pending.frame.payload.len();
-            self.accept_contiguous(Cow::Owned(pending.frame), pending.fingerprint)?;
+    fn advance(&mut self, frame: Cow<'_, Frame>, fingerprint: FrameFingerprint, through: u64) {
+        let stream_id = frame.stream_id;
+        let closes_gap = through != frame.sequence
+            && self
+                .reorder
+                .back()
+                .is_some_and(|last| last.sequence == through);
+        if closes_gap
+            && self.ready.is_empty()
+            && !self.discarding_data
+            && self.ready.capacity() <= self.reorder.len()
+        {
+            // All parked frames can move directly to delivery. The two
+            // element types have the same layout size on 64-bit targets, so
+            // Vec's in-place collection can reuse the gap storage. Correctness
+            // does not depend on that optimization.
+            self.ready_bytes = self.reorder_bytes + frame.payload.len() as u32;
+            self.reorder_bytes = 0;
+            self.reorder.reserve_exact(1);
+            self.reorder
+                .push_front(ReorderedFrame::from_validated(frame, fingerprint, false));
+            let waiting = std::mem::take(&mut self.reorder);
+            // Reserve the exact growth class a series of pushes would reach.
+            // Growing from an odd length could otherwise keep more than 128
+            // slots once this stream reaches a full fingerprint history.
+            let needed = (self.fingerprints.len() + waiting.len())
+                .min(Self::MAX_RETAINED_FINGERPRINTS)
+                .next_power_of_two()
+                .max(4);
+            self.fingerprints
+                .reserve_exact(needed - self.fingerprints.len());
+            self.ready = Vec::from(waiting)
+                .into_iter()
+                .map(|next| {
+                    self.record_received(next.sequence, next.fingerprint);
+                    next.into_frame(stream_id)
+                })
+                .collect::<Vec<_>>()
+                .into();
+            return;
+        }
+        self.accept_contiguous(frame, fingerprint);
+        while self.recv_contiguous < through {
+            let pending = self
+                .reorder
+                .pop_front()
+                .expect("preflight checked the contiguous prefix");
+            self.reorder_bytes -= pending.payload.len() as u32;
+            let fingerprint = pending.fingerprint;
+            self.accept_contiguous(Cow::Owned(pending.into_frame(stream_id)), fingerprint);
+        }
+        // A gap is exceptional. Drop its last allocation when it closes.
+        if self.reorder.is_empty() && self.reorder.capacity() != 0 {
+            self.reorder = VecDeque::new();
+        } else {
+            trim_drained(&mut self.reorder);
+        }
+    }
+
+    fn record_received(&mut self, sequence: u64, fingerprint: FrameFingerprint) {
+        debug_assert_eq!(self.recv_contiguous.checked_add(1), Some(sequence));
+        self.recv_contiguous = sequence;
+        self.retain_fingerprint(sequence, fingerprint);
+    }
+
+    fn accept_contiguous(&mut self, frame: Cow<'_, Frame>, fingerprint: FrameFingerprint) {
+        self.record_received(frame.sequence, fingerprint);
+        if !self.discarding_data || frame.kind != FrameKind::Data {
+            self.ready_bytes += frame.payload.len() as u32;
+            if self.ready.capacity() == 0 {
+                self.ready.reserve_exact(1);
+            }
+            self.ready.push_back(frame.into_owned());
         }
     }
 
     fn ensure_receive_capacity(&self, frame: &Frame, omitted: bool) -> Result<(), SequenceError> {
         let current_frames = self.reorder.len() + self.ready.len();
-        let current_bytes = self.reorder_bytes.checked_add(self.ready_bytes).ok_or(
+        let current_bytes = self.reorder_bytes().checked_add(self.ready_bytes()).ok_or(
             SequenceError::CounterExhausted {
                 counter: "reorder_bytes",
             },
         )?;
-        let limits = &self.limits;
+        let limits = self.limits();
         let retained_len = if frame.kind == FrameKind::Data && (self.discarding_data || omitted) {
             0
         } else {
@@ -908,12 +1079,12 @@ impl DirectionState {
     }
 
     fn checked_received_bytes(&self, fingerprint: &FrameFingerprint) -> Result<u64, SequenceError> {
-        if fingerprint.kind != FrameKind::Data {
+        if fingerprint.recent.kind != FrameKind::Data {
             return Ok(self.received_bytes);
         }
         let attempted = self
             .received_bytes
-            .checked_add(fingerprint.payload_len as u64)
+            .checked_add(fingerprint.payload_len())
             .ok_or(SequenceError::CounterExhausted {
                 counter: "received_bytes",
             })?;
@@ -927,18 +1098,22 @@ impl DirectionState {
     }
 
     fn retain_fingerprint(&mut self, sequence: u64, fingerprint: FrameFingerprint) {
-        if fingerprint.upper_ack() != 0 || self.upper_acks.is_some() {
-            let upper_acks = self
+        debug_assert_eq!(sequence, self.recv_contiguous);
+        // Only a stream acknowledging more than 2^32-1 frames needs
+        // the upper word. Each sequence in the 128-entry suffix maps to
+        // a distinct slot, even when the deque wraps. Overwrite zeros too.
+        if fingerprint.upper_ack != 0 || self.upper_acks.is_some() {
+            let upper = self
                 .upper_acks
-                .get_or_insert_with(|| Box::new([0; RECEIVE_HISTORY_LIMIT]));
-            upper_acks[(sequence - 1) as usize % RECEIVE_HISTORY_LIMIT] = fingerprint.upper_ack();
+                .get_or_insert_with(|| Box::new([0; Self::MAX_RETAINED_FINGERPRINTS]));
+            upper[sequence as usize % Self::MAX_RETAINED_FINGERPRINTS] = fingerprint.upper_ack;
         }
-        self.fingerprints.push(sequence, fingerprint.recent());
+        self.fingerprints.push(sequence, fingerprint.recent);
     }
 
     fn upper_ack(&self, sequence: u64) -> u32 {
-        self.upper_acks.as_ref().map_or(0, |upper_acks| {
-            upper_acks[(sequence - 1) as usize % RECEIVE_HISTORY_LIMIT]
+        self.upper_acks.as_ref().map_or(0, |upper| {
+            upper[sequence as usize % Self::MAX_RETAINED_FINGERPRINTS]
         })
     }
 
@@ -952,12 +1127,15 @@ impl DirectionState {
         if through <= self.delivered_contiguous {
             return Ok(());
         }
-        while let Some(entry) = self.ready.first_entry() {
-            if *entry.key() > through {
-                break;
-            }
-            self.ready_bytes -= entry.remove().payload.len();
+        while self
+            .ready
+            .front()
+            .is_some_and(|frame| frame.sequence <= through)
+        {
+            let frame = self.ready.pop_front().expect("first ready sequence exists");
+            self.ready_bytes -= frame.payload.len() as u32;
         }
+        trim_drained(&mut self.ready);
         self.delivered_contiguous = through;
         Ok(())
     }
@@ -975,13 +1153,13 @@ impl DirectionState {
             receive_credit: self.receive_credit,
             received_bytes: self.received_bytes,
             send_terminal: self.send_terminal,
-            send_terminal_sequence: self.send_terminal_sequence,
+            send_terminal_sequence: self.send_terminal_sequence(),
             receive_terminal: self.receive_terminal,
-            receive_terminal_sequence: self.receive_terminal_sequence,
+            receive_terminal_sequence: self.receive_terminal_sequence(),
             replay_floor: self.replay_floor(),
-            replay_bytes: self.replay_bytes,
+            replay_bytes: self.replay_bytes(),
             reorder_frames: self.reorder.len(),
-            reorder_bytes: self.reorder_bytes,
+            reorder_bytes: self.reorder_bytes(),
         }
     }
 
@@ -1022,7 +1200,14 @@ impl DirectionState {
         }
 
         let mut expected = start;
-        for (&sequence, frame) in self.replay.range(start..=through) {
+        for frame in &self.replay {
+            let sequence = frame.sequence;
+            if sequence < start {
+                continue;
+            }
+            if sequence > through {
+                break;
+            }
             if sequence != expected {
                 return Err(SequenceError::MissingHistory {
                     from: expected,
@@ -1066,8 +1251,9 @@ impl DirectionState {
             return Ok(None);
         }
         self.replay
-            .get(&sequence)
-            .map(Some)
+            .binary_search_by_key(&sequence, |frame| frame.sequence)
+            .ok()
+            .map(|index| Some(&self.replay[index]))
             .ok_or(SequenceError::MissingHistory {
                 from: sequence,
                 through: sequence,
@@ -1256,6 +1442,14 @@ pub struct StreamState {
     directions: [DirectionState; 2],
 }
 
+#[derive(Clone, Copy)]
+struct SendProjection {
+    last_emitted: u64,
+    sent_bytes: u64,
+    replay_frames: usize,
+    replay_bytes: usize,
+}
+
 impl StreamState {
     /// Construct a stream with the same initial absolute byte limit in both
     /// directions and default bounded replay/reorder limits.
@@ -1287,7 +1481,7 @@ impl StreamState {
         if stream_id == 0 {
             return Err(SequenceError::ZeroStreamId);
         }
-        limits.validate()?;
+        let limits = limits.validate()?;
         Ok(Self {
             stream_id,
             directions: [
@@ -1331,28 +1525,72 @@ impl StreamState {
         self.send_frame_inner(direction, Cow::Owned(frame))
     }
 
+    /// Atomically commit one or two owned DATA frames in sequence order.
+    /// Both frames pass the same stream, ACK, sequence, credit and replay
+    /// checks as individual [`Self::send_frame`] calls. Validation completes
+    /// before either frame or any accounting state is changed.
+    pub fn send_data_batch(
+        &mut self,
+        direction: Direction,
+        first: Frame,
+        second: Option<Frame>,
+    ) -> Result<(), SequenceError> {
+        let state = self.direction(direction);
+        let mut projection = state.send_projection();
+        for (index, frame) in std::iter::once(&first).chain(second.as_ref()).enumerate() {
+            if frame.kind != FrameKind::Data {
+                return Err(SequenceError::NonDataBatchFrame {
+                    index,
+                    kind: frame.kind,
+                });
+            }
+            self.validate_send(direction, frame)?;
+            state.project_emit(&mut projection, frame)?;
+        }
+        self.directions[direction.index()].commit_emit(projection, first, second);
+        Ok(())
+    }
+
+    fn validate_send(&self, direction: Direction, frame: &Frame) -> Result<(), SequenceError> {
+        frame.validate()?;
+        self.check_stream(frame)?;
+        let received = self.direction(direction.opposite()).recv_contiguous;
+        if frame.ack > received {
+            return Err(SequenceError::AcknowledgementBeyondReceived {
+                acknowledged: frame.ack,
+                received,
+            });
+        }
+        Ok(())
+    }
+
     fn send_frame_inner(
         &mut self,
         direction: Direction,
         frame: Cow<'_, Frame>,
     ) -> Result<(), SequenceError> {
-        frame.validate()?;
-        self.check_stream(&frame)?;
-        let opposite = direction.opposite().index();
-        if frame.ack > self.directions[opposite].recv_contiguous {
-            return Err(SequenceError::AcknowledgementBeyondReceived {
-                acknowledged: frame.ack,
-                received: self.directions[opposite].recv_contiguous,
-            });
+        self.validate_send(direction, &frame)?;
+        match frame.kind {
+            FrameKind::WindowUpdate => {
+                return self.directions[direction.opposite().index()]
+                    .advertise_receive_credit(frame.window);
+            }
+            FrameKind::Ack => return Ok(()),
+            FrameKind::Data | FrameKind::Fin | FrameKind::Reset => {}
         }
-        if frame.kind == FrameKind::WindowUpdate {
-            // `emit` cannot fail for an unsequenced housekeeping frame after
-            // validation. Apply the monotonic absolute update only after all
-            // checks above have passed.
-            self.directions[opposite].advertise_receive_credit(frame.window)?;
-            return Ok(());
+        let state = &mut self.directions[direction.index()];
+        let mut projected = state.send_projection();
+        state.project_emit(&mut projected, &frame)?;
+        let terminal = match frame.kind {
+            FrameKind::Fin => Some(Terminal::Fin),
+            FrameKind::Reset => Some(Terminal::Reset(frame.reset_reason()?.unwrap_or(0))),
+            _ => None,
+        };
+        if let Some(terminal) = terminal {
+            state.send_terminal = Some(terminal);
         }
-        self.directions[direction.index()].emit(frame)
+        state.commit_emit(projected, frame.into_owned(), None);
+        Ok(())
     }
 
     /// Validate and account for a received frame. ACKs and window updates are
@@ -1478,9 +1716,10 @@ impl StreamState {
     #[must_use]
     pub fn take_next_ready(&mut self, direction: Direction) -> Option<Frame> {
         let state = &mut self.directions[direction.index()];
-        let (sequence, frame) = state.ready.pop_first()?;
-        state.ready_bytes -= frame.payload.len();
-        state.delivered_contiguous = sequence;
+        let frame = state.ready.pop_front()?;
+        state.ready_bytes -= frame.payload.len() as u32;
+        trim_drained(&mut state.ready);
+        state.delivered_contiguous = frame.sequence;
         Some(frame)
     }
 
@@ -1683,7 +1922,7 @@ impl StreamState {
         }
         if let Some(error) = terminal_conflict(
             local.receive_terminal,
-            local.receive_terminal_sequence,
+            local.receive_terminal_sequence(),
             local.recv_contiguous,
             remote.send_terminal,
             remote.send_terminal_sequence,
@@ -1698,7 +1937,7 @@ impl StreamState {
         }
         if let Some((local_sequence, peer_sequence)) = terminal_sequence_conflict(
             local.receive_terminal,
-            local.receive_terminal_sequence,
+            local.receive_terminal_sequence(),
             remote.send_terminal,
             remote.send_terminal_sequence,
             false,
@@ -1711,7 +1950,7 @@ impl StreamState {
         }
         if let Some(error) = terminal_conflict(
             local.send_terminal,
-            local.send_terminal_sequence,
+            local.send_terminal_sequence(),
             local.last_emitted,
             remote.receive_terminal,
             remote.receive_terminal_sequence,
@@ -1726,7 +1965,7 @@ impl StreamState {
         }
         if let Some((local_sequence, peer_sequence)) = terminal_sequence_conflict(
             local.send_terminal,
-            local.send_terminal_sequence,
+            local.send_terminal_sequence(),
             remote.receive_terminal,
             remote.receive_terminal_sequence,
             true,
@@ -1900,6 +2139,11 @@ fn validate_terminal_evidence(
 pub enum SequenceError {
     Frame(FrameError),
     ZeroStreamId,
+    /// A frame at this zero-based batch index is not DATA.
+    NonDataBatchFrame {
+        index: usize,
+        kind: FrameKind,
+    },
     WrongStream {
         expected: u64,
         actual: u64,
@@ -2014,6 +2258,10 @@ impl fmt::Display for SequenceError {
         match self {
             Self::Frame(error) => error.fmt(f),
             Self::ZeroStreamId => write!(f, "stream ID must be nonzero"),
+            Self::NonDataBatchFrame { index, kind } => write!(
+                f,
+                "DATA batch frame {index} has kind {kind:?}, expected DATA"
+            ),
             Self::WrongStream { expected, actual } => {
                 write!(f, "frame addresses stream {actual}, expected {expected}")
             }
@@ -2164,14 +2412,23 @@ impl std::error::Error for SequenceError {}
 /// A peer then can't prepare two payloads that this process takes for one.
 static FINGERPRINT_SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0_u8));
 
+// Every sequenced frame validates zero flags and window before
+// fingerprinting. Revisit this representation if the wire format changes.
+// Three length bytes cover a maximum DATA frame of 65,536 bytes.
+const _: () = assert!(crate::frame::KNOWN_FLAGS == 0 && crate::frame::MAX_PAYLOAD_LEN <= 0xff_ffff);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FrameFingerprint {
+    recent: RecentFrame,
+    upper_ack: u32,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RecentFrame {
     kind: FrameKind,
-    flags: u16,
+    payload_len: [u8; 3],
     lower_ack: u32,
-    window: u64,
-    payload_len: usize,
-    payload_hash: u128,
+    payload_hash: [u8; 16],
 }
 
 /// A regular DATA suffix keeps only its 128-bit hashes per slot and stores
@@ -2180,10 +2437,8 @@ struct RecentFrame {
 #[derive(Clone, Debug)]
 enum RecentFrames {
     Data {
-        payload_hashes: Vec<u128>,
-        flags: u16,
-        window: u64,
-        payload_len: usize,
+        payload_hashes: VecDeque<[u8; 16]>,
+        payload_len: [u8; 3],
         ack_offset: u32,
     },
     Mixed(VecDeque<RecentFrame>),
@@ -2192,10 +2447,8 @@ enum RecentFrames {
 impl RecentFrames {
     fn new() -> Self {
         Self::Data {
-            payload_hashes: Vec::new(),
-            flags: 0,
-            window: 0,
-            payload_len: 0,
+            payload_hashes: VecDeque::new(),
+            payload_len: [0; 3],
             ack_offset: 0,
         }
     }
@@ -2207,6 +2460,13 @@ impl RecentFrames {
         }
     }
 
+    fn reserve_exact(&mut self, additional: usize) {
+        match self {
+            Self::Data { payload_hashes, .. } => payload_hashes.reserve_exact(additional),
+            Self::Mixed(frames) => frames.reserve_exact(additional),
+        }
+    }
+
     fn get(&self, latest: u64, sequence: u64) -> Option<RecentFrame> {
         let age = usize::try_from(latest.checked_sub(sequence)?).ok()?;
         if age >= self.len() {
@@ -2215,45 +2475,32 @@ impl RecentFrames {
         match self {
             Self::Data {
                 payload_hashes,
-                flags,
-                window,
                 payload_len,
                 ack_offset,
-            } => {
-                let slot = (sequence - 1) as usize % RECEIVE_HISTORY_LIMIT;
-                Some(RecentFrame {
-                    kind: FrameKind::Data,
-                    flags: *flags,
-                    lower_ack: (sequence as u32).wrapping_add(*ack_offset),
-                    window: *window,
-                    payload_len: *payload_len,
-                    payload_hash: payload_hashes[slot],
-                })
-            }
+            } => Some(RecentFrame {
+                kind: FrameKind::Data,
+                lower_ack: (sequence as u32).wrapping_add(*ack_offset),
+                payload_len: *payload_len,
+                payload_hash: payload_hashes[payload_hashes.len() - 1 - age],
+            }),
             Self::Mixed(frames) => frames.get(frames.len() - 1 - age).copied(),
         }
     }
 
     fn push(&mut self, sequence: u64, frame: RecentFrame) {
-        const LIMIT: usize = RECEIVE_HISTORY_LIMIT;
+        const LIMIT: usize = DirectionState::MAX_RETAINED_FINGERPRINTS;
         if let Self::Data {
             payload_hashes,
-            flags,
-            window,
             payload_len,
             ack_offset,
         } = self
         {
             let delta = frame.lower_ack.wrapping_sub(sequence as u32);
             if payload_hashes.is_empty() && frame.kind == FrameKind::Data {
-                *flags = frame.flags;
-                *window = frame.window;
                 *payload_len = frame.payload_len;
                 *ack_offset = delta;
             }
             if frame.kind == FrameKind::Data
-                && frame.flags == *flags
-                && frame.window == *window
                 && frame.payload_len == *payload_len
                 && delta == *ack_offset
             {
@@ -2263,9 +2510,10 @@ impl RecentFrames {
                     {
                         payload_hashes.reserve_exact(LIMIT - payload_hashes.len());
                     }
-                    payload_hashes.push(frame.payload_hash);
+                    payload_hashes.push_back(frame.payload_hash);
                 } else {
-                    payload_hashes[(sequence - 1) as usize % LIMIT] = frame.payload_hash;
+                    payload_hashes.pop_front();
+                    payload_hashes.push_back(frame.payload_hash);
                 }
                 return;
             }
@@ -2294,44 +2542,26 @@ impl RecentFrames {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct FrameFingerprint {
-    kind: FrameKind,
-    flags: u16,
-    ack: u64,
-    window: u64,
-    payload_len: usize,
-    payload_hash: u128,
-}
-
 impl FrameFingerprint {
-    fn recent(self) -> RecentFrame {
-        RecentFrame {
-            kind: self.kind,
-            flags: self.flags,
-            lower_ack: self.ack as u32,
-            window: self.window,
-            payload_len: self.payload_len,
-            payload_hash: self.payload_hash,
-        }
-    }
-
-    fn upper_ack(self) -> u32 {
-        (self.ack >> 32) as u32
+    fn payload_len(&self) -> u64 {
+        let [a, b, c] = self.recent.payload_len;
+        u64::from(u32::from_le_bytes([a, b, c, 0]))
     }
 
     fn of(frame: &Frame) -> Self {
         // The hash only spares keeping application bytes to tell a repeated
         // frame from a changed one.  It authenticates nothing: whichever
         // way the comparison goes, a repeat is never delivered.
-        let payload_hash = xxh3_128_with_seed(&frame.payload, *FINGERPRINT_SEED);
+        let payload_hash = xxh3_128_with_seed(&frame.payload, *FINGERPRINT_SEED).to_ne_bytes();
+        let [a, b, c, _] = (frame.payload.len() as u32).to_le_bytes();
         Self {
-            kind: frame.kind,
-            flags: frame.flags,
-            ack: frame.ack,
-            window: frame.window,
-            payload_len: frame.payload.len(),
-            payload_hash,
+            recent: RecentFrame {
+                kind: frame.kind,
+                payload_len: [a, b, c],
+                lower_ack: frame.ack as u32,
+                payload_hash,
+            },
+            upper_ack: (frame.ack >> 32) as u32,
         }
     }
 }
@@ -2348,6 +2578,201 @@ mod tests {
     }
 
     #[test]
+    fn shuffled_gaps_preserve_exact_duplicates_and_release_all_slots_after_promotion() {
+        let dir = Direction::RelayToConnector;
+        let mut state = StreamState::new(7, u64::MAX).unwrap();
+        // Multiplication by 53 permutes the 127 slots behind sequence 1.
+        for step in 0..127 {
+            let sequence = 2 + 53 * step % 127;
+            let mut frame = data(sequence, 1);
+            frame.payload[0] = sequence as u8;
+            assert_eq!(
+                state.receive_frame(dir, &frame),
+                Ok(ReceiveDisposition::Buffered)
+            );
+            assert!(state.direction(dir).is_buffered(sequence));
+            assert_eq!(
+                state.receive_frame(dir, &frame),
+                Ok(ReceiveDisposition::Duplicate)
+            );
+            frame.payload[0] ^= 1;
+            assert_eq!(
+                state.receive_frame(dir, &frame),
+                Err(SequenceError::DuplicateConflict { sequence })
+            );
+        }
+        assert_eq!(state.direction(dir).reorder_bytes(), 127);
+        assert_eq!(
+            state.receive_frame(dir, &data(1, 1)),
+            Ok(ReceiveDisposition::Accepted)
+        );
+        assert_eq!(state.direction(dir).reorder.capacity(), 0);
+        assert_eq!(state.direction(dir).reorder_bytes(), 0);
+        assert_eq!(state.direction(dir).ready_bytes(), 128);
+        for sequence in 1..=128 {
+            let frame = state.take_next_ready(dir).unwrap();
+            assert_eq!(frame.sequence, sequence);
+            if sequence != 1 {
+                assert_eq!(frame.payload, [sequence as u8]);
+            }
+        }
+        assert_eq!(state.direction(dir).ready_bytes(), 0);
+    }
+
+    #[test]
+    fn gap_promotion_keeps_the_original_carrier_and_full_ack_through_fin_and_reset() {
+        let dir = Direction::ConnectorToRelay;
+        let stream_id = u64::MAX - 10;
+        let mut state = StreamState::new(stream_id, u64::MAX).unwrap();
+        state.directions[dir.opposite().index()].last_emitted = u64::MAX;
+        let ack = 0xabcd_1234_5678_ef90;
+        let frames = [
+            Frame::data(99, 11, stream_id, 1, 0, vec![1]),
+            Frame::data(98, 77, stream_id, 2, ack, vec![8, 9, 10]),
+            Frame::fin(98, 78, stream_id, 3, ack + 1),
+            Frame::reset(98, 79, stream_id, 4, u64::MAX, 0xface),
+        ];
+        for frame in frames[1..].iter().rev() {
+            assert_eq!(
+                state.receive_frame(dir, frame),
+                Ok(ReceiveDisposition::Buffered)
+            );
+        }
+        let mut conflicting = frames[1].clone();
+        conflicting.ack ^= 1 << 60;
+        assert_eq!(
+            state.receive_frame(dir, &conflicting),
+            Err(SequenceError::DuplicateConflict { sequence: 2 })
+        );
+        assert!(!format!("{:?}", state.direction(dir).reorder).contains("[8, 9, 10]"));
+        assert_eq!(
+            state.receive_frame(dir, &frames[0]),
+            Ok(ReceiveDisposition::Accepted)
+        );
+        assert_eq!(
+            state.direction(dir).receive_terminal(),
+            Some(Terminal::Reset(0xface))
+        );
+        for frame in frames {
+            assert_eq!(state.take_next_ready(dir).unwrap(), frame);
+        }
+    }
+
+    #[test]
+    fn a_buffered_reset_rejects_its_successor_before_promoting_the_prefix() {
+        let dir = Direction::RelayToConnector;
+        let mut state = StreamState::new(7, u64::MAX).unwrap();
+        for frame in [Frame::reset(1, 2, 7, 2, 0, 0xface), data(3, 5)] {
+            assert_eq!(
+                state.receive_owned_frame(dir, frame),
+                Ok(ReceiveDisposition::Buffered)
+            );
+        }
+        let before = state.direction(dir).snapshot();
+        assert_eq!(
+            state.receive_frame(dir, &data(1, 3)),
+            Err(SequenceError::AfterTerminal {
+                kind: FrameKind::Data,
+                terminal: Terminal::Reset(0xface),
+            })
+        );
+        assert_eq!(state.direction(dir).snapshot(), before);
+        assert!(state.take_next_ready(dir).is_none());
+    }
+
+    #[test]
+    fn closing_one_gap_preserves_the_ready_prefix_and_the_next_gap() {
+        let dir = Direction::RelayToConnector;
+        let frame = |sequence: u64| {
+            Frame::data(
+                EPOCH,
+                GENERATION,
+                7,
+                sequence,
+                0,
+                vec![sequence as u8; sequence as usize],
+            )
+        };
+        let mut state = StreamState::new(7, 128).unwrap();
+        for sequence in [8, 4, 3, 6] {
+            assert_eq!(
+                state.receive_frame(dir, &frame(sequence)),
+                Ok(ReceiveDisposition::Buffered)
+            );
+        }
+        for sequence in [1, 2, 5] {
+            assert_eq!(
+                state.receive_frame(dir, &frame(sequence)),
+                Ok(ReceiveDisposition::Accepted)
+            );
+        }
+        let first = state.direction(dir);
+        assert_eq!((first.ready_len(), first.ready_bytes()), (6, 21));
+        assert_eq!((first.reorder_len(), first.reorder_bytes()), (1, 8));
+        assert_eq!(
+            state.receive_frame(dir, &frame(7)),
+            Ok(ReceiveDisposition::Accepted)
+        );
+        for sequence in 1..=8 {
+            assert_eq!(state.take_next_ready(dir), Some(frame(sequence)));
+        }
+        let last = state.direction(dir);
+        assert_eq!((last.ready_bytes(), last.reorder_bytes()), (0, 0));
+        assert_eq!(last.delivered_contiguous(), 8);
+    }
+
+    #[test]
+    fn compact_history_preserves_the_high_length_and_ack_bits() {
+        assert_eq!(size_of::<FrameFingerprint>(), 28);
+        for length in [0, 1, 255, 256, 65_535, crate::frame::MAX_PAYLOAD_LEN] {
+            let mut frame = Frame::data(1, 1, 7, 1, u64::MAX, vec![0; length]);
+            let fingerprint = FrameFingerprint::of(&frame);
+            assert_eq!(fingerprint.payload_len(), length as u64);
+            frame.ack ^= 1 << 63;
+            assert_ne!(fingerprint, FrameFingerprint::of(&frame));
+        }
+        let data = Frame::data(1, 1, 7, 1, 0, Vec::new());
+        let fin = Frame::fin(1, 1, 7, 1, 0);
+        assert_ne!(FrameFingerprint::of(&data), FrameFingerprint::of(&fin));
+    }
+
+    #[test]
+    fn replay_and_delivery_keep_order_across_wraparound_and_shed_burst_capacity() {
+        let mut state = StreamState::new(7, 256).unwrap();
+        let send = Direction::RelayToConnector;
+        let receive = Direction::ConnectorToRelay;
+        for seq in 1..=192 {
+            if seq == 129 {
+                // Drain a prefix, then append enough to wrap both rings.
+                state.apply_ack(send, 64).unwrap();
+                state.mark_delivered(receive, 64).unwrap();
+            }
+            state.send_owned_frame(send, data(seq, seq as u8)).unwrap();
+            state
+                .receive_owned_frame(receive, data(seq, seq as u8))
+                .unwrap();
+        }
+        let expected = (65..=192).map(|n| data(n, n as u8)).collect::<Vec<_>>();
+        assert_eq!(state.retained_replay(send, 1, 192).unwrap(), expected);
+        assert_eq!(state.ready_frames(receive), expected);
+        for frame in expected {
+            state.apply_ack(send, frame.sequence).unwrap();
+            assert_eq!(state.take_next_ready(receive), Some(frame));
+        }
+        assert_eq!(state.direction(send).replay_bytes(), 0);
+        assert_eq!(state.direction(receive).ready_bytes(), 0);
+        assert!(state.direction(send).replay.capacity() <= 4);
+        assert!(state.direction(receive).ready.capacity() <= 4);
+        state
+            .send_data_batch(send, data(193, 1), Some(data(194, 2)))
+            .unwrap();
+        assert_eq!(
+            state.retained_replay(send, 1, 194).unwrap(),
+            [data(193, 1), data(194, 2)]
+        );
+    }
+
+    #[test]
     fn ownership_transfer_matches_borrowed_sequence_replay_and_delivery() {
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
             let mut borrowed = StreamState::new(7, 2).unwrap();
@@ -2358,7 +2783,13 @@ mod tests {
                 borrowed.send_frame(direction, &f).unwrap();
                 owned.send_owned_frame(direction, f).unwrap();
                 assert_eq!(
-                    owned.direction(direction).replay[&seq].payload.as_ptr(),
+                    owned
+                        .direction(direction)
+                        .replay
+                        .back()
+                        .expect("owned DATA is retained")
+                        .payload
+                        .as_ptr(),
                     allocation
                 );
                 assert_eq!(owned.snapshot(), borrowed.snapshot());
@@ -2402,6 +2833,241 @@ mod tests {
             assert!(owned.receive_owned_frame(direction, data(3, 4)).is_err());
             assert_eq!(owned.snapshot(), borrowed.snapshot());
         }
+    }
+
+    #[test]
+    fn owned_data_batch_matches_two_sends_and_preserves_payload_allocations() {
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let mut batched = StreamState::new(7, 8).expect("valid stream");
+            batched
+                .receive_owned_frame(direction.opposite(), data(1, 9))
+                .expect("opposite receive establishes an ACK cursor");
+            let mut individual = batched.clone();
+
+            let first = Frame::data(EPOCH, GENERATION, 7, 1, 1, vec![1, 2]);
+            let second = Frame::data(EPOCH, GENERATION, 7, 2, 1, vec![3, 4, 5]);
+            let first_ptr = first.payload.as_ptr();
+            let second_ptr = second.payload.as_ptr();
+            let first_reference = first.clone();
+            let second_reference = second.clone();
+
+            batched
+                .send_data_batch(direction, first, Some(second))
+                .expect("both DATA frames commit");
+            individual
+                .send_frame(direction, &first_reference)
+                .expect("first individual send");
+            individual
+                .send_frame(direction, &second_reference)
+                .expect("second individual send");
+
+            assert_eq!(batched.snapshot(), individual.snapshot());
+            let sent = batched.direction(direction);
+            assert_eq!(sent.last_emitted(), 2);
+            assert_eq!(sent.sent_bytes(), 5);
+            assert_eq!(sent.peer_acked(), 0);
+            assert_eq!(sent.replay_len(), 2);
+            assert_eq!(sent.replay_bytes(), 5);
+            assert_eq!(
+                sent.retained_frame(1)
+                    .expect("first retained frame")
+                    .expect("first is retained")
+                    .payload
+                    .as_ptr(),
+                first_ptr
+            );
+            assert_eq!(
+                sent.retained_frame(2)
+                    .expect("second retained frame")
+                    .expect("second is retained")
+                    .payload
+                    .as_ptr(),
+                second_ptr
+            );
+            assert_eq!(
+                batched
+                    .retained_replay(direction, 1, 2)
+                    .expect("range remains replayable"),
+                [first_reference, second_reference]
+            );
+        }
+    }
+
+    #[test]
+    fn data_batch_errors_in_either_position_roll_back_all_state() {
+        let direction = Direction::RelayToConnector;
+        let mut state = StreamState::new(7, 8).expect("valid stream");
+        let before = state.snapshot();
+        assert_eq!(
+            state.send_data_batch(direction, data(2, 1), None),
+            Err(SequenceError::SequenceNotNext {
+                expected: 1,
+                actual: 2
+            })
+        );
+        assert_eq!(state.snapshot(), before);
+        assert_eq!(state.direction(direction).replay_len(), 0);
+
+        let before = state.snapshot();
+        assert_eq!(
+            state.send_data_batch(direction, data(1, 1), Some(data(3, 2))),
+            Err(SequenceError::SequenceNotNext {
+                expected: 2,
+                actual: 3
+            })
+        );
+        assert_eq!(state.snapshot(), before);
+        assert_eq!(state.direction(direction).replay_len(), 0);
+
+        let before = state.snapshot();
+        let invalid_second = Frame {
+            version: 2,
+            ..data(2, 2)
+        };
+        assert_eq!(
+            state.send_data_batch(direction, data(1, 1), Some(invalid_second)),
+            Err(SequenceError::Frame(FrameError::UnsupportedVersion(2)))
+        );
+        assert_eq!(state.snapshot(), before);
+
+        let before = state.snapshot();
+        let non_data = Frame::fin(EPOCH, GENERATION, 7, 2, 0);
+        assert_eq!(
+            state.send_data_batch(direction, data(1, 1), Some(non_data)),
+            Err(SequenceError::NonDataBatchFrame {
+                index: 1,
+                kind: FrameKind::Fin
+            })
+        );
+        assert_eq!(state.snapshot(), before);
+        assert_eq!(state.direction(direction).replay_len(), 0);
+
+        let non_data = Frame::ack(EPOCH, GENERATION, 7, 0);
+        assert_eq!(
+            state.send_data_batch(direction, non_data, None),
+            Err(SequenceError::NonDataBatchFrame {
+                index: 0,
+                kind: FrameKind::Ack
+            })
+        );
+        assert_eq!(state.snapshot(), before);
+    }
+
+    #[test]
+    fn data_batch_ack_credit_and_replay_limits_are_atomic() {
+        let direction = Direction::RelayToConnector;
+        let mut ack_first = StreamState::new(7, 8).expect("valid stream");
+        let before = ack_first.snapshot();
+        let mut unreceived_ack = data(1, 1);
+        unreceived_ack.ack = 1;
+        assert_eq!(
+            ack_first.send_data_batch(direction, unreceived_ack, None),
+            Err(SequenceError::AcknowledgementBeyondReceived {
+                acknowledged: 1,
+                received: 0
+            })
+        );
+        assert_eq!(ack_first.snapshot(), before);
+
+        let mut ack_second = StreamState::new(7, 8).expect("valid stream");
+        ack_second
+            .receive_frame(direction.opposite(), &data(1, 9))
+            .expect("opposite receive establishes one ACK");
+        let before = ack_second.snapshot();
+        let first = Frame::data(EPOCH, GENERATION, 7, 1, 1, vec![1]);
+        let second = Frame::data(EPOCH, GENERATION, 7, 2, 2, vec![2]);
+        assert_eq!(
+            ack_second.send_data_batch(direction, first, Some(second)),
+            Err(SequenceError::AcknowledgementBeyondReceived {
+                acknowledged: 2,
+                received: 1
+            })
+        );
+        assert_eq!(ack_second.snapshot(), before);
+        assert_eq!(ack_second.direction(direction).replay_len(), 0);
+
+        let replay_limits = SequenceLimits::new(1, 8, 8, 8);
+        let mut replay_limited =
+            StreamState::with_limits(7, 8, replay_limits).expect("valid limits");
+        let before = replay_limited.snapshot();
+        assert_eq!(
+            replay_limited.send_data_batch(
+                direction,
+                Frame::data(EPOCH, GENERATION, 7, 1, 0, vec![1]),
+                Some(Frame::data(EPOCH, GENERATION, 7, 2, 0, vec![2])),
+            ),
+            Err(SequenceError::ReplayBufferFull {
+                frames: 1,
+                bytes: 1
+            })
+        );
+        assert_eq!(replay_limited.snapshot(), before);
+        assert_eq!(replay_limited.direction(direction).replay_len(), 0);
+
+        let replay_byte_limits = SequenceLimits::new(8, 1, 8, 8);
+        let mut replay_byte_limited =
+            StreamState::with_limits(7, 8, replay_byte_limits).expect("valid limits");
+        let before = replay_byte_limited.snapshot();
+        assert_eq!(
+            replay_byte_limited.send_data_batch(
+                direction,
+                Frame::data(EPOCH, GENERATION, 7, 1, 0, vec![1]),
+                Some(Frame::data(EPOCH, GENERATION, 7, 2, 0, vec![2])),
+            ),
+            Err(SequenceError::ReplayBufferFull {
+                frames: 1,
+                bytes: 1
+            })
+        );
+        assert_eq!(replay_byte_limited.snapshot(), before);
+        assert_eq!(replay_byte_limited.direction(direction).replay_len(), 0);
+
+        let credit_limits = SequenceLimits::new(8, 8, 8, 8);
+        let mut credit_limited =
+            StreamState::with_limits(7, 1, credit_limits).expect("valid limits");
+        let before = credit_limited.snapshot();
+        assert_eq!(
+            credit_limited.send_data_batch(
+                direction,
+                Frame::data(EPOCH, GENERATION, 7, 1, 0, vec![1]),
+                Some(Frame::data(EPOCH, GENERATION, 7, 2, 0, vec![2])),
+            ),
+            Err(SequenceError::CreditExceeded {
+                limit: 1,
+                attempted: 2
+            })
+        );
+        assert_eq!(credit_limited.snapshot(), before);
+        assert_eq!(credit_limited.direction(direction).replay_len(), 0);
+    }
+
+    #[test]
+    fn single_frame_replay_and_ready_follow_ack_and_delivery() {
+        let mut state = StreamState::new(7, 4).expect("valid stream");
+        state
+            .send_data_batch(Direction::RelayToConnector, data(1, 1), None)
+            .expect("one frame commits");
+        assert_eq!(state.direction(Direction::RelayToConnector).replay_len(), 1);
+        state
+            .apply_ack(Direction::RelayToConnector, 1)
+            .expect("ACK prunes replay");
+        assert_eq!(state.direction(Direction::RelayToConnector).replay_len(), 0);
+
+        state
+            .receive_owned_frame(Direction::RelayToConnector, data(1, 2))
+            .expect("one frame is ready");
+        assert_eq!(state.direction(Direction::RelayToConnector).ready_len(), 1);
+        assert_eq!(
+            state.take_next_ready(Direction::RelayToConnector),
+            Some(data(1, 2))
+        );
+        assert_eq!(
+            state
+                .direction(Direction::RelayToConnector)
+                .delivered_contiguous(),
+            1
+        );
+        assert_eq!(state.direction(Direction::RelayToConnector).ready_len(), 0);
     }
 
     #[test]
@@ -2508,6 +3174,45 @@ mod tests {
                 kind: FrameKind::Data
             })
         ));
+    }
+
+    #[test]
+    fn owned_held_decode_reuses_payload_storage_and_precomputes_fingerprint() {
+        let frame = Frame::data(
+            EPOCH,
+            GENERATION,
+            7,
+            1,
+            0,
+            vec![0x6d; PRECOMPUTE_FINGERPRINT_BYTES],
+        );
+        let encoded = frame.encode().expect("frame encodes");
+        let wire_allocation = encoded.as_ptr();
+        let held =
+            HeldFrame::decode_owned(bytes::Bytes::from(encoded)).expect("owned large DATA decodes");
+
+        assert_eq!(held.frame().payload.as_ptr(), wire_allocation);
+        assert!(matches!(
+            held.fingerprint,
+            HeldFrameFingerprint::Precomputed(_)
+        ));
+    }
+
+    #[test]
+    fn complete_frame_transfers_storage_and_rejects_omitted_data() {
+        for size in [0, 1, PRECOMPUTE_FINGERPRINT_BYTES] {
+            let frame = Frame::data(EPOCH, GENERATION, 7, 1, 0, vec![0x51; size]);
+            let wire = frame.encode().unwrap();
+            let held = HeldFrame::decode(&wire).unwrap();
+            let allocation = held.frame().payload.as_ptr();
+            let received = held.into_complete_frame().unwrap();
+            assert_eq!(received.payload.as_ptr(), allocation);
+            assert_eq!(received, frame);
+
+            let mut omitted = HeldFrame::decode(&wire).unwrap();
+            omitted.omit_data().unwrap();
+            assert!(omitted.into_complete_frame().is_none());
+        }
     }
 
     #[test]
@@ -2832,7 +3537,7 @@ mod tests {
                             _ => frame = Frame::fin(EPOCH, GENERATION, 7, sequence, frame.ack),
                         }
                     }
-                    let recent = FrameFingerprint::of(&frame).recent();
+                    let recent = FrameFingerprint::of(&frame).recent;
                     history.push(sequence, recent);
                     if sequence == 97 {
                         history = history.clone();
@@ -2867,106 +3572,37 @@ mod tests {
     }
 
     #[test]
-    fn compact_history_preserves_full_ack_header_and_payload_conflicts() {
-        let mut direction = DirectionState::new(u64::MAX, u64::MAX, SequenceLimits::default());
-        for sequence in 1..=300 {
-            let mut frame = data(sequence, sequence as u8);
-            frame.ack = u64::from(u32::MAX) - 15 + sequence;
-            direction.recv_contiguous = sequence;
-            direction.retain_fingerprint(sequence, FrameFingerprint::of(&frame));
-        }
-        assert!(matches!(&direction.fingerprints, RecentFrames::Data { .. }));
-        assert!(direction.upper_acks.is_some());
-
-        for sequence in 173..=300 {
-            let mut frame = data(sequence, sequence as u8);
-            frame.ack = u64::from(u32::MAX) - 15 + sequence;
-            let check = |frame: &Frame| {
-                direction.preflight_receive(frame, &FrameFingerprint::of(frame), false)
-            };
-            assert_eq!(check(&frame), Ok(ReceiveDisposition::Duplicate));
-            for bit in [0, 31, 32, 63] {
-                frame.ack ^= 1 << bit;
-                assert_eq!(
-                    check(&frame),
-                    Err(SequenceError::DuplicateConflict { sequence })
-                );
-                frame.ack ^= 1 << bit;
-            }
-            frame.payload[0] ^= 1;
-            assert_eq!(
-                check(&frame),
-                Err(SequenceError::DuplicateConflict { sequence })
-            );
-
-            let mut changed_flags = data(sequence, sequence as u8);
-            changed_flags.ack = u64::from(u32::MAX) - 15 + sequence;
-            changed_flags.flags = 1;
-            assert_eq!(
-                direction.preflight_receive(
-                    &changed_flags,
-                    &FrameFingerprint::of(&changed_flags),
-                    false,
-                ),
-                Err(SequenceError::DuplicateConflict { sequence })
-            );
-            changed_flags.flags = 0;
-            changed_flags.window = 1;
-            assert_eq!(
-                direction.preflight_receive(
-                    &changed_flags,
-                    &FrameFingerprint::of(&changed_flags),
-                    false,
-                ),
-                Err(SequenceError::DuplicateConflict { sequence })
-            );
-        }
-
-        let mut advanced = direction.clone();
-        for sequence in 301..=428 {
-            let mut frame = data(sequence, sequence as u8);
-            frame.ack = u64::from(u32::MAX) - 15 + sequence;
-            advanced.recv_contiguous = sequence;
-            advanced.retain_fingerprint(sequence, FrameFingerprint::of(&frame));
-        }
-        // The original byte was 300 truncated to 44. Change it before testing expiry.
-        let mut expired = data(300, 45);
-        expired.ack = u64::from(u32::MAX) - 15 + 300;
-        assert_eq!(
-            direction.preflight_receive(&expired, &FrameFingerprint::of(&expired), false),
-            Err(SequenceError::DuplicateConflict { sequence: 300 })
+    fn recent_ack_words_stay_exact_across_promotion_and_wraparound() {
+        assert_eq!(size_of::<RecentFrame>(), 24);
+        let mut direction = DirectionState::new(
+            u64::MAX,
+            u64::MAX,
+            SequenceLimits::default()
+                .validate()
+                .expect("default limits"),
         );
-        assert_eq!(
-            advanced.preflight_receive(&expired, &FrameFingerprint::of(&expired), false),
-            Ok(ReceiveDisposition::Duplicate)
-        );
-    }
-
-    #[test]
-    fn recent_ack_words_stay_exact_across_mixed_history_wraparound() {
-        let mut direction = DirectionState::new(u64::MAX, u64::MAX, SequenceLimits::default());
         let ack = |sequence| match sequence {
             128 | 129 | 256 => u64::MAX,
             130 | 385 => 1 << 32,
             _ => u64::from(u32::MAX),
         };
-        for sequence in 1..=512 {
-            let mut frame = data(sequence, 1);
-            frame.ack = ack(sequence);
-            direction.recv_contiguous = sequence;
-            direction.retain_fingerprint(sequence, FrameFingerprint::of(&frame));
-            assert_eq!(direction.upper_acks.is_some(), sequence >= 128);
-            for tested in [sequence, sequence.saturating_sub(127).max(1)] {
-                frame.sequence = tested;
-                frame.ack = ack(tested);
+        for seq in 1..=512 {
+            let mut f = data(seq, 1);
+            f.ack = ack(seq);
+            direction.recv_contiguous = seq;
+            direction.retain_fingerprint(seq, FrameFingerprint::of(&f));
+            assert_eq!(direction.upper_acks.is_some(), seq >= 128);
+            for tested in [seq, seq.saturating_sub(127).max(1)] {
+                f.sequence = tested;
+                f.ack = ack(tested);
                 assert_eq!(
-                    direction.preflight_receive(&frame, &FrameFingerprint::of(&frame), false),
-                    Ok(ReceiveDisposition::Duplicate)
+                    direction.preflight_receive(&f, &FrameFingerprint::of(&f), false),
+                    Ok(None)
                 );
                 for bit in [0, 31, 32, 63] {
-                    frame.ack = ack(tested) ^ (1 << bit);
+                    f.ack = ack(tested) ^ (1 << bit);
                     assert_eq!(
-                        direction.preflight_receive(&frame, &FrameFingerprint::of(&frame), false),
+                        direction.preflight_receive(&f, &FrameFingerprint::of(&f), false),
                         Err(SequenceError::DuplicateConflict { sequence: tested })
                     );
                 }
@@ -3048,6 +3684,47 @@ mod tests {
             .expect("delayed ack");
         assert_eq!(state.direction(Direction::RelayToConnector).peer_acked(), 2);
         assert_eq!(state.direction(Direction::RelayToConnector).replay_len(), 0);
+    }
+
+    #[test]
+    fn checked_limits_round_trip_and_terminal_evidence_tracks_both_cursors() {
+        let limits = SequenceLimits::new(
+            MAX_REPLAY_FRAMES,
+            MAX_REPLAY_BYTES,
+            MAX_REORDER_FRAMES,
+            MAX_REORDER_BYTES,
+        );
+        let mut sender = StreamState::with_limits(7, 16, limits).expect("maximum limits");
+        let mut receiver = sender.clone();
+        let dir = Direction::RelayToConnector;
+        assert_eq!(sender.direction(dir).limits(), limits);
+        let oversized = SequenceLimits::new(usize::MAX, 0, 0, 0);
+        assert!(matches!(
+            StreamState::with_limits(7, 16, oversized),
+            Err(SequenceError::LimitsExceeded {
+                requested: usize::MAX,
+                ..
+            })
+        ));
+        for frame in [
+            Frame::fin(EPOCH, GENERATION, 7, 1, 0),
+            Frame::reset(EPOCH, GENERATION, 7, 2, 0, 9),
+        ] {
+            sender.send_frame(dir, &frame).expect("send terminal");
+            receiver
+                .receive_frame(dir, &frame)
+                .expect("receive terminal");
+            assert_eq!(
+                sender.direction(dir).send_terminal_sequence(),
+                Some(frame.sequence)
+            );
+            assert_eq!(
+                receiver.direction(dir).receive_terminal_sequence(),
+                Some(frame.sequence)
+            );
+            assert_eq!(sender.direction(dir).receive_terminal_sequence(), None);
+            assert_eq!(receiver.direction(dir).send_terminal_sequence(), None);
+        }
     }
 
     #[test]
@@ -3271,7 +3948,7 @@ mod tests {
 
         state.directions[Direction::RelayToConnector.index()]
             .replay
-            .remove(&1);
+            .pop_front();
         assert!(matches!(
             state.retained_replay(Direction::RelayToConnector, 1, 1),
             Err(SequenceError::MissingHistory {
@@ -3362,9 +4039,10 @@ mod tests {
         }
         let removed = local.directions[Direction::RelayToConnector.index()]
             .replay
-            .remove(&2)
+            .remove(1)
             .expect("history entry");
-        local.directions[Direction::RelayToConnector.index()].replay_bytes -= removed.payload.len();
+        local.directions[Direction::RelayToConnector.index()].replay_bytes -=
+            removed.payload.len() as u32;
         let mut peer = local.snapshot();
         peer.directions[Direction::RelayToConnector.index()].recv_contiguous = 0;
         peer.directions[Direction::RelayToConnector.index()].delivered_contiguous = 0;
@@ -3390,9 +4068,10 @@ mod tests {
         for sequence in [2, 3] {
             let removed = local.directions[direction]
                 .replay
-                .remove(&sequence)
+                .remove(1)
                 .expect("history entry");
-            local.directions[direction].replay_bytes -= removed.payload.len();
+            assert_eq!(removed.sequence, sequence);
+            local.directions[direction].replay_bytes -= removed.payload.len() as u32;
         }
 
         assert_eq!(
@@ -3719,7 +4398,6 @@ mod tests {
             .expect("received FIN");
         let receiver_state = &mut receiver.directions[Direction::RelayToConnector.index()];
         receiver_state.receive_terminal = None;
-        receiver_state.receive_terminal_sequence = None;
         assert!(matches!(
             receiver.reconcile(&sender.snapshot()),
             Err(SequenceError::TerminalConflict {

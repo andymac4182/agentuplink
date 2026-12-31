@@ -68,7 +68,7 @@ pub(in crate::m2_runtime) fn http_exchange_bounds(
 
 /// Per-stream HTTP state held by the connector actor.
 pub(in crate::m2_runtime) struct DeviceHttpState {
-    pub(super) chunks: VecDeque<Vec<u8>>,
+    pub(super) chunks: tunnel_protocol::StreamQueue<Vec<u8>>,
     pub(super) buffered: usize,
     pub(super) buffered_high_water: usize,
     /// Shared only until the first reserved dispatch. Never carries a grant
@@ -195,9 +195,9 @@ impl DeviceHttpState {
         receive_window: u64,
         freeze: PauseController,
         task: Option<JoinHandle<()>>,
-    ) -> Self {
-        Self {
-            chunks: VecDeque::new(),
+    ) -> Box<Self> {
+        Box::new(Self {
+            chunks: Default::default(),
             buffered: 0,
             buffered_high_water: 0,
             dispatch_grant: None,
@@ -219,7 +219,7 @@ impl DeviceHttpState {
             created_at: std::time::Instant::now(),
             confirmations: 0,
             first_confirmation_ms: None,
-        }
+        })
     }
 
     pub(in crate::m2_runtime) fn age_ms(&self) -> u64 {

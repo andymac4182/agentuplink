@@ -520,12 +520,12 @@ mod tests {
     #[test]
     fn every_outcome_has_its_own_count_and_label() {
         let outcomes = Outcomes::default();
-        let key = SessionKey {
+        let key = SessionKey::new(crate::actor::SessionIdentity {
             tenant_id: uuid::Uuid::nil(),
             device_id: uuid::Uuid::nil(),
             session_id: "session".into(),
             epoch: 1,
-        };
+        });
         for (index, outcome) in SessionOutcome::ALL.into_iter().enumerate() {
             assert_eq!(outcome as usize, index);
             (0..=index).for_each(|_| outcomes.session(outcome, &key));

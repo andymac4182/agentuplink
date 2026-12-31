@@ -113,12 +113,45 @@ impl SupervisorPhase {
         self.state().clone_into(&mut status.state);
         status.attempt = self.attempt();
         status.retry_delay_ms = self.retry_delay_ms();
-        status.session = self.session().cloned();
+        match (&mut status.session, self.session()) {
+            (Some(previous), Some(current)) => {
+                *previous = crate::supervisor_ipc::SessionStatus {
+                    phase: super::refreshed(&mut previous.phase, &current.phase),
+                    session_id: super::refreshed(&mut previous.session_id, &current.session_id),
+                    owner_id: super::refreshed(&mut previous.owner_id, &current.owner_id),
+                    active_connection_id: super::refreshed(
+                        &mut previous.active_connection_id,
+                        &current.active_connection_id,
+                    ),
+                    candidate_connection_id: super::refreshed(
+                        &mut previous.candidate_connection_id,
+                        &current.candidate_connection_id,
+                    ),
+                    rotation_id: super::refreshed(&mut previous.rotation_id, &current.rotation_id),
+                    ..*current
+                };
+            }
+            (slot, current) => *slot = current.cloned(),
+        }
+    }
+
+    /// A ready session always accepts its next snapshot. Pass the old
+    /// allocation straight back through the same transition, leaving the
+    /// separately published watch value intact. In every other phase the
+    /// event is illegal and must leave the old snapshot untouched.
+    pub(super) fn snapshot_event(&mut self, current: &crate::ConnectionStatus) -> SupervisorEvent {
+        let mut snapshot = match self {
+            Self::Ready { session, .. } => session.take(),
+            _ => None,
+        }
+        .unwrap_or_default();
+        snapshot.refresh(current);
+        SupervisorEvent::SessionSnapshot(snapshot)
     }
 
     /// The only place the supervisor's phase changes.
     pub(super) fn on_event(
-        self,
+        &self,
         event: SupervisorEvent,
     ) -> Result<Self, IllegalSupervisorTransition> {
         let from = self.state();
@@ -128,27 +161,31 @@ impl SupervisorPhase {
             }
             (Self::Backoff { attempt, .. }, SupervisorEvent::ConnectStarted) => {
                 Ok(Self::Connecting {
-                    retry: Some(attempt),
+                    retry: Some(*attempt),
                 })
             }
             (Self::Connecting { retry }, SupervisorEvent::SessionReady) => Ok(Self::Ready {
-                retry,
+                retry: *retry,
                 session: None,
             }),
             (Self::Ready { retry, .. }, SupervisorEvent::SessionSnapshot(session)) => {
                 Ok(Self::Ready {
-                    retry,
+                    retry: *retry,
                     session: Some(session),
                 })
             }
             (Self::Connecting { retry }, SupervisorEvent::SessionEnding) => {
                 Ok(Self::SessionStopping {
-                    retry,
+                    retry: *retry,
                     session: None,
                 })
             }
             (Self::Ready { retry, session }, SupervisorEvent::SessionEnding) => {
-                Ok(Self::SessionStopping { retry, session })
+                // Only the stopping transition still needs the old snapshot.
+                Ok(Self::SessionStopping {
+                    retry: *retry,
+                    session: session.clone(),
+                })
             }
             (
                 Self::Connecting { .. } | Self::SessionStopping { .. },

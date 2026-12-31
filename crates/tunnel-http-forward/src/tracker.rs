@@ -68,10 +68,11 @@ pub struct TrackerSnapshot {
 #[derive(Clone, Debug, Default)]
 pub struct RecordTracker {
     header: [u8; RECORD_HEADER_LEN],
-    header_filled: usize,
-    payload: Option<(RecordKind, u32, u32)>,
     snapshot: TrackerSnapshot,
 }
+
+// RecordPosition::Header stores the number of incomplete header bytes.
+const _: () = assert!(RECORD_HEADER_LEN - 1 <= u8::MAX as usize);
 
 impl RecordTracker {
     #[must_use]
@@ -85,27 +86,47 @@ impl RecordTracker {
             return;
         }
         self.snapshot.total_bytes = self.snapshot.total_bytes.saturating_add(input.len() as u64);
+        // Publish the new position only after observing the whole slice.
+        // On invalid framing the last successful position stays visible.
+        let mut position = self.snapshot.position;
         while !input.is_empty() {
-            if let Some((kind, received, total)) = self.payload {
-                let take = input.len().min((total - received) as usize);
-                // `take` fits in u32 because it is at most `total - received`.
-                let received = received + u32::try_from(take).unwrap_or(0);
-                if matches!(kind, RecordKind::Body | RecordKind::BodyZstd) {
-                    self.snapshot.body_bytes = self.snapshot.body_bytes.saturating_add(take as u64);
+            let filled = match position {
+                RecordPosition::Boundary => 0,
+                RecordPosition::Header { received } => usize::from(received),
+                RecordPosition::Payload {
+                    kind,
+                    received,
+                    total,
+                } => {
+                    let take = input.len().min((total - received) as usize);
+                    // Take is at most total - received, which fits in u32.
+                    let received = received + take as u32;
+                    if matches!(kind, RecordKind::Body | RecordKind::BodyZstd) {
+                        self.snapshot.body_bytes =
+                            self.snapshot.body_bytes.saturating_add(take as u64);
+                    }
+                    input = &input[take..];
+                    position = if received == total {
+                        RecordPosition::Boundary
+                    } else {
+                        RecordPosition::Payload {
+                            kind,
+                            received,
+                            total,
+                        }
+                    };
+                    continue;
                 }
-                input = &input[take..];
-                self.payload = (received < total).then_some((kind, received, total));
-                continue;
-            }
-            let take = input.len().min(RECORD_HEADER_LEN - self.header_filled);
-            self.header[self.header_filled..self.header_filled + take]
-                .copy_from_slice(&input[..take]);
-            self.header_filled += take;
+            };
+            let take = input.len().min(RECORD_HEADER_LEN - filled);
+            self.header[filled..filled + take].copy_from_slice(&input[..take]);
             input = &input[take..];
-            if self.header_filled < RECORD_HEADER_LEN {
+            if filled + take < RECORD_HEADER_LEN {
+                position = RecordPosition::Header {
+                    received: (filled + take) as u8,
+                };
                 break;
             }
-            self.header_filled = 0;
             let Ok(header) = RecordHeader::decode(self.header) else {
                 self.snapshot.invalid = true;
                 return;
@@ -119,27 +140,17 @@ impl RecordTracker {
                 }
                 RecordKind::End => self.snapshot.ends = self.snapshot.ends.saturating_add(1),
             }
-            if header.payload_len() > 0 {
-                self.payload = Some((header.kind(), 0, header.payload_len()));
-            }
-        }
-        self.snapshot.position = self.position();
-    }
-
-    fn position(&self) -> RecordPosition {
-        if let Some((kind, received, total)) = self.payload {
-            return RecordPosition::Payload {
-                kind,
-                received,
-                total,
+            position = if header.payload_len() == 0 {
+                RecordPosition::Boundary
+            } else {
+                RecordPosition::Payload {
+                    kind: header.kind(),
+                    received: 0,
+                    total: header.payload_len(),
+                }
             };
         }
-        if self.header_filled > 0 {
-            return RecordPosition::Header {
-                received: u8::try_from(self.header_filled).unwrap_or(u8::MAX),
-            };
-        }
-        RecordPosition::Boundary
+        self.snapshot.position = position;
     }
 
     #[must_use]
@@ -236,6 +247,22 @@ mod tests {
             assert_eq!(snapshot.position, RecordPosition::Boundary);
             assert!(!snapshot.invalid);
         }
+    }
+
+    #[test]
+    fn invalid_header_after_partial_payload_keeps_the_last_observed_position() {
+        let mut input = head(RecordKind::Body, 3);
+        input.extend_from_slice(&[0xff; RECORD_HEADER_LEN]);
+        let mut tracker = RecordTracker::new();
+        tracker.observe(&input[..RECORD_HEADER_LEN + 1]);
+        let position = tracker.snapshot().position;
+        tracker.observe(&input[RECORD_HEADER_LEN + 1..]);
+        let failed = tracker.snapshot();
+        assert!(failed.invalid);
+        assert_eq!(failed.position, position);
+        assert_eq!(failed.body_bytes, 3);
+        tracker.observe(&END_RECORD);
+        assert_eq!(tracker.snapshot(), failed);
     }
 
     #[test]

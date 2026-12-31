@@ -1589,12 +1589,12 @@ async fn admit_queued_open(
             ControlOutbound::Close => {}
         }
     };
-    let key = crate::actor::SessionKey {
+    let key = crate::actor::SessionKey::new(crate::actor::SessionIdentity {
         tenant_id: tenant_id(),
         device_id: device_id(),
         session_id: session_id.to_owned(),
         epoch,
-    };
+    });
     admit_open(&fixture.handle, &key, &open).await;
     open
 }
@@ -3397,12 +3397,12 @@ async fn peer_consumer_decode_failure_drains_safe_events_and_cancels_both_halves
             .parse()
             .expect("grant revision"),
     );
-    let key = crate::actor::SessionKey {
+    let key = crate::actor::SessionKey::new(crate::actor::SessionIdentity {
         tenant_id: tenant_id(),
         device_id: device_id(),
         session_id: admitted.target_session_id.clone(),
         epoch: admitted.target_epoch,
-    };
+    });
     fixture
         .handle
         .inbound_control(key, ControlMessage::AuthorizationChallenge(challenge))

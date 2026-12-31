@@ -987,8 +987,12 @@ impl HttpForwardDiagnostics {
     }
 
     pub fn record_rotation(&self, record: HttpRotationObservation) {
+        self.record_rotation_ref(&record);
+    }
+
+    pub(crate) fn record_rotation_ref(&self, record: &HttpRotationObservation) {
         self.inner
-            .push(&self.inner.rotations, encode_rotation(&record));
+            .push(&self.inner.rotations, encode_rotation(record));
     }
 
     pub fn record_principal_sessions_end(&self, sent: bool) {

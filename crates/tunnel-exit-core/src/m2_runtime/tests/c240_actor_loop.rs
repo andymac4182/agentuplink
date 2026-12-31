@@ -126,8 +126,8 @@ pub(in crate::m2_runtime) fn observe(actor: &M2Actor, rejected: Option<usize>) {
                 })
                 .collect(),
             frozen: actor.admission.writes_frozen(),
-            local_fence: actor.local_fence.clone(),
-            peer_fence: actor.peer_fence.clone(),
+            local_fence: actor.local_fence.as_deref().cloned(),
+            peer_fence: actor.peer_fence.as_deref().cloned(),
             pending_terminals: actor
                 .pending_outputs
                 .iter()

@@ -3,8 +3,6 @@ use super::*;
 pub(super) async fn echo(
     State(state): State<HttpState>,
     connection: Connection,
-    headers: HeaderMap,
-    extensions: CallerRequestExtensions,
     Path((device, service)): Path<(String, String)>,
     request: Request,
 ) -> Response {
@@ -13,12 +11,12 @@ pub(super) async fn echo(
     }
     let (caller, permit) = match enter(
         &state,
-        &headers,
+        request.headers(),
         connection.as_deref(),
         CallerRoute::Unary,
         crate::ECHO_OPERATION,
         "echo",
-        &extensions,
+        &caller_request_extensions(request.extensions()),
     )
     .await
     {
@@ -28,6 +26,18 @@ pub(super) async fn echo(
     // What a running call needs is large, and a waiting one does without it.
     let target = (device, service);
     Box::pin(echo_with_place(state, target, request, caller, permit)).await
+}
+
+/// Consume the HTTP buffer before waiting for the device. Unique bodies
+/// can move into the actor, and shared bodies need only the one copy.
+/// A slice of a larger read buffer must not pin uncharged capacity.
+fn into_local_echo_body(bytes: Bytes) -> Vec<u8> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let mut body = Vec::from(bytes);
+    body.shrink_to_fit();
+    body
 }
 
 pub(super) async fn echo_with_place(
@@ -127,7 +137,7 @@ pub(super) async fn echo_with_place(
         return response;
     }
     grant.valid_until = grant.valid_until.min(validated.expires_at);
-    if let Some(peer) = state.peer.clone() {
+    if let Some(peer) = state.peer.as_deref() {
         let scope = OwnerScope::new(grant.tenant_id, device_id);
         // One bounded stage/cause tuple per dispatch attempt.  The observer
         // starts unrouted and gains the owner identity once selected, so a
@@ -137,7 +147,7 @@ pub(super) async fn echo_with_place(
             PeerFaultRole::Ingress,
             PeerFaultContext::unrouted(grant.tenant_id, device_id, Some(service_id)),
         );
-        match consumer_route(&state, &peer, scope, None).await {
+        match consumer_route(&state, peer, scope, None).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -146,17 +156,15 @@ pub(super) async fn echo_with_place(
                     Some(request_id.clone()),
                 ));
                 let destination = Destination::new(route.owner_token().clone(), service_id);
-                let forwarded = match forwarded_caller_context(
-                    verified_caller.clone(),
-                    route.owner_token().clone(),
-                ) {
-                    Ok(value) => value,
-                    Err(_) => {
-                        // Binding the verified caller to this owner failed.
-                        // Keep the generic credential refusal (M6-C53).
-                        return refused_consumer_token_response(CONSUMER_TOKEN_REFUSED);
-                    }
-                };
+                let forwarded =
+                    match forwarded_caller_context(verified_caller, route.owner_token().clone()) {
+                        Ok(value) => value,
+                        Err(_) => {
+                            // Binding the verified caller to this owner failed.
+                            // Keep the generic credential refusal (M6-C53).
+                            return refused_consumer_token_response(CONSUMER_TOKEN_REFUSED);
+                        }
+                    };
                 let envelope = RequestEnvelope::new(
                     InternalRoute::ConsumerStreams,
                     request_id.clone(),
@@ -176,7 +184,12 @@ pub(super) async fn echo_with_place(
                     ),
                 );
                 match peer
-                    .forward_unary_with_diagnostics(&route, envelope, &body, fault.diagnostic())
+                    .forward_owned_unary_with_diagnostics(
+                        &route,
+                        envelope,
+                        body,
+                        fault.diagnostic(),
+                    )
                     .await
                 {
                     Ok(bytes) => {
@@ -207,7 +220,7 @@ pub(super) async fn echo_with_place(
             device_id,
             service_id,
             grant,
-            body.to_vec(),
+            into_local_echo_body(body),
             validated.expires_at,
         ),
     )
@@ -406,10 +419,10 @@ pub(super) async fn revalidate_owner_before_upgrade(
 pub(super) async fn echo_stream(
     State(state): State<HttpState>,
     connection: Connection,
-    headers: HeaderMap,
     extensions: CallerRequestExtensions,
     Path((device, service)): Path<(String, String)>,
     upgrade: WebSocketUpgrade,
+    OwnedHeaders(headers): OwnedHeaders,
 ) -> Response {
     if let Some(response) = cluster_unready_response(&state) {
         return response;
@@ -436,6 +449,7 @@ pub(super) async fn echo_stream(
         Ok(entered) => entered,
         Err(response) => return response,
     };
+    drop(headers);
     let target = (device, service);
     Box::pin(echo_stream_with_place(
         state, target, upgrade, caller, permit,
@@ -517,15 +531,15 @@ pub(super) async fn echo_stream_with_place(
     let consumer = validated.consumer;
     let consumer_expires_at = validated.expires_at;
     let dispatch_peer = state.peer.clone();
-    let mut selected_route = None;
+    let mut local_route = None;
     let mut remote = None;
     let mut fault = PeerFaultObserver::new(
         PeerFaultRole::Ingress,
         PeerFaultContext::unrouted(grant.tenant_id, device_id, Some(service_id)),
     );
-    if let Some(peer) = state.peer.clone() {
+    if let Some(peer) = dispatch_peer.as_deref() {
         let scope = OwnerScope::new(grant.tenant_id, device_id);
-        match consumer_route(&state, &peer, scope, None).await {
+        match consumer_route(&state, peer, scope, None).await {
             Ok(route @ OwnerRoute::Remote { .. }) => {
                 let request_id = Uuid::new_v4().to_string();
                 fault.set_context(PeerFaultContext::for_owner(
@@ -555,7 +569,7 @@ pub(super) async fn echo_stream_with_place(
                 let admission = match timeout(
                     state.limits.operation_timeout,
                     open_remote_consumer_admission(
-                        &peer,
+                        peer,
                         &route,
                         service_id,
                         &verified_caller,
@@ -585,7 +599,7 @@ pub(super) async fn echo_stream_with_place(
                                         session_id: owner.session_id.clone(),
                                         epoch: owner.epoch,
                                         service_id,
-                                        request_id: request_id.clone(),
+                                        request_id,
                                     },
                                     PeerConsumerDiagnosticRole::IngressSend,
                                     PeerTransportDiagnosticOutcome::GoAway,
@@ -607,11 +621,10 @@ pub(super) async fn echo_stream_with_place(
                         return peer_failure_response(PeerRuntimeError::Closed);
                     }
                 };
-                selected_route = Some(route.clone());
                 remote = Some((route, admission));
             }
             Ok(route @ OwnerRoute::Local { .. }) => {
-                selected_route = Some(route);
+                local_route = Some(route);
             }
             Err(error) => {
                 handle.record_peer_fault(&fault, &error);
@@ -656,7 +669,11 @@ pub(super) async fn echo_stream_with_place(
             .wait_before_upgrade(state.limits.operation_timeout)
             .await;
     }
-    if let Some(route) = selected_route.as_ref()
+    let selected_route = remote
+        .as_ref()
+        .map(|(route, _)| route)
+        .or(local_route.as_ref());
+    if let Some(route) = selected_route
         && let Some(catalog) = state.catalog.as_ref()
         && let Err(error) =
             revalidate_owner_before_upgrade(catalog, route, state.limits.operation_timeout).await
@@ -667,66 +684,83 @@ pub(super) async fn echo_stream_with_place(
         }
         return peer_failure_response(error);
     }
-    upgrade
+    let upgrade = upgrade
         .protocols([ECHO_STREAM_SUBPROTOCOL])
         .read_buffer_size(CONSUMER_WS_READ_BYTES)
         .max_message_size(MAX_BODY_BYTES.saturating_add(4))
         .max_frame_size(MAX_BODY_BYTES.saturating_add(4))
         .write_buffer_size(0)
-        .max_write_buffer_size(MAX_ECHO_WRITE_BYTES)
-        .on_upgrade(move |socket| async move {
-            let _permit = permit;
-            let _scope_permit = scope_permit;
-            if dispatch_peer.as_ref().is_some_and(|peer| !peer.is_ready()) {
-                let mut socket = socket;
-                let _ = send_socket(&mut socket, Message::Close(None)).await;
-                return;
-            }
-            if let Some((route, admission)) = remote {
+        .max_write_buffer_size(MAX_ECHO_WRITE_BYTES);
+    // Axum retains the upgrade future for the lifetime of the socket.
+    // Choose the route before spawning so a local echo doesn't carry the
+    // peer admission, lookahead and bidirectional forwarding futures.
+    if let Some((route, admission)) = remote {
+        return upgrade
+            .on_upgrade(move |mut socket| async move {
+                let _permits = (permit, scope_permit);
+                if dispatch_peer.as_ref().is_some_and(|peer| !peer.is_ready()) {
+                    let _ = send_socket(&mut socket, Message::Close(None)).await;
+                    return;
+                }
                 handle_remote_consumer_stream(
                     socket,
-                    RelayHandle::clone(&handle),
+                    &handle,
                     route,
                     service_id,
                     consumer_expires_at,
                     admission,
                 )
                 .await;
-            } else if let Some((registration, cleanup)) = local {
+            })
+            .into_response();
+    }
+    // Axum keeps the upgrade callback in the socket task. Share the
+    // registration here and borrow the socket and guard in the loop.
+    let local = local.map(|(registration, cleanup)| (Arc::new(registration), cleanup));
+    upgrade
+        .on_upgrade(move |mut socket| async move {
+            if dispatch_peer.as_ref().is_some_and(|peer| !peer.is_ready()) {
+                let _ = send_socket(&mut socket, Message::Close(None)).await;
+                return;
+            }
+            if let Some((registration, mut cleanup)) = local {
                 registration.claim_admission();
                 handle_consumer_stream(
-                    socket,
-                    RelayHandle::clone(&handle),
+                    &mut socket,
+                    &handle,
                     registration,
-                    cleanup,
+                    &mut cleanup,
                     device_id,
                     service_id,
                     consumer_expires_at,
                 )
                 .await;
             }
+            // Keep both permits in the captured state for the lifetime of
+            // the stream. Moving them into a local duplicates future storage.
+            drop((permit, scope_permit));
         })
         .into_response()
 }
 
 pub(super) async fn handle_consumer_stream(
-    mut socket: WebSocket,
-    handle: RelayHandle,
-    registration: ConsumerStreamRegistration,
-    mut cleanup: TerminalCleanupGuard,
+    socket: &mut WebSocket,
+    handle: &RelayHandle,
+    registration: Arc<ConsumerStreamRegistration>,
+    cleanup: &mut TerminalCleanupGuard,
     device_id: Uuid,
     service_id: Uuid,
     consumer_expires_at: chrono::DateTime<Utc>,
 ) {
-    let key = registration.key.clone();
-    let stream_id = registration.stream_id;
-    let operation_id = registration.operation_id.clone();
     let mut assembler = ConsumerRecordAssembler::new(STREAM_RECORD_LIMIT);
-    // The typed first cause this handler can prove for itself.  Only the
-    // relay's own physical response-write deadline is established here; every
-    // other exit stays unclassified so the actor's own close site keeps
-    // whatever it can prove.
+    // The relay's own physical response-write deadline is kept separate from
+    // an echo request write's exact pre-dispatch capacity refusal below. Other
+    // exits stay unclassified so the actor's close site keeps what it proves.
     let mut terminal_cause: Option<StreamTerminalCause> = None;
+    // An echo DATA write can independently prove a pre-dispatch capacity
+    // refusal. Keep its public close separate from the actor's terminal latch;
+    // an OPEN refusal or an actor terminal keeps its existing precedence.
+    let mut write_overload = false;
     // EC-061: the bounded closure cause for this adapter.  It is distinct
     // from `terminal_cause` above, which is the stream's typed terminal
     // classification carried to the actor's close site and can stay `None`;
@@ -743,29 +777,21 @@ pub(super) async fn handle_consumer_stream(
     let expires = tokio::time::sleep(expires_in);
     tokio::pin!(expires);
     'connection: loop {
-        let message = tokio::select! {
+        match tokio::select! {
             biased;
             _ = registration.closed.cancelled() => { closure_cause = TaskClosureCause::StreamClosed; break; }
             _ = &mut expires => { closure_cause = TaskClosureCause::Expired; break; }
             message = socket.next() => message,
-        };
-        let Some(message) = message else {
-            closure_cause = TaskClosureCause::PeerClosed;
-            break;
-        };
-        let message = match message {
-            Ok(message) => message,
-            Err(_) => {
+        } {
+            None | Some(Err(_)) => {
                 closure_cause = TaskClosureCause::PeerClosed;
                 break;
             }
-        };
-        match message {
-            Message::Binary(bytes) => {
+            Some(Ok(Message::Binary(bytes))) => {
                 // The shared bounded decision: the input window is checked
                 // before any copy and an over-limit prefix is rejected as soon
                 // as it is complete, even without a body.
-                if let Err(rejection) = assembler.push(&bytes) {
+                if let Err(rejection) = assembler.push_owned(bytes) {
                     tracing::debug!(
                         rejection = ?rejection,
                         phase = rejection.phase(),
@@ -776,7 +802,7 @@ pub(super) async fn handle_consumer_stream(
                     break 'connection;
                 }
                 loop {
-                    let body = match assembler.next_body() {
+                    let record = match assembler.next_record() {
                         Ok(Some(body)) => body,
                         Ok(None) => break,
                         Err(rejection) => {
@@ -796,12 +822,7 @@ pub(super) async fn handle_consumer_stream(
                     // the owner closing it.
                     // The public WebSocket has no peer receive direction to
                     // service while the write is outstanding.
-                    let write = handle.write_echo_stream(
-                        key.clone(),
-                        stream_id,
-                        operation_id.clone(),
-                        body,
-                    );
+                    let write = handle.write_echo_record(&registration, record);
                     tokio::pin!(write);
                     let result = match write_until_closed_or_expired(
                         write.as_mut(),
@@ -820,11 +841,15 @@ pub(super) async fn handle_consumer_stream(
                             closure_cause = TaskClosureCause::Expired;
                             break 'connection;
                         }
-                        BoundedStreamWrite::PeerEvent(never) => match never {},
+                        BoundedStreamWrite::PeerEvent(event) => match event {},
                     };
-                    let Ok(response) = result else {
-                        closure_cause = TaskClosureCause::StreamFailed;
-                        break 'connection;
+                    let response = match result {
+                        Ok(response) => response,
+                        Err(error) => {
+                            write_overload = pre_dispatch_echo_overload(&error);
+                            closure_cause = TaskClosureCause::StreamFailed;
+                            break 'connection;
+                        }
                     };
                     if response.len() < 4 {
                         closure_cause = TaskClosureCause::StreamFailed;
@@ -840,7 +865,7 @@ pub(super) async fn handle_consumer_stream(
                         break 'connection;
                     }
                     let outcome =
-                        send_socket_outcome(&mut socket, Message::Binary(response.into())).await;
+                        send_socket_outcome(socket, Message::Binary(response.into())).await;
                     if outcome.is_timed_out() {
                         let _ = handle
                             .record_consumer_response_timeout(ConsumerWriteScope::new(
@@ -863,39 +888,42 @@ pub(super) async fn handle_consumer_stream(
                     }
                 }
             }
-            Message::Ping(payload) => {
-                if !send_socket(&mut socket, Message::Pong(payload)).await {
+            Some(Ok(Message::Ping(payload))) => {
+                if !send_socket(socket, Message::Pong(payload)).await {
                     closure_cause = TaskClosureCause::WriteFailed;
                     break;
                 }
             }
-            Message::Close(_) => {
+            Some(Ok(Message::Close(_))) => {
                 // Tungstenite queues the peer's close reply while reading.
                 // Flush it before dropping the upgraded TLS connection.
                 let _ = timeout(Duration::from_secs(5), socket.flush()).await;
                 closure_cause = TaskClosureCause::PeerClosed;
                 break;
             }
-            Message::Pong(_) => {}
-            Message::Text(_) => {
+            Some(Ok(Message::Pong(_))) => {}
+            Some(Ok(Message::Text(_))) => {
                 closure_cause = TaskClosureCause::UnexpectedMessage;
                 break;
             }
         }
     }
+    let open_refusal = registration.open_refusal();
+    let terminal_reason = registration.terminal_reason();
     let _ = send_socket(
-        &mut socket,
-        consumer_stream_close(registration.open_refusal(), registration.terminal_reason()),
+        socket,
+        consumer_stream_close(open_refusal, terminal_reason, write_overload),
     )
     .await;
+    let (key, stream_id, operation_id) = registration.into_identity();
     finish_consumer_task(
-        &handle,
+        handle,
         key,
         stream_id,
         operation_id,
         terminal_cause,
         closure_cause,
-        &mut cleanup,
+        cleanup,
     )
     .await;
 }
@@ -910,6 +938,32 @@ pub(crate) const ROTATION_FREEZE_STREAM_CLOSE_CODE: u16 = 1013;
 /// the session ending without a verdict about effects; 1008 would read as an
 /// expired or revoked credential, which a device refusal is not.
 pub(crate) const DEVICE_REJECTED_STREAM_CLOSE_CODE: u16 = 1011;
+
+/// A write-level overload is retryable only when the actor positively
+/// proves that no request DATA was dispatched.
+pub(super) fn pre_dispatch_echo_overload(outcome: &EchoOutcome) -> bool {
+    matches!(
+        outcome,
+        EchoOutcome::Failure {
+            code: "RESOURCE_EXHAUSTED",
+            execution: "not_dispatched",
+        }
+    )
+}
+
+/// Both local and forwarded echoes preserve the actor's stronger evidence.
+/// A write refusal never synthesizes an actor terminal or an OPEN refusal.
+fn echo_close_reason(
+    open_refusal: Option<&str>,
+    terminal_reason: Option<StreamTerminalCause>,
+    write_overload: bool,
+) -> Option<&str> {
+    open_refusal.or(match terminal_reason {
+        Some(StreamTerminalCause::QueueExhausted) => Some("RESOURCE_EXHAUSTED"),
+        None if write_overload => Some("RESOURCE_EXHAUSTED"),
+        _ => None,
+    })
+}
 
 /// The coded close for a stream whose OPEN the connector refused (task rows
 /// M6-C210 and M6-C215), from the consumer-facing refusal code the actor
@@ -940,28 +994,23 @@ pub(crate) fn open_refusal_close(open_refusal: Option<&str>) -> Option<(u16, &'s
 /// defines it.
 pub(super) fn open_refusal_close_record(open_refusal: Option<&str>) -> Option<Vec<u8>> {
     let (code, reason) = open_refusal_close(open_refusal)?;
-    let mut body = code.to_be_bytes().to_vec();
+    let mut body = Vec::with_capacity(2 + reason.len());
+    body.extend_from_slice(&code.to_be_bytes());
     body.extend_from_slice(reason.as_bytes());
     Some(body)
 }
 
-/// The owner-side peer `Close` body for a public echo stream.  A connector
-/// refusal remains the pre-admission result and wins first.  An admitted
-/// stream that the actor closed for valid DATA overload uses the same existing
-/// 1013/`RESOURCE_EXHAUSTED` body; the peer record kind and body shape do not
-/// change, and the ingress still emits only the public close frame.
+/// Forwarded echoes use the same bounded public codes as local echoes.
 pub(super) fn owner_consumer_close_record(
     open_refusal: Option<&str>,
     terminal_reason: Option<StreamTerminalCause>,
+    write_overload: bool,
 ) -> Option<Vec<u8>> {
-    if let Some(body) = open_refusal_close_record(open_refusal) {
-        return Some(body);
-    }
-    if matches!(terminal_reason, Some(StreamTerminalCause::QueueExhausted)) {
-        open_refusal_close_record(Some("RESOURCE_EXHAUSTED"))
-    } else {
-        None
-    }
+    open_refusal_close_record(echo_close_reason(
+        open_refusal,
+        terminal_reason,
+        write_overload,
+    ))
 }
 
 /// The coded close an ingress sends its consumer for a peer `Close` record
@@ -984,16 +1033,17 @@ pub(super) fn forwarded_refusal_close(body: &[u8]) -> Option<CloseFrame> {
 /// M6-C215 and M4-47).  An OPEN the connector refused never ran anything, and
 /// the stream closes with the refusal's code ([`open_refusal_close`]); a freeze
 /// refusal is counted under route `stream`.  An admitted QueueExhausted stream
-/// uses 1013 `RESOURCE_EXHAUSTED` from its separate terminal latch.  Every
-/// other end keeps the codeless close.
+/// and an exact pre-dispatch overload both use 1013 RESOURCE_EXHAUSTED.
 pub(super) fn consumer_stream_close(
-    open_refusal: Option<&'static str>,
+    open_refusal: Option<&str>,
     terminal_reason: Option<StreamTerminalCause>,
+    write_overload: bool,
 ) -> Message {
-    let close = open_refusal_close(open_refusal).or_else(|| {
-        matches!(terminal_reason, Some(StreamTerminalCause::QueueExhausted))
-            .then_some((ROTATION_FREEZE_STREAM_CLOSE_CODE, "RESOURCE_EXHAUSTED"))
-    });
+    let close = open_refusal_close(echo_close_reason(
+        open_refusal,
+        terminal_reason,
+        write_overload,
+    ));
     let Some((code, reason)) = close else {
         return Message::Close(None);
     };
@@ -1096,7 +1146,7 @@ pub(super) enum RemoteConsumerPhase {
     /// for a slot.  The public socket is not read meanwhile.
     Holding {
         turn: RemoteConsumerTurn,
-        frame: Vec<u8>,
+        frame: Bytes,
     },
     /// The loop is over.
     Closing(RemoteConsumerEnd),
@@ -1108,7 +1158,7 @@ pub(super) enum RemoteConsumerStep<S> {
     /// The turn changed nothing about what is held.
     Continue,
     /// A public frame was accepted and must be held for the pump.
-    Hold(Vec<u8>),
+    Hold(Bytes),
     /// The pump has a slot for the held frame.
     Slot(S),
     End(RemoteConsumerEnd),
@@ -1127,7 +1177,7 @@ pub(super) enum RemoteConsumerRefused {
 
 /// The phase a step leads to, and the held frame it released with the slot
 /// that frame goes into.
-pub(super) type RemoteConsumerTransition<S> = (RemoteConsumerPhase, Option<(S, Vec<u8>)>);
+pub(super) type RemoteConsumerTransition<S> = (RemoteConsumerPhase, Option<(S, Bytes)>);
 
 impl RemoteConsumerPhase {
     /// The only place the phase changes.  A released frame is returned with
@@ -1300,7 +1350,7 @@ impl<T> PeerEchoLookahead<T> {
 
 pub(super) async fn handle_remote_consumer_stream(
     mut socket: WebSocket,
-    handle: RelayHandle,
+    handle: &RelayHandle,
     route: OwnerRoute,
     service_id: Uuid,
     consumer_expires_at: chrono::DateTime<Utc>,
@@ -1336,7 +1386,7 @@ pub(super) async fn handle_remote_consumer_stream(
     // three complete public frames across its in-flight, queued, and pending
     // slots, emits their records in order, and retains the transport's
     // existing per-record/byte limits.
-    let (forward_tx, mut forward_rx) = mpsc::channel::<Vec<u8>>(1);
+    let (forward_tx, mut forward_rx) = mpsc::channel::<Bytes>(1);
     let (stop_forward_tx, mut stop_forward_rx) = oneshot::channel();
     let mut forwarder = Box::pin(async move {
         while let Some(bytes) = tokio::select! {
@@ -1500,7 +1550,7 @@ pub(super) async fn handle_remote_consumer_stream(
             }
             RemoteConsumerEvent::Inbound(inbound) => match inbound {
                 None | Some(Err(_)) => ended(),
-                Some(Ok(Message::Binary(bytes))) => match cursor.forward(&bytes) {
+                Some(Ok(Message::Binary(bytes))) => match cursor.forward_owned(bytes) {
                     Ok(forwardable) if forwardable.is_empty() => RemoteConsumerStep::Continue,
                     Ok(forwardable) => RemoteConsumerStep::Hold(forwardable),
                     Err(rejection) => {
@@ -1528,9 +1578,10 @@ pub(super) async fn handle_remote_consumer_stream(
             RemoteConsumerEvent::Remote(remote) => match remote {
                 Ok(Some(record)) => match record.kind() {
                     PeerRecordKind::ConsumerChunk => {
+                        let body_len = record.body_len();
                         let outcome = send_socket_outcome_until(
                             &mut socket,
-                            Message::Binary(record.body().to_vec().into()),
+                            Message::Binary(into_peer_record_body(record)),
                             consumer_deadline,
                         )
                         .await;
@@ -1549,7 +1600,7 @@ pub(super) async fn handle_remote_consumer_stream(
                             RemoteConsumerStep::Continue
                         } else {
                             tracing::debug!(
-                                body_len = record.body_len(),
+                                body_len,
                                 phase = "consumer_public_response_send",
                                 "consumer response forwarding failed"
                             );
@@ -1632,5 +1683,38 @@ pub(super) async fn handle_remote_consumer_stream(
         } else {
             let _ = send_socket(&mut socket, Message::Close(None)).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod echo_body_tests {
+    use super::*;
+
+    #[test]
+    fn exact_local_body_moves_without_copying() {
+        let input = Bytes::from(vec![0x42; MAX_BODY_BYTES]);
+        let first = input.as_ptr();
+        let body = into_local_echo_body(input);
+        assert_eq!(body.as_ptr(), first);
+        assert_eq!(body.len(), MAX_BODY_BYTES);
+        assert!(body.iter().all(|&byte| byte == 0x42));
+    }
+
+    #[test]
+    fn sliced_local_body_keeps_only_the_selected_bytes_and_releases_the_slab() {
+        let make_slab = || {
+            let mut slab = vec![9; MAX_BODY_BYTES];
+            slab[500..503].copy_from_slice(b"abc");
+            Bytes::from(slab)
+        };
+        let slab = make_slab();
+        for input in [slab.slice(500..503), make_slab().slice(500..503)] {
+            let body = into_local_echo_body(input);
+            assert_eq!(body, b"abc");
+            assert_eq!(body.capacity(), body.len());
+        }
+        assert_eq!(&slab[499..504], b"\tabc\t");
+        let empty = into_local_echo_body(make_slab().slice(500..500));
+        assert_eq!(empty.capacity(), 0);
     }
 }

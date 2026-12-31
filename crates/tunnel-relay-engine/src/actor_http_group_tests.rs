@@ -18,7 +18,7 @@ use super::stream_identity_tests::admitted_control_actor;
 use super::{
     CarrierKey, Command, ControlOutbound, ControlRegistration, DataCarrier, DataOutbound,
     LeaseMaintenance, OwnerFencing, RelayActor, RelayError, RelayHandle, RuntimeProfile,
-    SessionKey, UnknownOwnerWrite,
+    SessionIdentity, SessionKey, UnknownOwnerWrite,
 };
 
 struct ActorFixture {
@@ -51,12 +51,12 @@ impl ActorFixture {
             owner_epoch: 1,
             last_seen_at: Some(now),
         };
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id,
             device_id,
             session_id: "http-group-ready".to_owned(),
             epoch: 1,
-        };
+        });
         let (mut actor, control) = admitted_control_actor(identity, key.clone());
         let (data_tx, data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         let (owner, control_tx) = {

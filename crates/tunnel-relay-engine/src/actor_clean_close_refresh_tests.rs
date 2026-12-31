@@ -32,8 +32,9 @@ use uuid::Uuid;
 
 use super::{
     CarrierKey, ChallengeAuthorizationResult, CleanCloseRefresh, ControlOutbound, DataCarrier,
-    DataOutbound, DeviceChallenge, EchoOutcome, PeerAdmissionAtClose, RelayActor, SessionKey,
-    StreamAdmissionReply, StreamTerminalCause, stream_identity_tests::admitted_control_actor, wire,
+    DataOutbound, DeviceChallenge, EchoOutcome, PeerAdmissionAtClose, RelayActor, SessionIdentity,
+    SessionKey, StreamAdmissionReply, StreamTerminalCause,
+    stream_identity_tests::admitted_control_actor, wire,
 };
 
 const EPOCH: u64 = 1;
@@ -159,12 +160,12 @@ impl Fixture {
             valid_until: now + Duration::minutes(5),
             read_started_at: now,
         };
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id,
             device_id,
             session_id: format!("e1-27-{label}"),
             epoch: EPOCH,
-        };
+        });
         let (mut actor, registration) = admitted_control_actor(identity.clone(), key.clone());
         let (data_tx, data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         let carrier = CarrierKey {
@@ -403,6 +404,107 @@ impl Fixture {
         assert!(!stream.authorization_in_flight, "{context}");
         assert_eq!(stream.authorization_deadline_ms, None, "{context}");
         assert_eq!(stream.pending_terminal, None, "{context}");
+    }
+}
+
+impl Fixture {
+    fn queue_two_records(&mut self) {
+        for byte in [11, 22] {
+            let (response, waiter) = oneshot::channel();
+            self.actor.write_echo_stream(
+                self.key.clone(),
+                self.stream_id,
+                self.operation_id.clone(),
+                vec![byte],
+                response,
+            );
+            self.writes.push(waiter);
+        }
+    }
+
+    fn assert_two_requests_in_order(&mut self) {
+        assert_eq!(self.stream().pending_record_bytes, 0);
+        assert_eq!(self.stream().response_records.len(), 2);
+        for (sequence, byte) in [(1, 11), (2, 22)] {
+            let DataOutbound::Binary(mut bytes) = self.data_rx.try_recv().unwrap() else {
+                panic!("expected request DATA")
+            };
+            let frame = Frame::decode(bytes.as_slice()).unwrap();
+            bytes.release();
+            assert_eq!(frame.stream_id, self.stream_id);
+            assert_eq!(frame.sequence, sequence);
+            assert_eq!(frame.payload, [0, 0, 0, 1, byte]);
+        }
+        assert!(self.frames().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_grant_expiring_after_head_selection_preserves_the_fifo() {
+    let mut fixture = Fixture::new("retry-expiry").await;
+    let budget = fixture.actor.sessions[&fixture.key.scope()]
+        .queue_budget
+        .clone();
+    let initial = budget.current();
+    let tx = fixture.actor.sessions[&fixture.key.scope()]
+        .data_tx()
+        .unwrap()
+        .clone();
+    let slots = tx.try_reserve_many(tx.capacity()).unwrap();
+    fixture.queue_two_records();
+    drop(slots);
+    assert_eq!(budget.current(), initial + 2);
+    // Advance across the grant boundary between preflight and publication
+    // directly, without racing the clock in the test.
+    fixture.stream_mut().authorized_until = Some(Instant::now());
+    assert!(
+        fixture
+            .actor
+            .retry_pending_head(&fixture.key, fixture.stream_id)
+    );
+    assert!(fixture.frames().is_empty());
+    assert_eq!(budget.current(), initial + 2);
+    assert_eq!(fixture.stream().pending_records.len(), 2);
+    assert_eq!(
+        fixture
+            .stream()
+            .pending_records
+            .front()
+            .unwrap()
+            .0
+            .as_slice(),
+        [11]
+    );
+    fixture.challenge("refresh");
+    fixture.answer("refresh", Read::Valid);
+    assert_eq!(fixture.confirmed(), ["refresh"]);
+    fixture.assert_two_requests_in_order();
+}
+
+#[tokio::test]
+async fn confirmed_echo_records_stay_in_order_if_the_writer_blocks_again() {
+    for blocked in [false, true] {
+        let mut fixture = Fixture::new("pending-batch").await;
+        fixture.challenge("refresh");
+        fixture.stream_mut().authorized_until = None;
+        let tx = fixture.actor.sessions[&fixture.key.scope()]
+            .data_tx()
+            .unwrap()
+            .clone();
+        let slots = blocked.then(|| tx.try_reserve_many(tx.capacity()).unwrap());
+        fixture.queue_two_records();
+        assert_eq!(fixture.stream().pending_record_bytes, 2);
+        assert!(fixture.frames().is_empty());
+        fixture.answer("refresh", Read::Valid);
+        assert_eq!(fixture.confirmed(), ["refresh"]);
+        if blocked {
+            assert_eq!(fixture.stream().pending_records.len(), 2);
+            assert_eq!(fixture.stream().pending_record_bytes, 2);
+            assert!(fixture.frames().is_empty());
+            drop(slots);
+            fixture.actor.retry_writer_held_http_for(&fixture.key);
+        }
+        fixture.assert_two_requests_in_order();
     }
 }
 

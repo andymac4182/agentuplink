@@ -10,6 +10,17 @@ pub(super) fn confirmed_stream(stream_id: u64) -> M2Stream {
     stream
 }
 
+fn confirmed_stream_with_credits(
+    stream_id: u64,
+    send_credit: u64,
+    receive_credit: u64,
+) -> M2Stream {
+    let mut stream = confirmed_stream(stream_id);
+    stream.sequence = StreamState::with_credits(stream_id, send_credit, receive_credit)
+        .expect("test sequence with explicit credits");
+    stream
+}
+
 fn queue_output(actor: &mut M2Actor, stream_id: u64, kind: FrameKind, payload: Vec<u8>) {
     actor.pending_output_bytes = actor.pending_output_bytes.saturating_add(payload.len());
     actor.pending_outputs.push_back(PendingOutput {
@@ -53,6 +64,344 @@ fn pending_signature(actor: &M2Actor) -> Vec<(u64, FrameKind, Vec<u8>)> {
         .iter()
         .map(|output| (output.stream_id, output.kind, output.payload.clone()))
         .collect()
+}
+
+#[tokio::test]
+async fn streaming_echo_window_feedback_stays_coalesced_above_one_record_credit() {
+    let (mut actor, key, mut receiver, _control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    let receive_credit = 200_000;
+    let body = vec![0x31; 32 * 1024];
+    let request = record(&body);
+    actor
+        .streams
+        .insert(1, confirmed_stream_with_credits(1, 200_000, receive_credit));
+
+    actor
+        .handle_frame(
+            key.clone(),
+            Frame::data(1, key.generation, 1, 1, 0, request.clone()),
+        )
+        .await
+        .expect("streaming record is echoed");
+
+    let frames = drain_frames(&mut receiver);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].kind, FrameKind::Data);
+    assert_eq!(frames[0].payload, request);
+    let pending = actor
+        .active
+        .pending_controls
+        .get(&1)
+        .expect("coalesced debt");
+    assert_eq!(pending.acknowledged, Some(1));
+    assert_eq!(
+        pending.window_limit,
+        Some(receive_credit + request.len() as u64)
+    );
+    assert!(!pending.retry_on_capacity);
+    assert_eq!(
+        actor.streams[&1]
+            .sequence
+            .direction(Direction::RelayToConnector)
+            .receive_credit(),
+        receive_credit,
+        "credit remains unadvertised while a full record still fits"
+    );
+}
+
+#[tokio::test]
+async fn streaming_echo_flushes_feedback_below_one_maximum_record_credit() {
+    let (mut actor, key, mut receiver, _control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    let receive_credit = 100_000;
+    let body = vec![0x42; 50_000];
+    let request = record(&body);
+    actor
+        .streams
+        .insert(1, confirmed_stream_with_credits(1, 200_000, receive_credit));
+
+    actor
+        .handle_frame(
+            key.clone(),
+            Frame::data(1, key.generation, 1, 1, 0, request.clone()),
+        )
+        .await
+        .expect("streaming record is echoed and its low credit is returned");
+
+    let frames = drain_frames(&mut receiver);
+    assert_eq!(
+        frames.iter().map(|frame| frame.kind).collect::<Vec<_>>(),
+        [FrameKind::Data, FrameKind::Ack, FrameKind::WindowUpdate]
+    );
+    assert_eq!(frames[0].payload, request);
+    assert_eq!(frames[1].ack, 1);
+    assert_eq!(frames[2].window, receive_credit + request.len() as u64);
+    assert!(actor.active.pending_controls.is_empty());
+    assert_eq!(
+        actor.streams[&1]
+            .sequence
+            .direction(Direction::RelayToConnector)
+            .receive_credit(),
+        receive_credit + request.len() as u64
+    );
+}
+
+#[tokio::test]
+async fn prompt_credit_after_refresh_while_a_maximum_echo_is_buffered() {
+    let (mut actor, key, mut receiver, _control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    let initial = 128 * 1024;
+    let mut stream = confirmed_stream_with_credits(7, initial, initial);
+    stream.auth.transition(AuthEvent::Refresh).unwrap();
+    let long =
+        DualDeadline::new(Instant::now(), SystemTime::now(), Duration::from_secs(60)).unwrap();
+    stream.auth.deadline = long;
+    stream.auth.operation_deadline = long;
+    actor.streams.insert(7, stream);
+    let request = record(&vec![0x42; M2_MAX_RECORD_BYTES]);
+    for (i, part) in request.chunks(MAX_PAYLOAD_LEN).enumerate() {
+        actor
+            .handle_frame(
+                key.clone(),
+                Frame::data(1, key.generation, 7, i as u64 + 1, 0, part.to_vec()),
+            )
+            .await
+            .unwrap();
+    }
+    assert!(drain_frames(&mut receiver).is_empty());
+    let receive = Direction::RelayToConnector;
+    let incoming = actor.streams[&7].sequence.direction(receive);
+    assert_eq!(
+        incoming.receive_credit() - incoming.received_bytes(),
+        65_532
+    );
+    actor
+        .handle_authorization_confirmed(AuthorizationConfirmed::new(
+            "confirmation",
+            "challenge-message",
+            actor.session.session_id.clone(),
+            actor.session.epoch,
+            7,
+            "challenge",
+            "nonce",
+            "permission",
+            1,
+            2_000,
+        ))
+        .await
+        .unwrap();
+    // No maintenance tick or unrelated data may be required.
+    let frames = drain_frames(&mut receiver);
+    let body: Vec<u8> = frames
+        .iter()
+        .filter(|frame| frame.kind == FrameKind::Data)
+        .flat_map(|frame| frame.payload.iter().copied())
+        .collect();
+    assert_eq!(body.len(), request.len());
+    assert_eq!(body, request);
+    assert_eq!(frames.last().unwrap().kind, FrameKind::WindowUpdate);
+    assert_eq!(
+        frames.last().unwrap().window,
+        initial + request.len() as u64
+    );
+    assert!(actor.active.pending_controls.is_empty());
+}
+
+#[tokio::test]
+async fn streaming_echo_with_a_tiny_window_coalesces_until_half_spent() {
+    let (mut actor, key, mut receiver, _control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    actor
+        .streams
+        .insert(1, confirmed_stream_with_credits(1, 1024, 1024));
+    let payload = record(&[1; 508]);
+    for (seq, part) in [(1, &payload[..511]), (2, &payload[511..])] {
+        actor
+            .handle_frame(
+                key.clone(),
+                Frame::data(1, key.generation, 1, seq, 0, part.to_vec()),
+            )
+            .await
+            .unwrap();
+        let frames = drain_frames(&mut receiver);
+        if seq == 1 {
+            assert!(frames.iter().all(|frame| frame.kind == FrameKind::Data));
+        } else {
+            assert!(
+                frames
+                    .iter()
+                    .any(|frame| frame.kind == FrameKind::WindowUpdate && frame.window == 1536)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn low_credit_feedback_waits_for_same_stream_output_then_retries_writer_capacity() {
+    let capacity = M2_CARRIER_RESERVED_FRAMES + 1;
+    let (mut actor, key, mut receiver, _control) = test_actor_with_carrier(capacity);
+    let receive_credit = 100_000;
+    let body = vec![0x53; 50_000];
+    let request = record(&body);
+    actor
+        .streams
+        .insert(1, confirmed_stream_with_credits(1, 200_000, receive_credit));
+    let tx = actor.active.tx.clone();
+    let held = (0..capacity)
+        .map(|_| tx.clone().try_reserve_owned().expect("fill writer"))
+        .collect::<Vec<_>>();
+
+    actor
+        .handle_frame(
+            key.clone(),
+            Frame::data(1, key.generation, 1, 1, 0, request.clone()),
+        )
+        .await
+        .expect("input remains retained while writer is full");
+    assert_eq!(actor.pending_outputs.len(), 1);
+    assert!(actor.active.pending_controls[&1].retry_on_capacity);
+    assert!(receiver.try_recv().is_err());
+
+    drop(held);
+    assert_eq!(
+        actor
+            .progress_pending_outputs()
+            .await
+            .expect("retained echo progresses first"),
+        WriterWait::Slots(1)
+    );
+    let response = drain_frames(&mut receiver);
+    assert_eq!(response.len(), 1);
+    assert_eq!(response[0].kind, FrameKind::Data);
+    assert_eq!(response[0].payload, request);
+    assert!(actor.active.pending_controls[&1].retry_on_capacity);
+
+    assert_eq!(
+        actor
+            .progress_pending_outputs()
+            .await
+            .expect("urgent feedback retries after output and writer capacity"),
+        WriterWait::Idle
+    );
+    let feedback = drain_frames(&mut receiver);
+    assert_eq!(
+        feedback.iter().map(|frame| frame.kind).collect::<Vec<_>>(),
+        [FrameKind::Ack, FrameKind::WindowUpdate]
+    );
+    assert_eq!(feedback[1].window, receive_credit + request.len() as u64);
+}
+
+#[tokio::test]
+async fn low_credit_feedback_retries_when_writer_is_full_without_echo_output() {
+    let capacity = M2_CARRIER_QUEUE_FRAMES;
+    let (mut actor, key, mut receiver, _control) = test_actor_with_carrier(capacity);
+    let receive_credit = 100_000;
+    let mut partial_record = (M2_MAX_RECORD_BYTES as u32).to_be_bytes().to_vec();
+    partial_record.extend(vec![0x5a; 50_000]);
+    actor
+        .streams
+        .insert(1, confirmed_stream_with_credits(1, 200_000, receive_credit));
+    let tx = actor.active.tx.clone();
+    let held = (0..capacity)
+        .map(|_| tx.clone().try_reserve_owned().expect("fill writer"))
+        .collect::<Vec<_>>();
+
+    actor
+        .handle_frame(
+            key.clone(),
+            Frame::data(1, key.generation, 1, 1, 0, partial_record),
+        )
+        .await
+        .expect("partial record is retained and its low credit is queued");
+    assert!(actor.pending_outputs.is_empty());
+    assert!(actor.active.pending_controls[&1].retry_on_capacity);
+    assert!(receiver.try_recv().is_err());
+
+    let wait = actor
+        .progress_pending_outputs()
+        .await
+        .expect("full writer parks only the feedback retry");
+    assert_eq!(wait, WriterWait::Slots(1));
+    drop(held);
+    wait.changed(&actor.active, &actor.data_budget).await;
+    assert_eq!(
+        actor
+            .progress_pending_outputs()
+            .await
+            .expect("released writer takes the deferred feedback"),
+        WriterWait::Idle
+    );
+    let feedback = drain_frames(&mut receiver);
+    assert_eq!(
+        feedback.iter().map(|frame| frame.kind).collect::<Vec<_>>(),
+        [FrameKind::Ack, FrameKind::WindowUpdate]
+    );
+    assert_eq!(feedback[1].window, receive_credit + 50_004);
+}
+
+#[tokio::test]
+async fn low_credit_feedback_is_reissued_on_the_replacement_carrier() {
+    let capacity = M2_CARRIER_RESERVED_FRAMES + 1;
+    let (mut actor, key, mut old_receiver, _control) = test_actor_with_carrier(capacity);
+    let receive_credit = 100_000;
+    let body = vec![0x64; 50_000];
+    let request = record(&body);
+    actor
+        .streams
+        .insert(1, confirmed_stream_with_credits(1, 200_000, receive_credit));
+    let tx = actor.active.tx.clone();
+    let held = (0..capacity)
+        .map(|_| tx.clone().try_reserve_owned().expect("fill old writer"))
+        .collect::<Vec<_>>();
+
+    actor
+        .handle_frame(
+            key.clone(),
+            Frame::data(1, key.generation, 1, 1, 0, request.clone()),
+        )
+        .await
+        .expect("response and feedback wait behind the full old writer");
+    assert_eq!(actor.pending_outputs.len(), 1);
+    assert!(actor.active.pending_controls[&1].retry_on_capacity);
+
+    let (replacement, _, mut new_receiver, _control) = test_actor_with_carrier(capacity);
+    let mut new_active = replacement.active;
+    let replacement_key = CarrierKey::new(2, "replacement");
+    new_active.key = replacement_key.clone();
+    actor.retiring = Some(std::mem::replace(&mut actor.active, new_active));
+    actor
+        .reissue_active_receive_controls()
+        .expect("pending receive controls move to the replacement");
+
+    let old_frames = drain_frames(&mut old_receiver);
+    assert!(old_frames.is_empty());
+    drop(held);
+    // A replacement must reissue cumulative feedback even if application
+    // output is still waiting on writer space or receive credit.
+    let new_frames = drain_frames(&mut new_receiver);
+    assert_eq!(
+        new_frames
+            .iter()
+            .map(|frame| (frame.kind, frame.generation))
+            .collect::<Vec<_>>(),
+        [(FrameKind::Ack, 2), (FrameKind::WindowUpdate, 2)]
+    );
+    assert_eq!(new_frames[1].window, receive_credit + request.len() as u64);
+    assert_eq!(
+        actor.streams[&1]
+            .sequence
+            .direction(Direction::RelayToConnector)
+            .receive_credit(),
+        receive_credit + request.len() as u64
+    );
+    actor
+        .progress_pending_outputs()
+        .await
+        .expect("retained response progresses");
+    let response = drain_frames(&mut new_receiver);
+    assert_eq!(response.len(), 1);
+    assert_eq!(
+        (response[0].kind, response[0].generation),
+        (FrameKind::Data, 2)
+    );
+    assert_eq!(response[0].payload, request);
 }
 
 pub(super) fn drain_frames(receiver: &mut mpsc::Receiver<CarrierCommand>) -> Vec<Frame> {
@@ -674,4 +1023,173 @@ fn cumulative_credit_does_not_wrap_or_count_a_snapshot_twice() {
         Err(ClientError::Protocol(_))
     ));
     assert_eq!(pending.window_limit, Some(u64::MAX));
+}
+
+#[tokio::test]
+async fn status_refresh_reuses_buffers_and_reports_the_latest_counters_and_journal() {
+    let (mut actor, _key, _writer, _control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    let mut status = actor.status.subscribe();
+    let add = |actor: &mut M2Actor, id| {
+        let open = test_open(id);
+        let bytes = encode_control(&ControlMessage::Open(open.clone())).unwrap();
+        actor
+            .open_journal
+            .observe(&open.message_id, &bytes, id, &open.operation_id)
+            .unwrap();
+    };
+    for id in 2..=10 {
+        add(&mut actor, id);
+    }
+    actor.publish_status();
+    let buffers = |s: &ConnectionStatus| {
+        (
+            s.phase.as_ptr(),
+            s.session_id.as_ref().unwrap().as_ptr(),
+            s.active_connection_id.as_ref().unwrap().as_ptr(),
+            s.open_journal_stream_ids.as_ptr(),
+        )
+    };
+    let original = buffers(&status.borrow_and_update());
+    add(&mut actor, 1);
+    actor.streams.insert(1, confirmed_stream(1));
+    actor.publish_status();
+    assert!(status.has_changed().unwrap());
+    let published = status.borrow_and_update();
+    assert_eq!(original, buffers(&published));
+    assert_eq!(published.streams, 1);
+    assert_eq!(published.open_journal_entries, 10);
+    assert_eq!(published.open_journal_stream_ids, [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert_eq!(*published, actor.connection_status());
+}
+
+/// Revisit a full DATA backlog while waiting for the peer's next credit
+/// update. Keep the fixture and all retained bytes alive between barriers.
+#[tokio::test]
+async fn credit_blocked_output_cost() {
+    let (mut actor, _, mut rx, _control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    actor
+        .streams
+        .insert(1, confirmed_stream_with_credits(1, 1, 65_536));
+    actor.streams.insert(2, confirmed_stream(2));
+    queue_real_data_frame(&mut actor, 1, vec![0]);
+    assert_eq!(drain_frames(&mut rx).len(), 1);
+    let frames = actor.config.limits.max_queue_frames.min(128) - 1;
+    for _ in 0..frames {
+        queue_output(&mut actor, 1, FrameKind::Data, vec![7; 1024]);
+    }
+    let charge = actor.aggregate_retained_bytes();
+    assert_eq!(actor.next_pending_output(), None);
+    // Normal tests run the same assertions without pausing. The external
+    // sampler alone synchronizes each phase with its counter snapshots.
+    let profile = std::env::var_os("TUNNEL_PROFILE_BLOCKED_OUTPUT").is_some();
+    let rounds = if profile { 100_000 } else { 1 };
+    if profile {
+        println!("blocked {frames}");
+        assert_eq!(std::io::stdin().lines().next().unwrap().unwrap(), "start");
+    }
+    for _ in 0..rounds {
+        assert_eq!(
+            std::hint::black_box(&mut actor)
+                .progress_pending_outputs()
+                .await
+                .unwrap(),
+            WriterWait::Idle
+        );
+    }
+    assert_eq!(actor.aggregate_retained_bytes(), charge);
+    assert_eq!(actor.pending_outputs.len(), frames);
+    assert!(rx.is_empty());
+    if profile {
+        println!("idle verified");
+        assert_eq!(std::io::stdin().lines().next().unwrap().unwrap(), "sibling");
+    }
+    queue_output(&mut actor, 2, FrameKind::Data, vec![8; 1024]);
+    for _ in 0..rounds {
+        assert_eq!(
+            std::hint::black_box(&actor).next_pending_output(),
+            Some((frames, 1024))
+        );
+    }
+    assert_eq!(
+        actor.progress_pending_outputs().await.unwrap(),
+        WriterWait::Idle
+    );
+    assert_eq!(
+        drain_frames(&mut rx),
+        [Frame::data(1, 1, 2, 1, 0, vec![8; 1024])]
+    );
+    assert_eq!(actor.pending_outputs.len(), frames);
+    if profile {
+        println!("sibling verified");
+        assert_eq!(std::io::stdin().lines().next().unwrap().unwrap(), "stop");
+    }
+}
+
+#[tokio::test]
+async fn blocked_run_preserves_order_across_refusal_partial_credit_and_a_new_head() {
+    let (mut actor, _, mut rx, _control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    for id in 1..=3 {
+        actor
+            .streams
+            .insert(id, confirmed_stream_with_credits(id, 1, 65_536));
+    }
+    queue_real_data_frame(&mut actor, 2, vec![0]);
+    drop(rx.try_recv().unwrap());
+    for (id, byte) in [(1, 11), (1, 12), (2, 21), (2, 22), (3, 31)] {
+        queue_output(&mut actor, id, FrameKind::Data, vec![byte; 2]);
+    }
+    queue_output(&mut actor, 1, FrameKind::Fin, vec![]);
+    queue_output(&mut actor, 2, FrameKind::Fin, vec![]);
+    let tx = actor.active.tx.clone();
+    let held = tx.try_reserve_many(tx.max_capacity()).unwrap();
+    assert_eq!(actor.next_pending_output(), Some((0, 1)));
+    assert_eq!(actor.flush_one_pending_output(0, 1).unwrap(), None);
+    assert_eq!(actor.pending_outputs.front_data, 2);
+    assert_eq!(actor.pending_output_bytes, 10);
+    drop(held);
+    assert_eq!(actor.flush_one_pending_output(0, 1).unwrap(), Some(1));
+    assert_eq!(actor.pending_outputs.front_data, 2);
+    assert_eq!(actor.next_pending_output(), Some((4, 1)));
+    assert_eq!(actor.flush_one_pending_output(4, 1).unwrap(), Some(3));
+    assert_eq!(
+        actor.next_pending_output(),
+        None,
+        "neither FIN may pass DATA"
+    );
+    assert_eq!(actor.pending_output_bytes, 8);
+    actor
+        .streams
+        .get_mut(&1)
+        .unwrap()
+        .sequence
+        .apply_window_update(Direction::ConnectorToRelay, 4)
+        .unwrap();
+    for n in [1, 2] {
+        assert_eq!(actor.next_pending_output(), Some((0, n)));
+        assert_eq!(actor.flush_one_pending_output(0, n).unwrap(), Some(1));
+    }
+    assert_eq!(actor.pending_outputs.front_data, 2);
+    assert_eq!(actor.pending_outputs[0].stream_id, 2);
+    assert_eq!(
+        actor.next_pending_output(),
+        Some((3, 0)),
+        "the first FIN is now ready"
+    );
+    assert_eq!(actor.pending_output_bytes, 5);
+    assert_eq!(
+        drain_frames(&mut rx),
+        [
+            Frame::data(1, 1, 1, 1, 0, vec![11]),
+            Frame::data(1, 1, 3, 1, 0, vec![31]),
+            Frame::data(1, 1, 1, 2, 0, vec![11]),
+            Frame::data(1, 1, 1, 3, 0, vec![12; 2]),
+        ]
+    );
+    queue_output(&mut actor, 2, FrameKind::Reset, vec![]);
+    assert_eq!(actor.flush_one_pending_output(3, 0).unwrap(), Some(1));
+    assert_eq!(
+        actor.next_pending_output(),
+        Some((4, 0)),
+        "RESET can cancel blocked DATA"
+    );
 }

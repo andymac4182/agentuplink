@@ -21,14 +21,14 @@ fn status_cursor_report_reads_owner_state_and_bounded_fence_proofs() {
         .mark_delivered(Direction::RelayToConnector, 1)
         .expect("relay sequence is delivered");
     actor.streams.insert(7, stream);
-    actor.local_fence = Some(FenceSnapshot::new(
+    actor.local_fence = Some(std::sync::Arc::new(FenceSnapshot::new(
         "local-snapshot",
         vec![StreamFence::new(7, Direction::ConnectorToRelay, 3)],
-    ));
-    actor.peer_fence = Some(FenceSnapshot::new(
+    )));
+    actor.peer_fence = Some(std::sync::Arc::new(FenceSnapshot::new(
         "peer-snapshot",
         vec![StreamFence::new(7, Direction::RelayToConnector, 1)],
-    ));
+    )));
     // A stale actor-side roster must never leak into an ordinary status.
     let plain = actor.connection_status().stream_cursors;
     let active = plain.iter().next().expect("active stream");
@@ -87,13 +87,13 @@ fn status_cursor_report_preserves_roster_only_zero_and_hides_aborted_fences() {
         .streams
         .insert(13, output_progress::confirmed_stream(13));
     // The relay can include a refused or deferred OPEN with a zero fence.
-    actor.peer_fence = Some(FenceSnapshot::new(
+    actor.peer_fence = Some(std::sync::Arc::new(FenceSnapshot::new(
         "handover",
         vec![
             StreamFence::new(3, Direction::RelayToConnector, 0),
             StreamFence::new(13, Direction::RelayToConnector, 0),
         ],
-    ));
+    )));
     let frozen = actor.stream_cursor_report([true, false], [false, false]);
     let mut entries = frozen.iter();
     let deferred = entries.next().expect("zero-only fence");

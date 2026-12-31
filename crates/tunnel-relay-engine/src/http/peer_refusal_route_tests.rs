@@ -564,6 +564,35 @@ async fn m6c213_route_forwarded_echo_stream_refused_closes_with_the_owners_code(
     }
 }
 
+/// A completed OPEN and a valid authorization distinguish an impossible
+/// DATA reservation from a connector's refusal of the OPEN itself.
+#[tokio::test]
+async fn forwarded_echo_pre_dispatch_overload_reaches_the_consumer_without_sending_data() {
+    // After the control reserve, 128 KiB remains. Replay plus both encoded
+    // frames of a maximum-size record exceed it by 136 bytes.
+    let mut relays = TwoRelays::start_with(
+        "echo-write-overload",
+        crate::RelayLimits {
+            max_queue_bytes: 256 * 1024,
+            ..Default::default()
+        },
+    )
+    .await;
+    let socket = relays.echo_stream().await;
+    let open = relays.next_open().await;
+    crate::http::rotation_refusal_route_tests::assert_echo_write_overload(
+        &relays.fixture.handle,
+        &relays.key,
+        open,
+        socket,
+        &mut relays.data_rx,
+        // Stay inside the peer fixture's chunk limit even with the prefix.
+        32 * 1024,
+    )
+    .await;
+    relays.shutdown().await;
+}
+
 /// M6-C213: a forwarded `http-forward/1` request whose OPEN the owner's
 /// connector refuses `GOAWAY` inside a freeze answers the ingress's consumer
 /// the retryable `503 ROTATION_FREEZE`/`not_dispatched`, as the owner's local

@@ -26,15 +26,15 @@ use tunnel_catalog::{
     UnknownWriteCause,
 };
 use tunnel_protocol::control_journal::{
-    ControlJournal, JournalError, Observation as JournalObservation,
+    CanonicalRequest, ControlJournal, JournalError, Observation as JournalObservation,
 };
-use tunnel_protocol::replay::{CARRIER_FEEDBACK_SLOTS, REPLAY_BATCH, ReplayCursor};
+use tunnel_protocol::replay::{CARRIER_FEEDBACK_SLOTS, REPLAY_BATCH, ReplayBuilder, ReplayCursor};
 use tunnel_protocol::rotation::{
-    ClosureEvidence, RecoveryReason, RotationPhase, RotationSide, RotationState, RotationStatus,
-    ValidatedRecovery, recovery_retry_delay_ms,
+    ClosureEvidence, RecoveryReadiness, RecoveryReason, RotationPhase, RotationSide, RotationState,
+    RotationStatus, recovery_retry_delay_ms,
 };
 use tunnel_protocol::rotation_control::{
-    DataAttachmentPurpose, DrainProof, DrainProofRef, DrainSet, FenceSnapshot, RecoverySide,
+    DataAttachmentPurpose, DrainProof, DrainProofRef, FenceSnapshot, RecoverySide,
     ResumeDirectionState, ResumeStage, RotationAttemptIdentity, StreamFence, StreamRoster,
 };
 use tunnel_protocol::sequence::HeldFrame;
@@ -239,6 +239,7 @@ async fn queue_maintenance_tick(tx: &mpsc::Sender<Command>, pending: &AtomicBool
 mod caller_context;
 mod completion;
 mod dispatch;
+mod echo;
 mod handle;
 mod inbound;
 mod maintenance;
@@ -1213,13 +1214,11 @@ impl RelayActor {
                 );
             }
             Command::WriteEchoStream {
-                key,
-                stream_id,
-                operation_id,
+                target,
                 body,
                 response,
             } => {
-                self.write_echo_stream(key, stream_id, operation_id, body, response);
+                self.write_echo_stream_inner(target, body, response);
             }
             Command::CloseEchoStream {
                 key,

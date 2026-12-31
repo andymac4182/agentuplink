@@ -23,11 +23,7 @@ pub(super) async fn wait_for_refresh_capacity<T>(sender: &mpsc::Sender<T>) -> bo
 
 impl M2Actor {
     fn pending_http_refresh(&self) -> Option<(u64, &M2Stream)> {
-        let id = self
-            .pending_authorization_refresh
-            .as_ref()?
-            .challenge
-            .stream_id;
+        let id = self.pending_authorization_refresh.as_ref()?.stream_id;
         let stream = self.streams.get(&id)?;
         (self.http_open_256_enabled && stream.operation == HTTP_FORWARD_OPERATION)
             .then_some((id, stream))
@@ -200,10 +196,8 @@ impl M2Actor {
             stream.auth.permission_digest.clone(),
             stream.auth.grant_revision,
         );
-        self.admit_authorization_refresh(PendingAuthorizationRefresh {
-            challenge,
-            auth_deadline,
-        })?;
+        let pending = self.prepare_authorization_refresh(challenge, auth_deadline)?;
+        self.admit_authorization_refresh(pending)?;
         if self.pending_authorization_refresh.is_some() {
             self.control_queue_counts.renewals_deferred = self
                 .control_queue_counts
@@ -213,23 +207,43 @@ impl M2Actor {
         Ok(())
     }
 
+    pub(super) fn prepare_authorization_refresh(
+        &self,
+        challenge: AuthorizationChallenge,
+        auth_deadline: DualDeadline,
+    ) -> Result<PendingAuthorizationRefresh, ClientError> {
+        let message = ControlMessage::AuthorizationChallenge(challenge);
+        let encoded = self.encode_control_message_for_session(&message)?;
+        let ControlMessage::AuthorizationChallenge(challenge) = message else {
+            unreachable!("constructed an authorization challenge")
+        };
+        Ok(PendingAuthorizationRefresh {
+            stream_id: challenge.stream_id,
+            challenge_id: challenge.challenge_id,
+            nonce: challenge.nonce,
+            encoded,
+            auth_deadline,
+        })
+    }
+
     /// Queue pressure must not change a confirmed stream to refreshing
     /// before its challenge has actually entered the writer queue.
     fn admit_authorization_refresh(
         &mut self,
         pending: PendingAuthorizationRefresh,
     ) -> Result<(), ClientError> {
-        let stream_id = pending.challenge.stream_id;
-        match self.send_control(
-            ControlMessage::AuthorizationChallenge(pending.challenge.clone()),
-            Some(pending.auth_deadline),
-        ) {
+        let stream_id = pending.stream_id;
+        let queued = self.require_control_turn().and_then(|()| {
+            self.control_queue
+                .try_send_with_deadline(pending.encoded.clone(), Some(pending.auth_deadline))
+        });
+        match queued {
             Ok(()) => {
                 if let Some(stream) = self.streams.get_mut(&stream_id)
                     && stream.auth.transition(AuthEvent::Refresh).is_ok()
                 {
-                    stream.auth.challenge_id = pending.challenge.challenge_id;
-                    stream.auth.nonce = pending.challenge.nonce;
+                    stream.auth.challenge_id = pending.challenge_id;
+                    stream.auth.nonce = pending.nonce;
                     stream.auth.deadline = pending.auth_deadline;
                     if let Some(http) = stream.http.as_mut() {
                         http.pause_dispatch_for_refresh();
@@ -253,7 +267,7 @@ impl M2Actor {
         let Some(pending) = self.pending_authorization_refresh.take() else {
             return Ok(());
         };
-        let stream_id = pending.challenge.stream_id;
+        let stream_id = pending.stream_id;
         let Some(stream) = self.streams.get(&stream_id) else {
             return Ok(());
         };

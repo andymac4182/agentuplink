@@ -162,7 +162,8 @@ pub(crate) async fn connect_m2(
     let _ = status_tx.send(initial_status);
     let actor_status = status_tx.clone();
     let join = launch_ready_session(readiness_tx, ready_info, |actor_readiness| {
-        tokio::spawn(run_m2_session(
+        // Pin before passing the large session future through spawn.
+        tokio::spawn(Box::pin(run_m2_session(
             actor_config,
             Some(transport),
             session,
@@ -183,7 +184,7 @@ pub(crate) async fn connect_m2(
             None,
             service_registry,
             status_projection,
-        ))
+        )))
     })?;
     let lifecycle = ConnectionLifecycle::spawn(cancellation, join);
     Ok(ConnectionHandle {

@@ -481,12 +481,12 @@ mod tests {
         use crate::even_out::{LOOK, RelayLoad};
         use crate::peer_runtime_probe_tests::peer_route_parts;
 
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id: Uuid::from_u128(1),
             device_id: Uuid::from_u128(2),
             session_id: "queued".to_owned(),
             epoch: 1,
-        };
+        });
         let identity = stream_identity_tests::ec061_identity(&key, Utc::now());
         let (mut actor, mut control) =
             stream_identity_tests::admitted_control_actor(identity, key.clone());
@@ -558,12 +558,12 @@ mod tests {
     /// has nothing open. It is told to come back at once (M7-C269).
     #[tokio::test]
     async fn some_go_only_when_quiet_and_not_new() {
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id: Uuid::from_u128(1),
             device_id: Uuid::from_u128(2),
             session_id: "even".to_owned(),
             epoch: 1,
-        };
+        });
         let identity = stream_identity_tests::ec061_identity(&key, Utc::now());
         let (mut actor, mut control) =
             stream_identity_tests::admitted_control_actor(identity, key.clone());
@@ -641,12 +641,12 @@ mod tests {
     #[tokio::test]
     async fn an_exit_goes_when_nothing_is_open_on_it() {
         for busy in [false, true] {
-            let key = SessionKey {
+            let key = SessionKey::new(SessionIdentity {
                 tenant_id: Uuid::from_u128(1),
                 device_id: Uuid::from_u128(2),
                 session_id: "leaving".to_owned(),
                 epoch: 1,
-            };
+            });
             let identity = stream_identity_tests::ec061_identity(&key, Utc::now());
             let hello = stream_identity_tests::hello(key.device_id, "late");
             let (mut actor, mut control) =

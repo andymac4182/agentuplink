@@ -12,8 +12,8 @@ use tunnel_catalog::{
 use uuid::Uuid;
 
 use super::{
-    DataCarrier, DeviceChallenge, EchoOutcome, RuntimeProfile, SessionKey, StreamAdmissionReply,
-    runtime::CarrierContext, stream_identity_tests::admitted_control_actor,
+    DataCarrier, DeviceChallenge, EchoOutcome, RuntimeProfile, SessionIdentity, SessionKey,
+    StreamAdmissionReply, runtime::CarrierContext, stream_identity_tests::admitted_control_actor,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -66,12 +66,12 @@ async fn check(case: Case, expected_reason: Option<u16>, expected_close: Option<
         valid_until: now + Duration::minutes(1),
         read_started_at: now,
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: format!("m4c70-{case:?}"),
         epoch: 1,
-    };
+    });
     let (mut actor, mut control) = admitted_control_actor(identity.clone(), key.clone());
     let (data_tx, _data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     let session = actor.sessions.get_mut(&key.scope()).expect("session");
@@ -163,7 +163,7 @@ async fn check(case: Case, expected_reason: Option<u16>, expected_close: Option<
             .unwrap();
         stream
             .pending_records
-            .push_back((Vec::new(), pending_tx.into()));
+            .push_back((Vec::new().into(), pending_tx.into()));
         stream.response_records.push_back(dispatched_tx);
     }
     actor.finish_stream_challenge(

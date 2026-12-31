@@ -461,6 +461,156 @@ async fn open_burst_defers_without_half_admission_and_delivers_after_writer_drai
 }
 
 #[tokio::test]
+async fn a_blocked_echo_pair_waits_for_exact_bytes_and_reuses_the_original_grant() {
+    let (mut actor, _, _data, mut control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 2);
+    let budget = Arc::clone(&actor.control_queue.budget);
+    budget.reserve(budget.maximum).unwrap();
+    let mut open = test_open(9);
+    open.operation_id.push_str("-quoted-\"");
+    open.metadata
+        .insert("permission_digest".into(), "test-digest".into());
+    actor.handle_open(open.clone()).unwrap();
+    let pending = actor.pending_open.as_ref().unwrap();
+    let proof = pending.authorization.as_ref().unwrap();
+    let pair = proof.blocked_echo.unwrap();
+    let needed = usize::from(pair.opened) + usize::from(pair.challenge);
+    let opened_id = proof.opened_message_id.clone();
+    let challenge_id = proof.challenge_message_id.unwrap().to_string();
+    let nonce = proof.nonce.clone();
+    let challenge = proof.challenge_id.clone();
+    let storage = [
+        pending.open.operation_id.as_ptr(),
+        pending.open.service_id.as_ptr(),
+        proof.nonce.as_ptr(),
+        proof.permission_digest.as_ptr(),
+    ];
+    budget.release(needed - 1);
+    for _ in 0..4 {
+        actor.flush_pending_open().unwrap();
+        assert_eq!(actor.pending_open.as_ref().unwrap().open, open);
+        assert_eq!(budget.current(), budget.maximum - needed + 1);
+        assert!(control.is_empty());
+        assert!(!actor.streams.contains_key(&9));
+    }
+    budget.release(1);
+    actor.flush_pending_open().unwrap();
+    assert_eq!(budget.current(), budget.maximum);
+    assert!(actor.pending_open.is_none());
+    let stream = actor.streams.get(&9).unwrap();
+    assert_eq!(
+        storage,
+        [
+            stream.operation_id.as_ptr(),
+            stream.service_id.as_ptr(),
+            stream.auth.nonce.as_ptr(),
+            stream.auth.permission_digest.as_ptr(),
+        ]
+    );
+    let replies = drain_control_messages(&mut control);
+    let [
+        ControlMessage::Opened(reply),
+        ControlMessage::AuthorizationChallenge(proof),
+    ] = replies.as_slice()
+    else {
+        panic!("expected exactly one OPENED and challenge")
+    };
+    assert_eq!(reply.message_id, opened_id);
+    assert_eq!(reply.reply_to, open.message_id);
+    assert_eq!(reply.operation_id, open.operation_id);
+    assert_eq!(proof.message_id, challenge_id);
+    assert_eq!(proof.challenge_id, challenge);
+    assert_eq!(proof.nonce, nonce);
+    assert_eq!(proof.permission_digest, "test-digest");
+    budget.release(budget.maximum - needed);
+    assert_eq!(budget.current(), 0);
+    actor
+        .handle_authorization_confirmed(AuthorizationConfirmed::new(
+            "grant-confirmed",
+            proof.message_id.clone(),
+            proof.session_id.clone(),
+            proof.epoch,
+            proof.stream_id,
+            proof.challenge_id.clone(),
+            proof.nonce.clone(),
+            proof.permission_digest.clone(),
+            proof.grant_revision,
+            1000,
+        ))
+        .await
+        .unwrap();
+    let auth = &actor.streams[&9].auth;
+    assert!(auth.confirmed());
+    assert_eq!(auth.nonce.capacity(), 0);
+    assert_eq!(auth.challenge_id, proof.challenge_id);
+}
+
+#[tokio::test]
+async fn a_blocked_echo_pair_rechecks_journal_capacity_and_writer_closure() {
+    for shutdown in [false, true] {
+        let (mut actor, _, _data, mut control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+        fill_control_queue_before_open(&mut actor).await.unwrap();
+        actor.handle_open(test_open(9)).unwrap();
+        let before = actor.control_queue.budget.current();
+        actor.flush_pending_open().unwrap();
+        assert_eq!(control.len(), 15);
+        if shutdown {
+            control.close();
+            assert!(matches!(
+                actor.flush_pending_open(),
+                Err(ClientError::Transport {
+                    scope: "writer",
+                    ..
+                })
+            ));
+        } else {
+            actor.open_journal.max_bytes = actor.open_journal.used_bytes;
+            assert!(matches!(
+                actor.flush_pending_open(),
+                Err(ClientError::OpenRetentionFull)
+            ));
+        }
+        assert!(!actor.streams.contains_key(&9));
+        assert_eq!(control.len(), 15);
+        assert_eq!(actor.control_queue.budget.current(), before);
+    }
+}
+
+#[tokio::test]
+async fn a_failed_open_encode_restores_all_fields_before_returning() {
+    for bad_challenge in [false, true] {
+        let (mut actor, _, _data, control) =
+            test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 2);
+        let mut open = test_open(1);
+        if bad_challenge {
+            open.metadata
+                .insert("permission_digest".into(), "x".repeat(257));
+        } else {
+            open.operation_id = "x".repeat(257);
+        }
+        let reservation = actor.reserve_pending_open(&open).unwrap();
+        let mut pending = actor
+            .prepare_pending_open(open.clone(), reservation)
+            .unwrap();
+        assert!(matches!(
+            actor.try_admit_open(&mut pending),
+            Err(ClientError::Protocol(_))
+        ));
+        assert_eq!(pending.open, open);
+        let proof = pending.authorization.unwrap();
+        assert!(proof.blocked_echo.is_none());
+        assert!(!proof.opened_message_id.is_empty() && !proof.challenge_id.is_empty());
+        assert!(!proof.nonce.is_empty());
+        if bad_challenge {
+            assert_eq!(proof.permission_digest, "x".repeat(257));
+        }
+        assert!(control.is_empty());
+        assert_eq!(actor.control_queue.budget.current(), 0);
+    }
+}
+
+#[tokio::test]
 async fn pending_open_fifo_preserves_deadlines_and_admits_without_protocol_failure() {
     let (mut actor, _active_key, _carrier_receiver, mut control_receiver) =
         test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
@@ -832,9 +982,11 @@ async fn refresh_burst_does_not_fail_on_bounded_control_queue() {
         .pending_authorization_refresh
         .as_ref()
         .expect("deferred refresh");
-    assert_eq!(pending.challenge.stream_id, 17);
+    assert_eq!(pending.stream_id, 17);
     let first_pending_deadline = pending.auth_deadline.monotonic;
-    let first_pending_nonce = pending.challenge.nonce.clone();
+    let first_pending_nonce = pending.nonce.clone();
+    let first_challenge_id = pending.challenge_id.clone();
+    let first_wire = pending.encoded.clone();
     actor
         .refresh_authorizations()
         .await
@@ -843,8 +995,14 @@ async fn refresh_burst_does_not_fail_on_bounded_control_queue() {
         .pending_authorization_refresh
         .as_ref()
         .expect("still deferred");
-    assert_eq!(retry.challenge.stream_id, 17);
-    assert_eq!(retry.challenge.nonce, first_pending_nonce);
+    assert_eq!(retry.stream_id, 17);
+    assert_eq!(retry.nonce, first_pending_nonce);
+    assert_eq!(retry.challenge_id, first_challenge_id);
+    assert_eq!(retry.encoded, first_wire);
+    assert_eq!(
+        retry.encoded.to_text().unwrap().as_ptr(),
+        first_wire.to_text().unwrap().as_ptr()
+    );
     assert_eq!(retry.auth_deadline.monotonic, first_pending_deadline);
 
     let mut queued_refresh_ids = BTreeSet::new();
@@ -1381,10 +1539,11 @@ async fn deferred_filesystem_authorization_refresh_is_flushed() {
         "permission".to_owned(),
         1,
     );
-    actor.pending_authorization_refresh = Some(PendingAuthorizationRefresh {
-        challenge,
-        auth_deadline,
-    });
+    actor.pending_authorization_refresh = Some(
+        actor
+            .prepare_authorization_refresh(challenge, auth_deadline)
+            .unwrap(),
+    );
 
     actor
         .flush_pending_authorization_refresh(Instant::now(), SystemTime::now())
@@ -1463,7 +1622,7 @@ async fn a_data_socket_ping_queues_nothing_on_the_carrier() {
         test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
     let ping = |payload: Vec<u8>| CarrierEvent::Message {
         key: key.clone(),
-        message: Box::new(Message::Ping(payload.into()).into()),
+        message: Message::Ping(payload.into()).into(),
     };
     actor
         .handle_carrier_event(ping(vec![1]))
@@ -1501,6 +1660,20 @@ async fn a_data_socket_ping_queues_nothing_on_the_carrier() {
     assert_eq!(queued, M2_CARRIER_QUEUE_FRAMES - M2_CARRIER_RESERVED_FRAMES);
 }
 
+#[test]
+fn carrier_events_share_immutable_identity_and_fit_the_existing_queue_slots() {
+    let key = CarrierKey::new(7, "first");
+    let copy = key.clone();
+    assert!(Arc::ptr_eq(&key.0, &copy.0));
+    assert_eq!(copy, CarrierKey::new(7, "first"));
+    assert_ne!(copy, CarrierKey::new(8, "first"));
+    assert_ne!(copy, CarrierKey::new(7, "replacement"));
+    // The previous boxed event already had to hold a rotation attempt
+    // and its failure flag. Inlining the message must not grow the queue.
+    #[cfg(target_pointer_width = "64")]
+    assert!(size_of::<ActorEvent>() <= size_of::<RotationAttemptIdentity>() + size_of::<usize>());
+}
+
 #[tokio::test]
 async fn prepared_binary_event_reaches_sequence_state_without_actor_decode() {
     let (mut actor, key, _receiver, _control_receiver) =
@@ -1521,7 +1694,7 @@ async fn prepared_binary_event_reaches_sequence_state_without_actor_decode() {
     actor
         .handle_carrier_event(CarrierEvent::Message {
             key,
-            message: Box::new(message.into()),
+            message: message.into(),
         })
         .await
         .expect("prepared frame should be admitted");
@@ -1549,7 +1722,7 @@ async fn prepared_binary_error_keeps_carrier_and_rotation_checks_first() {
     let stale_key = CarrierKey::new(key.generation, "stale");
     let malformed = |key| CarrierEvent::Message {
         key,
-        message: Box::new(Message::Binary(Default::default()).into()),
+        message: Message::Binary(Default::default()).into(),
     };
     actor
         .handle_carrier_event(malformed(stale_key))
@@ -1618,7 +1791,7 @@ async fn cancelled_echo_forget_with_stalled_sibling(canary: Option<String>) {
     actor.config.limits.grant_timeout_ms = 5000;
     actor.config.validate().unwrap();
     let mut stream = output_progress::confirmed_stream(7);
-    stream.export.device_canary = canary;
+    stream.device_canary = canary.map(String::into_boxed_str);
     actor.streams.insert(7, stream);
     let mut other = output_progress::confirmed_stream(8);
     other.sequence = StreamState::with_credits(8, 0, 65_536).unwrap();

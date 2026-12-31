@@ -947,7 +947,17 @@ pub(super) fn budget(total: Option<&TotalBytes>) -> ConnectionBudget {
     total.map_or_else(ConnectionBudget::new, ConnectionBudget::within)
 }
 
-pub(super) fn frame_consumer_unary_body(body: &[u8]) -> Result<Vec<u8>, PeerRuntimeError> {
+/// The prefix and the first part of the body share the first peer chunk.
+/// The slices borrow the original request through the budgeted send.
+pub(super) struct ConsumerUnaryBody<'a> {
+    pub(super) prefix: [u8; CONSUMER_RECORD_PREFIX_LEN],
+    pub(super) first: &'a [u8],
+    pub(super) tail: &'a [u8],
+}
+
+pub(super) fn frame_consumer_unary_body(
+    body: &[u8],
+) -> Result<ConsumerUnaryBody<'_>, PeerRuntimeError> {
     if body.len() > MAX_CONSUMER_UNARY_BODY {
         return Err(PeerRuntimeError::Frame(PeerFrameError::BodyTooLarge {
             kind: PeerRecordKind::ConsumerChunk,
@@ -962,10 +972,14 @@ pub(super) fn frame_consumer_unary_body(body: &[u8]) -> Result<Vec<u8>, PeerRunt
             maximum: MAX_CONSUMER_UNARY_BODY,
         })
     })?;
-    let mut framed = Vec::with_capacity(CONSUMER_RECORD_PREFIX_LEN + body.len());
-    framed.extend_from_slice(&length.to_be_bytes());
-    framed.extend_from_slice(body);
-    Ok(framed)
+    const FIRST: usize =
+        tunnel_cluster::peer_frame::MAX_CONSUMER_CHUNK_BODY - CONSUMER_RECORD_PREFIX_LEN;
+    let (first, tail) = body.split_at(body.len().min(FIRST));
+    Ok(ConsumerUnaryBody {
+        prefix: length.to_be_bytes(),
+        first,
+        tail,
+    })
 }
 
 /// How much of the one framed response record has arrived.
@@ -995,16 +1009,19 @@ impl ConsumerUnaryPhase {
         }
     }
 
-    /// The only transition: the phase after `encoded` grew to its current
-    /// content.  The declared length is read once, when the prefix
-    /// completes.
-    pub(super) fn after_chunk(self, encoded: &[u8]) -> Result<Self, PeerRuntimeError> {
+    /// The only transition. Count all received bytes, including the
+    /// prefix, but only parse the declared length as the prefix completes.
+    pub(super) fn after_chunk(
+        self,
+        prefix: &[u8],
+        received: usize,
+    ) -> Result<Self, PeerRuntimeError> {
         let expected_total = match self {
             Self::Complete { .. } => return Err(Self::multiple_records()),
             Self::Partial { expected_total } => expected_total,
             Self::Empty | Self::Prefix => {
-                let Some(prefix) = encoded.first_chunk::<CONSUMER_RECORD_PREFIX_LEN>() else {
-                    return Ok(if encoded.is_empty() {
+                let Some(prefix) = prefix.first_chunk::<CONSUMER_RECORD_PREFIX_LEN>() else {
+                    return Ok(if prefix.is_empty() {
                         Self::Empty
                     } else {
                         Self::Prefix
@@ -1021,7 +1038,7 @@ impl ConsumerUnaryPhase {
                 CONSUMER_RECORD_PREFIX_LEN + declared
             }
         };
-        match encoded.len().cmp(&expected_total) {
+        match received.cmp(&expected_total) {
             std::cmp::Ordering::Greater => Err(Self::multiple_records()),
             std::cmp::Ordering::Equal => Ok(Self::Complete { expected_total }),
             std::cmp::Ordering::Less => Ok(Self::Partial { expected_total }),
@@ -1031,23 +1048,51 @@ impl ConsumerUnaryPhase {
 
 #[derive(Default)]
 pub(super) struct ConsumerUnaryResponse {
-    encoded: Vec<u8>,
     phase: ConsumerUnaryPhase,
+    prefix: [u8; CONSUMER_RECORD_PREFIX_LEN],
+    received: usize,
+    body: Vec<u8>,
 }
 
 impl ConsumerUnaryResponse {
     pub(super) fn push(&mut self, chunk: &[u8]) -> Result<(), PeerRuntimeError> {
         self.phase.accepts_chunk()?;
-        let next_len = self
-            .encoded
-            .len()
+        let received = self
+            .received
             .checked_add(chunk.len())
             .ok_or(PeerRuntimeError::Closed)?;
-        if next_len > MAX_CONSUMER_RESPONSE_RECORD {
+        if received > MAX_CONSUMER_RESPONSE_RECORD {
             return Err(ConsumerUnaryPhase::multiple_records());
         }
-        self.encoded.extend_from_slice(chunk);
-        self.phase = self.phase.after_chunk(&self.encoded)?;
+
+        // Keep the prefix separate so finish can pass the body on directly.
+        // Reject trailing data before committing any part of the chunk.
+        let mut prefix = self.prefix;
+        let used = self.received.min(prefix.len());
+        let next = received.min(prefix.len());
+        let (head, data) = chunk.split_at(next - used);
+        prefix[used..next].copy_from_slice(head);
+        let phase = self.phase.after_chunk(&prefix[..next], received)?;
+
+        // A large reply can spill into a second peer chunk by just the
+        // prefix and canary. Once a full chunk has arrived, reserve that
+        // small tail. Also cap geometric growth at the validated length.
+        let capacity = self.body.capacity();
+        if self.body.len() + data.len() > capacity
+            && let ConsumerUnaryPhase::Partial { expected_total }
+            | ConsumerUnaryPhase::Complete { expected_total } = phase
+        {
+            let expected = expected_total - CONSUMER_RECORD_PREFIX_LEN;
+            if received >= tunnel_cluster::peer_frame::MAX_CONSUMER_CHUNK_BODY
+                || capacity > expected / 2
+            {
+                self.body.reserve_exact(expected - self.body.len());
+            }
+        }
+        self.body.extend_from_slice(data);
+        self.phase = phase;
+        self.prefix = prefix;
+        self.received = received;
         Ok(())
     }
 
@@ -1056,17 +1101,15 @@ impl ConsumerUnaryResponse {
             ConsumerUnaryPhase::Empty => Err(PeerRuntimeError::Frame(PeerFrameError::NoRecord)),
             ConsumerUnaryPhase::Prefix => Err(PeerRuntimeError::Frame(PeerFrameError::Truncated {
                 expected: CONSUMER_RECORD_PREFIX_LEN,
-                received: self.encoded.len(),
+                received: self.received,
             })),
             ConsumerUnaryPhase::Partial { expected_total } => {
                 Err(PeerRuntimeError::Frame(PeerFrameError::Truncated {
                     expected: expected_total,
-                    received: self.encoded.len(),
+                    received: self.received,
                 }))
             }
-            ConsumerUnaryPhase::Complete { expected_total } => {
-                Ok(self.encoded[CONSUMER_RECORD_PREFIX_LEN..expected_total].to_vec())
-            }
+            ConsumerUnaryPhase::Complete { .. } => Ok(self.body),
         }
     }
 }
@@ -1226,4 +1269,54 @@ pub fn forwarded_caller_context(
     }
     ForwardedCallerContext::new(caller, owner)
         .map_err(|error| PeerRuntimeError::Membership(error.to_string()))
+}
+
+#[cfg(test)]
+mod unary_storage_tests {
+    use super::*;
+    #[test]
+    fn a_full_first_chunk_has_space_for_the_canary_without_growing_again() {
+        use tunnel_cluster::peer_frame::MAX_CONSUMER_CHUNK_BODY;
+        let mut first = vec![1; MAX_CONSUMER_CHUNK_BODY];
+        first[..CONSUMER_RECORD_PREFIX_LEN]
+            .copy_from_slice(&(MAX_CONSUMER_RESPONSE_BODY as u32).to_be_bytes());
+        let mut response = ConsumerUnaryResponse::default();
+        response.push(&first).unwrap();
+        let ptr = response.body.as_ptr();
+        assert_eq!(response.body.capacity(), MAX_CONSUMER_RESPONSE_BODY);
+        response
+            .push(&[2; MAX_CONSUMER_RESPONSE_RECORD - MAX_CONSUMER_CHUNK_BODY])
+            .unwrap();
+        let body = response.finish().unwrap();
+        assert_eq!(body.as_ptr(), ptr);
+        assert_eq!(body.len(), MAX_CONSUMER_RESPONSE_BODY);
+        assert_eq!(
+            body[MAX_CONSUMER_CHUNK_BODY - CONSUMER_RECORD_PREFIX_LEN],
+            2
+        );
+    }
+    #[test]
+    fn a_split_maximum_reply_allocates_only_as_payload_arrives_and_moves_on_finish() {
+        let mut response = ConsumerUnaryResponse::default();
+        for byte in (MAX_CONSUMER_RESPONSE_BODY as u32).to_be_bytes() {
+            response.push(&[byte]).unwrap();
+            assert_eq!(response.body.capacity(), 0);
+        }
+        response.push(&[5]).unwrap();
+        assert!(response.body.capacity() < 64);
+        response
+            .push(&vec![6; MAX_CONSUMER_UNARY_BODY - 1])
+            .unwrap();
+        for _ in 0..MAX_ECHO_CANARY_BYTES {
+            response.push(&[7]).unwrap();
+        }
+        assert_eq!(response.body.capacity(), MAX_CONSUMER_RESPONSE_BODY);
+        let ptr = response.body.as_ptr();
+        let out = response.finish().unwrap();
+        assert_eq!(out.as_ptr(), ptr);
+        assert_eq!(out.len(), MAX_CONSUMER_RESPONSE_BODY);
+        assert_eq!(out[0], 5);
+        assert!(out[1..MAX_CONSUMER_UNARY_BODY].iter().all(|&b| b == 6));
+        assert!(out[MAX_CONSUMER_UNARY_BODY..].iter().all(|&b| b == 7));
+    }
 }

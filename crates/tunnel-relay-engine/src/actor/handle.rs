@@ -1,4 +1,5 @@
 use super::*;
+use crate::consumer_framing::ConsumerRecord;
 
 /// A cloneable, bounded command handle used by HTTP and WebSocket tasks.
 #[derive(Clone)]
@@ -828,6 +829,15 @@ impl RelayHandle {
         self.queue(move || Command::InboundData { carrier, prepared })
     }
 
+    pub(crate) fn inbound_data_owned(
+        &self,
+        carrier: impl Into<Arc<CarrierKey>>,
+        bytes: bytes::Bytes,
+    ) -> impl Future<Output = Result<(), RelayError>> + Send + '_ {
+        let (carrier, prepared) = (carrier.into(), prepare_carrier_data_owned(bytes));
+        self.queue(move || Command::InboundData { carrier, prepared })
+    }
+
     /// Hand over what a carrier's socket had ready at once. The caller bounds
     /// it by [`InboundBatch`].
     pub(crate) fn inbound_frames(
@@ -937,20 +947,52 @@ impl RelayHandle {
         operation_id: String,
         body: Vec<u8>,
     ) -> Result<Vec<u8>, EchoOutcome> {
+        self.write_echo_stream_body(
+            StreamWriteTarget::Owned(key, stream_id, operation_id),
+            StreamWriteBody::Vector(body),
+        )
+        .await
+    }
+
+    pub(crate) async fn write_echo_record(
+        &self,
+        registration: &Arc<ConsumerStreamRegistration>,
+        record: ConsumerRecord,
+    ) -> Result<Vec<u8>, EchoOutcome> {
+        // Both the local and forwarded ingress poll this future together
+        // with stream closure and expiry. Dropping it releases the turn.
+        let window = registration
+            .echo_window
+            .as_ref()
+            .expect("echo registration");
+        let len = record.body().len();
+        let send = self.write_echo_stream_body(
+            StreamWriteTarget::Echo(Arc::clone(registration)),
+            StreamWriteBody::Echo(record),
+        );
+        // Pace a borrowed operation so the timeout and both send paths
+        // share one copy of the pending mailbox write.
+        window.pace(len, std::pin::pin!(send)).await
+    }
+
+    async fn write_echo_stream_body(
+        &self,
+        target: StreamWriteTarget,
+        body: StreamWriteBody,
+    ) -> Result<Vec<u8>, EchoOutcome> {
+        // A socket can remain parked here under pressure. Reserve first:
+        // its future need not store the entire command or a reply allocation
+        // while waiting for an actor mailbox slot.
+        let permit = self.tx.reserve().await.map_err(|_| EchoOutcome::Failure {
+            code: "REVERSE_CHANNEL_UNAVAILABLE",
+            execution: "not_dispatched",
+        })?;
         let (response, receiver) = oneshot::channel();
-        self.tx
-            .send(Command::WriteEchoStream {
-                key,
-                stream_id,
-                operation_id,
-                body,
-                response: response.into(),
-            })
-            .await
-            .map_err(|_| EchoOutcome::Failure {
-                code: "REVERSE_CHANNEL_UNAVAILABLE",
-                execution: "not_dispatched",
-            })?;
+        permit.send(Command::WriteEchoStream {
+            target,
+            body,
+            response: response.into(),
+        });
         self.reply(receiver).await.ok_or(EchoOutcome::Failure {
             code: "REVERSE_CHANNEL_INTERRUPTED",
             execution: "unknown",
@@ -1125,10 +1167,8 @@ impl RelayHandle {
             let (response, receiver) = oneshot::channel();
             self.tx
                 .send(Command::WriteEchoStream {
-                    key,
-                    stream_id,
-                    operation_id,
-                    body,
+                    target: StreamWriteTarget::Owned(key, stream_id, operation_id),
+                    body: StreamWriteBody::Vector(body),
                     response: if finish {
                         StreamWriteReply::HttpLast(response)
                     } else {
@@ -1308,22 +1348,18 @@ impl RelayHandle {
         cause: Option<StreamTerminalCause>,
         peer_admission: PeerAdmissionAtClose,
     ) -> bool {
-        let (response, receiver) = oneshot::channel();
-        if self
-            .tx
-            .send(Command::CloseEchoStream {
-                key,
-                stream_id,
-                operation_id,
-                cause,
-                peer_admission,
-                response,
-            })
-            .await
-            .is_err()
-        {
+        let Ok(permit) = self.tx.reserve().await else {
             return false;
-        }
+        };
+        let (response, receiver) = oneshot::channel();
+        permit.send(Command::CloseEchoStream {
+            key,
+            stream_id,
+            operation_id,
+            cause,
+            peer_admission,
+            response,
+        });
         self.reply(receiver).await.unwrap_or(false)
     }
 
@@ -1331,10 +1367,11 @@ impl RelayHandle {
     /// callsite.  This remains an actor command so the snapshot observes the
     /// event in the same order as the stream's cleanup command.
     pub(crate) async fn record_consumer_response_timeout(&self, scope: ConsumerWriteScope) -> bool {
-        self.tx
-            .send(Command::RecordConsumerResponseTimeout { scope })
-            .await
-            .is_ok()
+        let Ok(permit) = self.tx.reserve().await else {
+            return false;
+        };
+        permit.send(Command::RecordConsumerResponseTimeout { scope });
+        true
     }
 
     /// Record one authenticated owner-side `ConsumerChunk` synchronously.

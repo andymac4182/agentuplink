@@ -255,20 +255,31 @@ fn maximum_device_record_reassembles_across_transport_chunks() {
 
 #[test]
 fn consumer_unary_request_frames_and_splits_at_consumer_chunk_bound() {
-    let body = vec![0x5a; MAX_CONSUMER_UNARY_BODY];
-    let framed = frame_consumer_unary_body(&body).expect("maximum unary body");
-    assert_eq!(
-        &framed[..CONSUMER_RECORD_PREFIX_LEN],
-        &(MAX_CONSUMER_UNARY_BODY as u32).to_be_bytes()
-    );
-    assert_eq!(&framed[CONSUMER_RECORD_PREFIX_LEN..], body.as_slice());
-    let chunks: Vec<&[u8]> = framed.chunks(MAX_CONSUMER_CHUNK_BODY).collect();
-    assert_eq!(chunks.len(), 2);
-    assert_eq!(chunks[0].len(), MAX_CONSUMER_CHUNK_BODY);
-    assert_eq!(chunks[1].len(), CONSUMER_RECORD_PREFIX_LEN);
-
-    let empty = frame_consumer_unary_body(&[]).expect("empty unary body");
-    assert_eq!(empty, 0_u32.to_be_bytes().to_vec());
+    let first_limit = MAX_CONSUMER_CHUNK_BODY - CONSUMER_RECORD_PREFIX_LEN;
+    for size in [
+        0,
+        1,
+        first_limit - 1,
+        first_limit,
+        first_limit + 1,
+        MAX_CONSUMER_UNARY_BODY,
+    ] {
+        let body: Vec<_> = (0..size).map(|n| (n % 251) as u8).collect();
+        let framed = frame_consumer_unary_body(&body).expect("bounded request");
+        assert_eq!(framed.prefix, (size as u32).to_be_bytes());
+        assert_eq!(framed.first.as_ptr(), body.as_ptr());
+        assert_eq!(framed.first.len(), size.min(first_limit));
+        assert_eq!(framed.tail, &body[framed.first.len()..]);
+        assert_eq!(framed.tail.as_ptr(), body[framed.first.len()..].as_ptr());
+        let first = [framed.prefix.as_slice(), framed.first].concat();
+        let mut encoded = (size as u32).to_be_bytes().to_vec();
+        encoded.extend_from_slice(&body);
+        assert!(
+            std::iter::once(&first[..])
+                .chain(framed.tail.chunks(MAX_CONSUMER_CHUNK_BODY))
+                .eq(encoded.chunks(MAX_CONSUMER_CHUNK_BODY))
+        );
+    }
     assert!(matches!(
         frame_consumer_unary_body(&vec![0; MAX_CONSUMER_UNARY_BODY + 1]),
         Err(PeerRuntimeError::Frame(PeerFrameError::BodyTooLarge {
@@ -314,33 +325,59 @@ fn runtime_open_stage_conversion_is_total_and_round_trips() {
 }
 
 #[test]
+fn consumer_unary_response_handles_every_prefix_and_payload_split() {
+    for body in [b"".as_slice(), b"bounded"] {
+        let encoded = [&(body.len() as u32).to_be_bytes()[..], body].concat();
+        for first in 0..=encoded.len() {
+            for second in first..=encoded.len() {
+                let mut response = ConsumerUnaryResponse::default();
+                response.push(&encoded[..first]).unwrap();
+                if first < encoded.len() {
+                    response.push(&encoded[first..second]).unwrap();
+                }
+                if second < encoded.len() {
+                    response.push(&encoded[second..]).unwrap();
+                }
+                assert_eq!(response.finish().unwrap(), body);
+            }
+        }
+    }
+}
+
+#[test]
 fn consumer_unary_phase_transition_table() {
     use ConsumerUnaryPhase::{Complete, Empty, Partial, Prefix};
+    let advance = |phase: ConsumerUnaryPhase, bytes: &[u8]| {
+        phase.after_chunk(
+            &bytes[..bytes.len().min(CONSUMER_RECORD_PREFIX_LEN)],
+            bytes.len(),
+        )
+    };
     let record = [0, 0, 0, 2, 7, 8];
     // Empty and Prefix: stay short of the prefix, or read the length.
     for phase in [Empty, Prefix] {
-        assert_eq!(phase.after_chunk(&[]).expect("empty"), Empty);
-        assert_eq!(phase.after_chunk(&record[..3]).expect("prefix"), Prefix);
+        assert_eq!(advance(phase, &[]).expect("empty"), Empty);
+        assert_eq!(advance(phase, &record[..3]).expect("prefix"), Prefix);
         assert_eq!(
-            phase.after_chunk(&record[..4]).expect("length"),
+            advance(phase, &record[..4]).expect("length"),
             Partial { expected_total: 6 }
         );
         assert_eq!(
-            phase.after_chunk(&record).expect("whole"),
+            advance(phase, &record).expect("whole"),
             Complete { expected_total: 6 }
         );
         assert_eq!(
-            phase.after_chunk(&[0, 0, 0, 0]).expect("empty body"),
+            advance(phase, &[0, 0, 0, 0]).expect("empty body"),
             Complete { expected_total: 4 }
         );
         assert!(matches!(
-            phase.after_chunk(&[0, 0, 0, 1, 7, 8]),
+            advance(phase, &[0, 0, 0, 1, 7, 8]),
             Err(PeerRuntimeError::Frame(PeerFrameError::MultipleRecords {
                 count: 2
             }))
         ));
         assert!(matches!(
-            phase.after_chunk(&u32::MAX.to_be_bytes()),
+            advance(phase, &u32::MAX.to_be_bytes()),
             Err(PeerRuntimeError::Frame(PeerFrameError::BodyTooLarge { .. }))
         ));
         assert!(phase.accepts_chunk().is_ok());
@@ -348,13 +385,13 @@ fn consumer_unary_phase_transition_table() {
     // Partial: the declared length is not read again.
     let partial = Partial { expected_total: 6 };
     assert!(partial.accepts_chunk().is_ok());
-    assert_eq!(partial.after_chunk(&record[..5]).expect("short"), partial);
+    assert_eq!(advance(partial, &record[..5]).expect("short"), partial);
     assert_eq!(
-        partial.after_chunk(&record).expect("exact"),
+        advance(partial, &record).expect("exact"),
         Complete { expected_total: 6 }
     );
     assert!(matches!(
-        partial.after_chunk(&[0, 0, 0, 2, 7, 8, 9]),
+        advance(partial, &[0, 0, 0, 2, 7, 8, 9]),
         Err(PeerRuntimeError::Frame(PeerFrameError::MultipleRecords {
             count: 2
         }))
@@ -362,7 +399,7 @@ fn consumer_unary_phase_transition_table() {
     // Complete: nothing may follow, not even an empty chunk.
     let complete = Complete { expected_total: 6 };
     assert!(complete.accepts_chunk().is_err());
-    assert!(complete.after_chunk(&record).is_err());
+    assert!(advance(complete, &record).is_err());
     let mut response = ConsumerUnaryResponse::default();
     response.push(&record).expect("record");
     assert!(matches!(

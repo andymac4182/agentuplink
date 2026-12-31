@@ -30,6 +30,8 @@
 //! handover stages at all; it holds only its episode roster and its
 //! single-use candidate reservation.
 
+use std::sync::Arc;
+
 use crate::rotation::RotationSide;
 use crate::rotation_control::{DrainProof, DrainSet, FenceSnapshot, StreamRoster};
 use crate::sequence::Direction;
@@ -51,9 +53,9 @@ pub(crate) enum CandidateReadiness {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum SideFence {
     Open,
-    Frozen(FenceSnapshot),
+    Frozen(Arc<FenceSnapshot>),
     Drained {
-        fences: FenceSnapshot,
+        fences: Arc<FenceSnapshot>,
         proof: DrainProof,
     },
 }
@@ -73,10 +75,10 @@ impl SideFence {
         }
     }
 
-    fn freeze(&mut self, fences: FenceSnapshot) -> Result<(), IllegalTransition> {
+    fn freeze(&mut self, fences: impl Into<Arc<FenceSnapshot>>) -> Result<(), IllegalTransition> {
         match self {
             Self::Open => {
-                *self = Self::Frozen(fences);
+                *self = Self::Frozen(fences.into());
                 Ok(())
             }
             Self::Frozen(_) | Self::Drained { .. } => Err(IllegalTransition),
@@ -171,11 +173,17 @@ enum Handover {
     Preparing(CandidateReadiness),
     /// `Quiescing` (not every side frozen) and `Draining` (every side frozen).
     Fencing {
-        roster: StreamRoster,
-        sides: [SideFence; 2],
+        // A proposed DRAINED must leave the live state untouched on
+        // queue refusal. Only the proof changes in this staged copy.
+        roster: Arc<StreamRoster>,
+        // Only this phase needs the two large snapshots. Release their
+        // storage when the proofs move into the commit decision.
+        sides: Box<[SideFence; 2]>,
     },
     Committing {
-        proofs: DrainSet,
+        // A speculative COMMIT shares both immutable rosters with the
+        // machine that must survive a queue refusal.
+        proofs: Arc<DrainSet>,
         commit: CommitDecision,
     },
     /// The connector accepted the commit.
@@ -185,10 +193,10 @@ enum Handover {
 /// What kind of attempt this is.  A kind never changes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum AttemptKind {
-    Scheduled(Box<Handover>),
+    Scheduled(Handover),
     /// Allocated by a validated RECOVERY_BEGIN.
     Recovery {
-        roster: StreamRoster,
+        roster: Arc<StreamRoster>,
         socket: RecoverySocket,
     },
 }
@@ -212,9 +220,7 @@ impl AttemptProgress {
     /// A scheduled handover whose candidate is still dialing.
     pub(crate) fn scheduled() -> Self {
         Self {
-            kind: AttemptKind::Scheduled(Box::new(Handover::Preparing(
-                CandidateReadiness::Dialing,
-            ))),
+            kind: AttemptKind::Scheduled(Handover::Preparing(CandidateReadiness::Dialing)),
             candidate_socket: SocketClosure::Open,
         }
     }
@@ -223,7 +229,7 @@ impl AttemptProgress {
     pub(crate) fn recovery(roster: StreamRoster) -> Self {
         Self {
             kind: AttemptKind::Recovery {
-                roster,
+                roster: Arc::new(roster),
                 socket: RecoverySocket::NeverReserved,
             },
             candidate_socket: SocketClosure::Open,
@@ -232,14 +238,14 @@ impl AttemptProgress {
 
     fn handover(&self) -> Option<&Handover> {
         match &self.kind {
-            AttemptKind::Scheduled(handover) => Some(&**handover),
+            AttemptKind::Scheduled(handover) => Some(handover),
             AttemptKind::Recovery { .. } => None,
         }
     }
 
     fn handover_mut(&mut self) -> Result<&mut Handover, IllegalTransition> {
         match &mut self.kind {
-            AttemptKind::Scheduled(handover) => Ok(&mut **handover),
+            AttemptKind::Scheduled(handover) => Ok(handover),
             AttemptKind::Recovery { .. } => Err(IllegalTransition),
         }
     }
@@ -339,7 +345,7 @@ impl AttemptProgress {
     }
 
     /// The immutable episode roster of a recovery attempt.
-    pub(crate) fn recovery_roster(&self) -> Option<&StreamRoster> {
+    pub(crate) fn recovery_roster(&self) -> Option<&Arc<StreamRoster>> {
         match &self.kind {
             AttemptKind::Recovery { roster, .. } => Some(roster),
             AttemptKind::Scheduled(_) => None,
@@ -370,8 +376,8 @@ impl AttemptProgress {
         match handover {
             Handover::Preparing(CandidateReadiness::Ready) => {
                 *handover = Handover::Fencing {
-                    roster,
-                    sides: [SideFence::Open, SideFence::Open],
+                    roster: Arc::new(roster),
+                    sides: Box::new([SideFence::Open, SideFence::Open]),
                 };
                 Ok(())
             }
@@ -384,7 +390,7 @@ impl AttemptProgress {
     pub(crate) fn freeze(
         &mut self,
         direction: Direction,
-        fences: FenceSnapshot,
+        fences: impl Into<Arc<FenceSnapshot>>,
     ) -> Result<bool, IllegalTransition> {
         let Handover::Fencing { sides, .. } = self.handover_mut()? else {
             return Err(IllegalTransition);
@@ -409,16 +415,29 @@ impl AttemptProgress {
             return Err(IllegalTransition);
         }
         sides[index].drain(proof)?;
-        let (Some(relay_to_connector), Some(connector_to_relay)) =
-            (sides[0].proof().cloned(), sides[1].proof().cloned())
-        else {
+        if sides[1 - index].proof().is_none() {
             return Ok(false);
+        }
+        // Both proofs now belong to the commit. Move their ACK rosters out
+        // of the old phase instead of copying them just before it is dropped.
+        let [
+            SideFence::Drained {
+                proof: relay_to_connector,
+                ..
+            },
+            SideFence::Drained {
+                proof: connector_to_relay,
+                ..
+            },
+        ] = core::mem::replace(&mut **sides, [SideFence::Open, SideFence::Open])
+        else {
+            unreachable!("both directions have drained")
         };
         *handover = Handover::Committing {
-            proofs: DrainSet {
+            proofs: Arc::new(DrainSet {
                 relay_to_connector,
                 connector_to_relay,
-            },
+            }),
             commit: CommitDecision::NotSent,
         };
         Ok(true)
@@ -702,6 +721,53 @@ mod tests {
     }
 
     #[test]
+    fn speculative_drain_shares_immutable_rosters_but_does_not_publish_a_proof() {
+        let live = draining();
+        let mut staged = live.clone();
+        assert!(std::ptr::eq(
+            live.fencing_roster().unwrap(),
+            staged.fencing_roster().unwrap()
+        ));
+        for dir in [RELAY, CONNECTOR] {
+            assert!(std::ptr::eq(
+                live.frozen_fence(dir).unwrap(),
+                staged.frozen_fence(dir).unwrap()
+            ));
+        }
+        staged.drain(proof(RELAY)).unwrap();
+        assert_eq!(live.drain_proofs(), [false, false]);
+        assert_eq!(staged.drain_proofs(), [true, false]);
+    }
+
+    #[test]
+    fn drain_in_either_order_moves_both_ack_rosters_into_commit() {
+        use crate::rotation_control::StreamAck;
+        for first in [RELAY, CONNECTOR] {
+            let second = first.opposite();
+            let mut progress = draining();
+            let make = |direction| {
+                DrainProof::new("snap", "digest", direction, vec![StreamAck::new(11, 4)])
+            };
+            let a = make(first);
+            let b = make(second);
+            let addresses = [a.ack_cursors.as_ptr(), b.ack_cursors.as_ptr()];
+            assert_eq!(progress.drain(a), Ok(false));
+            assert_eq!(progress.drain(b), Ok(true));
+            let proofs = progress.drain_set().unwrap();
+            let mut staged = progress.clone();
+            staged.send_commit().unwrap();
+            assert!(core::ptr::eq(proofs, staged.drain_set().unwrap()));
+            assert!(!progress.commit_sent());
+            let actual = [&proofs.relay_to_connector, &proofs.connector_to_relay];
+            for (direction, address) in [first, second].into_iter().zip(addresses) {
+                let proof = actual[direction_index(direction)];
+                assert_eq!(proof.direction, direction);
+                assert_eq!(proof.ack_cursors.as_ptr(), address);
+            }
+        }
+    }
+
+    #[test]
     fn both_drain_proofs_enter_committing_with_the_paired_set() {
         let progress = committing();
         assert_eq!(
@@ -789,7 +855,7 @@ mod tests {
     fn a_recovery_attempt_has_no_handover_progress() {
         let progress = recovery_reserved();
         assert!(progress.is_recovery());
-        assert_eq!(progress.recovery_roster(), Some(&roster()));
+        assert_eq!(progress.recovery_roster().map(Arc::as_ref), Some(&roster()));
         assert!(!progress.candidate_ready());
         assert_eq!(progress.writers_frozen(), [false, false]);
         assert_eq!(progress.drain_proofs(), [false, false]);
@@ -853,14 +919,14 @@ mod tests {
         assert_eq!(side, SideFence::Open);
         assert_eq!(side.freeze(fences(RELAY)), Ok(()));
         assert_eq!(side.freeze(fences(RELAY)), Err(IllegalTransition));
-        assert_eq!(side, SideFence::Frozen(fences(RELAY)));
+        assert_eq!(side, SideFence::Frozen(fences(RELAY).into()));
         assert_eq!(side.drain(proof(RELAY)), Ok(()));
         assert_eq!(side.drain(proof(RELAY)), Err(IllegalTransition));
         assert_eq!(side.freeze(fences(RELAY)), Err(IllegalTransition));
         assert_eq!(
             side,
             SideFence::Drained {
-                fences: fences(RELAY),
+                fences: fences(RELAY).into(),
                 proof: proof(RELAY),
             }
         );

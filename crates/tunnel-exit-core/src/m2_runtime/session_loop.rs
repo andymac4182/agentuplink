@@ -237,7 +237,6 @@ pub(super) async fn run_m2_session(
         rotation_journal_deadline_ms: None,
         rotation_prepare_message_id: None,
         phase_ids: RotationPhaseMessageIds::default(),
-        rotation_reply_cache: BTreeMap::new(),
         completed_rotation: None,
         recovery_requested: false,
         first_recovery_trigger: None,
@@ -686,7 +685,7 @@ async fn carrier_reader_loop(
                     &events,
                     ActorEvent::Data(CarrierEvent::Message {
                         key: key.clone(),
-                        message: Box::new(message.into()),
+                        message: message.into(),
                     }),
                     &cancellation,
                 )
@@ -719,18 +718,17 @@ pub(super) async fn send_queued<S: futures_util::Sink<Message> + Unpin>(
     mut first: QueuedCarrierFrame,
     queue: &mut mpsc::Receiver<CarrierCommand>,
 ) -> Result<Option<CarrierCommand>, S::Error> {
-    let mut size = first.bytes_len;
-    // Each frame counts as queued until all of them are written.
-    let mut fed = Vec::new();
+    // The first frame owns the whole batch's reservation until flush or
+    // cancellation. All bytes were already charged against the same limit.
     let mut after = None;
     sink.feed(Message::Binary(std::mem::take(&mut first.bytes).into()))
         .await?;
-    while size < WRITE_BATCH_BYTES {
+    while first.bytes_len < WRITE_BATCH_BYTES {
         match queue.try_recv() {
-            Ok(CarrierCommand::Frame(mut frame)) => {
-                size += frame.bytes_len;
+            Ok(CarrierCommand::Frame(mut frame)) if Arc::ptr_eq(&first.budget, &frame.budget) => {
+                first.bytes_len += std::mem::take(&mut frame.bytes_len);
                 let bytes = std::mem::take(&mut frame.bytes);
-                fed.push(frame);
+                drop(frame);
                 sink.feed(Message::Binary(bytes.into())).await?;
             }
             Ok(command) => {
@@ -808,9 +806,9 @@ async fn carrier_writer_loop(
                     &events,
                     ActorEvent::Data(CarrierEvent::Message {
                         key: key.clone(),
-                        message: Box::new(CarrierMessage::Binary(Err(FrameError::InvalidMagic(
+                        message: CarrierMessage::Binary(Err(FrameError::InvalidMagic(
                             tunnel_protocol::warm::WARM_MAGIC,
-                        )))),
+                        ))),
                     }),
                     &closing,
                 )
@@ -1110,7 +1108,16 @@ impl M2Actor {
     }
 
     pub(super) fn connection_status(&self) -> ConnectionStatus {
-        let rotation_status = self.rotation.status();
+        let mut status = ConnectionStatus::default();
+        self.status_update()(&mut status);
+        status
+    }
+
+    /// Compute the projection before entering the watch writer. Only the
+    /// short, bounded fields that can reuse the last snapshot's storage
+    /// need to be filled during publication.
+    fn status_update(&self) -> impl FnOnce(&mut ConnectionStatus) + '_ {
+        let attempt = self.rotation.attempt_status();
         let StreamTotals {
             emitted,
             received,
@@ -1124,11 +1131,11 @@ impl M2Actor {
         let candidate = self
             .candidate
             .as_ref()
-            .map(|carrier| (carrier.key.generation, carrier.key.connection_id.clone()));
+            .map(|carrier| (carrier.key.generation, carrier.key.connection_id.as_str()));
         let pending_candidate = self.pending_candidate.as_ref().map(|pending| {
             (
                 pending.attempt.new_generation,
-                pending.attempt.new_connection_id.clone(),
+                pending.attempt.new_connection_id.as_str(),
             )
         });
         let candidate = candidate.or(pending_candidate);
@@ -1146,19 +1153,19 @@ impl M2Actor {
             .as_ref()
             .map(|recovery| recovery.begin.attempt_no)
             .or(self.last_recovery_attempt);
-        // These timestamps come directly from RotationState::status().  The
+        // These timestamps come directly from RotationState::attempt_status().  The
         // state machine caps every recovery attempt with the immutable
         // episode deadline, so diagnostics can measure observed spacing
         // without mirroring a documented delay constant.
         let recovery_attempt_started_at_ms = self
             .recovery
             .as_ref()
-            .and(rotation_status.started_at_ms)
+            .and(attempt.map(|a| a.started_at_ms))
             .or(self.last_recovery_attempt_started_at_ms);
         let recovery_attempt_deadline_ms = self
             .recovery
             .as_ref()
-            .and(rotation_status.deadline_ms)
+            .and(attempt.map(|a| a.deadline_ms))
             .or(self.last_recovery_attempt_deadline_ms);
         // A completed episode is reported only once its verified reset
         // marker is recorded (M7-C123).  Activation moves the attempt into
@@ -1180,18 +1187,18 @@ impl M2Actor {
         let recovery_closed_connection_ids = self
             .recovery
             .as_ref()
-            .map(|recovery| recovery.local_closed.closed_connection_ids.clone())
+            .map(|recovery| recovery.local_closed.closed_connection_ids.as_slice())
             .or_else(|| {
                 completed_recovery
-                    .map(|recovery| recovery.local_closed.closed_connection_ids.clone())
+                    .map(|recovery| recovery.local_closed.closed_connection_ids.as_slice())
             })
             .unwrap_or_default();
         let recovery_identity = self
             .recovery
             .as_ref()
-            .map(|recovery| recovery.begin.attempt.clone())
-            .or_else(|| self.last_recovery_successor.clone());
-        let phase = match rotation_status.phase {
+            .map(|recovery| &recovery.begin.attempt)
+            .or(self.last_recovery_successor.as_ref());
+        let phase = match self.rotation.phase() {
             RotationPhase::Active => "active",
             RotationPhase::Preparing => "preparing",
             RotationPhase::Quiescing => "quiescing",
@@ -1209,7 +1216,7 @@ impl M2Actor {
         let mut drain_wait_unknown_streams = 0_usize;
         let mut drain_wait_unknown_nonzero_streams = 0_usize;
         let mut drain_wait_below_fence_streams = 0_usize;
-        if rotation_status.phase == RotationPhase::Draining
+        if self.rotation.phase() == RotationPhase::Draining
             && !self.sent_drain_proof
             && let Some(fence) = self.peer_fence.as_ref()
         {
@@ -1234,24 +1241,19 @@ impl M2Actor {
                 }
             }
         }
-        ConnectionStatus {
-            phase: phase.to_owned(),
-            session_id: Some(self.session.session_id.clone()),
+        let mut next = ConnectionStatus {
+            phase: String::new(),
+            session_id: None,
             owner_id: Some(Arc::clone(&self.owner_id)),
             epoch: Some(self.session.epoch),
-            active_generation: Some(rotation_status.active_generation),
-            active_connection_id: Some(rotation_status.active_connection_id.clone()),
+            active_generation: Some(self.rotation.active_generation()),
+            active_connection_id: None,
             candidate_generation: candidate.as_ref().map(|(generation, _)| *generation),
-            candidate_connection_id: candidate.map(|(_, connection_id)| connection_id),
-            rotation_id: rotation_status
-                .attempt
-                .as_ref()
-                .map(|attempt| attempt.rotation_id.clone()),
+            candidate_connection_id: None,
+            rotation_id: None,
             streams: self.streams.len(),
             open_journal_entries: self.open_journal.entry_count(),
-            open_journal_stream_ids: self
-                .open_journal
-                .stream_ids(crate::OPEN_JOURNAL_STREAM_IDS_REPORTED),
+            open_journal_stream_ids: Vec::new(),
             open_streams_retired: self.retired_streams.retired_count(),
             open_retired_ranges_coalesced: self.retired_streams.coalesced_gaps,
             emitted_sequences: emitted,
@@ -1262,21 +1264,16 @@ impl M2Actor {
                 buffered_inputs,
                 expired_streams: self.auth_expired_streams,
             },
-            drain_fences: rotation_status
-                .writers_frozen
-                .iter()
-                .filter(|frozen| **frozen)
-                .count(),
-            drain_acks: rotation_status
-                .drain_proofs
-                .iter()
-                .filter(|drained| **drained)
-                .count(),
+            drain_fences: attempt
+                .map_or(0, |a| a.writers_frozen.into_iter().filter(|b| *b).count()),
+            drain_acks: attempt.map_or(0, |a| a.drain_proofs.into_iter().filter(|b| *b).count()),
             drain_wait_unknown_streams,
             drain_wait_unknown_nonzero_streams,
             drain_wait_below_fence_streams,
-            stream_cursors: self
-                .stream_cursor_report(rotation_status.writers_frozen, rotation_status.drain_proofs),
+            stream_cursors: self.stream_cursor_report(
+                attempt.map_or([false; 2], |a| a.writers_frozen),
+                attempt.map_or([false; 2], |a| a.drain_proofs),
+            ),
             replay_frames,
             replay_bytes,
             queue_frames: self.pending_outputs.len(),
@@ -1296,31 +1293,68 @@ impl M2Actor {
             recovery_attempt_started_at_ms,
             recovery_attempt_deadline_ms,
             recovery_episode_deadline_ms,
-            recovery_closed_connection_ids,
+            recovery_closed_connection_ids: Vec::new(),
             recovery_reset_reason: self.last_recovery_reset_reason,
-            recovery_old_generation: recovery_identity
-                .as_ref()
-                .map(|attempt| attempt.old_generation),
-            recovery_old_connection_id: recovery_identity
-                .as_ref()
-                .map(|attempt| attempt.old_connection_id.clone()),
-            recovery_successor_generation: recovery_identity
-                .as_ref()
-                .map(|attempt| attempt.new_generation),
-            recovery_successor_connection_id: recovery_identity
-                .as_ref()
-                .map(|attempt| attempt.new_connection_id.clone()),
+            recovery_old_generation: recovery_identity.map(|a| a.old_generation),
+            recovery_old_connection_id: None,
+            recovery_successor_generation: recovery_identity.map(|a| a.new_generation),
+            recovery_successor_connection_id: None,
             control_local_addr: self.control_local_addr,
             active_local_addr: self.active.local_addr,
             candidate_local_addr,
+        };
+        let session_id = self.session.session_id.as_str();
+        let active_id = self.rotation.active_connection_id();
+        fn refresh_string(previous: &mut Option<String>, value: Option<&str>) -> Option<String> {
+            value.map(|current| {
+                let mut buffer = previous.take().unwrap_or_default();
+                current.clone_into(&mut buffer);
+                buffer
+            })
+        }
+        let stream_ids = self
+            .open_journal
+            .stream_ids(crate::OPEN_JOURNAL_STREAM_IDS_REPORTED);
+        move |previous| {
+            next.phase = std::mem::take(&mut previous.phase);
+            phase.clone_into(&mut next.phase);
+            next.session_id = refresh_string(&mut previous.session_id, Some(session_id));
+            next.active_connection_id =
+                refresh_string(&mut previous.active_connection_id, Some(active_id));
+            next.candidate_connection_id = refresh_string(
+                &mut previous.candidate_connection_id,
+                candidate.map(|(_, id)| id),
+            );
+            next.rotation_id = refresh_string(
+                &mut previous.rotation_id,
+                attempt.map(|a| a.identity.rotation_id.as_str()),
+            );
+            next.recovery_old_connection_id = refresh_string(
+                &mut previous.recovery_old_connection_id,
+                recovery_identity.map(|a| a.old_connection_id.as_str()),
+            );
+            next.recovery_successor_connection_id = refresh_string(
+                &mut previous.recovery_successor_connection_id,
+                recovery_identity.map(|a| a.new_connection_id.as_str()),
+            );
+            // The closure roster has at most two entries.
+            next.recovery_closed_connection_ids =
+                std::mem::take(&mut previous.recovery_closed_connection_ids);
+            recovery_closed_connection_ids.clone_into(&mut next.recovery_closed_connection_ids);
+            next.open_journal_stream_ids = std::mem::take(&mut previous.open_journal_stream_ids);
+            next.open_journal_stream_ids.clear();
+            next.open_journal_stream_ids.extend(stream_ids);
+            *previous = next;
         }
     }
 
     pub(super) fn publish_status(&self) {
-        let status = self.connection_status();
-        #[cfg(test)]
-        let _ = self.published_statuses.0.send(status.clone());
-        let _ = self.status.send(status);
+        let update = self.status_update();
+        self.status.send_modify(|status| {
+            update(status);
+            #[cfg(test)]
+            let _ = self.published_statuses.0.send(status.clone());
+        });
     }
 
     pub(super) fn publish_closed(&self, mut status: ConnectionStatus, reason: &str) {

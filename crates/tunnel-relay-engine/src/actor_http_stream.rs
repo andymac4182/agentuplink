@@ -137,7 +137,7 @@ pub(crate) struct HttpStreamState {
     pub(super) reserved_open: Option<tunnel_protocol::http_open::InitialRequest>,
     /// Such a stream's OPENED has yet to come.
     pub(super) undecided: Option<super::UndecidedOpen>,
-    chunks: VecDeque<Vec<u8>>,
+    chunks: tunnel_protocol::StreamQueue<Vec<u8>>,
     /// Fixed by OPEN. Credit advances by the bytes the reader consumes.
     receive_window: usize,
     /// Only for a WebSocket: whether it needs more than its first window.
@@ -1022,17 +1022,17 @@ impl HttpStreamState {
         frozen: bool,
         receive_window: usize,
         operation: &str,
-    ) -> (Self, HttpStreamWatchers) {
+    ) -> (Box<Self>, HttpStreamWatchers) {
         let (reset_tx, reset_rx) = watch::channel(None);
         let (terminal_tx, terminal_rx) = watch::channel(None);
         let (status_tx, status_rx) = watch::channel(None);
         let freeze_tx = PauseController::new(frozen);
         let freeze_rx = freeze_tx.signal();
         (
-            Self {
+            Box::new(Self {
                 reserved_open: None,
                 undecided: None,
-                chunks: VecDeque::new(),
+                chunks: Default::default(),
                 receive_window,
                 bulk: None,
                 wide_credit: None,
@@ -1061,7 +1061,7 @@ impl HttpStreamState {
                 freeze_capture: None,
                 recent_observations: VecDeque::new(),
                 trace: HttpStreamTrace::new(),
-            },
+            }),
             HttpStreamWatchers {
                 peer_reset: reset_rx,
                 terminal: terminal_rx,
@@ -1447,8 +1447,8 @@ fn record_observation(
     observation: HttpRotationObservation,
     diagnostics: &HttpForwardDiagnostics,
 ) {
-    http.remember_observation(observation.clone());
-    diagnostics.record_rotation(observation);
+    diagnostics.record_rotation_ref(&observation);
+    http.remember_observation(observation);
 }
 
 const fn terminal_label(terminal: Option<Terminal>) -> Option<&'static str> {
@@ -1660,7 +1660,10 @@ impl RelayActor {
         epoch: u64,
         generation: u64,
     ) -> Option<u64> {
-        let owed = stream.http.as_ref().map_or(0, HttpStreamState::credit_owed);
+        let owed = stream
+            .http
+            .as_deref()
+            .map_or(0, HttpStreamState::credit_owed);
         if owed == 0 && !stream.credit_reissue_pending {
             return Some(0);
         }
@@ -1813,7 +1816,10 @@ impl RelayActor {
                 stream.credit_reissue_pending = false;
                 continue;
             }
-            let owed = stream.http.as_ref().map_or(0, HttpStreamState::credit_owed);
+            let owed = stream
+                .http
+                .as_deref()
+                .map_or(0, HttpStreamState::credit_owed);
             if owed == 0 && !stream.credit_reissue_pending {
                 continue;
             }
@@ -1971,7 +1977,7 @@ impl RelayActor {
             && session
                 .streams
                 .get(&stream_id)
-                .and_then(|stream| stream.http.as_ref())
+                .and_then(|stream| stream.http.as_deref())
                 .is_some_and(HttpStreamState::cancel_needed)
             && let Err(cause) = Self::send_http_cancel(session, stream_id)
         {
@@ -2032,7 +2038,7 @@ impl RelayActor {
             release_m2_bytes(&queue_budget, stream, discarded);
             let parked = stream.pending_record_bytes;
             stream.pending_record_bytes = 0;
-            for (_, waiter) in stream.pending_records.drain(..) {
+            for (_, waiter) in stream.pending_records.drain() {
                 let _ = waiter.send(Err(EchoOutcome::Failure {
                     code: "STREAM_RESET",
                     execution: "unknown",
@@ -2309,7 +2315,7 @@ impl RelayActor {
         for (stream_id, stream) in &mut session.streams {
             let Some(capture) = stream
                 .http
-                .as_mut()
+                .as_deref_mut()
                 .and_then(HttpStreamState::take_freeze_capture)
             else {
                 continue;
@@ -2499,7 +2505,7 @@ mod tests {
 
     const WINDOW: usize = 131_072;
 
-    fn state() -> (HttpStreamState, HttpStreamWatchers) {
+    fn state() -> (Box<HttpStreamState>, HttpStreamWatchers) {
         HttpStreamState::new(false, WINDOW, HTTP_FORWARD_STREAM_OPERATION)
     }
 
@@ -2952,7 +2958,7 @@ mod tests {
     fn a_rotation_over_many_streams_cannot_lose_a_live_streams_observation() {
         let diagnostics = HttpForwardDiagnostics::default();
         let streams = crate::http_forward_diagnostics::MAX_HTTP_FORWARD_RECORDS + 6;
-        let mut states: Vec<HttpStreamState> = (0..streams).map(|_| state().0).collect();
+        let mut states: Vec<_> = (0..streams).map(|_| state().0).collect();
         for (index, http) in states.iter_mut().enumerate() {
             record_observation(
                 http,

@@ -360,6 +360,29 @@ impl Frame {
     }
 
     pub(crate) fn format_into_buf(mut self, buf: &mut Vec<u8>) -> Result<()> {
+        // Large unshared messages can become the write buffer. Leave smaller
+        // frames on the append path: growing an exact-sized small allocation
+        // to make room for the header can cost more than copying it.
+        if buf.capacity() == 0 && self.payload.len() >= 16 * 1024 && self.payload.is_unique() {
+            let size = self.payload.len();
+            let prefix = self.header.len(size as u64);
+            let mut data = Vec::from(self.payload);
+            if data.capacity() > 2 * size {
+                // A sliced Bytes could otherwise retain a large parent while
+                // the writer waits on a blocked socket.
+                data.shrink_to(size + prefix);
+            }
+            data.reserve_exact(prefix);
+            data.resize(size + prefix, 0);
+            data.copy_within(..size, prefix);
+            self.header.format(size as u64, &mut &mut data[..prefix])?;
+            if let Some(mask) = self.header.mask.take() {
+                apply_mask(&mut data[prefix..], mask);
+            }
+            *buf = data;
+            return Ok(());
+        }
+        buf.reserve(self.len());
         self.header.format(self.payload.len() as u64, buf)?;
 
         let len = buf.len();
@@ -461,6 +484,42 @@ mod tests {
 
     use super::super::coding::{Data, OpCode};
     use std::io::Cursor;
+
+    #[test]
+    fn a_large_owned_write_reuses_storage_and_keeps_the_wire_format() {
+        for size in [16384, 65535, 65536, 65540] {
+            for mask in [None, Some([1, 3, 5, 7])] {
+                let mut bytes = Vec::with_capacity(size + FrameHeader::MAX_SIZE);
+                bytes.extend((0..size).map(|i| i as u8));
+                let ptr = bytes.as_ptr();
+                let mut frame = Frame::message(bytes, OpCode::Data(Data::Binary), true);
+                frame.header_mut().mask = mask;
+                let mut expected = Vec::new();
+                frame.clone().format(&mut expected).unwrap();
+
+                let mut output = Vec::new();
+                frame.format_into_buf(&mut output).unwrap();
+                assert_eq!(ptr, output.as_ptr());
+                assert_eq!(output, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn large_shared_and_batched_writes_preserve_payload_and_prefix() {
+        let bytes = Bytes::from(vec![0x5a; 65540]);
+        let mut frame = Frame::message(bytes.clone(), OpCode::Data(Data::Binary), true);
+        frame.header_mut().mask = Some([1, 2, 3, 4]);
+        let mut expected = Vec::new();
+        frame.clone().format(&mut expected).unwrap();
+        let mut output = Vec::new();
+        frame.clone().format_into_buf(&mut output).unwrap();
+        assert_eq!(output, expected);
+        assert!(bytes.iter().all(|&byte| byte == 0x5a));
+        drop(bytes);
+        frame.format_into_buf(&mut output).unwrap();
+        assert_eq!(output, expected.repeat(2));
+    }
 
     #[test]
     fn parse() {

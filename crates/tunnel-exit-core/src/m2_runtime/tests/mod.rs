@@ -1,4 +1,5 @@
 use super::*;
+use crate::LocalServiceDescriptor;
 use crate::http_forward::ServiceHandlers;
 mod bulk_queue;
 pub(super) mod c240_actor_loop;
@@ -251,7 +252,6 @@ fn test_actor_with_control_bounds(
         rotation_journal_deadline_ms: None,
         rotation_prepare_message_id: None,
         phase_ids: RotationPhaseMessageIds::default(),
-        rotation_reply_cache: BTreeMap::new(),
         completed_rotation: None,
         recovery_requested: false,
         first_recovery_trigger: None,
@@ -388,7 +388,7 @@ fn test_stream() -> M2Stream {
     let deadline = DualDeadline::new(started, SystemTime::now(), Duration::from_secs(1))
         .expect("test deadline");
     M2Stream {
-        export: LocalServiceDescriptor::default(),
+        device_canary: None,
         operation_id: "operation".to_owned(),
         service_id: "echo".to_owned(),
         operation: "echo_stream".to_owned(),
@@ -402,8 +402,7 @@ fn test_stream() -> M2Stream {
             state: crate::AuthLifecycle::unconfirmed(),
         },
         sequence: StreamState::new(1, 1024).expect("test sequence"),
-        buffered_sequences: Vec::new(),
-        pending: VecDeque::new(),
+        pending: Default::default(),
         pending_bytes: 0,
         record_buffer: Vec::new(),
         record_expected: None,

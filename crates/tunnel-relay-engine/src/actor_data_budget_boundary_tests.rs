@@ -28,8 +28,8 @@ use uuid::Uuid;
 use super::stream_identity_tests::admitted_control_actor;
 use super::{
     CarrierKey, ControlOutbound, DataCarrier, DataOutbound, HttpRead, HttpStreamRegistration,
-    RelayActor, RuntimeProfile, SessionKey, StreamAdmissionReply, runtime::StreamTerminalCause,
-    wire,
+    RelayActor, RuntimeProfile, SessionIdentity, SessionKey, StreamAdmissionReply,
+    runtime::StreamTerminalCause, wire,
 };
 
 #[path = "actor_http_open_tests.rs"]
@@ -72,12 +72,12 @@ impl HttpFixture {
         let credential_id = Uuid::from_u128(0x4_4705);
         let session_id = format!("m4-47-http-{stream_count}");
         let spki = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id,
             device_id,
             session_id: session_id.clone(),
             epoch: EPOCH,
-        };
+        });
         let catalog = MemoryCatalog::new();
         catalog
             .seed_fixture(&CatalogFixture {
@@ -1147,13 +1147,12 @@ async fn legacy_http_window_wait_cannot_cross_sessions_or_outlive_shutdown() {
                 Err(super::RelayError::Shutdown)
             ));
         } else {
-            fixture
+            let session = fixture
                 .actor
                 .sessions
                 .get_mut(&fixture.key.scope())
-                .unwrap()
-                .key
-                .epoch += 1;
+                .unwrap();
+            std::sync::Arc::make_mut(&mut session.key).epoch += 1;
             fixture.registrations[0].base.closed.cancel();
             let command = tokio::time::timeout(StdDuration::from_secs(1), fixture.actor.rx.recv())
                 .await

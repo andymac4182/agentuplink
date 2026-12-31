@@ -97,7 +97,8 @@ impl DeviceSocket {
     /// Send a queued frame, and with it what is queued behind it, up to about
     /// one TLS record: many small frames then cost one write instead of one
     /// each. It takes only what is there already, so a lone frame never
-    /// waits. The item that ended the batch, a barrier or the close, comes
+    /// waits. The item that ended the batch (a barrier, a close, or a
+    /// frame with a separate reservation) comes
     /// back for the caller to handle, because it must follow the write.
     ///
     /// MASQUE keeps one frame for each flush, as [`duplex`] needs it.
@@ -144,7 +145,7 @@ async fn handoff_local_data(
     carrier: &Arc<crate::actor::CarrierKey>,
     bytes: bytes::Bytes,
 ) {
-    let _ = handle.inbound_data(Arc::clone(carrier), bytes).await;
+    let _ = handle.inbound_data_owned(Arc::clone(carrier), bytes).await;
 }
 
 /// See [`DeviceSocket::send_queued`].
@@ -155,12 +156,8 @@ async fn write_batch<S: Sink<Message> + Unpin>(
     ended: &CancellationToken,
 ) -> Result<Option<DataOutbound>, TaskClosureCause> {
     let failed = |_| TaskClosureCause::WriteFailed;
-    let (bytes, _charge) = first.into_parts();
+    let (bytes, mut batch) = first.into_parts();
     let mut size = bytes.len();
-    // Each frame counts as queued through the flush. DATA followed by
-    // FIN needs just one more charge, so allocate only for longer batches.
-    let mut further_charges = Vec::new();
-    let mut second_charge = None;
     let mut after = None;
     socket
         .feed(Message::Binary(bytes.into()))
@@ -169,13 +166,14 @@ async fn write_batch<S: Sink<Message> + Unpin>(
     while size < WRITE_BATCH_BYTES && !ended.is_cancelled() {
         match queue.try_recv() {
             Ok(DataOutbound::Binary(next)) => {
-                let (bytes, charge) = next.into_parts();
+                let bytes = match batch.take_for_batch(next) {
+                    Ok(bytes) => bytes,
+                    Err(next) => {
+                        after = Some(DataOutbound::Binary(next));
+                        break;
+                    }
+                };
                 size += bytes.len();
-                if second_charge.is_none() {
-                    second_charge = Some(charge);
-                } else {
-                    further_charges.push(charge);
-                }
                 socket
                     .feed(Message::Binary(bytes.into()))
                     .await

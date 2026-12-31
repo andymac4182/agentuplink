@@ -1,5 +1,90 @@
 use super::*;
 
+impl EchoPairBytes {
+    fn measured(opened: &Utf8Bytes, challenge: &Message) -> Option<Self> {
+        Some(Self {
+            opened: opened.len().try_into().ok()?,
+            challenge: crate::message_size(challenge).try_into().ok()?,
+        })
+    }
+
+    fn still_blocked(self, queue: &OutboundQueue) -> bool {
+        let required = usize::from(self.opened) + usize::from(self.challenge);
+        // Let the actual send classify a closed writer. A snapshot can
+        // only defer a retry. It never grants room or reserves any bytes.
+        !queue.sender.is_closed()
+            && (queue.sender.capacity() < 2
+                || required > queue.budget.maximum.saturating_sub(queue.budget.current()))
+    }
+}
+
+impl PendingAuthorization {
+    /// The wire types own their fields. Lend them the validated OPEN and
+    /// grant strings for the synchronous encode, then return every field
+    /// before propagating an error, parking, or preparing an exporter.
+    fn encode_opened(
+        &mut self,
+        actor: &M2Actor,
+        open: &mut Open,
+        http_open_generation: Option<u64>,
+    ) -> Result<Utf8Bytes, ClientError> {
+        use std::mem::take;
+        let mut reply = Opened::new(
+            take(&mut self.opened_message_id),
+            take(&mut open.message_id),
+            take(&mut open.session_id),
+            open.epoch,
+            open.stream_id,
+            take(&mut open.operation_id),
+            open.initial_receive_window,
+            open.initial_send_window,
+        );
+        reply.http_open_generation = http_open_generation;
+        let message = ControlMessage::Opened(reply);
+        let result = actor.encode_open_response(&message);
+        let ControlMessage::Opened(reply) = message else {
+            unreachable!("constructed an OPENED")
+        };
+        self.opened_message_id = reply.message_id;
+        open.message_id = reply.reply_to;
+        open.session_id = reply.session_id;
+        open.operation_id = reply.operation_id;
+        result
+    }
+
+    fn encode_challenge(
+        &mut self,
+        actor: &M2Actor,
+        open: &mut Open,
+    ) -> Result<Option<Message>, ClientError> {
+        use std::mem::take;
+        let Some(id) = self.challenge_message_id else {
+            return Ok(None);
+        };
+        let message = ControlMessage::AuthorizationChallenge(AuthorizationChallenge::new(
+            id.to_string(),
+            take(&mut open.session_id),
+            open.epoch,
+            open.stream_id,
+            take(&mut self.challenge_id),
+            take(&mut self.nonce),
+            take(&mut open.service_id),
+            take(&mut self.permission_digest),
+            self.grant_revision,
+        ));
+        let result = actor.encode_control_message_for_session(&message);
+        let ControlMessage::AuthorizationChallenge(challenge) = message else {
+            unreachable!("constructed an authorization challenge")
+        };
+        open.session_id = challenge.session_id;
+        open.service_id = challenge.service_id;
+        self.challenge_id = challenge.challenge_id;
+        self.nonce = challenge.nonce;
+        self.permission_digest = challenge.permission_digest;
+        result.map(Some)
+    }
+}
+
 impl M2Actor {
     pub(super) fn validate_open_context(&self, open: &Open) -> Result<(), ClientError> {
         if open.session_id != self.session.session_id || open.epoch != self.session.epoch {
@@ -79,35 +164,11 @@ impl M2Actor {
             refusal.code(),
             refusal.reason(),
         ));
-        let response = self.encode_control_message_for_session(&response)?;
-        let response_bytes = match Self::open_response_bytes(std::slice::from_ref(&response)) {
-            Ok(response_bytes) => response_bytes,
-            Err(ClientError::QueueLimit) => {
-                return Err(self.open_retention_failure(&open.message_id));
-            }
-            Err(error) => return Err(error),
-        };
-        match self
-            .open_journal
-            .ensure_response_capacity(&open.message_id, response_bytes)
-        {
-            Ok(()) => {}
-            Err(OpenJournalError::Capacity | OpenJournalError::TombstoneCapacity) => {
-                return Err(self.open_retention_failure(&open.message_id));
-            }
-            Err(
-                OpenJournalError::ConflictingMessage
-                | OpenJournalError::MissingMessage
-                | OpenJournalError::ConflictingResponse,
-            ) => {
-                return Err(ClientError::Protocol(
-                    "OPEN journal rejected its response transition".to_owned(),
-                ));
-            }
-        }
-        self.send_critical_message(response.clone(), None)?;
+        let response = self.encode_open_response(&response)?;
+        self.check_open_response(&open.message_id, response.len())?;
+        self.send_critical_message(Message::Text(response.clone()), None)?;
         self.record_open_refusal_sent(refusal);
-        self.complete_open_journal(&open.message_id, vec![response], vec![None])
+        self.complete_open_journal(&open.message_id, response)
     }
 
     /// Count a refusal once it is queued, and publish it (M7-C167).  Only
@@ -318,11 +379,18 @@ impl M2Actor {
         if self.open_is_past_retry_horizon(&open) {
             return self.send_rejected(&open, open_refusal::STREAM_FORGOTTEN);
         }
-        let canonical = encode_control(&ControlMessage::Open(open.clone()))
+        // Count and fingerprint the validated request as it is encoded.
+        // The OPEN budget still charges every canonical byte. Keep the
+        // original metadata and identifiers for admission.
+        let message = ControlMessage::Open(open);
+        let canonical = RequestFingerprint::new(&message, self.max_roster_entries)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
-        let observation = match self.open_journal.observe(
+        let ControlMessage::Open(open) = message else {
+            unreachable!()
+        };
+        let observation = match self.open_journal.observe_request(
             &open.message_id,
-            &canonical,
+            canonical,
             open.stream_id,
             &open.operation_id,
         ) {
@@ -358,10 +426,9 @@ impl M2Actor {
         };
         match observation {
             OpenJournalObservation::PendingDuplicate => return Ok(()),
-            OpenJournalObservation::CompletedDuplicate {
-                responses,
-                deadlines,
-            } => return self.replay_open_responses(responses, deadlines),
+            OpenJournalObservation::CompletedDuplicate(response) => {
+                return self.send_critical_message(Message::Text(response), None);
+            }
             OpenJournalObservation::Tombstone => {
                 return self.send_rejected(&open, open_refusal::OPEN_FORGOTTEN);
             }
@@ -509,7 +576,7 @@ impl M2Actor {
     /// control responses are reserved atomically; a queue-full result leaves
     /// the actor with neither a visible stream nor a half-written response.
     pub(super) fn try_admit_open(&mut self, pending: &mut PendingOpen) -> Result<(), ClientError> {
-        let open = &pending.open;
+        let open = &mut pending.open;
         if !self.admission.accepting() {
             return self.send_open_rejected_journaled(open, open_refusal::CONNECTOR_DRAINING);
         }
@@ -539,7 +606,7 @@ impl M2Actor {
             }
             return self.send_open_rejected_journaled(open, open_refusal::STREAM_LIMIT);
         }
-        let Some(export) = self.config.services.get(&open.service_id).cloned() else {
+        let Some(export) = self.config.services.get(&open.service_id) else {
             return self.send_open_rejected_journaled(open, open_refusal::EXPORT_NOT_ALLOWLISTED);
         };
         // An HTTP export needs both the local allowlist entry and a
@@ -614,26 +681,21 @@ impl M2Actor {
                     ClientError::Protocol("authorization deadline overflow".to_owned())
                 })?
             };
-            let (challenge_message_id, challenge_id, nonce) =
-                if let Some(reserved) = pending.http_open.as_ref() {
-                    (
-                        reserved.anchor_id.clone(),
-                        open.message_id.clone(),
-                        tunnel_protocol::http_open::nonce(
-                            open,
-                            &self.owner_id,
-                            pending
-                                .http_open
-                                .as_ref()
-                                .map_or(self.active.key.generation, |http| http.generation),
-                        ),
-                    )
-                } else {
-                    (message_id(), message_id(), message_id())
-                };
+            let (challenge_message_id, challenge_id, nonce) = if let Some(reserved) =
+                pending.http_open.as_ref()
+            {
+                (
+                    None,
+                    open.message_id.clone(),
+                    tunnel_protocol::http_open::nonce(open, &self.owner_id, reserved.generation),
+                )
+            } else {
+                (Some(uuid::Uuid::new_v4()), message_id(), message_id())
+            };
             pending.authorization = Some(PendingAuthorization {
                 opened_message_id: message_id(),
                 challenge_message_id,
+                blocked_echo: None,
                 challenge_id,
                 nonce,
                 permission_digest,
@@ -643,7 +705,7 @@ impl M2Actor {
         }
         let authorization = pending
             .authorization
-            .as_ref()
+            .as_mut()
             .expect("OPEN authorization was prepared above");
         if authorization.auth_deadline.expired() || pending.operation_deadline.expired() {
             return self
@@ -693,67 +755,24 @@ impl M2Actor {
         } else {
             None
         };
-        let mut opened_payload = Opened::new(
-            authorization.opened_message_id.clone(),
-            open.message_id.clone(),
-            self.session.session_id.clone(),
-            self.session.epoch,
-            open.stream_id,
-            open.operation_id.clone(),
-            open.initial_receive_window,
-            open.initial_send_window,
-        );
-        if http_open_offer {
-            opened_payload.http_open_generation = Some(self.active.key.generation);
+        // Only the immutable echo pair has a stable length across attempts.
+        // A refusal above can use a single slot, and the journal may have
+        // filled while this OPEN was waiting. Neither check can be skipped.
+        if echo
+            && let Some(pair) = authorization.blocked_echo
+            && pair.still_blocked(&self.control_queue)
+        {
+            self.check_open_response(&open.message_id, usize::from(pair.opened))?;
+            return Err(ClientError::QueueLimit);
         }
-        let opened = ControlMessage::Opened(opened_payload);
-        let opened_message = self.encode_control_message_for_session(&opened)?;
-        let challenge_message = if pending.http_open.is_none() {
-            let challenge = ControlMessage::AuthorizationChallenge(AuthorizationChallenge::new(
-                authorization.challenge_message_id.clone(),
-                self.session.session_id.clone(),
-                self.session.epoch,
-                open.stream_id,
-                authorization.challenge_id.clone(),
-                authorization.nonce.clone(),
-                open.service_id.clone(),
-                authorization.permission_digest.clone(),
-                authorization.grant_revision,
-            ));
-            Some(self.encode_control_message_for_session(&challenge)?)
-        } else {
-            None
-        };
+        let generation = http_open_offer.then_some(self.active.key.generation);
+        let opened_message = authorization.encode_opened(self, open, generation)?;
+        let challenge_message = authorization.encode_challenge(self, open)?;
         // The initial challenge is an independent grant-freshness event. Keep
         // only OPENED in the completed OPEN journal so a retry after the
         // stream is confirmed cannot accidentally trigger authorization
         // refresh; the original atomic pair still owns first delivery.
-        let response_bytes = match Self::open_response_bytes(std::slice::from_ref(&opened_message))
-        {
-            Ok(response_bytes) => response_bytes,
-            Err(ClientError::QueueLimit) => {
-                return Err(self.open_retention_failure(&open.message_id));
-            }
-            Err(error) => return Err(error),
-        };
-        match self
-            .open_journal
-            .ensure_response_capacity(&open.message_id, response_bytes)
-        {
-            Ok(()) => {}
-            Err(OpenJournalError::Capacity | OpenJournalError::TombstoneCapacity) => {
-                return Err(self.open_retention_failure(&open.message_id));
-            }
-            Err(
-                OpenJournalError::ConflictingMessage
-                | OpenJournalError::MissingMessage
-                | OpenJournalError::ConflictingResponse,
-            ) => {
-                return Err(ClientError::Protocol(
-                    "OPEN journal admission changed before response reservation".to_owned(),
-                ));
-            }
-        }
+        self.check_open_response(&open.message_id, opened_message.len())?;
         let initial_credit = open.initial_send_window.min(8 * 1024 * 1024);
         let receive_credit = open.initial_receive_window.min(8 * 1024 * 1024);
         // Partition the one session replay/reorder budget across the maximum
@@ -818,61 +837,53 @@ impl M2Actor {
             limits,
         )
         .map_err(|error| ClientError::Protocol(error.to_string()))?;
-        let stream = M2Stream {
-            export,
-            operation_id: open.operation_id.clone(),
-            service_id: open.service_id.clone(),
-            operation: open.operation.clone(),
-            auth: AuthContext {
-                challenge_id: authorization.challenge_id.clone(),
-                nonce: authorization.nonce.clone(),
-                permission_digest: authorization.permission_digest.clone(),
-                grant_revision: authorization.grant_revision,
-                deadline: auth_deadline,
-                operation_deadline,
-                state: crate::AuthLifecycle::unconfirmed(),
-            },
-            sequence,
-            buffered_sequences: Vec::new(),
-            pending: VecDeque::new(),
-            pending_bytes: 0,
-            record_buffer: Vec::new(),
-            record_expected: None,
-            input: InputState::Open,
-            output: OutputState::Open,
-            http: None,
-            stream_authority: None,
-            peer_close_awaited: false,
-            peer_reset_discarded_record: false,
-        };
-        let mut stream = stream;
-        if let Some(http_export) = http_export {
-            stream.http =
-                Some(self.start_http_exchange(open, http_export, initial_credit, receive_credit));
-        } else if let Some(exporter) = stream_exporter {
+        // A stream exporter can refuse an OPEN, so prepare it before
+        // publishing either response. Defer creating the exchange task and
+        // its channels until the writer accepts the whole response.
+        let prepared = if let Some(exporter) = stream_exporter {
             let Some(prepared) = exporter.prepare(open, authorization.grant_revision) else {
                 return self
                     .send_open_rejected_journaled(open, open_refusal::OPERATION_NOT_ENABLED);
             };
-            stream.stream_authority = Some(prepared.authority);
-            stream.http =
-                Some(self.start_stream_exchange(open.stream_id, prepared.run, receive_credit));
-        }
+            Some(prepared)
+        } else {
+            None
+        };
         if let Some(challenge_message) = challenge_message {
+            if echo {
+                authorization.blocked_echo =
+                    EchoPairBytes::measured(&opened_message, &challenge_message);
+            }
             self.control_queue.try_send_pair(
-                opened_message.clone(),
+                Message::Text(opened_message.clone()),
                 None,
                 challenge_message,
                 Some(auth_deadline),
             )?;
         } else {
             self.control_queue
-                .try_send_with_deadline(opened_message.clone(), None)?;
+                .try_send_with_deadline(Message::Text(opened_message.clone()), None)?;
         }
-        self.complete_open_journal(&open.message_id, vec![opened_message], vec![None])?;
+        self.complete_open_journal(&open.message_id, opened_message)?;
+        // There is no retry past this point. The actor installs the
+        // stream before it can handle another frame or confirmation.
+        let (http, stream_authority) = if let Some(http_export) = http_export {
+            (
+                Some(self.start_http_exchange(open, http_export, initial_credit, receive_credit)),
+                None,
+            )
+        } else if let Some(prepared) = prepared {
+            (
+                Some(self.start_stream_exchange(open.stream_id, prepared.run, receive_credit)),
+                Some(prepared.authority),
+            )
+        } else {
+            (None, None)
+        };
+        let authorization = pending.authorization.take().expect("prepared OPEN");
         if let Some(expires) = http_open_anchor_deadline {
             self.offer_http_open_anchor(
-                authorization.opened_message_id.clone(),
+                authorization.opened_message_id,
                 open.stream_id,
                 self.active.key.generation,
                 expires,
@@ -887,6 +898,36 @@ impl M2Actor {
                     .asked(Instant::now(), SystemTime::now());
             }
         }
+        let open = &mut pending.open;
+        let stream = M2Stream {
+            device_canary: self.config.services[&open.service_id]
+                .device_canary
+                .as_deref()
+                .map(Box::from),
+            operation_id: std::mem::take(&mut open.operation_id),
+            service_id: std::mem::take(&mut open.service_id),
+            operation: std::mem::take(&mut open.operation),
+            auth: AuthContext {
+                challenge_id: authorization.challenge_id,
+                nonce: authorization.nonce,
+                permission_digest: authorization.permission_digest,
+                grant_revision: authorization.grant_revision,
+                deadline: auth_deadline,
+                operation_deadline,
+                state: crate::AuthLifecycle::unconfirmed(),
+            },
+            sequence,
+            pending: Default::default(),
+            pending_bytes: 0,
+            record_buffer: Vec::new(),
+            record_expected: None,
+            input: InputState::Open,
+            output: OutputState::Open,
+            http,
+            stream_authority,
+            peer_close_awaited: false,
+            peer_reset_discarded_record: false,
+        };
         self.streams.insert(open.stream_id, stream);
         if pending.http_open.is_some() && self.openings.escrow.contains_key(&open.stream_id) {
             self.openings.ready.insert(open.stream_id);
@@ -1020,7 +1061,14 @@ impl M2Actor {
                                 >= M2_AUTH_REFRESH_MARGIN
                             && deadline.remaining(now) <= M2_DEADLINE_POLL;
                         stream.auth.deadline = deadline;
-                        stream.auth.nonce.clear();
+                        // A refresh brings its own allocation. No later
+                        // write can reuse the consumed nonce's capacity.
+                        stream.auth.nonce = String::new();
+                        // Reuse a short pipeline between records. After a
+                        // quiet grant window it need not keep the ring.
+                        if stream.pending.is_empty() {
+                            stream.pending.clear();
+                        }
                         // The provider reads this before every host call, so a
                         // renewed confirmation reaches it at the same instant
                         // the actor takes it.
@@ -1044,6 +1092,13 @@ impl M2Actor {
         // Only the initial confirmation needs the anchor's reply correlation.
         self.release_http_open_reserved_stream(stream_id);
         self.dispatch_buffered_inputs(stream_id, false).await?;
+        // DATA received while a challenge was outstanding could not
+        // expedite credit at receipt. Check again after confirmation and
+        // dispatch. A retained output prefix still gets the first turn.
+        if self.active.pending_controls.contains_key(&stream_id) {
+            let key = self.active.key.clone();
+            self.expedite_echo_credit(&key, stream_id)?;
+        }
         if refresh_before_poll && self.pending_authorization_refresh.is_none() {
             // The original challenge may release held input exactly once.
             // Recheck both clocks after that work, before issuing a new nonce.
@@ -1153,7 +1208,7 @@ impl M2Actor {
                     let bytes = output.bytes();
                     stream.pending_bytes -= bytes;
                     self.pending_output_bytes += bytes;
-                    self.pending_outputs.0.push_back(*output);
+                    self.pending_outputs.push_deferred(*output);
                 }
                 BufferedInput::Fin => self.dispatch_fin(stream_id).await?,
             }
@@ -1640,7 +1695,7 @@ impl M2Actor {
             if let Some(authority) = stream.stream_authority.as_ref() {
                 authority.invalidate();
             }
-            stream.record_buffer.clear();
+            stream.record_buffer = Vec::new();
             stream.record_expected = None;
             stream.pending.clear();
             stream.pending_bytes = 0;
@@ -1959,10 +2014,11 @@ impl M2Actor {
             || local_receiver.delivered_contiguous != local_receiver.recv_contiguous
             || local_receiver.reorder_frames != 0
             || local_receiver.reorder_bytes != 0
-            || !stream
+            || stream
                 .sequence
-                .ready_frames(Direction::RelayToConnector)
-                .is_empty()
+                .direction(Direction::RelayToConnector)
+                .ready_len()
+                != 0
         {
             return false;
         }
@@ -1979,10 +2035,11 @@ impl M2Actor {
             || local_sender.send_terminal_sequence != Some(local_sender.last_emitted)
             || local_sender.reorder_frames != 0
             || local_sender.reorder_bytes != 0
-            || !stream
+            || stream
                 .sequence
-                .ready_frames(Direction::ConnectorToRelay)
-                .is_empty()
+                .direction(Direction::ConnectorToRelay)
+                .ready_len()
+                != 0
         {
             return false;
         }
@@ -2170,9 +2227,7 @@ impl M2Actor {
             || local_receiver.delivered_contiguous != local_receiver.recv_contiguous
             || local_receiver.reorder_frames != 0
             || local_receiver.reorder_bytes != 0
-            || !sequence
-                .ready_frames(Direction::RelayToConnector)
-                .is_empty()
+            || sequence.direction(Direction::RelayToConnector).ready_len() != 0
         {
             return Err(ClientError::Protocol(
                 "STREAM_FORGET owner and connector receive evidence mismatch".to_owned(),
@@ -2186,9 +2241,7 @@ impl M2Actor {
             || (!sender_acknowledged && !awaiting_owner_ack)
             || local_sender.reorder_frames != 0
             || local_sender.reorder_bytes != 0
-            || !sequence
-                .ready_frames(Direction::ConnectorToRelay)
-                .is_empty()
+            || sequence.direction(Direction::ConnectorToRelay).ready_len() != 0
         {
             return Err(ClientError::Protocol(
                 "STREAM_FORGET connector sender evidence is incomplete".to_owned(),

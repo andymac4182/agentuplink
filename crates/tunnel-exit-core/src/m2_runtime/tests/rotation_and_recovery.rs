@@ -1,5 +1,29 @@
 use super::*;
 
+/// These activation fixtures record the handshake as complete to avoid
+/// queuing unrelated control replies. Build the actual empty replay cursor
+/// and the READY proof for this attempt, just as the two requests do.
+pub(super) async fn prepare_completed_empty_handshake(actor: &mut M2Actor) {
+    assert!(
+        actor
+            .recovery
+            .as_ref()
+            .unwrap()
+            .begin
+            .roster
+            .stream_ids
+            .is_empty()
+    );
+    actor
+        .maybe_prepare_recovery_plans(true)
+        .await
+        .expect("empty SNAPSHOT pair");
+    actor
+        .maybe_prepare_recovery_plans(false)
+        .await
+        .expect("empty READY pair");
+}
+
 /// Build a minimal retained-recovery context for attempt `attempt_no`
 /// whose first candidate `closed_candidate` has already been released.
 pub(super) fn installed_recovery_context(
@@ -39,19 +63,19 @@ pub(super) fn installed_recovery_context(
         closed_connection_ids: vec![closed_candidate.to_owned()],
         closure_digest: "control-lost-digest".to_owned(),
     };
-    actor.recovery = Some(RecoveryRuntime {
+    actor.recovery = Some(Box::new(RecoveryRuntime {
         begin,
         local_closed,
         progress: RecoveryProgress::begun(),
         deadline_ms: now.checked_add(1_000).expect("deadline"),
         attempt_deadline_ms: None,
         authenticated_closed_connection_ids: BTreeSet::new(),
-        local_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        local_plans: BTreeMap::new(),
+        local_snapshots: Default::default(),
+        remote_snapshots: Default::default(),
+        remote_ready_snapshots: Default::default(),
+        readiness: None,
         replay: None,
-    });
+    }));
     actor.closed_for_recovery.insert(
         closed_candidate.to_owned(),
         ClosureEvidence::closed(closed_candidate),
@@ -496,19 +520,19 @@ async fn resume_context_mismatch_reports_wire_bound_category_and_first_trigger()
         closed_connection_ids: vec![active_key.connection_id.clone()],
         closure_digest: "resume-context-digest".to_owned(),
     };
-    actor.recovery = Some(RecoveryRuntime {
+    actor.recovery = Some(Box::new(RecoveryRuntime {
         begin,
         local_closed,
         progress: RecoveryProgress::prepared_for_test("resume-context-prepare"),
         deadline_ms: recovery_deadline,
         attempt_deadline_ms: None,
         authenticated_closed_connection_ids: BTreeSet::new(),
-        local_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        local_plans: BTreeMap::new(),
+        local_snapshots: Default::default(),
+        remote_snapshots: Default::default(),
+        remote_ready_snapshots: Default::default(),
+        readiness: None,
         replay: None,
-    });
+    }));
 
     let error = actor
         .handle_resume(Resume {
@@ -617,19 +641,19 @@ async fn resume_accepts_bounded_queue_staleness_without_extending_deadline() {
     actor
         .closed_for_recovery
         .insert(active_key.connection_id.clone(), closed_evidence);
-    actor.recovery = Some(RecoveryRuntime {
+    actor.recovery = Some(Box::new(RecoveryRuntime {
         begin,
         local_closed,
         progress: RecoveryProgress::prepared_for_test("resume-stale-prepare"),
         deadline_ms: local_deadline,
         attempt_deadline_ms: None,
         authenticated_closed_connection_ids: BTreeSet::new(),
-        local_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        local_plans: BTreeMap::new(),
+        local_snapshots: Default::default(),
+        remote_snapshots: Default::default(),
+        remote_ready_snapshots: Default::default(),
+        readiness: None,
         replay: None,
-    });
+    }));
 
     // The relay sampled 1,001 ms before its bounded control queue delay;
     // the connector still has a live 1,000 ms local deadline.  Accepting
@@ -752,19 +776,19 @@ async fn resume_rejects_expired_candidate_before_deadline_tick() {
         .deadline_ms
         .expect("recovery episode retains its absolute deadline");
     assert_eq!(immutable_episode_deadline, episode_deadline);
-    actor.recovery = Some(RecoveryRuntime {
+    actor.recovery = Some(Box::new(RecoveryRuntime {
         begin,
         local_closed,
         progress: RecoveryProgress::prepared_for_test("expired-candidate-prepare"),
         deadline_ms: episode_deadline,
         attempt_deadline_ms: Some(now.saturating_sub(1)),
         authenticated_closed_connection_ids: BTreeSet::new(),
-        local_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        local_plans: BTreeMap::new(),
+        local_snapshots: Default::default(),
+        remote_snapshots: Default::default(),
+        remote_ready_snapshots: Default::default(),
+        readiness: None,
         replay: None,
-    });
+    }));
 
     let error = actor
         .handle_resume(Resume {
@@ -805,7 +829,7 @@ async fn resume_rejects_expired_candidate_before_deadline_tick() {
         assert!(!recovery.progress.snapshot_replied(index));
         assert!(recovery.progress.snapshot_reply(index).is_none());
     }
-    assert!(recovery.local_plans.is_empty());
+    assert!(recovery.readiness.is_none());
     assert!(actor.control_journal.is_none());
     assert!(actor.pending_candidate.is_none());
     assert_eq!(
@@ -853,19 +877,19 @@ async fn resume_rejects_stale_budget_after_local_deadline_expires() {
         closed_connection_ids: vec![active_key.connection_id.clone()],
         closure_digest: "resume-expired-digest".to_owned(),
     };
-    actor.recovery = Some(RecoveryRuntime {
+    actor.recovery = Some(Box::new(RecoveryRuntime {
         begin,
         local_closed,
         progress: RecoveryProgress::prepared_for_test("resume-expired-prepare"),
         deadline_ms: now.saturating_sub(1),
         attempt_deadline_ms: None,
         authenticated_closed_connection_ids: BTreeSet::new(),
-        local_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        local_plans: BTreeMap::new(),
+        local_snapshots: Default::default(),
+        remote_snapshots: Default::default(),
+        remote_ready_snapshots: Default::default(),
+        readiness: None,
         replay: None,
-    });
+    }));
 
     let error = actor
         .handle_resume(Resume {
@@ -1409,19 +1433,20 @@ async fn recovery_activation_never_publishes_a_torn_attempt_status() {
     actor
         .closed_for_recovery
         .insert(old_key.connection_id.clone(), closed_evidence);
-    actor.recovery = Some(RecoveryRuntime {
+    actor.recovery = Some(Box::new(RecoveryRuntime {
         begin,
         local_closed,
         progress: RecoveryProgress::finished_for_test("recovery-torn-combined"),
         deadline_ms: deadline,
         attempt_deadline_ms: None,
         authenticated_closed_connection_ids: BTreeSet::new(),
-        local_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        local_plans: BTreeMap::new(),
+        local_snapshots: Default::default(),
+        remote_snapshots: Default::default(),
+        remote_ready_snapshots: Default::default(),
+        readiness: None,
         replay: None,
-    });
+    }));
+    prepare_completed_empty_handshake(&mut actor).await;
     published_statuses(&mut actor).clear();
 
     actor
@@ -1559,20 +1584,21 @@ async fn successive_recovery_does_not_reuse_completed_episode_closures() {
     actor
         .closed_for_recovery
         .insert(old_key.connection_id.clone(), first_closed_evidence);
-    actor.recovery = Some(RecoveryRuntime {
+    actor.recovery = Some(Box::new(RecoveryRuntime {
         begin: first_begin,
         local_closed: first_closed.clone(),
         progress: RecoveryProgress::finished_for_test("recovery-one-combined"),
         deadline_ms: first_deadline,
         attempt_deadline_ms: None,
         authenticated_closed_connection_ids: BTreeSet::new(),
-        local_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        remote_ready_snapshots: [BTreeMap::new(), BTreeMap::new()],
-        local_plans: BTreeMap::new(),
+        local_snapshots: Default::default(),
+        remote_snapshots: Default::default(),
+        remote_ready_snapshots: Default::default(),
+        readiness: None,
         replay: None,
-    });
+    }));
 
+    prepare_completed_empty_handshake(&mut actor).await;
     actor
         .maybe_finish_recovery()
         .await
@@ -1634,7 +1660,7 @@ async fn successive_recovery_does_not_reuse_completed_episode_closures() {
     assert_eq!(second_recovery.begin, second_begin);
     assert_eq!(
         second_recovery.local_closed.closed_connection_ids,
-        vec![second_old_key.connection_id.clone()]
+        [second_old_key.connection_id.as_str()]
     );
 }
 
@@ -3127,6 +3153,59 @@ async fn duplicate_pending_open_coalesces_without_refreshing_deadlines() {
 }
 
 #[tokio::test]
+async fn a_blocked_open_starts_no_exchange_and_transfers_its_strings_once() {
+    let (mut actor, _active_key, _data, mut control) =
+        test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
+    fill_control_queue_before_open(&mut actor).await.unwrap();
+    register_http_test_export(&mut actor);
+    let initial_senders = actor.http_requests.strong_count();
+    actor.handle_open(http_open(9, 1024)).unwrap();
+    let retained = |actor: &M2Actor| {
+        let pending = actor.pending_open.as_ref().unwrap();
+        let proof = pending.authorization.as_ref().unwrap();
+        [
+            pending.open.operation_id.as_ptr(),
+            pending.open.service_id.as_ptr(),
+            pending.open.operation.as_ptr(),
+            proof.challenge_id.as_ptr(),
+            proof.nonce.as_ptr(),
+            proof.permission_digest.as_ptr(),
+        ]
+    };
+    let storage = retained(&actor);
+    for _ in 0..3 {
+        actor.flush_pending_open().unwrap();
+        assert!(!actor.streams.contains_key(&9));
+        assert_eq!(retained(&actor), storage);
+        assert_eq!(actor.http_requests.strong_count(), initial_senders);
+    }
+    assert_eq!(drain_control_messages(&mut control).len(), 15);
+    actor.flush_pending_open().unwrap();
+    assert!(actor.pending_open.is_none());
+    assert_eq!(actor.pending_open_budget.current(), 0);
+    let stream = &actor.streams[&9];
+    assert!(stream.http.is_some());
+    assert_eq!(
+        storage,
+        [
+            stream.operation_id.as_ptr(),
+            stream.service_id.as_ptr(),
+            stream.operation.as_ptr(),
+            stream.auth.challenge_id.as_ptr(),
+            stream.auth.nonce.as_ptr(),
+            stream.auth.permission_digest.as_ptr(),
+        ]
+    );
+    assert!(matches!(
+        drain_control_messages(&mut control).as_slice(),
+        [
+            ControlMessage::Opened(_),
+            ControlMessage::AuthorizationChallenge(_)
+        ]
+    ));
+}
+
+#[tokio::test]
 async fn pending_open_budget_releases_after_deferred_pair_admission() {
     let (mut actor, _active_key, _carrier_receiver, mut control_receiver) =
         test_actor_with_control_capacity(M2_CARRIER_QUEUE_FRAMES, 16);
@@ -4458,6 +4537,102 @@ async fn full_open_tombstone_budget_rejects_new_ids_but_replays_known_open() {
 }
 
 #[test]
+fn open_journal_preserves_full_charge_and_shares_one_completed_response() {
+    use tunnel_protocol::control::MAX_LIST_ENTRIES;
+
+    let mut open = test_open(7);
+    open.metadata.insert("resource".into(), "item-one".into());
+    let message = ControlMessage::Open(open.clone());
+    let canonical = encode_control(&message).unwrap();
+    let fingerprint = RequestFingerprint::new(&message, MAX_LIST_ENTRIES).unwrap();
+    let request_bytes = M2_OPEN_JOURNAL_ENTRY_OVERHEAD
+        + open.message_id.len()
+        + canonical.len()
+        + open.operation_id.len();
+    let response: Utf8Bytes = "one immutable reply".into();
+    let total = request_bytes + M2_OPEN_JOURNAL_RESPONSE_OVERHEAD + response.len();
+    let mut journal = OpenJournal::new(1, total);
+    assert!(matches!(
+        journal.observe_request(&open.message_id, fingerprint, 7, &open.operation_id),
+        Ok(OpenJournalObservation::New)
+    ));
+    assert_eq!(journal.used_bytes(), request_bytes);
+    assert!(matches!(
+        journal.observe(&open.message_id, &canonical, 7, &open.operation_id),
+        Ok(OpenJournalObservation::PendingDuplicate)
+    ));
+    let oversized: Utf8Bytes = "one immutable reply!".into();
+    assert_eq!(
+        journal.complete(&open.message_id, oversized),
+        Err(OpenJournalError::Capacity)
+    );
+    assert_eq!(journal.used_bytes(), request_bytes);
+    journal
+        .complete(&open.message_id, response.clone())
+        .unwrap();
+    assert_eq!(journal.used_bytes(), total);
+
+    open.metadata.insert("resource".into(), "item-two".into());
+    let conflicting = ControlMessage::Open(open.clone());
+    let changed = RequestFingerprint::new(&conflicting, MAX_LIST_ENTRIES).unwrap();
+    assert_eq!(changed.encoded_len(), fingerprint.encoded_len());
+    assert!(matches!(
+        journal.observe_request(&open.message_id, changed, 7, &open.operation_id),
+        Err(OpenJournalError::ConflictingMessage)
+    ));
+    let OpenJournalObservation::CompletedDuplicate(wire) = journal
+        .observe_request(&open.message_id, fingerprint, 7, &open.operation_id)
+        .unwrap()
+    else {
+        panic!("the original reply must survive the conflict")
+    };
+    assert_eq!(wire, response);
+    assert_eq!(wire.as_ptr(), response.as_ptr());
+    assert_eq!(journal.used_bytes(), total);
+    journal.compact(&open.message_id).unwrap();
+    assert_eq!(journal.used_bytes(), request_bytes);
+    assert!(matches!(
+        journal.observe_request(&open.message_id, fingerprint, 7, &open.operation_id),
+        Ok(OpenJournalObservation::Tombstone)
+    ));
+    assert_eq!(journal.release_matching(7, &open.operation_id), 1);
+    assert_eq!(journal.used_bytes(), 0);
+}
+
+#[test]
+fn open_journal_forget_keeps_colliding_stream_ids_in_arrival_order() {
+    let mut journal = OpenJournal::new(8, MAX_JOURNAL_BYTES);
+    let observe = |journal: &mut OpenJournal, id: &str, stream, operation: &str| {
+        assert!(matches!(
+            journal.observe(id, id.as_bytes(), stream, operation),
+            Ok(OpenJournalObservation::New)
+        ));
+    };
+    observe(&mut journal, "first", 1, "retire");
+    observe(&mut journal, "second", 1, "survive");
+    observe(&mut journal, "third", 1, "retire");
+    observe(&mut journal, "fourth", 1, "survive");
+    observe(&mut journal, "sibling", 2, "retire");
+    journal.compact("third").unwrap();
+    let original = journal.used_bytes();
+    assert_eq!(journal.release_matching(1, "other"), 0);
+    assert_eq!(journal.used_bytes(), original);
+    assert!(!journal.stream_message_is_reserved_by_other(1, "first"));
+    assert_eq!(journal.release_matching(1, "retire"), 2);
+    assert_eq!((journal.active_entries, journal.tombstones), (3, 0));
+    assert!(!journal.stream_message_is_reserved_by_other(1, "second"));
+    assert!(journal.stream_message_is_reserved_by_other(1, "fourth"));
+    assert_eq!(journal.retained_operation_matches(1, "retire"), Some(false));
+    assert_eq!(journal.retained_operation_matches(2, "retire"), Some(true));
+    assert_eq!(journal.release_matching(1, "retire"), 0);
+    assert_eq!(journal.release_matching(1, "survive"), 2);
+    assert_eq!(journal.stream_ids(8).collect::<Vec<_>>(), [2]);
+    assert_eq!(journal.release_matching(2, "retire"), 1);
+    assert_eq!(journal.used_bytes(), 0);
+    assert_eq!(journal.entry_count(), 0);
+}
+
+#[test]
 fn open_journal_reserves_slots_for_active_forget_tombstones() {
     let mut journal = OpenJournal::new(16, MAX_JOURNAL_BYTES);
     for index in 0..(M2_OPEN_JOURNAL_MAX_ENTRIES - 16) {
@@ -4478,8 +4653,11 @@ fn open_journal_reserves_slots_for_active_forget_tombstones() {
     }
 
     let response = ControlMessage::Ping(Ping::new("open-journal-response", "session", 1, 1));
-    let response = M2Actor::encode_control_message(&response).expect("test response should encode");
-    let response_bytes = crate::message_size(&response) + M2_OPEN_JOURNAL_RESPONSE_OVERHEAD;
+    let Message::Text(response) =
+        M2Actor::encode_control_message(&response).expect("test response should encode")
+    else {
+        panic!("OPEN responses are text")
+    };
     let mut active_ids = Vec::new();
     for index in 0..16 {
         let message_id = format!("open-active-{index}");
@@ -4494,12 +4672,7 @@ fn open_journal_reserves_slots_for_active_forget_tombstones() {
             Ok(OpenJournalObservation::New)
         ));
         journal
-            .complete(
-                &message_id,
-                vec![response.clone()],
-                vec![None],
-                response_bytes,
-            )
+            .complete(&message_id, response.clone())
             .expect("active response should fit its reserved slot");
         active_ids.push(message_id);
     }

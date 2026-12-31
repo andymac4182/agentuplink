@@ -488,17 +488,38 @@ impl<IO: AsyncRead + AsyncWrite + Unpin> QuietTlsStream<IO> {
         *reads -= 1;
         let mut space = [const { MaybeUninit::uninit() }; READ_BYTES];
         let mut read = ReadBuf::uninit(&mut space);
+        // The previous read can end just inside the next TLS record.
+        // Finish a short prefix on the same stack, leaving at least half
+        // the scratch for new bytes. A fragment still growing geometrically
+        // keeps its spare capacity instead of being copied on every read.
+        let prefix = self.unfinished.len();
+        let on_stack = prefix == 0
+            || (!self.session.is_handshaking()
+                && prefix <= READ_BYTES / 2
+                && prefix == self.unfinished.capacity());
+        if on_stack {
+            read.put_slice(&self.unfinished);
+        }
+        let before = read.filled().len();
         let result = Pin::new(&mut self.io).poll_read(cx, &mut read);
         ready!(retry_interrupted(cx, &mut self.read_interrupts, result))?;
-        let count = read.filled().len();
+        let count = read.filled().len() - before;
         if count == 0 {
             return Poll::Ready(Ok(0));
         }
         let handshaking = self.session.is_handshaking();
-        let digested = if self.unfinished.is_empty() {
+        let digested = if on_stack {
             let input = read.filled_mut();
-            self.digest(input, out, &Then::Wait)
-                .map(|used| (input[used..].to_vec(), 0))
+            let mut tail = mem::take(&mut self.unfinished);
+            self.digest(input, out, &Then::Wait).map(|used| {
+                let rest = &input[used..];
+                if tail.is_empty() {
+                    return (rest.to_vec(), 0);
+                }
+                tail.clear();
+                tail.extend_from_slice(rest);
+                (tail, 0)
+            })
         } else {
             let mut input = mem::take(&mut self.unfinished);
             input.extend_from_slice(read.filled());

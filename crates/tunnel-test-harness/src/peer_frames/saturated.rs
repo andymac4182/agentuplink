@@ -135,8 +135,11 @@ const EXPECTED_MAX_STREAMS_PER_DEVICE: usize = 64;
 const FRAME_HEADER_BYTES: usize = 64;
 const RECORD_PREFIX_BYTES: usize = 4;
 
-/// The queue-saturation gate's derived workload, unchanged.
-const SATURATION_RECORD_BYTES: usize = 20_000;
+/// Keep one whole DATA frame per stream. All 59 requests must dispatch
+/// without a reply while the owner reserves half of its data budget for
+/// responses and unrelated streams. The five named requests are short
+/// enough to bypass the large-record window.
+const SATURATION_RECORD_BYTES: usize = 17_000;
 
 /// Hard floor on simultaneous physical residency, in configured terms: at
 /// least a quarter of the bounded data channel occupied at once.  The same
@@ -151,6 +154,10 @@ const NAMED_STREAMS: usize = 5;
 /// Streams opened purely to occupy the bounded data channel.  Their request
 /// frames are never read, which is what makes them resident.
 const SATURATION_STREAMS: usize = EXPECTED_MAX_STREAMS_PER_DEVICE - NAMED_STREAMS;
+const _: () = assert!(
+    SATURATION_STREAMS * charge_per_record(SATURATION_RECORD_BYTES)
+        <= EXPECTED_DATA_BYTES_LIMIT / 2
+);
 
 /// Already-queued frames the fixture may consume from the saturated carrier to
 /// let the owner's single-task carrier loop alternate back to its receive
@@ -2073,8 +2080,8 @@ async fn cursors(
 mod c17_validator_tests {
     use super::{
         CARRIER_DRAIN_BUDGET, GOAWAY_CLASS, GOAWAY_TO_FENCE_BOUND_MS, GRANT_UNAVAILABLE,
-        MIN_RESIDENT_FRAMES, NAMED_STREAMS, SATURATION_STREAMS, SATURATION_WINDOW_BOUND_MS,
-        SaturatedFrameEvidence, charge_per_record,
+        MIN_RESIDENT_FRAMES, NAMED_STREAMS, SATURATION_RECORD_BYTES, SATURATION_STREAMS,
+        SATURATION_WINDOW_BOUND_MS, SaturatedFrameEvidence, charge_per_record,
     };
     use crate::acceptance_test_support::assert_rejected;
 
@@ -2092,8 +2099,8 @@ mod c17_validator_tests {
             configured_control_queue_capacity: 128,
             configured_max_streams_per_device: 64,
             stream_cap_refused_one_more: true,
-            workload_record_bytes: 20_000,
-            workload_charge_per_record_bytes: charge_per_record(20_000),
+            workload_record_bytes: SATURATION_RECORD_BYTES,
+            workload_charge_per_record_bytes: charge_per_record(SATURATION_RECORD_BYTES),
             workload_saturation_streams: SATURATION_STREAMS,
             workload_named_streams: NAMED_STREAMS,
             streams_admitted: 64,
@@ -2205,7 +2212,7 @@ mod c17_validator_tests {
             ("streams_admitted", |e| e.streams_admitted = 63),
             ("workload_fits_data_bytes_limit", |e| {
                 e.workload_charge_per_record_bytes = 4 * 1024 * 1024;
-                e.workload_record_bytes = 20_000;
+                e.workload_record_bytes = SATURATION_RECORD_BYTES;
             }),
             ("resident_frames_floor", |e| e.resident_frames_floor = 1),
             ("physically_resident_frames", |e| {

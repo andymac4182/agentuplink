@@ -191,13 +191,17 @@ struct Stage {
     key: SessionKey,
     control_rx: mpsc::Receiver<ControlOutbound>,
     // Held so the data carrier stays live.
-    _data_rx: mpsc::Receiver<crate::actor::DataOutbound>,
+    data_rx: mpsc::Receiver<crate::actor::DataOutbound>,
     address: std::net::SocketAddr,
     token: String,
 }
 
 impl Stage {
     async fn start(label: &str) -> Self {
+        Self::start_with(label, crate::RelayLimits::default()).await
+    }
+
+    async fn start_with(label: &str, limits: crate::RelayLimits) -> Self {
         let key_pair = KeyPair::generate_for(&rcgen::PKCS_ED25519).expect("OIDC signing key");
         let approved =
             ApprovedJwk::from_ed25519_der(KID, key_pair.public_key_raw()).expect("approved key");
@@ -233,7 +237,7 @@ impl Stage {
         let mut options = RelayOptions::new(oidc.clone());
         options.node_id = format!("{label}-node");
         options.boot_id = format!("{label}-boot");
-        let limits = options.limits.clone();
+        options.limits = limits.clone();
         let handle = RelayHandle::spawn(options, catalog.clone());
 
         let device = catalog
@@ -302,7 +306,7 @@ impl Stage {
             handle,
             key,
             control_rx,
-            _data_rx: data.rx,
+            data_rx: data.rx,
             address,
             token,
         }
@@ -315,15 +319,8 @@ impl Stage {
             .await;
     }
 
-    /// Wait for the consumer's OPEN and have the connector refuse that exact
-    /// OPEN with `refusal`; with `freeze`, the session is first frozen with the
-    /// OPEN in the roster (task rows M6-C210 and M6-C215).
-    async fn refuse_open(
-        &mut self,
-        refusal: tunnel_protocol::open_refusal::OpenRefusal,
-        freeze: bool,
-    ) {
-        let open = timeout(BUDGET, async {
+    async fn next_open(&mut self) -> tunnel_protocol::Open {
+        timeout(BUDGET, async {
             loop {
                 if let Some(open) = drain_control(&mut self.control_rx).into_iter().find_map(
                     |message| match message {
@@ -337,7 +334,18 @@ impl Stage {
             }
         })
         .await
-        .expect("the consumer's OPEN is queued");
+        .expect("the consumer's OPEN is queued")
+    }
+
+    /// Wait for the consumer's OPEN and have the connector refuse that exact
+    /// OPEN with `refusal`; with `freeze`, the session is first frozen with the
+    /// OPEN in the roster (task rows M6-C210 and M6-C215).
+    async fn refuse_open(
+        &mut self,
+        refusal: tunnel_protocol::open_refusal::OpenRefusal,
+        freeze: bool,
+    ) {
+        let open = self.next_open().await;
         if freeze {
             self.handle
                 .enter_rotation_freeze_for_test(self.key.clone())
@@ -422,6 +430,94 @@ async fn close_of(
     })
     .await
     .expect("closed in time")
+}
+
+/// PERF-ECHO-01. Test the same post-upgrade refusal on a local socket
+/// and across the authenticated HTTP/3 hop. A maximum echo must never
+/// dispatch just its first frame when the full batch cannot be reserved.
+pub(super) async fn assert_echo_write_overload(
+    handle: &RelayHandle,
+    key: &SessionKey,
+    open: tunnel_protocol::Open,
+    mut socket: tokio_tungstenite::WebSocketStream<TcpStream>,
+    data_rx: &mut mpsc::Receiver<crate::actor::DataOutbound>,
+    chunk_bytes: usize,
+) {
+    use tunnel_protocol::{AuthorizationChallenge, Frame, FrameKind, Opened};
+
+    let opened = Opened::new(
+        "echo-overload-opened",
+        &open.message_id,
+        &open.session_id,
+        open.epoch,
+        open.stream_id,
+        &open.operation_id,
+        open.initial_receive_window,
+        open.initial_send_window,
+    );
+    let challenge = AuthorizationChallenge::new(
+        "echo-overload-challenge",
+        &open.session_id,
+        open.epoch,
+        open.stream_id,
+        "echo-overload-check",
+        "echo-overload-nonce",
+        &open.service_id,
+        &open.metadata["permission_digest"],
+        open.metadata["grant_revision"].parse().expect("revision"),
+    );
+    for control in [
+        ControlMessage::Opened(opened),
+        ControlMessage::AuthorizationChallenge(challenge),
+    ] {
+        handle
+            .inbound_control(key.clone(), control)
+            .await
+            .expect("device control");
+    }
+    let mut record = (wire::MAX_BODY_BYTES as u32).to_be_bytes().to_vec();
+    record.resize(wire::MAX_BODY_BYTES + 4, 0x42);
+    for chunk in record.chunks(chunk_bytes) {
+        futures_util::SinkExt::send(&mut socket, WsMessage::Binary(chunk.to_vec().into()))
+            .await
+            .expect("send record fragment");
+    }
+    assert_eq!(
+        close_of(socket).await,
+        Some((1013, "RESOURCE_EXHAUSTED".to_owned()))
+    );
+    while let Ok(message) = data_rx.try_recv() {
+        if let crate::actor::DataOutbound::Binary(mut bytes) = message {
+            let frame = Frame::decode(bytes.as_slice()).expect("device frame");
+            bytes.release();
+            assert_ne!(frame.kind, FrameKind::Data);
+        }
+    }
+}
+
+#[tokio::test]
+async fn local_echo_pre_dispatch_overload_closes_1013_without_sending_data() {
+    let mut stage = Stage::start_with(
+        "echo-local-full",
+        crate::RelayLimits {
+            max_queue_bytes: 256 * 1024,
+            ..Default::default()
+        },
+    )
+    .await;
+    let socket = stage
+        .websocket(echo_service(), "stream", ECHO_STREAM_SUBPROTOCOL)
+        .await;
+    let open = stage.next_open().await;
+    assert_echo_write_overload(
+        &stage.handle,
+        &stage.key,
+        open,
+        socket,
+        &mut stage.data_rx,
+        wire::MAX_BODY_BYTES + 4,
+    )
+    .await;
 }
 
 /// M6-C210: the echo stream route closes the consumer 1013 `ROTATION_FREEZE`.

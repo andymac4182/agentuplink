@@ -14,7 +14,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 /// The shortest round trip of one device session. Written by its control
-/// socket's task and read when a stream opens.
+/// socket's task and read at admission and when pacing bulk echoes.
 #[derive(Debug)]
 pub(crate) struct RoundTrip(AtomicU32);
 
@@ -30,13 +30,17 @@ impl RoundTrip {
         self.0.fetch_min(micros, Ordering::Relaxed);
     }
 
-    /// Whether it is known to be shorter than `limit`. False until the first
-    /// Pong, and for a session whose control socket another relay holds.
-    pub(crate) fn is_below(&self, limit: Duration) -> bool {
+    /// No sample until the first Pong, or when another relay holds
+    /// the control socket.
+    pub(crate) fn shortest(&self) -> Option<Duration> {
         match self.0.load(Ordering::Relaxed) {
-            Self::UNKNOWN => false,
-            micros => Duration::from_micros(u64::from(micros)) < limit,
+            Self::UNKNOWN => None,
+            micros => Some(Duration::from_micros(u64::from(micros))),
         }
+    }
+
+    pub(crate) fn is_below(&self, limit: Duration) -> bool {
+        self.shortest().is_some_and(|sample| sample < limit)
     }
 }
 
@@ -72,6 +76,7 @@ mod tests {
     fn only_the_shortest_round_trip_counts_and_an_unknown_one_is_not_near() {
         let limit = Duration::from_millis(2);
         let trip = RoundTrip::new();
+        assert_eq!(trip.shortest(), None);
         assert!(!trip.is_below(limit));
         for (sample, near) in [
             (Duration::from_secs(u64::MAX), false),
@@ -83,6 +88,7 @@ mod tests {
             trip.observe(sample);
             assert_eq!(trip.is_below(limit), near, "{sample:?}");
         }
+        assert_eq!(trip.shortest(), Some(Duration::from_micros(1_999)));
         assert!(!trip.is_below(Duration::ZERO), "zero turns the test off");
     }
 

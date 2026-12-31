@@ -13,15 +13,13 @@
 
 use core::fmt;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
+use base64::{Engine as _, display::Base64Display, engine::general_purpose::STANDARD};
 use serde::de::{Error as _, SeqAccess};
 use serde::ser::{Error as _, SerializeStruct, SerializeTuple};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 use crate::control::{
-    ControlError, MAX_IDENTIFIER_BYTES, MAX_LIST_ENTRIES, MAX_REASON_BYTES,
+    ControlError, DecimalU64, MAX_IDENTIFIER_BYTES, MAX_LIST_ENTRIES, MAX_REASON_BYTES,
     MAX_ROTATION_INTERVAL_MS, MAX_ROTATION_OVERLAP_TIMEOUT_MS, MAX_ROTATION_RECOVERY_TIMEOUT_MS,
     decimal_u64,
 };
@@ -97,12 +95,18 @@ impl Serialize for Direction {
     }
 }
 
+/// Short wire labels can borrow the input. Escaped JSON and readers that
+/// cannot lend a string still have the owned path.
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct WireText<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
 impl<'de> Deserialize<'de> for Direction {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: Deserializer<'de>,
     {
-        match String::deserialize(deserializer)?.as_str() {
+        match WireText::deserialize(deserializer)?.0.as_ref() {
             "relay_to_connector" => Ok(Self::RelayToConnector),
             "connector_to_relay" => Ok(Self::ConnectorToRelay),
             value => Err(serde::de::Error::custom(format!(
@@ -280,8 +284,7 @@ impl FenceSnapshot {
     pub fn digest_with_limit(&self, maximum: usize) -> Result<String, ControlError> {
         validate_roster_limit(maximum)?;
         self.validate_with_limit(maximum)?;
-        let bytes = serde_json::to_vec(self).map_err(ControlError::Json)?;
-        Ok(sha256_hex(&bytes))
+        json_digest(self)
     }
 
     pub fn validate_with_limit(&self, maximum: usize) -> Result<(), ControlError> {
@@ -683,17 +686,17 @@ impl Serialize for ResumeDirectionState {
         S: Serializer,
     {
         let mut tuple = serializer.serialize_tuple(11)?;
-        tuple.serialize_element(&self.stream_id.to_string())?;
-        tuple.serialize_element(&self.last_emitted.to_string())?;
-        tuple.serialize_element(&self.peer_acked.to_string())?;
-        tuple.serialize_element(&self.recv_contiguous.to_string())?;
-        tuple.serialize_element(&self.delivered_contiguous.to_string())?;
-        tuple.serialize_element(&self.sent_bytes.to_string())?;
-        tuple.serialize_element(&self.received_bytes.to_string())?;
-        tuple.serialize_element(&self.send_credit.to_string())?;
-        tuple.serialize_element(&self.receive_credit.to_string())?;
-        tuple.serialize_element(&compact_terminal(&self.send_terminal))?;
-        tuple.serialize_element(&compact_terminal(&self.receive_terminal))?;
+        tuple.serialize_element(&DecimalU64(self.stream_id))?;
+        tuple.serialize_element(&DecimalU64(self.last_emitted))?;
+        tuple.serialize_element(&DecimalU64(self.peer_acked))?;
+        tuple.serialize_element(&DecimalU64(self.recv_contiguous))?;
+        tuple.serialize_element(&DecimalU64(self.delivered_contiguous))?;
+        tuple.serialize_element(&DecimalU64(self.sent_bytes))?;
+        tuple.serialize_element(&DecimalU64(self.received_bytes))?;
+        tuple.serialize_element(&DecimalU64(self.send_credit))?;
+        tuple.serialize_element(&DecimalU64(self.receive_credit))?;
+        tuple.serialize_element(&self.send_terminal.map(TerminalMarker))?;
+        tuple.serialize_element(&self.receive_terminal.map(TerminalMarker))?;
         tuple.end()
     }
 }
@@ -757,39 +760,31 @@ impl<'de> Deserialize<'de> for ResumeDirectionState {
     }
 }
 
-fn compact_terminal(value: &Option<TerminalState>) -> Option<String> {
-    value.as_ref().map(|terminal| match terminal {
-        TerminalState::Fin => "F".to_owned(),
-        TerminalState::Reset { reason } => format!("R:{reason}"),
-    })
+struct TerminalMarker(TerminalState);
+
+impl fmt::Display for TerminalMarker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            TerminalState::Fin => f.write_str("F"),
+            TerminalState::Reset { reason } => write!(f, "R:{reason}"),
+        }
+    }
 }
 
-fn parse_counter<E>(value: String, field: &'static str) -> Result<u64, E>
-where
-    E: serde::de::Error,
-{
-    let bytes = value.as_bytes();
-    if bytes.is_empty()
-        || (bytes.len() > 1 && bytes[0] == b'0')
-        || bytes.iter().any(|byte| !byte.is_ascii_digit())
-    {
-        return Err(E::custom(format!(
-            "{field} must be a canonical decimal u64"
-        )));
+impl Serialize for TerminalMarker {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
     }
-    value
-        .parse::<u64>()
-        .map_err(|_| E::custom(format!("{field} is outside the u64 range")))
 }
 
 fn next_counter<'de, A>(sequence: &mut A, field: &'static str) -> Result<u64, A::Error>
 where
     A: SeqAccess<'de>,
 {
-    let value = sequence
-        .next_element::<String>()?
-        .ok_or_else(|| serde::de::Error::custom(format!("missing {field} in resume tuple")))?;
-    parse_counter(value, field)
+    sequence
+        .next_element::<DecimalU64>()?
+        .map(|value| value.0)
+        .ok_or_else(|| serde::de::Error::custom(format!("missing {field} in resume tuple")))
 }
 
 fn next_terminal<'de, A>(
@@ -799,12 +794,12 @@ fn next_terminal<'de, A>(
 where
     A: SeqAccess<'de>,
 {
-    let Some(value) = sequence.next_element::<Option<String>>()? else {
+    let Some(value) = sequence.next_element::<Option<WireText<'_>>>()? else {
         return Err(serde::de::Error::custom(format!(
             "missing {field} in resume tuple"
         )));
     };
-    let Some(value) = value else {
+    let Some(WireText(value)) = value else {
         return Ok(None);
     };
     if value == "F" {
@@ -947,8 +942,7 @@ impl RecoveryClosed {
             side,
             closed_connection_ids: &self.closed_connection_ids,
         };
-        let bytes = serde_json::to_vec(&canonical).map_err(ControlError::Json)?;
-        Ok(sha256_hex(&bytes))
+        json_digest(&canonical)
     }
 
     /// Verify this record's digest against the authenticated endpoint role.
@@ -993,12 +987,14 @@ pub fn combined_closure_digest(
         });
     }
     let canonical = [&relay.closure_digest, &connector.closure_digest];
-    let bytes = serde_json::to_vec(&canonical).map_err(ControlError::Json)?;
-    Ok(sha256_hex(&bytes))
+    json_digest(&canonical)
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    crate::encode_hex_32(Sha256::digest(bytes).as_ref())
+/// Feed exactly the compact JSON representation to the same digest without
+/// materializing a second copy of the roster or recovery evidence.
+fn json_digest(value: &impl Serialize) -> Result<String, ControlError> {
+    let (digest, _) = crate::control_journal::fingerprint_json(value)?;
+    Ok(crate::encode_hex_32(&digest))
 }
 
 /// ROTATE_REQUEST asks the owner to enter the same serialized rotation
@@ -1324,38 +1320,70 @@ pub struct Resumed {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ResumedWire {
+struct ResumedWire<'a> {
     #[serde(alias = "m")]
     message_id: String,
     #[serde(alias = "r")]
     reply_to: String,
+    // The compact tuple follows the struct's field order. Serde accepts
+    // that sequence and the named object through the same typed reader.
     #[serde(alias = "a")]
-    attempt: Value,
+    attempt: RotationAttemptIdentity,
     #[serde(alias = "s")]
     snapshot_id: String,
     #[serde(alias = "g")]
     stage: ResumeStage,
-    #[serde(alias = "d")]
-    direction: Value,
-    #[serde(alias = "e")]
-    entries: Value,
-    #[serde(default, alias = "p")]
-    replay: OptionalResumedValue,
+    #[serde(alias = "d", borrow)]
+    direction: WireText<'a>,
+    #[serde(alias = "e", deserialize_with = "compact_resume_entries::deserialize")]
+    entries: Vec<ResumeDirectionState>,
+    #[serde(default, alias = "p", borrow)]
+    replay: WireReplay<'a>,
 }
 
+/// Replay may come before the entries it indexes. Borrow the encoded
+/// text until the other fields are available when possible. A legacy array
+/// already carries its stream IDs and can be decoded directly.
 #[derive(Default)]
-struct OptionalResumedValue(Option<Value>);
+enum WireReplay<'a> {
+    #[default]
+    Absent,
+    Ranges(Vec<ReplayRange>),
+    Compact(std::borrow::Cow<'a, str>),
+}
 
-impl<'de> Deserialize<'de> for OptionalResumedValue {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = Value::deserialize(deserializer)?;
-        if value.is_null() {
-            return Err(D::Error::custom("resumed replay must not be null"));
+impl<'de: 'a, 'a> Deserialize<'de> for WireReplay<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = WireReplay<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a replay array or compact replay base64")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Self::Value, A::Error> {
+                legacy_entries(sequence, MAX_REPLAY_RANGES, "replay range list")
+                    .map(WireReplay::Ranges)
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                value: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(WireReplay::Compact(std::borrow::Cow::Borrowed(value)))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value.len() > crate::control::MAX_CONTROL_MESSAGE_BYTES {
+                    return Err(E::custom("replay compact base64 is too long"));
+                }
+                Ok(WireReplay::Compact(std::borrow::Cow::Owned(
+                    value.to_owned(),
+                )))
+            }
         }
-        Ok(Self(Some(value)))
+        deserializer.deserialize_any(Visitor)
     }
 }
 
@@ -1368,238 +1396,113 @@ impl Serialize for CompactAttemptRef<'_> {
     {
         let mut tuple = serializer.serialize_tuple(8)?;
         tuple.serialize_element(&self.0.session_id)?;
-        tuple.serialize_element(&self.0.epoch.to_string())?;
+        tuple.serialize_element(&DecimalU64(self.0.epoch))?;
         tuple.serialize_element(&self.0.owner_id)?;
         tuple.serialize_element(&self.0.rotation_id)?;
-        tuple.serialize_element(&self.0.old_generation.to_string())?;
-        tuple.serialize_element(&self.0.new_generation.to_string())?;
+        tuple.serialize_element(&DecimalU64(self.0.old_generation))?;
+        tuple.serialize_element(&DecimalU64(self.0.new_generation))?;
         tuple.serialize_element(&self.0.old_connection_id)?;
         tuple.serialize_element(&self.0.new_connection_id)?;
         tuple.end()
     }
 }
 
-fn decode_attempt_value(value: Value) -> Result<RotationAttemptIdentity, String> {
-    match value {
-        Value::Array(values) => {
-            if values.len() != 8 {
-                return Err("compact rotation attempt must have 8 fields".to_owned());
-            }
-            let mut values = values.into_iter();
-            let string = |value: Option<Value>, field: &'static str| -> Result<String, String> {
-                match value {
-                    Some(Value::String(value)) => Ok(value),
-                    _ => Err(format!("compact rotation attempt {field} is not a string")),
+/// A RESUMED can refer to entries by index whenever each range has a
+/// corresponding entry in the same direction. Otherwise preserve the
+/// full-width fallback for serde callers.
+struct CompactReplay<'a>(&'a Resumed);
+
+impl Serialize for CompactReplay<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let message = self.0;
+        if !(MAX_REPLAY_RANGES + 1..=MAX_NEGOTIATED_REPLAY_RANGES).contains(&message.replay.len()) {
+            return Err(S::Error::custom(
+                "replay range list is not in compact range",
+            ));
+        }
+        let mut indices = [0_u8; MAX_NEGOTIATED_REPLAY_RANGES];
+        let indexed = message
+            .replay
+            .iter()
+            .zip(&mut indices)
+            .all(|(range, slot)| {
+                if range.direction != message.direction {
+                    return false;
                 }
-            };
-            let session_id = string(values.next(), "session_id")?;
-            let epoch =
-                parse_counter::<serde::de::value::Error>(string(values.next(), "epoch")?, "epoch")
-                    .map_err(|error| error.to_string())?;
-            let owner_id = string(values.next(), "owner_id")?;
-            let rotation_id = string(values.next(), "rotation_id")?;
-            let old_generation = parse_counter::<serde::de::value::Error>(
-                string(values.next(), "old_generation")?,
-                "old_generation",
-            )
-            .map_err(|error| error.to_string())?;
-            let new_generation = parse_counter::<serde::de::value::Error>(
-                string(values.next(), "new_generation")?,
-                "new_generation",
-            )
-            .map_err(|error| error.to_string())?;
-            let old_connection_id = string(values.next(), "old_connection_id")?;
-            let new_connection_id = string(values.next(), "new_connection_id")?;
-            Ok(RotationAttemptIdentity::new(
-                session_id,
-                epoch,
-                owner_id,
-                rotation_id,
-                old_generation,
-                new_generation,
-                old_connection_id,
-                new_connection_id,
-            ))
+                let Some(index) = message
+                    .entries
+                    .binary_search_by_key(&range.stream_id, |entry| entry.stream_id)
+                    .ok()
+                    .and_then(|index| u8::try_from(index).ok())
+                else {
+                    return false;
+                };
+                *slot = index;
+                true
+            });
+        if indexed {
+            let rows = message.replay.iter().zip(&indices).map(|(value, &index)| {
+                let mut record = [0; 17];
+                record[0] = index;
+                record[1..9].copy_from_slice(&value.from.to_be_bytes());
+                record[9..].copy_from_slice(&value.through.to_be_bytes());
+                record
+            });
+            CompactRecords(COMPACT_RESUMED_REPLAY_MARKER, rows).serialize(serializer)
+        } else {
+            let rows = message.replay.iter().map(|value| {
+                let mut record = [0; 25];
+                record[..8].copy_from_slice(&value.stream_id.to_be_bytes());
+                record[8] = direction_byte(value.direction);
+                record[9..17].copy_from_slice(&value.from.to_be_bytes());
+                record[17..].copy_from_slice(&value.through.to_be_bytes());
+                record
+            });
+            CompactRecords(COMPACT_REPLAY_MARKER, rows).serialize(serializer)
         }
-        value => serde_json::from_value(value)
-            .map_err(|error| format!("rotation attempt is malformed: {error}")),
     }
 }
 
-fn decode_direction_value(value: Value) -> Result<Direction, String> {
-    let Value::String(value) = value else {
-        return Err("resumed direction must be a string".to_owned());
-    };
-    match value.as_str() {
-        "r" | "relay_to_connector" => Ok(Direction::RelayToConnector),
-        "c" | "connector_to_relay" => Ok(Direction::ConnectorToRelay),
-        _ => Err("resumed direction is invalid".to_owned()),
-    }
-}
-
-fn decode_resume_entries_value(value: Value) -> Result<Vec<ResumeDirectionState>, String> {
-    match value {
-        Value::Array(values) => {
-            if values.len() > MAX_ROTATION_ROSTER_ENTRIES {
-                return Err("legacy resume roster exceeds 128 entries".to_owned());
-            }
-            values
-                .into_iter()
-                .map(|value| {
-                    serde_json::from_value(value)
-                        .map_err(|error| format!("resume entry is malformed: {error}"))
-                })
-                .collect()
-        }
-        Value::String(value) => {
-            let bytes = decode_compact_bytes(&value, COMPACT_RESUME_MARKER, 77, "resume roster")?;
-            let (records, remainder) = bytes[1..].as_chunks::<77>();
-            debug_assert!(remainder.is_empty());
-            records
-                .iter()
-                .map(|record| {
-                    decode_resume_state::<serde::de::value::Error>(record, "resume entry")
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| error.to_string())
-        }
-        _ => Err("resume entries must be an array or compact base64 string".to_owned()),
-    }
-}
-
-fn encode_compact_replay_ranges(values: &[ReplayRange]) -> Result<Vec<u8>, String> {
-    if values.len() <= MAX_REPLAY_RANGES || values.len() > MAX_NEGOTIATED_REPLAY_RANGES {
-        return Err("replay range list is not in compact range".to_owned());
-    }
-    let mut raw = Vec::with_capacity(1 + values.len() * 25);
-    raw.push(COMPACT_REPLAY_MARKER);
-    for value in values {
-        push_u64(&mut raw, value.stream_id);
-        raw.push(direction_byte(value.direction));
-        push_u64(&mut raw, value.from);
-        push_u64(&mut raw, value.through);
-    }
-    Ok(raw)
-}
-
-fn encode_resumed_replay(
-    values: &[ReplayRange],
+fn decode_replay<E: serde::de::Error>(
+    value: &str,
     entries: &[ResumeDirectionState],
     direction: Direction,
-) -> Result<Vec<u8>, String> {
-    if values.len() <= MAX_REPLAY_RANGES || values.len() > MAX_NEGOTIATED_REPLAY_RANGES {
-        return Err("replay range list is not in compact range".to_owned());
-    }
-    let mut raw = Vec::with_capacity(1 + values.len() * 17);
-    raw.push(COMPACT_RESUMED_REPLAY_MARKER);
-    for value in values {
-        if value.direction != direction {
-            return Err("replay range direction does not match resumed direction".to_owned());
-        }
-        let index = entries
-            .binary_search_by_key(&value.stream_id, |entry| entry.stream_id)
-            .map_err(|_| "replay range stream is absent from resume entries".to_owned())?;
-        let index = u8::try_from(index).map_err(|_| "resume entry index exceeds 255".to_owned())?;
-        raw.push(index);
-        push_u64(&mut raw, value.from);
-        push_u64(&mut raw, value.through);
-    }
-    Ok(raw)
-}
-
-fn decode_replay_value(
-    value: Value,
-    entries: &[ResumeDirectionState],
-    direction: Direction,
-) -> Result<Vec<ReplayRange>, String> {
-    match value {
-        Value::Array(values) => {
-            if values.len() > MAX_REPLAY_RANGES {
-                return Err("legacy replay range list exceeds 128 entries".to_owned());
-            }
-            values
-                .into_iter()
-                .map(|value| {
-                    serde_json::from_value(value)
-                        .map_err(|error| format!("replay range is malformed: {error}"))
+) -> Result<Vec<ReplayRange>, E> {
+    // Peek at the first quartet to select the record width. The decoder
+    // below still checks the marker and the entire canonical string.
+    let head = value
+        .as_bytes()
+        .get(..4)
+        .ok_or_else(|| E::custom("replay compact base64 is too short"))?;
+    let mut first = [0; 3];
+    STANDARD
+        .decode_slice(head, &mut first)
+        .map_err(|_| E::custom("replay compact marker is invalid"))?;
+    match first[0] {
+        COMPACT_RESUMED_REPLAY_MARKER => {
+            decode_compact::<17, _, _>(value, first[0], "resumed replay", |record| {
+                let entry = entries
+                    .get(usize::from(record[0]))
+                    .ok_or_else(|| E::custom("resumed replay stream index is out of range"))?;
+                Ok(ReplayRange {
+                    stream_id: entry.stream_id,
+                    direction,
+                    from: read_u64(&record[1..9]),
+                    through: read_u64(&record[9..]),
                 })
-                .collect()
+            })
         }
-        Value::String(value) => {
-            if value.len() > 32 * 1024 {
-                return Err("replay compact base64 is too long".to_owned());
-            }
-            let bytes = STANDARD
-                .decode(&value)
-                .map_err(|_| "replay compact base64 is malformed".to_owned())?;
-            if STANDARD.encode(&bytes) != value {
-                return Err("replay compact base64 is not canonical".to_owned());
-            }
-            let Some(marker) = bytes.first().copied() else {
-                return Err("replay compact base64 is empty".to_owned());
-            };
-            match marker {
-                COMPACT_RESUMED_REPLAY_MARKER => {
-                    let count = bytes.len().saturating_sub(1);
-                    if count == 0 || !count.is_multiple_of(17) {
-                        return Err("resumed replay compact record width is invalid".to_owned());
-                    }
-                    let count = count / 17;
-                    if !(MAX_REPLAY_RANGES + 1..=MAX_NEGOTIATED_REPLAY_RANGES).contains(&count) {
-                        return Err("resumed replay compact entry count is invalid".to_owned());
-                    }
-                    let (records, remainder) = bytes[1..].as_chunks::<17>();
-                    debug_assert!(remainder.is_empty());
-                    records
-                        .iter()
-                        .map(|record| {
-                            let index = usize::from(record[0]);
-                            let Some(entry) = entries.get(index) else {
-                                return Err(
-                                    "resumed replay stream index is out of range".to_owned()
-                                );
-                            };
-                            Ok(ReplayRange {
-                                stream_id: entry.stream_id,
-                                direction,
-                                from: read_u64(&record[1..9]),
-                                through: read_u64(&record[9..]),
-                            })
-                        })
-                        .collect()
-                }
-                COMPACT_REPLAY_MARKER => {
-                    if bytes.len() > 32 * 1024 {
-                        return Err("replay compact base64 is too long".to_owned());
-                    }
-                    let payload = bytes.len().saturating_sub(1);
-                    if payload == 0 || !payload.is_multiple_of(25) {
-                        return Err("replay compact record width is invalid".to_owned());
-                    }
-                    let count = payload / 25;
-                    if !(MAX_REPLAY_RANGES + 1..=MAX_NEGOTIATED_REPLAY_RANGES).contains(&count) {
-                        return Err("replay compact entry count is invalid".to_owned());
-                    }
-                    let (records, remainder) = bytes[1..].as_chunks::<25>();
-                    debug_assert!(remainder.is_empty());
-                    records
-                        .iter()
-                        .map(|record| {
-                            let direction = parse_direction(record[8])
-                                .ok_or_else(|| "replay range direction is invalid".to_owned())?;
-                            Ok(ReplayRange {
-                                stream_id: read_u64(&record[..8]),
-                                direction,
-                                from: read_u64(&record[9..17]),
-                                through: read_u64(&record[17..]),
-                            })
-                        })
-                        .collect()
-                }
-                _ => Err("replay compact marker is invalid".to_owned()),
-            }
-        }
-        _ => Err("replay must be an array or compact base64 string".to_owned()),
+        COMPACT_REPLAY_MARKER => decode_compact::<25, _, _>(value, first[0], "replay", |record| {
+            let direction = parse_direction(record[8])
+                .ok_or_else(|| E::custom("replay range direction is invalid"))?;
+            Ok(ReplayRange {
+                stream_id: read_u64(&record[..8]),
+                direction,
+                from: read_u64(&record[9..17]),
+                through: read_u64(&record[17..]),
+            })
+        }),
+        _ => Err(E::custom("replay compact marker is invalid")),
     }
 }
 
@@ -1633,18 +1536,13 @@ impl Serialize for Resumed {
         if self.entries.len() <= MAX_ROTATION_ROSTER_ENTRIES {
             state.serialize_field(if compact { "e" } else { "entries" }, &self.entries)?;
         } else {
-            let raw = encode_resume_entries(&self.entries).map_err(S::Error::custom)?;
-            state.serialize_field(if compact { "e" } else { "entries" }, &STANDARD.encode(raw))?;
+            state.serialize_field("e", &CompactResumeEntries(&self.entries))?;
         }
         if !self.replay.is_empty() {
             if self.replay.len() <= MAX_REPLAY_RANGES {
                 state.serialize_field(if compact { "p" } else { "replay" }, &self.replay)?;
             } else {
-                let raw = encode_resumed_replay(&self.replay, &self.entries, self.direction)
-                    .or_else(|_| encode_compact_replay_ranges(&self.replay))
-                    .map_err(S::Error::custom)?;
-                state
-                    .serialize_field(if compact { "p" } else { "replay" }, &STANDARD.encode(raw))?;
+                state.serialize_field("p", &CompactReplay(self))?;
             }
         }
         state.end()
@@ -1657,20 +1555,21 @@ impl<'de> Deserialize<'de> for Resumed {
         D: Deserializer<'de>,
     {
         let wire = ResumedWire::deserialize(deserializer)?;
-        let attempt = decode_attempt_value(wire.attempt).map_err(D::Error::custom)?;
-        let direction = decode_direction_value(wire.direction).map_err(D::Error::custom)?;
-        let entries = decode_resume_entries_value(wire.entries).map_err(D::Error::custom)?;
-        let replay = wire
-            .replay
-            .0
-            .map(|value| decode_replay_value(value, &entries, direction))
-            .transpose()
-            .map_err(D::Error::custom)?
-            .unwrap_or_default();
+        let direction = match wire.direction.0.as_ref() {
+            "r" | "relay_to_connector" => Direction::RelayToConnector,
+            "c" | "connector_to_relay" => Direction::ConnectorToRelay,
+            _ => return Err(D::Error::custom("resumed direction is invalid")),
+        };
+        let entries = wire.entries;
+        let replay = match wire.replay {
+            WireReplay::Absent => Vec::new(),
+            WireReplay::Ranges(ranges) => ranges,
+            WireReplay::Compact(text) => decode_replay(&text, &entries, direction)?,
+        };
         Ok(Self {
             message_id: wire.message_id,
             reply_to: wire.reply_to,
-            attempt,
+            attempt: wire.attempt,
             snapshot_id: wire.snapshot_id,
             stage: wire.stage,
             direction,
@@ -2106,52 +2005,128 @@ const COMPACT_RESUME_MARKER: u8 = 0x55;
 const COMPACT_REPLAY_MARKER: u8 = 0x52;
 const COMPACT_RESUMED_REPLAY_MARKER: u8 = 0x53;
 
-/// Decode one canonical compact base64 value.  Compact values are reserved
-/// for the >128 form, which makes an accidentally compact legacy message a
-/// protocol error instead of a silently accepted alternate spelling.
-fn decode_compact<E: serde::de::Error>(
-    value: &str,
-    marker: u8,
-    width: usize,
-    field: &'static str,
-) -> Result<Vec<u8>, E> {
-    decode_compact_bytes(value, marker, width, field).map_err(E::custom)
-}
+/// 768 bytes encode as 1024 characters without padding. This accommodates
+/// every record width and bounds scratch independently of the roster size.
+const RAW_BLOCK: usize = 768;
+const BASE64_BLOCK: usize = RAW_BLOCK / 3 * 4;
+const MAX_RECORD_WIDTH: usize = 77;
 
-fn decode_compact_bytes(
+/// Decode an exact roster into its final vector. Validate the length and
+/// declared count before reserving space. Each nonfinal block must be
+/// unpadded, and only a partial record carries over to the next block.
+fn decode_compact<const WIDTH: usize, T, E: serde::de::Error>(
     value: &str,
     marker: u8,
-    width: usize,
     field: &'static str,
-) -> Result<Vec<u8>, String> {
-    if value.is_empty() || value.len() > 32 * 1024 {
-        return Err(format!("{field} compact base64 has an invalid length"));
-    }
-    let bytes = STANDARD
-        .decode(value)
-        .map_err(|_| format!("{field} compact base64 is malformed"))?;
-    if STANDARD.encode(&bytes) != value {
-        return Err(format!("{field} compact base64 is not canonical"));
-    }
-    if bytes.first().copied() != Some(marker) {
-        return Err(format!("{field} compact marker is invalid"));
-    }
-    let payload_len = bytes.len().saturating_sub(1);
-    if payload_len == 0 || !payload_len.is_multiple_of(width) {
-        return Err(format!("{field} compact record width is invalid"));
-    }
-    let count = payload_len / width;
-    if !(MAX_ROTATION_ROSTER_ENTRIES + 1..=MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES).contains(&count)
+    parse: impl Fn(&[u8; WIDTH]) -> Result<T, E>,
+) -> Result<Vec<T>, E> {
+    const { assert!(WIDTH != 0 && WIDTH <= MAX_RECORD_WIDTH) };
+    if value.is_empty()
+        || value.len() > crate::control::MAX_CONTROL_MESSAGE_BYTES
+        || !value.len().is_multiple_of(4)
     {
-        return Err(format!(
-            "{field} compact entry count is outside the negotiated range"
-        ));
+        return Err(E::custom(format!(
+            "{field} compact base64 has an invalid length"
+        )));
     }
-    Ok(bytes)
+    let padding = usize::from(value.ends_with('=')) + usize::from(value.ends_with("=="));
+    let payload = value.len() / 4 * 3 - padding - 1;
+    let count = payload / WIDTH;
+    if !payload.is_multiple_of(WIDTH)
+        || !(MAX_ROTATION_ROSTER_ENTRIES + 1..=MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES)
+            .contains(&count)
+    {
+        return Err(E::custom(format!(
+            "{field} compact record count or width is invalid"
+        )));
+    }
+    let mut entries = Vec::with_capacity(count);
+    let mut raw = [0; RAW_BLOCK + MAX_RECORD_WIDTH];
+    let mut canonical = [0; BASE64_BLOCK];
+    let mut carry = 0;
+    for (index, chunk) in value.as_bytes().chunks(BASE64_BLOCK).enumerate() {
+        let n = STANDARD
+            .decode_slice(chunk, &mut raw[carry..])
+            .map_err(|_| E::custom(format!("{field} compact base64 is malformed")))?;
+        let len = STANDARD
+            .encode_slice(&raw[carry..carry + n], &mut canonical)
+            .map_err(|_| E::custom("compact base64 block overflow"))?;
+        let last = (index + 1) * BASE64_BLOCK >= value.len();
+        if &canonical[..len] != chunk || (!last && n != RAW_BLOCK) {
+            return Err(E::custom(format!(
+                "{field} compact base64 is not canonical"
+            )));
+        }
+        let first = index == 0;
+        if first && raw[0] != marker {
+            return Err(E::custom(format!("{field} compact marker is invalid")));
+        }
+        let end = carry + n;
+        let (records, remainder) = raw[usize::from(first)..end].as_chunks::<WIDTH>();
+        for record in records {
+            entries.push(parse(record)?);
+        }
+        carry = remainder.len();
+        raw.copy_within(end - carry..end, 0);
+    }
+    debug_assert_eq!(entries.len(), count);
+    debug_assert_eq!(carry, 0);
+    Ok(entries)
 }
 
-fn serialize_compact<S: Serializer>(raw: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_str(&STANDARD.encode(raw))
+/// Emit a marker and fixed-width records as one canonical base64 string.
+/// Only the last block may be padded, including when a record straddles
+/// blocks. The journal's digest writer consumes the same chunks as JSON.
+struct CompactRecords<I>(u8, I);
+
+impl<const WIDTH: usize, I: Iterator<Item = [u8; WIDTH]> + Clone> fmt::Display
+    for CompactRecords<I>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const { assert!(WIDTH != 0 && WIDTH <= MAX_RECORD_WIDTH) };
+        let mut buf = [0_u8; RAW_BLOCK];
+        buf[0] = self.0;
+        let mut used = 1;
+        for record in self.1.clone() {
+            let (head, tail) = record.split_at((RAW_BLOCK - used).min(WIDTH));
+            buf[used..used + head.len()].copy_from_slice(head);
+            used += head.len();
+            if used == RAW_BLOCK {
+                fmt::Display::fmt(&Base64Display::new(&buf, &STANDARD), f)?;
+                used = tail.len();
+                buf[..used].copy_from_slice(tail);
+            }
+        }
+        fmt::Display::fmt(&Base64Display::new(&buf[..used], &STANDARD), f)
+    }
+}
+
+impl<I> Serialize for CompactRecords<I>
+where
+    Self: fmt::Display,
+{
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// A legacy message can have an empty or very short roster. Allocate
+/// according to the received entries, never an unbounded size hint.
+fn legacy_entries<'de, A: SeqAccess<'de>, T: Deserialize<'de>>(
+    mut sequence: A,
+    limit: usize,
+    field: &str,
+) -> Result<Vec<T>, A::Error> {
+    let mut values = Vec::with_capacity(sequence.size_hint().unwrap_or(0).min(limit));
+    while let Some(value) = sequence.next_element()? {
+        if values.len() == limit {
+            return Err(serde::de::Error::custom(format!(
+                "legacy {field} exceeds {limit} entries"
+            )));
+        }
+        values.push(value);
+    }
+    Ok(values)
 }
 
 fn parse_direction(byte: u8) -> Option<Direction> {
@@ -2167,10 +2142,6 @@ fn direction_byte(direction: Direction) -> u8 {
         Direction::RelayToConnector => 0,
         Direction::ConnectorToRelay => 1,
     }
-}
-
-fn push_u64(raw: &mut Vec<u8>, value: u64) {
-    raw.extend_from_slice(&value.to_be_bytes());
 }
 
 fn read_u64(bytes: &[u8]) -> u64 {
@@ -2201,9 +2172,9 @@ fn terminal_from_code<E: serde::de::Error>(
     }
 }
 
-fn push_resume_state(raw: &mut Vec<u8>, state: &ResumeDirectionState) -> Result<(), String> {
-    state.validate().map_err(|error| error.to_string())?;
-    for value in [
+fn resume_record(state: &ResumeDirectionState) -> [u8; 77] {
+    let mut record = [0; 77];
+    for (slot, value) in record.as_chunks_mut::<8>().0.iter_mut().zip([
         state.stream_id,
         state.last_emitted,
         state.peer_acked,
@@ -2213,13 +2184,13 @@ fn push_resume_state(raw: &mut Vec<u8>, state: &ResumeDirectionState) -> Result<
         state.received_bytes,
         state.send_credit,
         state.receive_credit,
-    ] {
-        push_u64(raw, value);
+    ]) {
+        slot.copy_from_slice(&value.to_be_bytes());
     }
     let packed = u64::from(terminal_code(state.send_terminal))
         | (u64::from(terminal_code(state.receive_terminal)) << 17);
-    raw.extend_from_slice(&packed.to_be_bytes()[3..]);
-    Ok(())
+    record[72..].copy_from_slice(&packed.to_be_bytes()[3..]);
+    record
 }
 
 fn decode_resume_state<E: serde::de::Error>(
@@ -2271,21 +2242,13 @@ mod compact_stream_ids {
         S: Serializer,
     {
         if values.len() <= MAX_ROTATION_ROSTER_ENTRIES {
-            return values
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .serialize(serializer);
+            return serializer.collect_seq(values.iter().copied().map(DecimalU64));
         }
         if values.len() > MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES {
             return Err(S::Error::custom("stream roster exceeds negotiated bound"));
         }
-        let mut raw = Vec::with_capacity(1 + values.len() * 8);
-        raw.push(COMPACT_STREAM_IDS_MARKER);
-        for value in values {
-            push_u64(&mut raw, *value);
-        }
-        serialize_compact(&raw, serializer)
+        let rows = values.iter().map(|value| value.to_be_bytes());
+        CompactRecords(COMPACT_STREAM_IDS_MARKER, rows).serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<u64>, D::Error>
@@ -2300,18 +2263,21 @@ mod compact_stream_ids {
                 formatter.write_str("a legacy stream-ID array or compact roster base64")
             }
 
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut values = Vec::with_capacity(MAX_ROTATION_ROSTER_ENTRIES);
-                while let Some(value) = sequence.next_element::<String>()? {
+            fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Self::Value, A::Error> {
+                let mut sequence = sequence;
+                let mut values = Vec::with_capacity(
+                    sequence
+                        .size_hint()
+                        .unwrap_or(0)
+                        .min(MAX_ROTATION_ROSTER_ENTRIES),
+                );
+                while let Some(DecimalU64(value)) = sequence.next_element()? {
                     if values.len() == MAX_ROTATION_ROSTER_ENTRIES {
                         return Err(serde::de::Error::custom(
                             "legacy stream roster exceeds 128 entries",
                         ));
                     }
-                    values.push(parse_counter(value, "stream_id")?);
+                    values.push(value);
                 }
                 Ok(values)
             }
@@ -2320,10 +2286,12 @@ mod compact_stream_ids {
             where
                 E: serde::de::Error,
             {
-                let bytes = decode_compact(value, COMPACT_STREAM_IDS_MARKER, 8, "stream roster")?;
-                let (records, remainder) = bytes[1..].as_chunks::<8>();
-                debug_assert!(remainder.is_empty());
-                Ok(records.iter().map(|record| read_u64(record)).collect())
+                decode_compact::<8, _, _>(
+                    value,
+                    COMPACT_STREAM_IDS_MARKER,
+                    "stream roster",
+                    |row| Ok(read_u64(row)),
+                )
             }
         }
         deserializer.deserialize_any(Visitor)
@@ -2343,14 +2311,14 @@ mod compact_fences {
         if values.len() > MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES {
             return Err(S::Error::custom("fence roster exceeds negotiated bound"));
         }
-        let mut raw = Vec::with_capacity(1 + values.len() * 17);
-        raw.push(COMPACT_FENCES_MARKER);
-        for value in values {
-            push_u64(&mut raw, value.stream_id);
-            raw.push(direction_byte(value.direction));
-            push_u64(&mut raw, value.last_emitted);
-        }
-        serialize_compact(&raw, serializer)
+        let rows = values.iter().map(|value| {
+            let mut record = [0; 17];
+            record[..8].copy_from_slice(&value.stream_id.to_be_bytes());
+            record[8] = direction_byte(value.direction);
+            record[9..].copy_from_slice(&value.last_emitted.to_be_bytes());
+            record
+        });
+        CompactRecords(COMPACT_FENCES_MARKER, rows).serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<StreamFence>, D::Error>
@@ -2365,42 +2333,23 @@ mod compact_fences {
                 formatter.write_str("a legacy fence array or compact fence base64")
             }
 
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut values = Vec::with_capacity(MAX_ROTATION_ROSTER_ENTRIES);
-                while let Some(value) = sequence.next_element::<StreamFence>()? {
-                    if values.len() == MAX_ROTATION_ROSTER_ENTRIES {
-                        return Err(serde::de::Error::custom(
-                            "legacy fence roster exceeds 128 entries",
-                        ));
-                    }
-                    values.push(value);
-                }
-                Ok(values)
+            fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Self::Value, A::Error> {
+                legacy_entries(sequence, MAX_ROTATION_ROSTER_ENTRIES, "fence roster")
             }
 
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
-                let bytes = decode_compact(value, COMPACT_FENCES_MARKER, 17, "fence roster")?;
-                let (records, remainder) = bytes[1..].as_chunks::<17>();
-                debug_assert!(remainder.is_empty());
-                records
-                    .iter()
-                    .map(|record| {
-                        let direction = parse_direction(record[8]).ok_or_else(|| {
-                            E::custom("fence roster contains an invalid direction")
-                        })?;
-                        Ok(StreamFence::new(
-                            read_u64(&record[..8]),
-                            direction,
-                            read_u64(&record[9..]),
-                        ))
-                    })
-                    .collect()
+                decode_compact::<17, _, _>(value, COMPACT_FENCES_MARKER, "fence roster", |record| {
+                    let direction = parse_direction(record[8])
+                        .ok_or_else(|| E::custom("fence roster contains an invalid direction"))?;
+                    Ok(StreamFence::new(
+                        read_u64(&record[..8]),
+                        direction,
+                        read_u64(&record[9..]),
+                    ))
+                })
             }
         }
         deserializer.deserialize_any(Visitor)
@@ -2420,13 +2369,13 @@ mod compact_acks {
         if values.len() > MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES {
             return Err(S::Error::custom("ack roster exceeds negotiated bound"));
         }
-        let mut raw = Vec::with_capacity(1 + values.len() * 16);
-        raw.push(COMPACT_ACKS_MARKER);
-        for value in values {
-            push_u64(&mut raw, value.stream_id);
-            push_u64(&mut raw, value.acknowledged);
-        }
-        serialize_compact(&raw, serializer)
+        let rows = values.iter().map(|value| {
+            let mut record = [0; 16];
+            record[..8].copy_from_slice(&value.stream_id.to_be_bytes());
+            record[8..].copy_from_slice(&value.acknowledged.to_be_bytes());
+            record
+        });
+        CompactRecords(COMPACT_ACKS_MARKER, rows).serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<StreamAck>, D::Error>
@@ -2441,33 +2390,17 @@ mod compact_acks {
                 formatter.write_str("a legacy ACK array or compact ACK base64")
             }
 
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut values = Vec::with_capacity(MAX_ROTATION_ROSTER_ENTRIES);
-                while let Some(value) = sequence.next_element::<StreamAck>()? {
-                    if values.len() == MAX_ROTATION_ROSTER_ENTRIES {
-                        return Err(serde::de::Error::custom(
-                            "legacy ACK roster exceeds 128 entries",
-                        ));
-                    }
-                    values.push(value);
-                }
-                Ok(values)
+            fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Self::Value, A::Error> {
+                legacy_entries(sequence, MAX_ROTATION_ROSTER_ENTRIES, "ACK roster")
             }
 
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
-                let bytes = decode_compact(value, COMPACT_ACKS_MARKER, 16, "ACK roster")?;
-                let (records, remainder) = bytes[1..].as_chunks::<16>();
-                debug_assert!(remainder.is_empty());
-                Ok(records
-                    .iter()
-                    .map(|record| StreamAck::new(read_u64(&record[..8]), read_u64(&record[8..])))
-                    .collect())
+                decode_compact::<16, _, _>(value, COMPACT_ACKS_MARKER, "ACK roster", |row| {
+                    Ok(StreamAck::new(read_u64(&row[..8]), read_u64(&row[8..])))
+                })
             }
         }
         deserializer.deserialize_any(Visitor)
@@ -2484,11 +2417,7 @@ mod compact_resume_entries {
         if values.len() <= MAX_ROTATION_ROSTER_ENTRIES {
             return values.serialize(serializer);
         }
-        if values.len() > MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES {
-            return Err(S::Error::custom("resume roster exceeds negotiated bound"));
-        }
-        let raw = encode_resume_entries(values).map_err(S::Error::custom)?;
-        serialize_compact(&raw, serializer)
+        CompactResumeEntries(values).serialize(serializer)
     }
 
     pub fn deserialize<'de, D>(deserializer: D) -> Result<Vec<ResumeDirectionState>, D::Error>
@@ -2503,51 +2432,41 @@ mod compact_resume_entries {
                 formatter.write_str("a legacy resume array or compact resume base64")
             }
 
-            fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
-            where
-                A: SeqAccess<'de>,
-            {
-                let mut values = Vec::with_capacity(MAX_ROTATION_ROSTER_ENTRIES);
-                while let Some(value) = sequence.next_element::<ResumeDirectionState>()? {
-                    if values.len() == MAX_ROTATION_ROSTER_ENTRIES {
-                        return Err(serde::de::Error::custom(
-                            "legacy resume roster exceeds 128 entries",
-                        ));
-                    }
-                    values.push(value);
-                }
-                Ok(values)
+            fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<Self::Value, A::Error> {
+                legacy_entries(sequence, MAX_ROTATION_ROSTER_ENTRIES, "resume roster")
             }
 
             fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
             where
                 E: serde::de::Error,
             {
-                let bytes = decode_compact(value, COMPACT_RESUME_MARKER, 77, "resume roster")?;
-                let (records, remainder) = bytes[1..].as_chunks::<77>();
-                debug_assert!(remainder.is_empty());
-                records
-                    .iter()
-                    .map(|record| decode_resume_state(record, "resume entry"))
-                    .collect()
+                decode_compact::<77, _, _>(
+                    value,
+                    COMPACT_RESUME_MARKER,
+                    "resume roster",
+                    |record| decode_resume_state(record, "resume entry"),
+                )
             }
         }
         deserializer.deserialize_any(Visitor)
     }
 }
 
-fn encode_resume_entries(values: &[ResumeDirectionState]) -> Result<Vec<u8>, String> {
-    if values.len() <= MAX_ROTATION_ROSTER_ENTRIES
-        || values.len() > MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES
-    {
-        return Err("resume roster is not in compact range".to_owned());
+struct CompactResumeEntries<'a>(&'a [ResumeDirectionState]);
+
+impl Serialize for CompactResumeEntries<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if !(MAX_ROTATION_ROSTER_ENTRIES + 1..=MAX_NEGOTIATED_ROTATION_ROSTER_ENTRIES)
+            .contains(&self.0.len())
+        {
+            return Err(S::Error::custom("resume roster is not in compact range"));
+        }
+        for entry in self.0 {
+            entry.validate().map_err(S::Error::custom)?;
+        }
+        CompactRecords(COMPACT_RESUME_MARKER, self.0.iter().map(resume_record))
+            .serialize(serializer)
     }
-    let mut raw = Vec::with_capacity(1 + values.len() * 77);
-    raw.push(COMPACT_RESUME_MARKER);
-    for value in values {
-        push_resume_state(&mut raw, value)?;
-    }
-    Ok(raw)
 }
 
 #[cfg(test)]
@@ -2556,6 +2475,7 @@ mod tests {
     use crate::control::{
         ControlMessage, MAX_CONTROL_MESSAGE_BYTES, decode_control, encode_control,
     };
+    use sha2::{Digest, Sha256};
 
     fn attempt() -> RotationAttemptIdentity {
         RotationAttemptIdentity::new("session", 7, "owner", "rotation", 3, 4, "old", "new")
@@ -2810,6 +2730,285 @@ mod tests {
         assert_eq!(decode_control(&encoded).expect("round trip"), message);
         assert!(format!("{message:?}").contains("<redacted>"));
         assert!(!format!("{message:?}").contains("secret-reconnect"));
+    }
+
+    fn resumed_with_replay(count: u64) -> Resumed {
+        let direction = Direction::RelayToConnector;
+        Resumed {
+            message_id: "m".into(),
+            reply_to: "reply".into(),
+            attempt: attempt(),
+            snapshot_id: "snap".into(),
+            stage: ResumeStage::Snapshot,
+            direction,
+            entries: (1..=count)
+                .map(|id| direction_state(direction, id))
+                .collect(),
+            replay: (1..=count)
+                .map(|stream_id| ReplayRange {
+                    stream_id,
+                    direction,
+                    from: 9,
+                    through: 11,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn journaled_requests_match_wire_bytes_and_respect_limits() {
+        use crate::control::encode_control_with_roster_limit;
+        use crate::control_journal::{CanonicalRequest, ControlJournal, JournalError, Observation};
+        for count in [0, 1, 128, 129, 256] {
+            let mut row = resumed_with_replay(count);
+            row.snapshot_id = "quotes\" and \\ are escaped".into();
+            let message = ControlMessage::Resumed(row.clone());
+            let bytes = encode_control_with_roster_limit(&message, 256).unwrap();
+            let (digest, length) = crate::control_journal::fingerprint_json(&message).unwrap();
+            assert_eq!(length, bytes.len());
+            assert_eq!(digest, <[u8; 32]>::from(Sha256::digest(&bytes)));
+            if count > 128 {
+                assert!(CanonicalRequest::new(&message, 128).is_err());
+            }
+            let mut journal = ControlJournal::new(1, 4096, 0, 10).unwrap();
+            let observe = |journal: &mut ControlJournal, now| {
+                journal.observe_request(CanonicalRequest::new(&message, 256).unwrap(), now)
+            };
+            assert_eq!(observe(&mut journal, 1), Ok(Observation::New));
+            let charge = journal.used_bytes();
+            assert_eq!(
+                journal.observe(message.message_id(), &bytes, 2),
+                Ok(Observation::PendingDuplicate)
+            );
+            assert_eq!(journal.used_bytes(), charge);
+            journal.complete(message.message_id(), b"reply", 3).unwrap();
+            assert_eq!(
+                observe(&mut journal, 4),
+                Ok(Observation::CompletedDuplicate)
+            );
+            row.snapshot_id.push('x');
+            let changed = ControlMessage::Resumed(row);
+            assert_eq!(
+                journal.observe_request(CanonicalRequest::new(&changed, 256).unwrap(), 5),
+                Err(JournalError::ConflictingMessage)
+            );
+            assert_eq!(observe(&mut journal, 4), Err(JournalError::ClockReversed));
+            assert_eq!(observe(&mut journal, 10), Err(JournalError::Expired));
+        }
+        let mut large = resumed_with_replay(128);
+        large.entries = (1..=128).map(worst_direction_state).collect();
+        let message = ControlMessage::Resumed(large);
+        assert!(matches!(
+            encode_control(&message),
+            Err(ControlError::MessageTooLarge { .. })
+        ));
+        assert!(matches!(
+            CanonicalRequest::new(&message, 128),
+            Err(ControlError::MessageTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn resumed_reads_both_formats_even_when_replay_precedes_entries() {
+        use crate::control::{decode_control_with_roster_limit, encode_control_with_roster_limit};
+        for count in [0, 1, 128, 129, 256] {
+            let expected = resumed_with_replay(count);
+            let message = ControlMessage::Resumed(expected.clone());
+            let wire = encode_control_with_roster_limit(&message, 256).unwrap();
+            assert_eq!(
+                decode_control_with_roster_limit(&wire, 256).unwrap(),
+                message
+            );
+            if count > 128 {
+                assert!(decode_control(&wire).is_err());
+            }
+            let mut value = serde_json::to_value(&expected).unwrap();
+            let fields = value.as_object_mut().unwrap();
+            let replay = fields.remove(if count > 128 { "p" } else { "replay" });
+            let encoded = serde_json::to_string(&fields).unwrap();
+            let reordered = match replay {
+                Some(ranges) => {
+                    format!(r#"{{"replay":{ranges},"type":"RESUMED",{}"#, &encoded[1..])
+                }
+                None => format!(r#"{{"replay":[],"type":"RESUMED",{}"#, &encoded[1..]),
+            };
+            assert_eq!(
+                decode_control_with_roster_limit(reordered.as_bytes(), 256).unwrap(),
+                message
+            );
+        }
+    }
+
+    #[test]
+    fn resumed_rejects_malformed_tuples_counters_and_ranges() {
+        use serde_json::{Value, json};
+        let active = serde_json::to_value(resumed_with_replay(1)).unwrap();
+        for (key, replacement) in [
+            ("entries", json!(null)),
+            ("entries", json!(vec![active["entries"][0].clone(); 129])),
+            ("replay", json!(null)),
+            ("replay", json!(vec![active["replay"][0].clone(); 129])),
+            ("replay", json!(["short"])),
+            (
+                "attempt",
+                json!(["session", "7", "owner", "rotation", "3", "4", "old"]),
+            ),
+            (
+                "attempt",
+                json!([
+                    "session", "7", "owner", "rotation", "3", "4", "old", "new", "extra"
+                ]),
+            ),
+            (
+                "attempt",
+                json!(["session", 7, "owner", "rotation", "3", "4", "old", "new"]),
+            ),
+            ("direction", json!({"r":null})),
+        ] {
+            let mut row = active.clone();
+            row[key] = replacement;
+            assert!(serde_json::from_value::<Resumed>(row).is_err(), "{key}");
+        }
+        for col in 0..9 {
+            for invalid in [
+                json!(3),
+                json!(""),
+                json!("03"),
+                json!("+1"),
+                json!("18446744073709551616"),
+            ] {
+                let mut row = active.clone();
+                row["entries"][0][col] = invalid;
+                assert!(serde_json::from_value::<Resumed>(row).is_err());
+            }
+        }
+        for invalid in ["R:", "R:00", "R:65536", "F:1", "-"] {
+            let mut row = active.clone();
+            row["entries"][0][9] = Value::from(invalid);
+            assert!(serde_json::from_value::<Resumed>(row).is_err());
+        }
+        let mut entry = direction_state(Direction::RelayToConnector, 1);
+        entry.send_terminal = Some(TerminalState::Reset { reason: u16::MAX });
+        entry.receive_terminal = None;
+        let wire = serde_json::to_string(&entry).unwrap();
+        assert!(wire.ends_with(r#","R:65535",null]"#));
+        let escaped = wire.replace("R:", r#"R\u003a"#);
+        assert_eq!(
+            serde_json::from_str::<ResumeDirectionState>(&escaped).unwrap(),
+            entry
+        );
+    }
+
+    #[test]
+    fn direction_accepts_escaped_names_and_rejects_compact_aliases_outside_resumed() {
+        for input in [r#""relay_to_connector""#, r#""relay_to_\u0063onnector""#] {
+            assert_eq!(
+                serde_json::from_str::<Direction>(input).unwrap(),
+                Direction::RelayToConnector
+            );
+        }
+        for input in [r#""r""#, r#""c""#, r#"{"connector_to_relay":null}"#] {
+            assert!(serde_json::from_str::<Direction>(input).is_err());
+        }
+        let row = resumed_with_replay(1);
+        let encoded = serde_json::to_string(&row)
+            .unwrap()
+            .replace("relay_to_connector", r#"relay_to_\u0063onnector"#);
+        assert_eq!(
+            serde_json::from_reader::<_, Resumed>(encoded.as_bytes()).unwrap(),
+            row
+        );
+    }
+
+    #[test]
+    fn compact_rosters_keep_canonical_block_boundaries() {
+        // Every tail length modulo three, through all raw block boundaries.
+        // Compare the serializer with a single base64 operation on an
+        // independent marker and payload. Decode also covers non-borrowing IO.
+        for count in 129..=256 {
+            let roster = StreamRoster::new("s", (1..=count).collect());
+            let mut expected = vec![COMPACT_STREAM_IDS_MARKER];
+            for &id in &roster.stream_ids {
+                expected.extend_from_slice(&id.to_be_bytes());
+            }
+            let json = serde_json::to_value(&roster).unwrap();
+            assert_eq!(json["stream_ids"], STANDARD.encode(&expected));
+            assert_eq!(
+                serde_json::from_value::<StreamRoster>(json).unwrap(),
+                roster
+            );
+
+            let msg = resumed_with_replay(count);
+            let wire = serde_json::to_vec(&msg).unwrap();
+            assert_eq!(serde_json::from_slice::<Resumed>(&wire).unwrap(), msg);
+            assert_eq!(
+                serde_json::from_reader::<_, Resumed>(&wire[..]).unwrap(),
+                msg
+            );
+        }
+    }
+
+    #[test]
+    fn internal_base64_padding_cannot_terminate_a_record_block_early() {
+        let roster = StreamRoster::new("s", (1..=256).collect());
+        let mut json = serde_json::to_value(&roster).unwrap();
+        let mut encoded = json["stream_ids"].as_str().unwrap().to_string();
+        // 'AA==' is canonical in isolation but padding can appear only in
+        // the last quartet of the entire field.
+        encoded.replace_range(BASE64_BLOCK - 4..BASE64_BLOCK, "AA==");
+        json["stream_ids"] = encoded.into();
+        assert!(serde_json::from_value::<StreamRoster>(json).is_err());
+    }
+
+    #[test]
+    fn compact_replay_fallback_keeps_explicit_stream_ids() {
+        let mut message = resumed_with_replay(129);
+        message.replay.last_mut().unwrap().stream_id = 512;
+        let json = serde_json::to_value(&message).unwrap();
+        let bytes = STANDARD.decode(json["p"].as_str().unwrap()).unwrap();
+        assert_eq!(bytes[0], COMPACT_REPLAY_MARKER);
+        assert_eq!(serde_json::from_value::<Resumed>(json).unwrap(), message);
+    }
+
+    #[test]
+    fn compact_replay_requires_a_valid_marker_width_count_and_index() {
+        let message = resumed_with_replay(129);
+        let mut row = serde_json::to_value(&message).unwrap();
+        // Construct independent full and indexed records, including the
+        // records that cross a base64 chunk boundary.
+        let mut expected = vec![COMPACT_RESUMED_REPLAY_MARKER];
+        let mut full = vec![COMPACT_REPLAY_MARKER];
+        for (position, value) in message.replay.iter().enumerate() {
+            expected.push(position as u8);
+            full.extend_from_slice(&value.stream_id.to_be_bytes());
+            full.push(direction_byte(value.direction));
+            for field in [value.from, value.through] {
+                expected.extend_from_slice(&field.to_be_bytes());
+                full.extend_from_slice(&field.to_be_bytes());
+            }
+        }
+        assert_eq!(row["p"], STANDARD.encode(&expected));
+        row["p"] = STANDARD.encode(&full).into();
+        assert_eq!(
+            serde_json::from_value::<Resumed>(row.clone()).unwrap(),
+            message
+        );
+        let mut bad_marker = expected.clone();
+        bad_marker[0] = 0;
+        let mut bad_index = expected.clone();
+        bad_index[1] = 129;
+        for bad in [
+            STANDARD.encode(bad_marker),
+            STANDARD.encode(bad_index),
+            STANDARD.encode(&expected[..expected.len() - 1]),
+            STANDARD.encode(&expected[..1 + 128 * 17]),
+            format!("{}=", STANDARD.encode(&expected)),
+            String::new(),
+            "A".repeat(32 * 1024 + 1),
+        ] {
+            row["p"] = bad.into();
+            assert!(serde_json::from_value::<Resumed>(row.clone()).is_err());
+        }
     }
 
     #[test]
@@ -3077,6 +3276,39 @@ mod tests {
             .expect("valid closure digest input");
         message.closure_digest = digest;
         message
+    }
+
+    #[test]
+    fn streamed_digests_match_contiguous_canonical_json() {
+        fn contiguous<T: Serialize>(value: &T) -> String {
+            let bytes = serde_json::to_vec(value).unwrap();
+            crate::encode_hex_32(Sha256::digest(bytes).as_ref())
+        }
+        for size in [0, 1, 128, 256] {
+            for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+                let entries = (1..=size)
+                    .map(|id| StreamFence::new(id, direction, u64::MAX - id))
+                    .collect();
+                let fence = FenceSnapshot::new("snapshot", entries);
+                assert_eq!(fence.digest_with_limit(256).unwrap(), contiguous(&fence));
+            }
+        }
+        let closures = [RecoverySide::Relay, RecoverySide::Connector].map(|side| {
+            let closed = recovery_closed(side, vec!["connection".to_owned()]);
+            let canonical = RecoveryClosureDigestInput {
+                attempt: &closed.attempt,
+                episode_id: &closed.episode_id,
+                attempt_no: closed.attempt_no,
+                side,
+                closed_connection_ids: &closed.closed_connection_ids,
+            };
+            assert_eq!(closed.closure_digest, contiguous(&canonical));
+            closed
+        });
+        assert_eq!(
+            combined_closure_digest(&closures[0], &closures[1]).unwrap(),
+            contiguous(&[&closures[0].closure_digest, &closures[1].closure_digest])
+        );
     }
 
     #[test]

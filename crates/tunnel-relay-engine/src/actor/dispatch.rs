@@ -207,32 +207,29 @@ impl RelayActor {
             });
             return freeze_hold::Admission::Refused;
         };
-        let operation_id = Uuid::new_v4().to_string();
+        let operation_id = Uuid::new_v4();
         let queued_len = body.len();
-        let digest = self.grant_digests.permission(&grant);
-        let service_name = service_id.to_string();
+        let permission = self.grant_digests.bind_unary(grant);
         let open = wire::open(wire::OpenRequest {
             session_id: &session.key.session_id,
             epoch: session.key.epoch,
             stream_id,
-            operation_id: &operation_id,
-            service_id: &service_name,
+            operation_id: operation_id
+                .hyphenated()
+                .encode_lower(&mut Uuid::encode_buffer()),
+            service_id: service_id
+                .hyphenated()
+                .encode_lower(&mut Uuid::encode_buffer()),
             body_len: body.len(),
-            grant_revision: grant.revision,
-            digest,
+            grant_revision: permission.revision,
+            digest: &permission.digest,
             operation: "echo",
             fs_capabilities: None,
             http_pool_scope: None,
         });
-        let forget = UnaryForgetIdentity {
-            open_message_id: open.message_id.clone(),
-            body_len: body.len() as u64,
-            initial_send_window: open.initial_send_window,
-            initial_receive_window: open.initial_receive_window,
-            peer_acked: 0,
-            response_sequence: 0,
-        };
-        let open = match wire::encode_control_message(&ControlMessage::Open(open)) {
+        let initial_send_window = open.initial_send_window;
+        let initial_receive_window = open.initial_receive_window;
+        let open = match wire::encode_open(open) {
             Ok(value) => value,
             Err(_) => {
                 let _ = response.send(EchoOutcome::Failure {
@@ -252,8 +249,15 @@ impl RelayActor {
         session.pending.insert(
             stream_id,
             PendingEcho {
-                operation_id: operation_id.clone(),
-                forget,
+                operation_id: open.operation_id,
+                forget: UnaryForgetIdentity {
+                    open_message_id: open.message_id,
+                    body_len: queued_len as u64,
+                    initial_send_window,
+                    initial_receive_window,
+                    peer_acked: 0,
+                    response_sequence: 0,
+                },
                 send_sequence: sequence,
                 response,
                 response_sequence: 0,
@@ -261,7 +265,7 @@ impl RelayActor {
                 challenge_id: None,
                 consumer,
                 service_id,
-                grant,
+                permission,
                 consumer_expires_at,
                 body,
                 created_at: Instant::now(),
@@ -270,7 +274,7 @@ impl RelayActor {
             },
         );
         session.queued_bytes = session.queued_bytes.saturating_add(queued_len);
-        if queue_control(&session.control_tx, &session.queue_budget, open).is_err() {
+        if queue_control(&session.control_tx, &session.queue_budget, open.text).is_err() {
             if let Some(pending) = session.pending.remove(&stream_id) {
                 release_pending_budget(session, &pending);
                 let _ = pending.response.send(EchoOutcome::Failure {
@@ -593,8 +597,6 @@ impl RelayActor {
             return freeze_hold::Admission::Refused;
         };
         let operation_id = Uuid::new_v4().to_string();
-        let service_name = service_id.to_string();
-        let digest = self.grant_digests.permission(&grant).to_owned();
         let operation = if fs {
             FS_STREAM_OPERATION
         } else if http {
@@ -602,20 +604,20 @@ impl RelayActor {
         } else {
             "echo_stream"
         };
-        let http_pool_scope = (operation == HTTP_FORWARD_STREAM_OPERATION).then(|| {
-            let key = &session.key;
-            self.grant_digests
-                .pool_scope(&grant, &key.session_id, key.epoch)
-        });
+        let pool = (operation == HTTP_FORWARD_STREAM_OPERATION)
+            .then_some((session.key.session_id.as_str(), session.key.epoch));
+        let (grant, http_pool_scope) = self.grant_digests.bind_stream(grant, pool);
         let mut open = wire::open(wire::OpenRequest {
             session_id: &session.key.session_id,
             epoch: session.key.epoch,
             stream_id,
             operation_id: &operation_id,
-            service_id: &service_name,
+            service_id: service_id
+                .hyphenated()
+                .encode_lower(&mut Uuid::encode_buffer()),
             body_len: 0,
-            grant_revision: grant.revision,
-            digest: &digest,
+            grant_revision: grant.revision(),
+            digest: grant.digest(),
             operation,
             fs_capabilities: fs_capabilities.as_deref(),
             http_pool_scope,
@@ -676,17 +678,16 @@ impl RelayActor {
             session.reserve_http_open(
                 &mut open,
                 *opening,
-                &digest,
-                grant.revision,
+                grant.digest(),
+                grant.revision(),
                 &mut self.http_maintenance.warm_exits,
             )
         } else {
             None
         };
-        let open_message_id = open.message_id.clone();
         let send_window = open.initial_receive_window;
         let receive_window = open.initial_send_window;
-        let open = match wire::encode_control_message(&ControlMessage::Open(open)) {
+        let open = match wire::encode_open(open) {
             Ok(value) => value,
             Err(_) => {
                 let _ = response.send(Err(RelayError::Protocol(
@@ -695,7 +696,7 @@ impl RelayActor {
                 return freeze_hold::Admission::Refused;
             }
         };
-        if queue_control(&session.control_tx, &session.queue_budget, open).is_err() {
+        if queue_control(&session.control_tx, &session.queue_budget, open.text).is_err() {
             let _ = response.send(Err(RelayError::Overloaded("control queue is full")));
             return freeze_hold::Admission::Refused;
         }
@@ -777,7 +778,6 @@ impl RelayActor {
             }
         };
         let closed = CancellationToken::new();
-        let admission_lease = CancellationToken::new();
         let open_refusal = StreamOpenRefusal::default();
         let admission_deadline = Instant::now() + self.options.limits.operation_timeout;
         let registration_key = session.key.clone();
@@ -805,16 +805,17 @@ impl RelayActor {
         session.streams.insert(
             stream_id,
             Box::new(M2Stream {
-                open_message_id,
-                operation_id: operation_id.clone(),
+                open_message_id: open.message_id,
+                operation_id: open.operation_id,
                 request_id,
                 service_id,
                 consumer,
                 grant,
                 sequence,
                 response_bytes: Vec::new(),
-                response_records: VecDeque::new(),
+                response_records: Default::default(),
                 orphaned_response_records: 0,
+                echo_credit_owed: 0,
                 credit_reissue_pending: false,
                 late_response_records: 0,
                 send_bytes: 0,
@@ -827,7 +828,7 @@ impl RelayActor {
                 authorization_started_at_ms: None,
                 authorization_deadline_ms: None,
                 authorization_admission_deadline_ms: None,
-                pending_records: VecDeque::new(),
+                pending_records: Default::default(),
                 pending_record_bytes: 0,
                 budget_bytes: 0,
                 terminal: false,
@@ -837,7 +838,6 @@ impl RelayActor {
                 admission: StreamAdmission::OpenPending,
                 credit_held: false,
                 closed: closed.clone(),
-                admission_lease: admission_lease.clone(),
                 admission_deadline,
                 authorization_failure_code: None,
                 http: http_state,
@@ -846,11 +846,13 @@ impl RelayActor {
         );
         session.idle_park.note_busy();
         let registration = ConsumerStreamRegistration {
+            echo_window: http_watchers
+                .is_none()
+                .then(|| echo::EchoWindow::for_session(&session.queue_budget, &session.round_trip)),
             key: registration_key.clone(),
             stream_id,
-            operation_id: operation_id.clone(),
+            operation_id,
             closed,
-            admission_lease,
             open_refusal,
             place: None,
         };
@@ -954,7 +956,7 @@ impl RelayActor {
         stream.closed.cancel();
         // Unread HTTP bytes can never be delivered after release; return
         // their charge so the tombstone is reclaimable.
-        if let Some(discarded) = stream.http.as_mut().map(HttpStreamState::release) {
+        if let Some(discarded) = stream.http.as_deref_mut().map(HttpStreamState::release) {
             release_m2_bytes(queue_budget, stream, discarded);
         }
         let parked = std::mem::take(&mut stream.pending_record_bytes);
@@ -969,7 +971,7 @@ impl RelayActor {
         // clearing mid-record would misalign every later length prefix on
         // this stream.  The bytes leave with the tombstone at STREAM_FORGET
         // or session end, where their budget charge is released.
-        for (_, waiter) in stream.pending_records.drain(..) {
+        for (_, waiter) in stream.pending_records.drain() {
             let _ = waiter.send(Err(EchoOutcome::Failure {
                 code: "REVERSE_CHANNEL_INTERRUPTED",
                 execution: "unknown",
@@ -980,7 +982,7 @@ impl RelayActor {
         stream.orphaned_response_records = stream
             .orphaned_response_records
             .saturating_add(stream.response_records.len());
-        for waiter in stream.response_records.drain(..) {
+        for waiter in stream.response_records.drain() {
             let _ = waiter.send(Err(EchoOutcome::Failure {
                 code: "REVERSE_CHANNEL_INTERRUPTED",
                 execution: "unknown",
@@ -1007,7 +1009,7 @@ impl RelayActor {
         // until that one outstanding proof resolves or its grace expires.
         if let Some(at) = stream
             .http
-            .as_ref()
+            .as_deref()
             .and_then(HttpStreamState::pending_status_deadline)
             && tokio::time::Instant::now() < at
         {
@@ -1038,10 +1040,11 @@ impl RelayActor {
             || received.recv_contiguous != received.delivered_contiguous
             || received.reorder_frames != 0
             || received.reorder_bytes != 0
-            || !stream
+            || stream
                 .sequence
-                .ready_frames(Direction::ConnectorToRelay)
-                .is_empty()
+                .direction(Direction::ConnectorToRelay)
+                .ready_len()
+                != 0
         {
             return None;
         }
@@ -1071,7 +1074,7 @@ impl RelayActor {
             || session.owed_acks.contains_key(&stream.sequence.stream_id())
             || !stream
                 .http
-                .as_ref()
+                .as_deref()
                 .is_some_and(HttpStreamState::is_http_forward)
         {
             return None;

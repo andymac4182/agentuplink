@@ -40,7 +40,7 @@ impl StreamTotals {
                 .wrapping_add(
                     stream
                         .http
-                        .as_ref()
+                        .as_deref()
                         .map_or(0, DeviceHttpState::retained_bytes),
                 ),
             unconfirmed: usize::from(!stream.auth.confirmed()),

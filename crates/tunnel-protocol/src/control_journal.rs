@@ -9,11 +9,15 @@
 //! late traffic before constructing a new journal. This is transport state,
 //! not durable application idempotency.
 
-use std::{collections::BTreeMap, fmt};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
+
+use bytes::Bytes;
 
 use sha2::{Digest, Sha256};
 
-use crate::control::{MAX_CONTROL_MESSAGE_BYTES, MAX_IDENTIFIER_BYTES};
+use crate::control::{
+    ControlError, ControlMessage, MAX_CONTROL_MESSAGE_BYTES, MAX_IDENTIFIER_BYTES,
+};
 
 // Charge stored values plus conservative per-entry tree bookkeeping. The
 // independent entry cap also bounds allocator/node overhead.
@@ -63,14 +67,95 @@ impl fmt::Display for JournalError {
 
 impl std::error::Error for JournalError {}
 
+/// Identity of canonical control bytes. Keep the encoded length for
+/// journals whose admission budget charges the entire wire request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RequestFingerprint {
+    digest: [u8; 32],
+    encoded_len: usize,
+}
+
+impl RequestFingerprint {
+    /// Apply the same validation and length limit as the control encoder.
+    /// Serialize directly into the journal's digest writer.
+    pub fn new(message: &ControlMessage, maximum: usize) -> Result<Self, ControlError> {
+        message.validate_with_roster_limit(maximum)?;
+        let (digest, encoded_len) = fingerprint_json(message)?;
+        message.check_encoded_len(encoded_len)?;
+        Ok(Self {
+            digest,
+            encoded_len,
+        })
+    }
+
+    /// Fingerprint already encoded bytes. This does not validate a message.
+    #[must_use]
+    pub fn from_encoded(bytes: &[u8]) -> Self {
+        Self {
+            digest: Sha256::digest(bytes).into(),
+            encoded_len: bytes.len(),
+        }
+    }
+
+    #[must_use]
+    pub const fn encoded_len(&self) -> usize {
+        self.encoded_len
+    }
+}
+
+/// Canonical request identity bound to a validated message. The fields
+/// stay private so a caller cannot pair a digest with another message ID.
+pub struct CanonicalRequest<'a> {
+    id: &'a str,
+    fingerprint: [u8; 32],
+}
+
+impl<'a> CanonicalRequest<'a> {
+    /// Apply the wire codec's validation and byte limits before a journal
+    /// is opened or changed. Use the roster limit negotiated for the session.
+    pub fn new(message: &'a ControlMessage, maximum: usize) -> Result<Self, ControlError> {
+        let identity = RequestFingerprint::new(message, maximum)?;
+        Ok(Self {
+            id: message.idempotency_key(),
+            fingerprint: identity.digest,
+        })
+    }
+}
+
+/// Serialize using the wire codec's compact JSON representation. Count
+/// every byte, including quoting and escapes, without keeping a second
+/// encoded roster in memory.
+pub(crate) fn fingerprint_json(
+    value: &impl serde::Serialize,
+) -> Result<([u8; 32], usize), ControlError> {
+    #[derive(Default)]
+    struct DigestWriter {
+        hash: Sha256,
+        len: usize,
+    }
+    impl std::io::Write for DigestWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.hash.update(bytes);
+            self.len += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut output = DigestWriter::default();
+    serde_json::to_writer(&mut output, value).map_err(ControlError::Json)?;
+    Ok((output.hash.finalize().into(), output.len))
+}
+
 struct Entry {
     fingerprint: [u8; 32],
     responses: Vec<ResponseRecord>,
 }
 
 struct ResponseRecord {
-    response_id: String,
-    bytes: Vec<u8>,
+    response_id: Box<str>,
+    bytes: Bytes,
 }
 
 /// One attempt's immutable-deadline journal. Debug intentionally omits content.
@@ -145,7 +230,28 @@ impl ControlJournal {
         if canonical.is_empty() || canonical.len() > MAX_CONTROL_MESSAGE_BYTES {
             return Err(JournalError::OversizedMessage);
         }
-        let fingerprint: [u8; 32] = Sha256::digest(canonical).into();
+        self.observe_fingerprint(
+            message_id,
+            RequestFingerprint::from_encoded(canonical).digest,
+        )
+    }
+
+    /// Observe a typed, validated envelope without staging a wire buffer.
+    /// The byte and typed paths share duplicate and capacity decisions.
+    pub fn observe_request(
+        &mut self,
+        request: CanonicalRequest<'_>,
+        now: u64,
+    ) -> Result<Observation, JournalError> {
+        self.check_time(now)?;
+        self.observe_fingerprint(request.id, request.fingerprint)
+    }
+
+    fn observe_fingerprint(
+        &mut self,
+        message_id: &str,
+        fingerprint: [u8; 32],
+    ) -> Result<Observation, JournalError> {
         if let Some(entry) = self.entries.get(message_id) {
             if entry.fingerprint != fingerprint {
                 return Err(JournalError::ConflictingMessage);
@@ -183,38 +289,75 @@ impl ControlJournal {
         response: &[u8],
         now: u64,
     ) -> Result<(), JournalError> {
+        self.record_completion(message_id, Cow::Borrowed(response), now)
+            .map(|_| ())
+    }
+
+    /// End a one-way transition if its handler did not produce a reply.
+    /// A pre-existing reply already passed the deadline check when it was
+    /// committed. Returning from that handler must neither read its contents
+    /// nor attempt a second completion after the deadline.
+    pub fn complete_unanswered(&mut self, message_id: &str, now: u64) -> Result<(), JournalError> {
+        if self
+            .entries
+            .get(message_id)
+            .is_some_and(|entry| !entry.responses.is_empty())
+        {
+            return Ok(());
+        }
+        self.complete(message_id, &[], now)
+    }
+
+    /// Store a freshly encoded reply and share its exact bytes with the
+    /// writer. Accept a vector rather than a shared slice so a short reply
+    /// cannot retain an uncharged parent allocation.
+    pub fn complete_owned(
+        &mut self,
+        message_id: &str,
+        response: Vec<u8>,
+        now: u64,
+    ) -> Result<Bytes, JournalError> {
+        self.record_completion(message_id, Cow::Owned(response), now)
+            .cloned()
+    }
+
+    fn record_completion(
+        &mut self,
+        message_id: &str,
+        response: Cow<'_, [u8]>,
+        now: u64,
+    ) -> Result<&Bytes, JournalError> {
         self.check_time(now)?;
         if response.len() > MAX_CONTROL_MESSAGE_BYTES {
             return Err(JournalError::OversizedMessage);
         }
         let entry = self
             .entries
-            .get(message_id)
-            .ok_or(JournalError::MissingMessage)?;
-        if let Some(previous) = entry.responses.first() {
-            return if previous.response_id.is_empty() && previous.bytes == response {
-                Ok(())
-            } else {
-                Err(JournalError::ConflictingResponse)
-            };
-        }
-        let charge = RESPONSE_OVERHEAD
-            .checked_add(response.len())
-            .ok_or(JournalError::Capacity)?;
-        if self.response_items >= self.max_entries || charge > self.max_bytes - self.used_bytes {
-            return Err(JournalError::Capacity);
-        }
-        let entry = self
-            .entries
             .get_mut(message_id)
             .ok_or(JournalError::MissingMessage)?;
-        entry.responses.push(ResponseRecord {
-            response_id: String::new(),
-            bytes: response.to_vec(),
-        });
-        self.used_bytes += charge;
-        self.response_items += 1;
-        Ok(())
+        if entry.responses.is_empty() {
+            let charge = RESPONSE_OVERHEAD
+                .checked_add(response.len())
+                .ok_or(JournalError::Capacity)?;
+            if self.response_items >= self.max_entries || charge > self.max_bytes - self.used_bytes
+            {
+                return Err(JournalError::Capacity);
+            }
+            // A one-shot response needs only one slot. Discard any unused
+            // growth capacity in the encoder before charging the wire length.
+            entry.responses = vec![ResponseRecord {
+                response_id: Box::default(),
+                bytes: Bytes::from(response.into_owned().into_boxed_slice()),
+            }];
+            self.used_bytes += charge;
+            self.response_items += 1;
+        } else {
+            let previous = &entry.responses[0];
+            if !previous.response_id.is_empty() || previous.bytes.as_ref() != response.as_ref() {
+                return Err(JournalError::ConflictingResponse);
+            }
+        }
+        Ok(&entry.responses[0].bytes)
     }
 
     /// Append one progressive encoded reply for a request.
@@ -233,23 +376,65 @@ impl ControlJournal {
         response: &[u8],
         now: u64,
     ) -> Result<(), JournalError> {
+        self.append_record(
+            message_id,
+            response_id,
+            response,
+            Bytes::copy_from_slice,
+            now,
+        )
+    }
+
+    /// Journal the bytes of an already reserved write. On first insertion,
+    /// both owners share one compact allocation. A shared slice or a vector
+    /// with spare capacity cannot pin extra storage in the journal. An
+    /// error leaves the writer's bytes intact, including on expiry.
+    pub fn append_shared_response(
+        &mut self,
+        message_id: &str,
+        response_id: &str,
+        response: &mut Bytes,
+        now: u64,
+    ) -> Result<(), JournalError> {
+        self.append_record(
+            message_id,
+            response_id,
+            response,
+            |writer| {
+                let owned = Vec::from(std::mem::take(writer));
+                *writer = Bytes::from(owned.into_boxed_slice());
+                writer.clone()
+            },
+            now,
+        )
+    }
+
+    fn append_record<R: AsRef<[u8]>>(
+        &mut self,
+        message_id: &str,
+        response_id: &str,
+        response: R,
+        store: impl FnOnce(R) -> Bytes,
+        now: u64,
+    ) -> Result<(), JournalError> {
         self.check_time(now)?;
+        let data = response.as_ref();
         if response_id.is_empty() || response_id.len() > MAX_IDENTIFIER_BYTES {
             return Err(JournalError::InvalidIdentifier);
         }
-        if response.len() > MAX_CONTROL_MESSAGE_BYTES {
+        if data.len() > MAX_CONTROL_MESSAGE_BYTES {
             return Err(JournalError::OversizedMessage);
         }
         let entry = self
             .entries
-            .get(message_id)
+            .get_mut(message_id)
             .ok_or(JournalError::MissingMessage)?;
         if let Some(previous) = entry
             .responses
             .iter()
-            .find(|previous| previous.response_id == response_id)
+            .find(|previous| previous.response_id.as_ref() == response_id)
         {
-            return if previous.bytes == response {
+            return if previous.bytes == data {
                 Ok(())
             } else {
                 Err(JournalError::ConflictingResponse)
@@ -257,18 +442,14 @@ impl ControlJournal {
         }
         let charge = RESPONSE_OVERHEAD
             .checked_add(response_id.len())
-            .and_then(|charge| charge.checked_add(response.len()))
+            .and_then(|charge| charge.checked_add(data.len()))
             .ok_or(JournalError::Capacity)?;
         if self.response_items >= self.max_entries || charge > self.max_bytes - self.used_bytes {
             return Err(JournalError::Capacity);
         }
-        let entry = self
-            .entries
-            .get_mut(message_id)
-            .ok_or(JournalError::MissingMessage)?;
         entry.responses.push(ResponseRecord {
-            response_id: response_id.to_owned(),
-            bytes: response.to_vec(),
+            response_id: response_id.into(),
+            bytes: store(response),
         });
         self.used_bytes += charge;
         self.response_items += 1;
@@ -277,6 +458,16 @@ impl ControlJournal {
 
     /// Borrow the response so retransmission does not allocate a second cache.
     pub fn response(&mut self, message_id: &str, now: u64) -> Result<Option<&[u8]>, JournalError> {
+        Ok(self.response_bytes(message_id, now)?.map(Bytes::as_ref))
+    }
+
+    /// A writer may clone the handle and retain the immutable encoding
+    /// without borrowing the journal across queue admission.
+    pub fn response_bytes(
+        &mut self,
+        message_id: &str,
+        now: u64,
+    ) -> Result<Option<&Bytes>, JournalError> {
         self.check_time(now)?;
         Ok(self
             .entries
@@ -284,7 +475,33 @@ impl ControlJournal {
             .ok_or(JournalError::MissingMessage)?
             .responses
             .first()
-            .map(|response| response.bytes.as_slice()))
+            .map(|response| &response.bytes))
+    }
+
+    /// Visit the retained prefix directly in publication order. A pending
+    /// entry yields an empty iterator, a one-way completion one empty slice.
+    pub fn response_slices(
+        &mut self,
+        message_id: &str,
+        now: u64,
+    ) -> Result<impl ExactSizeIterator<Item = &[u8]>, JournalError> {
+        Ok(self.response_handles(message_id, now)?.map(Bytes::as_ref))
+    }
+
+    /// A queued retransmission may outlive the borrow, or the attempt itself.
+    /// Clone the byte handles in publication order, retaining only the exact
+    /// journal encodings. The writer still accounts for every queued byte.
+    pub fn response_handles(
+        &mut self,
+        message_id: &str,
+        now: u64,
+    ) -> Result<impl ExactSizeIterator<Item = &Bytes>, JournalError> {
+        self.check_time(now)?;
+        let entry = self
+            .entries
+            .get(message_id)
+            .ok_or(JournalError::MissingMessage)?;
+        Ok(entry.responses.iter().map(|response| &response.bytes))
     }
 
     /// Borrow all retained replies in their append order for prefix replay.
@@ -295,21 +512,8 @@ impl ControlJournal {
         message_id: &str,
         now: u64,
     ) -> Result<Option<Vec<&[u8]>>, JournalError> {
-        self.check_time(now)?;
-        let entry = self
-            .entries
-            .get(message_id)
-            .ok_or(JournalError::MissingMessage)?;
-        if entry.responses.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(
-            entry
-                .responses
-                .iter()
-                .map(|response| response.bytes.as_slice())
-                .collect(),
-        ))
+        let replies = self.response_slices(message_id, now)?;
+        Ok((replies.len() != 0).then(|| replies.collect()))
     }
 
     #[must_use]
@@ -321,6 +525,48 @@ impl ControlJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_fingerprint_matches_validated_wire_bytes_and_length() {
+        use crate::control::{MAX_LIST_ENTRIES, MAX_METADATA_VALUE_BYTES, Open, encode_control};
+        let mut open = Open::new(
+            "open-1",
+            "session",
+            1,
+            1,
+            "operation",
+            "echo",
+            "echo_stream",
+            1024,
+            1024,
+        );
+        let fingerprint = |open: &Open| {
+            let message = ControlMessage::Open(open.clone());
+            let encoded = encode_control(&message).unwrap();
+            let typed = RequestFingerprint::new(&message, MAX_LIST_ENTRIES).unwrap();
+            assert_eq!(typed.encoded_len(), encoded.len());
+            assert_eq!(typed, RequestFingerprint::from_encoded(&encoded));
+            typed
+        };
+        let empty = fingerprint(&open);
+        open.metadata.insert(
+            "resource".into(),
+            "a\\b\"".repeat(MAX_METADATA_VALUE_BYTES / 4),
+        );
+        let escaped = fingerprint(&open);
+        assert_ne!(empty, escaped);
+        open.metadata
+            .get_mut("resource")
+            .unwrap()
+            .replace_range(0..1, "z");
+        let changed = fingerprint(&open);
+        assert_eq!(changed.encoded_len(), escaped.encoded_len());
+        assert_ne!(changed, escaped);
+        open.metadata.get_mut("resource").unwrap().push('x');
+        let invalid = ControlMessage::Open(open);
+        assert!(encode_control(&invalid).is_err());
+        assert!(RequestFingerprint::new(&invalid, MAX_LIST_ENTRIES).is_err());
+    }
 
     #[test]
     fn duplicate_requests_never_become_new_and_conflicts_preserve_reply() {
@@ -350,6 +596,64 @@ mod tests {
             Some(b"prepared".as_slice())
         );
         assert_eq!(journal.used_bytes(), bytes);
+    }
+
+    #[test]
+    fn owned_completions_share_exact_bytes_and_keep_the_first_reply_and_deadline() {
+        let mut journal = ControlJournal::new(2, 4096, 0, 20).unwrap();
+        journal.observe("r", b"request", 1).unwrap();
+        assert_eq!(journal.response_slices("r", 1).unwrap().len(), 0);
+        let bytes = vec![3; 2048];
+        let pointer = bytes.as_ptr();
+        let written = journal.complete_owned("r", bytes, 2).unwrap();
+        assert_eq!(pointer, written.as_ptr());
+        let charge = journal.used_bytes();
+        assert_eq!(
+            journal.response_bytes("r", 3).unwrap().unwrap().as_ptr(),
+            pointer
+        );
+        assert_eq!(
+            journal
+                .complete_owned("r", vec![3; 2048], 4)
+                .unwrap()
+                .as_ptr(),
+            pointer
+        );
+        assert_eq!(
+            journal.complete_owned("r", vec![4; 2048], 5),
+            Err(JournalError::ConflictingResponse)
+        );
+        assert_eq!(journal.complete("r", &written, 6), Ok(()));
+        assert_eq!(journal.used_bytes(), charge);
+        assert_eq!(journal.response_bytes("r", 20), Err(JournalError::Expired));
+        drop(journal);
+        assert_eq!(written.as_ref(), &[3; 2048]);
+    }
+
+    #[test]
+    fn returning_from_a_handler_only_completes_unanswered_requests() {
+        let mut journal = ControlJournal::new(3, 4096, 0, 10).unwrap();
+        for request in ["sent", "silent", "late"] {
+            journal.observe(request, b"body", 1).unwrap();
+        }
+        journal.complete("sent", b"reply", 2).unwrap();
+        journal.complete_unanswered("silent", 3).unwrap();
+        let charge = journal.used_bytes();
+        for id in ["sent", "silent"] {
+            journal.complete_unanswered(id, 4).unwrap();
+        }
+        assert_eq!(
+            journal.response("sent", 5).unwrap(),
+            Some(b"reply".as_slice())
+        );
+        assert_eq!(journal.response("silent", 5).unwrap(), Some([].as_slice()));
+        assert_eq!(journal.complete_unanswered("sent", 10), Ok(()));
+        assert_eq!(
+            journal.complete_unanswered("late", 10),
+            Err(JournalError::Expired)
+        );
+        assert_eq!(journal.response("sent", 10), Err(JournalError::Expired));
+        assert_eq!(journal.used_bytes(), charge);
     }
 
     #[test]
@@ -397,6 +701,43 @@ mod tests {
             journal.responses("rotate", 6).unwrap(),
             Some(vec![b"frozen".as_slice(), b"drained".as_slice()])
         );
+    }
+
+    #[test]
+    fn progressive_writer_shares_compact_replies_and_keeps_unsent_bytes_on_error() {
+        let mut journal = ControlJournal::new(3, 4096, 0, 20).unwrap();
+        journal.observe("rotate", b"prepare", 1).unwrap();
+        let parent = Bytes::from(vec![7; 64 * 1024]);
+        let mut frame = parent.slice(8..88);
+        journal
+            .append_shared_response("rotate", "frozen", &mut frame, 2)
+            .unwrap();
+        assert_ne!(frame.as_ptr(), parent[8..].as_ptr());
+        assert_eq!(
+            frame.as_ptr(),
+            journal.response("rotate", 3).unwrap().unwrap().as_ptr()
+        );
+        let used = journal.used_bytes();
+        journal
+            .append_shared_response("rotate", "frozen", &mut frame, 4)
+            .unwrap();
+        assert_eq!(journal.used_bytes(), used);
+        let mut conflict = Bytes::from_static(b"different");
+        for (now, error) in [
+            (5, JournalError::ConflictingResponse),
+            (20, JournalError::Expired),
+        ] {
+            assert_eq!(
+                journal.append_shared_response("rotate", "frozen", &mut conflict, now),
+                Err(error)
+            );
+            assert_eq!(conflict.as_ref(), b"different");
+            assert_eq!(journal.used_bytes(), used);
+        }
+        drop(journal);
+        let payload = Vec::from(frame);
+        assert_eq!(payload, [7; 80]);
+        assert_eq!(payload.capacity(), payload.len());
     }
 
     #[test]

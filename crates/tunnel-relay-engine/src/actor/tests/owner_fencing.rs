@@ -4,15 +4,15 @@ use tunnel_catalog::OwnerToken;
 use tunnel_protocol::OwnerFenced;
 use uuid::Uuid;
 
-use super::{OwnerFenceAccepted, OwnerFenceRefusal, OwnerFencing, SessionKey};
+use super::{OwnerFenceAccepted, OwnerFenceRefusal, OwnerFencing, SessionIdentity, SessionKey};
 
 fn key_and_owner() -> (SessionKey, OwnerToken) {
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(1),
         device_id: Uuid::from_u128(2),
         session_id: "owner-fencing".to_owned(),
         epoch: 3,
-    };
+    });
     let owner = OwnerToken {
         deployment_incarnation: "test-incarnation".to_owned(),
         tenant_id: key.tenant_id,

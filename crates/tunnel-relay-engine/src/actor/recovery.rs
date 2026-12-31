@@ -1,5 +1,34 @@
 use super::*;
 
+impl RecoveryRuntime {
+    pub(super) fn peer_input(&self, stream_id: u64) -> Option<&ResumeDirectionState> {
+        let entries = &self.remote_snapshots[Direction::ConnectorToRelay.index()];
+        let index = entries
+            .binary_search_by_key(&stream_id, |entry| entry.stream_id)
+            .ok()?;
+        entries.get(index)
+    }
+}
+
+/// The validated roster is the index for both directions. Check the ID
+/// again before applying a cursor or an ACK to a live stream.
+fn peer_snapshot(
+    entries: &[Vec<ResumeDirectionState>; 2],
+    position: usize,
+    stream_id: u64,
+) -> Option<StreamSnapshot> {
+    let direction = |index: usize| {
+        entries[index]
+            .get(position)
+            .filter(|entry| entry.stream_id == stream_id)
+            .map(ResumeDirectionState::to_direction_snapshot)
+    };
+    Some(StreamSnapshot {
+        stream_id,
+        directions: [direction(0)?, direction(1)?],
+    })
+}
+
 impl RelayActor {
     /// Freeze immediately on carrier loss. A control OPEN can still be in
     /// flight and even have early DATA on the lost carrier. Do not turn a
@@ -263,42 +292,26 @@ impl RelayActor {
             attempt.clone(),
             &snapshot_id,
             1,
-            roster.clone(),
+            roster,
             episode_deadline_ms.saturating_sub(now_ms),
         );
-        let begin_id = begin.message_id().to_owned();
-        let mut closed_connection_ids = vec![attempt.old_connection_id.clone()];
+        let mut closed_connection_ids =
+            Vec::with_capacity(1 + usize::from(pending.canceled_candidate_connection_id.is_some()));
+        closed_connection_ids.push(attempt.old_connection_id.clone());
         if let Some(connection_id) = pending.canceled_candidate_connection_id.clone() {
             closed_connection_ids.push(connection_id);
         }
         closed_connection_ids.sort_unstable();
-        let mut local_closed = RecoveryClosed {
-            message_id: wire::random_token(),
-            reply_to: begin_id.clone(),
-            attempt: attempt.clone(),
-            episode_id: snapshot_id.clone(),
-            attempt_no: 1,
-            closed_connection_ids,
-            closure_digest: String::new(),
-        };
-        let Ok(local_digest) = local_closed.closure_digest_for(RecoverySide::Relay) else {
+        let Ok(wire::EncodedRecoveryStart {
+            begin,
+            closed,
+            roster,
+            local_closed,
+        }) = wire::encode_recovery_start(begin, closed_connection_ids, rotation.max_roster_entries)
+        else {
             return false;
         };
-        local_closed.closure_digest = local_digest;
-        let closed = wire::recovery_closed(
-            &begin_id,
-            attempt.clone(),
-            &snapshot_id,
-            1,
-            local_closed.closed_connection_ids.clone(),
-            &local_closed.closure_digest,
-        );
-        let Ok(begin) = Self::encode_rotation_control(rotation, &begin) else {
-            return false;
-        };
-        let Ok(closed) = Self::encode_rotation_control(rotation, &closed) else {
-            return false;
-        };
+        let begin_id = local_closed.reply_to.clone();
         let owed_end = match pending.owed_end.as_deref() {
             Some(message) => match Self::encode_rotation_control(rotation, message) {
                 Ok(text) => Some(text),
@@ -310,17 +323,15 @@ impl RelayActor {
             pending.owed_end.as_deref(),
             Some(ControlMessage::RotateComplete(_))
         );
-        let texts: Vec<String> = owed_end.into_iter().chain([begin, closed]).collect();
+        let texts = [owed_end, Some(begin), Some(closed)];
         let budget = &session.queue_budget;
-        let bytes = texts.iter().map(String::len).sum::<usize>();
+        let bytes = texts.iter().flatten().map(String::len).sum::<usize>();
         if !budget.reserve_control(bytes) {
             budget.pressure().record_control_refusal();
-            return bytes <= budget.limit;
+            return bytes <= budget.limit();
         }
-        let items: Vec<QueuedText> = texts
-            .into_iter()
-            .map(|text| QueuedText::new(text, budget.clone()))
-            .collect();
+        // All charges must be owned before begin_recovery can fail.
+        let items = texts.map(|text| text.map(|text| QueuedText::new(text, budget.clone())));
         if rotation
             .state
             .begin_recovery(
@@ -345,23 +356,20 @@ impl RelayActor {
             episode_deadline_ms,
             prepare_sent_at_ms: None,
             roster,
-            expected_closed_connection_ids: local_closed.closed_connection_ids.clone(),
-            local_closed: Some(local_closed.clone()),
+            local_closed: Some(local_closed),
             unanswered_closure: None,
             progress: RecoveryProgress::local_closed(),
             resume_message_ids: [None, None],
             snapshot_reply_ids: [None, None],
-            local_snapshots: [Vec::new(), Vec::new()],
-            ready_snapshots: [Vec::new(), Vec::new()],
             ready_message_ids: [None, None],
-            remote_snapshots: [HashMap::new(), HashMap::new()],
-            ready_remote_snapshots: [HashMap::new(), HashMap::new()],
+            remote_snapshots: Default::default(),
+            ready_remote_snapshots: Default::default(),
             replay: None,
             deferred_frames: VecDeque::new(),
             deferred_bytes: 0,
             unclassified_frames: VecDeque::new(),
         }));
-        for (permit, item) in permits.zip(items) {
+        for (permit, item) in permits.zip(items.into_iter().flatten()) {
             permit.send(ControlOutbound::Text(item));
             budget.pressure().record_control_enqueue();
         }
@@ -377,8 +385,7 @@ impl RelayActor {
     pub(super) fn recovery_remaining_ms(rotation: &RotationRuntime, now_ms: u64) -> u64 {
         rotation
             .state
-            .status()
-            .deadline_ms
+            .overlap_deadline_ms()
             .unwrap_or(now_ms)
             .saturating_sub(now_ms)
     }
@@ -395,10 +402,9 @@ impl RelayActor {
                     "recovery roster stream is unavailable",
                 ));
             };
-            let snapshot = stream.sequence.snapshot();
             let entry = ResumeDirectionState::from_sequence_snapshot(
                 *stream_id,
-                snapshot.direction(direction),
+                &stream.sequence.direction(direction).snapshot(),
             )
             .map_err(|error| RelayError::Protocol(error.to_string()))?;
             entries.push(entry);
@@ -637,37 +643,19 @@ impl RelayActor {
                 attempt.clone(),
                 &previous_episode_id,
                 attempt_no,
-                roster.clone(),
+                roster,
                 previous_deadline.saturating_sub(now_ms),
             );
-            let begin_id = begin.message_id().to_owned();
-            let mut local_closed = RecoveryClosed {
-                message_id: wire::random_token(),
-                reply_to: begin_id.clone(),
-                attempt: attempt.clone(),
-                episode_id: previous_episode_id.clone(),
-                attempt_no,
-                closed_connection_ids: expected.clone(),
-                closure_digest: String::new(),
-            };
-            let Ok(digest) = local_closed.closure_digest_for(RecoverySide::Relay) else {
+            let Ok(wire::EncodedRecoveryStart {
+                begin,
+                closed,
+                roster,
+                local_closed,
+            }) = wire::encode_recovery_start(begin, expected, rotation.max_roster_entries)
+            else {
                 return false;
             };
-            local_closed.closure_digest = digest;
-            let closed = wire::recovery_closed(
-                &begin_id,
-                attempt.clone(),
-                &previous_episode_id,
-                attempt_no,
-                expected.clone(),
-                &local_closed.closure_digest,
-            );
-            let Ok(begin) = Self::encode_rotation_control(rotation, &begin) else {
-                return false;
-            };
-            let Ok(closed) = Self::encode_rotation_control(rotation, &closed) else {
-                return false;
-            };
+            let begin_id = local_closed.reply_to.clone();
             // A failed candidate may have left recovery DATA held while its
             // snapshot was outstanding. The next attempt owns a fresh
             // runtime, so return every old hold before replacing it; otherwise
@@ -704,17 +692,14 @@ impl RelayActor {
                 episode_deadline_ms: previous_deadline,
                 prepare_sent_at_ms: None,
                 roster,
-                expected_closed_connection_ids: expected,
                 local_closed: Some(local_closed),
                 unanswered_closure: None,
                 progress: RecoveryProgress::local_closed(),
                 resume_message_ids: [None, None],
                 snapshot_reply_ids: [None, None],
-                local_snapshots: [Vec::new(), Vec::new()],
-                ready_snapshots: [Vec::new(), Vec::new()],
                 ready_message_ids: [None, None],
-                remote_snapshots: [HashMap::new(), HashMap::new()],
-                ready_remote_snapshots: [HashMap::new(), HashMap::new()],
+                remote_snapshots: Default::default(),
+                ready_remote_snapshots: Default::default(),
                 replay: None,
                 deferred_frames: VecDeque::new(),
                 deferred_bytes: 0,
@@ -897,12 +882,15 @@ impl RelayActor {
         let Some(recovery) = rotation.recovery.as_ref() else {
             return;
         };
+        let Some(local_closed) = recovery.local_closed.as_ref() else {
+            return;
+        };
         if rotation.state.phase() != RotationPhase::Recovering
             || closed.attempt != attempt
             || closed.episode_id != recovery.episode_id
             || closed.attempt_no != recovery.attempt_no
             || closed.reply_to != rotation.last_message_id
-            || closed.closed_connection_ids != recovery.expected_closed_connection_ids
+            || closed.closed_connection_ids != local_closed.closed_connection_ids
             || closed
                 .verify_closure_digest(RecoverySide::Connector)
                 .is_err()
@@ -910,9 +898,6 @@ impl RelayActor {
         {
             return;
         }
-        let Some(local_closed) = recovery.local_closed.as_ref() else {
-            return;
-        };
         let episode_id = recovery.episode_id.clone();
         let attempt_no = recovery.attempt_no;
         let Ok(combined_digest) = tunnel_protocol::combined_closure_digest(local_closed, &closed)
@@ -1020,7 +1005,7 @@ impl RelayActor {
         );
         // The place comes first: a journaled PREPARE that is not in the queue
         // would never be sent.
-        let Ok(slot) = reserve_control_slot(&control_tx, &budget, encoded) else {
+        let Ok(mut slot) = reserve_control_slot(&control_tx, &budget, encoded) else {
             if let Some(session) = self.session_mut(key)
                 && let Some(rotation) = session.rotation.as_mut()
                 && let Some(recovery) = rotation.recovery.as_mut()
@@ -1031,7 +1016,7 @@ impl RelayActor {
         };
         if let Some(session) = self.session_mut(key)
             && let Some(rotation) = session.rotation.as_mut()
-            && Self::complete_rotation_reply(rotation, &prepare, slot.text()).is_err()
+            && slot.journal_reply(rotation, &prepare).is_err()
         {
             tracing::warn!(
                 device_id = %key.device_id,
@@ -1119,14 +1104,7 @@ impl RelayActor {
             {
                 return;
             }
-            let roster = recovery.roster.clone();
-            let relay_entries = match [
-                Self::recovery_local_entries(session, &roster, Direction::RelayToConnector),
-                Self::recovery_local_entries(session, &roster, Direction::ConnectorToRelay),
-            ] {
-                [Ok(relay), Ok(connector)] => [relay, connector],
-                _ => return,
-            };
+            let roster = &recovery.roster;
             let remaining_ms = Self::recovery_remaining_ms(rotation, monotonic_millis());
             if remaining_ms == 0 {
                 return;
@@ -1138,7 +1116,7 @@ impl RelayActor {
                     &roster.snapshot_id,
                     ResumeStage::Snapshot,
                     direction,
-                    relay_entries[direction.index()].clone(),
+                    Self::recovery_local_entries(session, roster, direction).ok()?,
                     remaining_ms,
                 );
                 let encoded = Self::encode_rotation_control(rotation, &message).ok()?;
@@ -1153,14 +1131,12 @@ impl RelayActor {
             let messages = [relay, connector];
             Some((
                 attempt,
-                roster,
-                relay_entries,
                 messages,
                 session.control_tx.clone(),
                 session.queue_budget.clone(),
             ))
         };
-        let Some((attempt, roster, relay_entries, messages, control_tx, budget)) = prepared else {
+        let Some((attempt, messages, control_tx, budget)) = prepared else {
             return;
         };
         let [(relay_id, relay_text), (connector_id, connector_text)] = messages;
@@ -1176,13 +1152,11 @@ impl RelayActor {
             && rotation.attempt.as_ref() == Some(&attempt)
             && let Some(recovery) = rotation.recovery.as_mut()
         {
-            recovery.local_snapshots = relay_entries;
             recovery.resume_message_ids = [Some(relay_id), Some(connector_id.clone())];
             recovery.snapshot_reply_ids = [None, None];
-            recovery.ready_snapshots = [Vec::new(), Vec::new()];
             recovery.ready_message_ids = [None, None];
-            recovery.remote_snapshots = [HashMap::new(), HashMap::new()];
-            recovery.ready_remote_snapshots = [HashMap::new(), HashMap::new()];
+            recovery.remote_snapshots = Default::default();
+            recovery.ready_remote_snapshots = Default::default();
             recovery.replay = None;
             // Restart the READY exchange.  The guard above required an
             // attached candidate, and an activated attempt has given its
@@ -1196,32 +1170,20 @@ impl RelayActor {
                 }
             }
             rotation.last_message_id = connector_id;
-            rotation.snapshot_id = roster.snapshot_id;
+            rotation
+                .snapshot_id
+                .clone_from(&recovery.roster.snapshot_id);
         }
     }
 
-    /// Convert a connector RESUMED snapshot into a bounded map and ensure it
-    /// is exactly the immutable stream roster.  This rejects omission,
-    /// duplication and cross-stream injection before sequence reconciliation.
-    pub(super) fn recovery_entries_map(
-        entries: &[ResumeDirectionState],
-        roster: &StreamRoster,
-    ) -> Option<HashMap<u64, ResumeDirectionState>> {
-        if entries.len() != roster.stream_ids.len() {
-            return None;
-        }
-        let mut result = HashMap::with_capacity(entries.len());
-        let mut previous = 0;
-        for entry in entries {
-            if entry.stream_id <= previous
-                || roster.stream_ids.binary_search(&entry.stream_id).is_err()
-                || result.insert(entry.stream_id, entry.clone()).is_some()
-            {
-                return None;
-            }
-            previous = entry.stream_id;
-        }
-        Some(result)
+    /// A RESUMED must cover the entire strictly ordered roster, including
+    /// the empty case. Reject omissions and duplicate or substituted IDs
+    /// before retaining either direction.
+    fn matches_recovery_roster(entries: &[ResumeDirectionState], roster: &StreamRoster) -> bool {
+        entries
+            .iter()
+            .map(|entry| entry.stream_id)
+            .eq(roster.stream_ids.iter().copied())
     }
 
     /// Reconcile again immediately before READY.  The initial SNAPSHOT pair
@@ -1256,96 +1218,64 @@ impl RelayActor {
             {
                 return Ok(RecoveryReadyProgress::Pending);
             }
-            let Some(attempt) = rotation.attempt.clone() else {
+            let Some(attempt) = rotation.attempt.as_ref() else {
                 return Err(RelayError::Conflict("recovery attempt is unavailable"));
             };
-            let roster = recovery.roster.clone();
-            let remote_snapshots = recovery.remote_snapshots.clone();
-            let sources = recovery
-                .snapshot_reply_ids
-                .clone()
-                .map(|value| value.unwrap_or_else(|| rotation.prepare_message_id.clone()));
-            let mut entries = [
-                Vec::with_capacity(roster.stream_ids.len()),
-                Vec::with_capacity(roster.stream_ids.len()),
-            ];
-            for stream_id in &roster.stream_ids {
+            let roster = &recovery.roster;
+            // This runs for every accepted replay frame. Consult the original
+            // fences without rebuilding either snapshot until all obligations
+            // are satisfied. Later ACKs are progress, not an ACK regression.
+            for (position, stream_id) in roster.stream_ids.iter().enumerate() {
                 let Some(stream) = session.streams.get(stream_id) else {
                     return Err(RelayError::Conflict(
                         "recovery roster stream is unavailable",
                     ));
                 };
-                let Some(relay_entry) = remote_snapshots[0].get(stream_id) else {
-                    return Ok(RecoveryReadyProgress::Pending);
-                };
-                let Some(connector_entry) = remote_snapshots[1].get(stream_id) else {
-                    return Ok(RecoveryReadyProgress::Pending);
-                };
-                let snapshot = stream.sequence.snapshot();
-                // These are the immutable obligations established by the
-                // initial pair.  Do not feed stale peer snapshots back into
-                // `reconcile`: ACKs received after SNAPSHOT are legitimate
-                // progress, not an ACK regression.
-                for (direction, remote) in [
-                    (Direction::RelayToConnector, relay_entry),
-                    (Direction::ConnectorToRelay, connector_entry),
-                ] {
-                    let local = snapshot.direction(direction);
-                    if local.recv_contiguous < remote.last_emitted
-                        || local.peer_acked < local.last_emitted
+                for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+                    let Some(remote) = recovery.remote_snapshots[direction.index()]
+                        .get(position)
+                        .filter(|entry| entry.stream_id == *stream_id)
+                    else {
+                        return Ok(RecoveryReadyProgress::Pending);
+                    };
+                    let local = stream.sequence.direction(direction);
+                    if local.recv_contiguous() < remote.last_emitted
+                        || local.peer_acked() < local.last_emitted()
                     {
-                        // The peer prefix or our sender ACK obligation is not
-                        // complete yet.  Housekeeping and retained replay are
-                        // handled by the normal candidate path; retry here
-                        // after each accepted frame.
                         return Ok(RecoveryReadyProgress::Pending);
                     }
                 }
-                entries[0].push(
-                    tunnel_protocol::rotation_control::ResumeDirectionState::from_sequence_snapshot(
-                        *stream_id,
-                        snapshot.direction(Direction::RelayToConnector),
-                    )
-                    .map_err(|error| RelayError::Protocol(error.to_string()))?,
-                );
-                entries[1].push(
-                    tunnel_protocol::rotation_control::ResumeDirectionState::from_sequence_snapshot(
-                        *stream_id,
-                        snapshot.direction(Direction::ConnectorToRelay),
-                    )
-                    .map_err(|error| RelayError::Protocol(error.to_string()))?,
-                );
             }
             let remaining_ms = Self::recovery_remaining_ms(rotation, monotonic_millis());
             if remaining_ms == 0 {
                 return Err(RelayError::Conflict("recovery deadline elapsed"));
             }
-            let ready = |direction: Direction| {
-                let index = direction.index();
-                wire::resume(
-                    &sources[index],
+            let ready = |direction: Direction| -> Result<_, RelayError> {
+                let source = recovery.snapshot_reply_ids[direction.index()]
+                    .as_deref()
+                    .expect("snapshot pair checked above");
+                Ok(wire::resume(
+                    source,
                     attempt.clone(),
                     &roster.snapshot_id,
                     ResumeStage::Ready,
                     direction,
-                    entries[index].clone(),
+                    Self::recovery_local_entries(session, roster, direction)?,
                     remaining_ms,
-                )
+                ))
             };
             let messages = [
-                ready(Direction::RelayToConnector),
-                ready(Direction::ConnectorToRelay),
+                ready(Direction::RelayToConnector)?,
+                ready(Direction::ConnectorToRelay)?,
             ];
             let encode = |message| {
                 Self::encode_rotation_control(rotation, message)
                     .map_err(|error| RelayError::Protocol(error.to_string()))
             };
             let texts = [encode(&messages[0])?, encode(&messages[1])?];
-            Some((attempt, entries, messages, texts))
+            (attempt.clone(), messages, texts)
         };
-        let Some((attempt, entries, messages, texts)) = prepared else {
-            return Ok(RecoveryReadyProgress::Pending);
-        };
+        let (attempt, messages, texts) = prepared;
         let Some(session) = self.session_mut(key) else {
             return Err(RelayError::NotFound);
         };
@@ -1360,24 +1290,24 @@ impl RelayActor {
         }
         // Both places come first: a journaled READY that is not in the queue
         // would never be sent.
-        let slots = match reserve_control_pair(&session.control_tx, &session.queue_budget, texts) {
-            Ok(slots) => slots,
-            Err(QueueRefusal::Closed) => {
-                return Err(RelayError::Overloaded("control queue is closed"));
-            }
-            Err(QueueRefusal::Full | QueueRefusal::Budget) => {
-                return Ok(RecoveryReadyProgress::Pending);
-            }
-        };
-        for (message, slot) in messages.iter().zip(&slots) {
-            Self::complete_rotation_reply(rotation, message, slot.text())
+        let mut slots =
+            match reserve_control_pair(&session.control_tx, &session.queue_budget, texts) {
+                Ok(slots) => slots,
+                Err(QueueRefusal::Closed) => {
+                    return Err(RelayError::Overloaded("control queue is closed"));
+                }
+                Err(QueueRefusal::Full | QueueRefusal::Budget) => {
+                    return Ok(RecoveryReadyProgress::Pending);
+                }
+            };
+        for (message, slot) in messages.iter().zip(&mut slots) {
+            slot.journal_reply(rotation, message)
                 .map_err(|error| RelayError::Protocol(error.to_string()))?;
         }
         for slot in slots {
             slot.send();
         }
         let recovery = rotation.recovery.as_mut().expect("recovery checked above");
-        recovery.ready_snapshots = entries;
         recovery.ready_message_ids = [
             Some(messages[0].message_id().to_owned()),
             Some(messages[1].message_id().to_owned()),
@@ -1420,30 +1350,25 @@ impl RelayActor {
         {
             return;
         }
-        let Some(entries) = Self::recovery_entries_map(&resumed.entries, &recovery.roster) else {
+        if !Self::matches_recovery_roster(&resumed.entries, &recovery.roster) {
             return;
-        };
+        }
         match resumed.stage {
             ResumeStage::Snapshot => {
                 // The empty roster is valid. Key duplicate detection by the
                 // retained reply id, otherwise the first empty RESUMED is
                 // mistaken for a duplicate and READY is never sent.
-                if recovery.snapshot_reply_ids[index].is_some() {
-                    if recovery.remote_snapshots[index] != entries {
-                        return;
-                    }
+                if recovery.snapshot_reply_ids[index].is_some()
+                    || !recovery.remote_snapshots[index].is_empty()
+                {
                     return;
                 }
-                if !recovery.remote_snapshots[index].is_empty() {
-                    return;
-                }
-                let reply_id = resumed.message_id.clone();
                 if let Some(session) = self.session_mut(key)
                     && let Some(rotation) = session.rotation.as_mut()
                     && let Some(recovery) = rotation.recovery.as_mut()
                 {
-                    recovery.remote_snapshots[index] = entries;
-                    recovery.snapshot_reply_ids[index] = Some(reply_id);
+                    recovery.remote_snapshots[index] = resumed.entries;
+                    recovery.snapshot_reply_ids[index] = Some(resumed.message_id);
                 }
                 if resumed.direction == Direction::ConnectorToRelay {
                     self.classify_unclassified_recovery_frames(key).await;
@@ -1473,7 +1398,7 @@ impl RelayActor {
                         .on_event(RecoveryEvent::RemoteReady(index))
                         .is_ok()
                 {
-                    recovery.ready_remote_snapshots[index] = entries;
+                    recovery.ready_remote_snapshots[index] = resumed.entries;
                 }
                 let ready_pair = self.session_for(key).is_some_and(|session| {
                     session
@@ -1485,65 +1410,7 @@ impl RelayActor {
                 if !ready_pair {
                     return;
                 }
-                let verdicts = {
-                    let Some(session) = self.session_for(key) else {
-                        return;
-                    };
-                    let Some(rotation) = session.rotation.as_ref() else {
-                        return;
-                    };
-                    let Some(recovery) = rotation.recovery.as_ref() else {
-                        return;
-                    };
-                    let mut verdicts = Vec::with_capacity(recovery.roster.stream_ids.len());
-                    let mut failed = false;
-                    for stream_id in &recovery.roster.stream_ids {
-                        let Some(stream) = session.streams.get(stream_id) else {
-                            failed = true;
-                            break;
-                        };
-                        let Some(relay_entry) = recovery.ready_remote_snapshots[0].get(stream_id)
-                        else {
-                            failed = true;
-                            break;
-                        };
-                        let Some(connector_entry) =
-                            recovery.ready_remote_snapshots[1].get(stream_id)
-                        else {
-                            failed = true;
-                            break;
-                        };
-                        let peer = StreamSnapshot {
-                            stream_id: *stream_id,
-                            directions: [
-                                relay_entry.to_direction_snapshot(),
-                                connector_entry.to_direction_snapshot(),
-                            ],
-                        };
-                        let Ok(plan) = stream.sequence.reconcile_ranges(&peer) else {
-                            failed = true;
-                            break;
-                        };
-                        if [Direction::RelayToConnector, Direction::ConnectorToRelay]
-                            .into_iter()
-                            .any(|direction| plan.peer_missing(direction).is_some())
-                        {
-                            failed = true;
-                            break;
-                        }
-                        let Ok(verdict) = ValidatedRecovery::from_sequence_ranges(&plan) else {
-                            failed = true;
-                            break;
-                        };
-                        verdicts.push(verdict);
-                    }
-                    (!failed).then_some(verdicts)
-                };
-                let Some(verdicts) = verdicts else {
-                    self.close_session(key, "RECOVERY_READY_CONFLICT").await;
-                    return;
-                };
-                self.activate_recovery(key, verdicts).await;
+                self.activate_recovery(key).await;
             }
         }
     }
@@ -1565,43 +1432,40 @@ impl RelayActor {
         {
             return Ok(());
         }
-        let mut plans = BTreeMap::new();
-        for id in &recovery.roster.stream_ids {
-            let (Some(stream), Some(relay), Some(exit)) = (
+        let mut replay = ReplayBuilder::new(
+            &recovery.roster.stream_ids,
+            Direction::RelayToConnector,
+            session.max_roster_entries,
+        )
+        .map_err(|error| RelayError::Protocol(error.to_string()))?;
+        for (position, id) in recovery.roster.stream_ids.iter().enumerate() {
+            let (Some(stream), Some(peer)) = (
                 session.streams.get(id),
-                recovery.remote_snapshots[0].get(id),
-                recovery.remote_snapshots[1].get(id),
+                peer_snapshot(&recovery.remote_snapshots, position, *id),
             ) else {
                 return Err(RelayError::Conflict("recovery snapshot omitted stream"));
-            };
-            let peer = StreamSnapshot {
-                stream_id: *id,
-                directions: [relay.to_direction_snapshot(), exit.to_direction_snapshot()],
             };
             let ranges = stream
                 .sequence
                 .reconcile_ranges(&peer)
                 .map_err(|error| RelayError::Protocol(error.to_string()))?;
-            let verdict = ValidatedRecovery::from_sequence_ranges(&ranges)
+            replay
+                .push(&ranges)
                 .map_err(|error| RelayError::Protocol(error.to_string()))?;
-            plans.insert(*id, verdict);
         }
-        let cursor = ReplayCursor::new_with_limit(
-            &plans,
-            Direction::RelayToConnector,
-            session.max_roster_entries,
-        )
-        .map_err(|error| RelayError::Protocol(error.to_string()))?;
+        let cursor = replay
+            .finish()
+            .map_err(|error| RelayError::Protocol(error.to_string()))?;
         // A final ACK may have died on the lost socket (M6-C163).
         // The authenticated receive cursors above cover exactly that prefix.
-        for id in &recovery.roster.stream_ids {
+        for (position, id) in recovery.roster.stream_ids.iter().enumerate() {
             let stream = session.streams.get_mut(id).expect("validated roster");
             let before = stream
                 .sequence
                 .direction(Direction::RelayToConnector)
                 .replay_bytes();
             for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
-                let entry = &recovery.remote_snapshots[direction.index()][id];
+                let entry = &recovery.remote_snapshots[direction.index()][position];
                 stream
                     .sequence
                     .apply_ack(direction, entry.recv_contiguous)
@@ -1723,22 +1587,39 @@ impl RelayActor {
         }
     }
 
+    /// Validate the complete fresh pair before applying even the first ACK.
+    /// The proof follows the frozen attempt through the subsequent state changes.
+    fn check_recovery_readiness(session: &DeviceSession) -> Option<RecoveryReadiness> {
+        let rotation = session.rotation.as_ref()?;
+        let recovery = rotation.recovery.as_ref()?;
+        let mut check = rotation
+            .state
+            .recovery_readiness(rotation.attempt.as_ref()?, &recovery.roster)
+            .ok()?;
+        for (position, &stream_id) in recovery.roster.stream_ids.iter().enumerate() {
+            let stream = session.streams.get(&stream_id)?;
+            let peer = peer_snapshot(&recovery.ready_remote_snapshots, position, stream_id)?;
+            let ranges = stream.sequence.reconcile_ranges(&peer).ok()?;
+            check.push(&ranges).ok()?;
+        }
+        check.is_ready().then_some(check)
+    }
+
     /// Activate a recovered candidate only after both READY acknowledgements.
-    /// Deferred candidate frames are released into sequence state afterwards,
-    /// preserving the immutable snapshot verdicts used by the rotation model.
-    pub(super) async fn activate_recovery(
-        &mut self,
-        key: &SessionKey,
-        verdicts: Vec<ValidatedRecovery>,
-    ) {
-        let Some((attempt, peer_snapshots)) = self.session_for(key).and_then(|session| {
+    /// Deferred candidate frames are released into sequence state afterwards.
+    pub(super) async fn activate_recovery(&mut self, key: &SessionKey) {
+        let Some(attempt) = self.session_for(key).and_then(|session| {
             let rotation = session.rotation.as_ref()?;
-            let recovery = rotation.recovery.as_ref()?;
-            Some((
-                rotation.attempt.clone()?,
-                recovery.ready_remote_snapshots.clone(),
-            ))
+            rotation.recovery.as_ref()?;
+            rotation.attempt.clone()
         }) else {
+            return;
+        };
+        let Some(readiness) = self
+            .session_for(key)
+            .and_then(Self::check_recovery_readiness)
+        else {
+            self.close_session(key, "RECOVERY_READY_CONFLICT").await;
             return;
         };
         let mut deferred = VecDeque::new();
@@ -1756,7 +1637,7 @@ impl RelayActor {
             {
                 return;
             }
-            // Latched before `reconcile_validated` below, which closes the
+            // Latched before `reconcile_ready` below, which closes the
             // episode and clears the machine's own live reason.
             session.last_activated_recovery_reason = rotation
                 .state
@@ -1765,19 +1646,13 @@ impl RelayActor {
                 .map(runtime::recovery_reason_name);
             deferred = std::mem::take(&mut recovery.deferred_frames);
             recovery.deferred_bytes = 0;
-            for (stream_id, stream) in &mut session.streams {
-                let Some(relay_entry) = peer_snapshots[0].get(stream_id) else {
-                    continue;
-                };
-                let Some(connector_entry) = peer_snapshots[1].get(stream_id) else {
-                    continue;
-                };
-                let peer = StreamSnapshot {
-                    stream_id: *stream_id,
-                    directions: [
-                        relay_entry.to_direction_snapshot(),
-                        connector_entry.to_direction_snapshot(),
-                    ],
+            for (position, &stream_id) in recovery.roster.stream_ids.iter().enumerate() {
+                let (Some(stream), Some(peer)) = (
+                    session.streams.get_mut(&stream_id),
+                    peer_snapshot(&recovery.ready_remote_snapshots, position, stream_id),
+                ) else {
+                    sequence_state_lost = true;
+                    break;
                 };
                 if stream.sequence.reconcile_ranges_and_apply(&peer).is_err() {
                     sequence_state_lost = true;
@@ -1792,10 +1667,11 @@ impl RelayActor {
         let recovery_ok = self.with_rotation_mut(key, |_session, rotation| {
             rotation
                 .state
-                .reconcile_validated(&attempt, verdicts, monotonic_millis())
+                .reconcile_ready(&attempt, &readiness, monotonic_millis())
                 .map(|_| ())
                 .map_err(|_| tunnel_protocol::rotation::RotationError::RecoveryReplayPending)
         });
+        drop(readiness);
         if recovery_ok.is_err() {
             self.close_session(key, "RECOVERY_STATE_LOST").await;
             return;
@@ -1935,5 +1811,51 @@ impl RelayActor {
             self.retain_rotation_deadline_event(event);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recovery_snapshots_must_cover_the_same_roster_in_both_directions() {
+        let roster = StreamRoster::new("snapshot", vec![1, 3, 9]);
+        let entries = |ids: &[u64]| {
+            ids.iter()
+                .map(|&stream_id| ResumeDirectionState {
+                    stream_id,
+                    ..Default::default()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(RelayActor::matches_recovery_roster(
+            &[],
+            &StreamRoster::new("empty", Vec::new())
+        ));
+        assert!(RelayActor::matches_recovery_roster(
+            &entries(&roster.stream_ids),
+            &roster
+        ));
+        for ids in [
+            &[1, 3][..],
+            &[1, 3, 3],
+            &[1, 9, 3],
+            &[1, 3, 10],
+            &[1, 3, 9, 10],
+        ] {
+            assert!(!RelayActor::matches_recovery_roster(&entries(ids), &roster));
+        }
+        let mut snapshots = std::array::from_fn(|_| entries(&roster.stream_ids));
+        snapshots[1][1].recv_contiguous = 2;
+        let peer = peer_snapshot(&snapshots, 1, 3).expect("matching entry");
+        assert_eq!(
+            peer.direction(Direction::ConnectorToRelay)
+                .recv_contiguous(),
+            2
+        );
+        snapshots[1].swap(1, 2);
+        assert!(peer_snapshot(&snapshots, 1, 3).is_none());
+        assert!(peer_snapshot(&snapshots, 3, 10).is_none());
     }
 }

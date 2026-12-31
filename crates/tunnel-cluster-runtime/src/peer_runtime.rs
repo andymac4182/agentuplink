@@ -1238,14 +1238,27 @@ impl PeerRuntime {
             .await
     }
 
+    /// Like [`Self::forward_unary_with_diagnostics`], releasing the owned
+    /// request body once the request direction has finished writing.
+    pub async fn forward_owned_unary_with_diagnostics(
+        &self,
+        route: &OwnerRoute,
+        envelope: RequestEnvelope,
+        body: bytes::Bytes,
+        diagnostic: &PeerOpenDiagnostic,
+    ) -> Result<Vec<u8>, PeerRuntimeError> {
+        self.forward_unary_inner(route, envelope, body, Some(diagnostic))
+            .await
+    }
+
     async fn forward_unary_inner(
         &self,
         route: &OwnerRoute,
         envelope: RequestEnvelope,
-        body: &[u8],
+        body: impl AsRef<[u8]>,
         diagnostic: Option<&PeerOpenDiagnostic>,
     ) -> Result<Vec<u8>, PeerRuntimeError> {
-        let framed_body = frame_consumer_unary_body(body)?;
+        let framed = frame_consumer_unary_body(body.as_ref())?;
         let exchange = self
             .open_inner(route, envelope, diagnostic, None, ForwardHints::NONE, None)
             .await?;
@@ -1260,13 +1273,22 @@ impl PeerRuntime {
         // was.  It also ends the body's stream, so the head is read whatever
         // became of the body, and says more than that failure does.
         let sent = async {
-            for chunk in framed_body.chunks(tunnel_cluster::peer_frame::MAX_CONSUMER_CHUNK_BODY) {
+            send.send_parts(
+                PeerRecordKind::ConsumerChunk,
+                &[&framed.prefix, framed.first],
+            )
+            .await?;
+            for chunk in framed
+                .tail
+                .chunks(tunnel_cluster::peer_frame::MAX_CONSUMER_CHUNK_BODY)
+            {
                 send.send_message(PeerRecordKind::ConsumerChunk, chunk)
                     .await?;
             }
             send.finish().await
         }
         .await;
+        drop(body);
         recv.accept_response().await?;
         if let Some(diagnostic) = diagnostic {
             diagnostic.mark(PeerOpenDiagnosticStage::Body);

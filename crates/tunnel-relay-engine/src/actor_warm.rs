@@ -776,12 +776,12 @@ mod tests {
     }
 
     fn key(tenant: u128, device: u128) -> SessionKey {
-        SessionKey {
+        SessionKey::new(crate::actor::SessionIdentity {
             tenant_id: Uuid::from_u128(tenant),
             device_id: Uuid::from_u128(device),
             session_id: "warm".to_owned(),
             epoch: 1,
-        }
+        })
     }
 
     #[test]

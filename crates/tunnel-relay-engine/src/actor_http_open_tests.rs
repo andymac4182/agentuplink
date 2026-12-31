@@ -962,7 +962,7 @@ async fn full_remote_journal_waits_before_open_until_an_exact_slot_is_reclaimed(
     assert!(session.http_reclaim.full(0));
     // An old control task cannot affect this session, even with the same IDs.
     let mut stale = fixture.key.clone();
-    stale.epoch += 1;
+    std::sync::Arc::make_mut(&mut stale).epoch += 1;
     let receipt = fixture.reclaimed(&[1]);
     fixture.actor.inbound_control(stale, receipt.clone()).await;
     assert!(futures_util::poll!(&mut ready).is_pending());

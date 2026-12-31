@@ -279,7 +279,7 @@ async fn reject_without_mutation(fixture: &mut Fixture, frame: &Frame) {
         .actor
         .handle_event(ActorEvent::Data(CarrierEvent::Message {
             key: fixture.key.clone(),
-            message: Box::new(Message::Binary(frame.encode().unwrap().into()).into()),
+            message: Message::Binary(frame.encode().unwrap().into()).into(),
         }))
         .await
         .expect_err("bulk ceiling rejects the next payload byte");
@@ -381,9 +381,15 @@ async fn c240_gap_bytes_move_through_ready_to_pending_without_double_charging() 
     );
     assert_eq!(fixture.actor.streams[&STREAM].pending_bytes, 0);
     assert_eq!(fixture.actor.aggregate_retained_bytes(), BULK);
-    assert_eq!(fixture.actor.streams[&STREAM].buffered_sequences, [2, 3, 4]);
+    assert_eq!(direction.reorder_len(), 3);
+    assert!(!direction.is_buffered(1));
+    assert!((2..=4).all(|sequence| direction.is_buffered(sequence)));
     check_full_queue_duplicate(&mut fixture).await;
-    assert_eq!(fixture.actor.streams[&STREAM].buffered_sequences, [2, 3, 4]);
+    let direction = fixture.actor.streams[&STREAM]
+        .sequence
+        .direction(Direction::RelayToConnector);
+    assert_eq!(direction.reorder_len(), 3);
+    assert!((2..=4).all(|sequence| direction.is_buffered(sequence)));
     let rejected = fixture.data(vec![0x33]);
     reject_without_mutation(&mut fixture, &rejected).await;
     // This is a newly delivered legitimate empty frame, not a replay of the
@@ -403,7 +409,8 @@ async fn c240_gap_bytes_move_through_ready_to_pending_without_double_charging() 
         (4, 4)
     );
     assert_eq!((direction.ready_bytes(), direction.reorder_bytes()), (0, 0));
-    assert!(fixture.actor.streams[&STREAM].buffered_sequences.is_empty());
+    assert_eq!(direction.reorder_len(), 0);
+    assert!((1..=4).all(|sequence| !direction.is_buffered(sequence)));
     assert_eq!(fixture.actor.streams[&STREAM].pending_bytes, BULK);
     assert_eq!(pending_payloads(&fixture.actor), payloads);
     assert_eq!(fixture.actor.aggregate_retained_bytes(), BULK);
@@ -915,7 +922,6 @@ async fn c240_unary_echo_waits_behind_a_sibling_without_combining_requests() {
         .streams
         .get_mut(&STREAM)
         .unwrap()
-        .export
         .device_canary = Some("!".into());
     fixture
         .actor
@@ -1038,13 +1044,7 @@ async fn check_canaries(frozen: bool, len: usize, feedback: bool, stalled_slots:
             LIMIT as u64
         };
         confirmations.push(fixture.open_echo_with_credit(id, "echo_stream", credit));
-        fixture
-            .actor
-            .streams
-            .get_mut(&id)
-            .unwrap()
-            .export
-            .device_canary = Some(canary.into());
+        fixture.actor.streams.get_mut(&id).unwrap().device_canary = Some(canary.into());
         let body = vec![id as u8; len - M2_RECORD_HEADER_BYTES];
         let frame = Frame::data(1, 1, id, 1, 0, record(&body));
         let mut peer = StreamState::with_credits(id, LIMIT as u64, credit).unwrap();
@@ -1226,7 +1226,6 @@ async fn canary_beside_stalled_sibling(slots: usize) {
         .streams
         .get_mut(&STREAM)
         .unwrap()
-        .export
         .device_canary = Some("!".into());
     let mut expected = Vec::new();
     for byte in [1, 2] {
@@ -1280,7 +1279,7 @@ async fn c240_full_fifo_partial_prefix_rejoins_in_order_or_cancels() {
         f.actor.config.validate().unwrap();
         let stream = f.actor.streams.get_mut(&STREAM).unwrap();
         stream.sequence = StreamState::with_credits(STREAM, 1, LIMIT as u64).unwrap();
-        stream.export.device_canary = Some("!".into());
+        stream.device_canary = Some("!".into());
         let mut other = super::output_progress::confirmed_stream(2);
         other.sequence = StreamState::with_credits(2, 0, LIMIT as u64).unwrap();
         f.actor.streams.insert(2, other);
@@ -1395,8 +1394,7 @@ async fn c240_full_queue_canary_batch_expands_only_a_complete_record_prefix() {
         .streams
         .get_mut(&STREAM)
         .unwrap()
-        .export
-        .device_canary = Some(canary.clone());
+        .device_canary = Some(canary.as_str().into());
     let growth_limit = critical_reserved_bytes(LIMIT) / 2;
     let count = growth_limit / canary.len() + 1;
     let batch = record(b"").repeat(count);
@@ -1428,13 +1426,21 @@ async fn c240_full_queue_canary_batch_expands_only_a_complete_record_prefix() {
     );
     let direction = Direction::ConnectorToRelay;
     let mut received = Vec::new();
+    let mut feedback = Vec::new();
     for _ in 0..24 {
         fixture.actor.progress_pending_outputs().await.unwrap();
         assert!(fixture.actor.pending_outputs.len() <= 1);
         assert!(fixture.actor.aggregate_retained_bytes() <= LIMIT - M2_FEEDBACK_BYTES);
         for frame in super::output_progress::drain_frames(&mut fixture.carrier) {
-            assert_eq!(frame.kind, FrameKind::Data);
             fixture.sender.receive_frame(direction, &frame).unwrap();
+            if frame.kind != FrameKind::Data {
+                // Confirmation also releases low-window feedback, but it
+                // must not pass any retained response in this one-slot FIFO.
+                assert_eq!(received.len(), expected.len());
+                feedback.push((frame.kind, frame.ack, frame.window));
+                continue;
+            }
+            assert!(feedback.is_empty());
             fixture
                 .sender
                 .mark_delivered(direction, frame.sequence)
@@ -1447,6 +1453,13 @@ async fn c240_full_queue_canary_batch_expands_only_a_complete_record_prefix() {
         }
     }
     assert_eq!(received, expected);
+    assert_eq!(
+        feedback,
+        [
+            (FrameKind::Ack, 5, 0),
+            (FrameKind::WindowUpdate, 0, (LIMIT + BULK) as u64),
+        ]
+    );
     assert!(fixture.actor.streams[&STREAM].pending.is_empty());
     assert!(fixture.actor.pending_outputs.is_empty());
     assert_eq!(fixture.actor.aggregate_retained_bytes(), 0);
@@ -1455,7 +1468,7 @@ async fn c240_full_queue_canary_batch_expands_only_a_complete_record_prefix() {
 #[test]
 fn c240_canary_growth_matches_reassembly_across_every_record_split() {
     let mut stream = test_stream();
-    stream.export.device_canary = Some("xy".into());
+    stream.device_canary = Some("xy".into());
     let input = [record(b""), record(b"a"), record(b"bc"), record(b"")].concat();
     for split in 0..=input.len() {
         stream.record_buffer.clear();
@@ -1464,7 +1477,7 @@ fn c240_canary_growth_matches_reassembly_across_every_record_split() {
             &mut stream.record_buffer,
             &mut stream.record_expected,
             "xy",
-            &input[..split],
+            input[..split].to_vec(),
         )
         .unwrap();
         let (growth, _) = stream.echo_growth(&input[split..], 2);
@@ -1472,7 +1485,7 @@ fn c240_canary_growth_matches_reassembly_across_every_record_split() {
             &mut stream.record_buffer,
             &mut stream.record_expected,
             "xy",
-            &input[split..],
+            input[split..].to_vec(),
         )
         .unwrap();
         assert_eq!(growth, 2 * completed.len(), "split at {split}");

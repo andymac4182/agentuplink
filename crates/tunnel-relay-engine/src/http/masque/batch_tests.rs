@@ -193,3 +193,31 @@ fn a_blocked_batch_counts_as_queued_until_it_is_written() {
         assert_eq!(budget.current(), 0);
     }
 }
+
+#[test]
+fn charges_from_other_queues_stay_with_their_frames() {
+    let mut queue = Queue::new();
+    let other = Queue::new();
+    let mut socket = Socket::default();
+    let first = queue.frame(vec![1; 70]);
+    queue.put(vec![2; 60]);
+    queue
+        .tx
+        .try_send(DataOutbound::Binary(other.frame(vec![3; 50])))
+        .unwrap();
+    queue.put(vec![4; 40]);
+    let after = write_batch(&mut socket, first, &mut queue.rx, &CancellationToken::new())
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(socket.fed, [vec![1; 70], vec![2; 60]]);
+    assert_eq!(queue.budget.current(), 40);
+    assert_eq!(other.budget.current(), 50);
+    let Some(DataOutbound::Binary(frame)) = after else {
+        panic!("the next frame must follow the batch");
+    };
+    assert_eq!(frame.as_slice(), [3; 50]);
+    drop(frame);
+    assert_eq!(other.budget.current(), 0);
+    assert_eq!(queue.budget.current(), 40);
+}

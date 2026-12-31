@@ -13,6 +13,7 @@
 
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use crate::rotation_attempt::{AttemptProgress, RecoverySocket, Retirement};
 use crate::rotation_control::{
@@ -312,22 +313,79 @@ impl RecoveryReport {}
 /// this value; it only verifies the bounded roster/direction shape before
 /// activating the replacement carrier.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ValidatedRecovery {
-    stream_id: u64,
-    replay: Vec<ReplayRange>,
-    failures: Vec<RecoveryFailure>,
-    ready: bool,
+pub struct ValidatedRecovery(RecoveryVerdict);
+
+/// A stream has at most one range in each direction. The normal sender
+/// replays one direction. Only a bidirectional replay needs a separate
+/// allocation. A scoped failure always covers both directions.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum RecoveryVerdict {
+    Ready(u64),
+    WaitingForPeer(u64),
+    Replay(ReplayRange),
+    ReplayBoth(Box<[ReplayRange; 2]>),
+    Failed {
+        stream_id: u64,
+        reason: RecoveryReason,
+        outcome_unknown: bool,
+    },
+}
+
+/// Ordered check of a fresh READY pair. The attempt owns the immutable
+/// roster. Keeping that exact allocation ties the result to this attempt,
+/// even across retries with identical stream IDs. No per-stream verdicts
+/// survive the check.
+#[derive(Debug)]
+pub struct RecoveryReadiness {
+    roster: Arc<StreamRoster>,
+    checked: usize,
+    pending: bool,
+}
+
+impl RecoveryReadiness {
+    /// Accept the next stream exactly once. A later ready entry cannot
+    /// override an earlier stream that still needs replay in either direction.
+    pub fn push(&mut self, ranges: &crate::sequence::RecoveryRanges) -> Result<(), RotationError> {
+        if self.roster.stream_ids.get(self.checked) != Some(&ranges.stream_id()) {
+            return Err(RotationError::RecoveryRosterMismatch);
+        }
+        let local = ValidatedRecovery::checked_ranges(ranges)?;
+        self.pending |= local.iter().any(Option::is_some) || peer_replay_pending(ranges);
+        self.checked += 1;
+        Ok(())
+    }
+
+    /// Require a complete pair even if there is no local work to replay.
+    #[must_use]
+    pub fn is_ready(&self) -> bool {
+        self.checked == self.roster.stream_ids.len() && !self.pending
+    }
+}
+
+fn peer_replay_pending(ranges: &crate::sequence::RecoveryRanges) -> bool {
+    [Direction::RelayToConnector, Direction::ConnectorToRelay]
+        .into_iter()
+        .any(|direction| ranges.peer_missing(direction).is_some())
 }
 
 impl ValidatedRecovery {
+    fn from_ranges(
+        stream_id: u64,
+        replay: [Option<ReplayRange>; 2],
+        peer_replay_pending: bool,
+    ) -> Self {
+        let state = match replay {
+            [Some(a), Some(b)] => RecoveryVerdict::ReplayBoth(Box::new([a, b])),
+            [Some(range), None] | [None, Some(range)] => RecoveryVerdict::Replay(range),
+            [None, None] if peer_replay_pending => RecoveryVerdict::WaitingForPeer(stream_id),
+            [None, None] => RecoveryVerdict::Ready(stream_id),
+        };
+        Self(state)
+    }
+
     #[cfg(test)]
-    pub(crate) fn test_with_replay(stream_id: u64, replay: Vec<ReplayRange>) -> Self {
-        Self {
-            stream_id,
-            replay,
-            failures: Vec::new(),
-            ready: false,
-        }
+    pub(crate) fn test_with_replay(range: ReplayRange) -> Self {
+        Self(RecoveryVerdict::Replay(range))
     }
 
     /// Convert a successful sequence-agent plan into a payload-free verdict.
@@ -338,7 +396,7 @@ impl ValidatedRecovery {
         if stream_id == 0 {
             return Err(RotationError::InvalidStreamId);
         }
-        let mut replay = Vec::new();
+        let mut replay = [None, None];
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
             let frames = plan.replay(direction);
             let Some(first) = frames.first() else {
@@ -363,7 +421,7 @@ impl ValidatedRecovery {
             {
                 return Err(RotationError::InvalidRecoveryVerdict);
             }
-            replay.push(ReplayRange {
+            replay[direction.index()] = Some(ReplayRange {
                 stream_id,
                 direction,
                 first_sequence,
@@ -373,13 +431,7 @@ impl ValidatedRecovery {
         let peer_replay_pending = [Direction::RelayToConnector, Direction::ConnectorToRelay]
             .into_iter()
             .any(|direction| plan.peer_missing(direction).is_some());
-        let ready = replay.is_empty() && !peer_replay_pending;
-        Ok(Self {
-            stream_id,
-            replay,
-            failures: Vec::new(),
-            ready,
-        })
+        Ok(Self::from_ranges(stream_id, replay, peer_replay_pending))
     }
 
     /// Convert a payload-free sequence-agent range result into the same
@@ -390,10 +442,21 @@ impl ValidatedRecovery {
         ranges: &crate::sequence::RecoveryRanges,
     ) -> Result<Self, RotationError> {
         let stream_id = ranges.stream_id();
+        let replay = Self::checked_ranges(ranges)?;
+        let peer_replay_pending = peer_replay_pending(ranges);
+        Ok(Self::from_ranges(stream_id, replay, peer_replay_pending))
+    }
+
+    // The initial snapshot can build its cursor and wire announcements
+    // directly. Use the same shape checks as the final recovery verdict.
+    pub(crate) fn checked_ranges(
+        ranges: &crate::sequence::RecoveryRanges,
+    ) -> Result<[Option<ReplayRange>; 2], RotationError> {
+        let stream_id = ranges.stream_id();
         if stream_id == 0 {
             return Err(RotationError::InvalidStreamId);
         }
-        let mut replay = Vec::new();
+        let mut replay = [None, None];
         for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
             let Some(range) = ranges.replay(direction) else {
                 continue;
@@ -401,64 +464,91 @@ impl ValidatedRecovery {
             if range.from() == 0 || range.from() > range.through() {
                 return Err(RotationError::InvalidRecoveryVerdict);
             }
-            replay.push(ReplayRange {
+            replay[direction.index()] = Some(ReplayRange {
                 stream_id,
                 direction,
                 first_sequence: range.from(),
                 last_sequence: range.through(),
             });
         }
-        let peer_replay_pending = [Direction::RelayToConnector, Direction::ConnectorToRelay]
-            .into_iter()
-            .any(|direction| ranges.peer_missing(direction).is_some());
-        let ready = replay.is_empty() && !peer_replay_pending;
-        Ok(Self {
-            stream_id,
-            replay,
-            failures: Vec::new(),
-            ready,
-        })
+        Ok(replay)
     }
 
     /// Stream ID covered by this validated verdict.
     #[must_use]
     pub const fn stream_id(&self) -> u64 {
-        self.stream_id
+        match &self.0 {
+            RecoveryVerdict::Ready(id)
+            | RecoveryVerdict::WaitingForPeer(id)
+            | RecoveryVerdict::Failed { stream_id: id, .. } => *id,
+            RecoveryVerdict::Replay(range) => range.stream_id,
+            RecoveryVerdict::ReplayBoth(ranges) => ranges[0].stream_id,
+        }
     }
 
     /// Replay ranges that must be sent before this stream is resume-ready.
     #[must_use]
     pub fn replay_ranges(&self) -> &[ReplayRange] {
-        &self.replay
+        match &self.0 {
+            RecoveryVerdict::Replay(range) => std::slice::from_ref(range),
+            RecoveryVerdict::ReplayBoth(ranges) => ranges.as_slice(),
+            _ => &[],
+        }
     }
 
     /// Whether both sequence agents have completed their replay exchange.
     #[must_use]
     pub const fn is_ready(&self) -> bool {
-        self.ready
+        matches!(
+            self.0,
+            RecoveryVerdict::Ready(_) | RecoveryVerdict::Failed { .. }
+        )
     }
 
     /// Construct a terminal stream failure after the sequence agent cannot
-    /// reconcile one stream without making an unsafe replay decision.  A
-    /// stream is failed in both directions together; rotation must never
-    /// resume half of an inseparable logical stream.
+    /// reconcile one stream without making an unsafe replay decision. A
+    /// stream is failed in both directions together.
     #[must_use]
     pub fn failed(stream_id: u64, reason: RecoveryReason, outcome_unknown: bool) -> Self {
-        Self {
+        Self(RecoveryVerdict::Failed {
             stream_id,
-            replay: Vec::new(),
-            failures: [Direction::RelayToConnector, Direction::ConnectorToRelay]
-                .into_iter()
-                .map(|direction| RecoveryFailure {
+            reason,
+            outcome_unknown,
+        })
+    }
+
+    fn failures(&self) -> Option<[RecoveryFailure; 2]> {
+        let RecoveryVerdict::Failed {
+            stream_id,
+            reason,
+            outcome_unknown,
+        } = self.0
+        else {
+            return None;
+        };
+        Some(
+            [Direction::RelayToConnector, Direction::ConnectorToRelay].map(|direction| {
+                RecoveryFailure {
                     stream_id,
                     direction,
                     outcome_unknown,
                     reason,
-                })
-                .collect(),
-            ready: true,
-        }
+                }
+            }),
+        )
     }
+}
+
+/// Borrow the current attempt while inspecting the drain and deadline
+/// counters. No connection or rotation identifier is copied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RotationAttemptStatus<'a> {
+    pub identity: &'a RotationAttemptIdentity,
+    pub started_at_ms: RotationTime,
+    pub deadline_ms: RotationTime,
+    pub writers_frozen: [bool; 2],
+    pub drain_proofs: [bool; 2],
+    pub commit_sent: bool,
 }
 
 /// A read-only view useful to runtime diagnostics and deterministic tests.
@@ -590,6 +680,48 @@ impl AttemptState {
     }
 }
 
+/// The active and, during handover, candidate data sockets. Keep the two
+/// slots inline. Their lifetime is much shorter than the ID reuse history.
+#[derive(Clone, Debug, Default)]
+struct DataConnections([Option<String>; MAX_DATA_SOCKETS as usize]);
+
+impl DataConnections {
+    fn len(&self) -> usize {
+        self.0.iter().flatten().count()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.iter().all(Option::is_none)
+    }
+
+    fn contains(&self, id: &str) -> bool {
+        self.0.iter().flatten().any(|active| active == id)
+    }
+
+    fn insert(&mut self, id: String) -> bool {
+        if self.contains(&id) {
+            return false;
+        }
+        let Some(slot) = self.0.iter_mut().find(|slot| slot.is_none()) else {
+            return false;
+        };
+        *slot = Some(id);
+        true
+    }
+
+    fn remove(&mut self, id: &str) -> bool {
+        let Some(slot) = self.0.iter_mut().find(|slot| slot.as_deref() == Some(id)) else {
+            return false;
+        };
+        *slot = None;
+        true
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Pure state machine for one authenticated logical session's data carrier.
 #[derive(Clone, Debug)]
 pub struct RotationState {
@@ -605,8 +737,10 @@ pub struct RotationState {
     generation_high_watermark: u64,
     /// Boxed: a quiet session has none, and there can be very many of them.
     attempt: Option<Box<AttemptState>>,
-    allocated_connections: BTreeSet<String>,
-    used_connection_ids: BTreeSet<String>,
+    allocated_connections: DataConnections,
+    /// Staging QUIESCE, DRAINED and COMMIT only reads the history. Share it
+    /// across those speculative states and detach before a new ID is claimed.
+    used_connection_ids: Arc<BTreeSet<String>>,
     /// Absolute deadline supplied by RECOVERY_BEGIN and shared by all
     /// candidates in one recovery episode.  It survives candidate closure and
     /// is cleared only after a replacement becomes active or the session is
@@ -645,7 +779,8 @@ impl RotationState {
         if active_generation == 0 {
             return Err(RotationError::InvalidGeneration(active_generation));
         }
-        let active_connection_key = active_connection_id.clone();
+        let mut allocated_connections = DataConnections::default();
+        allocated_connections.insert(active_connection_id.clone());
         Ok(Self {
             config,
             phase: RotationPhase::Active,
@@ -656,8 +791,8 @@ impl RotationState {
             active_connection_id: active_connection_id.clone(),
             generation_high_watermark: active_generation,
             attempt: None,
-            allocated_connections: BTreeSet::from([active_connection_key]),
-            used_connection_ids: BTreeSet::from([active_connection_id.clone()]),
+            allocated_connections,
+            used_connection_ids: Arc::new(BTreeSet::from([active_connection_id])),
             recovery_episode_deadline: None,
             recovery_attempts: 0,
             retirement_record: RetirementRecord::Ordinary,
@@ -710,7 +845,7 @@ impl RotationState {
     pub fn restore_parked_idle(
         &mut self,
         generation_high_watermark: u64,
-        used_connection_ids: BTreeSet<String>,
+        mut used_connection_ids: BTreeSet<String>,
     ) -> Result<(), RotationError> {
         if self.phase != RotationPhase::Active || self.attempt.is_some() {
             return Err(RotationError::InvalidPhase {
@@ -725,14 +860,10 @@ impl RotationState {
             });
         }
         self.generation_high_watermark = generation_high_watermark;
-        self.used_connection_ids = used_connection_ids;
-        if !self
-            .used_connection_ids
-            .contains(&self.active_connection_id)
-        {
-            self.used_connection_ids
-                .insert(self.active_connection_id.clone());
+        if !used_connection_ids.contains(&self.active_connection_id) {
+            used_connection_ids.insert(self.active_connection_id.clone());
         }
+        self.used_connection_ids = Arc::new(used_connection_ids);
         Ok(())
     }
 
@@ -754,65 +885,49 @@ impl RotationState {
             .map(|attempt| attempt.handshake_deadline_ms)
     }
 
+    /// The immutable overlap deadline, without copying connection identities.
+    #[must_use]
+    pub fn overlap_deadline_ms(&self) -> Option<RotationTime> {
+        self.attempt
+            .as_ref()
+            .map(|attempt| attempt.overlap_deadline_ms)
+    }
+
+    /// Inspect an attempt without building an owned snapshot on each frame.
+    #[must_use]
+    pub fn attempt_status(&self) -> Option<RotationAttemptStatus<'_>> {
+        let attempt = self.attempt.as_ref()?;
+        Some(RotationAttemptStatus {
+            identity: &attempt.identity,
+            started_at_ms: attempt.started_at_ms,
+            deadline_ms: attempt.overlap_deadline_ms,
+            writers_frozen: attempt.progress.writers_frozen(),
+            drain_proofs: attempt.progress.drain_proofs(),
+            commit_sent: attempt.progress.commit_sent(),
+        })
+    }
+
     /// Return the current bounded status snapshot.
     #[must_use]
     pub fn status(&self) -> RotationStatus {
-        let (
-            attempt,
-            started_at_ms,
-            deadline_ms,
-            candidate_ready,
-            writers_frozen,
-            drain_proofs,
-            commit_sent,
-            commit_accepted,
-            old_socket_closed,
-            candidate_socket_closed,
-            recovery_reason,
-        ) = if let Some(attempt) = &self.attempt {
-            (
-                Some(attempt.identity.clone()),
-                Some(attempt.started_at_ms),
-                Some(attempt.overlap_deadline_ms),
-                attempt.progress.candidate_ready(),
-                attempt.progress.writers_frozen(),
-                attempt.progress.drain_proofs(),
-                attempt.progress.commit_sent(),
-                attempt.progress.commit_accepted(),
-                attempt.progress.old_socket().flags(),
-                attempt.progress.candidate_socket().flags(),
-                attempt.recovery_reason,
-            )
-        } else {
-            (
-                None,
-                None,
-                None,
-                false,
-                [false, false],
-                [false, false],
-                false,
-                false,
-                [false, false],
-                [false, false],
-                None,
-            )
-        };
+        let status = self.attempt_status();
+        let attempt = self.attempt.as_ref();
         RotationStatus {
             phase: self.phase,
             active_generation: self.active_generation,
             active_connection_id: self.active_connection_id.clone(),
-            attempt,
-            started_at_ms,
-            deadline_ms,
-            candidate_ready,
-            writers_frozen,
-            drain_proofs,
-            commit_sent,
-            commit_accepted,
-            old_socket_closed,
-            candidate_socket_closed,
-            recovery_reason,
+            attempt: status.map(|s| s.identity.clone()),
+            started_at_ms: status.map(|s| s.started_at_ms),
+            deadline_ms: status.map(|s| s.deadline_ms),
+            candidate_ready: attempt.is_some_and(|a| a.progress.candidate_ready()),
+            writers_frozen: status.map_or([false; 2], |s| s.writers_frozen),
+            drain_proofs: status.map_or([false; 2], |s| s.drain_proofs),
+            commit_sent: status.is_some_and(|s| s.commit_sent),
+            commit_accepted: attempt.is_some_and(|a| a.progress.commit_accepted()),
+            old_socket_closed: attempt.map_or([false; 2], |a| a.progress.old_socket().flags()),
+            candidate_socket_closed: attempt
+                .map_or([false; 2], |a| a.progress.candidate_socket().flags()),
+            recovery_reason: attempt.and_then(|a| a.recovery_reason),
             deadline_forced_retirement: self.retirement_record != RetirementRecord::Ordinary,
             connector_retirement_missing: self.retirement_record
                 == RetirementRecord::DeadlineForcedConnectorMissing,
@@ -1025,6 +1140,19 @@ impl RotationState {
         direction: Direction,
         now_ms: RotationTime,
     ) -> Result<(), RotationError> {
+        self.frozen_shared(identity, Arc::new(fences), direction, now_ms)
+    }
+
+    /// Record the same immutable snapshot used by a runtime to check
+    /// old-carrier input. The usual attempt, deadline and roster checks
+    /// still run before the fence becomes visible.
+    pub fn frozen_shared(
+        &mut self,
+        identity: &RotationAttemptIdentity,
+        fences: Arc<FenceSnapshot>,
+        direction: Direction,
+        now_ms: RotationTime,
+    ) -> Result<(), RotationError> {
         self.observe_time(now_ms)?;
         self.ensure_attempt(identity, RotationPhase::Quiescing)?;
         self.check_deadline(now_ms)?;
@@ -1047,7 +1175,7 @@ impl RotationState {
             return Err(RotationError::RosterMismatch);
         }
         if let Some(old) = attempt.progress.frozen_fence(direction) {
-            if old == &fences {
+            if old == fences.as_ref() {
                 return Ok(());
             }
             return Err(RotationError::ConflictingFrozenFence { direction });
@@ -1127,12 +1255,20 @@ impl RotationState {
     /// The shared wire type is intentionally compact and contains no local
     /// timestamp or payload state.
     pub fn drain_set(&self, identity: &RotationAttemptIdentity) -> Result<DrainSet, RotationError> {
+        self.drain_set_ref(identity).cloned()
+    }
+
+    /// Read both immutable proofs while staging a COMMIT or taking diagnostics.
+    /// Keep the same attempt and phase checks as the owned snapshot.
+    pub fn drain_set_ref(
+        &self,
+        identity: &RotationAttemptIdentity,
+    ) -> Result<&DrainSet, RotationError> {
         self.ensure_attempt(identity, RotationPhase::Committing)?;
         let attempt = self.attempt.as_ref().expect("phase checked above");
         attempt
             .progress
             .drain_set()
-            .cloned()
             .ok_or(RotationError::MissingFrozenFence {
                 direction: Direction::RelayToConnector,
             })
@@ -1614,7 +1750,7 @@ impl RotationState {
         // mistaken for an episode roster this attempt has to match.
         if let Some(attempt) = self.attempt.as_ref()
             && let Some(previous_roster) = attempt.progress.recovery_roster()
-            && previous_roster != &roster
+            && previous_roster.as_ref() != &roster
         {
             return Err(RotationError::RecoveryRosterMismatch);
         }
@@ -1782,9 +1918,7 @@ impl RotationState {
         verdicts: impl IntoIterator<Item = ValidatedRecovery>,
         now_ms: RotationTime,
     ) -> Result<RecoveryReport, RotationError> {
-        self.observe_time(now_ms)?;
-        self.ensure_attempt(identity, RotationPhase::Recovering)?;
-        self.check_deadline(now_ms)?;
+        self.check_reconciliation(identity, now_ms)?;
         let maximum = self.config.max_roster_entries;
         let mut verdict_iter = verdicts.into_iter();
         let verdicts: Vec<ValidatedRecovery> = verdict_iter
@@ -1797,6 +1931,91 @@ impl RotationState {
                 maximum,
             });
         }
+        let roster = self.activation_roster()?;
+        // Keep accepting arbitrary iterator order and distinguishing duplicate
+        // IDs from missing streams for other callers.
+        let ordered = verdicts
+            .iter()
+            .map(ValidatedRecovery::stream_id)
+            .eq(roster.stream_ids.iter().copied());
+        let mut seen = (!ordered).then(BTreeSet::new);
+        let mut failures = Vec::new();
+        for verdict in &verdicts {
+            let id = verdict.stream_id();
+            if id == 0 || seen.as_mut().is_some_and(|ids| !ids.insert(id)) {
+                return Err(RotationError::InvalidRecoveryVerdict);
+            }
+            if !verdict.is_ready() {
+                return Err(RotationError::RecoveryReplayPending);
+            }
+            if let Some(pair) = verdict.failures() {
+                failures.extend(pair);
+            }
+        }
+        if seen.is_some_and(|ids| !ids.into_iter().eq(roster.stream_ids.iter().copied())) {
+            return Err(RotationError::RecoveryRosterMismatch);
+        }
+        failures.sort_unstable_by_key(|failure| {
+            (failure.stream_id, direction_index(failure.direction))
+        });
+
+        Ok(self.finish_recovery(identity, failures))
+    }
+
+    /// Start checking the fresh READY pair in the attempt's stream order.
+    /// This does not reserve a socket, advance the clock or activate anything.
+    pub fn recovery_readiness(
+        &self,
+        identity: &RotationAttemptIdentity,
+        expected: &StreamRoster,
+    ) -> Result<RecoveryReadiness, RotationError> {
+        self.ensure_attempt(identity, RotationPhase::Recovering)?;
+        let roster = self
+            .attempt
+            .as_ref()
+            .and_then(|attempt| attempt.progress.recovery_roster())
+            .ok_or(RotationError::RecoveryBeginRequired)?;
+        if roster.as_ref() != expected {
+            return Err(RotationError::RecoveryRosterMismatch);
+        }
+        Ok(RecoveryReadiness {
+            roster: Arc::clone(roster),
+            checked: 0,
+            pending: false,
+        })
+    }
+
+    /// Activate a successful, complete READY pair. Use `reconcile_validated`
+    /// when reporting per-stream failures or unordered results.
+    pub fn reconcile_ready(
+        &mut self,
+        identity: &RotationAttemptIdentity,
+        check: &RecoveryReadiness,
+        now_ms: RotationTime,
+    ) -> Result<RecoveryReport, RotationError> {
+        self.check_reconciliation(identity, now_ms)?;
+        let roster = self.activation_roster()?;
+        if !Arc::ptr_eq(roster, &check.roster) || check.checked != roster.stream_ids.len() {
+            return Err(RotationError::RecoveryRosterMismatch);
+        }
+        if check.pending {
+            return Err(RotationError::RecoveryReplayPending);
+        }
+        Ok(self.finish_recovery(identity, Vec::new()))
+    }
+
+    fn check_reconciliation(
+        &mut self,
+        identity: &RotationAttemptIdentity,
+        now_ms: RotationTime,
+    ) -> Result<(), RotationError> {
+        self.observe_time(now_ms)?;
+        self.ensure_attempt(identity, RotationPhase::Recovering)?;
+        self.check_deadline(now_ms)?;
+        Ok(())
+    }
+
+    fn activation_roster(&self) -> Result<&Arc<StreamRoster>, RotationError> {
         let Some(attempt) = self.attempt.as_ref() else {
             return Err(RotationError::MissingAttempt);
         };
@@ -1822,51 +2041,17 @@ impl RotationState {
             // releases it, but it can never become the active carrier.
             return Err(RotationError::RecoveryResourcesNotReleased);
         }
-        let Some(roster) = attempt.progress.recovery_roster() else {
-            return Err(RotationError::MissingRoster);
-        };
-        let expected_stream_ids = roster.stream_ids.clone();
-        let mut seen_streams = BTreeSet::new();
-        let mut replay = Vec::new();
-        let mut failures = Vec::new();
-        for verdict in verdicts {
-            if verdict.stream_id == 0 || !seen_streams.insert(verdict.stream_id) {
-                return Err(RotationError::InvalidRecoveryVerdict);
-            }
-            if !verdict.ready {
-                return Err(RotationError::RecoveryReplayPending);
-            }
-            if !verdict.failures.is_empty() && !verdict.replay.is_empty() {
-                return Err(RotationError::InvalidRecoveryVerdict);
-            }
-            let mut directions = BTreeSet::new();
-            for range in verdict.replay {
-                if range.stream_id != verdict.stream_id
-                    || range.first_sequence == 0
-                    || range.first_sequence > range.last_sequence
-                    || !directions.insert(direction_index(range.direction))
-                {
-                    return Err(RotationError::InvalidRecoveryVerdict);
-                }
-                replay.push(range);
-            }
-            directions.clear();
-            for failure in verdict.failures {
-                if failure.stream_id != verdict.stream_id
-                    || !directions.insert(direction_index(failure.direction))
-                {
-                    return Err(RotationError::InvalidRecoveryVerdict);
-                }
-                failures.push(failure);
-            }
-        }
-        let actual_stream_ids: Vec<u64> = seen_streams.into_iter().collect();
-        if actual_stream_ids != expected_stream_ids {
-            return Err(RotationError::RecoveryRosterMismatch);
-        }
-        replay.sort_by_key(|range| (range.stream_id, direction_index(range.direction)));
-        failures.sort_by_key(|failure| (failure.stream_id, direction_index(failure.direction)));
+        attempt
+            .progress
+            .recovery_roster()
+            .ok_or(RotationError::MissingRoster)
+    }
 
+    fn finish_recovery(
+        &mut self,
+        identity: &RotationAttemptIdentity,
+        failures: Vec<RecoveryFailure>,
+    ) -> RecoveryReport {
         // The replacement generation is authoritative even when one scoped
         // stream failed.  The runtime can fail those streams while preserving
         // other unaffected streams; it must never reactivate the old carrier.
@@ -1876,7 +2061,10 @@ impl RotationState {
         self.phase = RotationPhase::Active;
         self.recovery_episode_deadline = None;
         self.recovery_attempts = 0;
-        Ok(RecoveryReport { replay, failures })
+        RecoveryReport {
+            replay: Vec::new(),
+            failures,
+        }
     }
 
     /// Adopt a data socket attached after an idle park.
@@ -1903,7 +2091,7 @@ impl RotationState {
                 proposed: generation,
             });
         }
-        if !self.used_connection_ids.insert(connection_id.clone()) {
+        if !Arc::make_mut(&mut self.used_connection_ids).insert(connection_id.clone()) {
             return Err(RotationError::ConnectionReuse);
         }
         if self.used_connection_ids.len() > MAX_CONNECTION_ID_HISTORY {
@@ -2016,7 +2204,7 @@ impl RotationState {
                 maximum: MAX_CONNECTION_ID_HISTORY,
             });
         }
-        self.used_connection_ids.insert(connection_id.to_owned());
+        Arc::make_mut(&mut self.used_connection_ids).insert(connection_id.to_owned());
         Ok(())
     }
 
@@ -2178,19 +2366,20 @@ fn validate_roster(roster: &StreamRoster, maximum: usize) -> Result<(), Rotation
             maximum,
         });
     }
-    let mut seen = BTreeSet::new();
     let mut previous = 0;
-    for stream_id in &roster.stream_ids {
-        if *stream_id == 0 {
+    for (index, &stream_id) in roster.stream_ids.iter().enumerate() {
+        if stream_id == 0 {
             return Err(RotationError::InvalidStreamId);
         }
-        if !seen.insert(*stream_id) {
-            return Err(RotationError::DuplicateRosterStream(*stream_id));
-        }
-        if *stream_id <= previous {
+        if stream_id <= previous {
+            // The accepted prefix is strictly ordered. Only a malformed
+            // entry needs a lookup to preserve the precise duplicate error.
+            if roster.stream_ids[..index].binary_search(&stream_id).is_ok() {
+                return Err(RotationError::DuplicateRosterStream(stream_id));
+            }
             return Err(RotationError::RosterNotSorted);
         }
-        previous = *stream_id;
+        previous = stream_id;
     }
     Ok(())
 }
@@ -2207,27 +2396,28 @@ fn validate_fence_snapshot(
         });
     }
     let mut previous = 0;
-    let mut seen = BTreeSet::new();
-    for entry in &snapshot.entries {
+    for (index, entry) in snapshot.entries.iter().enumerate() {
         if entry.stream_id == 0 {
             return Err(RotationError::InvalidStreamId);
         }
         if entry.direction != direction {
             return Err(RotationError::MixedFenceDirections);
         }
-        if !seen.insert(entry.stream_id) {
-            return Err(RotationError::DuplicateFenceStream(entry.stream_id));
-        }
         if entry.stream_id <= previous {
+            if snapshot.entries[..index]
+                .binary_search_by_key(&entry.stream_id, |e| e.stream_id)
+                .is_ok()
+            {
+                return Err(RotationError::DuplicateFenceStream(entry.stream_id));
+            }
             return Err(RotationError::FenceRosterNotSorted);
         }
         previous = entry.stream_id;
     }
-    // The shared control type validates snapshot IDs and the canonical digest;
-    // call it here so state-machine inputs receive the same bounds as wire
-    // messages.  Empty snapshots are valid because `direction` is explicit.
+    // Validate the same wire constraints as digest_with_limit. The digest
+    // itself is only needed when checking or sending the proof.
     snapshot
-        .digest_with_limit(maximum)
+        .validate_with_limit(maximum)
         .map_err(|_| RotationError::FenceDigestUnavailable)?;
     Ok(())
 }
@@ -2241,9 +2431,11 @@ fn fence_roster_matches(snapshot: &FenceSnapshot, roster: &StreamRoster) -> bool
 }
 
 fn same_fence_roster(left: &FenceSnapshot, right: &FenceSnapshot) -> bool {
-    let left_ids: BTreeSet<u64> = left.entries.iter().map(|entry| entry.stream_id).collect();
-    let right_ids: BTreeSet<u64> = right.entries.iter().map(|entry| entry.stream_id).collect();
-    left_ids == right_ids
+    // Both snapshots have passed validate_fence_snapshot.
+    left.entries
+        .iter()
+        .map(|e| e.stream_id)
+        .eq(right.entries.iter().map(|e| e.stream_id))
 }
 
 #[cfg(test)]
@@ -2261,6 +2453,20 @@ fn digest_for_snapshot_with_limit(
 }
 
 fn validate_ack_cursors(fences: &FenceSnapshot, proof: &DrainProof) -> Result<(), RotationError> {
+    // Wire ACKs normally have exactly the strictly ordered fence roster.
+    // Pure callers may supply a permutation. Keep the indexed fallback for
+    // those and for the established error precedence on malformed input.
+    if proof
+        .ack_cursors
+        .iter()
+        .map(|a| a.stream_id)
+        .eq(fences.entries.iter().map(|e| e.stream_id))
+    {
+        for (ack, fence) in proof.ack_cursors.iter().zip(&fences.entries) {
+            check_ack(fence.stream_id, fence.last_emitted, ack.acknowledged)?;
+        }
+        return Ok(());
+    }
     let mut acks = BTreeMap::new();
     for ack in &proof.ack_cursors {
         if ack.stream_id == 0 {
@@ -2274,25 +2480,29 @@ fn validate_ack_cursors(fences: &FenceSnapshot, proof: &DrainProof) -> Result<()
         let Some(ack) = acks.get(&fence.stream_id) else {
             return Err(RotationError::MissingAck(fence.stream_id));
         };
-        if *ack < fence.last_emitted {
-            return Err(RotationError::AckBelowFence {
-                stream_id: fence.stream_id,
-                fence: fence.last_emitted,
-                acknowledged: *ack,
-            });
-        }
-        if *ack > fence.last_emitted {
-            return Err(RotationError::AckAboveFence {
-                stream_id: fence.stream_id,
-                fence: fence.last_emitted,
-                acknowledged: *ack,
-            });
-        }
+        check_ack(fence.stream_id, fence.last_emitted, *ack)?;
     }
     if acks.len() != fences.entries.len() {
         return Err(RotationError::AckRosterMismatch);
     }
     Ok(())
+}
+
+fn check_ack(stream_id: u64, fence: u64, acknowledged: u64) -> Result<(), RotationError> {
+    use std::cmp::Ordering;
+    match acknowledged.cmp(&fence) {
+        Ordering::Less => Err(RotationError::AckBelowFence {
+            stream_id,
+            fence,
+            acknowledged,
+        }),
+        Ordering::Greater => Err(RotationError::AckAboveFence {
+            stream_id,
+            fence,
+            acknowledged,
+        }),
+        Ordering::Equal => Ok(()),
+    }
 }
 
 /// Errors returned by the pure machine.  The variants intentionally preserve
@@ -2628,6 +2838,89 @@ mod tests {
         }
     }
 
+    #[test]
+    fn connection_slots_enforce_the_bound_and_reuse_only_vacant_places() {
+        let mut sockets = DataConnections::default();
+        assert!(sockets.is_empty());
+        assert!(sockets.insert("original".into()));
+        assert!(!sockets.insert("original".into()));
+        assert!(sockets.insert("candidate".into()));
+        assert!(!sockets.insert("third".into()));
+        assert_eq!(sockets.len(), MAX_DATA_SOCKETS as usize);
+        assert!(sockets.remove("original"));
+        assert!(!sockets.remove("original"));
+        assert!(sockets.contains("candidate"));
+        assert!(sockets.insert("next".into()));
+        sockets.clear();
+        assert!(sockets.is_empty());
+    }
+
+    #[test]
+    fn staging_a_rotation_shares_history_but_claims_are_independent() {
+        let machine = state();
+        let mut staged = machine.clone();
+        assert!(Arc::ptr_eq(
+            &machine.used_connection_ids,
+            &staged.used_connection_ids
+        ));
+        let identity = attempt(4);
+        staged.prepare(identity.clone(), 1).unwrap();
+        assert!(
+            !machine
+                .used_connection_ids()
+                .contains(&identity.new_connection_id)
+        );
+        assert!(
+            staged
+                .used_connection_ids()
+                .contains(&identity.new_connection_id)
+        );
+        assert_eq!(machine.socket_count(), 2);
+        assert_eq!(staged.socket_count(), 3);
+        assert_eq!(machine.overlap_deadline_ms(), None);
+        assert_eq!(staged.overlap_deadline_ms(), staged.status().deadline_ms);
+    }
+
+    #[test]
+    fn borrowed_attempt_matches_the_owned_rotation_snapshot() {
+        fn check(machine: &RotationState) {
+            let owned = machine.status();
+            let view = machine.attempt_status();
+            assert_eq!(view.map(|s| s.identity), owned.attempt.as_ref());
+            assert_eq!(view.map(|s| s.started_at_ms), owned.started_at_ms);
+            assert_eq!(view.map(|s| s.deadline_ms), owned.deadline_ms);
+            assert_eq!(
+                view.map_or([false; 2], |s| s.writers_frozen),
+                owned.writers_frozen
+            );
+            assert_eq!(
+                view.map_or([false; 2], |s| s.drain_proofs),
+                owned.drain_proofs
+            );
+            assert_eq!(view.is_some_and(|s| s.commit_sent), owned.commit_sent);
+        }
+        let mut machine = state();
+        let identity = attempt(4);
+        check(&machine);
+        assert!(machine.attempt_status().is_none());
+        drain_to_committing(&mut machine, &identity);
+        check(&machine);
+        let set = machine.drain_set_ref(&identity).unwrap();
+        assert_eq!(*set, machine.drain_set(&identity).unwrap());
+        assert!(machine.drain_set_ref(&attempt(5)).is_err());
+        let view = machine.attempt_status().unwrap();
+        assert!(std::ptr::eq(
+            view.identity,
+            &machine.attempt.as_ref().unwrap().identity
+        ));
+        assert_eq!(view.writers_frozen, [true; 2]);
+        assert_eq!(view.drain_proofs, [true; 2]);
+        assert!(!view.commit_sent);
+        machine.commit(&identity, 7).unwrap();
+        assert!(machine.attempt_status().unwrap().commit_sent);
+        check(&machine);
+    }
+
     fn snapshot(snapshot_id: &str, direction: Direction, last_emitted: u64) -> FenceSnapshot {
         FenceSnapshot {
             snapshot_id: snapshot_id.to_owned(),
@@ -2679,11 +2972,45 @@ mod tests {
     }
 
     fn ready_verdict(stream_id: u64) -> ValidatedRecovery {
-        ValidatedRecovery {
-            stream_id,
-            replay: Vec::new(),
-            failures: Vec::new(),
-            ready: true,
+        ValidatedRecovery(RecoveryVerdict::Ready(stream_id))
+    }
+
+    #[test]
+    fn recovery_verdict_matches_owned_plan_for_every_direction_and_peer_obligation() {
+        let directions = [Direction::RelayToConnector, Direction::ConnectorToRelay];
+        for mask in 0..4 {
+            let mut sender = crate::StreamState::new(9, 256).unwrap();
+            let peer = crate::StreamState::new(9, 256).unwrap();
+            let mut expected = Vec::new();
+            for direction in directions {
+                if mask & (1 << direction.index()) != 0 {
+                    sender
+                        .send_owned_frame(direction, crate::Frame::data(1, 2, 9, 1, 0, vec![0x55]))
+                        .unwrap();
+                    expected.push(ReplayRange {
+                        stream_id: 9,
+                        direction,
+                        first_sequence: 1,
+                        last_sequence: 1,
+                    });
+                }
+            }
+            for (local, remote, replay) in [
+                (&sender, &peer, expected.as_slice()),
+                (&peer, &sender, &[][..]),
+            ] {
+                let snapshot = remote.snapshot();
+                let ranges = local.reconcile_ranges(&snapshot).unwrap();
+                let verdict = ValidatedRecovery::from_sequence_ranges(&ranges).unwrap();
+                let owned = local.reconcile(&snapshot).unwrap();
+                assert_eq!(
+                    verdict,
+                    ValidatedRecovery::from_sequence_plan(&owned).unwrap()
+                );
+                assert_eq!(verdict.stream_id(), 9);
+                assert_eq!(verdict.replay_ranges(), replay);
+                assert_eq!(verdict.is_ready(), mask == 0);
+            }
         }
     }
 
@@ -3079,6 +3406,87 @@ mod tests {
             Err(RotationError::AttemptMismatch)
         ));
         assert_eq!(machine.phase(), RotationPhase::Quiescing);
+    }
+
+    #[test]
+    fn ordered_roster_fast_paths_preserve_duplicate_and_permutation_rules() {
+        let dir = Direction::RelayToConnector;
+        for (last, roster_error, fence_error) in [
+            (
+                0,
+                RotationError::InvalidStreamId,
+                RotationError::InvalidStreamId,
+            ),
+            (
+                2,
+                RotationError::DuplicateRosterStream(2),
+                RotationError::DuplicateFenceStream(2),
+            ),
+            (
+                4,
+                RotationError::DuplicateRosterStream(4),
+                RotationError::DuplicateFenceStream(4),
+            ),
+            (
+                3,
+                RotationError::RosterNotSorted,
+                RotationError::FenceRosterNotSorted,
+            ),
+        ] {
+            let roster = StreamRoster::new("snap", vec![2, 4, last]);
+            let entries = roster
+                .stream_ids
+                .iter()
+                .map(|&id| StreamFence::new(id, dir, 1))
+                .collect();
+            assert_eq!(validate_roster(&roster, 128), Err(roster_error));
+            assert_eq!(
+                validate_fence_snapshot(&FenceSnapshot::new("snap", entries), dir, 128),
+                Err(fence_error)
+            );
+        }
+        let fences = FenceSnapshot::new(
+            "snap",
+            vec![StreamFence::new(2, dir, 4), StreamFence::new(4, dir, 8)],
+        );
+        for reversed in [false, true] {
+            for (ack, expected) in [
+                (
+                    3,
+                    Err(RotationError::AckBelowFence {
+                        stream_id: 2,
+                        fence: 4,
+                        acknowledged: 3,
+                    }),
+                ),
+                (4, Ok(())),
+                (
+                    5,
+                    Err(RotationError::AckAboveFence {
+                        stream_id: 2,
+                        fence: 4,
+                        acknowledged: 5,
+                    }),
+                ),
+            ] {
+                let mut acks = vec![StreamAck::new(2, ack), StreamAck::new(4, 8)];
+                if reversed {
+                    acks.reverse();
+                }
+                let proof = DrainProof::new("snap", "digest", dir, acks);
+                assert_eq!(validate_ack_cursors(&fences, &proof), expected);
+            }
+        }
+        let proof = DrainProof::new(
+            "snap",
+            "digest",
+            dir,
+            vec![StreamAck::new(2, 3), StreamAck::new(2, 4)],
+        );
+        assert_eq!(
+            validate_ack_cursors(&fences, &proof),
+            Err(RotationError::DuplicateAckStream(2))
+        );
     }
 
     #[test]
@@ -3798,10 +4206,9 @@ mod tests {
         let verdict = ValidatedRecovery::failed(11, RecoveryReason::MissingRetainedBytes, true);
         assert!(verdict.is_ready());
         assert_eq!(verdict.replay_ranges(), &[]);
-        assert_eq!(verdict.failures.len(), 2);
+        let failures = verdict.failures().expect("a scoped failure");
         assert_eq!(
-            verdict
-                .failures
+            failures
                 .iter()
                 .map(|failure| failure.direction)
                 .collect::<BTreeSet<_>>(),
@@ -4184,6 +4591,164 @@ mod tests {
     }
 
     #[test]
+    fn readiness_is_complete_ordered_and_bound_to_the_recovery_attempt() {
+        let identity = attempt(5);
+        let begin = || {
+            let mut machine = state();
+            let cause = RecoveryReason::OldTransportLost;
+            machine.transport_lost(&identity, 0, cause).unwrap();
+            machine
+                .close_for_recovery("data-old", ClosureEvidence::closed("data-old"), 0)
+                .unwrap();
+            machine
+                .begin_recovery(identity.clone(), recovery_roster(), 0, cause, 30)
+                .unwrap();
+            machine
+        };
+        let mut machine = begin();
+        let mut mismatched = recovery_roster();
+        mismatched.snapshot_id.push('x');
+        assert!(matches!(
+            machine.recovery_readiness(&identity, &mismatched),
+            Err(RotationError::RecoveryRosterMismatch)
+        ));
+        let mut check = machine
+            .recovery_readiness(&identity, &recovery_roster())
+            .unwrap();
+        let a = crate::StreamState::new(11, 128).unwrap();
+        let b = crate::StreamState::new(12, 128).unwrap();
+        let first = a.reconcile_ranges(&a.snapshot()).unwrap();
+        let last = b.reconcile_ranges(&b.snapshot()).unwrap();
+        assert_eq!(
+            check.push(&last),
+            Err(RotationError::RecoveryRosterMismatch)
+        );
+        check.push(&first).unwrap();
+        assert!(check.push(&first).is_err());
+        assert!(!check.is_ready());
+        assert_eq!(
+            machine.reconcile_ready(&identity, &check, 1),
+            Err(RotationError::RecoverySocketNotReserved)
+        );
+        machine.reserve_recovery_socket(1).unwrap();
+        assert_eq!(
+            machine.reconcile_ready(&identity, &check, 2),
+            Err(RotationError::RecoveryRosterMismatch)
+        );
+        check.push(&last).unwrap();
+        assert!(check.is_ready());
+        assert!(check.push(&last).is_err());
+        let mut other = begin();
+        other.reserve_recovery_socket(1).unwrap();
+        assert_eq!(
+            other.reconcile_ready(&identity, &check, 2),
+            Err(RotationError::RecoveryRosterMismatch)
+        );
+        assert_eq!(other.phase(), RotationPhase::Recovering);
+
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let mut sender = crate::StreamState::new(11, 128).unwrap();
+            sender
+                .send_owned_frame(direction, crate::Frame::data(1, 2, 11, 1, 0, vec![1]))
+                .unwrap();
+            for (local, peer) in [(&a, &sender), (&sender, &a)] {
+                let mut pending = machine
+                    .recovery_readiness(&identity, &recovery_roster())
+                    .unwrap();
+                pending
+                    .push(&local.reconcile_ranges(&peer.snapshot()).unwrap())
+                    .unwrap();
+                pending.push(&last).unwrap();
+                assert!(!pending.is_ready());
+                assert_eq!(
+                    machine.reconcile_ready(&identity, &pending, 2),
+                    Err(RotationError::RecoveryReplayPending)
+                );
+                assert_eq!(machine.phase(), RotationPhase::Recovering);
+            }
+        }
+        assert!(
+            machine
+                .clone()
+                .reconcile_ready(&identity, &check, 30)
+                .is_err()
+        );
+        let mut wrong = identity.clone();
+        wrong.new_generation += 1;
+        assert_eq!(
+            machine.reconcile_ready(&wrong, &check, 2),
+            Err(RotationError::AttemptMismatch)
+        );
+        let result = machine.reconcile_ready(&identity, &check, 2).unwrap();
+        assert!(result.replay.is_empty() && result.failures.is_empty());
+        assert_eq!(machine.phase(), RotationPhase::Active);
+        assert!(machine.reconcile_ready(&identity, &check, 2).is_err());
+    }
+
+    #[test]
+    fn recovery_checks_the_whole_roster_and_returns_both_scoped_failures() {
+        let identity = attempt(5);
+        let mut start = state();
+        let cause = RecoveryReason::OldTransportLost;
+        start.transport_lost(&identity, 0, cause).unwrap();
+        start
+            .close_for_recovery("data-old", ClosureEvidence::closed("data-old"), 0)
+            .unwrap();
+        start
+            .begin_recovery(identity.clone(), recovery_roster(), 0, cause, 30)
+            .unwrap();
+        start.reserve_recovery_socket(1).unwrap();
+        let failed = ValidatedRecovery::failed(11, RecoveryReason::MissingRetainedBytes, true);
+        let pending = ValidatedRecovery::from_ranges(12, [None, None], true);
+        for (plans, error) in [
+            (
+                vec![ready_verdict(11)],
+                RotationError::RecoveryRosterMismatch,
+            ),
+            (
+                vec![failed.clone(), ready_verdict(13)],
+                RotationError::RecoveryRosterMismatch,
+            ),
+            (
+                vec![ready_verdict(12), ready_verdict(12)],
+                RotationError::InvalidRecoveryVerdict,
+            ),
+            (
+                vec![failed.clone(), pending],
+                RotationError::RecoveryReplayPending,
+            ),
+            (
+                vec![ready_verdict(11); 129],
+                RotationError::RosterTooLarge {
+                    count: 129,
+                    maximum: 128,
+                },
+            ),
+        ] {
+            assert_eq!(
+                start.clone().reconcile_validated(&identity, plans, 2),
+                Err(error)
+            );
+        }
+        let ordered = [failed.clone(), ready_verdict(12)];
+        let reversed = [ready_verdict(12), failed];
+        let report = start
+            .clone()
+            .reconcile_validated(&identity, ordered, 2)
+            .unwrap();
+        assert_eq!(
+            report,
+            start.reconcile_validated(&identity, reversed, 2).unwrap()
+        );
+        assert_eq!(start.phase(), RotationPhase::Active);
+        assert_eq!(report.failures.len(), 2);
+        assert!(report.failures.iter().all(|f| f.stream_id == 11
+            && f.outcome_unknown
+            && f.reason == RecoveryReason::MissingRetainedBytes));
+        assert!(report.replay.is_empty());
+    }
+
+    #[test]
     fn recovery_replay_pending_cannot_activate_a_carrier() {
         let mut machine = state();
         let identity = attempt(5);
@@ -4213,17 +4778,12 @@ mod tests {
             )
             .expect("begin recovery");
         machine.reserve_recovery_socket(1).expect("candidate");
-        let pending = ValidatedRecovery {
+        let pending = ValidatedRecovery::test_with_replay(ReplayRange {
             stream_id: 11,
-            replay: vec![ReplayRange {
-                stream_id: 11,
-                direction: Direction::RelayToConnector,
-                first_sequence: 1,
-                last_sequence: 2,
-            }],
-            failures: Vec::new(),
-            ready: false,
-        };
+            direction: Direction::RelayToConnector,
+            first_sequence: 1,
+            last_sequence: 2,
+        });
         assert!(matches!(
             machine.reconcile_validated(&identity, [pending, ready_verdict(12)], 2),
             Err(RotationError::RecoveryReplayPending)

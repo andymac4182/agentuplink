@@ -20,6 +20,7 @@
 //! attempt.  What is *not* modelled here, and why, is recorded on
 //! `RotationRuntime` itself.
 
+use std::sync::Arc;
 use tunnel_protocol::rotation_control::{FenceSnapshot, RotateAborted};
 
 /// The first authenticated peer message id for one phase of an attempt.
@@ -89,14 +90,14 @@ pub(super) struct ConflictingFence;
 /// pure machine's `frozen` does before the actor records it.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct RotationFences {
-    own: Option<FenceSnapshot>,
-    remote: [Option<FenceSnapshot>; 2],
+    own: Option<Arc<FenceSnapshot>>,
+    remote: [Option<Arc<FenceSnapshot>>; 2],
 }
 
 impl RotationFences {
     fn record(
-        slot: &mut Option<FenceSnapshot>,
-        fence: FenceSnapshot,
+        slot: &mut Option<Arc<FenceSnapshot>>,
+        fence: Arc<FenceSnapshot>,
     ) -> Result<(), ConflictingFence> {
         match slot {
             Some(taken) if *taken != fence => Err(ConflictingFence),
@@ -109,29 +110,32 @@ impl RotationFences {
     }
 
     /// Record the relay's own fence, taken when its writer froze.
-    pub(super) fn record_own(&mut self, fence: FenceSnapshot) -> Result<(), ConflictingFence> {
-        Self::record(&mut self.own, fence)
+    pub(super) fn record_own(
+        &mut self,
+        fence: impl Into<Arc<FenceSnapshot>>,
+    ) -> Result<(), ConflictingFence> {
+        Self::record(&mut self.own, fence.into())
     }
 
     /// Record the connector's fence for one direction index.
     pub(super) fn record_remote(
         &mut self,
         direction_index: usize,
-        fence: FenceSnapshot,
+        fence: impl Into<Arc<FenceSnapshot>>,
     ) -> Result<(), ConflictingFence> {
         let slot = self
             .remote
             .get_mut(direction_index)
             .ok_or(ConflictingFence)?;
-        Self::record(slot, fence)
+        Self::record(slot, fence.into())
     }
 
     pub(super) fn own(&self) -> Option<&FenceSnapshot> {
-        self.own.as_ref()
+        self.own.as_deref()
     }
 
     pub(super) fn remote(&self, direction_index: usize) -> Option<&FenceSnapshot> {
-        self.remote.get(direction_index).and_then(Option::as_ref)
+        self.remote.get(direction_index).and_then(Option::as_deref)
     }
 
     /// Drop every fence: the attempt they belonged to began or ended.

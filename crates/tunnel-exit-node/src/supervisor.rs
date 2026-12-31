@@ -37,7 +37,7 @@ use crate::{
     ClientError, ConnectConfig, ConnectOptions, GatewayCredentialProvider,
     TRANSPORT_FAILURE_POLICY,
     renewal::{self, RenewalError},
-    supervisor_ipc::SupervisorStatus,
+    supervisor_ipc::{SupervisorStatus, refreshed},
 };
 
 mod options;
@@ -1511,7 +1511,7 @@ impl SupervisorPublisher {
         self.receive_timeouts.observe(&event);
         let receive_timeouts = self.receive_timeouts.total();
         let tcp_start = self.connection.tcp_start_counts();
-        match self.phase.clone().on_event(event) {
+        match self.phase.on_event(event) {
             Ok(phase) => {
                 self.phase = phase;
                 let phase = &self.phase;
@@ -1528,6 +1528,11 @@ impl SupervisorPublisher {
                 illegal.from, illegal.event
             ),
         }
+    }
+
+    fn publish_session(&mut self, current: &crate::ConnectionStatus) {
+        let event = self.phase.snapshot_event(current);
+        self.advance(event);
     }
 
     fn advance(&mut self, event: SupervisorEvent) {
@@ -2136,9 +2141,7 @@ async fn run_session<S: StopSource, O: Observer>(
 
     let mut status = handle.status();
     let last_status = status.borrow().clone();
-    publisher.advance(SupervisorEvent::SessionSnapshot(Box::new(
-        (&last_status).into(),
-    )));
+    publisher.publish_session(&last_status);
     // Publish the already-ready snapshot once.  A watch receiver cloned
     // after connect observes the current value, so waiting only for
     // `changed()` would otherwise omit the first bounded identity event.
@@ -2152,9 +2155,7 @@ async fn run_session<S: StopSource, O: Observer>(
         &mut readiness,
         &mut status,
         &mut emitter,
-        |current| {
-            publisher.advance(SupervisorEvent::SessionSnapshot(Box::new(current.into())));
-        },
+        |current| publisher.publish_session(current),
         |current| observer.event(Event::Status(current)),
     )
     .await;

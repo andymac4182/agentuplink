@@ -424,6 +424,27 @@ pub(crate) fn open(request: OpenRequest<'_>) -> Open {
     open
 }
 
+/// The identifiers already owned by the OPEN can be transferred to the
+/// admitted stream after encoding, without retaining the rest of its metadata.
+pub(crate) struct EncodedOpen {
+    pub(crate) text: String,
+    pub(crate) message_id: String,
+    pub(crate) operation_id: String,
+}
+
+pub(crate) fn encode_open(open: Open) -> Result<EncodedOpen, ControlError> {
+    let message = ControlMessage::Open(open);
+    let text = encode_control_message(&message)?;
+    let ControlMessage::Open(open) = message else {
+        unreachable!("constructed an OPEN")
+    };
+    Ok(EncodedOpen {
+        text,
+        message_id: open.message_id,
+        operation_id: open.operation_id,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -675,8 +696,8 @@ pub(crate) fn recovery_begin(
     attempt_no: u64,
     roster: tunnel_protocol::rotation_control::StreamRoster,
     remaining_ms: u64,
-) -> ControlMessage {
-    ControlMessage::RecoveryBegin(tunnel_protocol::rotation_control::RecoveryBegin {
+) -> tunnel_protocol::rotation_control::RecoveryBegin {
+    tunnel_protocol::rotation_control::RecoveryBegin {
         message_id: random_token(),
         reply_to: reply_to.to_owned(),
         attempt,
@@ -684,25 +705,51 @@ pub(crate) fn recovery_begin(
         attempt_no,
         roster,
         remaining_ms,
-    })
+    }
 }
 
-pub(crate) fn recovery_closed(
-    reply_to: &str,
-    attempt: tunnel_protocol::rotation_control::RotationAttemptIdentity,
-    episode_id: &str,
-    attempt_no: u64,
+pub(crate) struct EncodedRecoveryStart {
+    pub(crate) begin: String,
+    pub(crate) closed: String,
+    pub(crate) roster: tunnel_protocol::rotation_control::StreamRoster,
+    pub(crate) local_closed: tunnel_protocol::rotation_control::RecoveryClosed,
+}
+
+/// Retain the very same local closure that went on the wire, including its
+/// message ID. The begin record can give up its roster and attempt as soon
+/// as it has been encoded. Neither message is queued until both validate.
+pub(crate) fn encode_recovery_start(
+    begin: tunnel_protocol::rotation_control::RecoveryBegin,
     closed_connection_ids: Vec<String>,
-    closure_digest: &str,
-) -> ControlMessage {
-    ControlMessage::RecoveryClosed(tunnel_protocol::rotation_control::RecoveryClosed {
+    maximum: usize,
+) -> Result<EncodedRecoveryStart, ControlError> {
+    use tunnel_protocol::rotation_control::{RecoveryClosed, RecoverySide};
+
+    let envelope = ControlMessage::RecoveryBegin(begin);
+    let begin = encode_control_message_with_roster_limit(&envelope, maximum)?;
+    let ControlMessage::RecoveryBegin(start) = envelope else {
+        unreachable!("constructed RECOVERY_BEGIN")
+    };
+    let mut local = RecoveryClosed {
         message_id: random_token(),
-        reply_to: reply_to.to_owned(),
-        attempt,
-        episode_id: episode_id.to_owned(),
-        attempt_no,
+        reply_to: start.message_id,
+        attempt: start.attempt,
+        episode_id: start.episode_id,
+        attempt_no: start.attempt_no,
         closed_connection_ids,
-        closure_digest: closure_digest.to_owned(),
+        closure_digest: String::new(),
+    };
+    local.closure_digest = local.closure_digest_for(RecoverySide::Relay)?;
+    let envelope = ControlMessage::RecoveryClosed(local);
+    let closed = encode_control_message_with_roster_limit(&envelope, maximum)?;
+    let ControlMessage::RecoveryClosed(local_closed) = envelope else {
+        unreachable!("constructed RECOVERY_CLOSED")
+    };
+    Ok(EncodedRecoveryStart {
+        begin,
+        closed,
+        roster: start.roster,
+        local_closed,
     })
 }
 
@@ -866,13 +913,13 @@ pub fn cancel(session_id: &str, epoch: u64, stream_id: u64, operation_id: &str) 
 }
 
 pub(crate) struct AuthorizationConfirmation<'a> {
-    pub(crate) reply_to: &'a str,
+    pub(crate) reply_to: String,
     pub(crate) session_id: &'a str,
     pub(crate) epoch: u64,
     pub(crate) stream_id: u64,
     pub(crate) challenge_id: &'a str,
-    pub(crate) nonce: &'a str,
-    pub(crate) permission_digest: &'a str,
+    pub(crate) nonce: String,
+    pub(crate) permission_digest: String,
     pub(crate) grant_revision: u64,
     pub(crate) remaining_ms: u64,
 }
@@ -955,9 +1002,9 @@ pub fn data_frame(
     generation: u64,
     stream_id: u64,
     sequence: u64,
-    body: Vec<u8>,
+    body: &[u8],
 ) -> Result<Vec<u8>, FrameError> {
-    Frame::data(epoch, generation, stream_id, sequence, 0, body).encode()
+    Frame::encode_data(epoch, generation, stream_id, sequence, 0, body)
 }
 
 pub(crate) fn fin_frame(

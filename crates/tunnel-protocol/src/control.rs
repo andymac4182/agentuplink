@@ -166,6 +166,58 @@ pub mod optional_decimal_u64 {
     }
 }
 
+pub(crate) struct DecimalU64(pub(crate) u64);
+
+impl Serialize for DecimalU64 {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(format_u64(self.0, &mut [0; 20]))
+    }
+}
+
+impl<'de> Deserialize<'de> for DecimalU64 {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_str(DecimalU64Visitor)
+    }
+}
+
+struct DecimalU64Visitor;
+
+impl<'de> serde::de::Visitor<'de> for DecimalU64Visitor {
+    type Value = DecimalU64;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a canonical unsigned decimal string")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        parse_canonical_u64(value)
+            .map(DecimalU64)
+            .map_err(E::custom)
+    }
+}
+
+fn format_u64(mut value: u64, buffer: &mut [u8; 20]) -> &str {
+    let mut start = buffer.len();
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    std::str::from_utf8(&buffer[start..]).expect("decimal digits are valid UTF-8")
+}
+
 mod decimal_u64_vec {
     use super::*;
 
@@ -1485,6 +1537,16 @@ impl ControlMessage {
             Self::OwnerFence(_) | Self::OwnerFenced(_) => MAX_OWNER_FENCING_MESSAGE_BYTES,
             _ => MAX_CONTROL_MESSAGE_BYTES,
         }
+    }
+
+    pub(crate) fn check_encoded_len(&self, length: usize) -> Result<(), ControlError> {
+        if length > self.encoded_limit() {
+            return Err(ControlError::MessageTooLarge {
+                length,
+                maximum: self.encoded_limit(),
+            });
+        }
+        Ok(())
     }
 
     /// Validate IDs, bounded collections, and message-specific limits.

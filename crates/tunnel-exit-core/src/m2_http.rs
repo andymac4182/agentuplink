@@ -226,7 +226,7 @@ impl M2Actor {
         export: HttpExport,
         send_window: u64,
         receive_window: u64,
-    ) -> DeviceHttpState {
+    ) -> Box<DeviceHttpState> {
         let stream_id = open.stream_id;
         use tunnel_protocol::http_open::{InitialRequest, RESERVATION};
         let (dispatch_grant, reserved) = if open.metadata.contains_key(RESERVATION) {
@@ -381,7 +381,7 @@ impl M2Actor {
         stream_id: u64,
         run: StreamExchangeRunner,
         receive_window: u64,
-    ) -> DeviceHttpState {
+    ) -> Box<DeviceHttpState> {
         let (notifier, signal) = reset_signal_pair();
         let (request_tx, request_rx, _request_handoff) = channel(HANDOFF_CAPACITY);
         let (response_tx, response_rx, _response_handoff) = channel(HANDOFF_CAPACITY);
@@ -448,7 +448,7 @@ impl M2Actor {
         let report = self
             .streams
             .get_mut(&stream_id)
-            .and_then(|stream| stream.http.as_mut())
+            .and_then(|stream| stream.http.as_deref_mut())
             .and_then(DeviceHttpState::take_completed_fs_report);
         if let Some(report) = report
             && claim_completed_fs_report(&report.accounted)
@@ -575,7 +575,7 @@ impl M2Actor {
             "pending_output_for_stream":
                 has_pending_output_for_stream(&self.pending_outputs, stream_id),
             "refresh_queued": self.pending_authorization_refresh.as_ref().is_some_and(|pending| {
-                pending.challenge.stream_id == stream_id
+                pending.stream_id == stream_id
             }),
         });
         if let Some(stream) = self.streams.get(&stream_id) {

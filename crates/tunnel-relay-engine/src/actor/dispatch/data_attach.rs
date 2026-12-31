@@ -382,44 +382,24 @@ impl RelayActor {
             let _ = response.send(Err(RelayError::Unauthorized));
             return false;
         }
-        let mut result =
-            self.attach_data_verified(spki, ticket.clone(), device_identity, owner_result);
-        let should_start_recovery = result.is_ok()
-            && matches!(
-                ticket.kind.candidate_purpose(),
-                Some(DataAttachmentPurpose::Recovery { .. })
-            );
-        let should_quiesce = result.is_ok()
-            && matches!(
-                ticket.kind.candidate_purpose(),
-                Some(DataAttachmentPurpose::RotationCandidate)
-            );
-        if result.is_ok() {
+        let mut result = self.attach_data_verified(spki, &ticket, device_identity, owner_result);
+        if let Ok(registration) = result.as_mut() {
             self.remove_ticket_if_matches(&ticket);
+            // The installed carrier already owns the verified key. No
+            // candidate path needs another copy of the ticket or session ID.
+            match ticket.kind.candidate_purpose() {
+                Some(DataAttachmentPurpose::RotationCandidate) => {
+                    let key = registration.carrier.session.clone();
+                    self.rotation_candidate_attached(&key, path, registration, monotonic_millis());
+                }
+                Some(DataAttachmentPurpose::Recovery { .. }) => {
+                    self.start_recovery_snapshots(&registration.carrier.session);
+                }
+                _ => {}
+            }
         } else if let Some(pending) = self.tickets.get_mut(&ticket.value) {
             // A ticket that is not being consumed has nothing to roll back.
             let _ = pending.transition(TicketEvent::RollBack);
-        }
-        if should_quiesce {
-            let key = SessionKey {
-                tenant_id: ticket.tenant_id,
-                device_id: ticket.device_id,
-                session_id: ticket.session_id.clone(),
-                epoch: ticket.epoch,
-            };
-            let now_ms = monotonic_millis();
-            if let Ok(registration) = result.as_mut() {
-                self.rotation_candidate_attached(&key, path, registration, now_ms);
-            }
-        }
-        if should_start_recovery {
-            let key = SessionKey {
-                tenant_id: ticket.tenant_id,
-                device_id: ticket.device_id,
-                session_id: ticket.session_id.clone(),
-                epoch: ticket.epoch,
-            };
-            self.start_recovery_snapshots(&key);
         }
         let attached = result.is_ok();
         self.send_data_registration(response, result).await;
@@ -457,7 +437,7 @@ impl RelayActor {
     pub(in crate::actor) fn attach_data_verified(
         &mut self,
         spki: String,
-        ticket: Ticket,
+        ticket: &Ticket,
         current_identity: DeviceIdentity,
         current_owner: Option<tunnel_catalog::OwnerClaim>,
     ) -> Result<DataRegistration, RelayError> {
@@ -469,7 +449,6 @@ impl RelayActor {
             .sessions
             .get_mut(&ticket.scope())
             .ok_or(RelayError::Conflict("control connection is not active"))?;
-        let attached_key = session.key.clone();
         if session.key.session_id != ticket.session_id
             || session.key.epoch != ticket.epoch
             || session
@@ -641,7 +620,7 @@ impl RelayActor {
             phase = "data_attached",
         );
         if wake_attach {
-            self.finish_park_wake(&attached_key);
+            self.finish_park_wake(&carrier.session);
         }
         Ok(DataRegistration {
             carrier,

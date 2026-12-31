@@ -10,11 +10,7 @@ impl M2Actor {
         Ok(Message::Text(text.into()))
     }
 
-    pub(super) fn send_control(
-        &self,
-        message: ControlMessage,
-        deadline: Option<DualDeadline>,
-    ) -> Result<(), ClientError> {
+    pub(super) fn require_control_turn(&self) -> Result<(), ClientError> {
         // Preserve the response order established by a deferred OPEN or a
         // previously spilled critical response. Callers that already have a
         // bounded retry path (notably authorization refresh) convert this
@@ -22,6 +18,15 @@ impl M2Actor {
         if self.pending_open.is_some() || !self.pending_critical_controls.is_empty() {
             return Err(ClientError::QueueLimit);
         }
+        Ok(())
+    }
+
+    pub(super) fn send_control(
+        &self,
+        message: ControlMessage,
+        deadline: Option<DualDeadline>,
+    ) -> Result<(), ClientError> {
+        self.require_control_turn()?;
         self.control_queue
             .try_send_with_deadline(self.encode_control_message_for_session(&message)?, deadline)
     }
@@ -33,9 +38,7 @@ impl M2Actor {
         message: &ControlMessage,
         deadline: DualDeadline,
     ) -> Result<(), ClientError> {
-        if self.pending_open.is_some() || !self.pending_critical_controls.is_empty() {
-            return Err(ClientError::QueueLimit);
-        }
+        self.require_control_turn()?;
         self.control_queue
             .try_send_unless_late(self.encode_control_message_for_session(message)?, deadline)
     }
@@ -185,55 +188,62 @@ impl M2Actor {
         Ok(())
     }
 
-    pub(super) fn open_response_bytes(responses: &[Message]) -> Result<usize, ClientError> {
-        responses.iter().try_fold(0_usize, |total, response| {
-            total
-                .checked_add(M2_OPEN_JOURNAL_RESPONSE_OVERHEAD)
-                .and_then(|value| value.checked_add(message_size(response)))
-                .ok_or(ClientError::QueueLimit)
-        })
-    }
-
     pub(super) fn encode_control_message_for_session(
         &self,
         message: &ControlMessage,
     ) -> Result<Message, ClientError> {
+        Ok(Message::Text(self.encode_control_text(message)?.into()))
+    }
+
+    fn encode_control_text(&self, message: &ControlMessage) -> Result<String, ClientError> {
         let bytes = encode_control_with_roster_limit(message, self.max_roster_entries)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
-        let text = String::from_utf8(bytes).map_err(|_| {
-            ClientError::Protocol("control codec produced non-UTF-8 JSON".to_owned())
-        })?;
-        Ok(Message::Text(text.into()))
+        String::from_utf8(bytes)
+            .map_err(|_| ClientError::Protocol("control codec produced non-UTF-8 JSON".to_owned()))
+    }
+
+    pub(super) fn encode_open_response(
+        &self,
+        response: &ControlMessage,
+    ) -> Result<Utf8Bytes, ClientError> {
+        let mut text = self.encode_control_text(response)?;
+        // The journal and the control writer share the same wire bytes.
+        // Do not keep the encoder's spare capacity until STREAM_FORGET.
+        text.shrink_to_fit();
+        Ok(text.into())
+    }
+
+    pub(super) fn check_open_response(
+        &mut self,
+        request_id: &str,
+        encoded_len: usize,
+    ) -> Result<(), ClientError> {
+        self.open_journal
+            .response_charge(request_id, encoded_len)
+            .map(|_| ())
+            .map_err(|error| self.open_response_error(request_id, error))
     }
 
     pub(super) fn complete_open_journal(
         &mut self,
         request_id: &str,
-        responses: Vec<Message>,
-        deadlines: Vec<Option<DualDeadline>>,
+        response: Utf8Bytes,
     ) -> Result<(), ClientError> {
-        let response_bytes = match Self::open_response_bytes(&responses) {
-            Ok(response_bytes) => response_bytes,
-            Err(ClientError::QueueLimit) => {
-                return Err(self.open_retention_failure(request_id));
+        self.open_journal
+            .complete(request_id, response)
+            .map_err(|error| self.open_response_error(request_id, error))
+    }
+
+    fn open_response_error(&mut self, request_id: &str, error: OpenJournalError) -> ClientError {
+        match error {
+            OpenJournalError::Capacity | OpenJournalError::TombstoneCapacity => {
+                self.open_retention_failure(request_id)
             }
-            Err(error) => return Err(error),
-        };
-        match self
-            .open_journal
-            .complete(request_id, responses, deadlines, response_bytes)
-        {
-            Ok(()) => Ok(()),
-            Err(OpenJournalError::Capacity | OpenJournalError::TombstoneCapacity) => {
-                Err(self.open_retention_failure(request_id))
+            OpenJournalError::ConflictingMessage
+            | OpenJournalError::MissingMessage
+            | OpenJournalError::ConflictingResponse => {
+                ClientError::Protocol("OPEN journal rejected its response transition".to_owned())
             }
-            Err(
-                OpenJournalError::ConflictingMessage
-                | OpenJournalError::MissingMessage
-                | OpenJournalError::ConflictingResponse,
-            ) => Err(ClientError::Protocol(
-                "OPEN journal completion changed after response admission".to_owned(),
-            )),
         }
     }
 
@@ -242,23 +252,6 @@ impl M2Actor {
             Ok(()) => ClientError::OpenRetentionFull,
             Err(_) => ClientError::Protocol("OPEN journal retention transition failed".to_owned()),
         }
-    }
-
-    pub(super) fn replay_open_responses(
-        &mut self,
-        responses: Vec<Message>,
-        deadlines: Vec<Option<DualDeadline>>,
-    ) -> Result<(), ClientError> {
-        if responses.len() != 1 || deadlines.len() != 1 {
-            return Err(ClientError::Protocol(
-                "OPEN journal retained an invalid completed response".to_owned(),
-            ));
-        }
-        let response = responses
-            .into_iter()
-            .next()
-            .expect("one response was checked above");
-        self.send_critical_message(response, deadlines[0])
     }
 
     /// Inspect deferred critical controls for expiry even while a pending OPEN
@@ -391,7 +384,10 @@ impl M2Actor {
                 .is_some_and(|(attempt, _)| {
                     ready.generation == attempt.new_generation
                         && ready.connection_id == attempt.new_connection_id
-                        && self.rotation.status().attempt.as_ref() == Some(attempt)
+                        && self
+                            .rotation
+                            .attempt_status()
+                            .is_some_and(|s| s.identity == attempt)
                 })
             && self.rotation_prepare_message_id.as_deref() == Some(ready.reply_to.as_str())
     }
@@ -469,7 +465,7 @@ impl M2Actor {
         let _deadline = match scope {
             RotationJournalScope::Active => self
                 .rotation_journal_deadline_ms
-                .or_else(|| self.rotation.status().deadline_ms)
+                .or_else(|| self.rotation.attempt_status().map(|a| a.deadline_ms))
                 .or_else(|| match message {
                     ControlMessage::RotatePrepare(prepare) => {
                         self.rotation_deadline_cap(now, prepare.remaining_ms)
@@ -491,7 +487,7 @@ impl M2Actor {
         // because it establishes that immutable local deadline.
         if matches!(message, ControlMessage::RotatePrepare(_))
             && self.rotation_journal_deadline_ms.is_none()
-            && self.rotation.status().deadline_ms.is_none()
+            && self.rotation.attempt_status().is_none()
         {
             self.rotation_deadline_cap(now, remaining_ms)
                 .ok_or_else(|| {
@@ -608,7 +604,7 @@ impl M2Actor {
         message: &ControlMessage,
         scope: RotationJournalScope,
     ) -> Result<JournalObservation, ClientError> {
-        let canonical = encode_control_with_roster_limit(message, self.max_roster_entries)
+        let canonical = CanonicalRequest::new(message, self.max_roster_entries)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
         let now = self.now_ms();
         match scope {
@@ -618,7 +614,7 @@ impl M2Actor {
                 })?;
                 completed
                     .journal
-                    .observe(message.message_id(), &canonical, now)
+                    .observe_request(canonical, now)
                     .map_err(|error| {
                         ClientError::Protocol(format!("rotation journal rejected: {error}"))
                     })
@@ -655,7 +651,7 @@ impl M2Actor {
                     }
                     let deadline = self
                         .rotation_journal_deadline_ms
-                        .or_else(|| self.rotation.status().deadline_ms)
+                        .or_else(|| self.rotation.attempt_status().map(|a| a.deadline_ms))
                         .or_else(|| match message {
                             ControlMessage::RotatePrepare(prepare) => {
                                 self.rotation_deadline_cap(now, prepare.remaining_ms)
@@ -687,7 +683,7 @@ impl M2Actor {
                 self.rotation_journal
                     .as_mut()
                     .expect("rotation journal initialized above")
-                    .observe(message.message_id(), &canonical, now)
+                    .observe_request(canonical, now)
                     .map_err(|error| {
                         ClientError::Protocol(format!("rotation journal rejected: {error}"))
                     })
@@ -695,27 +691,32 @@ impl M2Actor {
         }
     }
 
-    pub(super) fn complete_rotation_message(
-        &mut self,
+    fn journal_text(bytes: bytes::Bytes) -> Result<Message, ClientError> {
+        let text = bytes
+            .try_into()
+            .map_err(|_| ClientError::Protocol("invalid control journal encoding".to_owned()))?;
+        Ok(Message::Text(text))
+    }
+
+    /// Complete before publishing. The control writer and journal share
+    /// the validated UTF-8 encoding, including when the writer has to wait.
+    pub(super) fn journal_reply(
+        journal: Option<&mut ControlJournal>,
         request_id: &str,
-        response: Option<&ControlMessage>,
-    ) -> Result<(), ClientError> {
-        let encoded = match response {
-            Some(response) => encode_control_with_roster_limit(response, self.max_roster_entries)
-                .map_err(|error| ClientError::Protocol(error.to_string()))?,
-            None => Vec::new(),
-        };
-        let now = self.now_ms();
-        let Some(journal) = self.rotation_journal.as_mut() else {
-            return Err(ClientError::Protocol(
-                "rotation response was not journaled".to_owned(),
-            ));
-        };
-        journal
-            .complete(request_id, &encoded, now)
+        response: &ControlMessage,
+        maximum: usize,
+        now: u64,
+    ) -> Result<Message, ClientError> {
+        let journal =
+            journal.ok_or_else(|| ClientError::Protocol("missing control journal".to_owned()))?;
+        let encoded = encode_control_with_roster_limit(response, maximum)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?;
+        let bytes = journal
+            .complete_owned(request_id, encoded, now)
             .map_err(|error| {
-                ClientError::Protocol(format!("rotation journal completion failed: {error}"))
-            })
+                ClientError::Protocol(format!("control journal completion failed: {error}"))
+            })?;
+        Self::journal_text(bytes)
     }
 
     pub(super) fn send_rotation_reply(
@@ -723,13 +724,15 @@ impl M2Actor {
         request_id: &str,
         response: ControlMessage,
     ) -> Result<(), ClientError> {
-        self.rotation_reply_cache
-            .insert(request_id.to_owned(), response.clone());
-        // Complete the journal before queueing the reply.  If the queue is
-        // already closing, the actor fails and no later duplicate can apply
-        // the transition a second time.
-        self.complete_rotation_message(request_id, Some(&response))?;
-        self.send_critical_control(response, None)
+        let now = self.now_ms();
+        let reply = Self::journal_reply(
+            self.rotation_journal.as_mut(),
+            request_id,
+            &response,
+            self.max_roster_entries,
+            now,
+        )?;
+        self.send_critical_message(reply, None)
     }
 
     pub(super) fn resend_rotation_reply(
@@ -737,15 +740,22 @@ impl M2Actor {
         message_id: &str,
         scope: RotationJournalScope,
     ) -> Result<(), ClientError> {
-        let response = match scope {
-            RotationJournalScope::Active => self.rotation_reply_cache.get(message_id).cloned(),
+        let now = self.now_ms();
+        let journal = match scope {
+            RotationJournalScope::Active => self.rotation_journal.as_mut(),
             RotationJournalScope::Completed => self
                 .completed_rotation
-                .as_ref()
-                .and_then(|completed| completed.replies.get(message_id).cloned()),
+                .as_mut()
+                .map(|done| &mut done.journal),
         };
-        if let Some(response) = response {
-            self.send_critical_control(response, None)?;
+        let bytes = journal
+            .ok_or_else(|| ClientError::Protocol("missing rotation journal".to_owned()))?
+            .response_bytes(message_id, now)
+            .map_err(|error| ClientError::Protocol(error.to_string()))?
+            .ok_or_else(|| ClientError::Protocol("missing completed rotation reply".to_owned()))?;
+        if !bytes.is_empty() {
+            let reply = Self::journal_text(bytes.clone())?;
+            self.send_critical_message(reply, None)?;
         }
         Ok(())
     }
@@ -769,7 +779,6 @@ impl M2Actor {
                 "completed rotation journal would be evicted before its deadline".to_owned(),
             ));
         }
-        let replies = std::mem::take(&mut self.rotation_reply_cache);
         let prepare_message_id = self.rotation_prepare_message_id.take();
         self.phase_ids.clear();
         self.completed_rotation = Some(RotationJournalTombstone {
@@ -777,7 +786,6 @@ impl M2Actor {
             deadline_ms,
             prepare_message_id,
             journal,
-            replies,
         });
         Ok(())
     }
@@ -797,7 +805,7 @@ impl M2Actor {
     pub(super) fn rotation_close_deadline(&self) -> tokio::time::Instant {
         self.actor_deadline(
             self.rotation_journal_deadline_ms
-                .or_else(|| self.rotation.status().deadline_ms)
+                .or_else(|| self.rotation.attempt_status().map(|a| a.deadline_ms))
                 .unwrap_or_default(),
         )
     }
@@ -854,26 +862,35 @@ impl M2Actor {
             }
         }
         let request_id = message.message_id().to_owned();
-        self.handle_control_unjournaled(message.clone()).await?;
-        // Replies sent asynchronously by the barrier/drain path have already
-        // completed this entry.  A RETIRE that has to wait keeps its entry
-        // open for its RETIRED.  All other phase messages are one-way and get
-        // an explicit empty completion so a retry never invokes the handler.
-        if !self.rotation_reply_cache.contains_key(&request_id) {
-            match message {
-                ControlMessage::RotateQuiesce(_) | ControlMessage::RotateFrozen(_) => {}
-                ControlMessage::RotateRetire(_) if self.pending_retire.is_some() => {}
-                // Closing the old connection can take until after the
-                // deadline. The expired journal has nothing to protect.
-                _ if Self::is_taken_past_the_deadline(&message)
-                    && self.rotation_journal_expired() => {}
-                _ => self.complete_rotation_message(&request_id, None)?,
-            }
-        }
-        if matches!(
+        let barrier = matches!(
+            message,
+            ControlMessage::RotateQuiesce(_) | ControlMessage::RotateFrozen(_)
+        );
+        let retire = matches!(message, ControlMessage::RotateRetire(_));
+        let late_allowed = Self::is_taken_past_the_deadline(&message);
+        let finish = matches!(
             message,
             ControlMessage::RotateComplete(_) | ControlMessage::RotateAborted(_)
-        ) {
+        );
+        self.handle_control_unjournaled(message).await?;
+        // A barrier/drain or a pending retirement can still owe an answer.
+        // Closing the old carrier may also have crossed the deadline.
+        // Complete a one-way message only if no handler wrote a reply.
+        let pending_reply = barrier || (retire && self.pending_retire.is_some());
+        let expired = late_allowed && self.rotation_journal_expired();
+        if !pending_reply && !expired {
+            let now = self.now_ms();
+            self.rotation_journal
+                .as_mut()
+                .ok_or_else(|| {
+                    ClientError::Protocol("rotation response was not journaled".to_owned())
+                })?
+                .complete_unanswered(&request_id, now)
+                .map_err(|error| {
+                    ClientError::Protocol(format!("rotation journal completion failed: {error}"))
+                })?;
+        }
+        if finish {
             self.finish_rotation_tombstone()?;
         }
         Ok(())
@@ -888,7 +905,7 @@ impl M2Actor {
         message: &ControlMessage,
         deadline_ms: u64,
     ) -> Result<JournalObservation, ClientError> {
-        let canonical = encode_control_with_roster_limit(message, self.max_roster_entries)
+        let canonical = CanonicalRequest::new(message, self.max_roster_entries)
             .map_err(|error| ClientError::Protocol(error.to_string()))?;
         let now = self.now_ms();
         if self.control_journal.is_none() {
@@ -902,7 +919,7 @@ impl M2Actor {
         self.control_journal
             .as_mut()
             .expect("control journal was initialized above")
-            .observe(message.message_id(), &canonical, now)
+            .observe_request(canonical, now)
             .map_err(|error| ClientError::Protocol(format!("control journal rejected: {error}")))
     }
 
@@ -1046,28 +1063,40 @@ impl M2Actor {
         message: &ControlMessage,
     ) -> Result<(), ClientError> {
         let recovery = self.recovery.as_ref().or(self.completed_recovery.as_ref());
-        let reply = match message {
-            ControlMessage::RecoveryBegin(_) => recovery
-                .map(|recovery| ControlMessage::RecoveryClosed(recovery.local_closed.clone())),
-            ControlMessage::Resume(resume) => recovery.and_then(|recovery| {
-                let index = resume.direction.index();
-                match resume.stage {
-                    ResumeStage::Snapshot => recovery
-                        .progress
-                        .snapshot_reply(index)
-                        .cloned()
-                        .map(ControlMessage::Resumed),
-                    ResumeStage::Ready => recovery
-                        .progress
-                        .ready_reply(index)
-                        .cloned()
-                        .map(ControlMessage::Resumed),
-                }
-            }),
-            _ => None,
+        let Some(recovery) = recovery else {
+            return Ok(());
         };
-        if let Some(reply) = reply {
-            self.send_critical_control(reply, None)?;
+        match message {
+            ControlMessage::RecoveryBegin(_) => {
+                let reply = ControlMessage::RecoveryClosed(recovery.local_closed.clone());
+                self.send_critical_control(reply, None)?;
+            }
+            ControlMessage::Resume(resume) => {
+                let index = resume.direction.index();
+                let sent = match resume.stage {
+                    ResumeStage::Snapshot => recovery.progress.snapshot_replied(index),
+                    ResumeStage::Ready => recovery.progress.ready_replied(index),
+                };
+                if sent {
+                    // The request fingerprint and stage were checked before
+                    // replay. Use the exact bytes accepted by the first writer.
+                    let now = self.now_ms();
+                    let bytes = self
+                        .control_journal
+                        .as_mut()
+                        .ok_or_else(|| {
+                            ClientError::Protocol("missing recovery journal".to_owned())
+                        })?
+                        .response_bytes(&resume.message_id, now)
+                        .map_err(|error| ClientError::Protocol(error.to_string()))?
+                        .ok_or_else(|| {
+                            ClientError::Protocol("missing recovery reply".to_owned())
+                        })?;
+                    let reply = Self::journal_text(bytes.clone())?;
+                    self.send_critical_message(reply, None)?;
+                }
+            }
+            _ => {}
         }
         Ok(())
     }

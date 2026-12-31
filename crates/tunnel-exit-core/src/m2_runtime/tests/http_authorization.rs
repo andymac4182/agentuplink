@@ -230,8 +230,8 @@ async fn http_refreshes_prioritize_earliest_dual_clock_deadline() {
         .pending_authorization_refresh
         .as_ref()
         .expect("one refresh remains deferred");
-    assert_eq!(pending.challenge.stream_id, 14);
-    let pending_nonce = pending.challenge.nonce.clone();
+    assert_eq!(pending.stream_id, 14);
+    let pending_nonce = pending.nonce.clone();
     let pending_deadline = pending.auth_deadline;
 
     actor
@@ -242,8 +242,8 @@ async fn http_refreshes_prioritize_earliest_dual_clock_deadline() {
         .pending_authorization_refresh
         .as_ref()
         .expect("the deferred refresh remains pending");
-    assert_eq!(retry.challenge.stream_id, 14);
-    assert_eq!(retry.challenge.nonce, pending_nonce);
+    assert_eq!(retry.stream_id, 14);
+    assert_eq!(retry.nonce, pending_nonce);
     assert_eq!(retry.auth_deadline.monotonic, pending_deadline.monotonic);
     assert_eq!(retry.auth_deadline.wall, pending_deadline.wall);
 
@@ -303,8 +303,8 @@ async fn http_writer_capacity_drains_only_the_current_batch_in_order() {
     add_due_http(&mut actor, 1..=240);
     actor.refresh_authorizations().await.unwrap();
     let first = actor.pending_authorization_refresh.as_ref().unwrap();
-    assert_eq!(first.challenge.stream_id, 17);
-    let nonce = first.challenge.nonce.clone();
+    assert_eq!(first.stream_id, 17);
+    let nonce = first.nonce.clone();
     let deadline = first.auth_deadline;
     let operation = actor.streams[&17].auth.operation_deadline;
     // A newly due grant must wait for the next maintenance pass, even
@@ -361,7 +361,6 @@ async fn next_tick_reorders_the_tail_but_keeps_the_prepared_http_challenge_first
         .pending_authorization_refresh
         .as_ref()
         .unwrap()
-        .challenge
         .nonce
         .clone();
     // An earlier deadline appeared while the writer stayed full across

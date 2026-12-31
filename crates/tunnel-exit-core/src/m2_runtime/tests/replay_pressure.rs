@@ -21,6 +21,7 @@ fn pending(actor: &M2Actor) -> Option<(u64, u64)> {
         .replay
         .as_ref()
         .expect("cursor")
+        .cursor
         .pending()
 }
 
@@ -188,6 +189,87 @@ impl RecoveryFixture {
             remaining_ms: self.actor.rotation.config().recovery_timeout_ms,
         }
     }
+}
+
+#[tokio::test]
+async fn completed_recovery_releases_snapshots_and_replays_exact_journaled_replies() {
+    let (mut actor, old, old_rx, control) = test_actor_with_carrier(M2_CARRIER_QUEUE_FRAMES);
+    let ids = [1, 3, 6];
+    for &id in &ids {
+        let mut stream = test_stream();
+        stream.sequence = StreamState::new(id, 4096).unwrap();
+        actor.streams.insert(id, stream);
+    }
+    drop(old_rx);
+    actor.mark_carrier_closed(&old, true, true).await.unwrap();
+    let mut f = after_loss(actor, old, control, &ids).await;
+    let (candidate, _rx) = c274_carrier(&f.successor);
+    f.actor.candidate = Some(candidate);
+    let mut stored = Vec::new();
+    let mut reply_ids: [String; 2] = Default::default();
+    for stage in [ResumeStage::Snapshot, ResumeStage::Ready] {
+        let mut requests = Vec::new();
+        for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
+            let mut request = f.snapshot_request(direction);
+            if stage == ResumeStage::Ready {
+                request.stage = stage;
+                request.message_id = format!("ready-{}", direction.index());
+                request.reply_to = reply_ids[direction.index()].clone();
+            }
+            requests.push(request.clone());
+            f.actor.handle_resume(request).await.unwrap();
+        }
+        for request in requests {
+            let encoded = f.control.try_recv().expect("one reply per direction");
+            let Message::Text(text) = &encoded.message else {
+                panic!("expected text")
+            };
+            let ControlMessage::Resumed(reply) = decode_control(text.as_bytes()).unwrap() else {
+                panic!("expected RESUMED")
+            };
+            assert_eq!(reply.reply_to, request.message_id);
+            reply_ids[reply.direction.index()] = reply.message_id;
+            stored.push((request, encoded.message.clone()));
+        }
+        assert!(f.control.is_empty());
+        if stage == ResumeStage::Snapshot {
+            f.actor.handle_resume(stored[0].0.clone()).await.unwrap();
+            assert_eq!(f.control.try_recv().unwrap().message, stored[0].1);
+        }
+    }
+    let completed = f
+        .actor
+        .completed_recovery
+        .as_ref()
+        .expect("retained attestation");
+    for snapshots in [
+        &completed.local_snapshots,
+        &completed.remote_snapshots,
+        &completed.remote_ready_snapshots,
+    ] {
+        assert!(snapshots.iter().all(|entries| entries.capacity() == 0));
+    }
+    assert!(completed.replay.is_none());
+    assert!(completed.readiness.is_none() && completed.replay.is_none());
+    let size = f.actor.control_journal.as_ref().unwrap().used_bytes();
+    for (request, encoded) in &stored {
+        f.actor
+            .handle_resume(request.clone())
+            .await
+            .expect("completed duplicate");
+        let duplicate = f.control.try_recv().unwrap().message.clone();
+        assert_eq!(duplicate, *encoded);
+        assert_eq!(
+            duplicate.into_data().as_ptr(),
+            encoded.clone().into_data().as_ptr()
+        );
+    }
+    let mut changed = stored[0].0.clone();
+    changed.entries[0].receive_credit += 1;
+    assert!(f.actor.handle_resume(changed).await.is_err());
+    assert!(f.control.is_empty());
+    assert_eq!(f.actor.control_journal.as_ref().unwrap().used_bytes(), size);
+    assert_eq!(f.actor.active.key, f.successor);
 }
 
 /// The old writer did not accept either the ACK or the credit update.
@@ -941,7 +1023,7 @@ async fn first_echo_prefix_preserves_peer_replay_before_and_after_writer_release
             let credit = if id == 1 { 0 } else { MIN_QUEUE as u64 };
             stream.sequence = StreamState::with_credits(id, credit, MIN_QUEUE as u64).unwrap();
             if id == 2 {
-                stream.export.device_canary = Some("!".into());
+                stream.device_canary = Some("!".into());
             }
             actor.streams.insert(id, stream);
             peers.push(StreamState::with_credits(id, MIN_QUEUE as u64, credit).unwrap());
@@ -1092,7 +1174,7 @@ async fn pre_snapshot_confirmation_waits_and_a_fitting_write_survives() {
     actor.config.validate().unwrap();
     actor.data_budget = Arc::new(QueueBudget::new(MIN_QUEUE));
     let mut echo = test_stream();
-    echo.export.device_canary = Some("!".into());
+    echo.device_canary = Some("!".into());
     echo.sequence = StreamState::new(1, MIN_QUEUE as u64).unwrap();
     actor.streams.insert(1, echo);
     let mut adapter = super::output_progress::confirmed_stream(2);
@@ -1338,7 +1420,7 @@ async fn missing_candidate_replay_precedes_canary_growth_and_adapter_parking() {
             };
             stream.sequence = StreamState::new(id, MIN_QUEUE as u64).unwrap();
             if id == 2 {
-                stream.export.device_canary = Some("!".into());
+                stream.device_canary = Some("!".into());
             }
             if id == 3
                 && let Some(adapter) = operation
@@ -2276,7 +2358,7 @@ async fn an_invalid_later_stream_cannot_prune_an_earlier_retained_prefix() {
                 (0, 2, 2)
             );
             let episode = f.actor.recovery.as_ref().unwrap();
-            assert!(episode.local_plans.is_empty() && episode.replay.is_none());
+            assert!(episode.readiness.is_none() && episode.replay.is_none());
             assert!(rx.is_empty() && drain_control_messages(&mut f.control).is_empty());
         } else {
             result.expect("valid pair");
@@ -2304,6 +2386,9 @@ async fn an_invalid_later_stream_cannot_prune_an_earlier_retained_prefix() {
 #[tokio::test]
 async fn a_full_recovery_journal_cannot_publish_an_unrecorded_snapshot() {
     let mut f = two_stream_recovery().await;
+    let snapshots = &f.actor.recovery.as_ref().unwrap().local_snapshots;
+    let addresses = snapshots.each_ref().map(|rows| rows.as_ptr());
+    let expected = snapshots.clone();
     let now = f.actor.now_ms();
     let mut journal = ControlJournal::new(2, 512, now, now + 10_000).expect("tiny journal");
     for direction in [Direction::RelayToConnector, Direction::ConnectorToRelay] {
@@ -2317,6 +2402,9 @@ async fn a_full_recovery_journal_cannot_publish_an_unrecorded_snapshot() {
     let (candidate, rx) = c274_carrier(&f.successor);
     f.actor.candidate = Some(candidate);
     let result = f.actor.maybe_prepare_recovery_plans(true).await;
+    let snapshots = &f.actor.recovery.as_ref().unwrap().local_snapshots;
+    assert_eq!(*snapshots, expected);
+    assert_eq!(snapshots.each_ref().map(|rows| rows.as_ptr()), addresses);
     assert!(
         matches!(result,Err(ClientError::Protocol(detail)) if detail.contains("journal completion failed"))
     );
@@ -2324,17 +2412,85 @@ async fn a_full_recovery_journal_cannot_publish_an_unrecorded_snapshot() {
     assert!(f.actor.pending_critical_controls.is_empty() && rx.is_empty());
     let progress = &f.actor.recovery.as_ref().unwrap().progress;
     assert!((0..2).all(|i| !progress.snapshot_replied(i)));
+    let replay = f.actor.recovery.as_ref().unwrap().replay.as_ref().unwrap();
+    assert_eq!(
+        replay.announcements[Direction::ConnectorToRelay.index()].len(),
+        2
+    );
+    assert_eq!(replay.cursor.pending(), Some((1, 1)));
+}
+
+#[tokio::test]
+async fn refusing_the_second_snapshot_keeps_its_ranges_until_a_successful_retry() {
+    let mut f = two_stream_recovery().await;
+    let now = f.actor.now_ms();
+    let mut journal = ControlJournal::new(2, 16 * 1024, now, now + 10_000).unwrap();
+    let first = ControlMessage::Resume(f.snapshot_request(Direction::RelayToConnector));
+    journal
+        .observe(first.message_id(), &encode_control(&first).unwrap(), now)
+        .unwrap();
+    // The second request is deliberately absent from this journal.
+    f.actor.control_journal = Some(journal);
+    let (candidate, mut rx) = c274_carrier(&f.successor);
+    f.actor.candidate = Some(candidate);
+    assert!(
+        matches!(f.actor.maybe_prepare_recovery_plans(true).await, Err(ClientError::Protocol(detail)) if detail.contains("journal completion failed"))
+    );
+    let replies = drain_control_messages(&mut f.control);
+    let first = resumed_messages(&replies, ResumeStage::Snapshot);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].direction, Direction::RelayToConnector);
+    assert!(rx.is_empty());
+    let second = ControlMessage::Resume(f.snapshot_request(Direction::ConnectorToRelay));
+    // Completing the first response may have advanced the journal clock.
+    let now = f.actor.now_ms();
+    f.actor
+        .control_journal
+        .as_mut()
+        .unwrap()
+        .observe(second.message_id(), &encode_control(&second).unwrap(), now)
+        .unwrap();
+    f.actor.drive_recovery_replay().unwrap();
+    let replies = drain_control_messages(&mut f.control);
+    let second = resumed_messages(&replies, ResumeStage::Snapshot);
+    assert_eq!(second.len(), 1);
+    assert_eq!(second[0].direction, Direction::ConnectorToRelay);
+    assert_eq!(
+        second[0]
+            .replay
+            .iter()
+            .map(|r| (r.stream_id, r.from, r.through))
+            .collect::<Vec<_>>(),
+        [(1, 1, 2), (2, 1, 2)]
+    );
+    assert_eq!(
+        replay_frames(&mut rx),
+        expected_replay(f.successor.generation)
+    );
+    let issued = f.actor.recovery.as_ref().unwrap().replay.as_ref().unwrap();
+    assert!(
+        issued
+            .announcements
+            .iter()
+            .all(|entries| entries.capacity() == 0)
+    );
 }
 
 #[tokio::test]
 async fn recovery_snapshots_replay_the_exact_journaled_response_without_more_data() {
     let mut f = two_stream_recovery().await;
+    let snapshots = &f.actor.recovery.as_ref().unwrap().local_snapshots;
+    let addresses = snapshots.each_ref().map(|rows| rows.as_ptr());
+    let expected = snapshots.clone();
     let (candidate, mut rx) = c274_carrier(&f.successor);
     f.actor.candidate = Some(candidate);
     f.actor
         .maybe_prepare_recovery_plans(true)
         .await
         .expect("plan");
+    let snapshots = &f.actor.recovery.as_ref().unwrap().local_snapshots;
+    assert_eq!(*snapshots, expected);
+    assert_eq!(snapshots.each_ref().map(|rows| rows.as_ptr()), addresses);
     assert_eq!(replay_frames(&mut rx).len(), 4);
     let original = drain_control_messages(&mut f.control);
     assert_eq!(original.len(), 2);
@@ -2382,12 +2538,18 @@ async fn an_empty_roster_still_requires_both_snapshot_requests() {
             .expect("snapshot");
     }
     assert_eq!(pending(&f.actor), None);
+    let snapshots = resumed_messages(
+        &drain_control_messages(&mut f.control),
+        ResumeStage::Snapshot,
+    );
+    assert_eq!(snapshots.len(), 2);
+    assert!(rx.is_empty());
+    assert_eq!(f.actor.rotation.phase(), RotationPhase::Recovering);
+    send_ready_pair(&mut f, &snapshots).await;
+    assert_eq!(f.actor.rotation.phase(), RotationPhase::Active);
+    assert_eq!(f.actor.active.key, f.successor);
     assert_eq!(
-        resumed_messages(
-            &drain_control_messages(&mut f.control),
-            ResumeStage::Snapshot
-        )
-        .len(),
+        resumed_messages(&drain_control_messages(&mut f.control), ResumeStage::Ready).len(),
         2
     );
     assert!(rx.is_empty());

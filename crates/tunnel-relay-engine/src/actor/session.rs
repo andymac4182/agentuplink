@@ -1,4 +1,6 @@
 use super::*;
+use crate::consumer_framing::ConsumerRecord;
+use axum::extract::ws::Utf8Bytes;
 
 /// Errors returned by the relay API.  HTTP handlers map these to bounded,
 /// sanitized responses; certificate details, tokens, and backend payloads are
@@ -135,15 +137,19 @@ pub(super) struct PendingRegistrationKey {
     pub(super) spki: String,
 }
 
+/// Shared by the device, carrier tasks, queued work and stream registrations.
+/// Equality, ordering and hashing still use the underlying identity.
+pub(crate) type SessionKey = Arc<SessionIdentity>;
+
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct SessionKey {
+pub(crate) struct SessionIdentity {
     pub(crate) tenant_id: Uuid,
     pub(crate) device_id: Uuid,
     pub(crate) session_id: String,
     pub(crate) epoch: u64,
 }
 
-impl std::hash::Hash for SessionKey {
+impl std::hash::Hash for SessionIdentity {
     /// A device's epochs never repeat, so its session's text needs no hash.
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         state.write_u128(self.tenant_id.as_u128());
@@ -152,7 +158,7 @@ impl std::hash::Hash for SessionKey {
     }
 }
 
-impl SessionKey {
+impl SessionIdentity {
     pub(super) fn scope(&self) -> DeviceScope {
         DeviceScope::new(self.tenant_id, self.device_id)
     }
@@ -251,6 +257,24 @@ impl QueueCharge {
         charge
     }
 
+    /// Transfer an already reserved writer charge to this batch. Borrowed
+    /// replay uses a separate counter and must be flushed on its own.
+    pub(crate) fn take_for_batch(&mut self, next: QueuedBytes) -> Result<Vec<u8>, QueuedBytes> {
+        let charge = &next.0.charge;
+        if self.kind != ChargeKind::Writer
+            || charge.kind != ChargeKind::Writer
+            || self.released
+            || charge.released
+            || !Arc::ptr_eq(&self.budget.usage, &charge.budget.usage)
+        {
+            return Err(next);
+        }
+        let (bytes, mut charge) = next.into_parts();
+        self.bytes += charge.bytes;
+        charge.released = true;
+        Ok(bytes)
+    }
+
     pub(crate) fn release(&mut self) {
         if !self.released {
             self.released = true;
@@ -284,19 +308,16 @@ pub(super) struct Charged<T> {
 }
 
 #[derive(Debug)]
-pub(crate) struct QueuedText(pub(super) Box<Charged<String>>);
+pub(crate) struct QueuedText(pub(super) Box<Charged<Utf8Bytes>>);
 
 impl QueuedText {
-    pub(super) fn new(text: String, budget: QueueBudget) -> Self {
+    pub(super) fn new(text: impl Into<Utf8Bytes>, budget: QueueBudget) -> Self {
+        let text = text.into();
         let bytes = text.len();
         Self(Box::new(Charged {
             content: text,
             charge: QueueCharge::new(budget, bytes),
         }))
-    }
-
-    pub(super) fn text(&self) -> &str {
-        &self.0.content
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8] {
@@ -307,7 +328,7 @@ impl QueuedText {
         self.0.charge.release();
     }
 
-    pub(crate) fn into_parts(self) -> (String, QueueCharge) {
+    pub(crate) fn into_parts(self) -> (Utf8Bytes, QueueCharge) {
         let Charged { content, charge } = *self.0;
         (content, charge)
     }
@@ -629,14 +650,17 @@ pub(crate) const RESERVED_CONTROL_BYTES: usize =
 /// count toward `limit`. Only the actor adds charges, writers only release.
 #[derive(Clone, Debug)]
 pub(crate) struct QueueBudget {
+    // Every writer item holds a charge. Keep this handle to one shared
+    // pointer, including the immutable limits and the pressure counters.
     pub(super) usage: Arc<QueueUsage>,
-    pub(super) limit: usize,
-    pub(super) control_reserved: usize,
-    pub(super) pressure: Arc<QueuePressure>,
 }
 
 #[derive(Debug, Default)]
 pub(super) struct QueueUsage {
+    limit: usize,
+    control_reserved: usize,
+    pressure: QueuePressure,
+    pub(super) echo_window: std::sync::OnceLock<Arc<echo::EchoWindow>>,
     pub(super) bytes: AtomicUsize,
     pub(super) borrowed_replay: AtomicUsize,
     pub(super) waiting_http_bytes: AtomicUsize,
@@ -662,10 +686,11 @@ impl QueueBudget {
 
     pub(super) fn with_control_reserve(limit: usize, control_reserved: usize) -> Self {
         Self {
-            usage: Arc::default(),
-            limit,
-            control_reserved: control_reserved.min(limit),
-            pressure: Arc::new(QueuePressure::default()),
+            usage: Arc::new(QueueUsage {
+                limit,
+                control_reserved: control_reserved.min(limit),
+                ..Default::default()
+            }),
         }
     }
 
@@ -688,8 +713,10 @@ impl QueueBudget {
     pub(super) fn reserve_data(&self, bytes: usize) -> bool {
         match self.reserve_up_to(bytes, self.data_limit()) {
             Some(used) => {
-                self.pressure.latch_bytes(used + self.borrowed_replay());
-                self.pressure.latch_data_bytes(used);
+                self.usage
+                    .pressure
+                    .latch_bytes(used + self.borrowed_replay());
+                self.usage.pressure.latch_data_bytes(used);
                 true
             }
             None => false,
@@ -701,9 +728,9 @@ impl QueueBudget {
     /// full `limit`.
     pub(super) fn reserve_control(&self, bytes: usize) -> bool {
         let borrowed = self.borrowed_replay();
-        match self.reserve_up_to(bytes, self.limit - borrowed) {
+        match self.reserve_up_to(bytes, self.usage.limit - borrowed) {
             Some(used) => {
-                self.pressure.latch_bytes(used + borrowed);
+                self.usage.pressure.latch_bytes(used + borrowed);
                 true
             }
             None => false,
@@ -746,17 +773,17 @@ impl QueueBudget {
     }
 
     pub(super) fn limit(&self) -> usize {
-        self.limit
+        self.usage.limit
     }
 
     /// Bytes of `limit` that only control-lane reservations may use.
     pub(super) fn control_reserved(&self) -> usize {
-        self.control_reserved
+        self.usage.control_reserved
     }
 
     /// Greatest ordinary charge at which a data-lane reservation is admitted.
     pub(super) fn data_limit(&self) -> usize {
-        self.limit.saturating_sub(self.control_reserved)
+        self.usage.limit.saturating_sub(self.usage.control_reserved)
     }
 
     /// No data-lane headroom remains: any further data reservation, however
@@ -766,7 +793,7 @@ impl QueueBudget {
     }
 
     pub(super) fn pressure(&self) -> &QueuePressure {
-        &self.pressure
+        &self.usage.pressure
     }
 }
 
@@ -801,7 +828,7 @@ pub(super) struct PendingEcho {
     pub(super) challenge_id: Option<String>,
     pub(super) consumer: AuthenticatedConsumer,
     pub(super) service_id: Uuid,
-    pub(super) grant: GrantSnapshot,
+    pub(super) permission: Arc<grant_digests::Permission>,
     pub(super) consumer_expires_at: chrono::DateTime<Utc>,
     pub(super) body: Vec<u8>,
     pub(super) created_at: Instant,
@@ -866,6 +893,24 @@ pub(super) enum FreezeAuthorization {
 /// replaces an undispatched exchange's DATA and FIN) together with
 /// [`UnaryConnector`] (the connector's admission and its own terminal).
 impl PendingEcho {
+    /// The caller checked the cumulative length and reserved this fragment.
+    /// Most replies fit a single frame. If the canary crosses the boundary,
+    /// avoid doubling an already large buffer for its short suffix.
+    pub(super) fn append_response(&mut self, fragment: Vec<u8>, limit: usize) {
+        let body = &mut self.response_body;
+        debug_assert!(body.len().saturating_add(fragment.len()) <= limit);
+        if body.is_empty() {
+            *body = fragment;
+        } else {
+            if body.len() + fragment.len() > body.capacity()
+                && body.capacity().saturating_mul(2) > limit
+            {
+                body.reserve_exact(limit - body.len());
+            }
+            body.extend_from_slice(&fragment);
+        }
+    }
+
     /// The execution outcome of an echo whose wait ended without an answer
     /// (the operation timeout or its session ending), task row M6-C205.
     /// The connector can run a unary echo only on the relay's DATA and FIN,
@@ -1073,6 +1118,29 @@ pub(super) struct DeviceChallenge {
     pub(super) lifetime: Duration,
 }
 
+impl DeviceChallenge {
+    /// Called once, after all authorization checks. Move the fields used
+    /// only by the reply. A later expiry or queue refusal still needs the
+    /// original stream, challenge ID and grant revision for invalidation.
+    pub(super) fn take_confirmation(
+        &mut self,
+        key: &SessionKey,
+        remaining_ms: u64,
+    ) -> ControlMessage {
+        wire::authorization_confirmed(wire::AuthorizationConfirmation {
+            reply_to: std::mem::take(&mut self.message_id),
+            session_id: &key.session_id,
+            epoch: key.epoch,
+            stream_id: self.stream_id,
+            challenge_id: &self.challenge_id,
+            nonce: std::mem::take(&mut self.nonce),
+            permission_digest: std::mem::take(&mut self.permission_digest),
+            grant_revision: self.grant_revision,
+            remaining_ms,
+        })
+    }
+}
+
 /// The relay starts its admission timer after verification. The exit
 /// starts its timer before it even queues the challenge. Only the time
 /// spent inside the relay is known to have elapsed on both clocks.
@@ -1103,7 +1171,11 @@ impl ConfirmationBudget {
 
 pub(super) enum ResponseFrameUpdate {
     Accepted,
-    Complete(Vec<u8>, oneshot::Sender<EchoOutcome>),
+    Complete {
+        body: Vec<u8>,
+        response: oneshot::Sender<EchoOutcome>,
+        operation_id: String,
+    },
     Invalid,
 }
 
@@ -1671,10 +1743,11 @@ pub(super) struct M2Stream {
     pub(super) request_id: Option<String>,
     pub(super) service_id: Uuid,
     pub(super) consumer: AuthenticatedConsumer,
-    pub(super) grant: GrantSnapshot,
+    pub(super) grant: grant_digests::StreamGrant,
     pub(super) sequence: StreamState,
     pub(super) response_bytes: Vec<u8>,
-    pub(super) response_records: VecDeque<oneshot::Sender<Result<Vec<u8>, EchoOutcome>>>,
+    pub(super) response_records:
+        tunnel_protocol::StreamQueue<oneshot::Sender<Result<Vec<u8>, EchoOutcome>>>,
     /// Records already dispatched to the connector whose owner-side waiters
     /// were failed by an owner-initiated close or authorization revocation.
     /// The connector may still answer each of them; exactly this many late
@@ -1682,6 +1755,9 @@ pub(super) struct M2Stream {
     /// being treated as unsolicited (`INVALID_SEQUENCE`).  Any further record
     /// is still a protocol failure.
     pub(super) orphaned_response_records: usize,
+    /// Consumed echo response bytes held for the next cumulative update.
+    /// Separate from already advertised credit that a successor must reissue.
+    pub(super) echo_credit_owed: u64,
     /// This stream's whole connector-to-relay receive credit must be
     /// advertised again on the active carrier. A scheduled rotation or
     /// retained recovery can lose an update queued on the previous socket.
@@ -1699,7 +1775,7 @@ pub(super) struct M2Stream {
     pub(super) authorization_started_at_ms: Option<u64>,
     pub(super) authorization_deadline_ms: Option<u64>,
     pub(super) authorization_admission_deadline_ms: Option<u64>,
-    pub(super) pending_records: VecDeque<PendingConsumerRecord>,
+    pub(super) pending_records: tunnel_protocol::StreamQueue<PendingConsumerRecord>,
     pub(super) pending_record_bytes: usize,
     /// Bytes charged to the session-wide retained/reorder/application budget.
     /// This covers deferred consumer records, response reassembly and the
@@ -1745,16 +1821,16 @@ pub(super) struct M2Stream {
     /// It is payload-free and never changes when a record is emitted.
     pub(super) credit_held: bool,
     pub(super) closed: CancellationToken,
-    /// The public WebSocket upgrade owns this lease until Axum invokes its
-    /// callback.  The actor tick expires an unclaimed lease so a client that
-    /// stalls Hyper's `OnUpgrade` future cannot consume a stream slot forever.
-    pub(super) admission_lease: CancellationToken,
+    /// The public WebSocket upgrade must claim admission in the shared
+    /// state by this deadline. Expire unclaimed slots even if Hyper never
+    /// runs the upgrade callback.
     pub(super) admission_deadline: Instant,
     /// Closed payload-free authorization cause retained for the bounded
     /// diagnostic snapshot.  This is one failure marker, never a history.
     pub(super) authorization_failure_code: Option<&'static str>,
-    /// Present only for an `http-forward/1` stream; see `actor_http_stream`.
-    pub(super) http: Option<HttpStreamState>,
+    /// Only HTTP and filesystem streams need the raw adapter's trackers,
+    /// watchers and response queues. See `actor_http_stream`.
+    pub(super) http: Option<Box<HttpStreamState>>,
     /// The consumer-facing code of the connector's exact refusal of this
     /// stream's OPEN, shared with the consumer registration and set once,
     /// before `closed` is cancelled (task row M6-C210).
@@ -1800,23 +1876,30 @@ impl M2Stream {
     }
 }
 
-/// The two bounded, immutable results an adapter may need after its stream's
-/// cancellation token fires.  They are kept together so every existing owner
-/// and peer registration carries the terminal-cause latch without adding a
-/// second stream-table field.  The latches are intentionally independent:
-/// `open` is a pre-admission refusal, while `terminal` is an admitted stream's
-/// actor-side terminal cause.  A caller must not infer one from the other.
+/// One shared allocation for the actor and its adapter. Claiming the
+/// registration, refusing OPEN and reporting a terminal cause are three
+/// independent events. None implies either of the others.
 #[derive(Default)]
 pub(crate) struct StreamOpenRefusalState {
+    // Only polled by the actor. The stream's separate `closed` token
+    // still wakes tasks on cancellation.
+    claimed: AtomicBool,
     pub(super) open: std::sync::OnceLock<&'static str>,
     pub(super) terminal: std::sync::OnceLock<StreamTerminalCause>,
     /// Request bytes went ahead of an OPENED that has yet to come, so a
     /// refusal can still arrive after the reset of those bytes.  True while
     /// an [`UndecidedOpen`] lives.
     pub(super) undecided: AtomicBool,
-    /// When every wait for a word about a RESET ends, whoever waits.
-    pub(super) grace: std::sync::OnceLock<tokio::time::Instant>,
-    pub(super) decided: tokio::sync::Notify,
+    listening: AtomicBool,
+    wait: std::sync::OnceLock<Box<OpenWait>>,
+}
+
+/// Only allocate a notification and a deadline when the adapter
+/// actually waits for the control socket after a RESET.
+#[derive(Default)]
+struct OpenWait {
+    grace: std::sync::OnceLock<tokio::time::Instant>,
+    decided: tokio::sync::Notify,
 }
 
 /// Held by a stream whose request left ahead of its OPENED.  Dropped at the
@@ -1837,6 +1920,14 @@ impl Drop for UndecidedOpen {
 }
 
 impl StreamOpenRefusalState {
+    pub(super) fn claim_admission(&self) {
+        self.claimed.store(true, Ordering::Release);
+    }
+
+    pub(super) fn admission_claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
+    }
+
     /// The consumer-facing code of a connector refusal of this stream's OPEN
     /// (task row M6-C210).  This retains the `OnceLock::get` shape used by
     /// existing adapter code.
@@ -1850,15 +1941,33 @@ impl StreamOpenRefusalState {
         Ok(())
     }
 
+    fn open_wait(&self) -> &OpenWait {
+        self.wait.get_or_init(Box::default)
+    }
+
     pub(super) fn decide(&self) {
         self.undecided.store(false, Ordering::Release);
-        self.decided.notify_waiters();
+        // Pair with listen() after publishing the result. If we win,
+        // the listener observes that result before sleeping. If it wins,
+        // the notification is already enabled. Never allocate for an
+        // uncontested OPENED, even when request bytes went ahead.
+        if self.listening.swap(false, Ordering::AcqRel) {
+            self.open_wait().decided.notify_waiters();
+        }
+    }
+
+    // A plain store followed by a load could race a decision and miss
+    // both the published result and its wake. Register after enable(),
+    // then acquire any preceding decision before checking the result.
+    fn listen(&self) {
+        self.listening.swap(true, Ordering::AcqRel);
     }
 
     /// The one deadline of every wait for a word about this stream's RESET.
     /// The first to ask starts it.
     pub(crate) fn grace_ends(&self) -> tokio::time::Instant {
         *self
+            .open_wait()
             .grace
             .get_or_init(|| tokio::time::Instant::now() + crate::http::forward::RESULT_STATUS_GRACE)
     }
@@ -1870,10 +1979,11 @@ impl StreamOpenRefusalState {
 
     /// Resolves once this OPEN has been refused.
     pub(crate) async fn refused(&self) {
-        loop {
-            let decided = self.decided.notified();
+        while self.open.get().is_none() {
+            let decided = self.open_wait().decided.notified();
             tokio::pin!(decided);
             decided.as_mut().enable();
+            self.listen();
             if self.open.get().is_some() {
                 return;
             }
@@ -1886,10 +1996,14 @@ impl StreamOpenRefusalState {
     /// first. There is nothing to wait for unless request bytes went ahead
     /// of an OPENED that has yet to come.
     pub(crate) async fn wait(&self) -> Option<&'static str> {
-        let decided = self.decided.notified();
+        if !self.undecided.load(Ordering::Acquire) {
+            return self.open.get().copied();
+        }
+        let decided = self.open_wait().decided.notified();
         tokio::pin!(decided);
         // Register before the check, so a decision between them is not lost.
         decided.as_mut().enable();
+        self.listen();
         if self.undecided.load(Ordering::Acquire) {
             let _ = tokio::time::timeout_at(self.grace_ends(), decided).await;
         }
@@ -2153,7 +2267,78 @@ impl StreamAdmissionReply {
     }
 }
 
-pub(super) type PendingConsumerRecord = (Vec<u8>, StreamWriteReply);
+/// Echo handlers keep the admission alive while records are in flight.
+/// Borrow the same session and operation IDs for every record, including
+/// across the bounded actor mailbox. HTTP retries still return owned IDs.
+pub(super) enum StreamWriteTarget {
+    Owned(SessionKey, u64, String),
+    Echo(Arc<ConsumerStreamRegistration>),
+}
+
+impl StreamWriteTarget {
+    pub(super) fn parts(&self) -> (&SessionKey, u64, &str) {
+        match self {
+            Self::Owned(key, id, operation) => (key, *id, operation),
+            Self::Echo(stream) => (&stream.key, stream.stream_id, &stream.operation_id),
+        }
+    }
+
+    pub(super) fn into_parts(self) -> (SessionKey, u64, String) {
+        match self {
+            Self::Owned(key, id, operation) => (key, id, operation),
+            Self::Echo(stream) => stream.into_identity(),
+        }
+    }
+}
+
+/// Keep the original storage kind through actor admission. Raw HTTP callers
+/// already own vectors; consumer WebSocket records arrive as shared bytes.
+#[derive(Debug)]
+pub(crate) enum StreamWriteBody {
+    Vector(Vec<u8>),
+    Echo(ConsumerRecord),
+}
+
+impl StreamWriteBody {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Vector(body) => body.len(),
+            Self::Echo(record) => record.body().len(),
+        }
+    }
+
+    /// Bytes kept in a parked record. A WebSocket record still owns
+    /// its prefix. For a vector the actor adds it only at publication.
+    pub(super) fn parked_bytes(&self) -> usize {
+        match self {
+            Self::Vector(body) => body.len(),
+            Self::Echo(record) => record.framed_len(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Vector(body) => body,
+            Self::Echo(record) => record.body(),
+        }
+    }
+
+    pub(super) fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Vector(body) => body,
+            Self::Echo(record) => record.body().to_vec(),
+        }
+    }
+}
+
+impl From<Vec<u8>> for StreamWriteBody {
+    fn from(body: Vec<u8>) -> Self {
+        Self::Vector(body)
+    }
+}
+
+pub(super) type PendingConsumerRecord = (StreamWriteBody, StreamWriteReply);
 
 /// The actor's side of one session's data rotation and retained recovery.
 ///
@@ -2305,13 +2490,13 @@ pub(super) const MAX_ROTATION_TOMBSTONES: usize = 8;
 pub(super) enum RotationJournalDecision {
     New,
     PendingDuplicate,
-    CompletedDuplicate(Vec<Vec<u8>>),
+    CompletedDuplicate(Vec<bytes::Bytes>),
     Error(JournalError),
 }
 
 #[derive(Debug)]
 pub(super) enum RotationStart {
-    Started(String),
+    Started(Utf8Bytes),
     Pending,
     Rejected,
     /// The pure machine consumed an attempt that can never be published to
@@ -2376,7 +2561,6 @@ pub(super) struct RecoveryRuntime {
     /// IDs released since the preceding authenticated closure pair. Older
     /// IDs remain fenced by RotationState and are intentionally omitted from
     /// this bounded per-attempt wire proof.
-    pub(super) expected_closed_connection_ids: Vec<String>,
     pub(super) local_closed: Option<RecoveryClosed>,
     /// The connector's valid closure record while the control queue has no
     /// place for the `ROTATE_PREPARE` that answers it.  The maintenance tick
@@ -2387,14 +2571,12 @@ pub(super) struct RecoveryRuntime {
     pub(super) progress: RecoveryProgress,
     pub(super) resume_message_ids: [Option<String>; 2],
     pub(super) snapshot_reply_ids: [Option<String>; 2],
-    pub(super) local_snapshots: [Vec<ResumeDirectionState>; 2],
-    /// Fresh local cursors captured only after retained replay and peer-prefix
-    /// obligations have been accounted for.  READY is validated against these
-    /// entries rather than the initial SNAPSHOT fence.
-    pub(super) ready_snapshots: [Vec<ResumeDirectionState>; 2],
     pub(super) ready_message_ids: [Option<String>; 2],
-    pub(super) remote_snapshots: [HashMap<u64, ResumeDirectionState>; 2],
-    pub(super) ready_remote_snapshots: [HashMap<u64, ResumeDirectionState>; 2],
+    /// RESUMED entries arrive in immutable roster order. Keep the decoded
+    /// vectors themselves. Local SNAPSHOT and READY entries only go on the
+    /// wire, the live sequence and remote fences govern reconciliation.
+    pub(super) remote_snapshots: [Vec<ResumeDirectionState>; 2],
+    pub(super) ready_remote_snapshots: [Vec<ResumeDirectionState>; 2],
     /// One cursor per authenticated snapshot pair, discarded with this attempt.
     pub(super) replay: Option<ReplayCursor>,
     /// Post-snapshot traffic held until activation. Both queues share
@@ -2671,6 +2853,15 @@ pub(super) fn prepare_carrier_data(bytes: impl AsRef<[u8]>) -> Result<HeldFrame,
     HeldFrame::decode(bytes).map_err(|_| "INVALID_FRAME")
 }
 
+/// Decode an owned WebSocket message while preserving the same preflight
+/// frame limit and actor-visible error ordering as the borrowed path.
+pub(super) fn prepare_carrier_data_owned(bytes: bytes::Bytes) -> Result<HeldFrame, &'static str> {
+    if bytes.len() > tunnel_protocol::frame::MAX_FRAME_LEN {
+        return Err("FRAME_LIMIT");
+    }
+    HeldFrame::decode_owned(bytes).map_err(|_| "INVALID_FRAME")
+}
+
 /// Frames from one carrier for one command. No more bytes than the largest
 /// single frame may have, and few enough that the actor soon looks at its
 /// other queues again.
@@ -2682,13 +2873,16 @@ pub(crate) struct InboundBatch {
 impl InboundBatch {
     pub(super) const FRAMES: usize = 16;
 
+    #[cfg(test)]
     pub(crate) fn new(first: &[u8]) -> Self {
+        Self::new_owned(bytes::Bytes::copy_from_slice(first))
+    }
+
+    pub(crate) fn new_owned(first: bytes::Bytes) -> Self {
+        let bytes = first.len();
         let mut frames = Vec::with_capacity(4);
-        frames.push(prepare_carrier_data(first));
-        Self {
-            frames,
-            bytes: first.len(),
-        }
+        frames.push(prepare_carrier_data_owned(first));
+        Self { frames, bytes }
     }
 
     /// Whether `len` more bytes still fit.
@@ -2697,9 +2891,14 @@ impl InboundBatch {
             && self.bytes.saturating_add(len) <= tunnel_protocol::frame::MAX_FRAME_LEN
     }
 
+    #[cfg(test)]
     pub(crate) fn push(&mut self, bytes: &[u8]) {
+        self.push_owned(bytes::Bytes::copy_from_slice(bytes));
+    }
+
+    pub(crate) fn push_owned(&mut self, bytes: bytes::Bytes) {
         self.bytes = self.bytes.saturating_add(bytes.len());
-        self.frames.push(prepare_carrier_data(bytes));
+        self.frames.push(prepare_carrier_data_owned(bytes));
     }
 }
 
@@ -2846,10 +3045,8 @@ pub(super) enum Command {
         response: oneshot::Sender<Result<ConsumerStreamRegistration, RelayError>>,
     },
     WriteEchoStream {
-        key: SessionKey,
-        stream_id: u64,
-        operation_id: String,
-        body: Vec<u8>,
+        target: StreamWriteTarget,
+        body: StreamWriteBody,
         response: StreamWriteReply,
     },
     CloseEchoStream {
@@ -2991,12 +3188,14 @@ impl Command {
             | Self::ChallengeAuthorized { key, .. }
             | Self::MaintenanceResult { key, .. }
             | Self::OwnerWriteReconciled { key, .. }
-            | Self::WriteEchoStream { key, .. }
             | Self::CloseEchoStream { key, .. }
             | Self::ReadHttpStream { key, .. }
             | Self::FinishHttpStream { key, .. }
             | Self::GrowHttpResponse { key, .. }
             | Self::ResetHttpStream { key, .. } => HttpMaintenanceScope::Session(key.scope()),
+            Self::WriteEchoStream { target, .. } => {
+                HttpMaintenanceScope::Session(target.parts().0.scope())
+            }
             Self::WatchPrincipalSessions { .. } | Self::PrincipalWatchChecked { .. } => {
                 HttpMaintenanceScope::None
             }
@@ -3071,19 +3270,32 @@ impl Command {
 /// an unclaimed registration is left for the actor tick to expire.  The
 /// transport cleanup guard still closes it sooner when that guard is present.
 pub(crate) struct ConsumerStreamRegistration {
+    pub(super) echo_window: Option<Arc<echo::EchoWindow>>,
     pub(crate) key: SessionKey,
     pub(crate) stream_id: u64,
     pub(crate) operation_id: String,
     pub(crate) closed: CancellationToken,
-    pub(super) admission_lease: CancellationToken,
     pub(super) open_refusal: StreamOpenRefusal,
     /// For the guard of this stream.
     pub(crate) place: Option<CleanupPlace>,
 }
 
 impl ConsumerStreamRegistration {
+    /// Ordinarily the last command is gone by close. Expiry can race a
+    /// queued command, in which case the close still needs the original IDs.
+    pub(crate) fn into_identity(self: Arc<Self>) -> (SessionKey, u64, String) {
+        match Arc::try_unwrap(self) {
+            Ok(stream) => (stream.key, stream.stream_id, stream.operation_id),
+            Err(stream) => (
+                stream.key.clone(),
+                stream.stream_id,
+                stream.operation_id.clone(),
+            ),
+        }
+    }
+
     pub(crate) fn claim_admission(&self) {
-        self.admission_lease.cancel();
+        self.open_refusal.claim_admission();
     }
 
     /// The consumer-facing code of the connector's refusal of this stream's
@@ -3276,4 +3488,57 @@ pub(crate) enum HttpGroupAvailability {
     /// admissions when preferred siblings have no per-owner permits.
     ProxyHold,
     Ready,
+}
+
+#[cfg(test)]
+mod admission_state_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_claim_is_independent_of_terminal_and_open_results_and_needs_no_waiter() {
+        let actor = StreamOpenRefusal::default();
+        let adapter = Arc::clone(&actor);
+        let sibling = StreamOpenRefusal::default();
+        assert!(!actor.admission_claimed());
+        adapter.claim_admission();
+        assert!(actor.admission_claimed());
+        assert!(!sibling.admission_claimed());
+        assert_eq!(actor.terminal(), None);
+        assert_eq!(actor.get(), None);
+        drop(UndecidedOpen::new(&actor));
+        assert_eq!(adapter.wait().await, None);
+        actor
+            .set_terminal(StreamTerminalCause::PlannedDrain)
+            .unwrap();
+        assert_eq!(adapter.terminal(), Some(StreamTerminalCause::PlannedDrain));
+        assert_eq!(adapter.get(), None);
+        sibling.set("refused").unwrap();
+        sibling.refused().await;
+        assert!(!sibling.admission_claimed());
+        assert!(actor.wait.get().is_none());
+        assert!(sibling.wait.get().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_open_decision_wakes_every_reset_waiter_and_refusal_can_still_follow() {
+        let state = StreamOpenRefusal::default();
+        let early = UndecidedOpen::new(&state);
+        let now = tokio::time::Instant::now();
+        let (first, second, (), ()) = tokio::join!(
+            biased;
+            state.wait(),
+            state.wait(),
+            state.refused(),
+            async {
+                // All three listeners have registered. Dropping the early
+                // request ends the reset waits without manufacturing a refusal.
+                drop(early);
+                tokio::task::yield_now().await;
+                state.set("refused").unwrap();
+            },
+        );
+        assert_eq!((first, second), (None, None));
+        assert_eq!(state.wait().await, Some("refused"));
+        assert_eq!(tokio::time::Instant::now(), now);
+    }
 }

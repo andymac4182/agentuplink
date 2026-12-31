@@ -207,7 +207,7 @@ async fn without_a_permit_the_candidate_quiesces_at_once() {
     let now_ms = make_busy(&mut fixture, true, 10 * MIB);
     for index in 0..2 {
         let mut other = fixture.key.clone();
-        other.device_id = Uuid::from_u128(90_000 + index);
+        std::sync::Arc::make_mut(&mut other).device_id = Uuid::from_u128(90_000 + index);
         assert!(
             fixture
                 .actor
@@ -232,7 +232,7 @@ async fn warming_frees_a_slot_of_all_that_the_relay_has() {
     assert_eq!(slots, 9);
     let other = |index: u128| {
         let mut key = fixture.key.clone();
-        key.device_id = Uuid::from_u128(90_000 + index);
+        std::sync::Arc::make_mut(&mut key).device_id = Uuid::from_u128(90_000 + index);
         key
     };
     let preparing = (0..8).map(other).chain([fixture.key.clone()]);

@@ -23,6 +23,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use bytes::Bytes;
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use serde::Serialize;
@@ -297,6 +298,74 @@ pub(crate) mod masque;
 /// The bounded wait for a slot on a full exit.
 mod waiting;
 mod warm;
+
+/// Take the original map after the other extractors have inspected it.
+/// Implementing FromRequest makes this the last extractor. In particular
+/// the WebSocket handshake still sees every protocol and upgrade header.
+struct OwnedHeaders(HeaderMap);
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for OwnedHeaders {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request(request: Request, _: &S) -> Result<Self, Self::Rejection> {
+        Ok(Self(request.into_parts().0.headers))
+    }
+}
+
+/// Keep a peer receive reservation attached to the body through its last
+/// socket or actor consumer. Unit fixtures may construct uncharged records;
+/// those still transfer their existing owned bytes without another copy.
+pub(super) fn into_peer_record_body(record: PeerRecord) -> Bytes {
+    if record.reservation().is_some() {
+        let body = record
+            .into_charged_body()
+            .expect("a present peer reservation is transferred with its body");
+        Bytes::from_owner(body)
+    } else {
+        record.into_released_body()
+    }
+}
+
+#[cfg(test)]
+mod peer_record_body_tests {
+    use bytes::Bytes;
+    use tunnel_cluster::peer_frame::ConnectionBudget;
+
+    use super::{PeerRecord, PeerRecordKind, into_peer_record_body};
+
+    #[test]
+    fn uncharged_peer_body_moves_without_copying() {
+        let body = Bytes::from(vec![1, 2, 3]);
+        let ptr = body.as_ptr();
+        let record = PeerRecord::new(PeerRecordKind::CompleteDeviceData, body)
+            .expect("synthetic device-data record");
+
+        let body = into_peer_record_body(record);
+
+        assert_eq!(body.as_ptr(), ptr);
+        assert_eq!(&body[..], &[1, 2, 3]);
+    }
+
+    #[test]
+    fn charged_peer_body_keeps_its_reservation_until_drop() {
+        let connection = ConnectionBudget::new();
+        let budget = connection.open_stream().expect("open test stream");
+        let record = budget
+            .record(
+                PeerRecordKind::CompleteDeviceData,
+                Bytes::from_static(&[4, 5, 6]),
+            )
+            .expect("charge synthetic device-data record");
+        assert_ne!(connection.reserved_bytes(), 0);
+
+        let body = into_peer_record_body(record);
+
+        assert_eq!(&body[..], &[4, 5, 6]);
+        assert_ne!(connection.reserved_bytes(), 0);
+        drop(body);
+        assert_eq!(connection.reserved_bytes(), 0);
+    }
+}
 
 /// Per-owner-scope consumer admission permits.
 ///

@@ -187,12 +187,10 @@ pub(crate) const ROTATION_FREEZE_FS_CODE: &str = "ROTATION_FREEZE";
 /// The single route for `/v1/devices/{device}/services/{service}/fs`.
 pub(crate) async fn fs_route(
     State(state): State<HttpState>,
-    method: Method,
-    headers: HeaderMap,
     Path((device, service)): Path<(String, String)>,
     request: axum::extract::Request,
 ) -> Response {
-    if method != Method::GET {
+    if request.method() != Method::GET {
         // "Other methods: 405; no JSON per-operation filesystem RPC at this
         // URL."  Taken before authentication, so an unserved method cannot be
         // used to probe whether an export exists.
@@ -206,12 +204,13 @@ pub(crate) async fn fs_route(
         return cluster_unready_fs_error();
     }
     let connection = request.extensions().get().cloned();
-    let caller_extensions = caller_request_extensions(request.extensions());
-    if !is_upgrade(&headers) {
+    let mut parts = request.into_parts().0;
+    let caller_extensions = caller_request_extensions(&parts.extensions);
+    if !is_upgrade(&parts.headers) {
         return serve_descriptor(
             state,
             connection,
-            headers,
+            parts.headers,
             caller_extensions,
             device,
             service,
@@ -221,8 +220,6 @@ pub(crate) async fn fs_route(
     // Built only for a request that actually asked to upgrade, because
     // `WebSocketUpgrade` has no optional extractor in this Axum version and a
     // plain `GET` must not be answered with its rejection.
-    let (mut parts, body) = request.into_parts();
-    let _ = body;
     let upgrade =
         match <WebSocketUpgrade as axum::extract::FromRequestParts<HttpState>>::from_request_parts(
             &mut parts, &state,
@@ -241,7 +238,7 @@ pub(crate) async fn fs_route(
     upgrade_session(
         state,
         connection,
-        headers,
+        parts.headers,
         caller_extensions,
         device,
         service,
@@ -631,6 +628,7 @@ async fn descriptor_with_place(
             "the supplied grant revision is no longer current",
         );
     }
+    drop(headers);
     let availability = availability(&state, admitted.grant.tenant_id, admitted.device_id).await;
 
     let Some(identity) = export_identity(&admitted) else {
@@ -665,9 +663,11 @@ async fn descriptor_with_place(
 }
 
 fn export_identity(admitted: &Admitted) -> Option<ExportIdentity> {
+    let identifier =
+        |id: Uuid| Identifier::parse(id.hyphenated().encode_lower(&mut Uuid::encode_buffer())).ok();
     Some(ExportIdentity {
-        device_id: Identifier::parse(&admitted.device_id.to_string()).ok()?,
-        service_id: Identifier::parse(&admitted.service_id.to_string()).ok()?,
+        device_id: identifier(admitted.device_id)?,
+        service_id: identifier(admitted.service_id)?,
         grant_revision: Identifier::parse(&admitted.grant.revision.to_string()).ok()?,
     })
 }

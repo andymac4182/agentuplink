@@ -14,7 +14,7 @@
 //! the peer path, EC-047 terminal frames at the current accepted sequence.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::BTreeSet,
     time::{Duration as StdDuration, Instant},
 };
 
@@ -28,7 +28,7 @@ use uuid::Uuid;
 use super::stream_identity_tests::admitted_control_actor;
 use super::{
     CarrierKey, Command, ControlOutbound, DataCarrier, DataOutbound, DeviceSession, EchoOutcome,
-    M2Stream, RelayActor, SessionKey, runtime, wire,
+    M2Stream, RelayActor, SessionIdentity, SessionKey, runtime, wire,
 };
 use crate::consumer_write_diagnostics::{ConsumerWriteOutcome, send_until};
 use crate::runtime::StreamTerminalCause;
@@ -75,12 +75,12 @@ impl LateFixture {
             owner_epoch: 1,
             last_seen_at: Some(now),
         };
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id,
             device_id,
             session_id: format!("late-{label}"),
             epoch: EPOCH,
-        };
+        });
         let (mut actor, registration) = admitted_control_actor(identity, key.clone());
         let capacity = actor.options.limits.max_queue_messages;
         let (data_tx, data_rx) = mpsc::channel(capacity);
@@ -129,12 +129,15 @@ impl LateFixture {
                     request_id: None,
                     service_id,
                     consumer: consumer.clone(),
-                    grant: grant.clone(),
+                    grant: crate::actor::grant_digests::GrantDigests::default()
+                        .bind_stream(grant.clone(), None)
+                        .0,
                     sequence: StreamState::new(stream_id, wire::M2_INITIAL_WINDOW_BYTES as u64)
                         .expect("fixture stream sequence"),
                     response_bytes: Vec::new(),
-                    response_records: VecDeque::new(),
+                    response_records: Default::default(),
                     orphaned_response_records: 0,
+                    echo_credit_owed: 0,
                     credit_reissue_pending: false,
                     late_response_records: 0,
                     send_bytes: 0,
@@ -147,7 +150,7 @@ impl LateFixture {
                     authorization_started_at_ms: None,
                     authorization_deadline_ms: None,
                     authorization_admission_deadline_ms: None,
-                    pending_records: VecDeque::new(),
+                    pending_records: Default::default(),
                     pending_record_bytes: 0,
                     budget_bytes: 0,
                     terminal: false,
@@ -156,7 +159,6 @@ impl LateFixture {
                     clean_close: Default::default(),
                     admission: crate::actor::StreamAdmission::Admitted,
                     closed: CancellationToken::new(),
-                    admission_lease: CancellationToken::new(),
                     admission_deadline: Instant::now() + StdDuration::from_secs(60),
                     authorization_failure_code: None,
                     http: None,
@@ -619,6 +621,388 @@ async fn refused_records_never_advance_the_relay_sequence_or_leak_budget() {
     assert!(resolved(&mut held).is_none());
     assert!(resolved(&mut next).is_none());
     assert!(fixture.session_alive());
+}
+
+#[tokio::test]
+async fn reset_reply_reserves_both_charges_without_copying_outstanding_data() {
+    use super::{QueueBudget, QueueRefusal, SequenceUpdateError, try_queue_sequence_update};
+    use tunnel_protocol::reset_reason::CANCELLED;
+
+    let direction = Direction::RelayToConnector;
+    let payload = vec![0x5a; wire::MAX_BODY_BYTES];
+    let allocation = payload.as_ptr();
+    let replay = payload.len();
+    let mut state = StreamState::new(STREAM_A, replay as u64).unwrap();
+    state
+        .send_owned_frame(
+            direction,
+            Frame::data(EPOCH, GENERATION, STREAM_A, 1, 0, payload),
+        )
+        .unwrap();
+    let reset = |sequence| Frame::reset(EPOCH, GENERATION, STREAM_A, sequence, 0, CANCELLED);
+    let charge = reset(2).encoded_len() + 2;
+    let budget = QueueBudget::with_control_reserve(replay + charge, charge);
+    assert!(budget.reserve_data(replay));
+    let before = state.snapshot();
+    let (tx, mut rx) = mpsc::channel(1);
+    let (closed, discarded) = mpsc::channel(1);
+    drop(discarded);
+
+    assert!(budget.reserve_control(1));
+    assert_eq!(
+        try_queue_sequence_update(&tx, &budget, &mut state, reset(2), true),
+        Err(SequenceUpdateError::Refused(QueueRefusal::Budget))
+    );
+    budget.release(1);
+    tx.try_send(DataOutbound::Close).unwrap();
+    for (writer, refusal) in [(&tx, QueueRefusal::Full), (&closed, QueueRefusal::Closed)] {
+        assert_eq!(
+            try_queue_sequence_update(writer, &budget, &mut state, reset(2), true),
+            Err(SequenceUpdateError::Refused(refusal))
+        );
+        assert_eq!(budget.current(), replay);
+        assert_eq!(state.snapshot(), before);
+    }
+    assert!(matches!(rx.try_recv(), Ok(DataOutbound::Close)));
+    assert_eq!(
+        try_queue_sequence_update(&tx, &budget, &mut state, reset(3), true),
+        Err(SequenceUpdateError::Invalid)
+    );
+    assert_eq!(state.snapshot(), before);
+    assert_eq!(budget.current(), replay);
+    assert!(rx.is_empty());
+
+    try_queue_sequence_update(&tx, &budget, &mut state, reset(2), true).unwrap();
+    assert_eq!(budget.current(), replay + charge);
+    let sent = state.direction(direction);
+    assert_eq!(
+        sent.retained_frame(1).unwrap().unwrap().payload.as_ptr(),
+        allocation
+    );
+    assert_eq!(sent.replay_bytes(), replay + 2);
+    let DataOutbound::Binary(item) = rx.try_recv().unwrap() else {
+        panic!("expected RESET");
+    };
+    assert_eq!(Frame::decode(item.as_slice()).unwrap(), reset(2));
+    drop(item);
+    assert_eq!(budget.current(), replay + 2);
+    state.apply_ack(direction, 2).unwrap();
+    budget.release(replay + 2);
+    assert_eq!(budget.current(), 0);
+}
+
+#[tokio::test]
+async fn impossible_echo_writer_capacity_is_overload_only_on_a_live_carrier() {
+    let mut fixture = LateFixture::new("one-slot-writer");
+    let (tx, mut rx) = mpsc::channel(1);
+    fixture.session_mut().active_carrier.as_mut().unwrap().tx = tx;
+    let budget = fixture.session_mut().queue_budget.clone();
+    let initial = budget.current();
+    let before = fixture.cursors(STREAM_A);
+    let body = vec![0x5a; wire::MAX_BODY_BYTES];
+    for code in ["RESOURCE_EXHAUSTED", "REVERSE_CHANNEL_UNAVAILABLE"] {
+        let mut refused = fixture.write(STREAM_A, &body);
+        assert!(matches!(
+            resolved(&mut refused),
+            Some(Err(EchoOutcome::Failure {
+                code: actual,
+                execution: "not_dispatched",
+            })) if actual == code
+        ));
+        assert_eq!(fixture.cursors(STREAM_A), before);
+        assert!(fixture.stream(STREAM_A).pending_records.is_empty());
+        assert!(fixture.stream(STREAM_A).response_records.is_empty());
+        assert_eq!(budget.current(), initial);
+        assert!(rx.try_recv().is_err());
+        rx.close();
+    }
+}
+
+#[tokio::test]
+async fn only_replay_exhaustion_is_overload_when_a_sequence_batch_fails() {
+    use tunnel_protocol::SequenceLimits;
+
+    let mut fixture = LateFixture::new("two-frame-sequence");
+    let budget = fixture.session_mut().queue_budget.clone();
+    let initial = budget.current();
+    let credit = wire::M2_INITIAL_WINDOW_BYTES as u64;
+    let body = vec![0x5a; wire::MAX_BODY_BYTES];
+    let one_frame = SequenceLimits {
+        max_replay_frames: 1,
+        ..SequenceLimits::default()
+    };
+    for (sequence, code) in [
+        (
+            StreamState::with_limits(STREAM_A, credit, one_frame).unwrap(),
+            "RESOURCE_EXHAUSTED",
+        ),
+        (StreamState::new(STREAM_B, credit).unwrap(), "FRAME_LIMIT"),
+    ] {
+        fixture.stream_mut(STREAM_A).sequence = sequence;
+        let before = fixture.cursors(STREAM_A);
+        let mut refused = fixture.write(STREAM_A, &body);
+        assert!(matches!(
+            resolved(&mut refused),
+            Some(Err(EchoOutcome::Failure {
+                code: actual,
+                execution: "not_dispatched",
+            })) if actual == code
+        ));
+        assert_eq!(fixture.cursors(STREAM_A), before);
+        assert_eq!(fixture.stream(STREAM_A).budget_bytes, 0);
+        assert_eq!(budget.current(), initial);
+        assert!(fixture.stream(STREAM_A).response_records.is_empty());
+        assert!(fixture.drain_frames().is_empty());
+    }
+}
+
+fn write_framed(
+    fixture: &mut LateFixture,
+    wire_bytes: &[u8],
+) -> oneshot::Receiver<Result<Vec<u8>, EchoOutcome>> {
+    use crate::consumer_framing::{ConsumerRecordAssembler, ConsumerRecordLimit};
+    let mut assembler =
+        ConsumerRecordAssembler::new(ConsumerRecordLimit::new(wire::MAX_BODY_BYTES));
+    assembler.push(wire_bytes).unwrap();
+    let record = assembler.next_record().unwrap().unwrap();
+    assert_eq!(assembler.buffered(), 0);
+    let (tx, rx) = oneshot::channel();
+    fixture.actor.write_echo_stream_inner(
+        super::StreamWriteTarget::Owned(fixture.key.clone(), STREAM_A, operation_id(STREAM_A)),
+        super::StreamWriteBody::Echo(record),
+        tx.into(),
+    );
+    rx
+}
+
+#[tokio::test]
+async fn parked_websocket_prefix_counts_against_the_budget_until_replay_takes_over() {
+    let mut fixture = LateFixture::new("retained-prefix");
+    fixture.stream_mut(STREAM_A).sequence = StreamState::new(STREAM_A, NARROW_SEND_WINDOW).unwrap();
+    let budget = fixture.session_mut().queue_budget.clone();
+    let initial = budget.current();
+    let record = b"\x00\x00\x00\x01x";
+    let filler = budget.data_limit() - initial - (record.len() - 1);
+    assert!(budget.reserve_data(filler));
+    let mut refused = write_framed(&mut fixture, record);
+    assert!(matches!(
+        resolved(&mut refused),
+        Some(Err(EchoOutcome::Failure {
+            code: "RESOURCE_EXHAUSTED",
+            execution: "not_dispatched"
+        }))
+    ));
+    assert_eq!(budget.current(), initial + filler);
+    assert!(!fixture.stream(STREAM_A).credit_held);
+    assert!(fixture.stream(STREAM_A).pending_records.is_empty());
+    assert_eq!(fixture.relay_last_emitted(STREAM_A), 0);
+    budget.release(filler);
+
+    let mut parked = write_framed(&mut fixture, record);
+    for _ in 0..8 {
+        fixture
+            .actor
+            .retry_pending_echo_records(&fixture.key, STREAM_A);
+        assert!(resolved(&mut parked).is_none());
+        assert_eq!(fixture.stream(STREAM_A).pending_record_bytes, record.len());
+        assert_eq!(budget.current(), initial + record.len());
+    }
+    fixture
+        .inbound(Frame::window_update(
+            EPOCH,
+            GENERATION,
+            STREAM_A,
+            record.len() as u64,
+        ))
+        .await;
+    assert_eq!(fixture.stream(STREAM_A).pending_record_bytes, 0);
+    let frames = fixture.drain_frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].payload, record);
+    assert_eq!(budget.current(), initial + record.len());
+    fixture
+        .inbound(Frame::ack(EPOCH, GENERATION, STREAM_A, 1))
+        .await;
+    assert_eq!(budget.current(), initial);
+}
+
+#[tokio::test]
+async fn writer_backpressure_charges_even_an_empty_framed_record() {
+    let mut fixture = LateFixture::new("empty-prefix");
+    let budget = fixture.session_mut().queue_budget.clone();
+    let initial = budget.current();
+    let _barriers = saturate_carrier_slots(&mut fixture);
+    let mut parked = write_framed(&mut fixture, &[0; 4]);
+    assert!(resolved(&mut parked).is_none());
+    assert_eq!(fixture.stream(STREAM_A).pending_record_bytes, 4);
+    assert_eq!(budget.current(), initial + 4);
+    assert!(fixture.drain_frames().is_empty());
+    fixture
+        .actor
+        .retry_pending_echo_records(&fixture.key, STREAM_A);
+    assert_eq!(fixture.stream(STREAM_A).pending_record_bytes, 0);
+    let frames = fixture.drain_frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].payload, [0; 4]);
+    assert_eq!(budget.current(), initial + 4);
+    fixture
+        .inbound(Frame::ack(EPOCH, GENERATION, STREAM_A, 1))
+        .await;
+    assert_eq!(budget.current(), initial);
+}
+
+#[tokio::test]
+async fn a_confirmation_moves_reply_fields_and_keeps_the_invalidation_identity() {
+    let mut fixture = LateFixture::new("confirmation-transfer");
+    let mut challenge = super::DeviceChallenge {
+        message_id: "original-message".into(),
+        stream_id: STREAM_A,
+        service_id: Uuid::from_u128(9_004).to_string(),
+        challenge_id: "live-challenge".into(),
+        nonce: "one-time-value".into(),
+        permission_digest: "original-digest".into(),
+        grant_revision: 42,
+        received_at: Instant::now(),
+        lifetime: StdDuration::from_secs(5),
+    };
+    let id = challenge.message_id.as_ptr();
+    let nonce = challenge.nonce.as_ptr();
+    let digest = challenge.permission_digest.as_ptr();
+    let confirmation = challenge.take_confirmation(&fixture.key, 1234);
+    let ControlMessage::AuthorizationConfirmed(reply) = &confirmation else {
+        panic!("expected a confirmation")
+    };
+    assert_eq!(reply.reply_to.as_ptr(), id);
+    assert_eq!(reply.nonce.as_ptr(), nonce);
+    assert_eq!(reply.permission_digest.as_ptr(), digest);
+    assert_eq!(reply.remaining_ms, 1234);
+    assert_eq!(reply.session_id, fixture.key.session_id);
+    assert_eq!(reply.epoch, EPOCH);
+    let text = wire::encode_control_message(&confirmation).unwrap();
+    assert_eq!(wire::parse_control(text.as_bytes()).unwrap(), confirmation);
+    // A deadline may pass between encoding and publication.
+    fixture.actor.answer_terminal_stream_challenge(
+        &fixture.key,
+        &challenge,
+        "authorization expired",
+    );
+    let messages = fixture.drain_control();
+    let [ControlMessage::AuthorizationInvalidated(invalidation)] = messages.as_slice() else {
+        panic!("expected one invalidation")
+    };
+    assert_eq!(invalidation.stream_id, STREAM_A);
+    assert_eq!(invalidation.challenge_id, "live-challenge");
+    assert_eq!(invalidation.grant_revision, 42);
+}
+
+#[tokio::test]
+async fn a_parked_two_frame_head_keeps_its_turn_and_rejects_stale_commands() {
+    let mut fixture = LateFixture::new("parked-order");
+    let budget = fixture.session_mut().queue_budget.clone();
+    let initial = budget.current();
+    let _barriers = saturate_carrier_slots(&mut fixture);
+    // Park in reverse stream order. A fresh command for the same stream
+    // must still supply the right operation, even when a retry is due.
+    let body = vec![0x6d; wire::MAX_BODY_BYTES];
+    let mut small = fixture.write(STREAM_B, b"b");
+    let mut large = fixture.write(STREAM_A, &body);
+    let (tx, mut stale) = oneshot::channel();
+    fixture.actor.write_echo_stream(
+        fixture.key.clone(),
+        STREAM_A,
+        operation_id(STREAM_B),
+        vec![1],
+        tx,
+    );
+    assert!(matches!(
+        resolved(&mut stale),
+        Some(Err(EchoOutcome::Failure {
+            code: "STREAM_NOT_FOUND",
+            execution: "not_dispatched"
+        }))
+    ));
+    assert!(matches!(
+        fixture.data_rx.try_recv(),
+        Ok(DataOutbound::Barrier(_))
+    ));
+    for _ in 0..8 {
+        fixture.actor.retry_writer_held_http_for(&fixture.key);
+        assert_eq!(fixture.relay_last_emitted(STREAM_A), 0);
+        assert_eq!(fixture.relay_last_emitted(STREAM_B), 0);
+        assert_eq!(budget.current(), initial + body.len() + 1);
+    }
+    assert!(matches!(
+        fixture.data_rx.try_recv(),
+        Ok(DataOutbound::Barrier(_))
+    ));
+    fixture.actor.retry_writer_held_http_for(&fixture.key);
+    assert_eq!(fixture.relay_last_emitted(STREAM_A), 2);
+    assert_eq!(fixture.relay_last_emitted(STREAM_B), 0);
+    let frames = fixture.drain_frames();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        [frames[0].payload.as_slice(), frames[1].payload.as_slice()].concat(),
+        record(&body)
+    );
+    fixture.actor.retry_writer_held_http_for(&fixture.key);
+    let frames = fixture.drain_frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].stream_id, STREAM_B);
+    assert_eq!(frames[0].payload, record(b"b"));
+    assert!(fixture.actor.http_maintenance.writer_held.is_empty());
+    assert!(resolved(&mut large).is_none() && resolved(&mut small).is_none());
+    assert_eq!(budget.current(), initial + body.len() + 1 + 8);
+    for (id, ack) in [(STREAM_A, 2), (STREAM_B, 1)] {
+        fixture
+            .inbound(Frame::ack(EPOCH, GENERATION, id, ack))
+            .await;
+    }
+    assert_eq!(budget.current(), initial);
+}
+
+#[tokio::test]
+async fn maximum_echo_reserves_both_frames_or_publishes_nothing() {
+    let mut fixture = LateFixture::new("two-frame-budget");
+    let budget = fixture.session_mut().queue_budget.clone();
+    let initial = budget.current();
+    let body = vec![0x5a; wire::MAX_BODY_BYTES];
+    let replay = body.len() + 4;
+    let encoded = replay + 2 * tunnel_protocol::HEADER_LEN;
+    let filler = budget.data_limit() - initial - replay - encoded + 1;
+    assert!(budget.reserve_data(filler));
+    let before = fixture.cursors(STREAM_A);
+    let mut refused = fixture.write(STREAM_A, &body);
+    assert!(matches!(
+        resolved(&mut refused),
+        Some(Err(EchoOutcome::Failure {
+            code: "RESOURCE_EXHAUSTED",
+            execution: "not_dispatched",
+        }))
+    ));
+    assert_eq!(fixture.cursors(STREAM_A), before);
+    assert_eq!(fixture.stream(STREAM_A).budget_bytes, 0);
+    assert_eq!(budget.current(), initial + filler);
+    assert!(fixture.drain_frames().is_empty());
+    assert!(fixture.stream(STREAM_A).response_records.is_empty());
+    budget.release(1);
+    let mut accepted = fixture.write(STREAM_A, &body);
+    assert!(resolved(&mut accepted).is_none());
+    assert_eq!(budget.current(), budget.data_limit());
+    let frames = fixture.drain_frames();
+    assert_eq!(frames.len(), 2);
+    assert_eq!(
+        [frames[0].payload.as_slice(), frames[1].payload.as_slice()].concat(),
+        record(&body)
+    );
+    assert_eq!(fixture.relay_last_emitted(STREAM_A), 2);
+    assert_eq!(fixture.stream(STREAM_A).budget_bytes, replay);
+    budget.release(filler - 1);
+    assert_eq!(budget.current(), initial + replay);
+    fixture
+        .inbound(Frame::ack(EPOCH, GENERATION, STREAM_A, 2))
+        .await;
+    assert_eq!(budget.current(), initial);
+    assert_eq!(fixture.stream(STREAM_A).budget_bytes, 0);
 }
 
 #[tokio::test]
@@ -2014,7 +2398,7 @@ async fn an_expired_unclaimed_admission_lease_latches_lease_expiry() {
     // Stream A's lease is unclaimed and already past its deadline; stream B
     // claimed its lease, so the same tick must leave it alone.
     fixture.stream_mut(STREAM_A).admission_deadline = now - StdDuration::from_secs(1);
-    fixture.stream_mut(STREAM_B).admission_lease.cancel();
+    fixture.stream_mut(STREAM_B).open_refusal.claim_admission();
     fixture.stream_mut(STREAM_B).admission_deadline = now - StdDuration::from_secs(1);
 
     let key = fixture.key.clone();
@@ -2203,5 +2587,49 @@ async fn a_connector_reset_fails_every_outstanding_response_waiter_at_once() {
     assert!(
         resolved(&mut b1).is_none(),
         "the sibling stream's outstanding record is untouched"
+    );
+}
+
+#[tokio::test]
+async fn a_gap_may_promote_more_than_one_maximum_record_of_valid_responses() {
+    let mut fixture = LateFixture::new("coalesced-gap");
+    let mut first = fixture.write(STREAM_A, &vec![1; wire::MAX_BODY_BYTES]);
+    let mut second = fixture.write(STREAM_A, b"second");
+    fixture.drain_frames();
+    let sibling = fixture.cursors(STREAM_B);
+    let largest = record(&vec![
+        1;
+        wire::MAX_BODY_BYTES
+            + super::MAX_ECHO_RESPONSE_EXTRA_BYTES
+    ]);
+    let small = record(b"second");
+    let mut suffix = largest[tunnel_protocol::MAX_PAYLOAD_LEN..].to_vec();
+    suffix.extend_from_slice(&small);
+    let prefix = largest[..tunnel_protocol::MAX_PAYLOAD_LEN].to_vec();
+    let ack = fixture.relay_last_emitted(STREAM_A);
+    assert_eq!(ack, 3);
+    let gap = Frame::data(EPOCH, GENERATION, STREAM_A, 2, ack, suffix);
+    fixture.inbound(gap.clone()).await;
+    assert_eq!(fixture.recv_contiguous(STREAM_A), 0);
+    assert!(resolved(&mut first).is_none() && resolved(&mut second).is_none());
+    fixture
+        .inbound(Frame::data(EPOCH, GENERATION, STREAM_A, 1, ack, prefix))
+        .await;
+    assert!(fixture.session_alive(), "{:?}", fixture.close_reason());
+    assert_eq!(resolved_ok(&mut first), Some(largest));
+    assert_eq!(resolved_ok(&mut second), Some(small));
+    assert_eq!(fixture.recv_contiguous(STREAM_A), 2);
+    fixture.inbound(gap).await;
+    assert_eq!(fixture.cursors(STREAM_B), sibling);
+    let stream = fixture.stream(STREAM_A);
+    assert!(stream.response_bytes.is_empty());
+    assert!(stream.response_records.is_empty());
+    assert_eq!(stream.budget_bytes, 0);
+    assert_eq!(
+        stream
+            .sequence
+            .direction(Direction::ConnectorToRelay)
+            .delivered_contiguous(),
+        2
     );
 }

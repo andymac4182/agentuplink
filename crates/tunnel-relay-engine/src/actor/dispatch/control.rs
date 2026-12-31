@@ -623,13 +623,13 @@ impl RelayActor {
             )));
             return;
         }
-        let session_id = claim.token.session_id.clone();
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id: device_identity.tenant_id,
             device_id,
-            session_id: session_id.clone(),
+            session_id: claim.token.session_id.clone(),
             epoch: claim.token.epoch,
-        };
+        });
+        let session_id = &key.session_id;
         let welcome_message_id = wire::random_token();
         let cluster_profile = self.options.cluster.is_some();
         let catalog_required = cluster_profile && !self.local_tickets;
@@ -851,7 +851,7 @@ impl RelayActor {
             RuntimeProfile::M1 => wire::welcome(
                 &welcome_message_id,
                 &hello.message_id,
-                &session_id,
+                session_id,
                 claim.token.epoch,
                 1,
                 &data_connection_id,
@@ -861,7 +861,7 @@ impl RelayActor {
             RuntimeProfile::M2 => wire::welcome_m2(wire::WelcomeM2Params {
                 message_id: &welcome_message_id,
                 reply_to: &hello.message_id,
-                session_id: &session_id,
+                session_id,
                 epoch: claim.token.epoch,
                 generation: 1,
                 connection_id: &data_connection_id,
@@ -914,7 +914,7 @@ impl RelayActor {
                 .unwrap_or_else(|| Duration::from_secs(1));
             let remaining_ms = lease_budget.as_millis().clamp(1, 20_000) as u64;
             let fence = match wire::owner_fence(
-                &session_id,
+                session_id,
                 claim.token.epoch,
                 &runtime::owner_id(&claim.token),
                 remaining_ms,

@@ -1,5 +1,232 @@
 use super::*;
 
+const MAX_RESPONSE_RECORD_BODY_BYTES: usize =
+    wire::MAX_BODY_BYTES.saturating_add(MAX_ECHO_RESPONSE_EXTRA_BYTES);
+const RESPONSE_RECORD_HEADER_BYTES: usize = 4;
+const MAX_RESPONSE_REASSEMBLY_BYTES: usize =
+    MAX_RESPONSE_RECORD_BODY_BYTES.saturating_add(RESPONSE_RECORD_HEADER_BYTES);
+
+/// Coalesce credit for small echo replies only while the connector can
+/// still finish any legal response, including its length and canary. The
+/// ACK for each DATA frame is independent. Keep unadvertised bytes out of
+/// the receive cursor so a rotation reissues exactly the current grant.
+fn release_echo_credit(
+    stream: &mut M2Stream,
+    carrier: &CarrierKey,
+    stream_id: u64,
+    released: usize,
+    can_coalesce: bool,
+) -> Result<Option<Vec<u8>>, tunnel_protocol::SequenceError> {
+    let exhausted = || tunnel_protocol::SequenceError::CounterExhausted {
+        counter: "echo response credit",
+    };
+    let receive = stream.sequence.direction(Direction::ConnectorToRelay);
+    let current = receive.receive_credit();
+    let owed = stream
+        .echo_credit_owed
+        .checked_add(u64::try_from(released).map_err(|_| exhausted())?)
+        .ok_or_else(exhausted)?;
+    let limit = current.checked_add(owed).ok_or_else(exhausted)?;
+    if can_coalesce
+        && !stream.terminal
+        && !stream.credit_reissue_pending
+        && current.saturating_sub(receive.received_bytes()) >= MAX_RESPONSE_REASSEMBLY_BYTES as u64
+    {
+        stream.echo_credit_owed = owed;
+        return Ok(None);
+    }
+    let update = Frame::window_update(carrier.session.epoch, carrier.generation, stream_id, limit);
+    let bytes = update.encode()?;
+    stream
+        .sequence
+        .send_frame(Direction::RelayToConnector, &update)?;
+    stream.echo_credit_owed = 0;
+    Ok(Some(bytes))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ResponseRecordLengthError {
+    TooLarge,
+    Overflow,
+}
+
+/// Read the bounded size of a single reply. A complete header is enough
+/// to validate its length, but never a reason to reserve its whole body.
+fn response_record_size(bytes: &[u8]) -> Result<Option<usize>, ResponseRecordLengthError> {
+    let Some(header) = bytes.first_chunk::<RESPONSE_RECORD_HEADER_BYTES>() else {
+        return Ok(None);
+    };
+    let declared = u32::from_be_bytes(*header) as usize;
+    if declared > MAX_RESPONSE_RECORD_BODY_BYTES {
+        return Err(ResponseRecordLengthError::TooLarge);
+    }
+    declared
+        .checked_add(RESPONSE_RECORD_HEADER_BYTES)
+        .map(Some)
+        .ok_or(ResponseRecordLengthError::Overflow)
+}
+
+/// Grow only with received bytes. A final short fragment must not double
+/// a nearly complete maximum-size reply.
+fn extend_response(partial: &mut Vec<u8>, bytes: &[u8]) {
+    let new_len = partial.len() + bytes.len();
+    debug_assert!(new_len <= MAX_RESPONSE_REASSEMBLY_BYTES);
+    if new_len > partial.capacity() {
+        let capacity = (2 * partial.capacity())
+            .max(new_len)
+            .min(MAX_RESPONSE_REASSEMBLY_BYTES);
+        partial.reserve_exact(capacity - partial.len());
+    }
+    partial.extend_from_slice(bytes);
+}
+
+/// Drain each DATA frame before taking the next one from the sequence
+/// queue. A gap can promote many records, and one frame can both finish
+/// a maximum-size record and contain the next header. The reassembly
+/// bound applies only to the incomplete record, never the combined batch.
+fn visit_echo_responses(
+    partial: &mut Vec<u8>,
+    mut payload: Vec<u8>,
+    mut accept: impl FnMut(std::borrow::Cow<'_, [u8]>) -> bool,
+) -> bool {
+    use std::borrow::Cow;
+
+    let mut offset = 0;
+    if !partial.is_empty() {
+        let header = RESPONSE_RECORD_HEADER_BYTES
+            .saturating_sub(partial.len())
+            .min(payload.len());
+        extend_response(partial, &payload[..header]);
+        let total = match response_record_size(partial) {
+            Ok(None) => return true,
+            Ok(Some(total)) => total,
+            Err(_) => return false,
+        };
+        let Some(missing) = total.checked_sub(partial.len()) else {
+            return false;
+        };
+        offset = header + missing.min(payload.len() - header);
+        extend_response(partial, &payload[header..offset]);
+        if partial.len() < total {
+            return true;
+        }
+        if !accept(Cow::Owned(std::mem::take(partial))) {
+            return false;
+        }
+    }
+    while offset < payload.len() {
+        let bytes = &payload[offset..];
+        let total = match response_record_size(bytes) {
+            Ok(Some(total)) if total <= bytes.len() => total,
+            Err(_) => return false,
+            _ => {
+                // Keep an intact first fragment. A suffix must not pin
+                // the preceding records' storage on an idle stream.
+                *partial = if offset == 0 { payload } else { bytes.to_vec() };
+                return true;
+            }
+        };
+        let end = offset + total;
+        if end == payload.len() && offset <= total {
+            // Includes the usual one-record case. A larger consumed
+            // prefix would leave a small reply holding the entire batch.
+            if offset != 0 {
+                payload.copy_within(offset.., 0);
+                payload.truncate(total);
+            }
+            return accept(Cow::Owned(payload));
+        }
+        if total > payload.len() / 2 {
+            // Transfer the largest record, copying only its shorter tail.
+            let tail = payload.split_off(end);
+            if offset > 0 {
+                payload.copy_within(offset.., 0);
+                payload.truncate(total);
+            }
+            if !accept(Cow::Owned(payload)) {
+                return false;
+            }
+            payload = tail;
+            offset = 0;
+        } else {
+            // Advance a cursor instead of shifting the entire tail after
+            // each short record. A late reply can be discarded in place.
+            if !accept(Cow::Borrowed(&payload[offset..end])) {
+                return false;
+            }
+            offset = end;
+        }
+    }
+    true
+}
+
+fn accept_echo_response(
+    stream: &mut M2Stream,
+    queue_budget: &QueueBudget,
+    key: &SessionKey,
+    payload: Vec<u8>,
+    released_receive_bytes: &mut usize,
+) -> bool {
+    let received_stream_id = stream.sequence.stream_id();
+    let mut partial = std::mem::take(&mut stream.response_bytes);
+    let valid = visit_echo_responses(&mut partial, payload, |record| {
+        let total = record.len();
+        let declared = total - RESPONSE_RECORD_HEADER_BYTES;
+        let waiter = match stream.response_records.pop_front() {
+            Some(waiter) => Some(waiter),
+            None if stream.orphaned_response_records > 0 => {
+                // A close or revocation already failed this waiter after
+                // dispatch. Consume its allowance and advance ACK and credit
+                // just as for a delivered record.
+                stream.orphaned_response_records -= 1;
+                stream.late_response_records = stream.late_response_records.saturating_add(1);
+                tracing::debug!(
+                    device_id = %key.device_id,
+                    session_id = %key.session_id,
+                    epoch = key.epoch,
+                    stream_id = received_stream_id,
+                    record_bytes = total,
+                    stage = "m2_late_response_discarded",
+                );
+                None
+            }
+            None => {
+                return false;
+            }
+        };
+        release_m2_bytes(queue_budget, stream, total);
+        stream.receive_bytes = stream.receive_bytes.saturating_add(declared);
+        *released_receive_bytes = match released_receive_bytes.checked_add(total) {
+            Some(bytes) => bytes,
+            None => {
+                return false;
+            }
+        };
+        if let Some(waiter) = waiter
+            && !waiter.is_closed()
+        {
+            let _ = waiter.send(Ok(record.into_owned()));
+        }
+
+        true
+    });
+    stream.response_bytes = partial;
+    valid
+}
+
+/// Reclaim capacity left by coalesced records once all complete records have
+/// been handled. A short partial next record remains bounded by its actual
+/// bytes instead of the preceding large record's allocation.
+fn trim_response_reassembly(response_bytes: &mut Vec<u8>) {
+    response_bytes.shrink_to_fit();
+}
+
+/// Drop all reassembly storage while returning the byte count for the
+/// existing queue-budget release path.
+fn clear_response_reassembly(response_bytes: &mut Vec<u8>) -> usize {
+    std::mem::take(response_bytes).len()
+}
+
 impl RelayActor {
     pub(super) async fn inbound_control(&mut self, key: SessionKey, message: ControlMessage) {
         let Some(session) = self.session_for(&key) else {
@@ -68,7 +295,7 @@ impl RelayActor {
                             if response.is_empty() {
                                 continue;
                             }
-                            let Ok(text) = String::from_utf8(response) else {
+                            let Ok(text) = axum::extract::ws::Utf8Bytes::try_from(response) else {
                                 self.protocol_failure(&key, "ROTATION_JOURNAL_RESPONSE")
                                     .await;
                                 return;
@@ -76,8 +303,13 @@ impl RelayActor {
                             let queued = self
                                 .session_for(&key)
                                 .map(|session| {
-                                    queue_control(&session.control_tx, &session.queue_budget, text)
-                                        .is_ok()
+                                    reserve_control_slot(
+                                        &session.control_tx,
+                                        &session.queue_budget,
+                                        text,
+                                    )
+                                    .map(ControlSlot::send)
+                                    .is_ok()
                                 })
                                 .unwrap_or(false);
                             if !queued {
@@ -306,9 +538,9 @@ impl RelayActor {
                                 rejected_http = stream.open_refusal.set(code).is_ok()
                                     && stream
                                         .http
-                                        .as_ref()
+                                        .as_deref()
                                         .is_some_and(HttpStreamState::is_http_forward);
-                                for (_, waiter) in stream.pending_records.drain(..) {
+                                for (_, waiter) in stream.pending_records.drain() {
                                     let _ = waiter.send(Err(EchoOutcome::Failure {
                                         code,
                                         execution: "not_dispatched",
@@ -395,7 +627,7 @@ impl RelayActor {
                     .and_then(|session| session.pending.get(&invalidated.stream_id))
                     .is_some_and(|pending| {
                         pending.challenge_id.as_deref() == Some(invalidated.challenge_id.as_str())
-                            && pending.grant.revision == invalidated.grant_revision
+                            && pending.permission.revision == invalidated.grant_revision
                     })
                 {
                     // The connector ends its stream with RESET; the entry
@@ -446,12 +678,12 @@ impl RelayActor {
                             return;
                         }
                     }
-                    let request_message = ControlMessage::RotateRequest(request.clone());
+                    let request_message = ControlMessage::RotateRequest(request);
                     let response = self.start_rotation(
                         &key,
-                        Some(request.message_id.clone()),
+                        Some(request_message.message_id().to_owned()),
                         "client_request",
-                        Some(request_message.clone()),
+                        Some(&request_message),
                     );
                     if starts_new_rotation {
                         match response {
@@ -459,7 +691,7 @@ impl RelayActor {
                                 if let Err(error) = self.record_rotation_request_response(
                                     &key,
                                     &request_message,
-                                    &response,
+                                    response.as_bytes(),
                                 ) {
                                     tracing::warn!(
                                         device_id = %key.device_id,
@@ -761,11 +993,10 @@ impl RelayActor {
         if message.session_id != key.session_id || message.epoch != key.epoch {
             return;
         }
-        let service_id = message.service_id.clone();
         let challenge = DeviceChallenge {
             message_id: message.message_id,
             stream_id: message.stream_id,
-            service_id,
+            service_id: message.service_id,
             challenge_id: message.challenge_id,
             nonce: message.nonce,
             permission_digest: message.permission_digest,
@@ -810,7 +1041,6 @@ impl RelayActor {
             self.advance_abandoned_unary(&key, message.stream_id);
             return;
         }
-        let digests = &mut self.grant_digests;
         let Some(session) = self
             .sessions
             .get_mut(&key.scope())
@@ -822,9 +1052,9 @@ impl RelayActor {
             if pending.exchange.dispatched() || pending.exchange.authorization_in_flight() {
                 return;
             }
-            if challenge.permission_digest != digests.permission(&pending.grant)
-                || challenge.grant_revision != pending.grant.revision
-                || challenge.service_id != pending.service_id.to_string()
+            if challenge.permission_digest != pending.permission.digest
+                || challenge.grant_revision != pending.permission.revision
+                || !grant_digests::service_matches(pending.service_id, &challenge.service_id)
             {
                 mismatched = Some(MismatchedChallenge::Pending);
                 None
@@ -860,10 +1090,9 @@ impl RelayActor {
             if let Some(http) = stream.http.as_mut() {
                 http.trace.challenges_started = http.trace.challenges_started.saturating_add(1);
             }
-            let identity_mismatch = challenge.permission_digest
-                != digests.permission(&stream.grant)
-                || challenge.grant_revision != stream.grant.revision
-                || challenge.service_id != stream.service_id.to_string();
+            let identity_mismatch = challenge.permission_digest != stream.grant.digest()
+                || challenge.grant_revision != stream.grant.revision()
+                || !grant_digests::service_matches(stream.service_id, &challenge.service_id);
             // E1-27: a stream the relay ended with its own clean FIN still
             // has its refresh evaluated on its merits, by the same read and
             // the same checks as an open stream; see `CleanCloseRefresh`.
@@ -980,7 +1209,7 @@ impl RelayActor {
     pub(super) fn finish_device_challenge(
         &mut self,
         key: SessionKey,
-        challenge: DeviceChallenge,
+        mut challenge: DeviceChallenge,
         result: ChallengeAuthorizationResult,
     ) {
         let pending_exists = self
@@ -998,8 +1227,8 @@ impl RelayActor {
         };
         if !pending.exchange.authorization_in_flight()
             || pending.exchange.dispatched()
-            || pending.grant.revision != challenge.grant_revision
-            || pending.service_id.to_string() != challenge.service_id
+            || pending.permission.revision != challenge.grant_revision
+            || !grant_digests::service_matches(pending.service_id, &challenge.service_id)
         {
             return;
         }
@@ -1233,7 +1462,7 @@ impl RelayActor {
                 session.queue_budget.clone(),
                 session.generation,
                 pending.send_sequence,
-                pending.body.clone(),
+                pending.body.as_slice(),
             )
         };
         if data_tx.is_closed() {
@@ -1245,17 +1474,7 @@ impl RelayActor {
             );
             return;
         }
-        let confirmed = wire::authorization_confirmed(wire::AuthorizationConfirmation {
-            reply_to: &challenge.message_id,
-            session_id: &key.session_id,
-            epoch: key.epoch,
-            stream_id: challenge.stream_id,
-            challenge_id: &challenge.challenge_id,
-            nonce: &challenge.nonce,
-            permission_digest: &challenge.permission_digest,
-            grant_revision: challenge.grant_revision,
-            remaining_ms: budget.exit_ms,
-        });
+        let confirmed = challenge.take_confirmation(&key, budget.exit_ms);
         let Ok(confirmed) = wire::encode_control_message(&confirmed) else {
             self.fail_pending(&key, challenge.stream_id, "CONTROL_LIMIT", "not_dispatched");
             return;
@@ -1371,7 +1590,9 @@ impl RelayActor {
             && let Some(pending) = session.pending.get_mut(&challenge.stream_id)
         {
             let body_len = pending.body.len();
-            pending.body.clear();
+            // DATA and FIN now own their writer charges. Drop the request
+            // allocation with its charge, even if the response is delayed.
+            pending.body = Vec::new();
             // The authorization was in flight when this result was accepted
             // above and every exit since returned, so this is always legal.
             let dispatched = pending.exchange.apply(UnaryEvent::Dispatched).is_ok();
@@ -1394,7 +1615,7 @@ impl RelayActor {
     pub(super) fn finish_stream_challenge(
         &mut self,
         key: SessionKey,
-        challenge: DeviceChallenge,
+        mut challenge: DeviceChallenge,
         result: ChallengeAuthorizationResult,
     ) {
         // E1-27: a stream the relay ended with its own clean FIN while this
@@ -1404,20 +1625,19 @@ impl RelayActor {
         // -- runs unchanged for it; only the answer's delivery differs,
         // because a terminal stream has no relay stream state left to change
         // (`refuse_stream_challenge`, and the confirmation further down).
-        let Some((grant, consumer_expires_at, challenge_id, cleanly_closed)) = self
+        let Some((consumer_expires_at, challenge_matches, cleanly_closed)) = self
             .session_for(&key)
             .and_then(|session| session.streams.get(&challenge.stream_id))
             .filter(|stream| {
                 stream.authorization_in_flight
                     && (!stream.terminal || stream.clean_close.offered())
-                    && stream.grant.revision == challenge.grant_revision
-                    && stream.service_id.to_string() == challenge.service_id
+                    && stream.grant.revision() == challenge.grant_revision
+                    && grant_digests::service_matches(stream.service_id, &challenge.service_id)
             })
             .map(|stream| {
                 (
-                    stream.grant.clone(),
                     stream.consumer_expires_at,
-                    stream.challenge_id.clone(),
+                    stream.challenge_id.as_deref() == Some(challenge.challenge_id.as_str()),
                     stream.terminal,
                 )
             })
@@ -1443,7 +1663,7 @@ impl RelayActor {
             }
             return;
         };
-        if challenge_id.as_deref() != Some(challenge.challenge_id.as_str()) {
+        if !challenge_matches {
             return;
         }
         // A reserved read can finish after the caller has gone away, even
@@ -1527,10 +1747,10 @@ impl RelayActor {
                 && current.revision == challenge.grant_revision
                 && digest_matches
                 && current.valid_until > now_wall
-                && grant.tenant_id == current.tenant_id
-                && grant.principal_id == current.principal_id
-                && grant.constraints == current.constraints
-                && grant.service_id == current.service_id
+                && session
+                    .streams
+                    .get(&challenge.stream_id)
+                    .is_some_and(|stream| stream.grant.same_scope(&current))
         });
         if !valid {
             self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "authorization changed");
@@ -1577,17 +1797,7 @@ impl RelayActor {
             self.refuse_stream_challenge(&key, &challenge, cleanly_closed, reason);
             return;
         }
-        let confirmation = wire::authorization_confirmed(wire::AuthorizationConfirmation {
-            reply_to: &challenge.message_id,
-            session_id: &key.session_id,
-            epoch: key.epoch,
-            stream_id: challenge.stream_id,
-            challenge_id: &challenge.challenge_id,
-            nonce: &challenge.nonce,
-            permission_digest: &challenge.permission_digest,
-            grant_revision: challenge.grant_revision,
-            remaining_ms: budget.exit_ms,
-        });
+        let confirmation = challenge.take_confirmation(&key, budget.exit_ms);
         if self.send_control(&key, confirmation).is_err() {
             self.refuse_stream_challenge(&key, &challenge, cleanly_closed, "control unavailable");
             return;
@@ -1622,29 +1832,23 @@ impl RelayActor {
                 Some(runtime::monotonic_millis_at(confirmed_at).saturating_add(budget.relay_ms));
             stream.authorized_until = Some(authorized_until);
             stream.challenge_id = Some(challenge.challenge_id);
-            stream.grant = current;
+            // Revision, digest, scope and constraints matched the fresh read.
+            // Only its expiry can change on this stream.
+            stream.grant.valid_until = current.valid_until;
             let pending_bytes = stream.pending_record_bytes;
             stream.pending_record_bytes = 0;
             session.queue_budget.release(pending_bytes);
             stream.budget_bytes = stream.budget_bytes.saturating_sub(pending_bytes);
-            std::mem::take(&mut stream.pending_records)
+            // Reclaim an idle pipeline's ring on renewal, keeping its
+            // reusable slots on the normal per-record path.
+            if stream.response_records.is_empty() {
+                stream.response_records.clear();
+            }
+            stream.pending_records.drain()
         } else {
-            VecDeque::new()
+            return;
         };
-        let operation_id = self
-            .session_for(&key)
-            .and_then(|session| session.streams.get(&challenge.stream_id))
-            .map(|stream| stream.operation_id.clone())
-            .unwrap_or_default();
-        for (body, waiter) in pending {
-            self.write_echo_stream(
-                key.clone(),
-                challenge.stream_id,
-                operation_id.clone(),
-                body,
-                waiter,
-            );
-        }
+        self.write_confirmed_records(&key, challenge.stream_id, pending);
     }
 
     /// Refuse one stream challenge after its catalog read.
@@ -1885,7 +2089,9 @@ impl RelayActor {
                 wire::principal_sessions_end(
                     &key.session_id,
                     key.epoch,
-                    &service_id.to_string(),
+                    service_id
+                        .hyphenated()
+                        .encode_lower(&mut Uuid::encode_buffer()),
                     &binding,
                     PRINCIPAL_SESSIONS_END_REASON,
                 ),
@@ -1944,7 +2150,7 @@ impl RelayActor {
             session.queue_budget.release(pending_bytes);
             stream.budget_bytes = stream.budget_bytes.saturating_sub(pending_bytes);
             let execution = stream.parked_execution();
-            for (_, waiter) in std::mem::take(&mut stream.pending_records) {
+            for (_, waiter) in stream.pending_records.drain() {
                 let _ = waiter.send(Err(EchoOutcome::Failure {
                     code: outcome_code,
                     execution,
@@ -1953,12 +2159,15 @@ impl RelayActor {
             stream.orphaned_response_records = stream
                 .orphaned_response_records
                 .saturating_add(stream.response_records.len());
-            for waiter in std::mem::take(&mut stream.response_records) {
+            for waiter in stream.response_records.drain() {
                 let _ = waiter.send(Err(EchoOutcome::Failure {
                     code: outcome_code,
                     execution: "unknown",
                 }));
             }
+            // Keep the partial bytes for late-record framing, but release any
+            // unused capacity that is not covered by their existing charge.
+            trim_response_reassembly(&mut stream.response_bytes);
             // Publish before cancelling `closed`: ingress can select that
             // token before an ordered connector RESET is delivered. Actual
             // authority loss keeps 4001 / terminal 1008; only the newly
@@ -1986,14 +2195,13 @@ impl RelayActor {
             stream.closed.cancel();
         }
         if transitioned
-            && let Some(operation_id) = self
+            && let Some(stream) = self
                 .session_for(key)
                 .and_then(|session| session.streams.get(&challenge.stream_id))
-                .map(|stream| stream.operation_id.clone())
             && let Some(event) = self.stream_terminal_event(
                 key,
                 challenge.stream_id,
-                &operation_id,
+                &stream.operation_id,
                 outcome_code,
                 None,
             )
@@ -2110,6 +2318,12 @@ impl RelayActor {
             return;
         }
         let key = carrier.session.clone();
+        // Unary exchanges check sequence and credit here. A frame whose
+        // payload was omitted for a recovery fence cannot serve as a reply.
+        let Some(frame) = held.into_complete_frame() else {
+            self.protocol_failure(&key, "INVALID_FRAME").await;
+            return;
+        };
         let stream_id = frame.stream_id;
         let max_response_bytes = self
             .options
@@ -2127,14 +2341,14 @@ impl RelayActor {
                 // A completed exchange on an M2 session leaves a tombstone
                 // for its owner STREAM_FORGET; it is retained only once the
                 // connector's FIN has been acknowledged below (M7-C92).
-                let mut completed_tombstone = None;
+                let mut completed_forget = None;
                 // An abandoned exchange's consumer already has its outcome
                 // (M7-C94): its response bytes are acknowledged, not kept.
                 let discard_response;
                 // The response DATA was valid and inside its bounds, but the
                 // session's data lane had no room to hold it (task row M4-47).
                 let response_overloaded;
-                let (update, data_tx, queue_budget, tenant_id, operation_id) = {
+                let (update, data_tx, queue_budget, tenant_id) = {
                     let Some(session) = self.session_mut(&key) else {
                         return;
                     };
@@ -2158,7 +2372,6 @@ impl RelayActor {
                     };
                     let queue_budget = session.queue_budget.clone();
                     let tenant_id = session.identity.tenant_id;
-                    let operation_id = pending.operation_id.clone();
                     discard_response = pending.exchange.abandoned();
                     let invalid_frame = !pending.exchange.dispatched()
                         || pending.connector.terminal()
@@ -2188,69 +2401,48 @@ impl RelayActor {
                         && !queue_budget.reserve_data(frame.payload.len());
                     response_overloaded = refused_charge && forgets_unary;
                     let invalid_frame = invalid_frame || (refused_charge && !forgets_unary);
-                    if invalid_frame {
-                        (
-                            ResponseFrameUpdate::Invalid,
-                            data_tx,
-                            queue_budget,
-                            tenant_id,
-                            operation_id,
-                        )
+                    let update = if invalid_frame {
+                        ResponseFrameUpdate::Invalid
                     } else {
                         pending.response_sequence = frame.sequence;
                         // Validated above as at most the relay's FIN.
                         pending.forget.peer_acked = pending.forget.peer_acked.max(frame.ack);
                         if frame.kind == FrameKind::Data {
                             if !discard_response && !response_overloaded {
-                                pending.response_body.extend_from_slice(&frame.payload);
+                                session.queued_bytes =
+                                    session.queued_bytes.saturating_add(frame.payload.len());
+                                pending.append_response(frame.payload, max_response_bytes);
                             }
-                            (
-                                ResponseFrameUpdate::Accepted,
-                                data_tx,
-                                queue_budget,
-                                tenant_id,
-                                operation_id,
-                            )
+                            ResponseFrameUpdate::Accepted
                         } else {
-                            let body = std::mem::take(&mut pending.response_body);
                             let pending = session
                                 .pending
                                 .remove(&stream_id)
                                 .expect("pending entry exists");
+                            let body = pending.response_body;
                             let released = pending.body.len().saturating_add(body.len());
                             session.queued_bytes = session.queued_bytes.saturating_sub(released);
                             session.queue_budget.release(released);
                             if forgets_unary {
-                                let mut identity = pending.forget.clone();
+                                let mut identity = pending.forget;
                                 identity.response_sequence = pending.response_sequence;
-                                completed_tombstone = Some(UnaryTombstone {
-                                    operation_id: pending.operation_id.clone(),
-                                    evidence: UnaryTombstoneEvidence::Completed(identity),
-                                    frozen_snapshot_id: Self::frozen_snapshot_id(session),
-                                });
+                                completed_forget =
+                                    Some((identity, Self::frozen_snapshot_id(session)));
                             }
-                            (
-                                ResponseFrameUpdate::Complete(body, pending.response),
-                                data_tx,
-                                queue_budget,
-                                tenant_id,
-                                operation_id,
-                            )
+                            ResponseFrameUpdate::Complete {
+                                body,
+                                response: pending.response,
+                                operation_id: pending.operation_id,
+                            }
                         }
-                    }
+                    };
+                    (update, data_tx, queue_budget, tenant_id)
                 };
-                if matches!(&update, ResponseFrameUpdate::Accepted)
-                    && !discard_response
-                    && !response_overloaded
-                    && let Some(session) = self.session_mut(&key)
-                {
-                    session.queued_bytes = session.queued_bytes.saturating_add(frame.payload.len());
-                }
                 if response_overloaded {
                     self.abandon_pending(&key, stream_id, "RESOURCE_EXHAUSTED", "unknown");
                 }
                 let ack_sequence = match &update {
-                    ResponseFrameUpdate::Accepted | ResponseFrameUpdate::Complete(_, _) => {
+                    ResponseFrameUpdate::Accepted | ResponseFrameUpdate::Complete { .. } => {
                         frame.sequence
                     }
                     ResponseFrameUpdate::Invalid => {
@@ -2259,7 +2451,7 @@ impl RelayActor {
                     }
                 };
                 let Some(data_tx) = data_tx else {
-                    if let ResponseFrameUpdate::Complete(_, response) = update {
+                    if let ResponseFrameUpdate::Complete { response, .. } = update {
                         let _ = response.send(EchoOutcome::Failure {
                             code: "DEVICE_OFFLINE",
                             execution: "unknown",
@@ -2287,7 +2479,7 @@ impl RelayActor {
                     stream_id,
                     ack_sequence,
                 ) {
-                    if let ResponseFrameUpdate::Complete(_, response) = update {
+                    if let ResponseFrameUpdate::Complete { response, .. } = update {
                         // The consumer is told the same thing the device is:
                         // a dead carrier, or the relay's own backpressure
                         // (M4-37 review follow-up).
@@ -2299,18 +2491,13 @@ impl RelayActor {
                     self.protocol_failure(&key, refusal).await;
                     return;
                 }
-                if let ResponseFrameUpdate::Complete(body, response) = update {
-                    // The connector's FIN was received contiguously, is being
-                    // delivered and its ACK is queued: the owner holds no
-                    // receive or replay reference to this exchange, so it is
-                    // retained only until its STREAM_FORGET can be proved.
-                    if let Some(tombstone) = completed_tombstone
-                        && let Some(session) = self.session_mut(&key)
-                    {
-                        session.unary_tombstones.insert(stream_id, tombstone);
-                    }
+                if let ResponseFrameUpdate::Complete {
+                    body,
+                    response,
+                    operation_id,
+                } = update
+                {
                     let response_bytes = body.len();
-                    let _ = response.send(EchoOutcome::Success(body));
                     tracing::debug!(
                         tenant_id = %tenant_id,
                         device_id = %key.device_id,
@@ -2321,6 +2508,22 @@ impl RelayActor {
                         bytes = response_bytes,
                         phase = "stream_completed",
                     );
+                    // The connector's FIN was received contiguously, is being
+                    // delivered and its ACK is queued: the owner holds no
+                    // receive or replay reference to this exchange, so it is
+                    // retained only until its STREAM_FORGET can be proved.
+                    let completed_tombstone =
+                        completed_forget.map(|(identity, frozen_snapshot_id)| UnaryTombstone {
+                            operation_id,
+                            evidence: UnaryTombstoneEvidence::Completed(identity),
+                            frozen_snapshot_id,
+                        });
+                    if let Some(tombstone) = completed_tombstone
+                        && let Some(session) = self.session_mut(&key)
+                    {
+                        session.unary_tombstones.insert(stream_id, tombstone);
+                    }
+                    let _ = response.send(EchoOutcome::Success(body));
                     let _ = self.flush_owner_stream_forgets(&key);
                 }
             }
@@ -2472,18 +2675,18 @@ impl RelayActor {
         budget: &QueueBudget,
         discarded: usize,
     ) {
-        let partial = std::mem::take(&mut stream.response_bytes).len();
+        let partial = clear_response_reassembly(&mut stream.response_bytes);
         let parked = std::mem::take(&mut stream.pending_record_bytes);
         release_m2_bytes(budget, stream, discarded + partial + parked);
         stream.orphaned_response_records = 0;
-        for waiter in stream.response_records.drain(..) {
+        for waiter in stream.response_records.drain() {
             let _ = waiter.send(Err(EchoOutcome::Failure {
                 code: "RESOURCE_EXHAUSTED",
                 execution: "unknown",
             }));
         }
         let execution = stream.parked_execution();
-        for (_, waiter) in stream.pending_records.drain(..) {
+        for (_, waiter) in stream.pending_records.drain() {
             let _ = waiter.send(Err(EchoOutcome::Failure {
                 code: "RESOURCE_EXHAUSTED",
                 execution,
@@ -2606,8 +2809,8 @@ impl RelayActor {
                     .as_mut()
                     .and_then(|rotation| rotation.recovery.as_mut())
                 && !recovery.progress.activated()
-                && recovery.remote_snapshots[c2r]
-                    .get(&frame.stream_id)
+                && recovery
+                    .peer_input(frame.stream_id)
                     .is_none_or(|entry| frame.sequence > entry.last_emitted)
             {
                 // Replay can overtake its control-socket snapshot (M4-48).
@@ -2683,10 +2886,7 @@ impl RelayActor {
                     .rotation
                     .as_ref()
                     .and_then(|rotation| rotation.recovery.as_ref())
-                    .and_then(|recovery| {
-                        recovery.remote_snapshots[Direction::ConnectorToRelay.index()]
-                            .get(&frame.stream_id)
-                    })
+                    .and_then(|recovery| recovery.peer_input(frame.stream_id))
                     .is_some_and(|entry| frame.sequence <= entry.last_emitted);
             let Some(stream) = session.streams.get_mut(&frame.stream_id) else {
                 return;
@@ -2819,21 +3019,17 @@ impl RelayActor {
                         }
                         continue;
                     }
-                    if ready_frame.kind == FrameKind::Data {
-                        if stream
-                            .response_bytes
-                            .len()
-                            .saturating_add(ready_frame.payload.len())
-                            > wire::MAX_BODY_BYTES
-                                .saturating_add(MAX_ECHO_RESPONSE_EXTRA_BYTES)
-                                .saturating_add(4)
-                        {
-                            invalid = true;
-                            break;
-                        }
-                        stream
-                            .response_bytes
-                            .extend_from_slice(&ready_frame.payload);
+                    if ready_frame.kind == FrameKind::Data
+                        && !accept_echo_response(
+                            stream,
+                            &queue_budget,
+                            key,
+                            ready_frame.payload,
+                            &mut released_receive_bytes,
+                        )
+                    {
+                        invalid = true;
+                        break;
                     }
                     if matches!(ready_frame.kind, FrameKind::Fin | FrameKind::Reset) {
                         // The connector's terminal frame may arrive after the
@@ -2862,70 +3058,6 @@ impl RelayActor {
                 {
                     invalid = true;
                 }
-                while !invalid && stream.response_bytes.len() >= 4 {
-                    let declared = u32::from_be_bytes([
-                        stream.response_bytes[0],
-                        stream.response_bytes[1],
-                        stream.response_bytes[2],
-                        stream.response_bytes[3],
-                    ]) as usize;
-                    if declared > wire::MAX_BODY_BYTES.saturating_add(MAX_ECHO_RESPONSE_EXTRA_BYTES)
-                    {
-                        invalid = true;
-                        break;
-                    }
-                    let total = match declared.checked_add(4) {
-                        Some(total) => total,
-                        None => {
-                            invalid = true;
-                            break;
-                        }
-                    };
-                    if stream.response_bytes.len() < total {
-                        break;
-                    }
-                    let record: Vec<u8> = stream.response_bytes.drain(..total).collect();
-                    let waiter = match stream.response_records.pop_front() {
-                        Some(waiter) => Some(waiter),
-                        None if stream.orphaned_response_records > 0 => {
-                            // The owner side already failed this record's
-                            // waiter (close or revocation) after the record
-                            // had been dispatched.  The connector's answer
-                            // is late, not unsolicited: consume the allowance
-                            // and discard the record without fencing the
-                            // session.  The stream's cursors, ACK and credit
-                            // advance exactly as for a delivered record.
-                            stream.orphaned_response_records -= 1;
-                            stream.late_response_records =
-                                stream.late_response_records.saturating_add(1);
-                            tracing::debug!(
-                                device_id = %key.device_id,
-                                session_id = %key.session_id,
-                                epoch = key.epoch,
-                                stream_id = received_stream_id,
-                                record_bytes = total,
-                                stage = "m2_late_response_discarded",
-                            );
-                            None
-                        }
-                        None => {
-                            invalid = true;
-                            break;
-                        }
-                    };
-                    release_m2_bytes(&queue_budget, stream, total);
-                    stream.receive_bytes = stream.receive_bytes.saturating_add(declared);
-                    released_receive_bytes = match released_receive_bytes.checked_add(total) {
-                        Some(bytes) => bytes,
-                        None => {
-                            invalid = true;
-                            break;
-                        }
-                    };
-                    if let Some(waiter) = waiter {
-                        let _ = waiter.send(Ok(record));
-                    }
-                }
             }
             if !invalid {
                 peer_terminal = stream
@@ -2952,9 +3084,8 @@ impl RelayActor {
                     // partial bytes and their charge now so the tombstone
                     // is reclaimable by STREAM_FORGET instead of retained
                     // forever, and close the late-reply allowance.
-                    let partial = stream.response_bytes.len();
+                    let partial = clear_response_reassembly(&mut stream.response_bytes);
                     if partial > 0 {
-                        stream.response_bytes.clear();
                         release_m2_bytes(&queue_budget, stream, partial);
                     }
                     stream.orphaned_response_records = 0;
@@ -2971,7 +3102,7 @@ impl RelayActor {
                     } else {
                         "DEVICE_CLOSED"
                     };
-                    for waiter in stream.response_records.drain(..) {
+                    for waiter in stream.response_records.drain() {
                         let _ = waiter.send(Err(EchoOutcome::Failure {
                             code,
                             execution: "unknown",
@@ -2983,7 +3114,7 @@ impl RelayActor {
                     let parked = std::mem::take(&mut stream.pending_record_bytes);
                     release_m2_bytes(&queue_budget, stream, parked);
                     let execution = stream.parked_execution();
-                    for (_, waiter) in stream.pending_records.drain(..) {
+                    for (_, waiter) in stream.pending_records.drain() {
                         let _ = waiter.send(Err(EchoOutcome::Failure { code, execution }));
                     }
                 }
@@ -3007,38 +3138,20 @@ impl RelayActor {
                 }
             }
             if !invalid && released_receive_bytes > 0 {
-                let released = match u64::try_from(released_receive_bytes) {
-                    Ok(bytes) => bytes,
-                    Err(_) => {
-                        invalid = true;
-                        0
+                // A final frame can be ahead of its disconnect in the
+                // mailbox. Publish that credit for the successor's redrive.
+                match release_echo_credit(
+                    stream,
+                    carrier,
+                    received_stream_id,
+                    released_receive_bytes,
+                    !writer_frozen && !carrier_is_candidate && !data_tx.is_closed(),
+                ) {
+                    Ok(Some(bytes)) => {
+                        window_queue = Some((data_tx.clone(), queue_budget.clone(), bytes));
                     }
-                };
-                let current_credit = stream
-                    .sequence
-                    .direction(Direction::ConnectorToRelay)
-                    .receive_credit();
-                let limit = match current_credit.checked_add(released) {
-                    Some(limit) => limit,
-                    None => {
-                        invalid = true;
-                        0
-                    }
-                };
-                let update =
-                    Frame::window_update(key.epoch, carrier.generation, received_stream_id, limit);
-                if !invalid
-                    && stream
-                        .sequence
-                        .send_frame(Direction::RelayToConnector, &update)
-                        .is_ok()
-                {
-                    match update.encode() {
-                        Ok(bytes) => {
-                            window_queue = Some((data_tx.clone(), queue_budget.clone(), bytes));
-                        }
-                        Err(_) => invalid = true,
-                    }
+                    Ok(None) => {}
+                    Err(_) => invalid = true,
                 }
             }
             if !invalid
@@ -3073,21 +3186,10 @@ impl RelayActor {
                         .recv_contiguous(),
                     reason,
                 );
-                let mut candidate_sequence = stream.sequence.clone();
-                if candidate_sequence
-                    .send_frame(Direction::RelayToConnector, &reset)
-                    .is_ok()
-                    && let Ok(bytes) = reset.encode()
-                {
-                    reset_queue = Some((
-                        data_tx.clone(),
-                        bytes,
-                        candidate_sequence,
-                        reset.payload.len(),
-                    ));
-                } else {
-                    invalid = true;
-                }
+                // Preserve ACK and credit ordering. Reserve the writer and
+                // replay reason at publication, without copying the stream's
+                // unacknowledged DATA or receive history.
+                reset_queue = Some((data_tx.clone(), reset));
             }
             // A RESET behind a gap can supersede DATA or FIN in this
             // batch. Wake once the final state is known. The next read
@@ -3211,35 +3313,39 @@ impl RelayActor {
                 }
             }
         }
-        if let Some((data_tx, bytes, sequence, retained)) = reset_queue {
+        if let Some((data_tx, reset)) = reset_queue {
             let Some(session) = self.session_mut(key) else {
                 return;
             };
-            let budget = &session.queue_budget;
             let Some(stream) = session.streams.get_mut(&received_stream_id) else {
                 return;
             };
-            // This fast path answers a peer RESET without waiting for the
-            // terminal retry below. Commit the same replay charge as that
-            // path, and roll it back if the writer did not accept the frame.
-            if reserve_m2_inbound_bytes(budget, stream, FrameKind::Reset, retained) {
-                match queue_flow_control(&data_tx, budget, bytes) {
-                    Ok(()) => {
-                        stream.sequence = sequence;
-                        stream.terminal_published(carrier.generation);
-                        Self::retire_terminal_fin_failure(session, received_stream_id);
-                    }
-                    Err(refusal) => {
-                        release_m2_bytes(budget, stream, retained);
-                        if refusal == QueueRefusal::Closed
-                            && !self.disconnect_pending(key, received_stream_id, &data_tx)
-                        {
-                            self.protocol_failure(key, refusal.flow_control_close_reason())
-                                .await;
-                            return;
-                        }
-                    }
+            let retained = reset.payload.len();
+            match try_queue_sequence_update(
+                &data_tx,
+                &session.queue_budget,
+                &mut stream.sequence,
+                reset,
+                true,
+            ) {
+                Ok(()) => {
+                    stream.budget_bytes += retained;
+                    stream.terminal_published(carrier.generation);
+                    Self::retire_terminal_fin_failure(session, received_stream_id);
                 }
+                Err(SequenceUpdateError::Invalid) => {
+                    self.protocol_failure(key, "INVALID_SEQUENCE").await;
+                    return;
+                }
+                Err(SequenceUpdateError::Refused(QueueRefusal::Closed))
+                    if !self.disconnect_pending(key, received_stream_id, &data_tx) =>
+                {
+                    self.protocol_failure(key, QueueRefusal::Closed.flow_control_close_reason())
+                        .await;
+                    return;
+                }
+                // The terminal retry below keeps the RESET pending.
+                Err(SequenceUpdateError::Refused(_)) => {}
             }
         }
         if let Some(operation) = overloaded_operation {
@@ -3356,3 +3462,7 @@ impl RelayActor {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "inbound/response_reassembly_tests.rs"]
+mod response_reassembly_tests;

@@ -1186,8 +1186,10 @@ pub(super) async fn handle_peer_consumer_stream(
         registration.place.take(),
         admission_context.clone(),
     );
+    let registration = Arc::new(registration);
     let mut assembler = ConsumerRecordAssembler::new(STREAM_RECORD_LIMIT);
     let mut termination = PeerEchoTermination::Undetermined;
+    let mut write_overload = false;
     // The owner bounds this stream by the consumer's absolute authorization
     // deadline itself; the forwarding relay's own timer is not relied upon.
     let expires_in = (consumer_expires_at - Utc::now())
@@ -1275,7 +1277,7 @@ pub(super) async fn handle_peer_consumer_stream(
                     // an over-limit prefix from a peer is rejected as soon as
                     // it is complete instead of being retained as an
                     // incomplete record.
-                    if let Err(rejection) = assembler.push(record.body()) {
+                    if let Err(rejection) = assembler.push_owned(into_peer_record_body(record)) {
                         tracing::debug!(
                             rejection = ?rejection,
                             phase = rejection.phase(),
@@ -1285,7 +1287,7 @@ pub(super) async fn handle_peer_consumer_stream(
                         break;
                     }
                     loop {
-                        let body = match assembler.next_body() {
+                        let record = match assembler.next_record() {
                             Ok(Some(body)) => body,
                             Ok(None) => break,
                             Err(rejection) => {
@@ -1298,13 +1300,8 @@ pub(super) async fn handle_peer_consumer_stream(
                                 break 'peer;
                             }
                         };
-                        let body_len = body.len();
-                        let write = handle.write_echo_stream(
-                            key.clone(),
-                            stream_id,
-                            operation_id.clone(),
-                            body,
-                        );
+                        let body_len = record.body().len();
+                        let write = handle.write_echo_record(&registration, record);
                         tokio::pin!(write);
                         // Keep the receive direction serviced while this
                         // write is outstanding.  A record or request end
@@ -1374,6 +1371,12 @@ pub(super) async fn handle_peer_consumer_stream(
                         let response = match waited {
                             BoundedStreamWrite::Completed(Ok(response)) => response,
                             BoundedStreamWrite::Completed(Err(error)) => {
+                                // This refusal does not close the actor registration.
+                                // Keep membership and actor terminal evidence separate.
+                                if pre_dispatch_echo_overload(&error) {
+                                    write_overload = true;
+                                    break 'peer;
+                                }
                                 tracing::debug!(
                                     error = ?error,
                                     body_len,
@@ -1472,10 +1475,11 @@ pub(super) async fn handle_peer_consumer_stream(
         // ends.  A refused OPEN is still the pre-admission path; an admitted
         // QueueExhausted stream uses the same existing 1013 body as the local
         // adapter, so the peer record shape remains unchanged.
-        if termination.owner_closed()
+        if (termination.owner_closed() || write_overload)
             && let Some(body) = owner_consumer_close_record(
                 registration.open_refusal(),
                 registration.terminal_reason(),
+                write_overload,
             )
             && let Err(error) = send.send_message(PeerRecordKind::Close, &body).await
         {

@@ -1060,16 +1060,7 @@ async fn the_task_of_a_quiet_data_socket_stays_small() {
     server.abort();
 }
 
-/// Rows of frames that arrive together are cut by how many frames and bytes
-/// one command may hold, and by whatever else the exit says in between.
-/// Neither loses a frame, turns two around or holds up what follows them.
-#[tokio::test]
-async fn frames_that_arrive_together_keep_their_order_around_a_ping_and_a_close() {
-    use futures_util::{SinkExt as _, StreamExt as _};
-    use tokio_tungstenite::tungstenite::Message;
-    use tunnel_protocol::{Frame, FrameKind};
-
-    let mut stage = Stage::start("frames-together").await;
+async fn opened_echo(stage: &mut Stage) -> crate::actor::ConsumerStreamRegistration {
     let consumer = AuthenticatedConsumer {
         tenant_id: tenant_id(),
         principal_id: user_id(),
@@ -1099,7 +1090,7 @@ async fn frames_that_arrive_together_keep_their_order_around_a_ping_and_a_close(
         }
     };
     let opened = tunnel_protocol::Opened::new(
-        "frames-together-opened".to_owned(),
+        "echo-opened".to_owned(),
         open.message_id,
         key.session_id.clone(),
         key.epoch,
@@ -1113,6 +1104,103 @@ async fn frames_that_arrive_together_keep_their_order_around_a_ping_and_a_close(
         .await
         .expect("opened");
 
+    stream
+}
+
+async fn parked_consumer_write(expected: TaskClosureCause) {
+    use futures_util::SinkExt as _;
+    use tokio_tungstenite::tungstenite::Message;
+
+    let mut stage = Stage::start("parked-consumer").await;
+    let mut registration = opened_echo(&mut stage).await;
+    let closed = registration.closed.clone();
+    let mut cleanup = stage.handle.echo_cleanup_guard(
+        stage.key.clone(),
+        registration.stream_id,
+        registration.operation_id.clone(),
+        registration.place.take(),
+        None,
+    );
+    registration.claim_admission();
+    let (socket, mut client, server) = data_socket().await;
+    let super::masque::DeviceSocket::WebSocket(mut socket) = socket else {
+        unreachable!();
+    };
+    let handle = stage.handle.clone();
+    let task = tokio::spawn(async move {
+        super::consumer::handle_consumer_stream(
+            &mut socket,
+            &handle,
+            Arc::new(registration),
+            &mut cleanup,
+            device_id(),
+            service_id(),
+            Utc::now() + ChronoDuration::seconds(5),
+        )
+        .await;
+    });
+    client
+        .send(Message::Binary(vec![0, 0, 0, 1, 42].into()))
+        .await
+        .expect("write record");
+    // OPENED admits the stream. Without a confirmation of authority the
+    // actor parks the framed record and cannot emit it to the device.
+    timeout(BUDGET, async {
+        loop {
+            let snapshot = stage.snapshot().await;
+            let stream = &snapshot.sessions[0].streams[0];
+            assert_eq!(stream.last_emitted_relay_to_connector, 0);
+            if stream.queue_bytes == 5 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("parked record");
+    assert!(!task.is_finished());
+    if expected == TaskClosureCause::Expired {
+        tokio::time::pause();
+        tokio::time::advance(BUDGET + Duration::from_millis(1)).await;
+        tokio::time::resume();
+    } else {
+        closed.cancel();
+    }
+    timeout(BUDGET, task)
+        .await
+        .expect("consumer stopped")
+        .expect("task");
+    let snapshot = stage.snapshot().await;
+    let closure = closure_for(&snapshot, &stage.key, TaskClosureStage::ConsumerStream);
+    assert_eq!(closure.cause, expected);
+    let unregister = unregister_for(&snapshot, &stage.key, OwnerUnregisterKind::ConsumerStream);
+    assert_sequenced_before(closure, unregister, "parked consumer");
+    server.abort();
+    stage.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_local_parked_consumer_write_ends_on_authorization_expiry() {
+    parked_consumer_write(TaskClosureCause::Expired).await;
+}
+
+#[tokio::test]
+async fn a_local_parked_consumer_write_ends_on_stream_closure() {
+    parked_consumer_write(TaskClosureCause::StreamClosed).await;
+}
+
+/// Rows of frames that arrive together are cut by how many frames and bytes
+/// one command may hold, and by whatever else the exit says in between.
+/// Neither loses a frame, turns two around or holds up what follows them.
+#[tokio::test]
+async fn frames_that_arrive_together_keep_their_order_around_a_ping_and_a_close() {
+    use futures_util::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::Message;
+    use tunnel_protocol::{Frame, FrameKind};
+
+    let mut stage = Stage::start("frames-together").await;
+    let stream = opened_echo(&mut stage).await;
+    let (handle, key) = (stage.handle.clone(), stage.key.clone());
     let generation = stage.data.carrier.generation;
     let (socket, mut exit, server) = data_socket().await;
     let served = tokio::spawn(super::serve_data(

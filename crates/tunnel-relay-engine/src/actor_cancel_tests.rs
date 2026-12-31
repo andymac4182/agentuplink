@@ -18,8 +18,8 @@ use uuid::Uuid;
 
 use super::stream_identity_tests::admitted_control_actor;
 use super::{
-    CANCEL_UNDELIVERABLE, ControlOutbound, EchoOutcome, PendingEcho, RelayActor, SessionKey,
-    queue_control,
+    CANCEL_UNDELIVERABLE, ControlOutbound, EchoOutcome, PendingEcho, RelayActor, SessionIdentity,
+    SessionKey, queue_control,
 };
 
 fn cancel_fixture(
@@ -35,12 +35,12 @@ fn cancel_fixture(
     let device_id = Uuid::from_u128(2);
     let service_id = Uuid::from_u128(3);
     let principal_id = Uuid::from_u128(4);
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: session_id.to_owned(),
         epoch: 1,
-    };
+    });
     let identity = DeviceIdentity {
         tenant_id,
         device_id,
@@ -71,7 +71,7 @@ fn cancel_fixture(
             principal_id,
         },
         service_id,
-        grant: GrantSnapshot {
+        permission: actor.grant_digests.bind_unary(GrantSnapshot {
             tenant_id,
             principal_id,
             device_id,
@@ -83,7 +83,7 @@ fn cancel_fixture(
             constraints: serde_json::json!({}),
             valid_until: now + Duration::minutes(1),
             read_started_at: now,
-        },
+        }),
         consumer_expires_at: now + Duration::minutes(1),
         body: Vec::new(),
         created_at: Instant::now(),

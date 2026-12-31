@@ -64,8 +64,11 @@ pub mod rotation;
 mod rotation_attempt;
 pub mod rotation_control;
 pub mod sequence;
+mod stream_queue;
 pub mod tcp_ceiling;
 pub mod warm;
+
+pub use stream_queue::StreamQueue;
 
 pub use control::{
     AuthorizationChallenge, AuthorizationConfirmed, AuthorizationInvalidated,

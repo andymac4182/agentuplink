@@ -11,8 +11,9 @@ use super::{
     MAX_RECHECKS_IN_FLIGHT, MAX_ROTATION_TOMBSTONES, MaintenanceAuthorityCategory,
     MaintenanceAuthorityFailure, MaintenanceAuthorityOperation, MaintenanceBacklog,
     OwnerUnregisterKind, PeerFaultCause, QueueBudget, RecoveryRuntime, RelayActor, RelayError,
-    RelayHandle, RotationJournalDecision, RotationRuntime, SessionKey, TerminalCleanupDispatcher,
-    UserSessionScope, allocate_stream_id, maintenance_authority_category,
+    RelayHandle, RotationJournalDecision, RotationRuntime, SessionIdentity, SessionKey,
+    TerminalCleanupDispatcher, UserSessionScope, allocate_stream_id,
+    maintenance_authority_category,
 };
 use chrono::{Duration, Utc};
 use tokio::sync::{mpsc, oneshot};
@@ -57,12 +58,12 @@ async fn m2_ack_feedback_replies_to_data_and_duplicate_but_not_control() {
     let service_id = Uuid::from_u128(3);
     let principal_id = Uuid::from_u128(4);
     let stream_id = 7;
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "ack-feedback".to_owned(),
         epoch: 1,
-    };
+    });
     let identity = DeviceIdentity {
         tenant_id,
         device_id,
@@ -120,11 +121,14 @@ async fn m2_ack_feedback_replies_to_data_and_duplicate_but_not_control() {
                 request_id: None,
                 service_id,
                 consumer,
-                grant,
+                grant: crate::actor::grant_digests::GrantDigests::default()
+                    .bind_stream(grant, None)
+                    .0,
                 sequence,
                 response_bytes: Vec::new(),
-                response_records: VecDeque::new(),
+                response_records: Default::default(),
                 orphaned_response_records: 0,
+                echo_credit_owed: 0,
                 credit_reissue_pending: false,
                 late_response_records: 0,
                 send_bytes: 0,
@@ -137,7 +141,7 @@ async fn m2_ack_feedback_replies_to_data_and_duplicate_but_not_control() {
                 authorization_started_at_ms: None,
                 authorization_deadline_ms: None,
                 authorization_admission_deadline_ms: None,
-                pending_records: VecDeque::new(),
+                pending_records: Default::default(),
                 pending_record_bytes: 0,
                 budget_bytes: 0,
                 terminal: false,
@@ -147,7 +151,6 @@ async fn m2_ack_feedback_replies_to_data_and_duplicate_but_not_control() {
                 admission: crate::actor::StreamAdmission::Admitted,
                 credit_held: false,
                 closed: tokio_util::sync::CancellationToken::new(),
-                admission_lease: tokio_util::sync::CancellationToken::new(),
                 admission_deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
                 authorization_failure_code: None,
                 http: None,
@@ -215,12 +218,12 @@ async fn m2_maximum_records_wait_for_absolute_credit_without_partial_terminal() 
     let service_id = Uuid::from_u128(13);
     let principal_id = Uuid::from_u128(14);
     let stream_id = 9;
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "credit-retry".to_owned(),
         epoch: 1,
-    };
+    });
     let identity = DeviceIdentity {
         tenant_id,
         device_id,
@@ -278,11 +281,14 @@ async fn m2_maximum_records_wait_for_absolute_credit_without_partial_terminal() 
                 request_id: None,
                 service_id,
                 consumer,
-                grant,
+                grant: crate::actor::grant_digests::GrantDigests::default()
+                    .bind_stream(grant, None)
+                    .0,
                 sequence,
                 response_bytes: Vec::new(),
-                response_records: VecDeque::new(),
+                response_records: Default::default(),
                 orphaned_response_records: 0,
+                echo_credit_owed: 0,
                 credit_reissue_pending: false,
                 late_response_records: 0,
                 send_bytes: 0,
@@ -297,7 +303,7 @@ async fn m2_maximum_records_wait_for_absolute_credit_without_partial_terminal() 
                 authorization_started_at_ms: None,
                 authorization_deadline_ms: None,
                 authorization_admission_deadline_ms: None,
-                pending_records: VecDeque::new(),
+                pending_records: Default::default(),
                 pending_record_bytes: 0,
                 budget_bytes: 0,
                 terminal: false,
@@ -307,7 +313,6 @@ async fn m2_maximum_records_wait_for_absolute_credit_without_partial_terminal() 
                 admission: crate::actor::StreamAdmission::Admitted,
                 credit_held: false,
                 closed: tokio_util::sync::CancellationToken::new(),
-                admission_lease: tokio_util::sync::CancellationToken::new(),
                 admission_deadline: std::time::Instant::now() + std::time::Duration::from_secs(60),
                 authorization_failure_code: None,
                 http: None,
@@ -604,12 +609,12 @@ pub(super) fn ec061_identity(key: &SessionKey, now: chrono::DateTime<Utc>) -> De
 #[tokio::test]
 async fn peer_fault_tuple_is_sequenced_before_the_data_carrier_it_refers_to_is_unregistered() {
     let now = Utc::now();
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(1),
         device_id: Uuid::from_u128(2),
         session_id: "ec061-carrier".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(ec061_identity(&key, now), key.clone());
     let (data_tx, _data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     let carrier = CarrierKey {
@@ -679,12 +684,12 @@ async fn peer_fault_tuple_is_sequenced_before_the_data_carrier_it_refers_to_is_u
 #[tokio::test]
 async fn session_unregister_separates_fault_tuples_recorded_before_and_after_it() {
     let now = Utc::now();
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(1),
         device_id: Uuid::from_u128(2),
         session_id: "ec061-session".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(ec061_identity(&key, now), key.clone());
     let context = ec061_fault_context(&key);
 
@@ -744,12 +749,12 @@ async fn session_unregister_separates_fault_tuples_recorded_before_and_after_it(
 #[test]
 fn owner_unregister_tombstones_stay_bounded_under_churn() {
     let now = Utc::now();
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(1),
         device_id: Uuid::from_u128(2),
         session_id: "ec061-churn".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(ec061_identity(&key, now), key.clone());
     let overflow = MAX_OWNER_UNREGISTER_EVENTS + 7;
     for _ in 0..overflow {
@@ -784,12 +789,12 @@ fn owner_unregister_tombstones_stay_bounded_under_churn() {
 #[tokio::test]
 async fn close_all_leaves_the_owner_backlog_open_for_the_supervisor() {
     let now = Utc::now();
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(1),
         device_id: Uuid::from_u128(2),
         session_id: "c189-close-all".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(ec061_identity(&key, now), key.clone());
     let backlog = actor.owner_backlog.clone();
     actor.close_all().await;
@@ -818,12 +823,12 @@ async fn close_all_leaves_the_owner_backlog_open_for_the_supervisor() {
 #[tokio::test]
 async fn the_data_writer_exists_exactly_while_a_carrier_is_active() {
     let now = Utc::now();
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(1),
         device_id: Uuid::from_u128(2),
         session_id: "carrier-writer".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(ec061_identity(&key, now), key.clone());
     let session = actor.sessions.get_mut(&key.scope()).expect("session");
     assert!(session.active_carrier.is_none() && session.data_tx().is_none());
@@ -1040,12 +1045,12 @@ pub(super) fn admitted_control_actor(
 #[test]
 fn a_revoked_watch_sends_principal_sessions_end_once_and_only_when_supported() {
     let now = Utc::now();
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(11),
         device_id: Uuid::from_u128(12),
         session_id: "m3-16-watch".to_owned(),
         epoch: 3,
-    };
+    });
     let service_id = Uuid::from_u128(13);
     let consumer = AuthenticatedConsumer {
         tenant_id: key.tenant_id,
@@ -1158,12 +1163,12 @@ async fn open_terminal_latch_stream(label: &str, request_id: &str) -> TerminalLa
         owner_epoch: 1,
         last_seen_at: Some(now),
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: label.to_owned(),
         epoch: 7,
-    };
+    });
     let (mut actor, mut control) = admitted_control_actor(identity, key.clone());
     let (data_tx, data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     let carrier = CarrierKey {
@@ -1346,8 +1351,8 @@ async fn e1_31_the_owner_forgets_a_closed_stream_without_answering_its_challenge
             let service_id = stream.service_id.to_string();
             (
                 service_id.clone(),
-                super::wire::permission_digest(&stream.grant, &service_id),
-                stream.grant.revision,
+                stream.grant.digest().to_owned(),
+                stream.grant.revision(),
             )
         })
         .expect("the admitted stream");
@@ -1530,12 +1535,12 @@ async fn dropped_forwarded_stream_guard_latches_membership_expiry_cause_before_f
 fn dropped_guard_without_trust_expiry_evidence_keeps_unclassified_close() {
     let (cleanup_tx, mut cleanup_rx) = mpsc::channel(super::TERMINAL_CLEANUP_BATCH);
     let dispatcher = TerminalCleanupDispatcher::new(cleanup_tx);
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(1),
         device_id: Uuid::from_u128(2),
         session_id: "guard-unclassified".to_owned(),
         epoch: 3,
-    };
+    });
     let cleanup = super::TerminalCleanup::EchoStream {
         key,
         stream_id: 11,
@@ -1558,12 +1563,12 @@ fn dropped_guard_without_trust_expiry_evidence_keeps_unclassified_close() {
     // E1-27: the cause stays unclassified in both, and the second also
     // reports that its admission edge was cancelled.
     let cancelled_edge = super::TerminalCleanup::EchoStream {
-        key: SessionKey {
+        key: SessionKey::new(SessionIdentity {
             tenant_id: Uuid::from_u128(1),
             device_id: Uuid::from_u128(2),
             session_id: "guard-unclassified".to_owned(),
             epoch: 3,
-        },
+        }),
         stream_id: 11,
         operation_id: "operation-11".to_owned(),
         cause: None,
@@ -1690,12 +1695,12 @@ async fn stream_terminal_latch_survives_forget_with_exact_owner_and_request() {
         owner_epoch: 1,
         last_seen_at: Some(now),
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "terminal-latch".to_owned(),
         epoch: 7,
-    };
+    });
     let (mut actor, mut control) = admitted_control_actor(identity, key.clone());
     let (data_tx, mut data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     let carrier = CarrierKey {
@@ -1942,12 +1947,12 @@ async fn stream_terminal_receipt_observable_before_reclamation() {
         owner_epoch: 1,
         last_seen_at: Some(now),
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "receipt-order".to_owned(),
         epoch: 9,
-    };
+    });
     let (mut actor, mut control) = admitted_control_actor(identity, key.clone());
     let (data_tx, mut data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     let carrier = CarrierKey {
@@ -2171,12 +2176,12 @@ async fn lifetime_application_dispatch_counter_survives_session_cleanup() {
     let now = Utc::now();
     let tenant_id = Uuid::from_u128(1);
     let device_id = Uuid::from_u128(2);
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "lifetime-dispatch".to_owned(),
         epoch: 1,
-    };
+    });
     let identity = DeviceIdentity {
         tenant_id,
         device_id,
@@ -2283,12 +2288,12 @@ async fn owner_local_non_stream_dispatch_counts_authorized_empty_body_once() {
     let device_id = Uuid::from_u128(102);
     let principal_id = Uuid::from_u128(103);
     let service_id = Uuid::from_u128(104);
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "owner-local-empty-dispatch".to_owned(),
         epoch: 1,
-    };
+    });
     let identity = DeviceIdentity {
         tenant_id,
         device_id,
@@ -2431,12 +2436,12 @@ async fn echo_admission_marks_only_carrier_or_fence_loss_as_retryable() {
     let device_id = Uuid::from_u128(2);
     let principal_id = Uuid::from_u128(3);
     let service_id = Uuid::from_u128(4);
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "owner-not-ready".to_owned(),
         epoch: 1,
-    };
+    });
     let identity = DeviceIdentity {
         tenant_id,
         device_id,
@@ -2558,12 +2563,12 @@ async fn rejected_m2_open_reclaims_exact_stream_without_touching_sibling() {
         owner_epoch: 1,
         last_seen_at: Some(now),
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "rejected-m2".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, mut control) = admitted_control_actor(identity, key.clone());
     let (data_tx, _data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     if let Some(session) = actor.sessions.get_mut(&key.scope()) {
@@ -3063,12 +3068,12 @@ async fn dropped_control_reply_preserves_open_correlation_and_bounded_reclamatio
         .await
         .expect("resolve device")
         .expect("device identity");
-    let stale_key = SessionKey {
+    let stale_key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "dropped-reply".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, registration) = admitted_control_actor(identity.clone(), stale_key.clone());
     let (response, receiver) = oneshot::channel();
     drop(receiver);
@@ -3077,11 +3082,11 @@ async fn dropped_control_reply_preserves_open_correlation_and_bounded_reclamatio
         .await;
     assert!(actor.sessions.is_empty());
 
-    let successor_key = SessionKey {
+    let successor_key = SessionKey::new(SessionIdentity {
         session_id: "successor".to_owned(),
         epoch: 2,
-        ..stale_key.clone()
-    };
+        ..(*stale_key).clone()
+    });
     let (successor, successor_rx) = {
         let (control_tx, control_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         let queue_budget = QueueBudget::new(actor.options.limits.max_queue_bytes);
@@ -3484,12 +3489,12 @@ async fn close_echo_stream_records_expired_credential_at_first_terminal_transiti
             Some("AUTHORIZATION_REVOKED"),
         ),
     ] {
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id,
             device_id,
             session_id: "expiry-close".to_owned(),
             epoch: 1,
-        };
+        });
         let (mut actor, mut control) = admitted_control_actor(identity.clone(), key.clone());
         let (data_tx, mut data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         let session = actor.sessions.get_mut(&key.scope()).expect("test session");
@@ -3607,12 +3612,12 @@ async fn stream_challenge_confirmation_never_postdates_the_earliest_grant_deadli
         valid_until: now + Duration::minutes(1),
         read_started_at: now,
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "admission-anchor".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, mut control) = admitted_control_actor(identity.clone(), key.clone());
     let (data_tx, _data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     let session = actor.sessions.get_mut(&key.scope()).expect("test session");
@@ -3770,12 +3775,12 @@ async fn terminal_stream_challenge_resolution_is_answered_to_the_connector() {
         valid_until: now + Duration::minutes(1),
         read_started_at: now,
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "terminal-challenge".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, mut control) = admitted_control_actor(identity.clone(), key.clone());
     let (data_tx, mut data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     let session = actor.sessions.get_mut(&key.scope()).expect("test session");
@@ -3942,12 +3947,12 @@ async fn an_invalidated_fs_stream_challenge_publishes_the_authorization_reset() 
         valid_until: now + Duration::minutes(1),
         read_started_at: now,
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "fs-invalidation".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, mut control) = admitted_control_actor(identity, key.clone());
     let (data_tx, _data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     let session = actor.sessions.get_mut(&key.scope()).expect("test session");
@@ -4108,12 +4113,12 @@ async fn an_unavailable_authority_does_not_close_the_consumer_as_a_revocation() 
             valid_until: now + Duration::minutes(1),
             read_started_at: now,
         };
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id,
             device_id,
             session_id: format!("fs-unavailable-{}", reason.replace(' ', "-")),
             epoch: 1,
-        };
+        });
         let (mut actor, mut control) = admitted_control_actor(identity, key.clone());
         let (data_tx, _data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         let session = actor.sessions.get_mut(&key.scope()).expect("test session");
@@ -4250,12 +4255,12 @@ async fn an_invalidated_fs_stream_challenge_returns_its_discarded_bytes() {
         valid_until: now + Duration::minutes(1),
         read_started_at: now,
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "fs-invalidation-bytes".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, mut control) = admitted_control_actor(identity, key.clone());
     let (data_tx, _data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     let session = actor.sessions.get_mut(&key.scope()).expect("test session");
@@ -4401,12 +4406,12 @@ async fn fs_credit_released_without_a_carrier_is_advertised_once_one_returns() {
         valid_until: now + Duration::minutes(1),
         read_started_at: now,
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "fs-owed-credit".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, mut control) = admitted_control_actor(identity, key.clone());
     let (data_tx, mut data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     let session = actor.sessions.get_mut(&key.scope()).expect("test session");
@@ -4673,12 +4678,12 @@ async fn close_echo_stream_reclaims_when_writer_is_missing_or_closed() {
         owner_epoch: 1,
         last_seen_at: Some(now),
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "close-echo-failures".to_owned(),
         epoch: 1,
-    };
+    });
     let consumer = AuthenticatedConsumer {
         tenant_id,
         principal_id,
@@ -5067,12 +5072,12 @@ async fn closed_echo_stream_keeps_late_fin_and_credit_fenced() {
         owner_epoch: 1,
         last_seen_at: Some(now),
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "late-fin-credit".to_owned(),
         epoch: 1,
-    };
+    });
     let consumer = AuthenticatedConsumer {
         tenant_id,
         principal_id,
@@ -5401,12 +5406,12 @@ async fn duplicate_peer_reset_does_not_emit_second_reset_or_close_session() {
         owner_epoch: 1,
         last_seen_at: Some(now),
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "duplicate-reset".to_owned(),
         epoch: 1,
-    };
+    });
     let consumer = AuthenticatedConsumer {
         tenant_id,
         principal_id,
@@ -5525,6 +5530,29 @@ async fn duplicate_peer_reset_does_not_emit_second_reset_or_close_session() {
     drop(registration);
 }
 
+/// The catalog read for each stream in the M4-37 fixture. A live stream
+/// only retains the fields it needs to verify a fresh read.
+pub(super) fn m4_37_echo_grant(
+    consumer: &AuthenticatedConsumer,
+    device_id: Uuid,
+    service_id: Uuid,
+    now: chrono::DateTime<Utc>,
+) -> GrantSnapshot {
+    GrantSnapshot {
+        tenant_id: consumer.tenant_id,
+        principal_id: consumer.principal_id,
+        device_id,
+        service_id,
+        revision: 1,
+        permissions: PermissionSet {
+            operations: BTreeSet::from(["echo:invoke".to_owned()]),
+        },
+        constraints: serde_json::json!({}),
+        valid_until: now + Duration::minutes(1),
+        read_started_at: now,
+    }
+}
+
 /// An M2 echo stream opened on a live data carrier, for the M4-37 cases.
 /// Returns the actor, its control registration, the carrier's receiver,
 /// the carrier, the session key and the registration.
@@ -5559,29 +5587,17 @@ pub(super) async fn m4_37_opened_echo_stream(
         owner_epoch: 1,
         last_seen_at: Some(now),
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: label.to_owned(),
         epoch: 1,
-    };
+    });
     let consumer = AuthenticatedConsumer {
         tenant_id,
         principal_id,
     };
-    let grant = GrantSnapshot {
-        tenant_id,
-        principal_id,
-        device_id,
-        service_id,
-        revision: 1,
-        permissions: PermissionSet {
-            operations: BTreeSet::from(["echo:invoke".to_owned()]),
-        },
-        constraints: serde_json::json!({}),
-        valid_until: now + Duration::minutes(1),
-        read_started_at: now,
-    };
+    let grant = m4_37_echo_grant(&consumer, device_id, service_id, now);
     let (mut actor, mut control) = admitted_control_actor(identity, key.clone());
     let (data_tx, data_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
     let carrier = CarrierKey {
@@ -6230,6 +6246,97 @@ async fn m6c160_a_full_carrier_does_not_block_owed_acks_on_another() {
     drop(registration);
 }
 
+#[tokio::test]
+async fn echo_credit_covers_a_maximum_response_before_coalescing() {
+    let (mut actor, _control, mut data_rx, carrier, key, registration) =
+        m4_37_opened_echo_stream(4_398, "echo-credit-boundary").await;
+    let id = registration.stream_id;
+    let stream = actor
+        .sessions
+        .get_mut(&key.scope())
+        .expect("live echo session")
+        .streams
+        .get_mut(&id)
+        .expect("opened echo stream");
+    stream.authorized_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
+    let initial = crate::wire::M2_INITIAL_WINDOW_BYTES;
+    let maximum = crate::wire::MAX_BODY_BYTES + super::MAX_ECHO_RESPONSE_EXTRA_BYTES + 4;
+    let mut sequence = 0;
+    for (ack, total) in [(1, initial - maximum), (2, maximum)] {
+        let (response, reply) = oneshot::channel();
+        actor.write_echo_stream(
+            key.clone(),
+            id,
+            registration.operation_id.clone(),
+            vec![1],
+            response,
+        );
+        assert_eq!(m6c160_drain_kinds(&mut data_rx), [FrameKind::Data]);
+        let mut bytes = vec![42; total];
+        bytes[..4].copy_from_slice(&((total - 4) as u32).to_be_bytes());
+        for chunk in bytes.chunks(tunnel_protocol::MAX_PAYLOAD_LEN) {
+            sequence += 1;
+            let data = Frame::data(
+                key.epoch,
+                carrier.generation,
+                id,
+                sequence,
+                ack,
+                chunk.to_vec(),
+            );
+            actor
+                .inbound_m2_stream_data(carrier.clone(), data.clone(), false)
+                .await;
+            let stream = &actor.sessions[&key.scope()].streams[&id];
+            let receive = stream.sequence.direction(Direction::ConnectorToRelay);
+            let credit = receive.receive_credit();
+            if sequence < 3 {
+                assert_eq!(credit, initial as u64);
+                assert_eq!(stream.echo_credit_owed, (initial - maximum) as u64);
+                assert_eq!(m6c160_drain_kinds(&mut data_rx), [FrameKind::Ack]);
+            } else {
+                assert_eq!(receive.received_bytes(), initial as u64);
+                assert_eq!(credit, (2 * initial) as u64);
+                assert_eq!(stream.echo_credit_owed, 0);
+                assert_eq!(
+                    m6c160_drain_kinds(&mut data_rx),
+                    [FrameKind::Ack, FrameKind::WindowUpdate]
+                );
+            }
+            actor
+                .inbound_m2_stream_data(carrier.clone(), data, false)
+                .await;
+            assert_eq!(m6c160_drain_kinds(&mut data_rx), [FrameKind::Ack]);
+            let stream = &actor.sessions[&key.scope()].streams[&id];
+            assert_eq!(
+                stream
+                    .sequence
+                    .direction(Direction::ConnectorToRelay)
+                    .receive_credit(),
+                credit
+            );
+        }
+        let received = reply.await.expect("response").expect("complete");
+        assert_eq!(received.len(), total);
+        assert!(received == bytes);
+        if ack == 1 {
+            // Reissuing the grant on a replacement must neither lose
+            // withheld bytes nor charge them twice on the next update.
+            actor.reissue_receive_credit_after_recovery(&key);
+            let DataOutbound::Binary(bytes) = data_rx.try_recv().expect("credit reissue") else {
+                panic!("expected a binary credit update");
+            };
+            let update = Frame::decode(bytes.as_slice()).expect("reissued credit");
+            assert_eq!(update.kind, FrameKind::WindowUpdate);
+            assert_eq!(update.window, initial as u64);
+            assert_eq!(
+                actor.sessions[&key.scope()].streams[&id].echo_credit_owed,
+                total as u64
+            );
+        }
+    }
+}
+
 /// Review of #199, item 4: an echo `WINDOW_UPDATE` a full live carrier
 /// refuses is re-sent by the tick's credit redrive, not lost and not
 /// fenced.
@@ -6247,12 +6354,14 @@ async fn m6c160_a_refused_window_update_is_resent_by_the_tick() {
         stream.authorized_until =
             Some(std::time::Instant::now() + std::time::Duration::from_secs(60));
     }
+    // Leave less than one full response of headroom to force an update.
+    let body = vec![b'w'; tunnel_protocol::MAX_PAYLOAD_LEN - 4];
     let (response, _reply) = oneshot::channel();
     actor.write_echo_stream(
         key.clone(),
         stream_id,
         registration.operation_id.clone(),
-        b"window".to_vec(),
+        body.clone(),
         response,
     );
     assert_eq!(m6c160_drain_kinds(&mut data_rx), vec![FrameKind::Data]);
@@ -6263,8 +6372,8 @@ async fn m6c160_a_refused_window_update_is_resent_by_the_tick() {
     let budget = actor.sessions[&key.scope()].queue_budget.clone();
     assert!(m6c160_fill_live_carrier(&data_tx, &budget) > 0);
 
-    let mut payload = (b"window".len() as u32).to_be_bytes().to_vec();
-    payload.extend_from_slice(b"window");
+    let mut payload = (body.len() as u32).to_be_bytes().to_vec();
+    payload.extend_from_slice(&body);
     let data = Frame::data(key.epoch, carrier.generation, stream_id, 1, 1, payload);
     actor.inbound_m2_stream_data(carrier, data, false).await;
     let close = m4_37_session_close_code(&mut control);
@@ -6596,7 +6705,7 @@ async fn m4_47_post_ready_overload_applies_only_on_recovery_activation() {
                     snapshot_id: recovery.roster.snapshot_id.clone(),
                     stage: tunnel_protocol::rotation_control::ResumeStage::Ready,
                     direction,
-                    entries: vec![recovery.remote_snapshots[index][&stream_id].clone()],
+                    entries: recovery.remote_snapshots[index].clone(),
                     replay: Vec::new(),
                 },
             )
@@ -6728,8 +6837,7 @@ async fn m4_47_snapshot_pending_holds_are_bounded_even_without_payload() {
         if premature {
             let c2r = Direction::ConnectorToRelay.index();
             recovery.snapshot_reply_ids[c2r] = Some("before-ready".to_owned());
-            recovery.remote_snapshots[c2r].insert(
-                stream_id,
+            recovery.remote_snapshots[c2r].push(
                 tunnel_protocol::rotation_control::ResumeDirectionState {
                     stream_id,
                     last_emitted: 0,
@@ -6902,8 +7010,7 @@ async fn replay_that_overtakes_the_connector_snapshot_is_held_then_classified() 
             .and_then(|rotation| rotation.recovery.as_mut())
             .expect("recovery");
         recovery.snapshot_reply_ids[c2r] = Some("m4-48-resumed".to_owned());
-        recovery.remote_snapshots[c2r].insert(
-            stream_id,
+        recovery.remote_snapshots[c2r].push(
             tunnel_protocol::rotation_control::ResumeDirectionState {
                 stream_id,
                 last_emitted: 1,
@@ -7035,12 +7142,12 @@ async fn connector_stream_forget_cannot_reclaim_failed_relay_fin() {
         owner_epoch: 1,
         last_seen_at: Some(now),
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "failed-relay-fin".to_owned(),
         epoch: 1,
-    };
+    });
     let grant = GrantSnapshot {
         tenant_id,
         principal_id,
@@ -7232,12 +7339,12 @@ async fn connector_stream_forget_cannot_reclaim_failed_relay_fin() {
 #[tokio::test]
 async fn connector_http_stream_forget_is_rejected_as_owner_only_control() {
     let now = Utc::now();
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(431),
         device_id: Uuid::from_u128(432),
         session_id: "http-forget-direction".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, mut control) = admitted_control_actor(ec061_identity(&key, now), key.clone());
     let message = ControlMessage::HttpStreamForget(tunnel_protocol::HttpStreamForget {
         forget: tunnel_protocol::rotation_control::StreamForget {
@@ -7330,12 +7437,12 @@ async fn maintenance_diagnostics_distinguish_authority_and_terminal_denials() {
         .await
         .expect("resolve maintenance identity")
         .expect("maintenance identity");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "maintenance-diagnostics".to_owned(),
         epoch: 1,
-    };
+    });
 
     let cases = [
         (
@@ -7524,21 +7631,21 @@ async fn tick_bounds_maintenance_fan_out_and_rotates_identity_rechecks() {
         .await
         .expect("resolve identity")
         .expect("identity");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "maintenance-budget".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity.clone(), key);
     let mut control_receivers = Vec::with_capacity(SESSIONS);
     for index in 1..SESSIONS {
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id,
             device_id: Uuid::from_u128(10_000 + index as u128),
             session_id: format!("maintenance-budget-{index}"),
             epoch: 1,
-        };
+        });
         let (control_tx, control_rx) = mpsc::channel(actor.options.limits.max_queue_messages);
         let queue_budget = QueueBudget::new(actor.options.limits.max_queue_bytes);
         let session = test_device_session(identity.clone(), key.clone(), control_tx, queue_budget);
@@ -7829,17 +7936,14 @@ pub(super) fn test_recovery_runtime(now: u64, stream_id: u64) -> RecoveryRuntime
         episode_deadline_ms: now.saturating_add(20_000),
         prepare_sent_at_ms: None,
         roster: StreamRoster::new("recovery-roster", vec![stream_id]),
-        expected_closed_connection_ids: Vec::new(),
         local_closed: None,
         unanswered_closure: None,
         progress: crate::actor::RecoveryProgress::local_closed(),
         resume_message_ids: [None, None],
         snapshot_reply_ids: [None, None],
-        local_snapshots: [Vec::new(), Vec::new()],
-        ready_snapshots: [Vec::new(), Vec::new()],
         ready_message_ids: [None, None],
-        remote_snapshots: [HashMap::new(), HashMap::new()],
-        ready_remote_snapshots: [HashMap::new(), HashMap::new()],
+        remote_snapshots: Default::default(),
+        ready_remote_snapshots: Default::default(),
         replay: None,
         deferred_frames: VecDeque::new(),
         deferred_bytes: 0,
@@ -7902,12 +8006,12 @@ async fn duplicate_catalog_rotation_request_waits_for_one_callback() {
         .await
         .expect("resolve duplicate-request identity")
         .expect("duplicate-request identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "duplicate-catalog-request".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -8008,12 +8112,12 @@ async fn duplicate_catalog_rotation_request_waits_for_one_callback() {
         .await;
     assert!(
         actor.sessions.contains_key(
-            &SessionKey {
+            &SessionKey::new(SessionIdentity {
                 tenant_id,
                 device_id,
                 session_id: "duplicate-catalog-request".to_owned(),
                 epoch: 1,
-            }
+            })
             .scope()
         )
     );
@@ -8033,12 +8137,12 @@ async fn active_loss_during_client_rotation_request_enters_recovery() {
         .await
         .expect("resolve race identity")
         .expect("race identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "client-request-loss-race".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -8179,12 +8283,12 @@ async fn queued_prepare_loss_carries_candidate_closure_and_ignores_late_results(
         .await
         .expect("resolve queued-prepare identity")
         .expect("queued-prepare identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "queued-prepare-loss".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -8242,7 +8346,6 @@ async fn queued_prepare_loss_carries_candidate_closure_and_ignores_late_results(
     let recovery = rotation.recovery.as_ref().expect("recovery runtime");
     let mut expected_closed = vec![old_connection_id.clone(), attempt.new_connection_id.clone()];
     expected_closed.sort_unstable();
-    assert_eq!(recovery.expected_closed_connection_ids, expected_closed);
     let local_closed = recovery.local_closed.as_ref().expect("local closure proof");
     assert_eq!(local_closed.closed_connection_ids, expected_closed);
     assert_eq!(
@@ -8312,12 +8415,12 @@ async fn active_loss_before_client_rotation_request_enters_recovery() {
         .await
         .expect("resolve disconnect-first identity")
         .expect("disconnect-first identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "disconnect-first-loss".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -8418,12 +8521,12 @@ async fn loss_request_before_the_physical_close_enters_recovery_without_a_rotati
         .await
         .expect("resolve request-first identity")
         .expect("request-first identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "request-first-loss".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -8554,12 +8657,12 @@ async fn a_scheduled_request_naming_the_active_carrier_does_not_release_it() {
         .expect("narrow-loss identity present");
     {
         let name = "scheduled-request";
-        let key = SessionKey {
+        let key = SessionKey::new(SessionIdentity {
             tenant_id,
             device_id,
             session_id: name.to_owned(),
             epoch: 1,
-        };
+        });
         let (mut actor, _registration) = admitted_control_actor(identity.clone(), key.clone());
         let owner_id = actor
             .sessions
@@ -8649,7 +8752,12 @@ pub(super) fn connector_recovery_closed(
         attempt: rotation.attempt.clone().expect("recovery attempt"),
         episode_id: recovery.episode_id.clone(),
         attempt_no: recovery.attempt_no,
-        closed_connection_ids: recovery.expected_closed_connection_ids.clone(),
+        closed_connection_ids: recovery
+            .local_closed
+            .as_ref()
+            .expect("retained relay closure")
+            .closed_connection_ids
+            .clone(),
         closure_digest: String::new(),
     };
     closed.closure_digest = closed
@@ -8683,12 +8791,12 @@ async fn a_recovery_prepare_sent_with_a_catalog_ticket_arms_the_candidate_wake()
         .await
         .expect("resolve catalog-recovery identity")
         .expect("catalog-recovery identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "catalog-recovery-wake".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -8831,12 +8939,12 @@ async fn an_unattached_recovery_candidate_is_replaced_within_the_episode() {
         .await
         .expect("resolve unattached-candidate identity")
         .expect("unattached-candidate identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "unattached-candidate".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -8910,7 +9018,12 @@ async fn an_unattached_recovery_candidate_is_replaced_within_the_episode() {
             deadline_ms: status.deadline_ms.expect("attempt deadline"),
             episode_deadline_ms: recovery.episode_deadline_ms,
             prepare_sent_at_ms: recovery.prepare_sent_at_ms,
-            expected_closed: recovery.expected_closed_connection_ids.clone(),
+            expected_closed: recovery
+                .local_closed
+                .as_ref()
+                .expect("retained relay closure")
+                .closed_connection_ids
+                .clone(),
             reason: status.recovery_reason,
         }
     }
@@ -9171,12 +9284,12 @@ async fn recovery_retry_waits_for_policy_gap_and_stale_timer_cannot_resurrect() 
         .await
         .expect("resolve paced-recovery identity")
         .expect("paced-recovery identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "paced-recovery".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -9297,7 +9410,11 @@ async fn recovery_retry_waits_for_policy_gap_and_stale_timer_cannot_resurrect() 
     assert_eq!(recovery.attempt_no, 2);
     assert_eq!(recovery.episode_deadline_ms, episode_deadline_ms);
     assert_eq!(
-        recovery.expected_closed_connection_ids,
+        recovery
+            .local_closed
+            .as_ref()
+            .expect("retained relay closure")
+            .closed_connection_ids,
         vec![candidate_connection_id.clone()]
     );
     let second_started_at_ms = rotation
@@ -9376,7 +9493,11 @@ async fn recovery_retry_waits_for_policy_gap_and_stale_timer_cannot_resurrect() 
     assert_eq!(recovery.attempt_no, 3);
     assert_eq!(recovery.episode_deadline_ms, episode_deadline_ms);
     assert_eq!(
-        recovery.expected_closed_connection_ids,
+        recovery
+            .local_closed
+            .as_ref()
+            .expect("retained relay closure")
+            .closed_connection_ids,
         vec![second_candidate_connection_id.clone()]
     );
     assert_ne!(
@@ -9437,12 +9558,12 @@ async fn pending_recovery_retry_timer_is_joined_before_shutdown_returns() {
         .await
         .expect("resolve shutdown-timer identity")
         .expect("shutdown-timer identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "pending-retry-shutdown".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -9612,12 +9733,12 @@ fn drained_deadline_latches_before_session_removal_with_exact_error_identity() {
     let tenant_id = Uuid::from_u128(1);
     let device_id = Uuid::from_u128(2);
     let attempt = test_attempt("drained-deadline", 2);
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: attempt.session_id.clone(),
         epoch: attempt.epoch,
-    };
+    });
     let identity = DeviceIdentity {
         tenant_id,
         device_id,
@@ -9726,12 +9847,12 @@ fn deadline_event_survives_owner_session_removal_with_exact_attempt_identity() {
         .state
         .prepare(attempt.clone(), now)
         .expect("start rotation attempt");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(1),
         device_id: Uuid::from_u128(2),
         session_id: attempt.session_id.clone(),
         epoch: attempt.epoch,
-    };
+    });
     let event = RelayActor::rotation_deadline_event(&key, &rotation, 30_001)
         .expect("deadline event from authoritative attempt");
     assert_eq!(event.tenant_id, key.tenant_id.to_string());
@@ -9814,6 +9935,32 @@ fn progressive_rotation_replay_preserves_frozen_then_drained_replies() {
     match RelayActor::observe_rotation_journal(&mut rotation, &request, now + 4) {
         RotationJournalDecision::CompletedDuplicate(responses) => {
             assert_eq!(responses, vec![frozen_bytes, drained_bytes]);
+            let cached: Vec<_> = rotation
+                .journal
+                .response_handles(request.message_id(), now + 5)
+                .unwrap()
+                .map(|bytes| bytes.as_ptr())
+                .collect();
+            let (tx, mut rx) = mpsc::channel(2);
+            let budget = QueueBudget::new(4 * 1024 * 1024);
+            let total = responses.iter().map(bytes::Bytes::len).sum::<usize>();
+            for bytes in responses {
+                let text = axum::extract::ws::Utf8Bytes::try_from(bytes).unwrap();
+                super::reserve_control_slot(&tx, &budget, text)
+                    .unwrap()
+                    .send();
+            }
+            // A writer can finish after the tombstone is gone. Neither the
+            // encoding nor the writer's charge depends on a journal borrow.
+            drop(rotation);
+            assert_eq!(budget.used(), total);
+            for pointer in cached {
+                let ControlOutbound::Text(item) = rx.try_recv().unwrap() else {
+                    panic!("expected a cached control message");
+                };
+                assert_eq!(item.as_bytes().as_ptr(), pointer);
+            }
+            assert_eq!(budget.used(), 0);
         }
         other => panic!("expected progressive replay, got {other:?}"),
     }
@@ -9821,6 +9968,18 @@ fn progressive_rotation_replay_preserves_frozen_then_drained_replies() {
 
 #[tokio::test]
 async fn rotate_drained_reply_stays_pinned_when_connector_proof_arrives_first() {
+    assert_drain_reply_correlation(false).await;
+}
+
+#[tokio::test]
+async fn pending_rotation_waits_for_the_last_cursor_then_proves_the_completed_stream() {
+    assert_drain_reply_correlation(true).await;
+}
+
+async fn assert_drain_reply_correlation(pending: bool) {
+    use super::{UnaryForgetIdentity, UnaryTombstone, UnaryTombstoneEvidence};
+    use tunnel_protocol::rotation_control::{StreamAck, StreamFence};
+
     let now = super::monotonic_millis();
     let tenant_id = Uuid::from_u128(501);
     let device_id = Uuid::from_u128(502);
@@ -9839,12 +9998,12 @@ async fn rotate_drained_reply_stays_pinned_when_connector_proof_arrives_first() 
         owner_epoch: 1,
         last_seen_at: Some(Utc::now()),
     };
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "drained-reply-correlation".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, mut registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -9861,13 +10020,22 @@ async fn rotate_drained_reply_stays_pinned_when_connector_proof_arrives_first() 
         .state
         .candidate_ready(&attempt, now)
         .expect("candidate is ready");
-    let roster = StreamRoster::new("drained-reply", vec![]);
+    let ids: Vec<_> = pending.then_some(11).into_iter().collect();
+    let roster = StreamRoster::new("drained-reply", ids.clone());
     rotation
         .state
         .quiesce(&attempt, roster, now)
         .expect("rotation quiesces");
-    let relay_fence = FenceSnapshot::new("drained-reply", vec![]);
-    let connector_fence = FenceSnapshot::new("drained-reply", vec![]);
+    let fence = |direction| {
+        FenceSnapshot::new(
+            "drained-reply",
+            ids.iter()
+                .map(|id| StreamFence::new(*id, direction, 2))
+                .collect(),
+        )
+    };
+    let relay_fence = fence(Direction::RelayToConnector);
+    let connector_fence = fence(Direction::ConnectorToRelay);
     rotation
         .state
         .frozen(
@@ -9908,7 +10076,7 @@ async fn rotate_drained_reply_stays_pinned_when_connector_proof_arrives_first() 
         "drained-reply",
         relay_fence.digest().expect("relay fence digest"),
         Direction::RelayToConnector,
-        vec![],
+        ids.iter().map(|id| StreamAck::new(*id, 2)).collect(),
     );
     actor
         .handle_rotate_drained(
@@ -9921,6 +10089,39 @@ async fn rotate_drained_reply_stays_pinned_when_connector_proof_arrives_first() 
             },
         )
         .await;
+
+    if pending {
+        // Every old-carrier event can wake the coordinator. No proof or
+        // commit may be queued while stream 11 is short of its fence.
+        for _ in 0..3 {
+            actor.progress_rotation_drain(&key).expect("still waiting");
+            assert!(matches!(
+                registration.rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+        let session = actor.sessions.get_mut(&key.scope()).unwrap();
+        let rotation = session.rotation.as_ref().unwrap();
+        assert_eq!(rotation.state.phase(), RotationPhase::Draining);
+        assert_eq!(
+            rotation.state.attempt_status().unwrap().drain_proofs,
+            [true, false]
+        );
+        session.unary_tombstones.insert(
+            11,
+            UnaryTombstone {
+                operation_id: "last-unary".to_owned(),
+                evidence: UnaryTombstoneEvidence::Completed(UnaryForgetIdentity {
+                    response_sequence: 2,
+                    ..Default::default()
+                }),
+                frozen_snapshot_id: Some("drained-reply".to_owned()),
+            },
+        );
+        actor
+            .progress_rotation_drain(&key)
+            .expect("completed stream reached the fence");
+    }
 
     let Some(ControlOutbound::Text(mut queued)) =
         tokio::time::timeout(std::time::Duration::from_secs(1), registration.rx.recv())
@@ -9938,6 +10139,12 @@ async fn rotate_drained_reply_stays_pinned_when_connector_proof_arrives_first() 
     assert_eq!(response.reply_to, "connector-frozen");
     assert_eq!(response.attempt, attempt);
     assert_eq!(response.proof.direction, Direction::ConnectorToRelay);
+    assert_eq!(
+        response.proof.ack_cursors,
+        ids.iter()
+            .map(|id| StreamAck::new(*id, 2))
+            .collect::<Vec<_>>()
+    );
 
     // Both proofs are now present, so the same handler may queue COMMIT;
     // release that item as part of the test-owned queue cleanup.
@@ -10023,12 +10230,12 @@ async fn local_prepare_queue_failure_fails_closed_with_typed_reason() {
         .await
         .expect("resolve prepare-queue identity")
         .expect("prepare-queue identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "local-prepare-queue".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -10147,12 +10354,12 @@ pub(super) async fn actor_with_a_rotation_due(
         .await
         .expect("resolve deadline-wake identity")
         .expect("deadline-wake identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: session.to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -10341,11 +10548,13 @@ async fn closing_a_session_removes_its_deadline_wake() {
 #[tokio::test(start_paused = true)]
 async fn deadline_wakes_hold_one_entry_per_session_and_are_served_in_order() {
     use super::deadline_wake::DeadlineWakes;
-    let key = |tenant: u128, n: usize| SessionKey {
-        tenant_id: Uuid::from_u128(tenant),
-        device_id: Uuid::from_u128(2),
-        session_id: format!("wake-{n}"),
-        epoch: 1,
+    let key = |tenant: u128, n: usize| {
+        SessionKey::new(SessionIdentity {
+            tenant_id: Uuid::from_u128(tenant),
+            device_id: Uuid::from_u128(2),
+            session_id: format!("wake-{n}"),
+            epoch: 1,
+        })
     };
     let now = tokio::time::Instant::now();
     let at = |ms: u64| now + std::time::Duration::from_millis(ms);
@@ -10383,11 +10592,13 @@ async fn deadline_wakes_hold_one_entry_per_session_and_are_served_in_order() {
 #[tokio::test(start_paused = true)]
 async fn churning_sessions_cannot_cost_another_tenant_its_deadline_wake() {
     use super::deadline_wake::DeadlineWakes;
-    let key = |tenant: u128, n: usize| SessionKey {
-        tenant_id: Uuid::from_u128(tenant),
-        device_id: Uuid::from_u128(n as u128),
-        session_id: format!("wake-{tenant}-{n}"),
-        epoch: 1,
+    let key = |tenant: u128, n: usize| {
+        SessionKey::new(SessionIdentity {
+            tenant_id: Uuid::from_u128(tenant),
+            device_id: Uuid::from_u128(n as u128),
+            session_id: format!("wake-{tenant}-{n}"),
+            epoch: 1,
+        })
     };
     let now = tokio::time::Instant::now();
     let at = |ms: u64| now + std::time::Duration::from_millis(ms);
@@ -10445,12 +10656,12 @@ async fn e134_a_due_scheduled_rotation_waits_while_the_relay_would_refuse_its_ca
         .await
         .expect("resolve deferred-rotation identity")
         .expect("deferred-rotation identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "e134-deferred-rotation".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, mut registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions
@@ -10536,12 +10747,12 @@ fn add_rotation_due_session(
     mpsc::Receiver<DataOutbound>,
 ) {
     let now_ms = super::monotonic_millis();
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id: Uuid::new_v4(),
         session_id: format!("e134-session-{index}"),
         epoch: 1,
-    };
+    });
     let (mut donor, registration) = admitted_control_actor(identity.clone(), key.clone());
     let session = donor
         .sessions
@@ -10590,12 +10801,12 @@ async fn e134_sessions_due_together_start_a_bounded_number_of_rotations_at_once(
         .await
         .expect("resolve identity")
         .expect("identity present");
-    let first = SessionKey {
+    let first = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id: Uuid::new_v4(),
         session_id: "e134-cap-seed".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _seed_registration) = admitted_control_actor(identity.clone(), first.clone());
     actor.sessions.remove(&first.scope());
     const DUE: usize = 40;
@@ -10755,12 +10966,12 @@ async fn e134_the_preparing_count_is_taken_once_a_tick() {
         .await
         .expect("resolve identity")
         .expect("identity present");
-    let seed = SessionKey {
+    let seed = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id: Uuid::new_v4(),
         session_id: "e134-linear-seed".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _seed_registration) = admitted_control_actor(identity.clone(), seed.clone());
     // Keep the settled seed as an idle bystander.
     assert!(actor.sessions[&seed.scope()].only_authority_due(std::time::Instant::now()));
@@ -10831,12 +11042,12 @@ async fn e134_a_connector_requested_rotation_is_not_held_and_occupies_a_slot() {
         .await
         .expect("resolve identity")
         .expect("identity present");
-    let seed = SessionKey {
+    let seed = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id: Uuid::new_v4(),
         session_id: "e134-requested-seed".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _seed_registration) = admitted_control_actor(identity.clone(), seed.clone());
     actor.sessions.remove(&seed.scope());
     actor
@@ -10894,12 +11105,12 @@ async fn e134_a_deferred_rotation_is_attempted_after_one_handshake_window() {
         .await
         .expect("resolve identity")
         .expect("identity present");
-    let seed = SessionKey {
+    let seed = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id: Uuid::new_v4(),
         session_id: "e134-ceiling-seed".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _seed_registration) = admitted_control_actor(identity.clone(), seed.clone());
     actor.sessions.remove(&seed.scope());
     let (key, _registration, _data_rx) =
@@ -10959,12 +11170,12 @@ async fn e134_empty_actor(seed: &str) -> (RelayActor, DeviceIdentity, Uuid) {
         .await
         .expect("resolve identity")
         .expect("identity present");
-    let first = SessionKey {
+    let first = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id: Uuid::new_v4(),
         session_id: seed.to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _seed_registration) = admitted_control_actor(identity.clone(), first.clone());
     actor.sessions.remove(&first.scope());
     (actor, identity, tenant_id)
@@ -11176,12 +11387,12 @@ async fn exhausted_connection_history_terminates_session_with_typed_reason() {
         .await
         .expect("resolve history-exhaustion identity")
         .expect("history-exhaustion identity present");
-    let key = SessionKey {
+    let key = SessionKey::new(SessionIdentity {
         tenant_id,
         device_id,
         session_id: "connection-history-exhausted".to_owned(),
         epoch: 1,
-    };
+    });
     let (mut actor, _registration) = admitted_control_actor(identity, key.clone());
     let owner_id = actor
         .sessions

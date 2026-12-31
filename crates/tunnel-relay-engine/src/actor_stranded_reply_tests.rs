@@ -24,7 +24,8 @@ use tunnel_catalog::{
 use uuid::Uuid;
 
 use super::{
-    ActorCompletion, Command, EchoOutcome, RelayError, RelayHandle, RelayOptions, SessionKey,
+    ActorCompletion, Command, EchoOutcome, RelayError, RelayHandle, RelayOptions, SessionIdentity,
+    SessionKey,
 };
 
 const BOUND: Duration = Duration::from_secs(2);
@@ -74,12 +75,12 @@ async fn stranded_handle() -> (RelayHandle, JoinHandle<mpsc::Receiver<Command>>)
 }
 
 fn key() -> SessionKey {
-    SessionKey {
+    SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(1),
         device_id: Uuid::from_u128(2),
         session_id: "stranded-session".to_owned(),
         epoch: 1,
-    }
+    })
 }
 
 async fn assert_parked(owner: JoinHandle<mpsc::Receiver<Command>>) {

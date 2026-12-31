@@ -433,6 +433,57 @@ async fn records_count_only_in_their_order() {
 }
 
 #[tokio::test]
+async fn a_short_record_prefix_survives_pending_and_reuses_only_its_tail() {
+    let (mut server, mut client, mut wire) = by_hand().await;
+    let plain = pattern(16_384);
+    let records = [0, 1, 2].map(|_| {
+        std::io::Write::write_all(&mut client.writer(), &plain).expect("send");
+        let mut record = Vec::new();
+        client.write_tls(&mut record).expect("record");
+        record
+    });
+    let prefix = 79;
+    let mut output = vec![0; plain.len()];
+    wire.write_all(&records[0]).await.expect("first record");
+    wire.write_all(&records[1][..prefix])
+        .await
+        .expect("short prefix");
+    server.read_exact(&mut output).await.expect("first reply");
+    assert!(output == plain);
+    assert_eq!(server.unfinished, records[1][..prefix]);
+    let allocation = server.unfinished.as_ptr();
+    {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut read = ReadBuf::new(&mut output);
+        for _ in 0..2 {
+            assert!(
+                Pin::new(&mut server)
+                    .poll_read(&mut cx, &mut read)
+                    .is_pending()
+            );
+            assert!(read.filled().is_empty());
+            assert_eq!(server.unfinished, records[1][..prefix]);
+        }
+    }
+    wire.write_all(&records[1][prefix..])
+        .await
+        .expect("second tail");
+    wire.write_all(&records[2][..prefix])
+        .await
+        .expect("next prefix");
+    server.read_exact(&mut output).await.expect("second reply");
+    assert!(output == plain);
+    assert_eq!(server.unfinished, records[2][..prefix]);
+    assert_eq!(allocation, server.unfinished.as_ptr());
+    wire.write_all(&records[2][prefix..])
+        .await
+        .expect("third tail");
+    server.read_exact(&mut output).await.expect("third reply");
+    assert!(output == plain);
+    assert_empty(&server);
+}
+
+#[tokio::test]
 async fn a_record_that_never_ends_holds_no_more_than_a_record() {
     let (mut server, _client, mut wire) = by_hand().await;
     // The largest that TLS 1.3 allows, all but its last byte.

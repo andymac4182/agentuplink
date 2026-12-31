@@ -209,7 +209,7 @@ fn supervisor_phase_transition_table_is_exact() {
     let mut legal = 0;
     for phase in every_supervisor_phase() {
         for event in every_supervisor_event() {
-            let outcome = phase.clone().on_event(event.clone());
+            let outcome = phase.on_event(event.clone());
             match expected(&phase, &event) {
                 Some(next) => {
                     legal += 1;
@@ -372,7 +372,7 @@ fn retry_delay_is_reported_only_in_backoff() {
     let mut phases = every_supervisor_phase();
     for phase in every_supervisor_phase() {
         for event in every_supervisor_event() {
-            phases.extend(phase.clone().on_event(event));
+            phases.extend(phase.on_event(event));
         }
     }
     for phase in phases {
@@ -2085,4 +2085,56 @@ fn attempt_limit_no_reconnect_and_terminal_causes_exit() {
         ),
         ReconnectDecision::Exit
     );
+}
+
+#[test]
+fn status_projection_reuses_strings_without_stale_fields() {
+    let mut current = m7c167_ready_status();
+    current.active_connection_id = Some("generation-one".to_owned());
+    let mut status = crate::supervisor_ipc::SupervisorStatus::default();
+    let mut phase = SupervisorPhase::Ready {
+        retry: None,
+        session: None,
+    };
+    let mut project = |current: &crate::ConnectionStatus| {
+        let next = phase.snapshot_event(current);
+        phase = phase.on_event(next).unwrap();
+        phase.project(&mut status);
+        let in_phase = phase.session().unwrap();
+        let observed = status.session.as_ref().unwrap();
+        assert_eq!(
+            observed,
+            &crate::supervisor_ipc::SessionStatus::from(current)
+        );
+        assert_eq!(observed, in_phase);
+        (
+            std::ptr::from_ref(in_phase),
+            in_phase.active_connection_id.as_ref().unwrap().as_ptr(),
+            observed.active_connection_id.as_ref().unwrap().as_ptr(),
+        )
+    };
+    let first = project(&current);
+    current.emitted_sequences = 123;
+    current.replay_bytes = 456;
+    assert_eq!(project(&current), first);
+    current.candidate_connection_id = Some("generation-two".to_owned());
+    current.rotation_id = Some("attempt".to_owned());
+    project(&current);
+    current.active_connection_id = current.candidate_connection_id.take();
+    current.rotation_id = None;
+    project(&current);
+}
+
+#[test]
+fn a_rejected_snapshot_preserves_the_stopping_sessions_last_status() {
+    let mut current = m7c167_ready_status();
+    let mut phase = SupervisorPhase::SessionStopping {
+        retry: Some(4),
+        session: Some(Box::new((&current).into())),
+    };
+    let before = phase.clone();
+    current.emitted_sequences = 123;
+    let next = phase.snapshot_event(&current);
+    assert!(phase.on_event(next).is_err());
+    assert_eq!(phase, before);
 }

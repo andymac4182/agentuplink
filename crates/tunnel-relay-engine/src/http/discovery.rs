@@ -3,8 +3,8 @@ use super::*;
 pub(super) async fn list_devices(
     State(state): State<HttpState>,
     connection: Connection,
-    headers: HeaderMap,
     extensions: CallerRequestExtensions,
+    OwnedHeaders(headers): OwnedHeaders,
 ) -> Response {
     let (caller, _permit) = match enter(
         &state,
@@ -20,6 +20,7 @@ pub(super) async fn list_devices(
         Ok(entered) => entered,
         Err(response) => return response,
     };
+    drop(headers);
     let principal = match resolve(&state, caller, "devices").await {
         Ok(principal) => principal,
         Err(response) => return response,
@@ -44,9 +45,9 @@ pub(super) async fn list_devices(
 pub(super) async fn list_services(
     State(state): State<HttpState>,
     connection: Connection,
-    headers: HeaderMap,
     extensions: CallerRequestExtensions,
     Path(device): Path<String>,
+    OwnedHeaders(headers): OwnedHeaders,
 ) -> Response {
     let (caller, _permit) = match enter(
         &state,
@@ -62,6 +63,7 @@ pub(super) async fn list_services(
         Ok(entered) => entered,
         Err(response) => return response,
     };
+    drop(headers);
     let principal = match resolve(&state, caller, "services").await {
         Ok(principal) => principal,
         Err(response) => return response,

@@ -521,7 +521,7 @@ async fn e1_31_the_refresh_answer_and_the_forget_commute() {
             fixture
                 .stream()
                 .http
-                .as_ref()
+                .as_deref()
                 .map_or(0, m2_http::DeviceHttpState::retained_bytes)
         };
         let body = match upload {

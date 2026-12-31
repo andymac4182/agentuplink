@@ -14,7 +14,7 @@ use uuid::Uuid;
 use super::{
     AbortOnDropJoinHandle, CLEANUP_QUEUE_CAPACITY, CarrierKey, ChannelOccupancy, CleanupDispatcher,
     CleanupWorker, ControlOutbound, DataOutbound, Ordering, OwnerCleanupItem, QueueBudget,
-    RESERVED_CONTROL_BYTES, RESERVED_CONTROL_SLOTS, RecoverySide, RotationAttemptIdentity,
+    RESERVED_CONTROL_BYTES, RESERVED_CONTROL_SLOTS, RotationAttemptIdentity, SessionIdentity,
     SessionKey, TERMINAL_CLEANUP_BATCH, TerminalCleanup, TerminalCleanupDispatcher,
     control_occupancy, data_occupancy, queue_control, queue_data, send_registration,
 };
@@ -45,12 +45,12 @@ fn owner_request(session_id: &str) -> OwnerClaimRequest {
 }
 
 fn session_key(label: &str, epoch: u64) -> SessionKey {
-    SessionKey {
+    SessionKey::new(SessionIdentity {
         tenant_id: Uuid::from_u128(1),
         device_id: Uuid::from_u128(2),
         session_id: label.to_owned(),
         epoch,
-    }
+    })
 }
 
 #[tokio::test]
@@ -88,8 +88,8 @@ fn the_cleanup_queue_holds_every_socket_there_can_be() {
     };
     assert_eq!(terminal_cleanup_capacity(&least), TERMINAL_CLEANUP_BATCH);
     // docs/relay-capacity.md gives the memory for 20,000 exits from this.
-    assert_eq!(std::mem::size_of::<TerminalCleanup>(), 104);
-    assert_eq!(std::mem::size_of::<super::Command>(), 160);
+    assert_eq!(std::mem::size_of::<TerminalCleanup>(), 48);
+    assert_eq!(std::mem::size_of::<super::Command>(), 152);
 }
 
 /// The consumer stands still while sockets come and go.  What is live and
@@ -520,36 +520,22 @@ async fn reserved_control_bytes_survive_data_byte_saturation() {
         "snapshot-c49",
         (1..=STREAMS as u64).collect(),
     );
-    let begin = wire::encode_control_message(&wire::recovery_begin(
-        "reply",
-        attempt.clone(),
-        "episode-c49",
-        1,
-        roster,
-        5_000,
-    ))
-    .expect("recovery begin encodes");
-    let mut local_closed = tunnel_protocol::rotation_control::RecoveryClosed {
-        message_id: wire::random_token(),
-        reply_to: "reply".to_owned(),
-        attempt: attempt.clone(),
-        episode_id: "episode-c49".to_owned(),
-        attempt_no: 1,
-        closed_connection_ids: vec!["old-c49".to_owned()],
-        closure_digest: String::new(),
-    };
-    local_closed.closure_digest = local_closed
-        .closure_digest_for(RecoverySide::Relay)
-        .expect("closure digest derives");
-    let closed = wire::encode_control_message(&wire::recovery_closed(
-        "reply",
-        attempt,
-        "episode-c49",
-        1,
-        local_closed.closed_connection_ids.clone(),
-        &local_closed.closure_digest,
-    ))
-    .expect("recovery closed encodes");
+    let start = wire::recovery_begin("reply", attempt, "episode-c49", 1, roster, 5_000);
+    let wire::EncodedRecoveryStart {
+        begin,
+        closed,
+        local_closed,
+        ..
+    } = wire::encode_recovery_start(
+        start,
+        vec!["old-c49".to_owned()],
+        tunnel_protocol::MAX_ROTATION_ROSTER_ENTRIES,
+    )
+    .expect("recovery pair encodes");
+    assert_eq!(
+        wire::parse_control(closed.as_bytes()).unwrap(),
+        tunnel_protocol::ControlMessage::RecoveryClosed(local_closed)
+    );
     let cancel = wire::encode_control_message(&wire::cancel("session", 1, 7, "operation-7"))
         .expect("cancel encodes");
     let revoked = wire::encode_control_message(&wire::rejected(
@@ -1166,4 +1152,34 @@ async fn a_guard_dropped_after_the_supervisors_drain_is_refused_and_counted() {
         ),
         (1, 0)
     );
+}
+
+#[test]
+fn a_borrowed_replay_charge_cannot_join_an_ordinary_writer_batch() {
+    let budget = QueueBudget::new(4 * RESERVED_CONTROL_BYTES);
+    let (tx, mut rx) = mpsc::channel(4);
+    assert!(budget.reserve_data(budget.data_limit()));
+    super::queue_replay(&tx, &budget, vec![1; 60]).expect("borrow from reserve");
+    assert_eq!(budget.borrowed_replay(), 60);
+    budget.release(budget.data_limit());
+    queue_data(&tx, &budget, vec![2; 70]).expect("ordinary writer");
+    let DataOutbound::Binary(replay) = rx.try_recv().unwrap() else {
+        panic!("missing replay");
+    };
+    let DataOutbound::Binary(ordinary) = rx.try_recv().unwrap() else {
+        panic!("missing ordinary frame");
+    };
+    let (_, mut batch) = replay.into_parts();
+    let next = batch
+        .take_for_batch(ordinary)
+        .expect_err("different counters");
+    assert_eq!(budget.current(), 130);
+    assert_eq!(budget.usage.writer_bytes.load(Ordering::Acquire), 130);
+    drop(batch);
+    assert_eq!(budget.borrowed_replay(), 0);
+    assert_eq!(budget.current(), 70);
+    assert_eq!(budget.usage.writer_bytes.load(Ordering::Acquire), 70);
+    drop(next);
+    assert_eq!(budget.current(), 0);
+    assert_eq!(budget.usage.writer_bytes.load(Ordering::Acquire), 0);
 }
