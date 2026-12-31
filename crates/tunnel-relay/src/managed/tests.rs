@@ -1,0 +1,377 @@
+use std::{cell::Cell, future::ready};
+use tokio::net::TcpStream;
+
+use tokio::sync::{mpsc, oneshot};
+
+use super::*;
+
+const LIMITS: Limits = Limits {
+    connections: 8,
+    startup: Duration::from_secs(90),
+    startup_grace: Duration::from_secs(6),
+    leave: Duration::from_secs(12),
+    shutdown: Duration::from_secs(20),
+    stop: Duration::from_secs(40),
+};
+
+type Confirmation = oneshot::Sender<bool>;
+
+struct Fixture {
+    id: usize,
+    stopped: bool,
+    retired: mpsc::Sender<(usize, Confirmation)>,
+}
+
+impl Engine for Fixture {
+    type Route = (usize, Gate);
+
+    fn route(&self, gate: Gate) -> Self::Route {
+        assert!(!self.stopped, "published a stopped generation");
+        (self.id, gate)
+    }
+
+    async fn monitor(&self, _: &impl Observer) {
+        if !self.stopped {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    async fn retire(self, _: Limits, _: &impl Observer) -> Result<(), &'static str> {
+        let (drained, confirmation) = oneshot::channel();
+        self.retired.send((self.id, drained)).await.unwrap();
+        confirmation
+            .await
+            .unwrap()
+            .then_some(())
+            .ok_or("shutdown failed")
+    }
+}
+
+struct Scenario {
+    source: watch::Sender<Phase>,
+    stop: CancellationToken,
+    routes: watch::Receiver<Option<(usize, Gate)>>,
+    retired: mpsc::Receiver<(usize, Confirmation)>,
+}
+
+impl Scenario {
+    async fn route(&mut self, expected: usize) -> Gate {
+        let (id, gate) = self
+            .routes
+            .wait_for(Option::is_some)
+            .await
+            .unwrap()
+            .clone()
+            .unwrap();
+        assert_eq!(id, expected);
+        gate
+    }
+
+    async fn retirement(&mut self, expected: usize) -> Confirmation {
+        let (id, done) = self.retired.recv().await.unwrap();
+        assert_eq!(id, expected);
+        assert!(self.routes.borrow().is_none());
+        done
+    }
+
+    fn set(&self, phase: Phase) {
+        self.source.send(phase).unwrap();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Startup {
+    Normal,
+    StopFirst,
+    Reactivate,
+    Signal,
+}
+
+async fn scenario(
+    initial: Phase,
+    startup: Startup,
+    test: impl AsyncFnOnce(&mut Scenario),
+) -> Result<(), &'static str> {
+    timeout(Duration::from_secs(3), async {
+        let (source, states) = watch::channel(initial);
+        let lifecycle = Lifecycle {
+            states,
+            phase: |phase| *phase,
+            limits: LIMITS,
+            observer: (),
+            stop: CancellationToken::new(),
+        };
+        let (publish, routes) = watch::channel(None);
+        let (retired, receive) = mpsc::channel(1);
+        let starts = Cell::new(0);
+        let start = || {
+            starts.set(starts.get() + 1);
+            let id = starts.get();
+            let retired = retired.clone();
+            let trigger = source.clone();
+            let stop = lifecycle.stop.clone();
+            async move {
+                if id == 1 {
+                    match startup {
+                        Startup::Reactivate => {
+                            trigger.send(Phase::Inactive).unwrap();
+                            trigger.send(Phase::Active(1)).unwrap();
+                        }
+                        Startup::Signal => {
+                            stop.cancel();
+                            tokio::task::yield_now().await;
+                        }
+                        _ => {}
+                    }
+                }
+                Ok::<_, &'static str>(Fixture {
+                    id,
+                    stopped: id == 1 && matches!(startup, Startup::StopFirst | Startup::Signal),
+                    retired,
+                })
+            }
+        };
+        let mut steps = Scenario {
+            source: source.clone(),
+            stop: lifecycle.stop.clone(),
+            routes,
+            retired: receive,
+        };
+        let (result, ()) = tokio::join!(lifecycle.supervise(start, publish), test(&mut steps));
+        result
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn warmup_uses_real_readiness_and_never_upgrades_an_old_socket() {
+    scenario(Phase::Warmup, Startup::Normal, async |s| {
+        let probe = s.route(1).await;
+        assert!(probe.allows(&Method::GET, "/readyz"));
+        for path in [
+            "/v1/tunnel/control",
+            "/v1/tunnel/data",
+            "/v1/http/service/ping",
+        ] {
+            assert!(!probe.allows(&Method::GET, path));
+        }
+        assert!(!probe.allows(&Method::POST, "/readyz"));
+        s.set(Phase::Active(0));
+        s.routes.changed().await.unwrap();
+        let active = s.route(1).await;
+        assert!(!probe.allows(&Method::GET, "/readyz"));
+        assert!(!probe.allows(&Method::GET, "/v1/tunnel/control"));
+        assert!(active.allows(&Method::GET, "/v1/tunnel/control"));
+        s.set(Phase::Inactive);
+        let done = s.retirement(1).await;
+        assert!(!active.allows(&Method::GET, "/readyz"));
+        assert!(active.allows(&Method::GET, "/livez"));
+        done.send(true).unwrap();
+        s.stop.cancel();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rapid_rollback_waits_for_cleanup_and_fences_all_old_requests() {
+    scenario(Phase::Active(0), Startup::Normal, async |s| {
+        let old = s.route(1).await;
+        s.set(Phase::Active(0));
+        tokio::task::yield_now().await;
+        assert!(old.allows(&Method::GET, "/work"));
+        s.set(Phase::Inactive);
+        s.set(Phase::Active(2));
+        assert!(!old.allows(&Method::GET, "/work"));
+        let done = s.retirement(1).await;
+        s.set(Phase::Inactive);
+        s.set(Phase::Active(4));
+        tokio::task::yield_now().await;
+        assert!(s.routes.borrow().is_none());
+        done.send(true).unwrap();
+        let new = s.route(2).await;
+        assert_eq!(new.phase, Phase::Active(4));
+        assert!(new.allows(&Method::GET, "/work"));
+        assert!(!old.allows(&Method::GET, "/work"));
+        s.set(Phase::Terminating);
+        s.retirement(2).await.send(true).unwrap();
+        assert!(!new.allows(&Method::GET, "/work"));
+        tokio::task::yield_now().await;
+        assert!(s.routes.has_changed().is_ok(), "listener must remain alive");
+        s.stop.cancel();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn stale_start_or_stop_does_not_poison_a_fresh_activation() {
+    for startup in [Startup::Reactivate, Startup::StopFirst] {
+        scenario(Phase::Active(0), startup, async |s| {
+            let done = s.retirement(1).await;
+            s.set(Phase::Inactive);
+            s.set(Phase::Active(2));
+            done.send(true).unwrap();
+            let new = s.route(2).await;
+            s.stop.cancel();
+            s.retirement(2).await.send(true).unwrap();
+            assert!(!new.allows(&Method::GET, "/work"));
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn stopped_current_generation_fails_but_late_signal_start_is_retired() {
+    for startup in [Startup::StopFirst, Startup::Signal] {
+        let result = scenario(Phase::Active(0), startup, async |s| {
+            s.retirement(1).await.send(true).unwrap();
+        })
+        .await;
+        assert_eq!(result.is_ok(), matches!(startup, Startup::Signal));
+    }
+}
+
+#[tokio::test]
+async fn failed_shutdown_fences_rollback_and_defers_terminal_error_until_stop() {
+    for phase in [Phase::Inactive, Phase::Terminating] {
+        let result = scenario(Phase::Active(0), Startup::Normal, async |s| {
+            let gate = s.route(1).await;
+            s.set(phase);
+            let done = s.retirement(1).await;
+            if phase == Phase::Inactive {
+                s.set(Phase::Active(1));
+            }
+            done.send(false).unwrap();
+            tokio::task::yield_now().await;
+            assert!(!gate.allows(&Method::GET, "/work"));
+            assert!(s.routes.borrow().is_none());
+            if phase == Phase::Terminating {
+                assert!(s.routes.has_changed().is_ok());
+                s.stop.cancel();
+            }
+        })
+        .await;
+        assert_eq!(result, Err("shutdown failed"));
+    }
+}
+
+#[tokio::test]
+async fn closed_source_fails_closed_and_only_after_retirement() {
+    let (source, states) = watch::channel(Phase::Active(0));
+    let lifecycle = Lifecycle {
+        states,
+        phase: |p| *p,
+        limits: LIMITS,
+        observer: (),
+        stop: CancellationToken::new(),
+    };
+    let (publish, mut routes) = watch::channel(None::<(usize, Gate)>);
+    let (retired, mut receive) = mpsc::channel::<(usize, Confirmation)>(1);
+    let start = || {
+        ready(Ok::<_, &'static str>(Fixture {
+            id: 1,
+            stopped: false,
+            retired: retired.clone(),
+        }))
+    };
+    let scenario = async {
+        let (_, gate) = routes
+            .wait_for(Option::is_some)
+            .await
+            .unwrap()
+            .clone()
+            .unwrap();
+        drop(source);
+        assert!(!gate.allows(&Method::GET, "/work"));
+        let (_, done) = receive.recv().await.unwrap();
+        done.send(true).unwrap();
+    };
+    let (result, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(lifecycle.supervise(start, publish), scenario)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err("lifecycle source closed"));
+}
+
+#[test]
+fn budget_reserves_time_for_ordered_release() {
+    assert!(LIMITS.valid());
+    for limits in [
+        Limits {
+            connections: 0,
+            ..LIMITS
+        },
+        Limits {
+            leave: Duration::ZERO,
+            ..LIMITS
+        },
+        Limits {
+            leave: Duration::from_secs(31),
+            ..LIMITS
+        },
+        Limits {
+            shutdown: Duration::from_secs(1),
+            ..LIMITS
+        },
+        Limits {
+            stop: Duration::from_secs(39),
+            ..LIMITS
+        },
+    ] {
+        assert!(!limits.valid());
+    }
+}
+
+#[tokio::test]
+async fn standby_listener_exposes_liveness_but_refuses_work_and_readiness() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (source, states) = watch::channel(Phase::Inactive);
+    let stop = CancellationToken::new();
+    let serving = serve(
+        listener,
+        states,
+        |phase| *phase,
+        || ready(Err("standby cannot start a generation")),
+        stop.cancelled(),
+        LIMITS,
+        (),
+    );
+    let probe = || async {
+        for (path, status) in [
+            ("/livez", 200),
+            ("/readyz", 503),
+            ("/v1/tunnel/control", 503),
+            ("/v1/http/service", 503),
+        ] {
+            let mut client = TcpStream::connect(address).await.unwrap();
+            let request =
+                format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{path}"
+            );
+        }
+    };
+    let host = async {
+        probe().await;
+        source.send(Phase::Terminating).unwrap();
+        probe().await;
+        stop.cancel();
+    };
+    let (result, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(serving, host)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+}

@@ -17,6 +17,7 @@ mod cloudfront;
 mod config;
 pub mod device_credentials;
 mod extension;
+pub mod managed;
 mod protected_proxy;
 pub mod provisioning;
 #[cfg(feature = "public")]

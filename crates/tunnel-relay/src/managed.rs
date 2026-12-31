@@ -1,0 +1,374 @@
+//! Host-driven admission and retirement for an embedded cluster relay.
+//!
+//! The host maps its current desired state directly from a watch channel.
+//! No forwarding task is required. Even an already accepted socket checks the
+//! current state and the generation fence for each request. The listener stays
+//! bound across retirement and rollback. Only the relay generation is replaced.
+//!
+//! Use a nonzero `cluster.leave_seconds` to enable peer response tracking.
+//! The supervisor starts one explicit drain. The cluster's normal shutdown
+//! honours that one-shot drain and still joins all of its background tasks.
+
+use std::{sync::Arc, time::Duration};
+
+use http::Method;
+use tokio::{
+    net::TcpListener,
+    sync::watch,
+    time::{Instant, timeout},
+};
+use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, Span};
+
+use crate::{
+    EmbeddedIngress, ExitDrainProgress, ExitDrainReport, RunningRelay, startup::ClusterRelay,
+};
+
+mod relay;
+mod server;
+#[cfg(test)]
+mod tests;
+
+/// Desired state, read synchronously from the host's lifecycle source.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Phase {
+    /// Initial probes only. Prepare the first generation without admitting
+    /// devices or callers. Only the first activation may use this generation.
+    Warmup,
+    /// Serve work. Supply the revision of the **last deactivation**, initially
+    /// zero. Change it on every deactivation even when a receiver sees only
+    /// the subsequent activation. Traffic-only changes must preserve it.
+    Active(u64),
+    /// Drain, then wait for reactivation with a fresh generation.
+    Inactive,
+    /// Irreversible. Drain and retain only liveness until the stop future fires.
+    Terminating,
+}
+
+impl Phase {
+    fn epoch(self) -> Option<u64> {
+        match self {
+            Self::Warmup => Some(0),
+            Self::Active(epoch) => Some(epoch),
+            Self::Inactive | Self::Terminating => None,
+        }
+    }
+}
+
+/// The cluster wrapper owns every background task. Install any host filters
+/// on a clone of this same cluster's embedded ingress before returning it.
+pub struct Generation {
+    pub relay: Box<ClusterRelay>,
+    pub ingress: EmbeddedIngress,
+}
+
+/// Limits for a persistent listener and each relay generation.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub connections: usize,
+    pub startup: Duration,
+    /// Remaining initialization allowance after the host requests a stop.
+    pub startup_grace: Duration,
+    /// Positive, at most 30 seconds. Includes outstanding peer writers.
+    pub leave: Duration,
+    /// Time for ordered release, beacon cleanup and all cluster task joins.
+    pub shutdown: Duration,
+    /// Total process-stop deadline, excluding any host telemetry flush.
+    pub stop: Duration,
+}
+
+impl Limits {
+    // The actor owns the leave deadline. Allow a final report before timing out.
+    fn drain_timeout(self) -> Duration {
+        self.leave.saturating_add(Duration::from_secs(1))
+    }
+
+    fn valid(self) -> bool {
+        self.connections != 0
+            && !self.startup.is_zero()
+            && !self.leave.is_zero()
+            && self.leave <= Duration::from_secs(tunnel_cluster_runtime::config::MAX_LEAVE_SECONDS)
+            && self.shutdown >= RunningRelay::SHUTDOWN_BUDGET
+            && self
+                .startup_grace
+                .saturating_add(self.drain_timeout())
+                .saturating_add(self.shutdown)
+                < self.stop
+    }
+}
+
+/// Bounded lifecycle observations. No requests, device labels or credentials.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum Event {
+    Active(Duration),
+    Inactive,
+    Terminating,
+    StartupFailed(Duration),
+    PeerRoutes {
+        required: usize,
+        reachable: usize,
+        available: usize,
+    },
+    Load {
+        exits: u64,
+        streams: u64,
+    },
+    Progress(ExitDrainProgress),
+    Drained {
+        report: ExitDrainReport,
+        complete: bool,
+    },
+    Shutdown {
+        elapsed: Duration,
+        success: bool,
+    },
+}
+
+/// Phases that can be instrumented with spans supplied by the host.
+#[derive(Clone, Copy, Debug)]
+pub enum Stage {
+    Startup,
+    Drain,
+    Shutdown,
+}
+
+/// Implementations run synchronously. Do not block or perform network I/O.
+pub trait Observer {
+    fn event(&self, event: Event);
+    fn span(&self, _stage: Stage) -> Span {
+        Span::none()
+    }
+}
+
+impl Observer for () {
+    fn event(&self, _: Event) {}
+}
+
+/// Serve HTTP on a host-provided listener until `stop` resolves. The host
+/// retains control of TLS termination, request authentication and signal
+/// handling. Map a coherent snapshot in `phase` without blocking or borrowing
+/// the channel recursively. A closed channel withdraws admission and fails
+/// the supervisor. A terminating source must remain terminal.
+///
+/// `start` must create new one-shot resources on each call. A stop during
+/// startup permits a bounded final wait to retire a late generation. The
+/// factory must therefore tolerate cancellation on a startup timeout.
+///
+/// # Errors
+/// Propagates factory errors. Refuses inconsistent limits, lost control or
+/// listener state, unexpected relay stops and incomplete ordered shutdown.
+/// An incomplete exit drain is observed separately and still runs shutdown.
+pub async fn serve<T, F, Fut, E>(
+    listener: TcpListener,
+    states: watch::Receiver<T>,
+    phase: fn(&T) -> Phase,
+    start: F,
+    stop: impl Future<Output = ()>,
+    limits: Limits,
+    observer: impl Observer,
+) -> Result<(), E>
+where
+    T: Send + Sync + 'static,
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<Generation, E>>,
+    E: From<&'static str>,
+{
+    if !limits.valid() {
+        return Err("invalid managed relay limits".into());
+    }
+    let lifecycle = Lifecycle {
+        states,
+        phase,
+        limits,
+        observer,
+        stop: CancellationToken::new(),
+    };
+    let (publish, routes) = watch::channel(None);
+    let serving = async {
+        let controller = lifecycle.supervise(start, publish);
+        tokio::pin!(controller);
+        tokio::select! {
+            result = &mut controller => result,
+            error = server::accept(listener, routes, limits.connections) => {
+                lifecycle.stop.cancel();
+                controller.await?;
+                Err(error.into())
+            }
+        }
+    };
+    tokio::pin!(serving);
+    tokio::select! {
+        biased;
+        () = stop => lifecycle.stop.cancel(),
+        result = &mut serving => return result,
+    }
+    timeout(limits.stop, serving)
+        .await
+        .map_err(|_| E::from("relay stop timed out"))?
+}
+
+// A retired generation can never regain admission, even on an existing socket.
+#[derive(Clone)]
+struct Gate {
+    phase: Phase,
+    current: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Gate {
+    fn allows(&self, method: &Method, path: &str) -> bool {
+        if path == "/livez" && matches!(*method, Method::GET | Method::HEAD) {
+            return true;
+        }
+        (self.current)()
+            && match self.phase {
+                Phase::Warmup => method == Method::GET && path == "/readyz",
+                Phase::Active(_) => true,
+                _ => false,
+            }
+    }
+}
+
+trait Engine {
+    type Route;
+    fn route(&self, gate: Gate) -> Self::Route;
+    async fn monitor(&self, observer: &impl Observer);
+    async fn retire(self, limits: Limits, observer: &impl Observer) -> Result<(), &'static str>;
+}
+
+struct Lifecycle<T, O> {
+    states: watch::Receiver<T>,
+    phase: fn(&T) -> Phase,
+    limits: Limits,
+    observer: O,
+    stop: CancellationToken,
+}
+
+impl<T: Send + Sync + 'static, O: Observer> Lifecycle<T, O> {
+    fn current(&self) -> Phase {
+        (self.phase)(&self.states.borrow())
+    }
+
+    fn gate(&self, phase: Phase, closed: &CancellationToken) -> Gate {
+        let states = self.states.clone();
+        let map = self.phase;
+        let stop = self.stop.clone();
+        let closed = closed.clone();
+        Gate {
+            phase,
+            current: Arc::new(move || {
+                !stop.is_cancelled()
+                    && !closed.is_cancelled()
+                    && states.has_changed().is_ok()
+                    && map(&states.borrow()) == phase
+            }),
+        }
+    }
+
+    async fn terminal<E>(&self, result: Result<(), E>) -> Result<(), E> {
+        self.observer.event(Event::Terminating);
+        self.stop.cancelled().await;
+        result
+    }
+
+    async fn supervise<F, Fut, E, G>(
+        &self,
+        mut start: F,
+        publish: watch::Sender<Option<G::Route>>,
+    ) -> Result<(), E>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<G, E>>,
+        E: From<&'static str>,
+        G: Engine,
+    {
+        let mut updates = self.states.clone();
+        loop {
+            let desired = (self.phase)(&updates.borrow_and_update());
+            if self.stop.is_cancelled() {
+                return Ok(());
+            }
+            if desired == Phase::Terminating {
+                return self.terminal(Ok(())).await;
+            }
+            updates
+                .has_changed()
+                .map_err(|_| E::from("lifecycle source closed"))?;
+            let Some(epoch) = desired.epoch() else {
+                tokio::select! {
+                    () = self.stop.cancelled() => return Ok(()),
+                    result = updates.changed() => result.map_err(|_| E::from("lifecycle source closed"))?,
+                }
+                continue;
+            };
+            let began = Instant::now();
+            let startup = {
+                let future = start().instrument(self.observer.span(Stage::Startup));
+                tokio::pin!(future);
+                tokio::select! {
+                    biased;
+                    () = self.stop.cancelled() => timeout(self.limits.startup_grace, &mut future).await,
+                    result = timeout(self.limits.startup, &mut future) => result,
+                }
+                .map_err(|_| E::from("relay initialization timed out"))
+                .and_then(|result| result)
+            };
+            let generation = match startup {
+                Ok(generation) => generation,
+                Err(error) => {
+                    self.observer.event(Event::StartupFailed(began.elapsed()));
+                    if self.current() == Phase::Terminating {
+                        return self.terminal(Err(error)).await;
+                    }
+                    return Err(error);
+                }
+            };
+            let closed = CancellationToken::new();
+            let close = closed.clone().drop_guard();
+            let stopped = tokio::select! {
+                biased;
+                () = self.stop.cancelled() => false,
+                () = generation.monitor(&self.observer) => true,
+                () = async {
+                    // Warmup and active sockets receive distinct gates even
+                    // when they share a single verified generation.
+                    let mut prior = None;
+                    loop {
+                        let phase = (self.phase)(&updates.borrow_and_update());
+                        if phase.epoch() != Some(epoch) || updates.has_changed().is_err() {
+                            return;
+                        }
+                        if prior != Some(phase) {
+                            let route = generation.route(self.gate(phase, &closed));
+                            drop(publish.send_replace(Some(route)));
+                            if matches!(phase, Phase::Active(_)) {
+                                self.observer.event(Event::Active(began.elapsed()));
+                            }
+                            prior = Some(phase);
+                        }
+                        if updates.changed().await.is_err() {
+                            return;
+                        }
+                    }
+                } => false,
+            };
+            drop(close);
+            drop(publish.send_replace(None));
+            self.observer.event(Event::Inactive);
+            // Never cancel cleanup on reactivation. The next iteration reads
+            // the latest desired epoch only after all fenced leases are released.
+            let result = generation
+                .retire(self.limits, &self.observer)
+                .instrument(self.observer.span(Stage::Drain))
+                .await
+                .map_err(E::from);
+            if self.current() == Phase::Terminating {
+                return self.terminal(result).await;
+            }
+            result?;
+            if stopped && !self.stop.is_cancelled() && self.current().epoch() == Some(epoch) {
+                return Err("relay stopped unexpectedly".into());
+            }
+        }
+    }
+}
