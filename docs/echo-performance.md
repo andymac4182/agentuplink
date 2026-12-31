@@ -604,6 +604,28 @@ bytes in these samples are totals over the run. The memory tests use
   2,048 cases agreed on outcomes, snapshots and delivery. The isolated
   comparison kept the 24-byte representation.
 
+## Local acceptance on the measured implementation
+
+The measured working tree passed formatting, strict workspace Clippy and
+the locked workspace run with 6,712 tests passed and 417 ignored across
+290 batches. The tracked input fingerprint for all three checks was
+`40927c2f0668a26b506cc057220f2b3c8414a54084c9c9077cc42a28d2b578bc`.
+
+The Redis catalog and M1 restart checks passed. M2 passed three
+300-second rotations. M3 passed with a 16 MiB payload through a non-owner
+relay, and the M4, M8 and M6 authority and restart checks passed. The
+separate MASQUE build passed strict Clippy, socket fault coverage and
+three 300-second rotations, and the M0 run passed all 25 gates and their
+25 failure witnesses.
+
+The full M7 rerun passed 91 of 92 gates, including both saturation fixtures
+and signed authority recovery. The final OG-02 gate stopped when its
+queue-saturation child received HTTP 503 while opening an authorized
+stream. That run did not capture the refusal reason. A focused rerun with
+the same compiled inputs passed all ten OG-02 cases. The full M7 invocation
+remains open, and this evidence belongs to the measured working tree and
+its fixture revisions.
+
 ## Reproduction
 
 Use the repository toolchain, a local Redis executable, OpenSSL and Python
