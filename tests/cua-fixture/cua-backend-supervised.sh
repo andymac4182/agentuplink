@@ -156,7 +156,11 @@ port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0))
 server=$!
 
 adapter=""
-if [ -n "$lost_answer_nonce" ]; then
+adapter_nonce="$lost_answer_nonce"
+if [ "$process_loss_active" = 1 ]; then
+  adapter_nonce="$process_loss_nonce"
+fi
+if [ -n "$adapter_nonce" ]; then
   cleanup_lost_children() {
     status=$?
     trap - EXIT HUP INT TERM
@@ -207,18 +211,29 @@ for _ in $(seq 1 120); do
 done
 [ "${up}" = 1 ] || { kill "${server}" 2>/dev/null; echo "cua-backend-supervised: /status never answered" >&2; exit 1; }
 
+if [ -n "$process_loss_nonce" ]; then
+  process_loss_generation="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+  if [ -n "$process_loss_previous_generation" ]; then
+    process_loss_replacement="${process_loss_prefix}.replacement-${process_loss_previous_generation}"
+    printf '%s %s %s replacement\n' "$process_loss_nonce" "$process_loss_previous_generation" "$process_loss_generation" >"${process_loss_replacement}.tmp"
+    mv "${process_loss_replacement}.tmp" "$process_loss_replacement"
+  fi
+  printf '%s\n' "$process_loss_generation" >"${process_loss_generation_file}.tmp"
+  mv "${process_loss_generation_file}.tmp" "$process_loss_generation_file"
+fi
 address_port="$port"
-if [ -n "$lost_answer_nonce" ]; then
+if [ -n "$adapter_nonce" ]; then
   adapter_port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
   if [ "$adapter_port" = "$port" ]; then
     echo "cua-backend-supervised: adapter port collided with backend port" >&2
     exit 1
   fi
-  python3 /opt/cua-fixture/cua-lost-answer.py \
-    --address-file "$address_file" \
-    --nonce "$lost_answer_nonce" \
-    --backend-port "$port" \
-    --bind-port "$adapter_port" &
+  set -- --address-file "$address_file" --nonce "$adapter_nonce" \
+    --backend-port "$port" --bind-port "$adapter_port"
+  if [ "$process_loss_active" = 1 ]; then
+    set -- "$@" --process-loss-generation "$process_loss_generation"
+  fi
+  python3 /opt/cua-fixture/cua-lost-answer.py "$@" &
   adapter=$!
   adapter_up=0
   for _ in $(seq 1 40); do
@@ -242,16 +257,6 @@ if [ -n "$test_nonce" ]; then
   generation="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
   printf '%s\n' "$generation" >"${generation_file}.tmp"
   mv "${generation_file}.tmp" "$generation_file"
-fi
-if [ -n "$process_loss_nonce" ]; then
-  process_loss_generation="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
-  if [ -n "$process_loss_previous_generation" ]; then
-    process_loss_replacement="${process_loss_prefix}.replacement-${process_loss_previous_generation}"
-    printf '%s %s %s replacement\n' "$process_loss_nonce" "$process_loss_previous_generation" "$process_loss_generation" >"${process_loss_replacement}.tmp"
-    mv "${process_loss_replacement}.tmp" "$process_loss_replacement"
-  fi
-  printf '%s\n' "$process_loss_generation" >"${process_loss_generation_file}.tmp"
-  mv "${process_loss_generation_file}.tmp" "$process_loss_generation_file"
 fi
 printf '127.0.0.1:%s' "${address_port}" >"${address_file}.tmp"
 mv "${address_file}.tmp" "${address_file}"
@@ -335,6 +340,7 @@ if [ -n "$process_loss_nonce" ] && [ "$process_loss_active" = 1 ]; then
   wait "${server}"
   process_loss_status=$?
   set -e
+  server=""
   if [ "$process_loss_triggered" = 1 ]; then
     process_loss_retired="${process_loss_prefix}.retired-${process_loss_generation}"
     printf '%s %s signaled %s\n' "$process_loss_nonce" "$process_loss_generation" "$process_loss_status" >"${process_loss_retired}.tmp"

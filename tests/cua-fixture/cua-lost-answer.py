@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixed loopback CUA adapter for the opted-in M5 lost-answer guest test.
+"""Fixed loopback CUA adapter for opted-in M5 guest fault tests.
 
 The only trigger is ADDRESS_FILE.m5-lost-NONCE.arm. No HTTP request can arm
 the fault. This process accepts only the pinned CUA health, discovery and
@@ -19,6 +19,7 @@ import socket
 import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -28,6 +29,7 @@ MAX_REQUEST_BYTES = 64 * 1024
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 BACKEND_TIMEOUT_SECONDS = 30
 HANDLER_TIMEOUT_SECONDS = 35
+PROCESS_LOSS_HOLD_SECONDS = 8
 DISCOVERY_PATH = "/commands"
 HEALTH_PATH = "/status"
 COMMAND_PATH = "/cmd"
@@ -115,7 +117,7 @@ class FaultState:
     """Nonce-scoped one-shot state with payload-free atomic evidence."""
 
     def __init__(self, address_file: str | os.PathLike[str], nonce: str,
-                 *, run_id: str | None = None):
+                 *, run_id: str | None = None, process_loss_generation: str | None = None):
         if not valid_nonce(nonce):
             raise ValueError("invalid M5 lost-answer nonce")
         self.arm_path, self.evidence_path = evidence_paths(address_file, nonce)
@@ -125,6 +127,12 @@ class FaultState:
             raise ValueError("invalid M5 lost-answer run id")
         self.nonce = nonce
         self.run_id = run_id or secrets.token_hex(16)
+        if process_loss_generation is not None and RUN_ID_PATTERN.fullmatch(process_loss_generation) is None:
+            raise ValueError("invalid backend generation")
+        self.process_loss_generation = process_loss_generation
+        self.process_loss_marker = Path(f"{os.fspath(address_file)}.m5-process-loss-{nonce}.success")
+        if process_loss_generation is not None and os.path.lexists(self.process_loss_marker):
+            raise FileExistsError("stale process-loss marker")
         self.armed = False
         self.armed_click_dispatches = 0
         self.replies_dropped = 0
@@ -158,6 +166,18 @@ class FaultState:
             self.backend_succeeded = False
             return False
         return True
+
+    def hold_reply_for_process_loss(self) -> None:
+        generation = self.process_loss_generation
+        if generation is None:
+            return
+        with tempfile.NamedTemporaryFile(dir=self.process_loss_marker.parent) as marker:
+            marker.write(f"click-success {self.nonce} {generation}\n".encode("ascii"))
+            marker.flush()
+            os.link(marker.name, self.process_loss_marker)
+        # The wrapper shuts this adapter down after joining the backend.
+        # An unconsumed marker must never release a successful reply.
+        time.sleep(PROCESS_LOSS_HOLD_SECONDS)
 
     def _write_evidence(self) -> None:
         document = {
@@ -314,7 +334,10 @@ class AdapterHandler(http.server.BaseHTTPRequestHandler):
         if left_click and armed_dispatch:
             successful = backend_click_succeeded(status, response_body)
             if self.server.fault_state.should_drop_successful_reply(successful):
-                self._close_without_response()
+                try:
+                    self.server.fault_state.hold_reply_for_process_loss()
+                finally:
+                    self._close_without_response()
                 return
         self._respond(status, response_body, content_type)
 
@@ -349,6 +372,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--nonce", required=True)
     parser.add_argument("--backend-port", required=True, type=int)
     parser.add_argument("--bind-port", required=True, type=int)
+    parser.add_argument("--process-loss-generation")
     args = parser.parse_args(argv)
     if not valid_nonce(args.nonce):
         parser.error("nonce must be exactly 12 lowercase hexadecimal characters")
@@ -362,7 +386,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     try:
-        state = FaultState(args.address_file, args.nonce)
+        state = FaultState(args.address_file, args.nonce,
+                           process_loss_generation=args.process_loss_generation)
         server = AdapterServer(args.bind_port, args.backend_port, state)
     except (FileExistsError, OSError, ValueError):
         print("cua-lost-answer: refusing stale evidence or unavailable loopback port",

@@ -72,6 +72,41 @@ class AdapterLoopbackTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_port
 
+    def test_process_loss_publishes_only_after_success_and_withholds_reply(self):
+        replies = iter((FAILURE, SUCCESS))
+
+        class Backend(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                reply = next(replies)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+        backend_port = self.serve(http.server.HTTPServer(("127.0.0.1", 0), Backend))
+        with tempfile.TemporaryDirectory() as directory:
+            address = Path(directory) / "backend.address"
+            generation = "f" * 32
+            state = MODULE.FaultState(address, NONCE, process_loss_generation=generation)
+            state.arm_path.write_text(NONCE + "\n")
+            port = self.serve(MODULE.AdapterServer(0, backend_port, state))
+            payload = b'{"command":"left_click","params":{"x":1,"y":2}}'
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=1)
+            self.addCleanup(connection.close)
+            connection.request("POST", "/cmd", payload, {"Content-Type": "application/json"})
+            self.assertEqual(connection.getresponse().read(), FAILURE)
+            self.assertFalse(state.process_loss_marker.exists())
+            with patch.object(MODULE, "PROCESS_LOSS_HOLD_SECONDS", 0):
+                connection.request("POST", "/cmd", payload, {"Content-Type": "application/json"})
+                with self.assertRaises(http.client.RemoteDisconnected):
+                    connection.getresponse()
+            self.assertEqual(state.process_loss_marker.read_bytes(),
+                             f"click-success {NONCE} {generation}\n".encode("ascii"))
+
     def test_drop_real_chunked_reply_after_execution_then_read_again(self):
         calls = []
 

@@ -688,6 +688,9 @@ c23_wait_for_replacement "$address_file"
             source = (Path(demo.__file__).resolve().parent.parent
                       / "tests/cua-fixture/cua-backend-supervised.sh").read_text()
             source = source.replace("/usr/local/bin/cua-server-start", f'"{server_start}"')
+            adapter = root / "fake-adapter.py"
+            adapter.write_text("import time\ntime.sleep(60)\n")
+            source = source.replace("/opt/cua-fixture/cua-lost-answer.py", f'"{adapter}"')
             wrapper = root / "cua-backend-supervised.sh"
             wrapper.write_text(source)
             wrapper.chmod(0o755)
