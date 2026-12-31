@@ -2829,6 +2829,31 @@ compares against the contemporary stock build. The combined patch
 remains experimental pending a comparison that isolates removing the
 unused single-dial resumption store from changing the codec buffers.
 
+#### Resumption-only allocation attribution
+
+A follow-up modifies only Redis 1.8.6's Tokio TLS dial to disable
+resumption storage for its single-use rustls configuration. It keeps
+the registry codec's initial buffer sizes. Both release builds use
+`a3d01b6fc`, with the registry Redis build as control. Run a separate
+fixture for each build with 64 × 1 KiB and 16 rounds. Enable
+`MallocStackLogging=1` on the servers and take
+`malloc_history PID -forkCorpse -noContent -allBySize` snapshots when
+authenticated and idle and when all consumer streams are open. The
+two fixtures verified 2,048 exchanges.
+
+| Relay allocation stack group | Ready stock, bytes | Ready resumption-only, bytes | Open stock, bytes | Open resumption-only, bytes |
+| --- | ---: | ---: | ---: | ---: |
+| `10Resumption` and `create_rustls_config` | 173,184 | 0 | 173,184 | 0 |
+| `handle_new_ticket` | 138,336 | 0 | 138,336 | 0 |
+| `10Resumption` and `9Connector9transport` | 15,744 | 15,744 | 15,744 | 15,744 |
+| `8deframer` | 123,040 | 123,040 | 460,960 | 460,960 |
+
+Sum the byte totals of matching allocation stack lines. The first two
+groups have no shared lines and account for 304.2 KiB of retained
+allocations. The alternate transport's reused configuration keeps its
+cache. These instrumented runs attribute allocations and are excluded
+from throughput and resource timing comparisons.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
