@@ -1510,6 +1510,17 @@ impl HttpBackend {
         }
     }
 
+    /// Check the process handle itself. The recorded start count alone
+    /// cannot distinguish a live fixture from one that exited during a case.
+    pub(crate) fn original_process_is_live(&mut self) -> Result<bool> {
+        let (Some(child), [pid]) = (self.child.as_mut(), self.pids.as_slice()) else {
+            return Ok(false);
+        };
+        Ok(self.starts == 1
+            && child.id() == Some(*pid)
+            && child.try_wait().map_err(HarnessError::Io)?.is_none())
+    }
+
     /// Wait, bounded, for the backend process to exit.
     pub async fn wait_exit(&mut self, bound: Duration) -> bool {
         let Some(child) = self.child.as_mut() else {

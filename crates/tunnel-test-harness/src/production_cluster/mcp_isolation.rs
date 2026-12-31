@@ -45,9 +45,12 @@
 //!
 //! All payloads, credentials and processes are synthetic.
 
+mod correlation;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio_util::task::AbortOnDropHandle;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, StreamBody};
@@ -111,7 +114,7 @@ pub const CORRELATION_CALLS: usize = 6;
 /// doubles would collapse two distinct IDs into one.
 pub const COLLIDING_IDS: [&str; CORRELATION_CALLS] = [
     "9007199254740993",
-    "9007199254740994",
+    "9007199254740992",
     "1",
     "\"shared-a\"",
     "\"shared-b\"",
@@ -126,14 +129,13 @@ pub const ISOLATION_LOG_COUNT: u64 = 4;
 pub const ROTATION_SPAN: u64 = 3;
 /// The OPEN journal bound on the reused device session (M7-C82).
 ///
-/// Derived, not tuned.  The correlation case issues two adjacent bursts of
+/// Derived, not tuned.  The correlation case starts with two adjacent bursts of
 /// `CORRELATION_CALLS` calls per principal — `CORRELATION_CALLS * 2` streams
 /// each — and the second burst can begin while the first burst's
 /// `STREAM_FORGET`s are still in flight, so both bursts may be unreclaimed at
-/// once: `CORRELATION_CALLS * 4`.  Nothing in the run can exceed that, and it
-/// is far under `MAX_JOURNAL_ENTRIES`, so the rule still says what it is meant
-/// to say — the journal is a function of concurrency, not of the roughly
-/// seventy streams the run serves on one session.
+/// once. The shared-backend burst is the same size and follows the progress
+/// calls and session handshakes. Keep the same two-burst ceiling across all
+/// three routes so an accumulation of unreclaimed streams still fails the run.
 pub const JOURNAL_ENTRY_BOUND: usize = CORRELATION_CALLS * 4;
 const JOURNAL_TRACKED_ENTRIES: usize = tunnel_protocol::control_journal::MAX_JOURNAL_ENTRIES;
 
@@ -192,7 +194,7 @@ const MEMBERSHIP_RESIGN_SPACING: Duration = Duration::from_secs(15);
 
 /// What this gate does not prove.  Recorded rather than faked.
 pub const NOT_COVERED: [&str; 3] = [
-    "server-to-client JSON-RPC requests (sampling/createMessage, elicitation/create, MRTR input): the pinned fixture issues none, so colliding server-to-client request IDs are unproven (M3-13)",
+    "server-to-client JSON-RPC requests across different principals: the cloud-client gate exercises simultaneous sessions under one principal (M3-13)",
     "Origin validation and the MCP authorization profile, including token audience checks at the export (M3-11)",
     "Last-Event-ID resume across the cluster: by decision the stdio export offers none, and the Streamable HTTP export forwards the header to its backend; both are pinned by tunnel-mcp-fixture tests, not by this gate (M3-10)",
 ];
@@ -1288,75 +1290,6 @@ fn current_meta() -> Value {
     })
 }
 
-/// The exact text the fixture's `echo` returns for these arguments, as the
-/// gate reconstructs it: the echoed arguments must be there verbatim.
-fn echo_matches(message: &Value, arguments: &Value) -> bool {
-    message["result"]["content"]
-        .as_array()
-        .and_then(|blocks| blocks.first())
-        .and_then(|block| block["text"].as_str())
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .is_some_and(|echoed| echoed["arguments"] == *arguments)
-}
-
-/// The shared Streamable HTTP correlation case also requires the backend to
-/// echo the colliding progress token with the caller's own arguments.
-fn echo_matches_with_progress_token(
-    message: &Value,
-    arguments: &Value,
-    progress_token: &str,
-) -> bool {
-    if message["jsonrpc"] != "2.0"
-        || message.get("method").is_some()
-        || message.get("error").is_some()
-        || !echo_matches(message, arguments)
-    {
-        return false;
-    }
-    message["result"]["content"]
-        .as_array()
-        .and_then(|blocks| blocks.first())
-        .and_then(|block| block["text"].as_str())
-        .and_then(|text| serde_json::from_str::<Value>(text).ok())
-        .is_some_and(|echoed| echoed["meta"]["progressToken"].as_str() == Some(progress_token))
-}
-
-/// Validate every progress update and the final response in one principal's
-/// Streamable HTTP POST stream. The two principals intentionally share both
-/// the JSON-RPC ID and token, while different step counts make crossed update
-/// streams observable.
-fn progress_stream_matches(answer: &Answer, id: &str, progress_token: &str, steps: usize) -> bool {
-    if answer.status != 200 {
-        return false;
-    }
-    let messages = answer.messages();
-    if messages.len() != steps + 1 {
-        return false;
-    }
-    let updates_match = messages
-        .iter()
-        .take(steps)
-        .enumerate()
-        .all(|(index, message)| {
-            message["jsonrpc"] == "2.0"
-                && message.get("id").is_none()
-                && message["method"] == "notifications/progress"
-                && message.get("result").is_none()
-                && message.get("error").is_none()
-                && message["params"]["progressToken"].as_str() == Some(progress_token)
-                && message["params"]["progress"].as_f64() == Some((index + 1) as f64)
-                && message["params"]["total"].as_f64() == Some(steps as f64)
-        });
-    let final_matches = messages.last().is_some_and(|message| {
-        message["jsonrpc"] == "2.0"
-            && message.get("method").is_none()
-            && id_matches(message, id)
-            && message.get("error").is_none()
-            && message["result"]["content"][0]["text"] == "done"
-    });
-    updates_match && final_matches
-}
-
 /// Compare a JSON-RPC ID with the literal token the request carried.
 fn id_matches(message: &Value, literal: &str) -> bool {
     message
@@ -1599,7 +1532,7 @@ impl Gate<'_> {
         &self,
         gate: &str,
         what: &str,
-        call: &mut tokio::task::JoinHandle<Result<Answer>>,
+        call: &mut AbortOnDropHandle<Result<Answer>>,
     ) -> Result<()> {
         let marker = self.markers(SERVICE_2025).join(format!("waiting-{gate}"));
         let started = tokio::select! {
@@ -2290,360 +2223,6 @@ impl Gate<'_> {
         Ok(evidence)
     }
 
-    // ---- case: correlation --------------------------------------------------
-
-    async fn correlation(
-        &mut self,
-        alice: &Consumer,
-        bob: &Consumer,
-        alice_session: &str,
-        bob_session: &str,
-    ) -> Result<CorrelationEvidence> {
-        let legacy_uri = self.uri(SERVICE_2025);
-        let current_uri = self.uri(SERVICE_2026);
-        let mut evidence = CorrelationEvidence {
-            calls_per_principal: CORRELATION_CALLS,
-            ..CorrelationEvidence::default()
-        };
-
-        // (a) Sessionless 2026: both principals reuse every ID at once.
-        let mut tasks = Vec::new();
-        for (consumer, who) in [(alice, "alice"), (bob, "bob")] {
-            for id in COLLIDING_IDS {
-                let arguments = json!({"who": who, "id": id});
-                let consumer = consumer.clone();
-                let uri = current_uri.clone();
-                let body = call_body(id, "echo", &arguments, Some(current_meta()));
-                tasks.push(tokio::spawn(async move {
-                    let answer = consumer
-                        .send("POST", &uri, &current_headers("echo"), body_stream(body))
-                        .await;
-                    (id, arguments, answer)
-                }));
-            }
-        }
-        let mut sessionless_exact = true;
-        for task in tasks {
-            let (id, arguments, answer) = task
-                .await
-                .map_err(|error| HarnessError::Process(format!("sessionless join: {error}")))?;
-            let answer = answer?;
-            evidence.answers += 1;
-            let ok = answer.status == 200
-                && answer.final_message().is_some_and(|message| {
-                    id_matches(&message, id) && echo_matches(&message, &arguments)
-                });
-            if !ok {
-                sessionless_exact = false;
-                evidence.misrouted += 1;
-            }
-        }
-        evidence.sessionless_exact = sessionless_exact;
-
-        // (b) 2025 sessions: the same IDs and the same progress tokens on two
-        // sessions of two principals, all in flight at once.
-        let mut tasks = Vec::new();
-        for (consumer, session, who) in [(alice, alice_session, "alice"), (bob, bob_session, "bob")]
-        {
-            for id in COLLIDING_IDS {
-                let arguments = json!({"who": who, "id": id});
-                let consumer = consumer.clone();
-                let uri = legacy_uri.clone();
-                let session = session.to_owned();
-                // The progress token collides across sessions and principals
-                // deliberately; it is unique only within one session.
-                let meta = json!({"progressToken": format!("token-{id}")});
-                let body = call_body(id, "echo", &arguments, Some(meta));
-                tasks.push(tokio::spawn(async move {
-                    let answer = consumer
-                        .send(
-                            "POST",
-                            &uri,
-                            &legacy_headers(Some(&session)),
-                            body_stream(body),
-                        )
-                        .await;
-                    (id, arguments, answer)
-                }));
-            }
-        }
-        let mut session_exact = true;
-        for task in tasks {
-            let (id, arguments, answer) = task
-                .await
-                .map_err(|error| HarnessError::Process(format!("session join: {error}")))?;
-            let answer = answer?;
-            evidence.answers += 1;
-            let ok = answer.status == 200
-                && answer.final_message().is_some_and(|message| {
-                    id_matches(&message, id) && echo_matches(&message, &arguments)
-                });
-            if !ok {
-                session_exact = false;
-                evidence.misrouted += 1;
-            }
-        }
-        evidence.session_exact = session_exact;
-
-        // (c) Colliding progress tokens follow their own request: a `progress`
-        // call on each session with the same token must see its own events.
-        let token = json!({"progressToken": "shared-progress-token"});
-        let progress_body = |who: &str| {
-            call_body(
-                "77",
-                "progress",
-                &json!({"steps": 3, "who": who}),
-                Some(token.clone()),
-            )
-        };
-        let alice_progress_headers = legacy_headers(Some(alice_session));
-        let bob_progress_headers = legacy_headers(Some(bob_session));
-        let (alice_progress, bob_progress) = tokio::join!(
-            alice.send(
-                "POST",
-                &legacy_uri,
-                &alice_progress_headers,
-                body_stream(progress_body("alice")),
-            ),
-            bob.send(
-                "POST",
-                &legacy_uri,
-                &bob_progress_headers,
-                body_stream(progress_body("bob")),
-            ),
-        );
-        let progress_ok = |answer: &Answer| {
-            let values: Vec<f64> = answer
-                .messages()
-                .iter()
-                .filter(|message| message["method"] == "notifications/progress")
-                .filter_map(|message| message["params"]["progress"].as_f64())
-                .collect();
-            answer.status == 200
-                && values == vec![1.0, 2.0, 3.0]
-                && answer
-                    .final_message()
-                    .is_some_and(|message| id_matches(&message, "77"))
-        };
-        let alice_progress = alice_progress?;
-        let bob_progress = bob_progress?;
-        evidence.progress_exact = progress_ok(&alice_progress) && progress_ok(&bob_progress);
-
-        // (d) Repeat the colliding IDs and tokens through the legacy
-        // Streamable HTTP export. Its two principal-bound sessions share the
-        // one backend process started by `run`; no stdio child can isolate
-        // these requests on their behalf.
-        let streamable_uri = self.uri(SERVICE_HTTP_2025);
-        let streamable_alice_session = self.open_session(alice, &streamable_uri).await?;
-        let streamable_bob_session = self.open_session(bob, &streamable_uri).await?;
-        evidence.streamable_http_sessions_distinct =
-            streamable_alice_session != streamable_bob_session;
-
-        let mut tasks = Vec::with_capacity(CORRELATION_CALLS * 2);
-        let mut calls_by_principal = [0_usize; 2];
-        for (principal, consumer, session, who) in [
-            (0, alice, streamable_alice_session.as_str(), "alice"),
-            (1, bob, streamable_bob_session.as_str(), "bob"),
-        ] {
-            for id in COLLIDING_IDS {
-                let arguments = json!({"who": who, "id": id});
-                let progress_token = format!("streamable-{id}");
-                let body = call_body(
-                    id,
-                    "echo",
-                    &arguments,
-                    Some(json!({"progressToken": progress_token.clone()})),
-                );
-                let consumer = consumer.clone();
-                let uri = streamable_uri.clone();
-                let session = session.to_owned();
-                let progress_token = progress_token.clone();
-                calls_by_principal[principal] += 1;
-                tasks.push(tokio::spawn(async move {
-                    let answer = consumer
-                        .send(
-                            "POST",
-                            &uri,
-                            &legacy_headers(Some(&session)),
-                            body_stream(body),
-                        )
-                        .await;
-                    (principal, id, arguments, progress_token, answer)
-                }));
-            }
-        }
-        evidence.streamable_http_calls_by_principal = calls_by_principal;
-        let mut result_exact = [true; 2];
-        for task in tasks {
-            let (principal, id, arguments, progress_token, answer) = task
-                .await
-                .map_err(|error| HarnessError::Process(format!("shared HTTP join: {error}")))?;
-            let answer = answer?;
-            evidence.streamable_http_answers += 1;
-            let exact = answer.status == 200
-                && answer.messages().len() == 1
-                && answer.final_message().is_some_and(|message| {
-                    id_matches(&message, id)
-                        && echo_matches_with_progress_token(&message, &arguments, &progress_token)
-                });
-            if !exact {
-                result_exact[principal] = false;
-                evidence.streamable_http_misrouted += 1;
-            }
-        }
-        evidence.streamable_http_results_exact = result_exact;
-
-        // Both requests carry the same ID and progress token at once. Their
-        // different totals let the evidence identify which principal's
-        // updates arrived on each POST stream.
-        const SHARED_HTTP_PROGRESS_TOKEN: &str = "shared-streamable-progress-token";
-        let mut progress_tasks = Vec::with_capacity(2);
-        for (principal, consumer, session, who, steps) in [
-            (
-                0,
-                alice,
-                streamable_alice_session.as_str(),
-                "alice",
-                2_usize,
-            ),
-            (1, bob, streamable_bob_session.as_str(), "bob", 3_usize),
-        ] {
-            let progress_token = SHARED_HTTP_PROGRESS_TOKEN.to_owned();
-            let body = call_body(
-                "77",
-                "progress",
-                &json!({"steps": steps, "who": who}),
-                Some(json!({"progressToken": progress_token.clone()})),
-            );
-            let consumer = consumer.clone();
-            let uri = streamable_uri.clone();
-            let session = session.to_owned();
-            progress_tasks.push(tokio::spawn(async move {
-                let answer = consumer
-                    .send(
-                        "POST",
-                        &uri,
-                        &legacy_headers(Some(&session)),
-                        body_stream(body),
-                    )
-                    .await;
-                (principal, steps, progress_token, answer)
-            }));
-        }
-        let mut progress_exact = [true; 2];
-        for task in progress_tasks {
-            let (principal, steps, progress_token, answer) = task.await.map_err(|error| {
-                HarnessError::Process(format!("shared HTTP progress join: {error}"))
-            })?;
-            let answer = answer?;
-            evidence.streamable_http_answers += 1;
-            if !progress_stream_matches(&answer, "77", &progress_token, steps) {
-                progress_exact[principal] = false;
-                evidence.streamable_http_misrouted += 1;
-            }
-        }
-        evidence.streamable_http_progress_exact = progress_exact;
-
-        // End both shared-backend sessions and confirm that each one is no
-        // longer usable before the stdio duplicate probes continue.
-        for (consumer, session) in [
-            (alice, streamable_alice_session.as_str()),
-            (bob, streamable_bob_session.as_str()),
-        ] {
-            let delete_headers = [
-                ("mcp-protocol-version", "2025-11-25"),
-                (tunnel_mcp::headers::MCP_SESSION_ID, session),
-            ];
-            let deleted = consumer
-                .send("DELETE", &streamable_uri, &delete_headers, empty())
-                .await?;
-            let after_delete = consumer
-                .send(
-                    "POST",
-                    &streamable_uri,
-                    &legacy_headers(Some(session)),
-                    body_stream(call_body(
-                        "98",
-                        "echo",
-                        &json!({"phase": "after-delete"}),
-                        None,
-                    )),
-                )
-                .await?;
-            if (200..300).contains(&deleted.status) && after_delete.status == 404 {
-                evidence.streamable_http_sessions_ended += 1;
-            }
-        }
-
-        // (e) A genuine duplicate on one stdio session is refused while the first
-        // is in flight: the same ID, and separately the same progress token.
-        let held = call_body(
-            "\"held\"",
-            "gate",
-            &json!({"label": "dup"}),
-            Some(json!({"progressToken": "duplicate-token"})),
-        );
-        let uri = legacy_uri.clone();
-        let session = alice_session.to_owned();
-        let holder = {
-            let consumer = alice.clone();
-            tokio::spawn(async move {
-                consumer
-                    .send(
-                        "POST",
-                        &uri,
-                        &legacy_headers(Some(&session)),
-                        body_stream(held),
-                    )
-                    .await
-            })
-        };
-        let mut holder = holder;
-        self.wait_hold_started("gatedup", "the duplicate-probe hold", &mut holder)
-            .await?;
-        let duplicate_id = alice
-            .send(
-                "POST",
-                &legacy_uri,
-                &legacy_headers(Some(alice_session)),
-                body_stream(call_body(
-                    "\"held\"",
-                    "echo",
-                    &json!({"duplicate": "id"}),
-                    None,
-                )),
-            )
-            .await?;
-        evidence.duplicate_id_status = duplicate_id.status;
-        let duplicate_token = alice
-            .send(
-                "POST",
-                &legacy_uri,
-                &legacy_headers(Some(alice_session)),
-                body_stream(call_body(
-                    "\"other\"",
-                    "echo",
-                    &json!({"duplicate": "token"}),
-                    Some(json!({"progressToken": "duplicate-token"})),
-                )),
-            )
-            .await?;
-        evidence.duplicate_token_status = duplicate_token.status;
-        std::fs::write(self.markers(SERVICE_2025).join("release-gatedup"), b"go")
-            .map_err(HarnessError::Io)?;
-        let released = timeout(WAIT, holder)
-            .await
-            .map_err(|_| HarnessError::Timeout("the duplicate-probe hold never released".into()))?
-            .map_err(|error| HarnessError::Process(format!("hold join: {error}")))??;
-        if released.status != 200 {
-            return Err(HarnessError::Process(format!(
-                "the duplicate-probe hold answered {}",
-                released.status
-            )));
-        }
-        Ok(evidence)
-    }
-
     // ---- case: revocation ---------------------------------------------------
 
     async fn revocation(
@@ -2686,7 +2265,7 @@ impl Gate<'_> {
                     .await
             })
         };
-        let mut in_flight = in_flight;
+        let mut in_flight = AbortOnDropHandle::new(in_flight);
         self.wait_hold_started("gaterevoke", "the revocation hold", &mut in_flight)
             .await?;
         let dispatched_before = self.export(SERVICE_2025).dispatched;
@@ -2898,7 +2477,7 @@ impl Gate<'_> {
                     .await
             })
         };
-        let mut call = call;
+        let mut call = AbortOnDropHandle::new(call);
         self.wait_hold_started("gatespan", "the spanning call", &mut call)
             .await?;
         let anchor_to_dispatch_ms = anchored_at.elapsed().as_millis();
@@ -3294,8 +2873,6 @@ async fn run(
         .cloned()
         .ok_or_else(|| HarnessError::InvalidInput("HTTP marker directory missing".into()))?;
     let mut http_backend = HttpBackend::start(&fixture, &http_marker_dir, true).await?;
-    let http_backend_starts_at_setup = http_backend.starts;
-    let http_backend_pids_at_setup = http_backend.pids.clone();
     let base = std::fs::read_to_string(&device_profile.config_path).map_err(HarnessError::Io)?;
     let text = device_config_text(&base, &wanted, &fixture, &marker_dirs, &http_backend)?;
     let mut config = tunnel_exit_node::ConnectConfig::parse(&text)
@@ -3455,10 +3032,7 @@ async fn run(
             .correlation(&alice, &bob, &alice_session, &bob_session)
             .await?;
         evidence.correlation.streamable_http_backend_process_stable =
-            http_backend_starts_at_setup == 1
-                && http_backend_pids_at_setup.len() == 1
-                && http_backend.starts == http_backend_starts_at_setup
-                && http_backend.pids == http_backend_pids_at_setup;
+            http_backend.original_process_is_live()?;
 
         eprintln!(
             "MCP isolation gate: revocation at {} ms",

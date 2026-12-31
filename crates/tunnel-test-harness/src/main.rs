@@ -3481,6 +3481,18 @@ pub(crate) async fn main() -> ExitCode {
                         evidence.correlation.answers,
                         evidence.correlation.misrouted,
                     );
+                    let shared = &evidence.correlation;
+                    println!(
+                        "M3 MCP isolation shared HTTP correlation: distinct_sessions={} original_process_live={} calls={:?} results_exact={:?} progress_exact={:?} answers={} misrouted={} ended={}",
+                        shared.streamable_http_sessions_distinct,
+                        shared.streamable_http_backend_process_stable,
+                        shared.streamable_http_calls_by_principal,
+                        shared.streamable_http_results_exact,
+                        shared.streamable_http_progress_exact,
+                        shared.streamable_http_answers,
+                        shared.streamable_http_misrouted,
+                        shared.streamable_http_sessions_ended,
+                    );
                     println!(
                         "M3 MCP isolation revocation: baseline={} in_flight({} {} {} withdrawn_in={}ms) after({} {} {}) within={}ms dispatched_after={} sibling_served={} device_session_survived={} revoked_session_unreachable={} revoked_sessions_ended={} session_ended_within={}ms",
                         evidence.revocation.baseline_status,
