@@ -687,7 +687,10 @@ isolated rerun in 115.10 seconds. The full retry passed its first 11
 gates, including the Redis Cluster tests, restricted membership TLS
 and the online authority case. On its twelfth gate, Cargo could not
 write the Redis build artifact because the shared volume was full.
-The combined live qualification remains open.
+After disk space recovered, the same build passed the three-relay
+saturation case and all ten OG-02 diagnostic cases using the prebuilt
+harness. The remaining M7 gates resumed from gate 12 on the same
+revision.
 
 ## Reproduction
 
