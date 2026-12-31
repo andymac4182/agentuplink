@@ -1,8 +1,11 @@
-use super::schema::{MembershipStatus, OwnerLeaseStatus};
+#[cfg(unix)]
+use super::schema::MembershipStatus;
+use super::schema::OwnerLeaseStatus;
 #[cfg(unix)]
 use super::schema::{StatusErrorCode, WireResponse};
 use super::*;
 use chrono::Utc;
+#[cfg(unix)]
 use std::time::Duration;
 use tunnel_relay::{
     MembershipReadiness, MembershipSnapshot, RelayStatusSessionSnapshot,
