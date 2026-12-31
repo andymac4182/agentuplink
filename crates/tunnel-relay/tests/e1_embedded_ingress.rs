@@ -739,7 +739,16 @@ async fn start_http_forward_with_options_and_mount(
         &jsonwebtoken::EncodingKey::from_ed_der(signing.serialized_der()),
     )
     .expect("consumer token");
-    start_http_forward_with_verifier(profile, drop_request_headers, verifier, token).await
+    start_http_forward_fixture(
+        profile,
+        drop_request_headers,
+        verifier,
+        token,
+        options,
+        mount_path_prefix,
+        mount_caller_auth,
+    )
+    .await
 }
 
 async fn start_http_forward_with_verifier(
@@ -747,6 +756,27 @@ async fn start_http_forward_with_verifier(
     drop_request_headers: &[&str],
     verifier: Arc<OidcVerifier>,
     token: String,
+) -> ForwardFixture {
+    start_http_forward_fixture(
+        profile,
+        drop_request_headers,
+        verifier,
+        token,
+        RelayOptions::new,
+        None,
+        None,
+    )
+    .await
+}
+
+async fn start_http_forward_fixture(
+    profile: &str,
+    drop_request_headers: &[&str],
+    verifier: Arc<OidcVerifier>,
+    token: String,
+    options: impl FnOnce(Arc<OidcVerifier>) -> RelayOptions,
+    mount_path_prefix: Option<&str>,
+    mount_caller_auth: Option<Arc<tunnel_catalog::CallerAuth>>,
 ) -> ForwardFixture {
     let (device, device_key_proof) = device_and_proof_config();
     let service_id = Uuid::new_v4();
