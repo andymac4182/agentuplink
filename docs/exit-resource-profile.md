@@ -2544,7 +2544,17 @@ was stopped, and Docker Desktop was recovered with a forced stop
 and restart after its graceful restart timed out. The pinned Redis
 image ran successfully after recovery. The rerun passed the Redis
 restart gate and the signed C243 recovery drill across three configured
-relays. It continues through the rest of M7.
+relays. It passed the first 41 registered gates and stopped at the
+transport gate. The restored UDP path opened an HTTP/3 request, whose
+send half reported an application reset with code zero while finishing.
+Two unrelated builds were active. Quinn's receive half sends stop
+code zero when dropped before it observes stream completion. The
+fixture drops that half after responding without reading request
+completion, so the reset can race the client's FIN. This case uses
+rustls's QUIC handshake API. The buffer patch applies to the separate
+buffered TLS read path. A fixture-only change to await request
+completion is under validation. The transport gate and remaining
+50 gates still need observed passes.
 
 #### Matched 1.5 KiB release versus clean baseline
 
