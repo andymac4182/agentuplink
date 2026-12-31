@@ -2854,6 +2854,36 @@ allocations. The alternate transport's reused configuration keeps its
 cache. These instrumented runs attribute allocations and are excluded
 from throughput and resource timing comparisons.
 
+#### Matched resumption-only release comparison
+
+The [16 matched runs](redis-resumption-resource-a3d01b6fc.csv) use
+`a3d01b6fc` built twice in the same worktree. The candidate applies
+only the `src/aio/tokio.rs` hunk of the
+[compact Redis patch](evidence/redis-1.8.6-compact.patch) using the
+temporary path override. It keeps the stock multiplexed codec buffers.
+The runner uses the control exit and MCP fixture executables in both
+arms. Both workloads use one configured worker per server, four
+alternating pairs and 512 rounds per stream. All 393,216 authenticated
+exchanges passed.
+
+The two-CPU mbx reservation covered 12:17:35–12:21:33 UTC on
+2026-12-31. One-minute host load was 5.09 at the start and 3.15 at the
+end. The Redis and OpenSSL versions and macOS settings match the
+combined patch screen above. Memory sums both processes within each
+sample before taking the median.
+
+| Workload | Instructions/exchange | Switches/exchange | Ready heap KiB | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 674,647 → 673,695 | 0.888 → 0.893 | 2,078 → 1,759 | 2,855 → 2,541 | 240 → 240 | 13,935 → 13,514 | 2.05 → 2.01 |
+| 64 × 1 KiB | 175,484 → 176,469 | 1.187 → 0.973 | 2,078 → 1,759 | 3,445 → 3,133 | 240 → 240 | 24,468 → 28,387 | 2.69 → 2.15 |
+
+Open heap fell in all eight pairs. Switches at 1 KiB fell in all four
+pairs, with an 18.1% median reduction. Instructions changed by less than
+0.6% at either median. This selects the resumption-only variant for
+integration and acceptance testing. The comparison is against the
+contemporary stock release. The clean-baseline fivefold gate and the
+repository checks and acceptance gates remain separate.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
