@@ -334,6 +334,24 @@ publish = false
         with self.assertRaisesRegex(ValueError, "publish = false"):
             MANIFEST.source_inventory(self.source, commit)
 
+    def test_opted_in_registry_package_keeps_its_source_identity(self):
+        workspace = self.source / "Cargo.toml"
+        original = workspace.read_text(encoding="utf-8")
+        workspace.write_text(
+            original + '\n[workspace.metadata.mesh-libraries.package-names]\nmesh-cache = "meshmallow-cache"\n',
+            encoding="utf-8",
+        )
+        workspace.write_text(workspace.read_text(encoding="utf-8").replace(
+            '[patch.crates-io]', 'registry-libraries = ["mesh-cache"]\n[patch.crates-io]',
+        ), encoding="utf-8")
+        package = self.source / "crates/mesh-cache/Cargo.toml"
+        package.write_text(package.read_text(encoding="utf-8").replace(
+            'name = "mesh-cache"', 'name = "meshmallow-cache"',
+        ).replace('publish = false', 'publish = ["crates-io"]'), encoding="utf-8")
+        commit = self.commit()
+        packages, _, _, _ = MANIFEST.source_inventory(self.source, commit)
+        self.assertEqual(packages["mesh-cache"]["package_name"], "meshmallow-cache")
+
     def test_committed_inventory_requires_the_complete_protocol_patch_set(self):
         workspace = self.source / "Cargo.toml"
         original = workspace.read_text(encoding="utf-8")

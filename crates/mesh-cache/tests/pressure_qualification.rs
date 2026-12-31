@@ -1,14 +1,14 @@
 #![cfg(feature = "disk")]
 
-use mesh_cache::{
+use mesh_test_support::qualification::{
+    Counts, FixtureState, Load, RunMetadata, Scenario, ScenarioContext, ScenarioDescriptor,
+    Verdict, run_scenario,
+};
+use meshmallow_cache::{
     admission::TierBudget,
     disk::{DiskError, DiskStore, DiskStoreConfig, IntegrityProvider, Sha256Integrity},
     memory::{AdmittedMemoryError, MemoryStore},
     store::Store,
-};
-use mesh_test_support::qualification::{
-    Counts, FixtureState, Load, RunMetadata, Scenario, ScenarioContext, ScenarioDescriptor,
-    Verdict, run_scenario,
 };
 use std::{
     collections::BTreeMap,

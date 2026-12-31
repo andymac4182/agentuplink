@@ -2065,28 +2065,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "mesh-cache"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "bytes",
- "crossbeam-queue",
- "mesh-test-support",
- "rustix",
- "sha2",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "mesh-cache-distributed"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "mesh-cache",
  "mesh-coordination",
  "mesh-test-support",
  "mesh-transport",
+ "meshmallow-cache",
  "redis-transport",
  "serde_json",
  "sha2",
@@ -2112,7 +2098,7 @@ version = "0.2.0"
 dependencies = [
  "bytes",
  "http",
- "mesh-cache",
+ "meshmallow-cache",
 ]
 
 [[package]]
@@ -2141,11 +2127,11 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
- "mesh-cache",
  "mesh-cache-distributed",
  "mesh-coordination",
  "mesh-http",
  "mesh-test-support",
+ "meshmallow-cache",
  "quinn",
  "rcgen",
  "rustix",
@@ -2157,6 +2143,20 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+]
+
+[[package]]
+name = "meshmallow-cache"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "crossbeam-queue",
+ "mesh-test-support",
+ "rustix",
+ "sha2",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -4283,7 +4283,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "mesh-cache",
+ "meshmallow-cache",
  "rcgen",
  "rustls",
  "thiserror 2.0.27",
@@ -4922,7 +4922,7 @@ dependencies = [
 name = "tunnel-rush"
 version = "0.1.0"
 dependencies = [
- "mesh-cache",
+ "meshmallow-cache",
  "tokio",
 ]
 

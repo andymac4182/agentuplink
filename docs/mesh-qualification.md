@@ -75,7 +75,7 @@ refusals in the control are required for a pass.
 
 Run the focused case with Rust 1.95.0.
 
-    cargo +1.95.0 test --locked -p mesh-cache --all-features \
+    cargo +1.95.0 test --locked -p meshmallow-cache --all-features \
       --test pressure_qualification -- \
       --exact shared_memory_and_disk_pressure_emits_a_reproducible_report --nocapture
 

@@ -155,6 +155,14 @@ class RepositoryReader:
             or set(patch_names) != PROTOCOL_PATCHES
         ):
             raise ValueError("the shared libraries and all coupled protocol patches are required")
+        names_by_directory = inventory.get("package-names", {})
+        registry_libraries = set(inventory.get("registry-libraries", ()))
+        if (
+            names_by_directory.keys() - package_groups.keys()
+            or registry_libraries - set(inventory["libraries"])
+            or len({names_by_directory.get(name, name) for name in package_groups}) != len(package_groups)
+        ):
+            raise ValueError("invalid registry mesh library inventory")
         package_paths = {name: f"crates/{name}" for name in package_names}
         patch_paths = {}
         for name in sorted(PROTOCOL_PATCHES):
@@ -182,12 +190,16 @@ class RepositoryReader:
         for name, path in package_paths.items():
             package_manifests[name] = toml(committed[f"{path}/Cargo.toml"])
             package = package_manifests[name]["package"]
-            if package.get("name") != name:
+            package_name = names_by_directory.get(name, name)
+            if package.get("name") != package_name:
                 raise ValueError(f"package identity does not match {path}")
             publish = package.get("publish")
             if isinstance(publish, dict) and publish.get("workspace") is True:
                 publish = workspace.get("package", {}).get("publish")
-            if publish is not False:
+            if name in registry_libraries:
+                if publish != ["crates-io"]:
+                    raise ValueError(f"registry mesh package {name} must publish only to crates.io")
+            elif publish is not False:
                 raise ValueError(f"shared source package {name} must remain registry-free (publish = false)")
             version = package["version"]
             rust_version = package["rust-version"]
@@ -199,6 +211,8 @@ class RepositoryReader:
                 "rust_version": rust_version,
                 "tree": trees[path],
             }
+            if name != package_name:
+                packages[name]["package_name"] = package_name
 
         expected = {Path(member).name for member in members if Path(member).name.startswith("mesh-")}
         expected.update(("ninep-wire", "redis-transport"))
@@ -355,9 +369,10 @@ def feature_sets(package_manifests):
     return {name: set(manifest.get("features", {})) for name, manifest in package_manifests.items()}
 
 
-def compatibility_matrix(features, baseline):
+def compatibility_matrix(features, baseline, packages=None):
     """Describe every semver invocation from the committed package manifests."""
     matrix = {}
+    packages = packages or {}
 
     def add(name, package, *, defaults=False, explicit=(), all_features=False):
         if package not in features:
@@ -381,7 +396,8 @@ def compatibility_matrix(features, baseline):
             "command": [
                 f"+{API_TOOLCHAIN}", "semver-checks", "check-release",
                 "--manifest-path", f"crates/{package}/Cargo.toml",
-                "--package", package, "--baseline-rev", baseline, "--verbose", *flags,
+                "--package", packages.get(package, {}).get("package_name", package),
+                "--baseline-rev", baseline, "--verbose", *flags,
             ],
         }
 
@@ -483,7 +499,7 @@ def checked_compatibility(
     for path, tested_digest in hashes.items():
         if actual_digests[path] != tested_digest:
             raise ValueError(f"compatibility evidence tested different source at {path}")
-    matrix = compatibility_matrix(feature_sets(package_manifests), previous_commit)
+    matrix = compatibility_matrix(feature_sets(package_manifests), previous_commit, packages)
     profiles = {}
     for profile in report["profiles"]:
         if not isinstance(profile, dict) or not isinstance(profile.get("name"), str):

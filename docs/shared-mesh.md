@@ -3,7 +3,27 @@
 Agent Uplink owns eight shared workspace crates also usable from mount-rs
 with Cargo Git dependencies pinned to an immutable revision. Keep their
 manifests independent of workspace inheritance and check the Rust 1.95
-consumer before advancing the pin. These packages are unpublished.
+consumer before advancing the pin.
+
+Meshmallow is the crate family name for the registry releases. The first two
+crates are [`meshmallow-cache` 0.1.0](https://crates.io/crates/meshmallow-cache/0.1.0)
+(from `crates/mesh-cache`) and [`ninep-wire` 0.1.0](https://crates.io/crates/ninep-wire/0.1.0).
+Both were verified in a standalone Rust 1.95.0 project using only crates.io.
+
+```toml
+[dependencies]
+meshmallow-cache = "0.1"
+ninep-wire = "0.1"
+```
+
+Release maintainers run **Publish Rust crates** from the `main` branch in
+GitHub Actions. Choose `validate` for the Rust 1.95 tests and package verification, or
+`authenticate` to verify the crates.io token exchange without an upload.
+Choose `publish` after committing a new version. The `crates-io` GitHub environment uses Trusted
+Publishing; the workflow exchanges its GitHub identity for a short-lived
+crates.io token. Each published crate's Trusted Publisher settings must name
+`andymac4182/agentuplink`, `crates-io-release.yml`, and `crates-io`.
+The first release of a new crate still requires a manual upload.
 
 The first three crates landed in `768a63f7`. At Agent Uplink `2a3905c7`
 only mount-rs consumed those three, starting at `af25669f`. The Agent
@@ -541,8 +561,8 @@ cargo test --locked -p mesh-http -p mesh-transport -p mesh-test-support --all-fe
 cargo test --locked -p mesh-transport --no-default-features
 cargo test --locked -p tunnel-transport --test peer_pool_checkout
 cargo test --release --locked -p tunnel-transport --test peer_pool_checkout -- --ignored --nocapture
-cargo test --locked -p mesh-redis -p mesh-cache -p mesh-cache-distributed -p mesh-coordination --all-features
-cargo test --locked -p mesh-cache --no-default-features
+cargo test --locked -p mesh-redis -p meshmallow-cache -p mesh-cache-distributed -p mesh-coordination --all-features
+cargo test --locked -p meshmallow-cache --no-default-features
 cargo test --locked --release --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml
 cargo test --locked -p ninep-wire -p tunnel-fs-ninep
 cargo test --locked -p tunnel-transport --test m6_listener_capacity --test m6_listener_turnover --test m7_listener_permits
@@ -641,10 +661,10 @@ a disposable Redis primary on loopback for the shared tests and set
 `REDIS_TWIN_TEST_ADDRESS` to its socket address, such as `127.0.0.1:6379`.
 
 ```sh
-cargo test --locked -p mesh-coordination -p mesh-cache -p mesh-cache-distributed --all-features --no-fail-fast -- --include-ignored --test-threads=1
-cargo +1.95.0 test --locked -p mesh-coordination -p mesh-cache -p mesh-cache-distributed --all-features -- --include-ignored --test-threads=1
-cargo test --locked -p mesh-coordination -p mesh-cache -p mesh-cache-distributed
-cargo test --locked -p mesh-cache --no-default-features
+cargo test --locked -p mesh-coordination -p meshmallow-cache -p mesh-cache-distributed --all-features --no-fail-fast -- --include-ignored --test-threads=1
+cargo +1.95.0 test --locked -p mesh-coordination -p meshmallow-cache -p mesh-cache-distributed --all-features -- --include-ignored --test-threads=1
+cargo test --locked -p mesh-coordination -p meshmallow-cache -p mesh-cache-distributed
+cargo test --locked -p meshmallow-cache --no-default-features
 ```
 
 The [standalone meter](../crates/mesh-cache-distributed/measure/README.md)

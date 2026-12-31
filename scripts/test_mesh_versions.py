@@ -79,6 +79,19 @@ protocol-patches = []
         with self.assertRaisesRegex(ValueError, "explicit, independent package version"):
             self.checked()
 
+    def test_renamed_package_keeps_its_source_directory(self):
+        root_manifest = self.root / "Cargo.toml"
+        with root_manifest.open("a", encoding="utf-8") as manifest:
+            manifest.write('\n[workspace.metadata.mesh-libraries.package-names]\nmesh-cache = "meshmallow-cache"\n')
+        cache_manifest = self.root / "crates/mesh-cache/Cargo.toml"
+        cache_manifest.write_text(cache_manifest.read_text().replace('name = "mesh-cache"', 'name = "meshmallow-cache"'))
+        consumer_manifest = self.root / "crates/redis-transport/Cargo.toml"
+        consumer_manifest.write_text(
+            consumer_manifest.read_text().replace("mesh-cache = {", 'mesh-cache = { package = "meshmallow-cache",')
+        )
+        self.lock()
+        self.checked()
+
     def test_path_dependency_requires_a_version_requirement(self):
         self.package("redis-transport", 'version = "0.1.0"',
                      '[dependencies]\nmesh-cache = { path = "../mesh-cache" }\n')

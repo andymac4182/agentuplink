@@ -99,24 +99,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
-name = "mesh-cache"
-version = "0.1.0"
-dependencies = [
- "arc-swap",
- "bytes",
- "tokio",
-]
-
-[[package]]
 name = "mesh-cache-budgets"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "mesh-cache",
  "mesh-cache-distributed",
  "mesh-coordination",
  "mesh-http",
  "mesh-test-support",
+ "meshmallow-cache",
  "tokio",
 ]
 
@@ -125,7 +116,7 @@ name = "mesh-cache-distributed"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "mesh-cache",
+ "meshmallow-cache",
  "tokio",
 ]
 
@@ -144,7 +135,7 @@ version = "0.2.0"
 dependencies = [
  "bytes",
  "http",
- "mesh-cache",
+ "meshmallow-cache",
 ]
 
 [[package]]
@@ -152,6 +143,15 @@ name = "mesh-test-support"
 version = "0.1.0"
 dependencies = [
  "socket2",
+]
+
+[[package]]
+name = "meshmallow-cache"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "bytes",
+ "tokio",
 ]
 
 [[package]]

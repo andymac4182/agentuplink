@@ -203,6 +203,7 @@ def render_release_options(releases, prefix, selected):
 def package_rows(manifest):
     rows = []
     for name, package in sorted(manifest["packages"].items()):
+        name = package.get("package_name", name)
         doc_name = safe_package_doc_name(name)
         rows.append(
             "<tr>"
@@ -393,10 +394,16 @@ def omit_empty_implementors(api, page, text):
 def prepare_rustdoc(api, manifest, reader):
     """Adapt a staged copy of Cargo's multi-crate output, leaving the input intact."""
     commit = manifest["source_commit"]
-    packages = {safe_package_doc_name(name): name for name in sorted(manifest["packages"])}
+    packages = {
+        safe_package_doc_name(package.get("package_name", name)): name
+        for name, package in sorted(manifest["packages"].items())
+    }
     index = api / "index.html"
     if not index.exists() and (api / "help.html").is_file():
-        links = "".join(f'<li><a href="{key}/index.html">{name}</a></li>' for key, name in packages.items())
+        links = "".join(
+            f'<li><a href="{key}/index.html">{escape(manifest["packages"][name].get("package_name", name))}</a></li>'
+            for key, name in packages.items()
+        )
         index.write_text(
             '<!doctype html><html lang="en"><meta charset="utf-8"><title>Shared mesh API</title>'
             '<main><a href="../index.html">Version and migration notes</a>'
@@ -427,8 +434,8 @@ def prepare_rustdoc(api, manifest, reader):
 def copy_rustdoc(source, destination, manifest, reader):
     if source.is_symlink() or not source.is_dir():
         raise StageError(f"rustdoc output directory does not exist: {source}")
-    for name in manifest["packages"]:
-        page = source / safe_package_doc_name(name) / "index.html"
+    for name, package in manifest["packages"].items():
+        page = source / safe_package_doc_name(package.get("package_name", name)) / "index.html"
         if not page.is_file():
             raise StageError(f"rustdoc output is missing {page.relative_to(source)}")
     for path in source.rglob("*"):
@@ -650,13 +657,14 @@ def verify_stage(repository, output, reader=None):
                 raise StageError(f"staged version page differs from its immutable manifest: {version_page}")
         elif page_info.stage_schema is not None:
             raise StageError(f"unsupported staged version page schema: {version_page}")
-        for name in manifest.get("packages", {}):
-            page = directory / "api" / safe_package_doc_name(name) / "index.html"
+        for name, package in manifest["packages"].items():
+            page = directory / "api" / safe_package_doc_name(package.get("package_name", name)) / "index.html"
             if not page.is_file():
                 raise StageError(f"staged API documentation is missing {page.relative_to(output)}")
         page_refs = html_info(version_page).references
-        for name in manifest.get("packages", {}):
-            expected_href = f"api/{safe_package_doc_name(name)}/index.html"
+        for name, package in manifest["packages"].items():
+            doc_name = safe_package_doc_name(package.get("package_name", name))
+            expected_href = f"api/{doc_name}/index.html"
             if not any(reference == expected_href for reference, _ in page_refs):
                 raise StageError(f"version page does not link the {name} API")
     verify_local_links(output)

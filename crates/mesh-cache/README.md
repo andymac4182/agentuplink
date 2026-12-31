@@ -1,12 +1,14 @@
-# mesh-cache
+# Meshmallow Cache
+
+Add it with `cargo add meshmallow-cache`. The Rust import is `meshmallow_cache`.
 
 A process-local byte cache and small components for services with their own storage. Rust 1.95 and newer. Use [mesh-cache-distributed](../mesh-cache-distributed) for a local front over a second store, peer reads and background placement.
 
 ```rust
-use mesh_cache::{memory::MemoryStore, store::Store};
+use meshmallow_cache::{memory::MemoryStore, store::Store};
 use std::time::Duration;
 
-# async fn example() -> Result<(), mesh_cache::memory::MemoryError> {
+# async fn example() -> Result<(), meshmallow_cache::memory::MemoryError> {
 let cache = MemoryStore::new(256, 16, 64 * 1024)?;
 cache.put(b"image/3", b"thumbnail", Duration::from_secs(2)).await?;
 assert_eq!(cache.get(b"image/3").await?.unwrap().value, "thumbnail");
@@ -41,12 +43,12 @@ snapshot. A full budget returns `AdmittedMemoryError::Full` on a write and can s
 `MemoryStore::new` callers keep their per-bucket limits.
 
 ```rust
-use mesh_cache::{admission::TierBudget, memory::MemoryStore};
+use meshmallow_cache::{admission::TierBudget, memory::MemoryStore};
 use std::sync::Arc;
 let budget = Arc::new(TierBudget::new(4 * 1024 * 1024, 256));
 let images = MemoryStore::with_admission(16, 16, 256 * 1024, budget.clone())?;
 let previews = MemoryStore::with_admission(16, 16, 256 * 1024, budget)?;
-# Ok::<(), mesh_cache::memory::MemoryError>(())
+# Ok::<(), meshmallow_cache::memory::MemoryError>(())
 ```
 
 ## Filesystem store
@@ -58,7 +60,7 @@ budgets for stored records and queued or returned memory.
 ```rust
 # #[cfg(feature = "disk")]
 # mod example {
-use mesh_cache::{
+use meshmallow_cache::{
     admission::TierBudget,
     disk::{DiskStore, DiskStoreConfig},
     store::Store,
@@ -114,8 +116,8 @@ restarts and become local monotonic deadlines after a read.
 ## Checks
 
 ```sh
-cargo test --locked -p mesh-cache --all-features
-cargo test --locked -p mesh-cache --no-default-features
+cargo test --locked -p meshmallow-cache --all-features
+cargo test --locked -p meshmallow-cache --no-default-features
 ```
 
 The [standalone meter](../mesh-cache-distributed/measure) exercises actual cache operations with a counting allocator. Its CPU mode uses process instruction counts on supported macOS hosts.

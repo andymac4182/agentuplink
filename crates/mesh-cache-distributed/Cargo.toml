@@ -16,7 +16,7 @@ cache-stack-qualification = ["disk", "coordination", "redis"]
 hedge-qualification = []
 
 [dependencies]
-mesh-cache = { path = "../mesh-cache", version = "0.1.0", features = ["store", "turn"] }
+mesh-cache = { package = "meshmallow-cache", path = "../mesh-cache", version = "0.1.0", features = ["store", "turn"] }
 redis-transport = { path = "../redis-transport", version = "0.2.0", optional = true }
 mesh-coordination = { path = "../mesh-coordination", version = "0.1.0", optional = true }
 bytes = "1"

@@ -1,6 +1,6 @@
-use mesh_cache::admission::TierBudget;
+use meshmallow_cache::admission::TierBudget;
 #[cfg(feature = "store")]
-use mesh_cache::{memory::MemoryStore, store::Store};
+use meshmallow_cache::{memory::MemoryStore, store::Store};
 use std::sync::{
     Arc, Barrier,
     atomic::{AtomicUsize, Ordering},
@@ -77,7 +77,7 @@ async fn admitted_memory_store_shares_global_byte_and_entry_limits() {
     assert_eq!(budget.available_entries(), 0);
     assert!(matches!(
         store.put(b"other", b"x", Duration::from_secs(30)).await,
-        Err(mesh_cache::memory::AdmittedMemoryError::Full)
+        Err(meshmallow_cache::memory::AdmittedMemoryError::Full)
     ));
     store.remove(b"key");
     assert_eq!(budget.available_bytes(), 8);
@@ -114,7 +114,7 @@ async fn failed_admission_does_not_change_the_hit_or_stale_fill_behavior() {
     let expires_at = Instant::now() + Duration::from_secs(30);
     let hit = store
         .read_through(b"key", Duration::from_secs(30), async move {
-            Ok::<_, ()>(Some(mesh_cache::store::Hit {
+            Ok::<_, ()>(Some(meshmallow_cache::store::Hit {
                 value: bytes::Bytes::from_static(b"large"),
                 expires_at,
             }))
@@ -129,7 +129,7 @@ async fn failed_admission_does_not_change_the_hit_or_stale_fill_behavior() {
 #[cfg(feature = "store")]
 #[test]
 fn default_store_preserves_exhaustive_error_handling() {
-    use mesh_cache::memory::MemoryError;
+    use meshmallow_cache::memory::MemoryError;
     fn classify(error: MemoryError) -> &'static str {
         match error {
             MemoryError::TooLarge => "size",

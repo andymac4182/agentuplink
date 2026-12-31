@@ -528,7 +528,7 @@ jobs:
         env:
           REDIS_TWIN_TEST_ADDRESS: 127.0.0.1:6379
         run: >-
-          cargo +1.100.1 test --locked -p mesh-cache -p mesh-coordination
+          cargo +1.100.1 test --locked -p meshmallow-cache -p mesh-coordination
           -p mesh-cache-distributed --all-features -- --include-ignored --test-threads=1
       - name: Verify concurrent credential replacement and the shipped CLI handoff
         shell: bash

@@ -1,0 +1,74 @@
+name: Publish Rust crates
+
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Crate to publish
+        required: true
+        type: choice
+        options:
+          - meshmallow-cache
+          - ninep-wire
+      mode:
+        description: Validate, verify Trusted Publishing login, or upload
+        required: true
+        type: choice
+        default: validate
+        options:
+          - validate
+          - authenticate
+          - publish
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crates-io-publish
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.repository == 'andymac4182/agentuplink' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    env:
+      CRATE: ${{ inputs.package }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Validate selected crate
+        run: |
+          case "$CRATE" in
+            meshmallow-cache|ninep-wire) ;;
+            *) exit 1 ;;
+          esac
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 test --locked --package "$CRATE" --all-features
+          cargo +1.95.0 test --locked --package "$CRATE" --no-default-features
+          cargo +1.95.0 package --locked --package "$CRATE"
+
+  publish:
+    if: inputs.mode == 'authenticate' || inputs.mode == 'publish'
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      CRATE: ${{ inputs.package }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install 1.95.0 --profile minimal
+      - name: Exchange GitHub identity for a temporary crates.io token
+        id: crates-io
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish the selected crate
+        if: inputs.mode == 'publish'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
+        run: cargo +1.95.0 publish --locked --package "$CRATE" --registry crates-io

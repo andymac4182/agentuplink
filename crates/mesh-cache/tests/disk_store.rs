@@ -1,6 +1,6 @@
 #![cfg(feature = "disk")]
 
-use mesh_cache::{
+use meshmallow_cache::{
     admission::TierBudget,
     disk::{DiskError, DiskStore, DiskStoreConfig, IntegrityProvider, Sha256Integrity},
     store::Store,

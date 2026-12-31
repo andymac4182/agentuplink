@@ -19,7 +19,8 @@ def dependencies(manifest):
     configurations = (manifest, *manifest.get("target", {}).values())
     for config in configurations:
         for section in DEPENDENCY_SECTIONS:
-            yield from config.get(section, {}).items()
+            for name, dependency in config.get(section, {}).items():
+                yield section, name, dependency
 
 
 def check(root=ROOT, cargo="cargo"):
@@ -36,23 +37,39 @@ def check(root=ROOT, cargo="cargo"):
     if names != expected:
         raise ValueError(f"Mesh library inventory differs from the workspace: {sorted(names ^ expected)}")
 
+    package_names = inventory.get("package-names", {})
+    if package_names.keys() - names:
+        raise ValueError("Package name overrides must identify mesh inventory entries")
+    package_dirs = {package_names.get(name, name): name for name in names}
+    if len(package_dirs) != len(names):
+        raise ValueError("Mesh library package names must be unique")
+
     for name, group in sorted(entries):
         member = f"crates/{name}"
         if member not in members:
             raise ValueError(f"{name} is missing from the workspace")
         package = read_manifest(root / member / "Cargo.toml")
-        if package["package"]["name"] != name:
+        if package["package"]["name"] != package_names.get(name, name):
             raise ValueError(f"{member} has an unexpected package name")
         version = package["package"].get("version")
         if not isinstance(version, str):
             raise ValueError(f"{name} needs an explicit, independent package version")
-        for key, dependency in dependencies(package):
+        for section, key, dependency in dependencies(package):
             target = dependency.get("package", key) if isinstance(dependency, dict) else key
-            if target not in names:
+            if target not in package_dirs:
                 continue
-            if not isinstance(dependency, dict) or not dependency.get("path") or not dependency.get("version"):
+            local_fixture = (
+                section == "dev-dependencies"
+                and package_dirs[target] in inventory["fixtures"]
+                and name in inventory.get("registry-libraries", ())
+            )
+            if (
+                not isinstance(dependency, dict)
+                or not dependency.get("path")
+                or (not dependency.get("version") and not local_fixture)
+            ):
                 raise ValueError(f"{name} must declare the path and version requirement of {target}")
-            if (root / member / dependency["path"]).resolve() != root / "crates" / target:
+            if (root / member / dependency["path"]).resolve() != root / "crates" / package_dirs[target]:
                 raise ValueError(f"{name} depends on the wrong local copy of {target}")
         print(f"{name} {version} ({group})", flush=True)
 
