@@ -8,10 +8,13 @@ consumer before advancing the pin.
 Meshmallow is the crate family name for the registry releases. The first two
 crates are [`meshmallow-cache` 0.1.0](https://crates.io/crates/meshmallow-cache/0.1.0)
 (from `crates/mesh-cache`) and [`ninep-wire` 0.1.0](https://crates.io/crates/ninep-wire/0.1.0).
-These and [`meshmallow-http` 0.2.0](https://crates.io/crates/meshmallow-http/0.2.0)
-[`redis-transport` 0.2.0](https://crates.io/crates/redis-transport/0.2.0), and
-[`meshmallow-coordination` 0.1.0](https://crates.io/crates/meshmallow-coordination/0.1.0) were
-verified in a standalone Rust 1.95.0 project using only crates.io.
+These and [`meshmallow-http` 0.2.0](https://crates.io/crates/meshmallow-http/0.2.0),
+[`redis-transport` 0.2.0](https://crates.io/crates/redis-transport/0.2.0),
+[`meshmallow-coordination` 0.1.0](https://crates.io/crates/meshmallow-coordination/0.1.0),
+and [`meshmallow-transport` 0.2.0](https://crates.io/crates/meshmallow-transport/0.2.0)
+are available on crates.io and ran in one registry-only Rust 1.95 consumer.
+The registry transport supplies core and HTTP/2;
+see [transport features](#transport-features) for the Git-pinned HTTP/3 profile.
 
 ```toml
 [dependencies]
@@ -20,6 +23,7 @@ ninep-wire = "0.1"
 meshmallow-http = "0.2"
 redis-transport = "0.2"
 meshmallow-coordination = "0.1"
+meshmallow-transport = "0.2"
 ```
 
 Release maintainers run **Publish Rust crates** from the `main` branch in
