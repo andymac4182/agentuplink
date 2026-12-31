@@ -1,0 +1,563 @@
+diff --git a/crates/tunnel-relay-engine/src/actor/session.rs b/crates/tunnel-relay-engine/src/actor/session.rs
+index 5f2e3fc46..57d269417 100644
+--- a/crates/tunnel-relay-engine/src/actor/session.rs
++++ b/crates/tunnel-relay-engine/src/actor/session.rs
+@@ -357,6 +357,19 @@ impl QueuedBytes {
+         &self.0.content
+     }
+ 
++    /// Whether `next` can transfer its writer charge into the same outbound
++    /// batch. The WebSocket writer uses this before comparing cumulative ACKs
++    /// so a matching frame from another queue can never supersede this one.
++    pub(crate) fn shares_writer_budget(&self, next: &Self) -> bool {
++        let charge = &self.0.charge;
++        let next_charge = &next.0.charge;
++        charge.kind == ChargeKind::Writer
++            && next_charge.kind == ChargeKind::Writer
++            && !charge.released
++            && !next_charge.released
++            && Arc::ptr_eq(&charge.budget.usage, &next_charge.budget.usage)
++    }
++
+     pub(crate) fn release(&mut self) {
+         self.0.charge.release();
+     }
+diff --git a/crates/tunnel-relay-engine/src/http/device_ws.rs b/crates/tunnel-relay-engine/src/http/device_ws.rs
+index 424f22817..4644e8c7a 100644
+--- a/crates/tunnel-relay-engine/src/http/device_ws.rs
++++ b/crates/tunnel-relay-engine/src/http/device_ws.rs
+@@ -1392,6 +1392,7 @@ pub(super) fn serve_data(
+         pings: data_keepalive_ticker(),
+         write_abandoned: false,
+         after_batch: None,
++        ack_occupancy: masque::AckOccupancy::default(),
+         cleanup,
+     };
+     async move {
+@@ -1461,6 +1462,8 @@ pub(super) struct DataSocketTask {
+     pub(super) write_abandoned: bool,
+     /// What followed the last batch in the queue. It goes before the queue.
+     pub(super) after_batch: Option<crate::actor::DataOutbound>,
++    /// Scratch-only writer occupancy counts, reported once when the socket ends.
++    pub(super) ack_occupancy: masque::AckOccupancy,
+     pub(super) cleanup: TerminalCleanupGuard,
+ }
+ 
+@@ -1499,9 +1502,11 @@ impl DataSocketTask {
+             mut registration,
+             handle,
+             write_abandoned,
++            ack_occupancy,
+             mut cleanup,
+             ..
+         } = self;
++        ack_occupancy.report();
+         if write_abandoned {
+             // No Close and no flush: either could wait on the same full buffer.
+             drop(socket);
+@@ -1536,6 +1541,7 @@ impl DataSocketTask {
+             pings,
+             write_abandoned,
+             after_batch,
++            ack_occupancy,
+             cleanup: _,
+         } = self;
+         let handle = &**handle;
+@@ -1673,7 +1679,14 @@ impl DataSocketTask {
+                     }
+                     match outbound {
+                         Some(crate::actor::DataOutbound::Binary(bytes)) => {
+-                            let write = socket.send_queued(bytes, rx, ended, carrier, handle);
++                            let write = socket.send_queued(
++                                bytes,
++                                rx,
++                                ended,
++                                carrier,
++                                handle,
++                                ack_occupancy,
++                            );
+                             match unless_ended(ended, write_abandoned, write).await {
+                                 Ok(after) => *after_batch = after,
+                                 Err(cause) => return Some(cause),
+diff --git a/crates/tunnel-relay-engine/src/http/masque.rs b/crates/tunnel-relay-engine/src/http/masque.rs
+index b35d9beaf..67c05d20a 100644
+--- a/crates/tunnel-relay-engine/src/http/masque.rs
++++ b/crates/tunnel-relay-engine/src/http/masque.rs
+@@ -109,9 +109,12 @@ impl DeviceSocket {
+         ended: &CancellationToken,
+         carrier: &Arc<crate::actor::CarrierKey>,
+         handle: &RelayHandle,
++        ack_occupancy: &mut AckOccupancy,
+     ) -> Result<Option<DataOutbound>, TaskClosureCause> {
+         match self {
+-            Self::WebSocket(socket) => write_batch(&mut **socket, first, queue, ended).await,
++            Self::WebSocket(socket) => {
++                write_batch_counted(&mut **socket, first, queue, ended, ack_occupancy).await
++            }
+             Self::Masque(_) => {
+                 let (bytes, _charge) = first.into_parts();
+                 self.send_data(Message::Binary(bytes.into()), carrier, handle)
+@@ -149,23 +152,123 @@ async fn handoff_local_data(
+ }
+ 
+ /// See [`DeviceSocket::send_queued`].
++#[cfg(test)]
+ async fn write_batch<S: Sink<Message> + Unpin>(
+     socket: &mut S,
+     first: QueuedBytes,
+     queue: &mut mpsc::Receiver<DataOutbound>,
+     ended: &CancellationToken,
++) -> Result<Option<DataOutbound>, TaskClosureCause> {
++    write_batch_counted(socket, first, queue, ended, &mut AckOccupancy::default()).await
++}
++
++#[derive(Default)]
++pub(super) struct AckOccupancy {
++    batches: u64,
++    ack_head_nonempty_queue_batches: u64,
++    prefetched_items: u64,
++    ack_candidates: u64,
++    superseded: u64,
++}
++
++impl AckOccupancy {
++    pub(super) fn report(self) {
++        if std::env::var_os("AGENT_TUNNEL_ACK_OCCUPANCY_LOG").is_some() {
++            eprintln!(
++                "AGENT_TUNNEL_ACK_OCCUPANCY scope=websocket_data_writer phase=data_socket_teardown batches={} ack_head_nonempty_queue_batches={} prefetched_items={} ack_candidates={} superseded={}",
++                self.batches,
++                self.ack_head_nonempty_queue_batches,
++                self.prefetched_items,
++                self.ack_candidates,
++                self.superseded,
++            );
++        }
++    }
++}
++
++async fn write_batch_counted<S: Sink<Message> + Unpin>(
++    socket: &mut S,
++    mut first: QueuedBytes,
++    queue: &mut mpsc::Receiver<DataOutbound>,
++    ended: &CancellationToken,
++    occupancy: &mut AckOccupancy,
+ ) -> Result<Option<DataOutbound>, TaskClosureCause> {
+     let failed = |_| TaskClosureCause::WriteFailed;
++    occupancy.batches = occupancy.batches.saturating_add(1);
++    // ACK is cumulative for one stream and carrier. Collapse only a
++    // contiguous run of ready ACKs for that exact identity; this adds no
++    // timer or retained per-stream state, and a barrier or any other frame
++    // still ends the run in FIFO order. Dropping a superseded QueuedBytes
++    // releases its own queue charge immediately.
++    let mut prefetched = None;
++    // Count original queued bytes, including ACKs discarded below. Otherwise
++    // releasing each superseded charge can let a live producer refill the
++    // channel forever while this writer is still assembling a batch.
++    let mut original_bytes = first.as_slice().len();
++    // This is only a hint: when the queue is empty, skip the pre-feed peek and
++    // let the ordinary post-feed try_recv catch anything that arrives while
++    // the sink is becoming ready.
++    if !queue.is_empty()
++        && let Some(mut latest_ack) = queued_ack(&first)
++    {
++        occupancy.ack_head_nonempty_queue_batches =
++            occupancy.ack_head_nonempty_queue_batches.saturating_add(1);
++        while original_bytes < WRITE_BATCH_BYTES && !ended.is_cancelled() {
++            match queue.try_recv() {
++                Ok(DataOutbound::Binary(next)) => {
++                    occupancy.prefetched_items = occupancy.prefetched_items.saturating_add(1);
++                    original_bytes = original_bytes.saturating_add(next.as_slice().len());
++                    let Some(next_ack) = queued_ack(&next) else {
++                        prefetched = Some(DataOutbound::Binary(next));
++                        break;
++                    };
++                    occupancy.ack_candidates = occupancy.ack_candidates.saturating_add(1);
++                    if first.shares_writer_budget(&next)
++                        && next_ack.epoch == latest_ack.epoch
++                        && next_ack.generation == latest_ack.generation
++                        && next_ack.stream_id == latest_ack.stream_id
++                        && next_ack.acknowledged >= latest_ack.acknowledged
++                    {
++                        occupancy.superseded = occupancy.superseded.saturating_add(1);
++                        first = next;
++                        latest_ack = next_ack;
++                    } else {
++                        prefetched = Some(DataOutbound::Binary(next));
++                        break;
++                    }
++                }
++                Ok(item) => {
++                    occupancy.prefetched_items = occupancy.prefetched_items.saturating_add(1);
++                    prefetched = Some(item);
++                    break;
++                }
++                Err(_) => break,
++            }
++        }
++    }
+     let (bytes, mut batch) = first.into_parts();
+     let mut size = bytes.len();
+     let mut after = None;
++    if ended.is_cancelled() {
++        // A cancellation during lookahead must not poll the sink for the
++        // first feed. The caller drops this pending write on the close token.
++        return std::future::pending().await;
++    }
+     socket
+         .feed(Message::Binary(bytes.into()))
+         .await
+         .map_err(failed)?;
+-    while size < WRITE_BATCH_BYTES && !ended.is_cancelled() {
+-        match queue.try_recv() {
++    while size < WRITE_BATCH_BYTES
++        && !ended.is_cancelled()
++        && (prefetched.is_some() || original_bytes < WRITE_BATCH_BYTES)
++    {
++        let was_prefetched = prefetched.is_some();
++        let next = prefetched.take().map_or_else(|| queue.try_recv(), Ok);
++        match next {
+             Ok(DataOutbound::Binary(next)) => {
++                if !was_prefetched {
++                    original_bytes = original_bytes.saturating_add(next.as_slice().len());
++                }
+                 let bytes = match batch.take_for_batch(next) {
+                     Ok(bytes) => bytes,
+                     Err(next) => {
+@@ -195,6 +298,29 @@ async fn write_batch<S: Sink<Message> + Unpin>(
+     Ok(after)
+ }
+ 
++#[derive(Clone, Copy)]
++struct AckCursor {
++    epoch: u64,
++    generation: u64,
++    stream_id: u64,
++    acknowledged: u64,
++}
++
++fn queued_ack(frame: &QueuedBytes) -> Option<AckCursor> {
++    // Avoid parsing ordinary DATA frames in the writer hot path. Outbound
++    // ACKs have a header only; the shared decoder checks the full encoding.
++    if frame.as_slice().get(5).copied() != Some(tunnel_protocol::FrameKind::Ack.code()) {
++        return None;
++    }
++    let decoded = tunnel_protocol::Frame::decode(frame.as_slice()).ok()?;
++    (decoded.kind == tunnel_protocol::FrameKind::Ack).then_some(AckCursor {
++        epoch: decoded.epoch,
++        generation: decoded.generation,
++        stream_id: decoded.stream_id,
++        acknowledged: decoded.ack,
++    })
++}
++
+ /// A WebSocket with the message type that [`duplex`] uses.
+ struct Converted<'a>(&'a mut WebSocket);
+ 
+diff --git a/crates/tunnel-relay-engine/src/http/masque/batch_tests.rs b/crates/tunnel-relay-engine/src/http/masque/batch_tests.rs
+index b77d898dd..05b70e6fd 100644
+--- a/crates/tunnel-relay-engine/src/http/masque/batch_tests.rs
++++ b/crates/tunnel-relay-engine/src/http/masque/batch_tests.rs
+@@ -1,6 +1,7 @@
+ //! Queued frames for one exit are written together (M6-C947).
+ use std::{
+     convert::Infallible,
++    future::Future,
+     pin::Pin,
+     task::{Context, Poll},
+ };
+@@ -57,6 +58,56 @@ impl Sink<Message> for Socket {
+     }
+ }
+ 
++/// The first `feed` waits for an explicit release, letting the test enqueue a
++/// second frame after `write_batch`'s lookahead but before its ordinary drain.
++struct GatedSocket {
++    gate: oneshot::Receiver<()>,
++    entered: Option<oneshot::Sender<()>>,
++    released: bool,
++    fed: Vec<Vec<u8>>,
++    flushed: Vec<usize>,
++}
++
++impl Sink<Message> for GatedSocket {
++    type Error = Infallible;
++
++    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++        let this = self.get_mut();
++        if this.released {
++            return Poll::Ready(Ok(()));
++        }
++        if let Some(entered) = this.entered.take() {
++            let _ = entered.send(());
++        }
++        match Pin::new(&mut this.gate).poll(cx) {
++            Poll::Ready(_) => {
++                this.released = true;
++                Poll::Ready(Ok(()))
++            }
++            Poll::Pending => Poll::Pending,
++        }
++    }
++
++    fn start_send(self: Pin<&mut Self>, message: Message) -> Result<(), Self::Error> {
++        let this = self.get_mut();
++        let Message::Binary(bytes) = message else {
++            panic!("only frames are written in a batch");
++        };
++        this.fed.push(bytes.to_vec());
++        Ok(())
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++        let this = self.get_mut();
++        this.flushed.push(this.fed.len());
++        Poll::Ready(Ok(()))
++    }
++
++    fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
++        Poll::Ready(Ok(()))
++    }
++}
++
+ struct Queue {
+     budget: QueueBudget,
+     tx: mpsc::Sender<DataOutbound>,
+@@ -83,6 +134,14 @@ impl Queue {
+             .try_send(DataOutbound::Binary(frame))
+             .expect("room in the queue");
+     }
++
++    fn put_ack(&self, stream_id: u64, acknowledged: u64) {
++        self.put(
++            tunnel_protocol::Frame::ack(1, 1, stream_id, acknowledged)
++                .encode()
++                .expect("valid ACK"),
++        );
++    }
+ }
+ 
+ #[test]
+@@ -128,6 +187,192 @@ fn queued_frames_go_in_order_in_one_write_and_a_barrier_follows_them() {
+     assert_eq!(queue.budget.current(), 60);
+ }
+ 
++#[test]
++fn a_frame_arriving_while_the_first_feed_waits_joins_the_same_batch() {
++    let mut queue = Queue::new();
++    let (release, gate) = oneshot::channel();
++    let (entered, mut entered_rx) = oneshot::channel();
++    let mut socket = GatedSocket {
++        gate,
++        entered: Some(entered),
++        released: false,
++        fed: Vec::new(),
++        flushed: Vec::new(),
++    };
++    let ack = tunnel_protocol::Frame::ack(1, 1, 7, 1)
++        .encode()
++        .expect("valid ACK");
++    let first = queue.frame(ack.clone());
++    let next = queue.frame(vec![1; 60]);
++    let ended = CancellationToken::new();
++    let mut write = Box::pin(write_batch(&mut socket, first, &mut queue.rx, &ended));
++
++    assert!(write.as_mut().now_or_never().is_none());
++    assert!(entered_rx.try_recv().is_ok());
++    queue
++        .tx
++        .try_send(DataOutbound::Binary(next))
++        .expect("room in the queue");
++    release.send(()).expect("release the first feed");
++
++    let after = write
++        .as_mut()
++        .now_or_never()
++        .expect("the released sink and batch are ready")
++        .expect("write succeeds");
++    assert!(after.is_none());
++    drop(write);
++    assert_eq!(socket.fed, [ack, vec![1; 60]]);
++    assert_eq!(socket.flushed, [2]);
++}
++
++#[test]
++fn a_ready_run_of_same_stream_acks_keeps_only_the_highest_and_releases_old_charge() {
++    let mut queue = Queue::new();
++    let budget = queue.budget.clone();
++    let first = queue.frame(
++        tunnel_protocol::Frame::ack(1, 1, 7, 1)
++            .encode()
++            .expect("valid ACK"),
++    );
++    queue.put_ack(7, 2);
++    queue.put_ack(7, 4);
++    let mut socket = Socket {
++        blocked: true,
++        ..Socket::default()
++    };
++    let ended = CancellationToken::new();
++    let mut write = Box::pin(write_batch(&mut socket, first, &mut queue.rx, &ended));
++
++    assert!(write.as_mut().now_or_never().is_none());
++    // The two superseded headers have already released their reservations;
++    // the kept frame stays charged while flush is blocked.
++    assert_eq!(budget.current(), tunnel_protocol::HEADER_LEN);
++
++    drop(write);
++    assert_eq!(budget.current(), 0);
++    let sent = socket
++        .fed
++        .iter()
++        .map(|bytes| tunnel_protocol::Frame::decode(bytes).expect("valid ACK"))
++        .collect::<Vec<_>>();
++    assert_eq!(sent.len(), 1);
++    assert_eq!((sent[0].stream_id, sent[0].ack), (7, 4));
++}
++
++#[test]
++fn ack_lookahead_stops_at_the_original_batch_byte_limit() {
++    let mut queue = Queue::new();
++    let first = queue.frame(
++        tunnel_protocol::Frame::ack(1, 1, 7, 1)
++            .encode()
++            .expect("valid ACK"),
++    );
++    for acknowledged in 2..=401 {
++        queue.put_ack(7, acknowledged);
++    }
++    let mut socket = Socket::default();
++
++    let result = write_batch(&mut socket, first, &mut queue.rx, &CancellationToken::new())
++        .now_or_never()
++        .expect("one bounded batch")
++        .expect("write succeeds");
++
++    assert!(result.is_none());
++    assert_eq!(socket.fed.len(), 1);
++    let kept = tunnel_protocol::Frame::decode(&socket.fed[0]).expect("valid ACK");
++    assert_eq!((kept.stream_id, kept.ack), (7, 256));
++    // The first 16 KiB of original headers formed this batch. The remaining
++    // ACKs stay queued for the next immediate writer turn.
++    assert_eq!(queue.rx.len(), 145);
++    assert_eq!(queue.budget.current(), 145 * tunnel_protocol::HEADER_LEN);
++}
++
++#[test]
++fn cancellation_prevents_ack_prefetch_and_releases_only_the_first_frame() {
++    let mut queue = Queue::new();
++    let first = queue.frame(
++        tunnel_protocol::Frame::ack(1, 1, 7, 1)
++            .encode()
++            .expect("valid ACK"),
++    );
++    queue.put_ack(7, 2);
++    queue.put_ack(7, 3);
++    let budget = queue.budget.clone();
++    let ended = CancellationToken::new();
++    ended.cancel();
++    let mut socket = Socket::default();
++
++    assert!(
++        write_batch(&mut socket, first, &mut queue.rx, &ended)
++            .now_or_never()
++            .is_none()
++    );
++    assert_eq!(queue.rx.len(), 2);
++    assert_eq!(budget.current(), 2 * tunnel_protocol::HEADER_LEN);
++}
++
++#[test]
++fn ack_coalescing_keeps_lower_or_other_stream_acks_in_fifo_order() {
++    let mut queue = Queue::new();
++    let first = queue.frame(
++        tunnel_protocol::Frame::ack(1, 1, 7, 3)
++            .encode()
++            .expect("valid ACK"),
++    );
++    queue.put_ack(7, 2);
++    queue.put_ack(8, 4);
++    let mut socket = Socket::default();
++
++    let result = write_batch(&mut socket, first, &mut queue.rx, &CancellationToken::new())
++        .now_or_never()
++        .expect("ready batch")
++        .expect("write succeeds");
++
++    assert!(result.is_none());
++    let sent = socket
++        .fed
++        .iter()
++        .map(|bytes| tunnel_protocol::Frame::decode(bytes).expect("valid ACK"))
++        .map(|frame| (frame.stream_id, frame.ack))
++        .collect::<Vec<_>>();
++    assert_eq!(sent, [(7, 3), (7, 2), (8, 4)]);
++    assert_eq!(socket.flushed, [3]);
++}
++
++#[test]
++fn ack_coalescing_stops_at_rotation_barriers() {
++    let mut queue = Queue::new();
++    let first = queue.frame(
++        tunnel_protocol::Frame::ack(1, 1, 7, 1)
++            .encode()
++            .expect("valid ACK"),
++    );
++    queue.put_ack(7, 2);
++    let (done, _barrier) = oneshot::channel();
++    queue
++        .tx
++        .try_send(DataOutbound::Barrier(done))
++        .expect("room in the queue");
++    queue.put_ack(7, 3);
++    let mut socket = Socket::default();
++
++    let after = write_batch(&mut socket, first, &mut queue.rx, &CancellationToken::new())
++        .now_or_never()
++        .expect("ready batch")
++        .expect("write succeeds");
++
++    assert!(matches!(after, Some(DataOutbound::Barrier(_))));
++    let sent = socket
++        .fed
++        .iter()
++        .map(|bytes| tunnel_protocol::Frame::decode(bytes).expect("valid ACK"))
++        .map(|frame| (frame.stream_id, frame.ack))
++        .collect::<Vec<_>>();
++    assert_eq!(sent, [(7, 2)]);
++    assert_eq!(queue.budget.current(), tunnel_protocol::HEADER_LEN);
++}
++
+ #[test]
+ fn a_batch_is_about_one_record() {
+     let mut queue = Queue::new();
+diff --git a/scripts/echo-benchmark.py b/scripts/echo-benchmark.py
+index 58a4fd7e7..ff5ea264d 100644
+--- a/scripts/echo-benchmark.py
++++ b/scripts/echo-benchmark.py
+@@ -497,6 +497,26 @@ def fixture(binary_dir, queue, trace=False, quiet_tls=False, redis_transport=Non
+                  if max_pending_operations is not None else "")
+         stack = soak.Stack(binary_dir, folder, ("127.0.0.1", port), "e2e", name, relay_extra=extra)
+         link = cleanup.enter_context(contextlib.ExitStack())
++        capture_path = os.environ.get("AGENT_TUNNEL_ACK_OCCUPANCY_CAPTURE")
++        if capture_path:
++            destination = Path(capture_path).expanduser().resolve()
++
++            def capture_ack_occupancy():
++                log = stack.run_dir / f"relay-{stack.relay_starts}.log"
++                lines = []
++                if log.exists():
++                    lines = [line for line in log.read_text(errors="replace").splitlines()
++                             if line.startswith("AGENT_TUNNEL_ACK_OCCUPANCY ")]
++                destination.parent.mkdir(parents=True, exist_ok=True)
++                if lines:
++                    destination.write_text("\n".join(lines) + "\n", encoding="utf-8")
++                else:
++                    destination.write_text(
++                        "AGENT_TUNNEL_ACK_OCCUPANCY_CAPTURE phase=missing\n", encoding="utf-8")
++
++            # Registered before stack.close, so ExitStack stops the relay and
++            # flushes its task teardown line before this callback copies it.
++            cleanup.callback(capture_ack_occupancy)
+         cleanup.callback(stack.close)
+         recorder = soak.Recorder(folder / "warmup.csv", name)
+         cleanup.callback(recorder.close)

@@ -1896,6 +1896,30 @@ Neither yield reliably improved both workloads and both hurt lone
 streams. Keep immediate flushes. No counters or yields were retained
 in the servers.
 
+#### Measuring which ready ACKs can be coalesced
+
+The earlier flush probe could not distinguish ACKs from other frames.
+The [carrier occupancy experiment](experiments/carrier-ack-occupancy.patch)
+counts batches, nonempty queues behind ACK heads, prefetched items,
+decoded ACK candidates and ACKs actually superseded. It tries
+adjacent cumulative ACKs in the same stream, epoch, generation and
+queue budget. Other frames and rotation barriers preserve FIFO order.
+The byte bound counts discarded ACKs so a producer cannot extend the
+lookahead by refilling the queue. The 12 focused batch tests passed a
+previous build of the coalescing change, before the counters were added.
+
+Apply the diagnostic patch to `146843b7a` and build only the relay
+through MBX. Use the pinned exit and MCP fixture from the same release.
+For each workload, run the authenticated profile with 512 rounds and
+one worker. Set `AGENT_TUNNEL_ACK_OCCUPANCY_LOG=1` and set
+`AGENT_TUNNEL_ACK_OCCUPANCY_CAPTURE` to a distinct output file for
+each run. The fixture captures only tagged counters after the
+relay closes. Divide superseded ACKs by verified exchanges, and compare
+ACK-headed nonempty batches with total batches. The counters include
+socket startup and teardown, so these are occupancy samples. Use
+separate uninstrumented runs for timing if enough ACKs are superseded
+to justify them. The instrumented build and live samples are pending.
+
 ### Live allocation sites after stream accounting
 
 Repeat the totals comparison once for each workload with 512 rounds.
