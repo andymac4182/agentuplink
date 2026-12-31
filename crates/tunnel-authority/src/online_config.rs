@@ -27,6 +27,7 @@ pub struct Config {
     pub bind: SocketAddr,
     pub state_path: PathBuf,
     pub signing_key_path: PathBuf,
+    /// Select the Redis Cluster catalog partition shared with the relays.
     pub redis_cluster: Option<tunnel_catalog::RedisClusterConfig>,
     pub redis_url_path: PathBuf,
     pub redis_ca_path: PathBuf,

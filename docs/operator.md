@@ -2017,10 +2017,14 @@ New since 69a34bf1:
 
 | File of the | Take out | What it does |
 | --- | --- | --- |
+| authority | `redis_cluster` | Select the Redis Cluster catalog partition shared with the relays. |
 | customer | `http_proxy.connect` | Open connections to where a caller says, as far as the device's owner allows (`connect_policies`). |
+| exit node | `connection.attachment_ticket_header` | Optional custom header for data attachment tickets. |
 | exit node | `connection.device_auth = "mtls-and-key-proof"` | Authenticate the edge with viewer mTLS and prove possession of the same device credential to the relay on each upgraded WebSocket. |
 | exit node | `connection.follow_network` | Act as soon as this host reaches the relay from another address, as after a change of Wi-Fi network, instead of waiting for silence. |
 | exit node | `connection.tcp_congestion` | How this exit's operating system paces WebSocket and HTTP/2 uploads to the relay: `"system"` (default, whatever the host uses), `"cubic"` or the opt-in `"bbr"`. |
+| exit node | `connection.tls_client_certificate` | Optional TLS client certificate for a WebSocket key-proof connection to the configured relay origin. |
+| exit node | `connection.tls_client_key` | Private key paired with `tls_client_certificate`. |
 | exit node | `exports.ID.proxy.connect_allow` | With `options.connect`, what may be opened through this service, such as `tcp:5900` for this device (docs/connect.md). |
 | exit node | `exports.ID.proxy.keep_idle_seconds` | How many seconds an unused connection to the service is kept for the same caller, at most 60; 0 keeps none. |
 | exit node | `exports.ID.proxy.options.connect` | Open connections to where a caller says, as far as the device's owner allows (`connect_policies`). |
@@ -2030,6 +2034,7 @@ New since 69a34bf1:
 | relay | `caller_verification` | Optional verification of service, delegated and staff credentials. |
 | relay | `cluster.even_out_per_second` | How many exits a second this relay may let go to other relays while it holds more than a quarter above the average of all relays (task row M7-C269). |
 | relay | `cluster.leave_seconds` | How long this relay may take, when it is told to stop, to let its exits go to other relays first (task row M7-C266). |
+| relay | `cluster.redis_membership` | Enable Redis-backed relay membership. |
 | relay | `device_follow_network` | Keep up with a device that changes network. |
 | relay | `device_quiet_tls` | Use unbuffered TLS on the relay's device TCP listener. |
 | relay | `device_tcp_congestion` | How the relay's operating system paces WebSocket and HTTP/2 replies to exits on the relay's own device listener: `"system"` (default), `"cubic"` or the opt-in `"bbr"`. |
@@ -2037,6 +2042,7 @@ New since 69a34bf1:
 | relay | `exit_group_move` | Whether a group's call may go to another exit, once, when the way to its exit's relay failed before anything of the request was sent. |
 | relay | `exit_groups` | Which exit of a group a call goes to: `"even"`, all in turn wherever they are, or `"local-first"`, one of this relay unless it is overloaded beside another. |
 | relay | `http_body_zstd_max_busy_percent` | Leave the bodies of new calls plain while this relay's threads are at least this busy, in percent, `1..=100`. |
+| relay | `http_forward.mounts` | Fixed HTTP-only mounts enabled on an embedded or proxy-terminated listener. |
 | relay | `http_open_renew` | Keep an offer fresh for the exits in use. |
 | relay | `max_waiting_calls` | Calls that may wait up to 2 seconds for one of the relay's own `max_pending_operations` places, `0..=8192`. |
 | relay | `protected_proxy` | Opt in to a generic protected final proxy hop that carries viewer certificates in `Client-Cert` request headers. |

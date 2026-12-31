@@ -196,7 +196,7 @@ pub struct RedisMembershipConfig {
 pub struct ClusterConfig {
     pub deployment_id: String,
     pub peer_bind: SocketAddr,
-    /// Opt in explicitly. An absent table always requires operator trust.
+    /// Enable Redis-backed relay membership. An absent table always requires operator trust.
     #[serde(default)]
     pub redis_membership: Option<RedisMembershipConfig>,
     #[serde(default, alias = "peer_certificate")]
