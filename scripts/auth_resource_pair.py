@@ -13,14 +13,17 @@ CASES = ((64, 1024), (32, 16384))
 BUILDS = ("base", "candidate")
 ROUNDS = 512
 SIDES = ("relay", "exit")
+REDIS_TRANSPORTS = ("off", "maintenance", "authorization")
 
 
-def sample(build, streams, size):
+def sample(build, streams, size, redis_transport=None):
     command = [
         sys.executable, "-IB", Path(__file__).with_name("auth_resource_profile.py"),
         build, "--streams", str(streams), "--size", str(size),
         "--rounds", str(ROUNDS), "--stack-details", "--after-close",
     ]
+    if redis_transport is not None:
+        command.extend(("--redis-transport", redis_transport))
     result = json.loads(subprocess.check_output(
         command, env={**os.environ, "TOKIO_WORKER_THREADS": "1"},
     ))
@@ -28,7 +31,7 @@ def sample(build, streams, size):
         "1", streams, size, streams * ROUNDS,
     ):
         raise ValueError("profiler returned a different workload")
-    if result["redis_transport"] != "default" or result["device_quiet_tls"]:
+    if result["redis_transport"] != (redis_transport or "default") or result["device_quiet_tls"]:
         raise ValueError("profiler returned a different transport")
     return result
 
@@ -58,19 +61,28 @@ def main():
     parser.add_argument("base", type=Path)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--pairs", type=int, default=4)
+    parser.add_argument(
+        "--redis-transports", nargs=2, choices=REDIS_TRANSPORTS,
+        metavar=("BASE", "CANDIDATE"),
+        help="select the existing Redis lane transport for each arm",
+    )
     args = parser.parse_args()
     if args.pairs < 2 or args.pairs % 2:
         parser.error("use an even number of pairs (at least two)")
     directories = {"base": args.base.resolve(), "candidate": args.candidate.resolve()}
-    if directories["base"] == directories["candidate"]:
-        parser.error("use different base and candidate directories")
+    transports = dict(zip(BUILDS, args.redis_transports or (None, None), strict=True))
+    if (directories["base"] == directories["candidate"]
+            and transports["base"] == transports["candidate"]):
+        parser.error("vary the binary directory or the Redis transport between arms")
     writer = None
     for pair in range(1, args.pairs + 1):
         order = 1 if pair % 2 else -1
         for streams, size in CASES[::order]:
             for build in BUILDS[::order]:
-                result = sample(directories[build], streams, size)
+                result = sample(directories[build], streams, size, transports[build])
                 values = row(result, pair, build)
+                if args.redis_transports is not None:
+                    values["redis_transport"] = result["redis_transport"]
                 if writer is None:
                     writer = csv.DictWriter(sys.stdout, fieldnames=values, lineterminator="\n")
                     writer.writeheader()

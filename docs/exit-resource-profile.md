@@ -3159,20 +3159,53 @@ exceed each workload's open-heap limit by 561–582 KiB. The goal needs
 reductions in both the authenticated ready state and allocations that
 grow with consumer connections.
 
+The earlier resumption-only allocation trace can be grouped further
+by the nearest named allocation site and its Redis caller. The groups
+below are disjoint. They describe the instrumented relay before any
+consumer opens, so their byte totals should not be subtracted from the
+uninstrumented release medians.
+
+| Redis allocation site | Ready bytes |
+| --- | ---: |
+| Multiplexed codec read buffers | 112,640 |
+| Multiplexed codec write buffers | 112,640 |
+| Rustls receive storage under redis-rs Tokio TLS dial | 112,640 |
+| Owned certificates under redis-rs Tokio TLS dial | 67,584 |
+| Catalog batch task queues | 64,768 |
+| Catalog authority lane actor queues | 25,344 |
+| Catalog renewal request queue | 13,056 |
+
+The three buffer groups together account for 330 KiB. The catalog starts
+one general connection, four authorization lanes, two maintenance lanes
+and four owner lanes. The existing transport option can move six
+lanes without changing this topology or their authority rules. To
+measure the effect on the retained release, use the same pinned binaries
+in both arms and compare the existing settings:
+
+```sh
+python3 -IB scripts/auth_resource_pair.py PINNED_BINARIES PINNED_BINARIES \
+  --pairs 4 --redis-transports off authorization
+```
+
+The runner records the selected transport in the CSV and verifies it
+through the fixture. The existing [transport qualification](redis-transport-switch.md#the-judge)
+still applies to any proposed change to the production default.
+
 The earlier resumption-only allocation trace attributed 49,152 bytes
 to the Mio event collection in each process. The
 [current-thread I/O event experiment](experiments/current-thread-io-events.patch)
 exposes the Tokio event limit on the one-worker path in both binaries.
 Tokio 1.55.1 uses a default capacity of 1,024 on the measured build.
 On this Mac the allocation trace implies 48 bytes per slot. A capacity
-of 128 would save about 84 KiB combined if the allocation tracks that
-capacity. The smaller batch also changes when ready sockets are
-serviced, so switches, throughput, and tail latency need paired timing.
+of 256 would save about 72 KiB combined if the allocation tracks that
+capacity. The [earlier 128-event screen](#io-and-tls-record-experiments)
+saved open heap but increased switches on the large workload. The new
+experiment will compare 256 events with 1,024 on the same binary.
 
 Build the patch in an isolated worktree at `8a9a92ab4` through MBX.
 Use the same relay, exit, and fixture executables in both arms. In the
 candidate arm, launch the relay and exit with
-`AGENTUPLINK_PROFILE_IO_EVENTS=128` and `TOKIO_WORKER_THREADS=1`.
+`AGENTUPLINK_PROFILE_IO_EVENTS=256` and `TOKIO_WORKER_THREADS=1`.
 Leave the probe variable unset in the control. Compare both workloads
 with the standard paired runner. The experiment is unbuilt and unmeasured.
 
