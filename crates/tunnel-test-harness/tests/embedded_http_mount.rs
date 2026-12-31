@@ -551,7 +551,26 @@ upstream = "http://{}"
     let (finished, mut observations) = tokio::sync::mpsc::channel(4);
     let mut exit = timeout(CONNECT_TIMEOUT, async {
         if !programmatic {
-            return tunnel_exit_node::connect(ConnectOptions::new(config)).await;
+            if cfg!(unix) {
+                return tunnel_exit_node::connect(ConnectOptions::new(config)).await;
+            }
+            // The file loader must fail closed without owner-only permission
+            // checks. Still exercise the built-in proxy with a host identity.
+            let file_result = tunnel_exit_node::connect(ConnectOptions::new(config.clone())).await;
+            assert!(matches!(
+                file_result,
+                Err(tunnel_exit_node::ClientError::Credential(
+                    tunnel_exit_node::credentials::CredentialError::UnsupportedPlatform(_)
+                ))
+            ));
+            config.connection.tls_client_certificate = None;
+            config.connection.tls_client_key = None;
+            let identity = ViewerTlsIdentity::new(client_tls.clone());
+            return tunnel_exit_node::connect_with_extensions(
+                ConnectOptions::new(config),
+                ClientExtensions::default().with_viewer_identity(identity),
+            )
+            .await;
         }
         let viewer_identity = ViewerTlsIdentity::new(client_tls.clone());
         let extensions = ClientExtensions::default()
