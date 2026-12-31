@@ -66,24 +66,26 @@ gate "catalog maintenance queue tests" \
 gate "live-catalog Redis process restart refuses a changed run identifier" \
   bash scripts/m7-redis-lane-restart-verify.sh
 
+# These tests also build the relay executable used by subsequent QUIC
+# process fixtures. Keep its HTTP/3 feature enabled when Cargo refreshes it.
 gate "operator recovery CLI tests" \
-  cargo test -p tunnel-relay --test recovery_cli --locked -- --test-threads=1
+  cargo test -p tunnel-relay --features http3 --test recovery_cli --locked -- --test-threads=1
 gate "operator recovery workflow tests" \
-  cargo test -p tunnel-relay --test recovery_workflow --locked -- --ignored --test-threads=1
+  cargo test -p tunnel-relay --features http3 --test recovery_workflow --locked -- --ignored --test-threads=1
 
 gate "operator namespace backup rollback recovery" \
-  cargo test -p tunnel-relay --test recovery_backup_rollback --locked -- --ignored --test-threads=1
+  cargo test -p tunnel-relay --features http3 --test recovery_backup_rollback --locked -- --ignored --test-threads=1
 
 gate "relay readiness tests" \
-  cargo test -p tunnel-relay --test m7_readiness --locked -- --test-threads=1
+  cargo test -p tunnel-relay --features http3 --test m7_readiness --locked -- --test-threads=1
 gate "relay binary startup tests" \
-  cargo test -p tunnel-relay --test m7_startup --locked -- --test-threads=1
+  cargo test -p tunnel-relay --features http3 --test m7_startup --locked -- --test-threads=1
 gate "relay health endpoint tests" \
-  cargo test -p tunnel-relay --test m7_health_endpoints --locked -- --test-threads=1
+  cargo test -p tunnel-relay --features http3 --test m7_health_endpoints --locked -- --test-threads=1
 gate "membership re-sign re-binding tests (M7-C80/C83)" \
-  cargo test -p tunnel-relay --test m7_membership_resign --locked -- --test-threads=1
+  cargo test -p tunnel-relay --features http3 --test m7_membership_resign --locked -- --test-threads=1
 gate "relay membership persistence tests" \
-  cargo test -p tunnel-relay --test m7_membership_persistence --locked -- --test-threads=1
+  cargo test -p tunnel-relay --features http3 --test m7_membership_persistence --locked -- --test-threads=1
 gate "configured relay process Redis TLS and checkpoint acceptance" \
   cargo test -p tunnel-test-harness --test m7_deployment_process --locked -- --ignored --test-threads=1
 gate "configured relay dependency restore and fresh authenticated echo" \
