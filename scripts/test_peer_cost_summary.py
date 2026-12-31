@@ -534,6 +534,24 @@ class PeerEventCostTests(unittest.TestCase):
             self.assertNotEqual(rejected.returncode, 0)
             self.assertEqual(rejected.stdout, "")
 
+    def test_9p_capacity_checks_receipts_and_keeps_reported_latency(self):
+        counts = [12786] + [12800] * 59
+        sample = dict(test="capacity::tcp_capacity", links=20000, seconds=60, operations=sum(counts),
+                      passed=True)
+        log = (f"capacity seconds=60 offered_rps=12800 verified={sum(counts)} mean_rps=12799.77 "
+               f"min_rps=12786 p50_us=1142 p99_us=2123 close_s=0.640 per_second={counts}")
+        parse = events["append_9p_counts"]
+        parse(sample, log)
+        self.assertEqual(sample["completed_per_second"], counts)
+        self.assertEqual(sample["minimum_rps"], 12786)
+        self.assertEqual(sample["latency_us"], dict(p50=1142, p99=2123))
+        for invalid in (log.replace("min_rps=12786", "min_rps=12800"),
+                        log.replace("p99_us=2123", "p99_us=1141"),
+                        log.replace(str(counts), str(counts[:-1])),
+                        log.replace(f"verified={sum(counts)}", "verified=768000")):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse(sample, invalid)
+
 
 if __name__ == "__main__":
     unittest.main()

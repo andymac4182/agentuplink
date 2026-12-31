@@ -68,23 +68,45 @@ def build(compact, root=None):
     return build_info(map(json.loads, lines), compact)
 
 
+def check_capacity_window(row, counts, minimum):
+    if (row["links"] != LINKS or row["seconds"] != SECONDS or len(counts) != SECONDS
+            or any(type(n) is not int or n < 0 for n in counts)
+            or sum(counts) != row["operations"] or min(counts) != minimum):
+        raise ValueError("inconsistent capacity window")
+    if row["passed"] and minimum < FLOOR:
+        raise ValueError("successful capacity window fell below the throughput floor")
+
+
 def append_counts(row, log):
     summary, = [line for line in log.splitlines() if line.startswith("peer issued=")]
     counts, = [json.loads(line.split("=", 1)[1]) for line in log.splitlines()
                if line.startswith("peer completed_per_second=")]
     fields = {name: int(value) for name, value in re.findall(r"(\w+)=(\d+)(?= |$)", summary)}
-    if (row["links"] != LINKS or row["seconds"] != SECONDS or len(counts) != SECONDS
-            or any(type(n) is not int or n < 0 for n in counts)
-            or sum(counts) != row["operations"] or min(counts) != fields["slowest_second"]
-            or fields["issued"] + fields["unsent"] != RATE * SECONDS
+    check_capacity_window(row, counts, fields["slowest_second"])
+    if (fields["issued"] + fields["unsent"] != RATE * SECONDS
             or sum(counts) + fields["answered_after_window"] + fields["errors"] != fields["issued"]):
         raise ValueError("inconsistent peer window")
-    if row["passed"] and (min(counts) < FLOOR or fields["errors"] or fields["unique_links"] != LINKS):
+    if row["passed"] and (fields["errors"] or fields["unique_links"] != LINKS):
         raise ValueError("inconsistent peer verdict")
     row.update(completed_per_second=counts, offered_rps=RATE, minimum_rps=min(counts),
                latency_us={name: fields[name] for name in ("p50", "p95", "p99", "max")})
     for name in ("issued", "unsent", "answered_after_window", "errors", "unique_links"):
         row[name] = fields[name]
+
+
+def append_9p_counts(row, log):
+    line, = [line for line in log.splitlines() if line.startswith("capacity seconds=")]
+    summary, counts_json = line.split(" per_second=", 1)
+    fields = {name: int(value) for name, value in re.findall(r"(\w+)=(\d+)(?= |$)", summary)}
+    counts = json.loads(counts_json)
+    check_capacity_window(row, counts, fields["min_rps"])
+    if (fields["seconds"] != SECONDS or fields["verified"] != row["operations"]
+            or fields["verified"] > fields["offered_rps"] * SECONDS
+            or fields["p50_us"] > fields["p99_us"]):
+        raise ValueError("inconsistent 9P capacity report")
+    row.update(completed_per_second=counts, offered_rps=fields["offered_rps"],
+               minimum_rps=fields["min_rps"],
+               latency_us={"p50": fields["p50_us"], "p99": fields["p99_us"]})
 
 
 WORKLOAD = ("rust-toolchain.toml", "crates/mesh-test-support/src/capacity.rs",
@@ -172,16 +194,18 @@ def main():
     parser.add_argument("--event-throughput", type=Path, metavar="JSONL",
                         help="also compare uncapped event throughput on two Linux CPUs")
     parser.add_argument("--record-capacity", type=Path, nargs=2, metavar=("SAMPLE", "LOG"),
-                        help="validate and combine one hosted peer capacity sample and its test log")
+                        help="validate and combine one hosted capacity sample and its test log")
     args = parser.parse_args()
     if args.record_capacity:
         if args.revisions or args.saturation or args.event_throughput:
             parser.error("--record-capacity does not run a comparison")
         sample, log = args.record_capacity
         row = json.loads(sample.read_text())
-        if row.get("test") != "sustained_peer_capacity" or row.get("passed") is not True:
-            raise ValueError("expected a successful peer capacity sample")
-        append_counts(row, log.read_text())
+        recorders = {"sustained_peer_capacity": append_counts, "capacity::tcp_capacity": append_9p_counts}
+        recorder = recorders.get(row.get("test"))
+        if recorder is None or row.get("passed") is not True:
+            raise ValueError("expected a successful HTTP/3 or 9P capacity sample")
+        recorder(row, log.read_text())
         print(json.dumps(row), flush=True)
         return
     if args.event_throughput and args.revisions:
