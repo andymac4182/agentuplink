@@ -1,16 +1,22 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+#[cfg(any(unix, test))]
 use tunnel_relay::{
     MembershipSnapshot, RelayStatusSessionSnapshot, RelayStatusSnapshot,
     RelayStatusStreamCursorSnapshot,
 };
 
+#[cfg(unix)]
 use super::MAX_RESPONSE_BYTES;
 
+#[cfg(any(unix, test))]
 pub(super) const SCHEMA_VERSION: u8 = 1;
+#[cfg(any(unix, test))]
 const MAX_SESSIONS: usize = tunnel_relay::MAX_RELAY_STATUS_SESSIONS;
+#[cfg(any(unix, test))]
 const MAX_STREAM_CURSORS_PER_SESSION: usize =
     tunnel_relay::MAX_RELAY_STATUS_STREAM_CURSORS_PER_SESSION;
+#[cfg(any(unix, test))]
 const MAX_MEMBERSHIPS: usize = 32;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -82,6 +88,7 @@ pub struct MembershipRecordStatus {
     pub expires_at: DateTime<Utc>,
 }
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum StatusErrorCode {
@@ -91,12 +98,14 @@ pub(super) enum StatusErrorCode {
     InvalidRequest,
 }
 
+#[cfg(unix)]
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub(super) struct WireResponse {
     pub schema_version: u8,
     pub result: Result<RelayLocalStatus, StatusErrorCode>,
 }
 
+#[cfg(unix)]
 #[derive(Debug)]
 pub enum StatusClientError {
     Absent,
@@ -112,6 +121,7 @@ pub enum StatusClientError {
     Io,
 }
 
+#[cfg(unix)]
 impl std::fmt::Display for StatusClientError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
@@ -130,10 +140,22 @@ impl std::fmt::Display for StatusClientError {
     }
 }
 
+#[cfg(not(unix))]
+#[derive(Debug)]
+pub struct StatusClientError;
+
+#[cfg(not(unix))]
+impl std::fmt::Display for StatusClientError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("relay-local status is supported only on Unix")
+    }
+}
+
 impl std::error::Error for StatusClientError {}
 
 /// Project the actor-owned snapshot into the explicit, redacted wire schema.
 /// Source rows and cursor rows are sorted before taking their bounded prefixes.
+#[cfg(any(unix, test))]
 pub(super) fn project(
     relay: &RelayStatusSnapshot,
     membership: Option<&MembershipSnapshot>,
@@ -162,6 +184,7 @@ pub(super) fn project(
     }
 }
 
+#[cfg(any(unix, test))]
 fn project_session(session: &RelayStatusSessionSnapshot, monotonic_now_ms: u64) -> SessionStatus {
     let owner_write_unknown = session
         .owner_write_unknown
@@ -209,6 +232,7 @@ fn project_session(session: &RelayStatusSessionSnapshot, monotonic_now_ms: u64) 
     }
 }
 
+#[cfg(any(unix, test))]
 fn project_cursor(stream: &RelayStatusStreamCursorSnapshot) -> StreamCursorStatus {
     StreamCursorStatus {
         stream_id: stream.stream_id,
@@ -219,6 +243,7 @@ fn project_cursor(stream: &RelayStatusStreamCursorSnapshot) -> StreamCursorStatu
     }
 }
 
+#[cfg(any(unix, test))]
 fn project_membership(snapshot: &MembershipSnapshot) -> MembershipStatus {
     let mut memberships: Vec<_> = snapshot.memberships.iter().collect();
     memberships.sort_by(|left, right| left.node_id.cmp(&right.node_id));
@@ -245,6 +270,7 @@ fn project_membership(snapshot: &MembershipSnapshot) -> MembershipStatus {
     }
 }
 
+#[cfg(any(unix, test))]
 fn known_phase(phase: &str) -> &'static str {
     match phase {
         "active" => "active",
@@ -260,6 +286,7 @@ fn known_phase(phase: &str) -> &'static str {
     }
 }
 
+#[cfg(any(unix, test))]
 fn known_owner_write_cause(cause: &'static str) -> Option<&'static str> {
     match cause {
         "reply_timeout" | "connection_lost" | "invalid_reply" | "unknown" => Some(cause),
@@ -269,6 +296,7 @@ fn known_owner_write_cause(cause: &'static str) -> Option<&'static str> {
 
 /// Remove one deterministic suffix row. Counts are source totals and remain
 /// untouched; each affected truncation flag is latched on.
+#[cfg(unix)]
 pub(super) fn trim_one_row(status: &mut RelayLocalStatus) -> bool {
     if let Some(session) = status
         .sessions
@@ -293,6 +321,7 @@ pub(super) fn trim_one_row(status: &mut RelayLocalStatus) -> bool {
     false
 }
 
+#[cfg(unix)]
 pub(super) fn is_within_response_limit(length: usize) -> bool {
     length <= MAX_RESPONSE_BYTES
 }

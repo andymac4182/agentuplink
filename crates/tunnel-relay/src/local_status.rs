@@ -12,14 +12,23 @@ mod unix;
 #[cfg(not(unix))]
 mod unsupported;
 
-use std::{io, path::Path, time::Duration};
+#[cfg(unix)]
+use std::time::Duration;
+use std::{io, path::Path};
 
-use tunnel_relay::{MembershipSnapshot, RelayStatusSnapshot, RunningRelay, startup::ClusterRelay};
+#[cfg(unix)]
+use tunnel_relay::{MembershipSnapshot, RelayStatusSnapshot};
+use tunnel_relay::{RunningRelay, startup::ClusterRelay};
 
+#[cfg(unix)]
 const REQUEST: &[u8; 9] = b"status/1\n";
+#[cfg(unix)]
 const IO_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const MIN_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
+#[cfg(unix)]
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
+#[cfg(unix)]
 const MAX_SOCKET_PATH_BYTES: usize = 100;
 
 pub use schema::{RelayLocalStatus, StatusClientError};
@@ -31,6 +40,7 @@ pub enum SnapshotSource<'a> {
     Cluster(&'a ClusterRelay),
 }
 
+#[cfg(unix)]
 impl SnapshotSource<'_> {
     async fn read(self) -> Result<(RelayStatusSnapshot, Option<MembershipSnapshot>), ()> {
         match self {
