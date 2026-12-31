@@ -1,4 +1,4 @@
-//! Allocations of each case, beside today's client, without a server.
+//! Allocations of each case, without a server.
 //!
 //! `counts` prints the table and fails when this crate is over its budget.
 //! `counts <client> <case> <callers> <rounds>` only runs, for a tool that
@@ -8,10 +8,9 @@ use std::sync::{Arc, atomic::Ordering::Relaxed};
 
 use redis_transport::{Dial, Error};
 use redis_transport_measure::{
-    Alone, Case, Client, Ours, Plain, Today, Twin,
+    Alone, Case, Client, Ours,
     canned::Canned,
     live::{BYTES, CALLS, Counting},
-    multiplexed,
 };
 use tokio::sync::Barrier;
 
@@ -70,17 +69,6 @@ async fn run(
     let stream = Canned::new(case.command().len(), case.wire.as_slice());
     match client {
         "ours" => count(Ours::new(stream), case, callers, rounds, burst).await,
-        "twin" => count(Twin::new(stream), case, callers, rounds, burst).await,
-        "today" => {
-            count(
-                Today::over(multiplexed(stream).await),
-                case,
-                callers,
-                rounds,
-                burst,
-            )
-            .await
-        }
         "kept" | "leased" => {
             struct Door(Case);
             impl Dial for Door {
@@ -96,17 +84,7 @@ async fn run(
                 count(Alone::<_, false>::new(door), case, callers, rounds, burst).await
             }
         }
-        "plain" => {
-            count(
-                Plain(multiplexed(stream).await),
-                case,
-                callers,
-                rounds,
-                burst,
-            )
-            .await
-        }
-        other => panic!("{other}: ours, twin, today, plain, kept or leased"),
+        other => panic!("{other}: ours, kept or leased"),
     }
 }
 
@@ -127,27 +105,25 @@ async fn main() {
         return;
     }
     println!("Allocations (bytes) for each command, warm, by callers that ask at once\n");
-    println!("| Case | Callers | This crate | redis-twin | Today's batches | redis-rs alone |");
-    println!("|---|---:|---:|---:|---:|---:|");
+    println!("| Case | Callers | Shared |");
+    println!("|---|---:|---:|");
     let mut over = Vec::new();
     for case in &cases {
         for callers in [1, 8, 64, 256, 512] {
             let mut row = format!("| {} | {callers} |", case.name);
-            for client in ["ours", "twin", "today", "plain"] {
-                let [calls, bytes] =
-                    run(client, case, callers, (640 / callers).max(20), callers > 1).await;
-                row += &format!(" {calls:.2} ({bytes:.0}) |");
-                // A thread keeps 1 MiB for its next commands.  Those that
-                // are more than that together need some new buffers.
-                let room = case.wire.len().max(case.command().len()).max(512);
-                let budget = if room * callers <= 512 * 1024 {
-                    0.05
-                } else {
-                    6.0
-                };
-                if client == "ours" && calls > budget {
-                    over.push(format!("{} {callers}: {calls:.2}", case.name));
-                }
+            let [calls, bytes] =
+                run("ours", case, callers, (640 / callers).max(20), callers > 1).await;
+            row += &format!(" {calls:.2} ({bytes:.0}) |");
+            // A thread keeps 1 MiB for its next commands.  Those that
+            // are more than that together need some new buffers.
+            let room = case.wire.len().max(case.command().len()).max(512);
+            let budget = if room * callers <= 512 * 1024 {
+                0.05
+            } else {
+                6.0
+            };
+            if calls > budget {
+                over.push(format!("{} {callers}: {calls:.2}", case.name));
             }
             println!("{row}");
         }

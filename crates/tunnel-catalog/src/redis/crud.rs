@@ -1,19 +1,20 @@
 //! Initial catalog provisioning, fixture seeding and cleanup, and day-2
 //! tenant/user/device/credential/service mutations.
-
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
+use redis_transport::Request;
 use uuid::Uuid;
 
 use super::{
     LUA_DAY2_PRECONDITIONS, LUA_DECIMAL_HELPERS, MAX_CLEANUP_KEYS, MAX_FIXTURE_RECORDS,
-    MAX_SEED_SCAN_KEYS, NAMESPACE_UNPROVISIONED, RedisCatalog, SCRIPT_ADD_CREDENTIAL_BODY,
-    SCRIPT_ADD_DEVICE_BODY, SCRIPT_ADD_SERVICE_BODY, SCRIPT_ADD_TENANT_BODY, SCRIPT_ADD_USER_BODY,
-    SCRIPT_REPLACE_DEVICE_KEY_BODY, SCRIPT_REPLACE_SERVICE_CAPABILITIES_BODY,
-    SCRIPT_RESERVE_AND_WRITE_SEED, SCRIPT_SEED_CREDENTIAL, SCRIPT_UPSERT_GRANT_BODY,
-    SEED_ROLLBACK_INCOMPLETE, SEED_WRITE_ROLLED_BACK, bool_string, bound_run_id, datetime_micros,
-    indexed_group_id, is_fixture_namespace, parse_u64_decimal,
+    MAX_SEED_SCAN_KEYS, NAMESPACE_UNPROVISIONED, REDIS_OPERATION_TIMEOUT, RedisCatalog,
+    SCRIPT_ADD_CREDENTIAL_BODY, SCRIPT_ADD_DEVICE_BODY, SCRIPT_ADD_SERVICE_BODY,
+    SCRIPT_ADD_TENANT_BODY, SCRIPT_ADD_USER_BODY, SCRIPT_REPLACE_DEVICE_KEY_BODY,
+    SCRIPT_REPLACE_SERVICE_CAPABILITIES_BODY, SCRIPT_RESERVE_AND_WRITE_SEED,
+    SCRIPT_SEED_CREDENTIAL, SCRIPT_UPSERT_GRANT_BODY, SEED_ROLLBACK_INCOMPLETE,
+    SEED_WRITE_ROLLED_BACK, bool_string, bound_run_id, command, datetime_micros, indexed_group_id,
+    is_fixture_namespace, parse_u64_decimal, recovery::open_recovery_connection,
 };
 use crate::{
     CatalogError, CatalogFixture, CredentialRecord, DeviceKeyReplacement, FixtureDevice, GrantSpec,
@@ -104,7 +105,7 @@ impl RedisCatalog {
     /// owner leases, continuity tokens, cluster records -- that would make
     /// provisioning refuse the namespace as occupied.
     pub async fn ensure_provisioned(&self) -> Result<(), CatalogError> {
-        let mut command = redis::cmd("GET");
+        let mut command = command::command("GET");
         command.arg(self.fixture_seed_guard_key());
         let reserved: Option<String> = self.shared.connection.query(&command).await?;
         match reserved.as_deref() {
@@ -518,7 +519,7 @@ impl RedisCatalog {
         tenant_id: Uuid,
         device_id: Uuid,
     ) -> Result<Option<bool>, CatalogError> {
-        let mut command = redis::cmd("HGET");
+        let mut command = command::command("HGET");
         command
             .arg(self.device_key(tenant_id, device_id))
             .arg("active");
@@ -535,7 +536,7 @@ impl RedisCatalog {
         device_id: Uuid,
         service_id: Uuid,
     ) -> Result<Option<ServiceSpec>, CatalogError> {
-        let mut command = redis::cmd("HMGET");
+        let mut command = command::command("HMGET");
         command
             .arg(self.service_key(tenant_id, device_id, service_id))
             .arg("service_type")
@@ -609,20 +610,19 @@ impl RedisCatalog {
         if !is_fixture_namespace(&self.shared.namespace) {
             return Err(CatalogError::InvalidInput("fixture namespace"));
         }
+        let mut connection = open_recovery_connection(self).await?;
         let guard_key = self.fixture_seed_guard_key();
         let mut cursor = 0_u64;
         let mut keys = Vec::new();
         loop {
-            let (next, mut batch): (u64, Vec<String>) = {
-                let mut command = redis::cmd("SCAN");
-                command
-                    .arg(cursor)
-                    .arg("MATCH")
-                    .arg(format!("{}*", self.prefix))
-                    .arg("COUNT")
-                    .arg(256_i64);
-                self.shared.connection.query(&command).await?
-            };
+            let request = Request::new("SCAN")
+                .arg(cursor.to_string())
+                .arg("MATCH")
+                .arg(format!("{}*", self.prefix))
+                .arg("COUNT")
+                .number(256);
+            let reply = connection.run(request, REDIS_OPERATION_TIMEOUT).await?;
+            let (next, mut batch): (u64, Vec<String>) = command::decode(reply.value())?;
             batch.retain(|key| key != &guard_key);
             keys.append(&mut batch);
             if keys.len() > MAX_CLEANUP_KEYS {
@@ -633,20 +633,18 @@ impl RedisCatalog {
             }
             cursor = next;
         }
-        if !keys.is_empty() {
-            let mut pipeline = redis::pipe();
-            pipeline.atomic();
-            for key in keys {
-                pipeline.cmd("DEL").arg(key).ignore();
-            }
-            self.shared
-                .connection
-                .query_pipeline::<()>(&pipeline)
-                .await?;
+        // The verified connection can delete fixture keys above the shared
+        // queue's byte limit. Keep the reservation until every batch succeeds.
+        for batch in keys.chunks(128) {
+            let delete = Request::new("DEL").args(batch);
+            let reply = connection.run(delete, REDIS_OPERATION_TIMEOUT).await?;
+            command::decode::<i64>(reply.value())?;
         }
-        let mut delete_guard = redis::cmd("DEL");
-        delete_guard.arg(&guard_key);
-        self.shared.connection.query::<()>(&delete_guard).await?;
+        let delete_guard = Request::new("DEL").arg(&guard_key);
+        let reply = connection
+            .run(delete_guard, REDIS_OPERATION_TIMEOUT)
+            .await?;
+        command::decode::<i64>(reply.value())?;
         Ok(())
     }
 

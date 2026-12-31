@@ -164,6 +164,8 @@ pub struct Error {
     sent: Sent,
     /// Fully read replies of a pipeline whose later answers never came.
     completed: u16,
+    /// The wire reply was complete but did not have the requested Rust type.
+    conversion_error: bool,
 }
 
 /// What an error of the stream says, TLS's own errors by their kind.
@@ -189,6 +191,7 @@ impl Error {
             stage,
             sent,
             completed: 0,
+            conversion_error: false,
         }
     }
 
@@ -219,6 +222,26 @@ impl Error {
     #[must_use]
     pub fn refused(why: &'static str) -> Self {
         Self::unsent(Kind::Refused(why), Stage::Verify(0))
+    }
+
+    /// A complete Redis reply could not be decoded into the requested type.
+    /// The command answered, so callers must not treat this as an unsent
+    /// mutation or retry it as one.
+    pub(crate) fn conversion(why: &'static str) -> Self {
+        Self {
+            kind: Kind::Refused(why),
+            stage: Stage::Reply,
+            sent: Sent::Answered,
+            completed: 0,
+            conversion_error: true,
+        }
+    }
+
+    /// Whether a complete, valid RESP reply failed the requested type or
+    /// shape conversion.
+    #[must_use]
+    pub fn is_conversion_error(&self) -> bool {
+        self.conversion_error
     }
 
     #[must_use]

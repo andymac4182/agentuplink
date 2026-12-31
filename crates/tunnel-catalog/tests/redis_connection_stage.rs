@@ -9,6 +9,9 @@
 //! and two lanes succeeded, once the ten-second connect budget of M6-C73
 //! expires).  None of these writes a catalog key.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::{
     net::SocketAddr,
     sync::{
@@ -18,7 +21,7 @@ use std::{
     time::Duration,
 };
 
-use redis::IntoConnectionInfo;
+use crate::support::redis::{self as redis, IntoConnectionInfo};
 use tokio::{
     io::AsyncWriteExt,
     net::{TcpListener, TcpStream},
@@ -185,20 +188,16 @@ async fn m6c72_silent_lane_reports_its_lane_and_a_timeout() {
         })
     );
     assert_eq!(error.failure(), CatalogConnectionFailure::Timeout);
-    assert_eq!(
-        error.stage(),
-        CatalogConnectionStage::ConnectionEstablishment
-    );
+    assert_eq!(error.stage(), CatalogConnectionStage::Ping);
     assert_eq!(
         accepted.load(Ordering::SeqCst),
         4,
         "no lane after the silent one"
     );
-    // The catalog's explicit ten-second connect budget decided (M6-C73),
-    // not redis-rs's one-second default.
+    // TCP connected successfully. The verification PING has its own reply budget.
     assert!(
-        elapsed >= Duration::from_millis(9_500) && elapsed < Duration::from_secs(13),
-        "the ten-second connect budget decided the failure: {elapsed:?}"
+        elapsed >= Duration::from_millis(1_950) && elapsed < Duration::from_secs(5),
+        "the two-second PING reply budget decided the failure: {elapsed:?}"
     );
     println!(
         "m6c72-real ok case=lane-timeout stage={} nonce={nonce}",

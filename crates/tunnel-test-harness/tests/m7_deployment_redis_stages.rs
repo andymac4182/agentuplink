@@ -109,7 +109,6 @@ struct SinkStats {
     accepted: usize,
     tls_handshakes: usize,
     application_reads: usize,
-    initialization_responses: usize,
     responses_written: usize,
 }
 
@@ -118,7 +117,6 @@ struct SinkCounters {
     accepted: Arc<AtomicUsize>,
     tls_handshakes: Arc<AtomicUsize>,
     application_reads: Arc<AtomicUsize>,
-    initialization_responses: Arc<AtomicUsize>,
     responses_written: Arc<AtomicUsize>,
 }
 
@@ -128,7 +126,6 @@ impl Default for SinkCounters {
             accepted: Arc::new(AtomicUsize::new(0)),
             tls_handshakes: Arc::new(AtomicUsize::new(0)),
             application_reads: Arc::new(AtomicUsize::new(0)),
-            initialization_responses: Arc::new(AtomicUsize::new(0)),
             responses_written: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -175,10 +172,6 @@ impl FaultSink {
             accepted: self.counters.accepted.load(Ordering::Acquire),
             tls_handshakes: self.counters.tls_handshakes.load(Ordering::Acquire),
             application_reads: self.counters.application_reads.load(Ordering::Acquire),
-            initialization_responses: self
-                .counters
-                .initialization_responses
-                .load(Ordering::Acquire),
             responses_written: self.counters.responses_written.load(Ordering::Acquire),
         }
     }
@@ -235,68 +228,39 @@ async fn run_fault_sink(
         Ok(Err(_)) | Err(_) => return Ok(()),
     };
     let mut pending = Vec::new();
-    loop {
-        let Some(command) = read_redis_command(
+    let first = read_redis_command(
+        &mut tls,
+        &mut pending,
+        &counters.application_reads,
+        &cancellation,
+    )
+    .await;
+    if first != Some(RedisCommand::Ping) {
+        return Err(HarnessError::Proxy("Redis fault sink expected PING".into()));
+    }
+    if matches!(behavior, SinkBehavior::DropBeforeRedisResponse) {
+        return Ok(());
+    }
+    write_sink_response(&mut tls, b"+PONG\r\n", &counters.responses_written).await;
+    if matches!(behavior, SinkBehavior::ReplyPongThenDrop) {
+        let next = read_redis_command(
             &mut tls,
             &mut pending,
             &counters.application_reads,
             &cancellation,
         )
-        .await
-        else {
-            return Ok(());
-        };
-        match command {
-            // redis-rs 1.7 sends two CLIENT SETINFO commands before the
-            // catalog's explicit PING. Reply to those bounded setup calls so
-            // the injected fault starts at the command stage under test.
-            RedisCommand::ClientSetInfo | RedisCommand::Other => {
-                write_sink_response(&mut tls, b"+OK\r\n", &counters.initialization_responses).await;
-            }
-            RedisCommand::Ping => match behavior {
-                SinkBehavior::DropBeforeRedisResponse => return Ok(()),
-                SinkBehavior::CloseAfterPong => {
-                    write_sink_response(&mut tls, b"+PONG\r\n", &counters.responses_written).await;
-                    // PING completed a full request/response exchange. Close
-                    // before the relay can write its sequential INFO request.
-                    return Ok(());
-                }
-                SinkBehavior::ReplyPongThenDrop => {
-                    write_sink_response(&mut tls, b"+PONG\r\n", &counters.responses_written).await;
-                    loop {
-                        let Some(next) = read_redis_command(
-                            &mut tls,
-                            &mut pending,
-                            &counters.application_reads,
-                            &cancellation,
-                        )
-                        .await
-                        else {
-                            return Ok(());
-                        };
-                        match next {
-                            RedisCommand::Info => return Ok(()),
-                            RedisCommand::ClientSetInfo | RedisCommand::Other => {
-                                write_sink_response(
-                                    &mut tls,
-                                    b"+OK\r\n",
-                                    &counters.initialization_responses,
-                                )
-                                .await;
-                            }
-                            RedisCommand::Ping => return Ok(()),
-                        }
-                    }
-                }
-            },
-            RedisCommand::Info => return Ok(()),
+        .await;
+        if next != Some(RedisCommand::Info) {
+            return Err(HarnessError::Proxy(
+                "Redis fault sink expected INFO after PONG".into(),
+            ));
         }
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RedisCommand {
-    ClientSetInfo,
     Ping,
     Info,
     Other,
@@ -356,7 +320,6 @@ fn parse_redis_command(bytes: &[u8]) -> Option<(RedisCommand, usize)> {
         return Some((RedisCommand::Other, cursor.min(bytes.len())));
     }
     let mut first = None;
-    let mut second = None;
     for index in 0..count {
         if bytes.get(cursor) != Some(&b'$') {
             return Some((RedisCommand::Other, cursor.min(bytes.len()).max(1)));
@@ -372,16 +335,10 @@ fn parse_redis_command(bytes: &[u8]) -> Option<(RedisCommand, usize)> {
         }
         if index == 0 {
             first = Some(&bytes[payload_start..payload_end]);
-        } else if index == 1 {
-            second = Some(&bytes[payload_start..payload_end]);
         }
         cursor = frame_end;
     }
-    let command = if first.is_some_and(|value| ascii_case_eq(value, b"CLIENT"))
-        && second.is_some_and(|value| ascii_case_eq(value, b"SETINFO"))
-    {
-        RedisCommand::ClientSetInfo
-    } else if first.is_some_and(|value| ascii_case_eq(value, b"PING")) {
+    let command = if first.is_some_and(|value| ascii_case_eq(value, b"PING")) {
         RedisCommand::Ping
     } else if first.is_some_and(|value| ascii_case_eq(value, b"INFO")) {
         RedisCommand::Info
@@ -630,8 +587,6 @@ fn observed_sink_stage(stats: Option<SinkStats>) -> &'static str {
     };
     if stats.tls_handshakes == 0 {
         "tls_handshake"
-    } else if stats.initialization_responses < 2 {
-        "redis_connection_setup"
     } else if stats.responses_written == 0 {
         "ping"
     } else {
@@ -675,16 +630,12 @@ fn assert_stage_evidence(stage: RedisFaultStage, stats: Option<SinkStats>) -> Re
                 ));
             };
             if stats.tls_handshakes != 1
-                || stats.initialization_responses != 2
-                || stats.application_reads < 3
+                || stats.application_reads != 1
                 || stats.responses_written != 0
             {
                 return Err(HarnessError::Process(format!(
-                    "Redis head stage counters were not exact: tls_handshakes={} setup_responses={} reads={} responses={}",
-                    stats.tls_handshakes,
-                    stats.initialization_responses,
-                    stats.application_reads,
-                    stats.responses_written
+                    "Redis head stage counters were not exact: tls_handshakes={} reads={} responses={}",
+                    stats.tls_handshakes, stats.application_reads, stats.responses_written
                 )));
             }
         }
@@ -695,16 +646,12 @@ fn assert_stage_evidence(stage: RedisFaultStage, stats: Option<SinkStats>) -> Re
                 ));
             };
             if stats.tls_handshakes != 1
-                || stats.initialization_responses != 2
-                || stats.application_reads != 3
+                || stats.application_reads != 1
                 || stats.responses_written != 1
             {
                 return Err(HarnessError::Process(format!(
-                    "Redis post-PONG close counters were not exact: tls_handshakes={} setup_responses={} reads={} responses={}",
-                    stats.tls_handshakes,
-                    stats.initialization_responses,
-                    stats.application_reads,
-                    stats.responses_written
+                    "Redis post-PONG close counters were not exact: tls_handshakes={} reads={} responses={}",
+                    stats.tls_handshakes, stats.application_reads, stats.responses_written
                 )));
             }
         }
@@ -715,16 +662,12 @@ fn assert_stage_evidence(stage: RedisFaultStage, stats: Option<SinkStats>) -> Re
                 ));
             };
             if stats.tls_handshakes != 1
-                || stats.initialization_responses != 2
-                || stats.application_reads < 4
+                || stats.application_reads != 2
                 || stats.responses_written != 1
             {
                 return Err(HarnessError::Process(format!(
-                    "Redis response stage counters were not exact: tls_handshakes={} setup_responses={} reads={} responses={}",
-                    stats.tls_handshakes,
-                    stats.initialization_responses,
-                    stats.application_reads,
-                    stats.responses_written
+                    "Redis response stage counters were not exact: tls_handshakes={} reads={} responses={}",
+                    stats.tls_handshakes, stats.application_reads, stats.responses_written
                 )));
             }
         }
@@ -926,18 +869,13 @@ mod protocol_tests {
     use super::{RedisCommand, ascii_case_eq, parse_redis_command};
 
     #[test]
-    fn redis_setup_pipeline_frames_are_classified_before_fault_command() {
-        let mut bytes = b"*4\r\n$6\r\nCLIENT\r\n$7\r\nSETINFO\r\n$8\r\nLIB-NAME\r\n$8\r\nredis-rs\r\n*4\r\n$6\r\nCLIENT\r\n$7\r\nSETINFO\r\n$7\r\nLIB-VER\r\n$5\r\n1.7.0\r\n*1\r\n$4\r\nPING\r\n"
-            .to_vec();
-        let (first, consumed) = parse_redis_command(&bytes).expect("first setup frame");
-        assert_eq!(first, RedisCommand::ClientSetInfo);
-        bytes.drain(..consumed);
-        let (second, consumed) = parse_redis_command(&bytes).expect("second setup frame");
-        assert_eq!(second, RedisCommand::ClientSetInfo);
-        bytes.drain(..consumed);
-        let (ping, consumed) = parse_redis_command(&bytes).expect("PING frame");
+    fn redis_verification_commands_are_classified_in_wire_order() {
+        let bytes = b"*1\r\n$4\r\nPING\r\n*2\r\n$4\r\nINFO\r\n$6\r\nserver\r\n";
+        let (ping, first) = parse_redis_command(bytes).expect("PING frame");
         assert_eq!(ping, RedisCommand::Ping);
-        assert_eq!(consumed, bytes.len());
+        let (info, second) = parse_redis_command(&bytes[first..]).expect("INFO frame");
+        assert_eq!(info, RedisCommand::Info);
+        assert_eq!(first + second, bytes.len());
     }
 
     #[test]

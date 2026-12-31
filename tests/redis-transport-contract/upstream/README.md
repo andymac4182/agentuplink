@@ -1,5 +1,11 @@
 # Redis client test coverage (REDIS-RS-01)
 
+The production client is `redis-transport`. The contract package keeps the
+former Redis Twin implementation as an independent, test-only RESP oracle in
+[`src/lib.rs`](../src/lib.rs); its integration target is `oracle`. The current
+trial selects both targets from the contract manifest. Current audit tables
+use `oracle`, `oracle_checks` and `oracle_check_result` for the oracle evidence.
+
 [Redis's Rust guide](https://redis.io/docs/latest/develop/clients/rust/)
 identifies redis-rs as a third-party library. Its
 [crate manifest](https://github.com/redis-rs/redis-rs/blob/beae89b8cf8880bb69520421cdba8a68344efda3/redis/Cargo.toml)
@@ -21,9 +27,10 @@ The [Linux qualification](../../../docs/evidence/mesh/standalone-linux-266c0ba25
 ran both pinned redis-rs audits on Linux aarch64 with Rust 1.100.1 and
 Redis 8.10.3. It used a fresh registry archive and disposable loopback
 servers with external networking disabled. Transport used the root lockfile
-for its crate checks. Twin used its own [manifest](../../../crates/redis-twin/Cargo.toml)
-and lockfile. The two contract binaries used the contract fixture's lockfile
-and their respective feature selections.
+for its crate checks. Twin used its own manifest and lockfile at that revision;
+its independent oracle code now lives in the contract fixture. The two
+contract binaries used the contract fixture's lockfile and their respective
+feature selections.
 
 | Source pin | Source rows | Both | Transport only | Twin only | Neither |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -74,18 +81,18 @@ In that shell the isolated selection is
 fixture_trial timeout -k 10s 180s python3 -B "$U/trial.py" offline
 ```
 
-[The allowlists](trial.py) cover all 65 Transport and 61 Twin scripted
+[The allowlists](trial.py) cover all 65 Transport and 61 oracle scripted
 contract checks on Unix. Transport alone has the Bloom, vector schema,
-URL and two stream checks. Only Twin has `runtime::excluded_verbs`.
-Both clients run the library checks, including the request, reply, wire
+URL and two stream checks. Only the oracle has `runtime::excluded_verbs`.
+Both paths run the library checks, including the request, reply, wire
 and pool tests. Every case has a separate invocation and residue check.
-The [Twin doctest check](../../../docs/testing.md#coordinator-runner-check)
-uses the exact standalone Redis Twin manifest, unique whitespace-free line
-filters and full listed result names. The offline, live and repeat-live Twin
-selectors also use that manifest directly, check its artifact provenance and
-reject any change to the reviewed ignored-test roster. The repeat stage runs
-the three disposable fixture cases per pass; the short live stage runs all
-five ignored Twin cases. No root-workspace `-p redis-twin` selector is used.
+The [oracle doctest check](../../../docs/testing.md#coordinator-runner-check)
+uses the contract manifest, unique line filters and full listed result names.
+The offline, live and repeat-live oracle selectors use that manifest, check
+artifact provenance and reject any change to the reviewed ignored-test roster.
+The repeat stage runs the three disposable fixture cases per pass; the short
+live stage runs all five ignored oracle cases. No standalone `redis-twin`
+package selector is used.
 Other Rust cases keep `--exact`.
 The two scripted cleanup workers re-enter their test binary with a
 private directory and a held loopback port. They start no Redis and
@@ -280,12 +287,11 @@ its own binary channel, pattern, shard and mixed-family tests. A control
 socket subscription does not credit that API.
 
 Use the [private target setup](../../../docs/testing.md#redis-contract-fixture-review)
-and complete the cleared short trial first. Redis Twin is a standalone
-package, so any direct preflight or test command must name its manifest. From
-the repository root, for example:
+and complete the cleared short trial first. The oracle is a test target in the
+contract package. From the repository root, for example:
 
 ```sh
-cargo test --locked --manifest-path crates/redis-twin/Cargo.toml --no-run
+cargo test --locked --manifest-path tests/redis-transport-contract/Cargo.toml --test oracle --no-run
 ```
 
 To run all unseeded contracts and the Transport crate independently of the two source audits, use
@@ -421,8 +427,8 @@ does not establish server acceptance or measure elapsed time.
 Use the scratch directory from the inventory step and the module path
 from the local checks. Run these commands at the repository root.
 For the maintained workspace select `--transport-only` for each pin.
-For the combined audit omit that flag. The runner uses the standalone
-Twin manifest and checks the identity of the resulting test executable.
+For the combined audit omit that flag. The runner uses the contract manifest
+and checks the identity of the resulting oracle test executable.
 Use the [private target and wrapper](../../../docs/testing.md#redis-contract-fixture-review)
 with both the archive and module settings in the same shell.
 
@@ -453,7 +459,7 @@ reject any link to a local-only check. Logs and totals go to stderr. An
 audit that fails does not write a results table.
 
 Both clients have an `upstream` test executable. The runner checks the
-manifest, Cargo features and seed registrations. It expects only Twin
+manifest, Cargo features and seed registrations. It expects only the oracle
 to list `runtime::excluded_verbs` and only Transport to list `setup::urls`.
 Before and after each listing and case it compares the executable's
 device, inode, size, modification time and change time with the initial
@@ -602,10 +608,9 @@ at the newer pin account for both increases in that column.
 The audits also ran all 95 Transport crate checks, including those
 normally ignored. Separately, 140 Twin crate checks passed, including
 doctests. The live Twin checks used a dedicated loopback child.
-The [Twin fixture](../../../crates/redis-twin/README.md) now launches its
-own child. The [combined plan](../../../docs/testing.md#redis-contract-fixture-review)
-now runs Twin's two doctests and all crate cases in separate processes,
-with formatting and strict Clippy for both clients and both feature sets.
+The historical Twin fixture launched its own child. The [combined plan](../../../docs/testing.md#redis-contract-fixture-review)
+now runs the oracle's doctests and all contract cases in separate processes,
+with formatting and strict Clippy for the fixture package and transport.
 That historical run left the combined ignored cases open.
 
 ## Explicit replication acknowledgements

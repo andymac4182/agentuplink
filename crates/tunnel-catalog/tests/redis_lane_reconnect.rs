@@ -11,6 +11,9 @@
 //! changed `run_id` and live-sibling retention are covered by the in-crate
 //! lane unit tests, because they need a fake authority.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::{
     collections::BTreeSet,
     net::SocketAddr,
@@ -21,8 +24,8 @@ use std::{
     time::Duration as StdDuration,
 };
 
+use crate::support::redis::{self as redis, IntoConnectionInfo};
 use chrono::{Duration, Utc};
-use redis::IntoConnectionInfo;
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{oneshot, watch},
@@ -32,7 +35,7 @@ use tokio::{
 use tunnel_catalog::{
     AuthenticatedConsumer, Catalog, CatalogError, CatalogFixture, CredentialRecord, FixtureDevice,
     GrantSpec, MembershipRecord, MembershipRole, PermissionSet, PrincipalIdentity, RedisCatalog,
-    RedisLaneCarrier, RedisTransport, ServiceSpec, TenantRecord, UserRecord,
+    RedisLaneCarrier, ServiceSpec, TenantRecord, UserRecord,
 };
 use uuid::Uuid;
 
@@ -346,16 +349,22 @@ async fn run_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
     );
 
     proxy.sever_all().await;
-    // Maintenance lane 1 discovers the loss: it fails closed exactly once
-    // and neither retries nor reconnects in place.
-    let lost = resolve(&proxied)
-        .await
-        .expect_err("the first maintenance-lane command after the loss must fail closed");
-    assert_transport_loss(&lost, "maintenance lane");
+    // Depending on when the reader reports EOF, the first command either
+    // loses its connection in flight or uses an already verified replacement.
+    let first_reconnected = match resolve(&proxied).await {
+        Ok(identity) => {
+            assert_eq!(identity.map(|identity| identity.device_id), Some(device_id));
+            1
+        }
+        Err(error) => {
+            assert_transport_loss(&error, "maintenance lane");
+            0
+        }
+    };
     assert_eq!(
         proxy.accepted(),
-        LANES,
-        "the failed maintenance-lane command must neither retry nor reconnect"
+        LANES + first_reconnected,
+        "an in-flight failure does not reconnect or replay the command"
     );
     // Maintenance lane 0 was severed by the same event; its loss-generation
     // probe finds that out and it reconnects before its caller's command.
@@ -367,8 +376,8 @@ async fn run_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
         assert_eq!(after.map(|identity| identity.device_id), Some(device_id));
         assert_eq!(
             proxy.accepted(),
-            LANES + 1 + lane,
-            "maintenance lane {lane} reconnects exactly once"
+            (LANES + 1 + lane + first_reconnected).min(LANES + MAINTENANCE_LANES),
+            "each maintenance lane reconnects once"
         );
     }
     let reconnected = LANES + MAINTENANCE_LANES;
@@ -418,10 +427,9 @@ async fn run_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
     assert_eq!(proxy.accepted(), reconnected, "no further reconnects");
 }
 
-/// A running catalog's lanes change to `redis-transport` and back.  There an
-/// idle lane has seen that its connection ended, so its next caller waits
-/// for a new one and doesn't fail.
-async fn run_transport_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
+/// An idle lane sees EOF and verifies a replacement before taking its next
+/// caller. Each authorization response still belongs to the right caller.
+async fn run_all_catalog_lanes_use_transport(proxied: RedisCatalog, proxy: &SeveringProxy) {
     let (fixture, tenant_id, user_id, device_id, service_id, fingerprint) = fixture_values();
     proxied.seed_fixture(&fixture).await.expect("seed");
     let consumer = AuthenticatedConsumer {
@@ -433,42 +441,6 @@ async fn run_transport_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
         .maintenance
         .iter()
         .chain(initial.authorization.iter())
-    {
-        assert_eq!(lane.carrier, RedisLaneCarrier::RedisRs);
-        assert!(lane.connected && !lane.reconnecting);
-        assert!(lane.connection.is_none());
-        assert_eq!(lane.reconnect_attempts, 0);
-    }
-    let use_every_lane = async || {
-        for lane in 0..MAINTENANCE_LANES {
-            let device = proxied.resolve_device(&fingerprint, Utc::now()).await;
-            let device = device.unwrap_or_else(|error| panic!("maintenance {lane}: {error}"));
-            assert_eq!(device.map(|device| device.device_id), Some(device_id));
-        }
-        for lane in 0..AUTHORIZATION_LANES {
-            let now = Utc::now();
-            let grant = proxied.authorize(&consumer, device_id, service_id, now, now);
-            let grant = grant.await;
-            assert!(
-                grant
-                    .unwrap_or_else(|error| panic!("authorization {lane}: {error}"))
-                    .is_some()
-            );
-        }
-    };
-    const CHANGED: usize = MAINTENANCE_LANES + AUTHORIZATION_LANES;
-    use_every_lane().await;
-    assert_eq!(proxy.accepted(), LANES);
-    let change = async |which| proxied.use_transport(which).await.expect("change");
-    change(RedisTransport::Off).await;
-    assert_eq!(proxy.accepted(), LANES);
-    change(RedisTransport::Authorization).await;
-    change(RedisTransport::Authorization).await;
-    let opted_in = proxied.transport_diagnostics();
-    for lane in opted_in
-        .maintenance
-        .iter()
-        .chain(opted_in.authorization.iter())
     {
         assert_eq!(lane.carrier, RedisLaneCarrier::RedisTransport);
         assert!(lane.connected && !lane.reconnecting);
@@ -485,13 +457,38 @@ async fn run_transport_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
             assert!(gauge.current <= gauge.limit && gauge.peak <= gauge.limit);
         }
     }
-    assert_eq!(opted_in.returned_to_redis_rs, 0);
+    assert_eq!(initial.returned_to_redis_rs, 0);
+
+    let use_every_lane = async || {
+        for lane in 0..MAINTENANCE_LANES {
+            let device = proxied.resolve_device(&fingerprint, Utc::now()).await;
+            let device = device.unwrap_or_else(|error| panic!("maintenance {lane}: {error}"));
+            assert_eq!(device.map(|device| device.device_id), Some(device_id));
+        }
+        for lane in 0..AUTHORIZATION_LANES {
+            let now = Utc::now();
+            let grant = proxied
+                .authorize(&consumer, device_id, service_id, now, now)
+                .await;
+            assert!(
+                grant
+                    .unwrap_or_else(|error| panic!("authorization {lane}: {error}"))
+                    .is_some()
+            );
+        }
+    };
+    const USED: usize = MAINTENANCE_LANES + AUTHORIZATION_LANES;
     use_every_lane().await;
-    assert_eq!(proxy.accepted(), LANES + CHANGED);
+    assert_eq!(proxy.accepted(), LANES);
 
     proxy.sever_all().await;
     tokio::time::sleep(StdDuration::from_millis(100)).await;
     use_every_lane().await;
+    assert_eq!(
+        proxy.accepted(),
+        LANES + USED,
+        "each used lane reconnects once to the same primary"
+    );
     let recovered = proxied.transport_diagnostics();
     for lane in recovered
         .maintenance
@@ -503,62 +500,36 @@ async fn run_transport_scenario(proxied: RedisCatalog, proxy: &SeveringProxy) {
         assert!(lane.reconnect_attempts >= 1);
         assert!(lane.connection.is_some());
     }
-    assert_eq!(proxy.accepted(), LANES + 2 * CHANGED, "each once");
 
-    // Mix positive and negative answers on every lane during handover.
-    // A repeating even/odd pattern would give each lane only one answer.
-    let mixed = async {
-        let mut calls = JoinSet::new();
-        for i in 0..2048 {
-            let catalog = proxied.clone();
-            let principal = consumer.clone();
-            let allowed = i % 3 != 0;
-            let service = if allowed { service_id } else { Uuid::new_v4() };
-            calls.spawn(async move {
-                let now = Utc::now();
-                let answer = catalog
-                    .authorize(&principal, device_id, service, now, now)
-                    .await;
-                assert_eq!(
-                    answer.expect("authorization").is_some(),
-                    allowed,
-                    "caller {i}"
-                );
-            });
-        }
-        while let Some(result) = calls.join_next().await {
-            result.expect("mixed caller");
-        }
-    };
-    let switch = async {
-        tokio::task::yield_now().await;
-        change(RedisTransport::Maintenance).await;
-    };
-    tokio::join!(mixed, switch);
-    let maintenance_only = proxied.transport_diagnostics();
-    assert!(maintenance_only.maintenance.iter().all(|lane| {
-        lane.carrier == RedisLaneCarrier::RedisTransport
-            && lane.connected
-            && lane.connection.is_some()
-    }));
-    assert!(maintenance_only.authorization.iter().all(|lane| {
-        lane.carrier == RedisLaneCarrier::RedisRs && lane.connected && lane.connection.is_none()
-    }));
-    use_every_lane().await;
-    assert_eq!(proxy.accepted(), LANES + 2 * CHANGED + AUTHORIZATION_LANES);
-    change(RedisTransport::Off).await;
-    change(RedisTransport::Off).await;
-    let returned = proxied.transport_diagnostics();
-    for lane in returned
-        .maintenance
-        .iter()
-        .chain(returned.authorization.iter())
-    {
-        assert_eq!(lane.carrier, RedisLaneCarrier::RedisRs);
-        assert!(lane.connected && lane.connection.is_none());
+    // Mix allowed and denied replies across every authorization lane after
+    // reconnect. Each answer must still belong to its original caller.
+    let mut calls = JoinSet::new();
+    for i in 0..2048 {
+        let catalog = proxied.clone();
+        let principal = consumer.clone();
+        let allowed = i % 3 != 0;
+        let service = if allowed { service_id } else { Uuid::new_v4() };
+        calls.spawn(async move {
+            let now = Utc::now();
+            let answer = catalog
+                .authorize(&principal, device_id, service, now, now)
+                .await;
+            assert_eq!(
+                answer.expect("authorization").is_some(),
+                allowed,
+                "caller {i}"
+            );
+        });
+    }
+    while let Some(result) = calls.join_next().await {
+        result.expect("mixed caller");
     }
     use_every_lane().await;
-    assert_eq!(proxy.accepted(), LANES + 3 * CHANGED);
+    assert_eq!(
+        proxy.accepted(),
+        LANES + USED,
+        "reconnected lanes are reused"
+    );
 }
 
 #[tokio::test]
@@ -569,107 +540,97 @@ async fn m7_severed_redis_lanes_fail_once_then_reconnect_to_the_same_primary() {
 
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
-async fn lanes_change_to_the_transport_and_back_and_no_caller_fails() {
-    with_a_severing_proxy(run_transport_scenario).await;
+async fn all_catalog_lanes_use_redis_transport_and_no_caller_fails() {
+    with_a_severing_proxy(run_all_catalog_lanes_use_transport).await;
 }
 
-/// Models an older relay still using redis-rs beside a relay that opts its
-/// six supported lanes into `redis-transport`. Both retain the same catalog
-/// schema, primary identity and tenant-scoped authority.
+/// Two independently constructed catalogs observe the same durable namespace
+/// and tenant-scoped authorization state through the native transport.
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
-async fn default_and_opt_in_catalogs_share_the_authoritative_namespace() {
+async fn independent_catalogs_share_the_authoritative_namespace() {
     let redis_url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
-        .expect("mixed catalog test requires TUNNEL_CATALOG_REDIS_URL");
-    let namespace = format!("test-mixed-catalog-carriers-{}", Uuid::new_v4());
+        .expect("shared namespace test requires TUNNEL_CATALOG_REDIS_URL");
+    let namespace = format!("test-independent-catalogs-{}", Uuid::new_v4());
     let (fixture, tenant_id, user_id, device_id, service_id, fingerprint) = fixture_values();
-    let legacy = RedisCatalog::connect_for_recovery(&redis_url, &namespace, INCARNATION)
+    let first = RedisCatalog::connect_for_recovery(&redis_url, &namespace, INCARNATION)
         .await
-        .expect("connect default catalog");
-    legacy
+        .expect("connect first catalog");
+    first
         .activate_deployment_incarnation()
         .await
         .expect("activate shared namespace");
-    legacy
+    first
         .seed_fixture(&fixture)
         .await
         .expect("seed shared catalog");
-    let opted_in =
+    let second =
         RedisCatalog::connect_with_deployment_incarnation(&redis_url, &namespace, INCARNATION)
             .await
-            .expect("connect opt-in catalog to the same primary and run");
-    opted_in
-        .use_transport(RedisTransport::Authorization)
-        .await
-        .expect("opt in the supported lanes");
+            .expect("connect second catalog to the same primary and run");
 
     let consumer = AuthenticatedConsumer {
         tenant_id,
         principal_id: user_id,
     };
-    let legacy_device = legacy
+    let first_device = first
         .resolve_device(&fingerprint, Utc::now())
         .await
-        .expect("default device check");
-    let opted_device = opted_in
+        .expect("first device check");
+    let second_device = second
         .resolve_device(&fingerprint, Utc::now())
         .await
-        .expect("opt-in device check");
+        .expect("second device check");
     assert_eq!(
-        legacy_device.map(|identity| identity.device_id),
+        first_device.map(|identity| identity.device_id),
         Some(device_id)
     );
     assert_eq!(
-        opted_device.map(|identity| identity.device_id),
+        second_device.map(|identity| identity.device_id),
         Some(device_id)
     );
 
     let now = Utc::now();
     assert!(
-        legacy
+        first
             .authorize(&consumer, device_id, service_id, now, now)
             .await
-            .expect("default authorization")
+            .expect("first authorization")
             .is_some()
     );
     assert!(
-        opted_in
+        second
             .authorize(&consumer, device_id, service_id, now, now)
             .await
-            .expect("opt-in authorization")
+            .expect("second authorization")
             .is_some()
     );
     let ungranted_service = Uuid::new_v4();
     assert!(
-        legacy
+        first
             .authorize(&consumer, device_id, ungranted_service, now, now)
             .await
-            .expect("default denial")
+            .expect("first denial")
             .is_none()
     );
     assert!(
-        opted_in
+        second
             .authorize(&consumer, device_id, ungranted_service, now, now)
             .await
-            .expect("opt-in denial")
+            .expect("second denial")
             .is_none()
     );
-    assert!(
-        legacy
-            .transport_diagnostics()
-            .authorization
-            .iter()
-            .all(|lane| lane.carrier == RedisLaneCarrier::RedisRs)
-    );
-    assert!(
-        opted_in
-            .transport_diagnostics()
-            .authorization
-            .iter()
-            .all(|lane| lane.carrier == RedisLaneCarrier::RedisTransport)
-    );
+    for catalog in [&first, &second] {
+        assert!(
+            catalog
+                .transport_diagnostics()
+                .authorization
+                .iter()
+                .all(|lane| lane.carrier == RedisLaneCarrier::RedisTransport)
+        );
+    }
 
-    legacy
+    first
         .cleanup_fixture_namespace()
         .await
         .expect("clean shared fixture namespace");

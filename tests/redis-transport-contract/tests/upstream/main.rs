@@ -2,6 +2,8 @@
 //! ../../upstream/README.md for counts, limitations and third-party notices.
 #![forbid(unsafe_code)]
 
+extern crate redis_contract_probe as fixture;
+
 #[path = "../../src/adapter.rs"]
 mod adapter;
 

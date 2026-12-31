@@ -6,18 +6,27 @@ rust-version = "1.95"
 publish = false
 
 [features]
+default = ["io"]
+io = ["tokio/net"]
 upstream = ["tokio/net"]
 upstream-seeds = ["upstream"]
 transport = ["dep:transport"]
 
 [dependencies]
+atomic-waker = "1.1.2"
+bytes = "1.10"
+crossbeam-queue = "0.3"
 transport = { package = "redis-transport", path = "../../crates/redis-transport", optional = true }
-fixture = { package = "redis-twin", path = "../../crates/redis-twin" }
-tokio = { version = "=1.55.1", features = ["io-util", "time", "macros", "rt", "sync", "test-util"] }
+tokio = { version = "=1.55.1", features = ["io-util", "time", "macros", "rt", "rt-multi-thread", "sync", "test-util"] }
 
 [[test]]
 name = "upstream"
 path = "tests/upstream/main.rs"
 required-features = ["upstream"]
+
+[[test]]
+name = "oracle"
+path = "tests/oracle.rs"
+required-features = ["io"]
 
 [workspace]

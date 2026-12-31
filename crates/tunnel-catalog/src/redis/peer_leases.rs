@@ -8,6 +8,7 @@ use std::{
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
+use super::command;
 use super::{
     LUA_DECIMAL_HELPERS, MAX_IDENTIFIER_BYTES, RedisCatalog, bound_run_id, parse_u64_decimal,
     validate_identifier,
@@ -422,7 +423,7 @@ impl RedisCatalog {
         for _ in 0..3 {
             let index = self.peer_lease_index_key(&incarnation);
             self.validate_cluster_keys(std::slice::from_ref(&index))?;
-            let mut range = redis::cmd("ZRANGE");
+            let mut range = command::command("ZRANGE");
             range.arg(&index).arg(0).arg(MAX_PEER_LEASES);
             let nodes: Vec<String> = self.shared.connection.query(&range).await?;
             if nodes.len() > MAX_PEER_LEASES + 1 {
@@ -853,7 +854,7 @@ mod tests {
                 .await
                 .is_ok_and(|released| !released)
         );
-        let mut rewind = redis::cmd("SET");
+        let mut rewind = super::super::command::command("SET");
         rewind.arg(catalog.peer_lease_revision_key()).arg(0);
         catalog
             .shared

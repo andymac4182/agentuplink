@@ -925,24 +925,10 @@ with `stage=connection_establishment class=timeout`.
 <a id="redis-transport"></a>
 #### The client that talks to Redis (REDIS-01)
 
-`redis_transport`, a top-level key, decides which of the relay's connections to
-Redis go over the workspace's own client,
-`redis-transport`, in place of redis-rs:
-
-- `"off"`, the same as no key: none.
-- `"maintenance"`: the two that renew owners and check devices.
-- `"authorization"`: those, and the four that authorize.
-
-**Leave it off for now.** The comparison is still in progress. Redis holds
-the same data either way, and the relays of a cluster can differ.
-
-To change it while the relay serves, edit the key and send `SIGHUP`. No device
-is disconnected and no call fails for it. The relay logs `Redis transport in
-use: maintenance`. If a new connection isn't good, those that have none stay as
-they were and the line says so. An answer that the new client can't read ends
-that connection, the one that takes its place is redis-rs's again, and the
-relay logs it. Without `[cluster]`, put the key in the file before the start,
-even as `"off"`: otherwise `SIGHUP` ends the relay, as it always has.
+All relay and catalog connections use `redis-transport`. The top-level
+`redis_transport` key accepts the legacy values `"off"`, `"maintenance"` and
+`"authorization"` during upgrades. If the key is present at startup, the relay
+logs that it is deprecated and handles a legacy `SIGHUP` without switching clients.
 
 ### 2.5 Day-2 catalog changes: more users and devices, grants, revocation
 
@@ -1786,8 +1772,7 @@ workflow and its publication gap.
    A refusal names why (`peer rekey refused: ...`) and changes nothing.
    `SIGHUP` on a relay with no `peer_tls_next_*` configured logs that and
    changes nothing. A relay without `[cluster]` handles `SIGHUP` only if its
-   configuration has [`redis_transport`](#redis-transport), and every relay that
-   handles it reads that key again too.
+   configuration has the legacy [`redis_transport`](#redis-transport) key.
    A relay embedded in a Node server installs no signal handler; its host
    calls `relay.reloadPeerKeys()`, which runs this same step and returns the
    digest ([embedding.md](embedding.md#rotating-the-peer-key)).
@@ -1891,7 +1876,7 @@ Every setting follows from how the binaries stop and reconnect
 
 A non-cluster `serve` stopped while serving, with a device connected,
 printed its `stopping` and `stopped` lines and exited `0` for both SIGTERM
-and SIGINT (dogfood run; M6-C60). SIGHUP is not handled by `connect`, nor by a non-cluster `serve` without [`redis_transport`](#redis-transport); a cluster `serve` handles it only to stage a configured successor peer identity (section 3.4) and to read `redis_transport` again. Neither binary reloads the rest of its configuration.
+and SIGINT (dogfood run; M6-C60). SIGHUP is not handled by `connect`, nor by a non-cluster `serve` without [`redis_transport`](#redis-transport); a cluster `serve` uses it to stage a configured successor peer identity (section 3.4). Neither binary reloads the rest of its configuration.
 runtime.md lists what is measured and what is not; in short, the handshake,
 startup and backoff phases, a live stop and a reconnect across a relay
 restart are measured on the real binaries, the second-signal and bound logic
@@ -2049,7 +2034,7 @@ New since 69a34bf1:
 | relay | `proxy_terminated` | Opt-in stock process behind an HTTPS-terminating reverse proxy. |
 | relay | `recovery.deployment_id` | For a single relay with a Redis Cluster partition, the independent deployment identity used by the recovery approver. |
 | relay | `redis_cluster` | Explicitly select one operator-provisioned Redis Cluster catalog partition. |
-| relay | `redis_transport` | Which connections to Redis `redis-transport` carries in place of redis-rs: `"off"`, `"maintenance"` or `"authorization"`. |
+| relay | `redis_transport` | Deprecated configuration key accepted during upgrades. All connections use `redis-transport`. |
 | relay | `share_exit_between_callers` | Keep places on an exit free for callers with few calls open there. |
 <!-- settings-since: end -->
 

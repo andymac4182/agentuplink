@@ -1,9 +1,10 @@
 # Redis Twin bounded admission
 
-The Redis Twin fixture gate jointly reserves one queued request, its encoded bytes,
-and one caller slot in a packed atomic word. The Kani suite imports the pure
-fixture decision in crates/redis-twin/src/capacity_word.rs; the source
-check confirms that Capacity::commit uses that decision and retains its
+The Redis Twin oracle gate jointly reserves one queued request, its encoded
+bytes, and one caller slot in a packed atomic word. The Kani suite imports the
+pure fixture decision in
+`tests/redis-transport-contract/src/capacity_word.rs`; the source check
+confirms that `Capacity::commit` uses that decision and retains its
 compare-exchange loop.
 
 The one Kani harness compares the fixture decision against a widened

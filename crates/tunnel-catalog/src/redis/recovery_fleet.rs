@@ -11,8 +11,8 @@
 
 use std::time::Duration;
 
-use redis::{Cmd, FromRedisValue, aio::MultiplexedConnection};
-
+use super::command;
+use super::recovery::{RecoveryConnection, query_pipeline_before};
 use super::recovery_scanner::{MAX_SCAN_BATCH_BYTES, MAX_SCAN_BATCH_KEYS};
 use super::recovery_schema::{
     MAX_RECOVERY_SNAPSHOT_VALUE_BYTES, ObservedRedisKey, ObservedRedisValue,
@@ -129,13 +129,13 @@ impl FleetCheck {
         self.entries.len()
     }
 
-    pub(super) fn keys(&self, command: &mut Cmd) {
+    pub(super) fn keys(&self, command: &mut command::Command) {
         for (key, _) in &self.entries {
             command.arg(key);
         }
     }
 
-    pub(super) fn values(&self, command: &mut Cmd) {
+    pub(super) fn values(&self, command: &mut command::Command) {
         for (_, value) in &self.entries {
             command.arg(value.as_slice());
         }
@@ -143,10 +143,10 @@ impl FleetCheck {
 
     pub(super) async fn probe(
         self,
-        connection: &mut MultiplexedConnection,
+        connection: &mut RecoveryConnection,
         prefix: &str,
     ) -> Result<bool, CatalogError> {
-        let mut command = redis::cmd("EVAL");
+        let mut command = command::command("EVAL");
         command
             .arg(format!(
                 "{}\nreturn fleet_unchanged(0, 1) and 1 or 0",
@@ -157,10 +157,10 @@ impl FleetCheck {
         command.arg(prefix);
         self.values(&mut command);
         drop(self);
-        let mut pipeline = redis::pipe();
+        let mut pipeline = command::pipeline();
         pipeline.atomic().add_command(command);
-        let response: Option<(i64,)> = final_transaction(connection, pipeline).await?;
-        Ok(response == Some((1,)))
+        let response: Option<Vec<i64>> = final_transaction(connection, pipeline).await?;
+        Ok(response.as_deref().is_some_and(|values| values == [1]))
     }
 }
 
@@ -188,20 +188,17 @@ fn encoding_error() -> CatalogError {
     CatalogError::Serialization("invalid fleet recovery comparison".into())
 }
 
-pub(super) async fn final_transaction<T: FromRedisValue>(
-    connection: &mut MultiplexedConnection,
-    pipeline: redis::Pipeline,
+pub(super) async fn final_transaction<T: for<'a> redis_transport::Decode<'a>>(
+    connection: &mut RecoveryConnection,
+    pipeline: command::Pipeline,
 ) -> Result<T, CatalogError> {
-    tokio::time::timeout(FINAL_CHECK_TIMEOUT, pipeline.query_async(connection))
-        .await
-        .map_err(|_| super::redis_timeout())?
-        .map_err(CatalogError::Database)
+    query_pipeline_before(connection, pipeline, FINAL_CHECK_TIMEOUT).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::redis::recovery_schema::ObservedRedisType;
+    use crate::redis::{recovery::query_command, recovery_schema::ObservedRedisType};
 
     #[test]
     fn comparison_budget_includes_keys_tags_and_encoded_fields() {
@@ -234,22 +231,22 @@ mod tests {
         assert_eq!(FleetCheck::new(vec![record]).unwrap().entries[0].1, b"w");
     }
 
-    async fn write(connection: &mut MultiplexedConnection, name: &str, args: &[&str]) {
-        redis::cmd(name)
-            .arg(args)
-            .query_async::<redis::Value>(connection)
-            .await
-            .unwrap();
+    async fn write(connection: &mut RecoveryConnection, name: &str, args: &[&str]) {
+        let mut command = command::command(name);
+        for argument in args {
+            command.arg(*argument);
+        }
+        query_command::<()>(connection, command).await.unwrap();
     }
 
     // Exercise exactly the key and argument offsets used for activation
     // without writing an actual deployment binding.
     async fn activation_matches(
-        connection: &mut MultiplexedConnection,
+        connection: &mut RecoveryConnection,
         prefix: &str,
         check: &FleetCheck,
     ) -> bool {
-        let mut command = redis::cmd("EVAL");
+        let mut command = command::command("EVAL");
         command
             .arg(format!(
                 "{}\nreturn fleet_unchanged(4, 6) and 1 or 0",
@@ -265,16 +262,14 @@ mod tests {
             command.arg("reserved");
         }
         check.values(&mut command);
-        command.query_async::<i64>(connection).await.unwrap() == 1
+        query_command::<i64>(connection, command).await.unwrap() == 1
     }
 
     #[tokio::test]
     #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
     async fn fleet_probe_and_activation_compare_exact_values_ttls_and_key_counts() {
         let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").unwrap();
-        let mut conn = redis::Client::open(url)
-            .unwrap()
-            .get_multiplexed_async_connection()
+        let mut conn = super::super::recovery::open_test_connection(&url)
             .await
             .unwrap();
         let prefix = format!("tunnel-catalog:test-compare-{}:", uuid::Uuid::new_v4());

@@ -9,6 +9,7 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use redis_transport::Request;
 use tokio::sync::watch;
 use tunnel_http_bridge::Relays;
 use uuid::Uuid;
@@ -66,10 +67,12 @@ impl Cluster {
 
     /// Say that this relay knows the proxy.
     pub async fn say(&self) -> Result<(), StoreError> {
-        let mut say = redis::cmd("SET");
-        say.arg(self.key(&self.name)).arg(CONNECTIONS);
-        say.arg("EX").arg(KNOWN_FOR);
-        self.store.query(&say).await
+        let say = Request::new("SET")
+            .arg(self.key(&self.name))
+            .number(i64::from(CONNECTIONS))
+            .arg("EX")
+            .number(KNOWN_FOR);
+        self.store.query(say).await
     }
 
     pub async fn keep_saying(self: Arc<Self>) {
@@ -102,9 +105,8 @@ impl Cluster {
         if let Some(known) = self.known.borrow().get(&relay) {
             return *known >= wanted;
         }
-        let mut ask = redis::cmd("GET");
-        ask.arg(self.key(&relay));
-        let said: Result<Option<u32>, _> = self.store.query(&ask).await;
+        let ask = Request::new("GET").arg(self.key(&relay));
+        let said: Result<Option<u32>, _> = self.store.query_read(ask).await;
         let said = said.ok().flatten().unwrap_or_default();
         if said >= REQUESTS {
             self.known.send_modify(|known| {

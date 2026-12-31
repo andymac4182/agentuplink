@@ -12,9 +12,9 @@ use std::{
 };
 
 use redis_transport::{Dial, Error};
-use redis_transport_measure::{Alone, Case, Client, Ours, Plain, Today, Twin, multiplexed};
+use redis_transport_measure::{Alone, Case, Client, Ours};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
 };
 
@@ -119,37 +119,33 @@ impl Dial for Server {
     }
 }
 
-/// One caller, or as many as there are connections, each on its own.
-async fn leased(server: &Server, case: &Arc<Case>) {
-    let shared: Vec<_> = {
-        let mut all = Vec::new();
-        for _ in 0..CONNECTIONS {
-            all.push(Ours::new(server.connect().await));
-        }
-        all
-    };
+async fn compare(server: &Server, case: &Arc<Case>, callers: &[usize]) {
+    let mut ours = Vec::new();
+    for _ in 0..CONNECTIONS {
+        ours.push(Ours::new(server.connect().await));
+    }
     let kept = [Alone::<_, true>::new(server.clone())];
     let each = [Alone::<_, false>::new(server.clone())];
-    for callers in [1, CONNECTIONS] {
+    for &callers in callers {
         let mut found: [(Vec<Vec<u64>>, f64); 3] = Default::default();
-        for round in 0..=ROUNDS {
-            for (which, found) in found.iter_mut().enumerate() {
+        window(&ours, case, callers).await;
+        window(&kept, case, callers).await;
+        window(&each, case, callers).await;
+        for round in 0..ROUNDS {
+            // Each goes first in turn.
+            for turn in 0..3 {
+                let which = (round + turn) % 3;
                 let (took, processor) = match which {
-                    0 => window(&shared, case, callers).await,
+                    0 => window(&ours, case, callers).await,
                     1 => window(&kept, case, callers).await,
                     _ => window(&each, case, callers).await,
                 };
-                // The first makes the connections.
-                if round > 0 {
-                    found.0.push(took);
-                    found.1 += processor;
-                }
+                found[which].0.push(took);
+                found[which].1 += processor;
             }
         }
-        for (name, (took, processor)) in ["shared", "leased once", "leased for each"]
-            .iter()
-            .zip(found)
-        {
+        let names = [Ours::NAME, "leased once", "leased for each"];
+        for (name, (took, processor)) in names.iter().zip(found) {
             println!(
                 "| {} | {callers} | {}",
                 case.name,
@@ -159,43 +155,72 @@ async fn leased(server: &Server, case: &Arc<Case>) {
     }
 }
 
-async fn compare(server: &Server, case: &Arc<Case>, callers: &[usize]) {
-    let (mut ours, mut twin) = (Vec::new(), Vec::new());
-    let (mut today, mut plain) = (Vec::new(), Vec::new());
-    for _ in 0..CONNECTIONS {
-        ours.push(Ours::new(server.connect().await));
-        twin.push(Twin::new(server.connect().await));
-        today.push(Today::over(multiplexed(server.connect().await).await));
-        plain.push(Plain(multiplexed(server.connect().await).await));
-    }
-    for &callers in callers {
-        let mut found: [(Vec<Vec<u64>>, f64); 4] = Default::default();
-        window(&ours, case, callers).await;
-        window(&twin, case, callers).await;
-        window(&today, case, callers).await;
-        window(&plain, case, callers).await;
-        for round in 0..ROUNDS {
-            // Each goes first in turn.
-            for turn in 0..4 {
-                let which = (round + turn) % 4;
-                let (took, processor) = match which {
-                    0 => window(&ours, case, callers).await,
-                    1 => window(&twin, case, callers).await,
-                    2 => window(&today, case, callers).await,
-                    _ => window(&plain, case, callers).await,
-                };
-                found[which].0.push(took);
-                found[which].1 += processor;
+/// Read one CRLF-terminated line of a RESP2 reply header.
+async fn read_line<S: AsyncRead + Unpin + ?Sized>(stream: &mut S) -> Result<Vec<u8>, String> {
+    let mut line = Vec::with_capacity(64);
+    loop {
+        let mut byte = [0];
+        stream
+            .read_exact(&mut byte)
+            .await
+            .map_err(|_| "could not read Redis setup reply".to_owned())?;
+        match byte[0] {
+            b'\r' => {
+                stream
+                    .read_exact(&mut byte)
+                    .await
+                    .map_err(|_| "could not read Redis setup reply".to_owned())?;
+                if byte[0] != b'\n' {
+                    return Err("Redis setup reply had invalid line ending".to_owned());
+                }
+                return Ok(line);
             }
+            b'\n' => return Err("Redis setup reply had invalid line ending".to_owned()),
+            _ if line.len() < 1024 => line.push(byte[0]),
+            _ => return Err("Redis setup reply header was too long".to_owned()),
         }
-        let names = [Ours::NAME, Twin::NAME, Today::NAME, Plain::NAME];
-        for (name, (took, processor)) in names.iter().zip(found) {
-            println!(
-                "| {} | {callers} | {}",
-                case.name,
-                row(name, took, processor)
-            );
+    }
+}
+
+/// Send one command and read a RESP2 status or bulk-string answer.
+async fn command<S: Io + ?Sized>(stream: &mut S, words: &[&[u8]]) -> Result<Vec<u8>, String> {
+    let mut wire = format!("*{}\r\n", words.len()).into_bytes();
+    for word in words {
+        wire.extend_from_slice(format!("${}\r\n", word.len()).as_bytes());
+        wire.extend_from_slice(word);
+        wire.extend_from_slice(b"\r\n");
+    }
+    stream
+        .write_all(&wire)
+        .await
+        .map_err(|_| "could not send Redis setup command".to_owned())?;
+    let header = read_line(stream).await?;
+    match header.first().copied() {
+        Some(b'+') => Ok(header[1..].to_vec()),
+        Some(b'$') => {
+            let length = std::str::from_utf8(&header[1..])
+                .ok()
+                .and_then(|length| length.parse::<i64>().ok())
+                .ok_or_else(|| "Redis setup reply had invalid bulk length".to_owned())?;
+            let length = usize::try_from(length)
+                .map_err(|_| "Redis setup reply was not a bulk string".to_owned())?;
+            let mut body = vec![0; length];
+            stream
+                .read_exact(&mut body)
+                .await
+                .map_err(|_| "could not read Redis setup bulk".to_owned())?;
+            let mut ending = [0; 2];
+            stream
+                .read_exact(&mut ending)
+                .await
+                .map_err(|_| "could not read Redis setup bulk ending".to_owned())?;
+            if ending != *b"\r\n" {
+                return Err("Redis setup bulk had invalid ending".to_owned());
+            }
+            Ok(body)
         }
+        Some(b'-') => Err("Redis rejected a benchmark setup command".to_owned()),
+        _ => Err("Redis setup reply had an unexpected type".to_owned()),
     }
 }
 
@@ -267,27 +292,20 @@ async fn main() {
     };
     let all = Case::all();
     // What the cases read.
-    let mut setup = Plain(multiplexed(server.connect().await).await).0;
-    let set = |key: String, size: usize| {
-        let mut command = redis::cmd("SET");
-        command.arg(key).arg(vec![b'v'; size]);
-        command
-    };
+    let mut setup = server.connect().await;
     for number in 0..257 {
-        set(format!("measure:item:{number:08}"), 256)
-            .exec_async(&mut setup)
+        let key = format!("measure:item:{number:08}");
+        let value = vec![b'v'; 256];
+        command(&mut *setup, &[b"SET", key.as_bytes(), value.as_slice()])
             .await
             .unwrap();
     }
-    set("measure:large".into(), 65_536)
-        .exec_async(&mut setup)
+    let large = vec![b'v'; 65_536];
+    command(&mut *setup, &[b"SET", b"measure:large", large.as_slice()])
         .await
         .unwrap();
-    let source = "return redis.call('MGET', KEYS[1], KEYS[2], KEYS[3])";
-    let hash: String = redis::cmd("SCRIPT")
-        .arg("LOAD")
-        .arg(source)
-        .query_async(&mut setup)
+    let source = b"return redis.call('MGET', KEYS[1], KEYS[2], KEYS[3])";
+    let hash = command(&mut *setup, &[b"SCRIPT", b"LOAD", source])
         .await
         .unwrap();
     let numbers = |at: usize, otherwise: &[usize]| -> Vec<usize> {
@@ -302,11 +320,11 @@ async fn main() {
     for (index, mut case) in all.into_iter().enumerate() {
         if wanted.contains(&index) {
             if index == 1 {
-                case.words[1] = hash.clone().into_bytes();
+                case.words[1] = hash.clone();
             }
             let case = Arc::new(case);
             if callers == [0] {
-                leased(&server, &case).await;
+                compare(&server, &case, &[1, CONNECTIONS]).await;
             } else {
                 compare(&server, &case, &callers).await;
             }

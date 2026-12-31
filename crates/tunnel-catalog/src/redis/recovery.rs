@@ -6,18 +6,21 @@
 //! larger profile instead watches expiring keys and checks persistent data in
 //! the final atomic script. Only definite conflicts permit a bounded retry.
 //! A lost response never causes an automatic activation replay.
+use super::command;
 
 use std::time::Duration;
 
 use chrono::Utc;
-use redis::{FromRedisValue, aio::MultiplexedConnection};
+use redis_transport::{Exclusive, Reply, Request, Stream};
 use sha2::{Digest, Sha256};
+use tokio::time::Instant;
 
 use crate::{
     CatalogError,
     recovery::{VerifiedRecoveryApproval, durable_catalog_digest},
 };
 
+use super::connector::RecoveryLease;
 use super::recovery_schema::{
     DEFAULT_SNAPSHOT_LIMITS, FLEET_SNAPSHOT_LIMITS, SnapshotLimits, ValidatedCatalogSnapshot,
 };
@@ -130,10 +133,8 @@ impl RedisCatalog {
     /// observation is returned only after the same connection's `EXEC` probe
     /// confirms that watched keys did not change.
     pub async fn observe_durable_catalog(&self) -> Result<DurableCatalogObservation, CatalogError> {
-        let RecoveryConnection {
-            mut connection,
-            authority_id,
-        } = open_recovery_connection(self).await?;
+        let mut connection = open_recovery_connection(self).await?;
+        let authority_id = connection.authority_id.clone();
         let result = tokio::time::timeout(self.recovery_operation_duration(), async {
             for _attempt in 0..MAX_RECOVERY_ATTEMPTS {
                 let result = collect_observation(self, &mut connection, &authority_id).await;
@@ -178,10 +179,8 @@ impl RedisCatalog {
             return Err(CatalogError::Conflict("recovery approval incarnation"));
         }
 
-        let RecoveryConnection {
-            mut connection,
-            authority_id,
-        } = open_recovery_connection(self).await?;
+        let mut connection = open_recovery_connection(self).await?;
+        let authority_id = connection.authority_id.clone();
         if self.shared.cluster_router.is_some()
             && self.shared.lane_group.binding().run_id() != authority_id
         {
@@ -238,70 +237,91 @@ enum ActivationResult {
     WatchConflict,
 }
 
-async fn open_recovery_connection(
+/// One dedicated, verified connection for the entire recovery operation.
+/// WATCH and the final transaction therefore remain on the same physical
+/// socket. Every request keeps the short ordinary operation deadline unless
+/// the explicit fleet final-check allowance is passed.
+pub(super) struct RecoveryConnection {
+    channel: RecoveryChannel,
+    deadline: Instant,
+    authority_id: String,
+}
+
+enum RecoveryChannel {
+    Lease(Box<RecoveryLease>),
+    Cluster(Box<Exclusive<Stream, String>>),
+}
+
+impl RecoveryConnection {
+    pub(super) async fn run(
+        &mut self,
+        request: Request,
+        timeout: Duration,
+    ) -> Result<Reply, CatalogError> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(CatalogError::Database(redis_timeout()));
+        }
+        let deadline = (now + timeout).min(self.deadline);
+        let result = match &mut self.channel {
+            RecoveryChannel::Lease(lease) => lease.run(request, deadline).await,
+            RecoveryChannel::Cluster(connection) => connection.run(request, deadline).await,
+        };
+        result.map_err(CatalogError::from)
+    }
+}
+
+pub(super) async fn open_recovery_connection(
     catalog: &RedisCatalog,
 ) -> Result<RecoveryConnection, CatalogError> {
+    let deadline = Instant::now() + catalog.recovery_operation_duration();
     if let Some(router) = &catalog.shared.cluster_router {
-        let opened = if catalog.fleet_recovery {
-            router
-                .open_for_fleet_recovery(recovery_fleet::FINAL_CHECK_TIMEOUT)
-                .await
-        } else {
-            router.open_for_recovery().await
-        };
-        let (connection, authority_id) =
-            opened.map_err(crate::CatalogConnectionError::into_catalog_error)?;
+        let (connection, authority_id) = router
+            .open_for_recovery()
+            .await
+            .map_err(crate::CatalogConnectionError::into_catalog_error)?;
         return Ok(RecoveryConnection {
-            connection,
+            channel: RecoveryChannel::Cluster(Box::new(connection)),
+            deadline,
             authority_id,
         });
     }
-    // Only the final offline transaction gets the longer response deadline.
-    // Earlier commands remain bounded by query_command and query_pipeline.
-    let mut options = super::connection_config(super::REDIS_CONNECT_TIMEOUT);
-    if catalog.fleet_recovery {
-        options = options.set_response_timeout(Some(recovery_fleet::FINAL_CHECK_TIMEOUT));
-    }
-    let mut connection = tokio::time::timeout(
-        super::REDIS_CONNECT_TIMEOUT,
-        catalog
-            .shared
-            .client
-            .get_multiplexed_async_connection_with_config(&options),
-    )
-    .await
-    .map_err(|_| redis_timeout())?
-    .map_err(CatalogError::Database)?;
-    let authority_id = live_redis_run_id(&mut connection).await?;
+    let lease = catalog
+        .shared
+        .connectors
+        .recovery_lease(Instant::now() + super::REDIS_CONNECT_TIMEOUT)
+        .await?;
+    let authority_id = lease.identity().cloned().ok_or(CatalogError::Conflict(
+        "recovery Redis identity unavailable",
+    ))?;
     Ok(RecoveryConnection {
-        connection,
+        channel: RecoveryChannel::Lease(Box::new(lease)),
+        deadline,
         authority_id,
     })
 }
 
-struct RecoveryConnection {
-    connection: MultiplexedConnection,
-    authority_id: String,
-}
-
-async fn current_recovery_identity(
-    catalog: &RedisCatalog,
-    connection: &mut MultiplexedConnection,
-) -> Result<String, CatalogError> {
-    if let Some(router) = &catalog.shared.cluster_router {
-        let (_, authority_id) = router
-            .open_for_recovery()
-            .await
-            .map_err(crate::CatalogConnectionError::into_catalog_error)?;
-        Ok(authority_id)
-    } else {
-        live_redis_run_id(connection).await
-    }
+#[cfg(test)]
+pub(super) async fn open_test_connection(
+    redis_url: &str,
+) -> Result<RecoveryConnection, CatalogError> {
+    let connector = super::connector::Connector::transport(redis_url, None)?;
+    let lease = connector
+        .recovery_lease(Instant::now() + super::REDIS_CONNECT_TIMEOUT)
+        .await?;
+    let authority_id = lease.identity().cloned().ok_or(CatalogError::Conflict(
+        "recovery Redis identity unavailable",
+    ))?;
+    Ok(RecoveryConnection {
+        channel: RecoveryChannel::Lease(Box::new(lease)),
+        deadline: Instant::now() + FLEET_RECOVERY_OPERATION_DURATION,
+        authority_id,
+    })
 }
 
 async fn collect_observation(
     catalog: &RedisCatalog,
-    connection: &mut MultiplexedConnection,
+    connection: &mut RecoveryConnection,
     authority_id: &str,
 ) -> Result<Option<DurableCatalogObservation>, CatalogError> {
     let Some(observation) = recovery_scanner::collect_full_observation(
@@ -314,8 +334,7 @@ async fn collect_observation(
     else {
         return Ok(None);
     };
-    let current_identity = current_recovery_identity(catalog, connection).await?;
-    if current_identity != authority_id {
+    if current_recovery_identity(catalog, connection).await? != authority_id {
         return Ok(None);
     }
     let mut summary = observation.summary;
@@ -323,15 +342,30 @@ async fn collect_observation(
     Ok(Some(summary))
 }
 
+async fn current_recovery_identity(
+    catalog: &RedisCatalog,
+    connection: &mut RecoveryConnection,
+) -> Result<String, CatalogError> {
+    if let Some(router) = &catalog.shared.cluster_router {
+        let (_, authority_id) = router
+            .open_for_recovery()
+            .await
+            .map_err(crate::CatalogConnectionError::into_catalog_error)?;
+        Ok(authority_id)
+    } else {
+        live_redis_run_id(connection).await
+    }
+}
+
 async fn activate_once(
     catalog: &RedisCatalog,
-    connection: &mut MultiplexedConnection,
+    connection: &mut RecoveryConnection,
     approval: &VerifiedRecoveryApproval,
     incarnation: &str,
     authority_id: &str,
     exec_in_flight: &mut bool,
 ) -> Result<ActivationResult, CatalogError> {
-    let run_id = live_redis_run_id(connection).await?;
+    let process_run_id = live_redis_run_id(connection).await?;
     if authority_id != approval.redis_run_id()
         || current_recovery_identity(catalog, connection).await? != authority_id
     {
@@ -358,11 +392,9 @@ async fn activate_once(
         return Err(CatalogError::Conflict("recovery approval catalog digest"));
     }
 
-    if summary.redis_run_id() != run_id {
-        unwatch_best_effort(connection).await;
-        return Err(CatalogError::Conflict("recovery approval Redis run id"));
-    }
-    if current_recovery_identity(catalog, connection).await? != authority_id {
+    if summary.redis_run_id() != process_run_id
+        || current_recovery_identity(catalog, connection).await? != authority_id
+    {
         unwatch_best_effort(connection).await;
         return Err(CatalogError::Conflict("recovery approval Redis run id"));
     }
@@ -372,7 +404,7 @@ async fn activate_once(
 
     let not_before = datetime_micros(approval.not_before())?;
     let expires_at = datetime_micros(approval.expires_at())?;
-    let mut command = redis::cmd("EVAL");
+    let mut command = command::command("EVAL");
     if let Some(check) = &fleet_check {
         command
             .arg(format!(
@@ -403,7 +435,7 @@ async fn activate_once(
     if let Some(check) = fleet_check {
         check.values(&mut command);
     }
-    let mut pipeline = redis::pipe();
+    let mut pipeline = command::pipeline();
     pipeline.atomic().add_command(command);
     *exec_in_flight = true;
     let pipeline_result = if large {
@@ -512,14 +544,14 @@ fn catalog_digest_for_mode(canonical_bytes: &[u8], unpublished_group_index: bool
 }
 
 pub(super) async fn watch_keys(
-    connection: &mut MultiplexedConnection,
+    connection: &mut RecoveryConnection,
     keys: &[String],
 ) -> Result<(), CatalogError> {
     if keys.is_empty() {
         return Err(CatalogError::Conflict("recovery catalog watch roots"));
     }
     for batch in keys.chunks(MAX_WATCH_KEYS_PER_COMMAND) {
-        let mut command = redis::cmd("WATCH");
+        let mut command = command::command("WATCH");
         command.arg(batch);
         query_command::<()>(connection, command).await?;
     }
@@ -527,18 +559,16 @@ pub(super) async fn watch_keys(
 }
 
 pub(super) async fn live_redis_run_id(
-    connection: &mut MultiplexedConnection,
+    connection: &mut RecoveryConnection,
 ) -> Result<String, CatalogError> {
-    let mut command = redis::cmd("INFO");
+    let mut command = command::command("INFO");
     command.arg("server");
     let info: String = query_command(connection, command).await?;
     parse_redis_run_id(&info)
 }
 
-pub(super) async fn exec_probe(
-    connection: &mut MultiplexedConnection,
-) -> Result<bool, CatalogError> {
-    let mut pipeline = redis::pipe();
+pub(super) async fn exec_probe(connection: &mut RecoveryConnection) -> Result<bool, CatalogError> {
+    let mut pipeline = command::pipeline();
     pipeline.atomic().cmd("PING");
     let response: Option<Vec<String>> = query_pipeline(connection, pipeline).await?;
     Ok(response
@@ -546,32 +576,82 @@ pub(super) async fn exec_probe(
         .is_some_and(|reply| reply.len() == 1 && reply[0] == "PONG"))
 }
 
-pub(super) async fn unwatch_best_effort(connection: &mut MultiplexedConnection) {
-    let _ = tokio::time::timeout(
-        REDIS_OPERATION_TIMEOUT,
-        redis::cmd("UNWATCH").query_async::<()>(&mut *connection),
-    )
-    .await;
+pub(super) async fn unwatch_best_effort(connection: &mut RecoveryConnection) {
+    let command = command::command("UNWATCH");
+    let _ = connection
+        .run(command.request(), REDIS_OPERATION_TIMEOUT)
+        .await;
 }
 
-pub(super) async fn query_command<T: FromRedisValue>(
-    connection: &mut MultiplexedConnection,
-    command: redis::Cmd,
+pub(super) async fn query_command<T: for<'a> redis_transport::Decode<'a>>(
+    connection: &mut RecoveryConnection,
+    command: command::Command,
 ) -> Result<T, CatalogError> {
-    tokio::time::timeout(REDIS_OPERATION_TIMEOUT, command.query_async(connection))
-        .await
-        .map_err(|_| redis_timeout())?
-        .map_err(CatalogError::Database)
+    let reply = connection
+        .run(command.request(), REDIS_OPERATION_TIMEOUT)
+        .await?;
+    command::decode(reply.value()).map_err(CatalogError::from)
 }
 
-pub(super) async fn query_pipeline<T: FromRedisValue>(
-    connection: &mut MultiplexedConnection,
-    pipeline: redis::Pipeline,
+pub(super) async fn query_pipeline<T: for<'a> redis_transport::Decode<'a>>(
+    connection: &mut RecoveryConnection,
+    pipeline: command::Pipeline,
 ) -> Result<T, CatalogError> {
-    tokio::time::timeout(REDIS_OPERATION_TIMEOUT, pipeline.query_async(connection))
-        .await
-        .map_err(|_| redis_timeout())?
-        .map_err(CatalogError::Database)
+    if !pipeline.is_atomic() {
+        return Err(CatalogError::InvalidInput(
+            "recovery transaction requires a dedicated Redis lease",
+        ));
+    }
+    query_pipeline_before(connection, pipeline, REDIS_OPERATION_TIMEOUT).await
+}
+
+pub(super) async fn query_pipeline_before<T: for<'a> redis_transport::Decode<'a>>(
+    connection: &mut RecoveryConnection,
+    pipeline: command::Pipeline,
+    timeout: Duration,
+) -> Result<T, CatalogError> {
+    let Some((request, ignored)) = pipeline.transaction_request() else {
+        return Err(CatalogError::Serialization(
+            "empty recovery Redis pipeline".into(),
+        ));
+    };
+    let reply = connection.run(request, timeout).await?;
+    let mut values = reply.values();
+    // MULTI and each queued command are individual top-level replies; the
+    // last one is EXEC's nested result (or its null watch conflict).
+    for _ in 0..=ignored.len() {
+        let value = values.next().ok_or_else(|| {
+            CatalogError::Serialization("recovery transaction reply shape".into())
+        })?;
+        command::decode::<()>(value).map_err(CatalogError::from)?;
+    }
+    let exec = values
+        .next()
+        .ok_or_else(|| CatalogError::Serialization("recovery transaction reply shape".into()))?;
+    if values.next().is_some() {
+        return Err(CatalogError::Serialization(
+            "recovery transaction reply shape".into(),
+        ));
+    }
+    command::decode(exec).map_err(CatalogError::from)
+}
+
+pub(super) async fn query_pipeline_reply(
+    connection: &mut RecoveryConnection,
+    pipeline: command::Pipeline,
+) -> Result<(Reply, Vec<bool>), CatalogError> {
+    if pipeline.is_atomic() {
+        return Err(CatalogError::InvalidInput(
+            "recovery reply pipeline must not be atomic",
+        ));
+    }
+    let Some((request, ignored)) = pipeline.request() else {
+        return Err(CatalogError::Serialization(
+            "empty recovery Redis pipeline".into(),
+        ));
+    };
+    let reply = connection.run(request, REDIS_OPERATION_TIMEOUT).await?;
+    Ok((reply, ignored))
 }
 
 #[cfg(test)]

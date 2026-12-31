@@ -33,7 +33,6 @@ use crate::{
     membership_runtime::PeerInvalidationCallback,
     peer_rekey::{PeerRekey, PeerRekeyConfig},
     redis_connection::{self, RedisConnectionError, RedisConnectionStage, RedisTlsMaterialPaths},
-    redis_transport,
     routing::{OwnerRouter, RelayIdentity},
 };
 
@@ -564,9 +563,8 @@ pub async fn start_embedded_with_credentials(
     }
     let caller_auth = caller_auth(config).await?;
     let catalog = Arc::new(open_catalog(config).await?);
-    // An embedded relay reads it at the start only.
-    if let Some(which) = config.redis_transport {
-        eprintln!("{}", redis_transport::use_configured(&catalog, which).await);
+    if config.redis_transport.is_some() {
+        tracing::warn!("redis_transport is deprecated; all Redis lanes use redis-transport");
     }
     let device_ca_pem = fs::read(&config.device_tls_client_ca)?;
     let credentials_catalog = Arc::downgrade(&catalog);
@@ -664,8 +662,8 @@ async fn start_host_cluster(
         }
         .into());
     }
-    if let Some(which) = config.redis_transport {
-        eprintln!("{}", redis_transport::use_configured(&catalog, which).await);
+    if config.redis_transport.is_some() {
+        tracing::warn!("redis_transport is deprecated; all Redis lanes use redis-transport");
     }
     let device_ca_pem = match device_ca {
         Some(pem) => pem.to_vec(),

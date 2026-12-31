@@ -56,14 +56,14 @@ REAL_LIVE = {
     "loss_during_dial_prevents_tls_and_login_bytes",
     "disposable::teardown_reports_a_deadline_and_a_missing_directory",
 }
-TWIN_LIVE = fixture("disposable", audit.LIVE_FIXTURE) | {
+ORACLE_LIVE = fixture("disposable", audit.LIVE_FIXTURE) | {
     "saturated_lane_matches_binary_echoes_and_orders_pipeline_rejections",
     "script_projection_and_wait_use_the_leased_connection",
 }
 
 
-def twin_options(*args):
-    return ["--manifest-path", str(audit.TWIN_MANIFEST), *args]
+def oracle_options(*args):
+    return ["--manifest-path", str(audit.MANIFEST), *args]
 
 
 def contracts(mode, clients=(False, True)):
@@ -83,19 +83,19 @@ def contracts(mode, clients=(False, True)):
             audit.probes(audit.cargo("run", *options))
 
 
-def twin_doctests():
+def oracle_doctests():
     docs = ["cargo", "test", "--locked", "--offline", "-j", "1",
-            *twin_options("--doc", "--")]
+            *oracle_options("--doc", "--")]
     examples = audit.listed(docs)
-    require(len(examples) == 2, "unexpected Twin doctest inventory")
+    require(len(examples) == 2, "unexpected oracle doctest inventory")
     # Rustdoc can split a spaced --exact name and select zero tests. Check
     # both line suffixes against the complete listing before running either.
     filters = {}
     for name in sorted(examples):
-        match = re.fullmatch(r"src/lib\.rs - \(line ([1-9][0-9]*)\)", name)
+        match = re.fullmatch(r"tests/redis-transport-contract/src/lib\.rs - \(line ([1-9][0-9]*)\)", name)
         require(match and sum(match[1] in other for other in examples) == 1,
-                f"missing or ambiguous Twin doctest filter for {name}")
-        filters[name] = f"{match[1]})"
+                f"missing or ambiguous oracle doctest filter for {name}")
+        filters[name] = match[1]
     for name, token in filters.items():
         audit.run_case(docs, name, token)
 
@@ -124,11 +124,11 @@ def offline_transport():
 def offline():
     transport_offline_suites()
     regular = fixture("disposable", audit.OFFLINE_FIXTURE)
-    audit.suite(twin_options(), audit.TWIN, mode="offline", selected={
-        "redis_twin": None,
-        "redis": regular | {"coalesced_tail_is_processed_without_a_follow_up_read"},
-    }, strict_ignored={"redis_twin": set(), "redis": TWIN_LIVE})
-    twin_doctests()
+    audit.suite(oracle_options("--lib"), {"redis_contract_probe"}, mode="offline")
+    audit.suite(oracle_options("--test", "oracle"), {"oracle"}, mode="offline", selected={
+        "oracle": regular | {"coalesced_tail_is_processed_without_a_follow_up_read"},
+    }, strict_ignored={"oracle": ORACLE_LIVE})
+    oracle_doctests()
     contracts("offline")
     repeat_offline()
 
@@ -183,12 +183,12 @@ def live_transport():
 def live():
     contracts("live")
     transport_live_suites()
-    audit.suite(twin_options("--test", "redis"), {"redis"}, mode="live",
-                selected={"redis": TWIN_LIVE}, strict_ignored={"redis": TWIN_LIVE})
+    audit.suite(oracle_options("--test", "oracle"), {"oracle"}, mode="live",
+                selected={"oracle": ORACLE_LIVE}, strict_ignored={"oracle": ORACLE_LIVE})
 
 
 def repeat_live():
-    # Historical two-crate fault repeats. Keep these out of the short trial.
+    # Historical two-client fault repeats. Keep these out of the short trial.
     shared = fixture("disposable", audit.LIVE_FIXTURE)
     real = REAL_LIVE | shared | {
         "another_live_redis_cannot_supply_the_first_run_id", "a_user_a_password_and_a_run_are_checked",
@@ -197,8 +197,8 @@ def repeat_live():
     for _ in range(3):
         audit.suite(["-p", "redis-transport", "--test", "real"], {"real"},
                     mode="live", selected={"real": real})
-        audit.suite(twin_options("--test", "redis"), {"redis"}, mode="live",
-                    selected={"redis": shared}, strict_ignored={"redis": TWIN_LIVE})
+        audit.suite(oracle_options("--test", "oracle"), {"oracle"}, mode="live",
+                    selected={"oracle": shared}, strict_ignored={"oracle": ORACLE_LIVE})
 
 
 def unseeded_live():
@@ -208,7 +208,7 @@ def unseeded_live():
 
 
 if __name__ == "__main__":
-    stages = {"doctests": twin_doctests, "offline": offline, "offline-transport": offline_transport,
+    stages = {"doctests": oracle_doctests, "offline": offline, "offline-transport": offline_transport,
               "live": live, "live-transport": live_transport, "repeat-live": repeat_live,
               "unseeded-live": unseeded_live}
     parser = argparse.ArgumentParser(description=__doc__)

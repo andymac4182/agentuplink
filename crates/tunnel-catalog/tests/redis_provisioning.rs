@@ -5,10 +5,13 @@
 //! `test-`/`fixture-` namespace, because the point is that the operator path
 //! works where the fixture seed is refused.  Each test deletes its own keys.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::collections::BTreeSet;
 
+use crate::support::redis::{self as redis, AsyncCommands};
 use chrono::{Duration, Utc};
-use redis::AsyncCommands;
 use tunnel_catalog::{
     Catalog, CatalogError, CatalogFixture, CredentialRecord, DeviceListFilter, FixtureDevice,
     GrantSpec, MembershipRecord, MembershipRole, OwnerClaimRequest, OwnerToken, PermissionSet,

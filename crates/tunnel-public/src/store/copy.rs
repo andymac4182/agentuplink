@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use redis_transport::{Decode, Request, Values};
 use serde::{Deserialize, Serialize};
 
 use super::{Store, StoreError};
@@ -39,30 +40,24 @@ enum Read {
     Map,
 }
 
-fn read_command(verb: &str, key: &str) -> redis::Cmd {
-    let range = verb == "LRANGE";
-    let mut cmd = redis::Cmd::with_capacity(
-        if range { 4 } else { 2 },
-        verb.len() + key.len() + if range { 3 } else { 0 },
-    );
-    cmd.arg(verb).arg(key);
-    if range {
-        cmd.arg(0).arg(-1);
+fn read_command(verb: &str, key: &str) -> Request {
+    let command = Request::new(verb).arg(key);
+    if verb == "LRANGE" {
+        command.number(0).number(-1)
+    } else {
+        command
     }
-    cmd
 }
 
 // Preserve command errors in wire order, even when the following key's
 // metadata fails in the same pipeline as the current value.
-fn take<T: redis::FromRedisValue>(
-    replies: &mut impl Iterator<Item = redis::Value>,
-) -> Result<T, StoreError> {
+fn take<'a, T: Decode<'a>>(replies: &mut Values<'a>) -> Result<T, StoreError> {
     let reply = replies.next().ok_or(StoreError::Corrupt("tenant's"))?;
-    Ok(redis::from_redis_value(reply.extract_error()?).map_err(redis::RedisError::from)?)
+    T::decode(reply).map_err(StoreError::Redis)
 }
 
 async fn copy_records(
-    connection: &mut impl redis::aio::ConnectionLike,
+    store: &Store,
     names: BTreeSet<String>,
     key_for: impl Fn(&str) -> String,
 ) -> Result<Vec<Copied>, StoreError> {
@@ -71,28 +66,39 @@ async fn copy_records(
         return Ok(copied);
     }
     let mut names = names.into_iter();
-    let mut pipe = redis::Pipeline::with_capacity(3);
-    let mut pending: Option<(String, i64, Read)> = None;
+    let mut pending: Option<(String, String, i64, Read)> = None;
     loop {
         let next = names.next().map(|name| {
             let key = key_for(&name);
             // Redis 7+ gives the exact millisecond deadline for PEXPIREAT.
             // A relative TTL would age while either payload is in flight.
-            pipe.add_command(read_command("PEXPIRETIME", &key))
-                .add_command(read_command("TYPE", &key));
             (name, key)
         });
-        if pipe.is_empty() {
-            break;
-        }
-        let replies: Vec<redis::Value> = pipe.ignore_errors().query_async(connection).await?;
-        if replies.len() != pipe.len() {
-            return Err(StoreError::Corrupt("tenant's"));
-        }
-        let mut replies = replies.into_iter();
-        pipe.clear();
+        let request = match (&pending, &next) {
+            (Some((_, key, _, read)), next) => {
+                let payload = match read {
+                    Read::Text => read_command("GET", key),
+                    Read::List => read_command("LRANGE", key),
+                    Read::Set => read_command("SMEMBERS", key),
+                    Read::Map => read_command("HGETALL", key),
+                };
+                if let Some((_, next_key)) = next {
+                    payload
+                        .and("PEXPIRETIME")
+                        .arg(next_key)
+                        .and("TYPE")
+                        .arg(next_key)
+                } else {
+                    payload
+                }
+            }
+            (None, Some((_, key))) => Request::new("PEXPIRETIME").arg(key).and("TYPE").arg(key),
+            (None, None) => break,
+        };
+        let reply = store.query_raw_read(request).await?;
+        let mut replies = reply.values();
 
-        if let Some((name, deadline, read)) = pending.take() {
+        if let Some((name, _, deadline, read)) = pending.take() {
             let value = match read {
                 // A string can expire after TYPE. Keep processing the
                 // metadata already received for the next key.
@@ -112,16 +118,15 @@ async fn copy_records(
         let Some((name, key)) = next else { break };
         let deadline: i64 = take(&mut replies)?;
         let kind: String = take(&mut replies)?;
-        let (verb, read) = match kind.as_str() {
-            "string" => ("GET", Read::Text),
-            "list" => ("LRANGE", Read::List),
-            "set" => ("SMEMBERS", Read::Set),
-            "hash" => ("HGETALL", Read::Map),
+        let read = match kind.as_str() {
+            "string" => Read::Text,
+            "list" => Read::List,
+            "set" => Read::Set,
+            "hash" => Read::Map,
             "none" => continue,
             _ => return Err(StoreError::Corrupt("tenant's")),
         };
-        pipe.add_command(read_command(verb, &key));
-        pending = Some((name, deadline, read));
+        pending = Some((name, key, deadline, read));
     }
     Ok(copied)
 }
@@ -144,10 +149,7 @@ impl Store {
             Ok(())
         })
         .await?;
-        copy_records(&mut self.connection.clone(), names, |name| {
-            self.singleton(name)
-        })
-        .await
+        copy_records(self, names, |name| self.singleton(name)).await
     }
 
     /// Write down here what [`Self::copy`] read elsewhere.  What was under the
@@ -158,34 +160,61 @@ impl Store {
     pub async fn paste(&self, copied: &[Copied]) -> Result<(), StoreError> {
         for one in copied {
             let key = self.singleton(&one.name);
-            let mut change = redis::Pipeline::with_capacity(3);
-            change.atomic().cmd("DEL").arg(&key).ignore();
-            // Feed the existing collections directly to redis-rs, preserving
-            // the order of list elements and field/value pairs. Empty
-            // collections only remove the old key.
-            let added = match &one.value {
-                Value::Text(text) => Some(change.cmd("SET").arg(&key).arg(text)),
+            // Keep each replacement in one Redis transaction. A timeout is
+            // still ambiguous, and Leased::run never replays the mutation.
+            let mut request = Request::new("MULTI").and("DEL").arg(&key);
+            let mut queued = 1;
+            match &one.value {
+                Value::Text(text) => {
+                    request = request.and("SET").arg(&key).arg(text);
+                    queued += 1;
+                }
                 Value::List(items) if !items.is_empty() => {
-                    Some(change.cmd("RPUSH").arg(&key).arg(items))
+                    request = request.and("RPUSH").arg(&key).args(items);
+                    queued += 1;
                 }
                 Value::Set(items) if !items.is_empty() => {
-                    Some(change.cmd("SADD").arg(&key).arg(items))
+                    request = request.and("SADD").arg(&key).args(items);
+                    queued += 1;
                 }
                 Value::Map(fields) if !fields.is_empty() => {
-                    Some(change.cmd("HSET").arg(&key).arg(fields))
+                    request = request.and("HSET").arg(&key);
+                    for (field, value) in fields {
+                        request = request.arg(field).arg(value);
+                    }
+                    queued += 1;
                 }
-                _ => None,
-            };
-            if let Some(added) = added {
-                added.ignore();
-                if let Some(at) = one.expires_at {
-                    change.cmd("PEXPIREAT").arg(&key).arg(at).ignore();
-                }
+                _ => {}
             }
-            let _: () = change
-                .query_async(&mut self.connection.clone())
+            let has_payload = match &one.value {
+                Value::Text(_) => true,
+                Value::List(items) => !items.is_empty(),
+                Value::Set(items) => !items.is_empty(),
+                Value::Map(fields) => !fields.is_empty(),
+            };
+            if let Some(at) = one.expires_at.filter(|_| has_payload) {
+                request = request.and("PEXPIREAT").arg(&key).number(at);
+                queued += 1;
+            }
+            let lease_deadline = tokio::time::Instant::now() + super::CONNECT_TIMEOUT;
+            let mut connection = self
+                .leases
+                .lease(lease_deadline)
                 .await
                 .map_err(StoreError::Redis)?;
+            let reply = connection
+                .run(
+                    request.and("EXEC"),
+                    tokio::time::Instant::now() + super::RESPONSE_TIMEOUT,
+                )
+                .await
+                .map_err(StoreError::Redis)?;
+            let mut replies = reply.values();
+            let _: () = take(&mut replies)?; // MULTI
+            for _ in 0..queued {
+                let _: () = take(&mut replies)?; // QUEUED
+            }
+            let _: Vec<()> = take(&mut replies)?; // EXEC results
         }
         Ok(())
     }
@@ -194,110 +223,85 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redis::{RedisFuture, Value as Reply};
-    use std::{collections::VecDeque, future::ready};
+    use redis_transport::Sent;
 
-    #[derive(Default)]
-    struct Wire {
-        turns: VecDeque<(Vec<u8>, Vec<Reply>)>,
-    }
+    async fn scripted_store(
+        turns: Vec<(Vec<&'static str>, &'static [u8])>,
+    ) -> (Store, tokio::task::JoinHandle<()>) {
+        use std::fmt::Write as _;
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
 
-    impl Wire {
-        fn expect(&mut self, commands: &[&str], answers: Vec<Reply>) {
-            let mut batch = redis::pipe();
-            for command in commands {
-                let mut fields = command.split(' ');
-                batch.cmd(fields.next().unwrap());
-                for field in fields {
-                    batch.arg(field);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let startup = (vec!["PING"], b"+PONG\r\n".as_slice());
+            for (commands, reply) in std::iter::once(startup).chain(turns) {
+                let mut expected = String::new();
+                for command in commands {
+                    let fields = command.split(' ');
+                    write!(expected, "*{}\r\n", fields.clone().count()).unwrap();
+                    for field in fields {
+                        write!(expected, "${}\r\n{field}\r\n", field.len()).unwrap();
+                    }
                 }
+                let mut read = vec![0; expected.len()];
+                stream.read_exact(&mut read).await.unwrap();
+                assert_eq!(read, expected.as_bytes());
+                stream.write_all(reply).await.unwrap();
             }
-            self.turns.push_back((batch.get_packed_pipeline(), answers));
-        }
-    }
-
-    impl redis::aio::ConnectionLike for Wire {
-        fn req_packed_command<'a>(&'a mut self, _: &'a redis::Cmd) -> RedisFuture<'a, Reply> {
-            panic!("unexpected separate command")
-        }
-
-        fn req_packed_commands<'a>(
-            &'a mut self,
-            pipeline: &'a redis::Pipeline,
-            offset: usize,
-            count: usize,
-        ) -> RedisFuture<'a, Vec<Reply>> {
-            let (expected, answers) = self.turns.pop_front().expect("extra round trip");
-            assert!((1..=3).contains(&count));
-            assert_eq!((offset, count), (0, answers.len()));
-            assert_eq!(pipeline.get_packed_pipeline(), expected);
-            Box::pin(ready(Ok(answers)))
-        }
-
-        fn get_db(&self) -> i64 {
-            0
-        }
+        });
+        let store = Store::connect(&url, "wire", super::super::StoreTls::default())
+            .await
+            .unwrap();
+        (store, server)
     }
 
     fn names(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|name| (*name).to_owned()).collect()
     }
 
-    fn text(s: &str) -> Reply {
-        Reply::SimpleString(s.to_owned())
-    }
-
     #[tokio::test]
     async fn one_record_and_the_next_pair_keep_wire_order_and_expiry() {
-        use Reply::{Array, Int, Nil};
-        let mut wire = Wire::default();
-        let key = |name: &str| format!("tenant:{name}");
+        let (store, server) = scripted_store(vec![
+            (vec!["PEXPIRETIME a", "TYPE a"], b":-1\r\n+string\r\n"),
+            (
+                vec!["GET a", "PEXPIRETIME b", "TYPE b"],
+                b"+first\r\n:1831001111123\r\n+list\r\n",
+            ),
+            (
+                vec!["LRANGE b 0 -1", "PEXPIRETIME c", "TYPE c"],
+                b"*2\r\n+second\r\n+third\r\n:-2\r\n+none\r\n",
+            ),
+            (vec!["PEXPIRETIME d", "TYPE d"], b":1\r\n+string\r\n"),
+            (
+                vec!["GET d", "PEXPIRETIME e", "TYPE e"],
+                b"$-1\r\n:0\r\n+set\r\n",
+            ),
+            (
+                vec!["SMEMBERS e", "PEXPIRETIME f", "TYPE f"],
+                b"*1\r\n+member\r\n:-1\r\n+hash\r\n",
+            ),
+            (vec!["HGETALL f"], b"*2\r\n+field\r\n+value\r\n"),
+        ])
+        .await;
         assert!(
-            copy_records(&mut wire, names(&[]), key)
+            copy_records(&store, names(&[]), str::to_owned)
                 .await
                 .unwrap()
                 .is_empty()
         );
-        wire.expect(
-            &["PEXPIRETIME tenant:a", "TYPE tenant:a"],
-            vec![Int(-1), text("string")],
-        );
-        wire.expect(
-            &["GET tenant:a", "PEXPIRETIME tenant:b", "TYPE tenant:b"],
-            vec![text("first"), Int(1_831_001_111_123), text("list")],
-        );
-        wire.expect(
-            &[
-                "LRANGE tenant:b 0 -1",
-                "PEXPIRETIME tenant:c",
-                "TYPE tenant:c",
-            ],
-            vec![
-                Array(vec![text("second"), text("third")]),
-                Int(-2),
-                text("none"),
-            ],
-        );
-        wire.expect(
-            &["PEXPIRETIME tenant:d", "TYPE tenant:d"],
-            vec![Int(1), text("string")],
-        );
-        wire.expect(
-            &["GET tenant:d", "PEXPIRETIME tenant:e", "TYPE tenant:e"],
-            vec![Nil, Int(0), text("set")],
-        );
-        wire.expect(
-            &["SMEMBERS tenant:e", "PEXPIRETIME tenant:f", "TYPE tenant:f"],
-            vec![Array(vec![text("member")]), Int(-1), text("hash")],
-        );
-        wire.expect(
-            &["HGETALL tenant:f"],
-            vec![Array(vec![text("field"), text("value")])],
-        );
-        let result = copy_records(&mut wire, names(&["b", "a", "c", "a", "d", "f", "e"]), key)
-            .await
-            .unwrap();
-        assert!(wire.turns.is_empty());
+        let result = copy_records(
+            &store,
+            names(&["b", "a", "c", "a", "d", "f", "e"]),
+            str::to_owned,
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
         let [a, b, e, f] = result.as_slice() else {
             panic!("unexpected export")
         };
@@ -319,74 +323,123 @@ mod tests {
 
     #[tokio::test]
     async fn vanished_or_unknown_last_key_has_no_payload_turn() {
-        for kind in ["none", "zset"] {
-            let mut wire = Wire::default();
-            wire.expect(
-                &["PEXPIRETIME x", "TYPE x"],
-                vec![Reply::Int(-2), text(kind)],
-            );
-            let result = copy_records(&mut wire, names(&["x"]), str::to_owned).await;
-            if kind == "none" {
+        for (reply, known) in [
+            (b":-2\r\n+none\r\n".as_slice(), true),
+            (b":-2\r\n+zset\r\n".as_slice(), false),
+        ] {
+            let (store, server) =
+                scripted_store(vec![(vec!["PEXPIRETIME x", "TYPE x"], reply)]).await;
+            let result = copy_records(&store, names(&["x"]), str::to_owned).await;
+            if known {
                 assert!(result.unwrap().is_empty());
             } else {
                 assert!(matches!(result, Err(StoreError::Corrupt("tenant's"))));
             }
-            assert!(wire.turns.is_empty());
+            server.await.unwrap();
         }
     }
 
     #[tokio::test]
     async fn an_absent_payload_does_not_silence_a_later_error() {
-        for missing in [false, true] {
-            let mut wire = Wire::default();
-            wire.expect(
-                &["PEXPIRETIME a", "TYPE a"],
-                vec![Reply::Int(-1), text("string")],
-            );
-            wire.expect(
-                &["GET a", "PEXPIRETIME b", "TYPE b"],
-                vec![
-                    if missing {
-                        Reply::Nil
-                    } else {
-                        Reply::BulkString(vec![0xff])
-                    },
-                    Reply::Int(-1),
-                    redis::parse_redis_value(b"-WRONGTYPE second\r\n").unwrap(),
-                ],
-            );
-            let Err(StoreError::Redis(err)) =
-                copy_records(&mut wire, names(&["a", "b"]), str::to_owned).await
+        for (reply, expected) in [
+            (
+                b"$1\r\n\xff\r\n:-1\r\n-WRONGTYPE second\r\n".as_slice(),
+                None,
+            ),
+            (
+                b"$-1\r\n:-1\r\n-WRONGTYPE second\r\n".as_slice(),
+                Some("WRONGTYPE"),
+            ),
+            (
+                b"-WRONGTYPE first\r\n-ERR second\r\n+string\r\n".as_slice(),
+                Some("WRONGTYPE"),
+            ),
+        ] {
+            let (store, server) = scripted_store(vec![
+                (vec!["PEXPIRETIME a", "TYPE a"], b":-1\r\n+string\r\n"),
+                (vec!["GET a", "PEXPIRETIME b", "TYPE b"], reply),
+            ])
+            .await;
+            let Err(StoreError::Redis(error)) =
+                copy_records(&store, names(&["a", "b"]), str::to_owned).await
             else {
                 panic!("missing failure")
             };
-            // Invalid UTF-8 in the first result fails conversion before TYPE.
-            // A missing string does not mask the second key's error.
-            assert_eq!(err.code() == Some("WRONGTYPE"), missing);
-            assert!(wire.turns.is_empty());
+            assert_eq!(error.server().and_then(|server| server.code()), expected);
+            server.await.unwrap();
         }
     }
 
-    #[tokio::test]
-    async fn a_later_metadata_error_cannot_hide_a_failed_read() {
-        let mut wire = Wire::default();
-        wire.expect(
-            &["PEXPIRETIME a", "TYPE a"],
-            vec![Reply::Int(-1), text("string")],
-        );
-        wire.expect(
-            &["GET a", "PEXPIRETIME b", "TYPE b"],
-            vec![
-                redis::parse_redis_value(b"-WRONGTYPE first\r\n").unwrap(),
-                redis::parse_redis_value(b"-ERR second\r\n").unwrap(),
-                text("string"),
-            ],
-        );
-        let result = copy_records(&mut wire, names(&["a", "b"]), str::to_owned).await;
-        let Err(StoreError::Redis(err)) = result else {
-            panic!("missing failure")
+    #[test]
+    fn copied_records_round_trip_without_changing_collections_or_expiry() {
+        let copied = Copied {
+            name: "metadata".into(),
+            expires_at: Some(1_831_001_111_123),
+            value: Value::Map(BTreeMap::from([
+                ("a".into(), "first".into()),
+                ("b".into(), "second".into()),
+            ])),
         };
-        assert_eq!(err.code(), Some("WRONGTYPE"));
-        assert!(wire.turns.is_empty());
+        let encoded = serde_json::to_string(&copied).unwrap();
+        assert_eq!(serde_json::from_str::<Copied>(&encoded).unwrap(), copied);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+    async fn transaction_errors_are_reported_after_nested_exec_replies() {
+        use crate::store::StoreTls;
+
+        let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").unwrap();
+        let namespace = format!("test-{}", uuid::Uuid::new_v4().simple());
+        let store = Store::connect(&url, &namespace, StoreTls::default())
+            .await
+            .unwrap();
+        let key = store.singleton("transaction");
+        let mut connection = store
+            .leases
+            .lease(tokio::time::Instant::now() + super::super::CONNECT_TIMEOUT)
+            .await
+            .unwrap();
+        let reply = connection
+            .run(
+                Request::new("MULTI")
+                    .and("SET")
+                    .arg(&key)
+                    .arg("value")
+                    .and("RPUSH")
+                    .arg(&key)
+                    .arg("item")
+                    .and("EXPIRE")
+                    .arg(&key)
+                    .number(60)
+                    .and("EXEC"),
+                tokio::time::Instant::now() + super::super::RESPONSE_TIMEOUT,
+            )
+            .await
+            .unwrap();
+        let mut replies = reply.values();
+        let _: () = take(&mut replies).unwrap(); // MULTI
+        for _ in 0..3 {
+            let _: () = take(&mut replies).unwrap(); // QUEUED
+        }
+        let Err(StoreError::Redis(error)) = take::<Vec<()>>(&mut replies) else {
+            panic!("the EXEC error was not reported");
+        };
+        assert_eq!(
+            error.server().and_then(|server| server.code()),
+            Some("WRONGTYPE")
+        );
+        assert_eq!(error.sent(), Sent::Answered);
+
+        let value: String = store
+            .query_read(Request::new("GET").arg(&key))
+            .await
+            .unwrap();
+        let ttl: i64 = store
+            .query_read(Request::new("TTL").arg(&key))
+            .await
+            .unwrap();
+        assert_eq!(value, "value");
+        assert!((1..=60).contains(&ttl));
     }
 }

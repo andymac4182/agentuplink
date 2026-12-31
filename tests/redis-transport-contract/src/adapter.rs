@@ -1,5 +1,6 @@
 // Test-only bindings. Each client owns its socket and all scheduling.
 pub use fixture::{Error, Value};
+use redis_contract_probe as fixture;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 // Scripted probes supply their own byte streams. Live callers promote a

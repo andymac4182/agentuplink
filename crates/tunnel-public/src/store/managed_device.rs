@@ -6,6 +6,7 @@
 //! the document and compares.  A key is one device's: enrolling it as another
 //! takes it from the first in the same write.
 
+use redis_transport::Request;
 use serde::{Deserialize, Serialize};
 
 use super::{ATTEMPTS, Batch, Loaded, Store, StoreError, encode};
@@ -153,7 +154,7 @@ impl Store {
                 batch.delete(&self.managed_token_key(&before.token.digest));
             } else {
                 let known: usize = self
-                    .query(redis::cmd("SCARD").arg(self.managed_names()))
+                    .query_read(Request::new("SCARD").arg(self.managed_names()))
                     .await?;
                 if known >= MAX_MANAGED_DEVICES {
                     return Ok(false);
@@ -273,16 +274,17 @@ impl Store {
     /// Every managed device, by name.
     pub async fn managed_devices(&self) -> Result<Vec<ManagedDevice>, StoreError> {
         let mut names: Vec<String> = self
-            .query(redis::cmd("SMEMBERS").arg(self.managed_names()))
+            .query_read(Request::new("SMEMBERS").arg(self.managed_names()))
             .await?;
         names.sort();
         let mut devices = Vec::with_capacity(names.len());
         for page in names.chunks(PAGE) {
-            let mut command = redis::cmd("MGET");
-            for name in page {
-                command.arg(self.managed_device_key(name));
-            }
-            let records: Vec<Option<String>> = self.query(&command).await?;
+            let keys = page
+                .iter()
+                .map(|name| self.managed_device_key(name))
+                .collect::<Vec<_>>();
+            let records: Vec<Option<String>> =
+                self.query_read(Request::new("MGET").args(keys)).await?;
             for record in records.into_iter().flatten() {
                 devices.push(
                     serde_json::from_str(&record)

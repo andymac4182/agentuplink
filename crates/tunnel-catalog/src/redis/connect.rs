@@ -1,26 +1,25 @@
 //! Redis connection setup, TLS options, deployment incarnation activation,
 //! Redis run binding, and restart continuity.
 
-use super::CatalogResources;
+use super::{CatalogResources, command};
 
 use std::{
     sync::{Arc, atomic::AtomicUsize},
     time::Duration,
 };
 
-use redis::{IntoConnectionInfo, aio::MultiplexedConnection};
 use uuid::Uuid;
 
 use super::{
-    AUTHORIZATION_CONNECTIONS, AuthorityLane, CONTINUITY_MISMATCH, Connector,
-    DEFAULT_MAX_LIST_ITEMS, LANE_CONNECTIONS, LaneGroup, MAINTENANCE_CONNECTIONS,
-    MAX_IDENTIFIER_BYTES, MAX_REDIS_TLS_PEM_BYTES, MAX_SEED_SCAN_KEYS, NAMESPACE_UNBOUND,
-    OWNER_CONNECTIONS, PERSISTENCE_UNSOUND, REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT,
-    RUN_BINDING_CHANGED, RebindScope, RedisCatalog, RedisClusterConfig,
-    RedisClusterNamespaceConfig, RedisTransportDiagnostics, RestartWitness,
-    SCRIPT_ACTIVATE_FIRST_INCARNATION, SCRIPT_ACTIVATE_INCARNATION, SCRIPT_ADVANCE_CONTINUITY,
-    SCRIPT_CLEAR_CONTINUITY, SCRIPT_ENSURE_INCARNATION, SCRIPT_OPERATOR_REBIND_RUN, bound_run_id,
+    AUTHORIZATION_CONNECTIONS, AuthorityLane, CONTINUITY_MISMATCH, DEFAULT_MAX_LIST_ITEMS,
+    LANE_CONNECTIONS, LaneGroup, MAINTENANCE_CONNECTIONS, MAX_IDENTIFIER_BYTES, MAX_SEED_SCAN_KEYS,
+    NAMESPACE_UNBOUND, OWNER_CONNECTIONS, PERSISTENCE_UNSOUND, RUN_BINDING_CHANGED, RebindScope,
+    RedisCatalog, RedisClusterConfig, RedisClusterNamespaceConfig, RedisTransportDiagnostics,
+    RestartWitness, SCRIPT_ACTIVATE_FIRST_INCARNATION, SCRIPT_ACTIVATE_INCARNATION,
+    SCRIPT_ADVANCE_CONTINUITY, SCRIPT_CLEAR_CONTINUITY, SCRIPT_ENSURE_INCARNATION,
+    SCRIPT_OPERATOR_REBIND_RUN, bound_run_id,
     cluster_routing::{ClusterConnector, ClusterRoutingConfig},
+    connector::Connector,
     lane, redis_partition_prefix, renewals, validate_identifier, validate_redis_namespace,
 };
 use crate::{
@@ -44,10 +43,10 @@ pub enum RedisRunRebind {
     },
 }
 
-/// Which lanes `redis-transport` carries in place of redis-rs.
+/// Legacy selector retained for configuration compatibility.
 ///
-/// The lane for everything else stays with redis-rs: it runs transactions,
-/// which a shared connection of the transport refuses.
+/// Catalog connections now use `redis-transport` on every lane; these values
+/// no longer select a subset of lanes.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RedisTransport {
@@ -98,52 +97,6 @@ impl RedisTlsOptions {
         self.client_cert_pem = Some(client_cert_pem.into());
         self.client_key_pem = Some(client_key_pem.into());
         self
-    }
-
-    pub(super) fn into_redis_certificates(self) -> Result<redis::TlsCertificates, CatalogError> {
-        if self
-            .root_cert_pem
-            .as_ref()
-            .is_some_and(|pem| pem.is_empty() || pem.len() > MAX_REDIS_TLS_PEM_BYTES)
-        {
-            return Err(CatalogError::InvalidInput(
-                "Redis TLS root certificate PEM must be 1..=1048576 bytes",
-            ));
-        }
-        if self
-            .client_cert_pem
-            .as_ref()
-            .is_some_and(|pem| pem.is_empty() || pem.len() > MAX_REDIS_TLS_PEM_BYTES)
-        {
-            return Err(CatalogError::InvalidInput(
-                "Redis TLS client certificate PEM must be 1..=1048576 bytes",
-            ));
-        }
-        if self
-            .client_key_pem
-            .as_ref()
-            .is_some_and(|pem| pem.is_empty() || pem.len() > MAX_REDIS_TLS_PEM_BYTES)
-        {
-            return Err(CatalogError::InvalidInput(
-                "Redis TLS client key PEM must be 1..=1048576 bytes",
-            ));
-        }
-        let client_tls = match (self.client_cert_pem, self.client_key_pem) {
-            (Some(client_cert), Some(client_key)) => Some(redis::ClientTlsConfig {
-                client_cert,
-                client_key,
-            }),
-            (None, None) => None,
-            _ => {
-                return Err(CatalogError::InvalidInput(
-                    "Redis TLS client certificate and key must be supplied together",
-                ));
-            }
-        };
-        Ok(redis::TlsCertificates {
-            client_tls,
-            root_cert: self.root_cert_pem,
-        })
     }
 }
 
@@ -351,40 +304,21 @@ impl RedisCatalog {
                 CatalogError::InvalidInput("redis URL"),
             ));
         }
-        // A failure here is told where it matters: to redis-rs first, which
-        // reads the same, and to whoever asks for the transport.
-        let transport = if cluster.is_some() {
-            Err(CatalogError::InvalidInput(
-                "redis-transport is unavailable in Redis Cluster mode",
-            ))
-        } else {
-            tls.clone()
-                .map(RedisTlsOptions::into_redis_certificates)
-                .transpose()
-                .and_then(|files| Connector::transport(redis_url, files.as_ref()))
-        };
-        let client = build_catalog_client(redis_url, tls.clone())?;
         let cluster_router = if let Some(cluster) = cluster {
-            let certificates = tls
-                .map(RedisTlsOptions::into_redis_certificates)
-                .transpose()
-                .map_err(|error| {
-                    catalog_connection_error(CatalogConnectionStage::TlsSetup, error)
-                })?;
             Some(Arc::new(ClusterConnector::new(
                 redis_url,
-                client.clone(),
-                certificates,
+                tls.as_ref(),
                 cluster,
                 namespace,
             )?))
         } else {
             None
         };
-        let connector = match &cluster_router {
-            Some(router) => Connector::cluster(Arc::clone(router)),
-            None => Connector::redis_rs(client.clone(), connection_config(REDIS_CONNECT_TIMEOUT)),
+        let connectors = match &cluster_router {
+            Some(router) => CatalogConnectors::new(Connector::cluster(Arc::clone(router))),
+            None => build_catalog_connectors(redis_url, tls)?,
         };
+        let connector = connectors.home();
         let (connection, redis_run_id) = connector.open().await?;
         let lane_group = Arc::new(LaneGroup::for_cluster_slot(
             cluster_router.as_ref().map(|router| router.slot()),
@@ -447,10 +381,8 @@ impl RedisCatalog {
             )
             .into();
         let shared = Arc::new(CatalogResources {
-            client,
-            connector,
+            connectors,
             cluster_router: cluster_router.clone(),
-            transport,
             connection,
             authorization_connections: Arc::new(authorization_connections),
             authorization_next: Arc::new(AtomicUsize::new(0)),
@@ -476,43 +408,17 @@ impl RedisCatalog {
         })
     }
 
-    /// Change what carries the lanes of this catalog and all its clones, now
-    /// and for every later connection.
-    ///
-    /// Each lane opens a connection beside its own, checks it as at a start
-    /// and then changes over.  Commands under way end where they began, and
-    /// no caller fails for it.  A lane whose new connection isn't good keeps
-    /// what it has.  The others change all the same, and the first failure
-    /// is returned.
-    pub async fn use_transport(&self, which: RedisTransport) -> Result<(), CatalogError> {
-        let mut result = Ok(());
-        for (lanes, over) in [
-            (
-                &self.shared.maintenance_connections,
-                which != RedisTransport::Off,
-            ),
-            (
-                &self.shared.authorization_connections,
-                which == RedisTransport::Authorization,
-            ),
-        ] {
-            let connector = if over {
-                self.shared.transport.clone()?
-            } else {
-                self.shared.connector.clone()
-            };
-            for lane in lanes.iter() {
-                let changed = lane.change(connector.clone()).await;
-                result = result.and(changed);
-            }
-        }
-        result
+    /// Compatibility method retained for callers that used the retired
+    /// runtime selector. All catalog lanes already use `redis-transport`.
+    #[deprecated(note = "catalog connections always use redis-transport")]
+    pub async fn use_transport(&self, _which: RedisTransport) -> Result<(), CatalogError> {
+        Ok(())
     }
 
-    /// How many times a lane of this catalog went back to redis-rs by itself,
-    /// because an answer could not be read.  It stays there until
-    /// [`Self::use_transport`] is called again.
+    /// Compatibility watch for the retired carrier fallback counter. The
+    /// catalog never falls back from `redis-transport`, so this stays zero.
     #[must_use]
+    #[deprecated(note = "catalog connections never fall back from redis-transport")]
     pub fn lanes_gone_back(&self) -> tokio::sync::watch::Receiver<u64> {
         self.shared.lane_group.went_back()
     }
@@ -1020,7 +926,7 @@ impl RedisCatalog {
     /// write durable (M6-C65).  A refusal from Redis (`NOPERM`, an unknown or
     /// renamed command) is `false`: nothing proves the writes durable.
     async fn bound_persistence_is_sound(&self) -> Result<bool, CatalogError> {
-        let mut command = redis::cmd("CONFIG");
+        let mut command = command::command("CONFIG");
         command
             .arg("GET")
             .arg("appendonly")
@@ -1161,176 +1067,51 @@ impl RedisCatalog {
     }
 }
 
-/// The one place a catalog Redis client is built, for every lane, the
-/// recovery scanner and the primary connection alike.
-pub(super) fn build_catalog_client(
-    redis_url: &str,
-    tls: Option<RedisTlsOptions>,
-) -> Result<redis::Client, CatalogConnectionError> {
-    let client = match tls {
-        Some(tls) => {
-            let connection_info = catalog_connection_info(redis_url)?;
-            if !matches!(
-                connection_info.addr(),
-                redis::ConnectionAddr::TcpTls {
-                    insecure: false,
-                    ..
-                }
-            ) {
-                return Err(catalog_connection_error(
-                    CatalogConnectionStage::TlsSetup,
-                    CatalogError::InvalidInput(
-                        "Redis TLS connection requires a verified rediss:// URL",
-                    ),
-                ));
-            }
-            let certificates = tls.into_redis_certificates().map_err(|error| {
-                catalog_connection_error(CatalogConnectionStage::TlsSetup, error)
-            })?;
-            redis::Client::build_with_tls(connection_info, certificates).map_err(|error| {
-                catalog_connection_error(CatalogConnectionStage::ConnectionEstablishment, error)
-            })?
-        }
-        None => redis::Client::open(catalog_connection_info(redis_url)?).map_err(|error| {
-            catalog_connection_error(CatalogConnectionStage::ConnectionEstablishment, error)
-        })?,
-    };
-    Ok(client)
+pub(super) struct CatalogConnectors {
+    home: Connector,
 }
 
-/// Parse `redis_url` and disable Nagle's algorithm on its sockets (task row
-/// M6-C124).  Every catalog lane is a request/reply lane of small commands on
-/// the authorization path of each consumer request, and redis-rs leaves
-/// `TCP_NODELAY` off by default, so a command written behind an
-/// unacknowledged one could wait out the peer's delayed ACK.
-pub(super) fn catalog_connection_info(
-    redis_url: &str,
-) -> Result<redis::ConnectionInfo, CatalogConnectionError> {
-    let connection_info = redis_url.into_connection_info().map_err(|error| {
-        catalog_connection_error(CatalogConnectionStage::ConnectionEstablishment, error)
-    })?;
-    let tcp_settings = connection_info.tcp_settings().clone().set_nodelay(true);
-    Ok(connection_info.set_tcp_settings(tcp_settings))
-}
+impl CatalogConnectors {
+    fn new(home: Connector) -> Self {
+        Self { home }
+    }
 
-/// The redis-rs connection configuration every authority connection uses.
-///
-/// redis-rs applies its own per-command response deadline inside the
-/// multiplexed connection, measured from the moment the command is written
-/// until its reply arrives.  It is set to the documented two-second
-/// authority bound here (the library default is 500 ms) so that deadline,
-/// like the catalog's outer one, bounds the authority's reply and nothing
-/// else; a reply slower than that is reported as a timeout distinct from a
-/// severed connection.  The connection timeout is set to `connect_budget`
-/// (the library default is one second, M6-C73), and callers apply the same
-/// budget around the call, so neither deadline undercuts the other, lane
-/// reconnects inside a running relay included (see
-/// [`REDIS_CONNECT_TIMEOUT`]).  Host names are
-/// resolved by [`CatalogResolver`], so a lookup failure is classified `dns`.
-pub(crate) fn connection_config(connect_budget: Duration) -> redis::AsyncConnectionConfig {
-    redis::AsyncConnectionConfig::new()
-        .set_response_timeout(Some(REDIS_OPERATION_TIMEOUT))
-        .set_connection_timeout(Some(connect_budget))
-        .set_dns_resolver(CatalogResolver)
-}
+    pub(super) fn home(&self) -> Connector {
+        self.home.clone()
+    }
 
-/// The system resolver, with a failed or empty lookup reported as the typed
-/// [`crate::error::DnsLookupFailed`] instead of redis-rs's generic
-/// "invalid client config" or an untyped I/O error.
-pub(super) struct CatalogResolver;
-
-impl redis::io::AsyncDNSResolver for CatalogResolver {
-    fn resolve<'a, 'b: 'a>(
-        &'a self,
-        host: &'b str,
-        port: u16,
-    ) -> redis::RedisFuture<'a, Box<dyn Iterator<Item = std::net::SocketAddr> + Send + 'a>> {
-        Box::pin(async move {
-            let lookup_failed =
-                || redis::RedisError::from(std::io::Error::other(crate::error::DnsLookupFailed));
-            let addresses: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-                .await
-                .map_err(|_| lookup_failed())?
-                .collect();
-            if addresses.is_empty() {
-                return Err(lookup_failed());
-            }
-            Ok(Box::new(addresses.into_iter())
-                as Box<dyn Iterator<Item = std::net::SocketAddr> + Send>)
-        })
+    pub(super) async fn recovery_lease(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<super::connector::RecoveryLease, CatalogError> {
+        self.home.recovery_lease(deadline).await
     }
 }
 
-/// Open one multiplexed connection within `connect_budget`, applied both
-/// inside redis-rs (through `config`) and around it.
-pub(super) async fn connect_within(
-    client: &redis::Client,
-    config: &redis::AsyncConnectionConfig,
-    connect_budget: Duration,
-) -> Result<MultiplexedConnection, CatalogConnectionError> {
-    tokio::time::timeout(
-        connect_budget,
-        client.get_multiplexed_async_connection_with_config(config),
-    )
-    .await
-    .map_err(|_| {
-        catalog_connection_error(
-            CatalogConnectionStage::ConnectionEstablishment,
-            redis_timeout(),
-        )
-    })?
-    .map_err(|error| {
-        catalog_connection_error(CatalogConnectionStage::ConnectionEstablishment, error)
-    })
+/// Build the transport connector for every catalog lane and recovery lease.
+pub(super) fn build_catalog_connectors(
+    redis_url: &str,
+    tls: Option<RedisTlsOptions>,
+) -> Result<CatalogConnectors, CatalogConnectionError> {
+    let encrypted = redis_url.starts_with("rediss://") || redis_url.starts_with("valkeys://");
+    if tls.is_some() && (!encrypted || redis_url.ends_with("#insecure")) {
+        return Err(catalog_connection_error(
+            CatalogConnectionStage::TlsSetup,
+            CatalogError::InvalidInput("Redis TLS connection requires a verified rediss:// URL"),
+        ));
+    }
+    let stage = if tls.is_some() {
+        CatalogConnectionStage::TlsSetup
+    } else {
+        CatalogConnectionStage::ConnectionEstablishment
+    };
+    let transport = Connector::transport(redis_url, tls.as_ref())
+        .map_err(|error| catalog_connection_error(stage, error))?;
+    Ok(CatalogConnectors::new(transport))
 }
 
-/// Open one lane connection with redis-rs and verify the primary's identity.
-/// Production passes [`connection_config`]`(`[`REDIS_CONNECT_TIMEOUT`]`)`;
-/// the lane tests substitute a slow resolver (M6-C74).  The outer budget is
-/// always [`REDIS_CONNECT_TIMEOUT`].
-pub(super) async fn open_verified_connection_with(
-    client: &redis::Client,
-    config: &redis::AsyncConnectionConfig,
-) -> Result<(MultiplexedConnection, String), CatalogConnectionError> {
-    let connection = connect_within(client, config, REDIS_CONNECT_TIMEOUT).await?;
-    verify_connection_identity(connection).await
-}
-
-/// Complete the same bounded PING/INFO exchange used by configured catalog
-/// startup.  Keeping this separate gives the in-process transport regression a
-/// real redis-rs `MultiplexedConnection` seam, so it can distinguish an
-/// injected AsyncWrite error from a peer/read-side close without inferring direction from
-/// the remote socket's last observed command.
-pub(super) async fn verify_connection_identity(
-    mut connection: MultiplexedConnection,
-) -> Result<(MultiplexedConnection, String), CatalogConnectionError> {
-    tokio::time::timeout(
-        REDIS_OPERATION_TIMEOUT,
-        redis::cmd("PING").query_async::<String>(&mut connection),
-    )
-    .await
-    .map_err(|_| catalog_connection_error(CatalogConnectionStage::Ping, redis_timeout()))?
-    .map_err(|error| catalog_connection_error(CatalogConnectionStage::Ping, error))?;
-    let info: String = tokio::time::timeout(
-        REDIS_OPERATION_TIMEOUT,
-        redis::cmd("INFO")
-            .arg("server")
-            .query_async(&mut connection),
-    )
-    .await
-    .map_err(|_| {
-        catalog_connection_error(CatalogConnectionStage::PrimaryIdentity, redis_timeout())
-    })?
-    .map_err(|error| catalog_connection_error(CatalogConnectionStage::PrimaryIdentity, error))?;
-    let redis_run_id = parse_redis_run_id(&info).map_err(|error| {
-        catalog_connection_error(CatalogConnectionStage::PrimaryIdentity, error)
-            .with_failure(CatalogConnectionFailure::InvalidReply)
-    })?;
-    Ok((connection, redis_run_id))
-}
-
-pub(super) fn eval_command(script: &str, keys: &[String], args: &[String]) -> redis::Cmd {
-    let mut command = redis::cmd("EVAL");
+pub(super) fn eval_command(script: &str, keys: &[String], args: &[String]) -> command::Command {
+    let mut command = command::command("EVAL");
     command.arg(script).arg(keys.len() as i64);
     for key in keys {
         command.arg(key);
@@ -1341,11 +1122,8 @@ pub(super) fn eval_command(script: &str, keys: &[String], args: &[String]) -> re
     command
 }
 
-pub(super) fn redis_timeout() -> redis::RedisError {
-    redis::RedisError::from(std::io::Error::new(
-        std::io::ErrorKind::TimedOut,
-        "Redis catalog operation timed out",
-    ))
+pub(super) fn redis_timeout() -> crate::CatalogDatabaseError {
+    crate::CatalogDatabaseError::timeout()
 }
 
 pub(super) fn catalog_connection_error(

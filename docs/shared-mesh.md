@@ -60,7 +60,7 @@ behind it, through the last pending write (MPATH-03). The two 9P adapters use `n
 | `mesh-transport` | [Peer connection pool](#peer-connection-pool), ordered carrier preference and failback backoff, listener capacity, timeouts, overload decisions, request and socket counters, atomic pin snapshots, and bounded HTTP/2 and HTTP/3 peer adapters. QUIC credit and HTTP/3 DATA transfers are [optional](#transport-features). |
 | `mesh-test-support` | Development fixtures for RESP framing and a loopback UDP path with delay, loss, payload limits and reordering. Its qualification contract runs named scenarios or suites and emits JSONL evidence. The `quic` feature checks initial receive credit. The `listener` feature reads one non-pipelined loopback HTTP/1.1 response at a time. |
 | `ninep-wire` | Borrowed reads, little-endian fields, qid and counted string encoding. Each product keeps its own error, name and session policy. |
-| `mesh-redis` | RESP2 command size and encoding, decimal fields, short bulk headers and an optional Tokio partial write and flush step. Both callers supply storage. |
+| `redis-transport` | Bounded RESP2 commands, replies and pipelines with shared, owned and leased connections. |
 
 A frame write can yield while earlier replies are drained. Resume it at
 the same offset, even when only the flush remains. The shared code has
@@ -101,15 +101,11 @@ tree, run `cargo tree --locked -e normal -p` with `tunnel-relay`,
 | Meshmallow HTTP | Body collection in `tunnel-http-bridge`, header filtering in `tunnel-public`, and peer body budgets in `tunnel-transport` and `tunnel-cluster-runtime`. |
 | `mesh-transport` | Peer admission, link pooling, carrier selection, and HTTP/2 and HTTP/3 primitives. `tunnel-transport` supplies Agent Uplink routing and identity integration. |
 | `ninep-wire` | Primitive binary readers and writers used by `tunnel-fs-ninep`. The tunnel adapter owns message, service and session policy. |
-| `redis-transport` | The catalog can opt its maintenance and authorization lanes into the shared transport. Catalog scripts and ownership rules remain in `tunnel-catalog`. |
+| `redis-transport` | Catalog lanes, public-address storage and T3 Connect share the bounded Redis client. Catalog scripts and ownership rules remain in `tunnel-catalog`. |
 
-The relay and its Node binding still resolve two Redis client
-implementations, vendored redis-rs (`redis` 1.8.6) and workspace
-`redis-transport` 0.2.0. The general and owner catalog lanes use redis-rs,
-the public store opens its own redis-rs connection manager, and T3 Connect
-uses its command and reply types. The catalog transport setting defaults to
-`off`. The separate `redis-twin` comparison crate appears in none of these
-four normal graphs. [Transport switch design](redis-transport-switch.md).
+The independent parser and client checks live in the
+[Redis contract harness](../tests/redis-transport-contract/README.md).
+See [Redis consolidation](redis-transport-switch.md) for migration details.
 
 Distributed cache and coordination run in the optional transport
 qualification example. The normal relay and exit graph has neither crate.
@@ -626,7 +622,7 @@ cargo test --locked -p meshmallow-http -p mesh-transport -p mesh-test-support --
 cargo test --locked -p mesh-transport --no-default-features
 cargo test --locked -p tunnel-transport --features http3 --test peer_pool_checkout
 cargo test --release --locked -p tunnel-transport --features http3 --test peer_pool_checkout -- --ignored --nocapture
-cargo test --locked -p mesh-redis -p meshmallow-cache -p meshmallow-cache-distributed -p meshmallow-coordination --all-features
+cargo test --locked -p redis-transport -p meshmallow-cache -p meshmallow-cache-distributed -p meshmallow-coordination --all-features
 cargo test --locked -p meshmallow-cache --no-default-features
 cargo test --locked --release --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml
 cargo test --locked -p ninep-wire -p tunnel-fs-ninep
@@ -776,10 +772,7 @@ coherent set from one immutable Agent Uplink source revision and keep the
 appropriate HTTP/3 and QUIC patches at that revision. The registry publication
 setting is independent of this version policy.
 
-`mesh-redis` stays available as the Rust 1.95 RESP codec used by the
-`redis-twin` comparison and existing source consumers. It is a compatibility
-dependency. New coordinated cache and catalog integrations use
-`redis-transport` for connection management and outcome tracking.
+`redis-transport` provides Redis connection management and outcome tracking.
 `mesh-test-support` provides development fixtures.
 
 Before 1.0, each library increments the patch number for backward-compatible
@@ -810,7 +803,7 @@ release. It first runs the independent-version and locked dependency check,
 then calls `cargo-semver-checks` 0.52.0 with Rust 1.95.0 and an explicit full
 baseline commit. Both revisions use the same host target and an isolated
 `target/mesh-api-compatibility-1.95` directory. It checks every independently
-versioned library and the `mesh-redis` compatibility crate. The matrix includes
+versioned library. The matrix includes
 cache default and minimal profiles, transport's HTTP/2-only, explicit HTTP/3,
 and combined default consumer profiles, plus default, minimal, and all-feature
 coverage for the other crates

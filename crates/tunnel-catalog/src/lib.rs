@@ -30,7 +30,8 @@ pub use caller_compat::{
 pub use cluster::{attachment_locator_matches, ticket_digest};
 pub use error::{
     CatalogConnectionError, CatalogConnectionFailure, CatalogConnectionLane,
-    CatalogConnectionStage, CatalogError, UnknownWriteCause,
+    CatalogConnectionStage, CatalogDatabaseError, CatalogDatabaseErrorKind, CatalogError,
+    UnknownWriteCause,
 };
 pub use memory::MemoryCatalog;
 pub use oidc::{

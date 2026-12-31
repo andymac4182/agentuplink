@@ -86,10 +86,16 @@ end
 return replies
 "#;
 
-struct Request {
+struct Renewal {
     holder: Holder,
     keys: Keys,
     args: Arguments,
+}
+
+struct Request {
+    // Tokio allocates queue slots in blocks. Keep the twelve strings
+    // off empty slots and allocate only after admission.
+    renewal: Box<Renewal>,
     deadline: Instant,
     reply: oneshot::Sender<Answer>,
     // The bound covers queued, gathering and dispatched requests together.
@@ -136,9 +142,7 @@ impl Renewals {
         let (reply, result) = oneshot::channel();
         self.requests
             .try_send(Request {
-                holder,
-                keys,
-                args,
+                renewal: Box::new(Renewal { holder, keys, args }),
                 deadline,
                 reply,
                 _permit: permit,
@@ -150,7 +154,7 @@ impl Renewals {
 }
 
 async fn gather(incoming: &mut mpsc::Receiver<Request>) -> Option<Vec<Request>> {
-    let mut group = Vec::with_capacity(ROWS);
+    let mut group = Vec::new();
     if incoming.recv_many(&mut group, ROWS).await == 0 {
         return None;
     }
@@ -166,11 +170,21 @@ async fn gather(incoming: &mut mpsc::Receiver<Request>) -> Option<Vec<Request>> 
 
 /// One group for each holder: nearly always one, since a relay is one holder.
 fn by_holder(requests: Vec<Request>) -> Vec<Vec<Request>> {
+    // Usually the entire batch belongs to one holder. Reuse the
+    // receive buffer in that case, preserving arrival order.
+    if let Some(first) = requests.first()
+        && requests
+            .iter()
+            .skip(1)
+            .all(|r| r.renewal.holder == first.renewal.holder)
+    {
+        return vec![requests];
+    }
     let mut groups: Vec<Vec<Request>> = Vec::with_capacity(1);
     for request in requests {
         match groups
             .iter_mut()
-            .find(|group| group[0].holder == request.holder)
+            .find(|group| group[0].renewal.holder == request.renewal.holder)
         {
             Some(group) => group.push(request),
             None => groups.push(vec![request]),
@@ -185,28 +199,32 @@ fn unconfirmed() -> CatalogError {
 
 // Reject a missing or extra row for the whole group. Otherwise decode each
 // row independently, so a refusal never applies to the following session.
-fn decode(row: &redis::Value) -> Answer {
+fn decode(row: i64) -> Answer {
     match row {
-        redis::Value::Int(1) => Ok(true),
+        1 => Ok(true),
         // Not this owner's any more, or not this authority's.
-        redis::Value::Int(0) => Ok(false),
-        redis::Value::Int(2) => Err(CatalogError::Conflict(crate::NODE_FENCED)),
+        0 => Ok(false),
+        2 => Err(CatalogError::Conflict(crate::NODE_FENCED)),
         _ => Err(unconfirmed()),
     }
 }
 
-fn answer(result: &Result<redis::Value, CatalogError>, expected: usize, index: usize) -> Answer {
+fn answer(result: &Result<Vec<i64>, CatalogError>, expected: usize, index: usize) -> Answer {
     match result {
-        Ok(redis::Value::Array(rows)) if rows.len() == expected => decode(&rows[index]),
+        Ok(rows) if rows.len() == expected => rows
+            .get(index)
+            .copied()
+            .map_or_else(|| Err(unconfirmed()), decode),
         Ok(_) => Err(unconfirmed()),
         Err(error) => Err(error.clone()),
     }
 }
 
-async fn dispatch(lane: &AuthorityLane, group: Vec<Request>) {
-    let Some(holder) = group.first().map(|request| request.holder.clone()) else {
+async fn dispatch(lane: &AuthorityLane, mut group: Vec<Request>) {
+    let Some(first) = group.first_mut() else {
         return;
     };
+    let holder = std::mem::take(&mut first.renewal.holder);
     let mut keys = Vec::with_capacity(3 + group.len() * 2);
     keys.extend(holder.keys);
     let mut args = Vec::with_capacity(4 + group.len() * 3);
@@ -224,8 +242,8 @@ async fn dispatch(lane: &AuthorityLane, group: Vec<Request>) {
             continue;
         }
         deadline = deadline.min(request.deadline);
-        keys.extend(request.keys);
-        args.extend(request.args);
+        keys.extend(request.renewal.keys);
+        args.extend(request.renewal.args);
         pending.push((request.reply, request._permit));
     }
     if pending.is_empty() {
@@ -233,7 +251,7 @@ async fn dispatch(lane: &AuthorityLane, group: Vec<Request>) {
     }
     let expected = pending.len();
     let result = lane
-        .query_eval_before(deadline, SCRIPT, &keys, &args, true)
+        .query_eval_before::<Vec<i64>>(deadline, SCRIPT, &keys, &args, true)
         .await;
     for (index, (reply, _permit)) in pending.into_iter().enumerate() {
         let _ = reply.send(answer(&result, expected, index));
@@ -243,9 +261,6 @@ async fn dispatch(lane: &AuthorityLane, group: Vec<Request>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use redis::Value;
-
-    const OK: Value = Value::Int(1);
 
     fn uncertain(answer: Answer) -> bool {
         matches!(
@@ -258,17 +273,7 @@ mod tests {
 
     #[test]
     fn outcomes_keep_their_index_and_bad_rows_never_look_successful() {
-        let result = Ok(Value::Array(vec![
-            OK,
-            Value::Int(0),
-            Value::Int(2),
-            Value::Int(3),
-            Value::Nil,
-            Value::Int(4),
-            Value::Array(vec![OK]),
-            Value::BulkString(b"1".to_vec()),
-            OK,
-        ]));
+        let result = Ok(vec![1, 0, 2, 3, -1, 4, 99, -10, 1]);
         for i in [0, 8] {
             assert!(matches!(answer(&result, 9, i), Ok(true)));
         }
@@ -277,19 +282,16 @@ mod tests {
         for i in 3..8 {
             assert!(uncertain(answer(&result, 9, i)));
         }
-        // One that isn't in an array is no answer to a group.
-        assert!(uncertain(answer(&Ok(OK), 1, 0)));
-        let one = Ok(Value::Array(vec![OK]));
+        // A group must be decoded as one array before this function is
+        // called; its indexed rows still have to match the group size.
+        assert!(uncertain(answer(&Ok(vec![1, 1]), 1, 0)));
+        let one = Ok(vec![1]);
         assert!(matches!(answer(&one, 1, 0), Ok(true)));
     }
 
     #[test]
     fn incomplete_or_extended_batches_cannot_confirm_any_owner() {
-        for result in [
-            Ok(Value::Nil),
-            Ok(Value::Array(vec![OK])),
-            Ok(Value::Array(vec![OK, OK, OK])),
-        ] {
+        for result in [Ok(vec![]), Ok(vec![1]), Ok(vec![1, 1, 1])] {
             for i in 0..2 {
                 assert!(uncertain(answer(&result, 2, i)));
             }
@@ -310,6 +312,40 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn grouping_reuses_one_holder_and_preserves_order_across_boots() {
+        let slots = Arc::new(Semaphore::new(3));
+        let make = |epoch: &str| {
+            let (reply, _) = oneshot::channel();
+            Request {
+                renewal: Box::new(Renewal {
+                    holder: Holder::default(),
+                    keys: Default::default(),
+                    args: [epoch.into(), String::new(), String::new()],
+                }),
+                deadline: Instant::now() + REDIS_OPERATION_TIMEOUT,
+                reply,
+                _permit: Arc::clone(&slots).try_acquire_owned().unwrap(),
+            }
+        };
+        let rows = vec![make("1"), make("2"), make("3")];
+        let buffer = rows.as_ptr();
+        let mut single = by_holder(rows);
+        assert_eq!(single.len(), 1);
+        let mut same = single.pop().unwrap();
+        assert_eq!(same.as_ptr(), buffer);
+        same[1].renewal.holder.args[3] = "different boot".into();
+        let groups = by_holder(same);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), 2);
+        assert_eq!(groups[0][0].renewal.args[0], "1");
+        assert_eq!(groups[0][1].renewal.args[0], "3");
+        assert_eq!(groups[1][0].renewal.args[0], "2");
+        assert_eq!(slots.available_permits(), 0);
+        drop(groups);
+        assert_eq!(slots.available_permits(), 3);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn gather_has_a_fixed_limit_and_a_deadline_from_the_first_request() {
         let (tx, mut rx) = mpsc::channel(OUTSTANDING);
@@ -319,9 +355,11 @@ mod tests {
             let (reply, wait) = oneshot::channel();
             waiters.push(wait);
             tx.try_send(Request {
-                holder: Holder::default(),
-                keys: Default::default(),
-                args: Default::default(),
+                renewal: Box::new(Renewal {
+                    holder: Holder::default(),
+                    keys: Default::default(),
+                    args: Default::default(),
+                }),
                 deadline: Instant::now() + REDIS_OPERATION_TIMEOUT,
                 reply,
                 _permit: Arc::clone(&slots).try_acquire_owned().unwrap(),

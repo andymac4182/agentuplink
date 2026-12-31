@@ -1,6 +1,46 @@
-# Plan: let the relay use redis-transport
+# Redis transport adoption
 
-Status: built and compared, off by default. See [the result](#the-result).
+The relay, catalog, public store and acceptance fixtures now use `redis-transport`.
+Existing `redis_transport` settings are accepted during upgrades. The sections
+below record the previous opt-in rollout and measurements.
+
+The adopted Redis Twin reply fast path recognizes complete bulk length
+headers of one to three digits and nil. Longer or fragmented headers use
+the existing parser. The scanner applies the same limits and validates the
+payload terminator. On macOS arm64 with Rust 1.100.1, nine interleaved pairs
+of optimized parser-only trials measured a median of 10.73 to 9.13 ns per
+bulk-heavy input and 6.74 to 6.40 ns on mixed replies. The trials exercised
+frame recognition and number parsing in memory.
+An equal-width array scan trial saved time on homogeneous replies but
+slowed arrays of varying widths. The header optimization is the part adopted
+here.
+
+Live public-store tests also found that a command with ten or more arguments
+could grow its RESP header on each encoding pass. The encoder now keeps the
+written header width when sizing, copying and joining requests. The regression
+covers the transitions at ten and one hundred arguments.
+
+For a current checkout, run the locked workspace checks, the native transport
+tests against their disposable Redis server, and the catalog integration
+tests against a dedicated loopback primary.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo test --locked -p redis-transport -- --include-ignored
+cargo test --locked -p tunnel-catalog --test redis_catalog --test redis_authority_lost_reply --test redis_lane_reconnect --test redis_connection_stage -- --ignored
+cargo test --locked -p tunnel-public --test redis_store -- --ignored
+cargo test --locked -p t3-connect --lib records::activity -- --include-ignored
+cargo test --locked -p tunnel-relay --test public redis_transport_recovers_with_legacy_configuration -- --ignored
+```
+
+Set `TUNNEL_CATALOG_REDIS_URL` to the disposable Redis primary for the catalog,
+public store and T3 cases.
+
+## Earlier opt-in rollout
+
+At this stage the new client was off by default. See [the result](#the-result).
 
 The relay talks to Redis over eleven connections, called lanes: four that
 authorize, two for maintenance (renewals of owners, checks of devices), four for owner claims and releases, and one
@@ -194,11 +234,12 @@ The race exercises the clients directly. It measures neither relay CPU
 nor end-to-end call latency. Keep the default off. The full fleet judge,
 cluster rollout and hosted checks remain outstanding for this join.
 
-### Repeat the focused checks
+### Original focused checks
 
-Use a disposable loopback primary. Set `TUNNEL_CATALOG_REDIS_URL` to its
-Redis URL and `REDIS_TWIN_TEST_ADDRESS` to its host:port. Use a dedicated
-`CARGO_TARGET_DIR` and disable incremental builds and dev/test debug info.
+These commands record the earlier comparison on the original checkout. It
+used a disposable loopback primary, a dedicated `CARGO_TARGET_DIR`, and
+disabled incremental builds and dev/test debug info. Use the checks at the
+top of this page for the single-client checkout.
 
 ```sh
 cargo fmt --all -- --check

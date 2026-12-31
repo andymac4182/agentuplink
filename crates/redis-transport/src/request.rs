@@ -479,17 +479,16 @@ impl Request {
         let Some(other_parcel) = other.caller.as_ref().and_then(|c| c.parcel.as_deref()) else {
             return false;
         };
-        let other_place = other.place;
-        let other_look = other.look;
-        let other_commands = other_parcel.commands;
-        let other_bytes = other_parcel.bytes.clone();
         let Some(dest) = self.caller.as_mut().and_then(Caller::parcel_mut) else {
             return false;
         };
-        dest.bytes.extend_from_slice(&other_bytes);
-        dest.commands = dest.commands.saturating_add(other_commands);
-        self.place = self.place.combine(other_place);
-        self.look |= other_look;
+        self.head = dest.bytes.len() + other.head;
+        self.head_digits = other.head_digits;
+        self.arguments = other.arguments;
+        dest.bytes.extend_from_slice(&other_parcel.bytes);
+        dest.commands = dest.commands.saturating_add(other_parcel.commands);
+        self.place = self.place.combine(other.place);
+        self.look |= other.look;
         self.short_get = false;
         true
     }
@@ -1056,6 +1055,37 @@ mod tests {
             frame(request.and("PING")),
             [plain(&words), plain(&[b"PING"])].concat()
         );
+    }
+
+    #[test]
+    fn wide_argument_counts_survive_sizing_and_copying() {
+        for count in [8, 9, 10, 98, 99, 100] {
+            let many = vec![b"k".as_slice(); count];
+            let mut request = Request::new("MGET").args(&many);
+            let words: Vec<_> = std::iter::once(b"MGET".as_slice())
+                .chain(many.iter().copied())
+                .collect();
+            let expected = plain(&words);
+            assert_eq!(request.encoded_len(), expected.len());
+            let mut copy = request.duplicate().unwrap();
+            assert_eq!(copy.encoded_len(), expected.len());
+            let mut prefix = Request::new("PING");
+            assert!(prefix.append_request(&mut copy));
+            assert_eq!(
+                frame(prefix),
+                [plain(&[b"PING"]), expected.clone()].concat()
+            );
+            assert_eq!(frame(request), expected);
+        }
+
+        let mut blocking =
+            Request::new("XREAD").args(["BLOCK", "0", "STREAMS", "a", "b", "c", "0", "0", "0"]);
+        assert_eq!(blocking.place(), Place::Leased);
+        blocking.encoded_len();
+        assert_eq!(blocking.place(), Place::Leased);
+        let mut prefix = Request::new("PING");
+        assert!(prefix.append_request(&mut blocking));
+        assert_eq!(prefix.place(), Place::Leased);
     }
 
     fn stream_placement(command: &str, expected: Place) {

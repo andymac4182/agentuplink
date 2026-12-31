@@ -1,6 +1,7 @@
 use std::sync::LazyLock;
 
 use chrono::{DateTime, Utc};
+use redis_transport::{Decode, PreparedScript, Request};
 use serde::{Deserialize, Serialize};
 
 use super::{Store, StoreError, digest, encode};
@@ -57,8 +58,8 @@ while true do
 end
 ";
 
-static PUSH: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(&format!(
+static PUSH: LazyLock<PreparedScript> = LazyLock::new(|| {
+    PreparedScript::new(format!(
         r"{DROP_EXPIRED}
 local total, same, bytes = 0, 0, #ARGV[2]
 for _, held in ipairs(redis.call('LRANGE', KEYS[1], 0, -1)) do
@@ -77,8 +78,8 @@ return 1
     ))
 });
 
-static AT: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(&format!(
+static AT: LazyLock<PreparedScript> = LazyLock::new(|| {
+    PreparedScript::new(format!(
         r"{DROP_EXPIRED}
 if redis.call('EXISTS', KEYS[1]) == 0 then redis.call('SREM', KEYS[2], ARGV[3]) end
 return redis.call('LINDEX', KEYS[1], ARGV[2])
@@ -95,20 +96,20 @@ impl Store {
     pub async fn hold(&self, name: &str, request: &HeldRequest) -> Result<HoldOutcome, StoreError> {
         let group = digest(&[&request.group]);
         let expires = request.received_at.timestamp() + HELD_SECONDS;
-        let held: i64 = PUSH
-            .key(self.held_key(name))
-            .key(self.singleton("holding"))
-            .arg(request.received_at.timestamp())
-            .arg(format!("{expires}:{group}:{}", encode(request)?))
-            .arg(&group)
-            .arg(MAX_HELD)
-            .arg(MAX_HELD_PER_GROUP)
+        let keys = [self.held_key(name), self.singleton("holding")];
+        let arguments = [
+            request.received_at.timestamp().to_string(),
+            format!("{expires}:{group}:{}", encode(request)?),
+            group,
+            MAX_HELD.to_string(),
+            MAX_HELD_PER_GROUP.to_string(),
             // base64 is a third longer than what it encodes.
-            .arg(MAX_HELD_BYTES * 4 / 3)
-            .arg(HELD_SECONDS)
-            .arg(name)
-            .invoke_async(&mut self.connection.clone())
-            .await?;
+            (MAX_HELD_BYTES * 4 / 3).to_string(),
+            HELD_SECONDS.to_string(),
+            name.to_owned(),
+        ];
+        let reply = self.run_script(&PUSH, &keys, &arguments).await?;
+        let held = i64::decode(reply.value()).map_err(StoreError::Redis)?;
         Ok(if held == 1 {
             HoldOutcome::Held
         } else {
@@ -118,7 +119,7 @@ impl Store {
 
     /// Names of addresses that may have held requests.
     pub async fn holding(&self) -> Result<Vec<String>, StoreError> {
-        self.query(redis::cmd("SMEMBERS").arg(self.singleton("holding")))
+        self.query_read(Request::new("SMEMBERS").arg(self.singleton("holding")))
             .await
     }
 
@@ -130,14 +131,14 @@ impl Store {
         index: usize,
         now: DateTime<Utc>,
     ) -> Result<Option<Queued>, StoreError> {
-        let record: Option<String> = AT
-            .key(self.held_key(name))
-            .key(self.singleton("holding"))
-            .arg(now.timestamp())
-            .arg(index)
-            .arg(name)
-            .invoke_async(&mut self.connection.clone())
-            .await?;
+        let keys = [self.held_key(name), self.singleton("holding")];
+        let arguments = [
+            now.timestamp().to_string(),
+            index.to_string(),
+            name.to_owned(),
+        ];
+        let reply = self.run_script(&AT, &keys, &arguments).await?;
+        let record = Option::<String>::decode(reply.value()).map_err(StoreError::Redis)?;
         let Some(record) = record else {
             return Ok(None);
         };
@@ -158,12 +159,12 @@ impl Store {
     pub async fn claim_held(&self, name: &str, queued: &Queued) -> Result<bool, StoreError> {
         let claimed: Option<String> = self
             .query(
-                redis::cmd("SET")
+                Request::new("SET")
                     .arg(self.claim_key(name, queued))
-                    .arg(1)
+                    .arg("1")
                     .arg("NX")
                     .arg("EX")
-                    .arg(CLAIM_SECONDS),
+                    .number(CLAIM_SECONDS),
             )
             .await?;
         Ok(claimed.is_some())
@@ -172,16 +173,16 @@ impl Store {
     /// Let the next caller deliver a request that keeps its place.  A claim on
     /// one that is done stays, for whoever read it before it was removed.
     pub async fn unclaim_held(&self, name: &str, queued: &Queued) -> Result<(), StoreError> {
-        self.query(redis::cmd("DEL").arg(self.claim_key(name, queued)))
+        self.query(Request::new("DEL").arg(self.claim_key(name, queued)))
             .await
     }
 
     /// Remove a request that was delivered, or is nobody's any more.
     pub async fn held_done(&self, name: &str, done: &Queued) -> Result<(), StoreError> {
         self.query(
-            redis::cmd("LREM")
+            Request::new("LREM")
                 .arg(self.held_key(name))
-                .arg(1)
+                .number(1)
                 .arg(&done.record),
         )
         .await

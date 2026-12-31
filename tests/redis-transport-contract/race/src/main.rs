@@ -1,33 +1,7 @@
 #![forbid(unsafe_code)]
-mod paired_order;
-
-#[path = "../../../../crates/tunnel-catalog/src/redis/batch.rs"]
-#[allow(dead_code)]
-mod batch;
-#[cfg(test)]
-#[path = "../../../../crates/tunnel-catalog/src/redis/carriers.rs"]
-mod carriers;
-#[allow(dead_code)]
-#[path = "../../../../crates/tunnel-catalog/src/redis/transport.rs"]
-mod transport;
-const REDIS_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
-mod lane {
-    pub(super) fn lane_lost(e: &redis::RedisError) -> bool {
-        e.is_io_error() || e.is_connection_dropped() || e.kind() == redis::ErrorKind::Parse
-    }
-}
-fn redis_timeout() -> redis::RedisError {
-    std::io::Error::from(std::io::ErrorKind::TimedOut).into()
-}
 
 use bytes::{Buf, BytesMut};
-use paired_order::{paired_start, reverse_paired_round};
-use redis::{RedisError, aio::MultiplexedConnection};
 use redis_transport::{Request, Sent, Shared, SharedConfig, share_verified};
-use redis_twin::{
-    Config as TwinConfig, Error as TwinError, Lane, Session, Value as TwinValue,
-    wire::Frame as TwinFrame,
-};
 use std::{
     collections::{HashSet, VecDeque},
     env,
@@ -56,17 +30,11 @@ const SCRIPT: &str =
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BackendKind {
-    Uplink,
-    Twin,
     Transport,
 }
 impl BackendKind {
     fn label(self) -> &'static str {
-        match self {
-            Self::Uplink => "uplink",
-            Self::Twin => "twin",
-            Self::Transport => "transport",
-        }
+        "transport"
     }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -108,7 +76,6 @@ struct Options {
     real: bool,
     owned: bool,
     fresh: bool,
-    paired: bool,
     matched: bool,
     warmup: Duration,
     rounds: usize,
@@ -117,7 +84,7 @@ struct Options {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: redis-contract-race [--real] [--owned] [--fresh] [--paired] [--matched] [--warmup-ms N] [--backend all|uplink|twin|transport] [--workloads get,evalsha,mget] [--concurrency 1,8,64,256,512,1024] [--delays 0,2,5] [--seconds N] [--rounds N] [--batches 1..16] [--timeout-ms N]"
+        "usage: redis-contract-race [--real] [--owned] [--fresh] [--matched] [--warmup-ms N] [--backend all|transport] [--workloads get,evalsha,mget] [--concurrency 1,8,64,256,512,1024] [--delays 0,2,5] [--seconds N] [--rounds N] [--batches 1..16] [--timeout-ms N]"
     );
     std::process::exit(2)
 }
@@ -151,8 +118,6 @@ fn parse_workloads(s: &str) -> Vec<Workload> {
 fn parse_backend(s: &str) -> Option<BackendKind> {
     match s {
         "all" => None,
-        "uplink" | "au" => Some(BackendKind::Uplink),
-        "twin" => Some(BackendKind::Twin),
         "transport" => Some(BackendKind::Transport),
         _ => usage(),
     }
@@ -169,11 +134,10 @@ impl Default for Options {
             real: false,
             owned: false,
             fresh: false,
-            paired: false,
             matched: false,
             warmup: Duration::from_millis(200),
             rounds: 1,
-            batches: TwinConfig::default().max_batches,
+            batches: SharedConfig::default().batches,
         }
     }
 }
@@ -189,7 +153,6 @@ fn options() -> Options {
             "--real" => o.real = true,
             "--owned" => o.owned = true,
             "--fresh" => o.fresh = true,
-            "--paired" => o.paired = true,
             "--matched" => o.matched = true,
             "--warmup-ms" => {
                 o.warmup =
@@ -239,9 +202,6 @@ fn options() -> Options {
 
 impl Options {
     fn validate(&self) -> Result<(), &'static str> {
-        if self.paired && !self.fresh {
-            return Err("--paired requires --fresh");
-        }
         if self.seconds == 0 || self.concurrency.iter().any(|&n| n == 0 || n > MAX_CALLERS) {
             return Err("invalid duration or concurrency");
         }
@@ -347,85 +307,64 @@ impl Fixture {
     }
 }
 
-#[derive(Clone)]
-enum Backend {
-    Uplink(batch::BatchedConnection),
-    Twin(Lane),
-    Transport(Shared),
-}
-// The production batcher has fixed queue and dispatch limits. Match those
-// independently of any changes to the two other clients' defaults.
+// The measured client is redis-transport. `--matched` fixes its window to
+// the capacity used by the historical like-for-like comparisons.
 const MATCHED_BATCHES: usize = 2;
-fn twin_config(o: &Options) -> TwinConfig {
-    let mut cfg = TwinConfig {
-        max_batches: o.batches,
-        timeout: DEFAULT_TIMEOUT,
-        watchdog: DEFAULT_TIMEOUT,
-        reply_bytes: 8 * 1024 * 1024,
-        ..TwinConfig::default()
-    };
-    if o.matched {
-        cfg.queue = 256;
-        cfg.waiting_bytes = 4 * 1024 * 1024;
-        cfg.batch_commands = 64;
-        cfg.batch_bytes = 16 * 1024;
-        cfg.max_batches = MATCHED_BATCHES;
-    }
-    cfg
-}
 fn transport_config(o: &Options) -> SharedConfig {
-    if !o.matched {
-        return SharedConfig::default();
-    }
-    let twin = twin_config(o);
+    let default = SharedConfig::default();
+    let batches = if o.matched {
+        MATCHED_BATCHES
+    } else {
+        o.batches
+    };
     SharedConfig {
-        batches: twin.max_batches,
-        far_batches: twin.max_batches,
-        queue_commands: twin.queue,
-        queue_bytes: twin.waiting_bytes,
-        batch_commands: twin.batch_commands,
-        batch_bytes: twin.batch_bytes,
-        silence: twin.watchdog,
-        ..SharedConfig::default()
+        batches,
+        far_batches: if o.matched {
+            batches
+        } else {
+            default.far_batches.max(batches)
+        },
+        queue_commands: if o.matched {
+            256
+        } else {
+            default.queue_commands
+        },
+        queue_bytes: if o.matched {
+            4 * 1024 * 1024
+        } else {
+            default.queue_bytes
+        },
+        batch_commands: if o.matched {
+            64
+        } else {
+            default.batch_commands
+        },
+        batch_bytes: if o.matched {
+            16 * 1024
+        } else {
+            default.batch_bytes
+        },
+        silence: if o.matched {
+            DEFAULT_TIMEOUT
+        } else {
+            default.silence
+        },
+        ..default
     }
 }
-async fn connect(kind: BackendKind, address: SocketAddr, o: &Options) -> Result<Backend, String> {
+async fn connect(address: SocketAddr, config: SharedConfig) -> Result<Shared, String> {
     let stream = TcpStream::connect(address)
         .await
-        .map_err(|e| format!("{} connect: {e}", kind.label()))?;
+        .map_err(|e| format!("transport connect: {e}"))?;
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
-    attach(kind, stream, o).await
+    Ok(attach(stream, config))
 }
 
-async fn attach(
-    kind: BackendKind,
+fn attach(
     stream: impl AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
-    o: &Options,
-) -> Result<Backend, String> {
-    match kind {
-        BackendKind::Uplink => {
-            let info = redis::RedisConnectionInfo::default().set_skip_set_lib_name();
-            let (connection, driver) = MultiplexedConnection::new_with_config(
-                &info,
-                stream,
-                redis::AsyncConnectionConfig::default(),
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            drop(tokio::spawn(driver));
-            Ok(Backend::Uplink(batch::BatchedConnection::new(connection)))
-        }
-        BackendKind::Twin => Ok(Backend::Twin(
-            Session::with_config(stream, twin_config(o))
-                .map_err(|e| e.to_string())?
-                .into_lane()
-                .map_err(|e| e.to_string())?,
-        )),
-        BackendKind::Transport => Ok(Backend::Transport(share_verified(
-            stream,
-            transport_config(o),
-        ))),
-    }
+    config: SharedConfig,
+) -> Shared {
+    share_verified(stream, config)
 }
 
 #[derive(Clone, Copy)]
@@ -436,24 +375,6 @@ enum Failure {
     Server,
     Protocol,
 }
-fn redis_failure(e: &RedisError) -> Failure {
-    if e.is_timeout() {
-        Failure::Timeout
-    } else if matches!(e.kind(), redis::ErrorKind::Server(_)) {
-        Failure::Server
-    } else if e.is_connection_dropped() {
-        Failure::Unknown
-    } else {
-        Failure::Other
-    }
-}
-fn twin_failure(e: &TwinError) -> Failure {
-    match e {
-        TwinError::NotDispatched => Failure::Other,
-        TwinError::OutcomeUnknown => Failure::Unknown,
-        TwinError::Server(_) => Failure::Server,
-    }
-}
 fn transport_failure(e: &redis_transport::Error) -> Failure {
     if e.timed_out() {
         Failure::Timeout
@@ -463,51 +384,6 @@ fn transport_failure(e: &redis_transport::Error) -> Failure {
         Failure::Unknown
     } else {
         Failure::Other
-    }
-}
-fn redis_cmd(args: &[Vec<u8>]) -> redis::Cmd {
-    let mut cmd = redis::cmd(std::str::from_utf8(&args[0]).unwrap());
-    for arg in &args[1..] {
-        cmd.arg(arg);
-    }
-    cmd
-}
-fn redis_ok(value: &redis::Value, expected: &Expected) -> bool {
-    match (value, expected) {
-        (redis::Value::BulkString(x), Expected::One(y)) => x == y,
-        (redis::Value::Array(xs), Expected::Many(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|(x, y)| matches!(x,redis::Value::BulkString(v) if v==y))
-        }
-        _ => false,
-    }
-}
-fn twin_ok(value: &TwinValue, expected: &Expected) -> bool {
-    match (value, expected) {
-        (TwinValue::Bulk(Some(x)), Expected::One(y)) => x == y,
-        (TwinValue::Array(xs), Expected::Many(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .iter()
-                    .zip(ys)
-                    .all(|(x, y)| matches!(x,TwinValue::Bulk(Some(v)) if v==y))
-        }
-        _ => false,
-    }
-}
-fn frame_ok(value: TwinFrame<'_>, expected: &Expected) -> bool {
-    match (value, expected) {
-        (TwinFrame::Bulk(Some(x)), Expected::One(y)) => x == y,
-        (TwinFrame::Array(xs), Expected::Many(ys)) => {
-            xs.len() == ys.len()
-                && xs
-                    .zip(ys)
-                    .all(|(x, y)| matches!(x,TwinFrame::Bulk(Some(v)) if v==y))
-        }
-        _ => false,
     }
 }
 
@@ -551,83 +427,40 @@ fn transport_owned_ok(value: &OwnedTransport, expected: &Expected) -> bool {
 }
 
 async fn execute(
-    client: &Backend,
+    client: &Shared,
     op: &Op,
     deadline: Instant,
     mode: ReplyMode,
 ) -> Result<(), Failure> {
-    match client {
-        Backend::Uplink(base) => {
-            let mut c = base.clone();
-            c.send_before(deadline);
-            let cmd = redis_cmd(&op.args);
-            let value = timeout_at(deadline, cmd.query_async::<redis::Value>(&mut c))
-                .await
-                .map_err(|_| Failure::Timeout)?
-                .map_err(|e| redis_failure(&e))?;
-            if redis_ok(black_box(&value), &op.expected) {
-                Ok(())
-            } else {
-                Err(Failure::Protocol)
+    let name = std::str::from_utf8(&op.args[0]).unwrap();
+    let request = Request::new(name).args(&op.args[1..]);
+    let reply = timeout_at(deadline, client.run(request, deadline))
+        .await
+        .map_err(|_| Failure::Timeout)?
+        .map_err(|e| transport_failure(&e))?;
+    let value = reply.value();
+    let valid = if mode == ReplyMode::Owned {
+        // Make the owned reply lifetime boundary explicit before validation.
+        let owned = transport_owned(value);
+        drop(reply);
+        transport_owned_ok(black_box(&owned), &op.expected)
+    } else {
+        match *black_box(&value) {
+            redis_transport::Value::Bulk(x) => {
+                matches!(&op.expected, Expected::One(y) if x == y)
             }
+            redis_transport::Value::Array(xs) => matches!(
+                &op.expected,
+                Expected::Many(ys) if xs.len() == ys.len()
+                    && xs.zip(ys).all(|(x, y)| matches!(x, redis_transport::Value::Bulk(v) if v == y))
+            ),
+            _ => false,
         }
-        Backend::Twin(lane) => {
-            if mode == ReplyMode::View {
-                let response = timeout_at(deadline, lane.query_view_before(&op.args, deadline))
-                    .await
-                    .map_err(|_| Failure::Timeout)?
-                    .map_err(|e| twin_failure(&e))?;
-                if frame_ok(*black_box(&response.view()), &op.expected) {
-                    Ok(())
-                } else {
-                    Err(Failure::Protocol)
-                }
-            } else {
-                let value = timeout_at(deadline, lane.query_args_before(&op.args, deadline))
-                    .await
-                    .map_err(|_| Failure::Timeout)?
-                    .map_err(|e| twin_failure(&e))?;
-                if twin_ok(black_box(&value), &op.expected) {
-                    Ok(())
-                } else {
-                    Err(Failure::Protocol)
-                }
-            }
-        }
-        Backend::Transport(shared) => {
-            let name = std::str::from_utf8(&op.args[0]).unwrap();
-            let request = Request::new(name).args(&op.args[1..]);
-            let reply = timeout_at(deadline, shared.run(request, deadline))
-                .await
-                .map_err(|_| Failure::Timeout)?
-                .map_err(|e| transport_failure(&e))?;
-            let value = reply.value();
-            let valid = if mode == ReplyMode::Owned {
-                // The adapter must be able to return the whole owned value
-                // after releasing its borrowed reply. Make that boundary
-                // visible before validating, as in the other adapters.
-                let owned = transport_owned(value);
-                drop(reply);
-                transport_owned_ok(black_box(&owned), &op.expected)
-            } else {
-                match *black_box(&value) {
-                    redis_transport::Value::Bulk(x) => {
-                        matches!(&op.expected, Expected::One(y) if x == y)
-                    }
-                    redis_transport::Value::Array(xs) => matches!(
-                        &op.expected,
-                        Expected::Many(ys) if xs.len() == ys.len()
-                            && xs.zip(ys).all(|(x, y)| matches!(x, redis_transport::Value::Bulk(v) if v == y))
-                    ),
-                    _ => false,
-                }
-            };
-            if valid {
-                Ok(())
-            } else {
-                Err(Failure::Protocol)
-            }
-        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(Failure::Protocol)
     }
 }
 
@@ -669,7 +502,7 @@ impl Failure {
 }
 #[derive(Clone)]
 struct WorkerContext {
-    client: Backend,
+    client: Shared,
     fixture: Arc<Fixture>,
     workload: Workload,
     mode: ReplyMode,
@@ -760,7 +593,7 @@ impl Aggregate {
     }
 }
 struct LoadSpec {
-    client: Backend,
+    client: Shared,
     fixture: Arc<Fixture>,
     workload: Workload,
     mode: ReplyMode,
@@ -863,7 +696,7 @@ struct OutputSpec {
     mode: ReplyMode,
     callers: usize,
     round: usize,
-    twin_batches: usize,
+    transport_batches: usize,
 }
 fn output(spec: OutputSpec, a: Aggregate, options: &Options) {
     let OutputSpec {
@@ -874,7 +707,7 @@ fn output(spec: OutputSpec, a: Aggregate, options: &Options) {
         mode,
         callers,
         round,
-        twin_batches,
+        transport_batches,
     } = spec;
     let commands = a.commands;
     let ok = a.ok;
@@ -894,7 +727,7 @@ fn output(spec: OutputSpec, a: Aggregate, options: &Options) {
         mode.label(),
         callers,
         round,
-        twin_batches,
+        transport_batches,
         elapsed.as_millis(),
         commands,
         ok,
@@ -1108,80 +941,148 @@ async fn finish_server(
 }
 
 fn real_address() -> Result<SocketAddr, String> {
-    let raw = env::var("REDIS_TWIN_TEST_ADDRESS")
-        .map_err(|_| "--real requires explicit REDIS_TWIN_TEST_ADDRESS=LOOPBACK:PORT".to_owned())?;
+    let raw = env::var("REDIS_TEST_ADDRESS")
+        .map_err(|_| "--real requires explicit REDIS_TEST_ADDRESS=LOOPBACK:PORT".to_owned())?;
     let address = raw
         .parse::<SocketAddr>()
-        .map_err(|e| format!("REDIS_TWIN_TEST_ADDRESS: {e}"))?;
+        .map_err(|e| format!("REDIS_TEST_ADDRESS: {e}"))?;
     if !address.ip().is_loopback() {
-        return Err("REDIS_TWIN_TEST_ADDRESS must be loopback".into());
+        return Err("REDIS_TEST_ADDRESS must be loopback".into());
     }
     Ok(address)
 }
 
 async fn real_fixture(address: SocketAddr, seed: &Fixture) -> Result<Fixture, String> {
-    let url = format!("redis://{address}/");
-    let client = redis::Client::open(url).map_err(|e| e.to_string())?;
-    let mut c = client
-        .get_multiplexed_async_connection()
+    let mut stream = TcpStream::connect(address)
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("seed connect: {e}"))?;
+    stream
+        .set_nodelay(true)
+        .map_err(|e| format!("seed socket: {e}"))?;
     // Seed outside timing in bounded groups. A separate round trip for
     // each key can take minutes when the fixture models a delayed link.
     let mut seen = HashSet::new();
-    let mut commands = redis::pipe();
+    let mut commands = Vec::with_capacity(128 * 512);
+    let mut pending = 0;
     for key in seed.keys() {
         if seen.insert(key.clone()) {
-            commands.cmd("SET").arg(&key).arg(body(&key)).ignore();
+            let value = body(&key);
+            write_command(&mut commands, &[b"SET", &key, &value]);
+            pending += 1;
         }
-        if commands.len() == 128 {
-            let _: () = commands
-                .query_async(&mut c)
+        if pending == 128 {
+            stream
+                .write_all(&commands)
                 .await
-                .map_err(|e| e.to_string())?;
-            commands.clear();
-        }
-    }
-    if !commands.is_empty() {
-        let _: () = commands
-            .query_async(&mut c)
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    let sha: String = redis::cmd("SCRIPT")
-        .arg("LOAD")
-        .arg(SCRIPT)
-        .query_async(&mut c)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(Fixture::new(sha.as_bytes()))
-}
-fn modes(kind: BackendKind, include_owned: bool) -> Vec<ReplyMode> {
-    match kind {
-        BackendKind::Uplink => vec![ReplyMode::Owned],
-        BackendKind::Twin | BackendKind::Transport => {
-            if include_owned {
-                vec![ReplyMode::View, ReplyMode::Owned]
-            } else {
-                vec![ReplyMode::View]
+                .map_err(|e| format!("seed write: {e}"))?;
+            for _ in 0..pending {
+                expect_ok(&mut stream).await?;
             }
+            commands.clear();
+            pending = 0;
         }
     }
-}
-fn twin_batches(kind: BackendKind, configured: usize) -> usize {
-    if kind == BackendKind::Twin {
-        configured
-    } else {
-        0
+    if pending != 0 {
+        stream
+            .write_all(&commands)
+            .await
+            .map_err(|e| format!("seed write: {e}"))?;
+        for _ in 0..pending {
+            expect_ok(&mut stream).await?;
+        }
     }
+    let mut command = Vec::new();
+    write_command(&mut command, &[b"SCRIPT", b"LOAD", SCRIPT.as_bytes()]);
+    stream
+        .write_all(&command)
+        .await
+        .map_err(|e| format!("script load write: {e}"))?;
+    let sha = read_bulk(&mut stream).await?;
+    if sha.len() != 40 || !sha.iter().all(u8::is_ascii_hexdigit) {
+        return Err("script load returned an invalid SHA-1".into());
+    }
+    Ok(Fixture::new(&sha))
+}
+
+fn write_command(out: &mut Vec<u8>, words: &[&[u8]]) {
+    out.push(b'*');
+    out.extend_from_slice(words.len().to_string().as_bytes());
+    out.extend_from_slice(b"\r\n");
+    for word in words {
+        out.push(b'$');
+        out.extend_from_slice(word.len().to_string().as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(word);
+        out.extend_from_slice(b"\r\n");
+    }
+}
+
+async fn read_resp_line(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let mut line = Vec::with_capacity(32);
+    let mut byte = [0; 1];
+    while line.len() < 1024 {
+        stream
+            .read_exact(&mut byte)
+            .await
+            .map_err(|e| format!("Redis reply read: {e}"))?;
+        line.push(byte[0]);
+        if line.ends_with(b"\r\n") {
+            return Ok(line);
+        }
+    }
+    Err("Redis reply line exceeded the fixture limit".into())
+}
+
+async fn expect_ok(stream: &mut TcpStream) -> Result<(), String> {
+    match read_resp_line(stream).await?.as_slice() {
+        b"+OK\r\n" => Ok(()),
+        _ => Err("Redis seed command returned a non-OK reply".into()),
+    }
+}
+
+async fn read_bulk(stream: &mut TcpStream) -> Result<Vec<u8>, String> {
+    let line = read_resp_line(stream).await?;
+    let Some(length) = line
+        .strip_prefix(b"$")
+        .and_then(|line| line.strip_suffix(b"\r\n"))
+        .and_then(|line| std::str::from_utf8(line).ok())
+        .and_then(|line| line.parse::<usize>().ok())
+    else {
+        return Err("Redis script load did not return a bulk string".into());
+    };
+    if length > 1024 {
+        return Err("Redis script load reply exceeded the fixture limit".into());
+    }
+    let mut value = vec![0; length];
+    stream
+        .read_exact(&mut value)
+        .await
+        .map_err(|e| format!("script load value read: {e}"))?;
+    let mut terminator = [0; 2];
+    stream
+        .read_exact(&mut terminator)
+        .await
+        .map_err(|e| format!("script load terminator read: {e}"))?;
+    if terminator != *b"\r\n" {
+        return Err("Redis script load returned an invalid bulk terminator".into());
+    }
+    Ok(value)
+}
+fn modes(include_owned: bool) -> Vec<ReplyMode> {
+    if include_owned {
+        vec![ReplyMode::View, ReplyMode::Owned]
+    } else {
+        vec![ReplyMode::View]
+    }
+}
+fn transport_batches(configured: usize) -> usize {
+    configured
 }
 fn ordered_kinds(kinds: &[BackendKind], round: usize) -> Vec<BackendKind> {
     let mut ordered = kinds.to_vec();
     let len = ordered.len();
     if len > 0 {
         ordered.rotate_left(round % len);
-        // For three backends the first three rounds balance position.
-        // Six rounds cover all six orderings, including the reverse ones.
         if (round / len) % 2 == 1 {
             ordered.reverse();
         }
@@ -1196,11 +1097,11 @@ struct Cell {
     callers: usize,
 }
 
-fn cells(o: &Options, kind: BackendKind, round: usize) -> Vec<Cell> {
+fn cells(o: &Options, round: usize) -> Vec<Cell> {
     let mut cells = Vec::new();
     let mut widths = o.concurrency.clone();
     widths.rotate_left((round / 2) % o.concurrency.len());
-    for mode in modes(kind, o.owned) {
+    for mode in modes(o.owned) {
         for &workload in &o.workloads {
             for &callers in &widths {
                 cells.push(Cell {
@@ -1224,59 +1125,16 @@ struct Pass {
     order: Vec<Cell>,
 }
 
-// The ordinary schedule keeps its backend-major connection lifetimes.
-// Paired passes are singletons so each eligible client runs the same cell
-// back-to-back, with the entire warmup and fresh client still per sample.
+// Keep one transport connection across each cell group unless `--fresh` is
+// set. Odd rounds reverse every cell; even/odd pairs therefore mirror order.
 fn schedule(o: &Options, kinds: &[BackendKind], round: usize) -> Vec<Pass> {
-    if !o.paired {
-        return ordered_kinds(kinds, round)
-            .into_iter()
-            .map(|kind| Pass {
-                kind,
-                order: cells(o, kind, round),
-            })
-            .collect();
-    }
-
-    let mut plan = Vec::new();
-    let pair = round / 2;
-    let widths = o.concurrency.len();
-    for mode in [ReplyMode::View, ReplyMode::Owned] {
-        let eligible: Vec<_> = kinds
-            .iter()
-            .copied()
-            .filter(|&kind| modes(kind, o.owned).contains(&mode))
-            .collect();
-        if eligible.is_empty() {
-            continue;
-        }
-        for (work, &workload) in o.workloads.iter().enumerate() {
-            for offset in 0..widths {
-                // Rotate widths as usual. Rotate clients by the original
-                // width index, so changing the starting width cannot cancel
-                // the rotation for a particular workload and caller count.
-                let index = (offset + pair % widths) % widths;
-                let cell = Cell {
-                    workload,
-                    mode,
-                    callers: o.concurrency[index],
-                };
-                let first = paired_start(eligible.len(), work, widths, index, pair);
-                for &kind in eligible[first..].iter().chain(&eligible[..first]) {
-                    plan.push(Pass {
-                        kind,
-                        order: vec![cell],
-                    });
-                }
-            }
-        }
-    }
-    // Pairwise reversal also reverses each group of clients. Three rotations
-    // and their reverses cover every three-client permutation in six rounds.
-    if reverse_paired_round(round) {
-        plan.reverse();
-    }
-    plan
+    ordered_kinds(kinds, round)
+        .into_iter()
+        .map(|kind| Pass {
+            kind,
+            order: cells(o, round),
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -1302,7 +1160,7 @@ async fn pass(
                 (address, Some(server), delay)
             }
         };
-        let client = match connect(kind, address, o).await {
+        let client = match connect(address, transport_config(o)).await {
             Ok(client) => client,
             Err(error) => {
                 if let Some(server) = server {
@@ -1351,7 +1209,7 @@ async fn pass(
                     mode: cell.mode,
                     callers: cell.callers,
                     round,
-                    twin_batches: twin_batches(kind, o.batches),
+                    transport_batches: transport_batches(o.batches),
                 },
                 aggregate,
                 o,
@@ -1374,36 +1232,24 @@ async fn pass(
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<(), String> {
     let o = options();
-    let twin = twin_config(&o);
     let transport = transport_config(&o);
     eprintln!(
-        "fresh={} matched={} warmup_ms={} timeout_ms={} twin_queue={} twin_max_batches={} transport_queue={} transport_batches={} transport_far_batches={} workers=2{}",
+        "fresh={} matched={} warmup_ms={} timeout_ms={} transport_queue={} transport_batches={} transport_far_batches={} workers=2",
         o.fresh,
         o.matched,
         o.warmup.as_millis(),
         o.timeout.as_millis(),
-        twin.queue,
-        twin.max_batches,
         transport.queue_commands,
         transport.batches,
         transport.far_batches,
-        if o.paired {
-            " paired=true order=adjacent"
-        } else {
-            ""
-        },
     );
     println!(
-        "race,backend,environment,delay_ms,workload,reply_mode,concurrency,round,twin_max_batches,duration_ms,commands,ok,errors,timeouts,recovered,p50_ns,p95_ns,p99_ns,p999_ns,max_ns,ops_s,goodput_s,worker_failures,min_caller_ok,max_caller_ok,late_ok,matched,fresh,warmup_ms,timeout_ms"
+        "race,backend,environment,delay_ms,workload,reply_mode,concurrency,round,transport_batches,duration_ms,commands,ok,errors,timeouts,recovered,p50_ns,p95_ns,p99_ns,p999_ns,max_ns,ops_s,goodput_s,worker_failures,min_caller_ok,max_caller_ok,late_ok,matched,fresh,warmup_ms,timeout_ms"
     );
     eprintln!("materialize=opaque release_transport_before_owned_validation=true");
     let kinds = match o.backend {
         Some(k) => vec![k],
-        None => vec![
-            BackendKind::Uplink,
-            BackendKind::Twin,
-            BackendKind::Transport,
-        ],
+        None => vec![BackendKind::Transport],
     };
     let mut failures = Vec::new();
     if o.real {
@@ -1469,112 +1315,64 @@ async fn main() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    const ALL: [BackendKind; 3] = [
-        BackendKind::Uplink,
-        BackendKind::Twin,
-        BackendKind::Transport,
-    ];
+    const ALL: [BackendKind; 1] = [BackendKind::Transport];
 
     #[test]
-    fn paired_needs_fresh_and_default_order_is_unchanged() {
-        let mut o = Options::default();
-        assert!(!o.paired);
-        for fresh in [false, true] {
-            o.fresh = fresh;
-            assert!(o.validate().is_ok());
-            for round in 0..6 {
-                let plan = schedule(&o, &ALL, round);
-                assert_eq!(plan.len(), ALL.len());
-                for (pass, kind) in plan.iter().zip(ordered_kinds(&ALL, round)) {
-                    assert_eq!(pass.kind, kind);
-                    assert_eq!(pass.order, cells(&o, kind, round));
-                }
-            }
-        }
-        o.paired = true;
-        assert!(o.validate().is_ok());
-        o.fresh = false;
-        assert_eq!(o.validate(), Err("--paired requires --fresh"));
-    }
-
-    #[test]
-    fn paired_preserves_each_clients_exact_cells_and_mirrors_rounds() {
-        // Include repeated and non-sorted widths so a set comparison cannot
-        // accidentally conceal a dropped or reordered sample.
+    fn default_schedule_covers_each_cell_and_mirrors_rounds() {
         for owned in [false, true] {
-            let o = Options {
-                paired: true,
-                fresh: true,
+            let options = Options {
                 owned,
                 concurrency: vec![64, 1, 8, 8],
                 ..Options::default()
             };
-            for kinds in [&ALL[..], &ALL[..1], &ALL[1..2], &ALL[2..]] {
-                for pair in 0..3 {
-                    let forward = schedule(&o, kinds, pair * 2);
-                    let mut back = schedule(&o, kinds, pair * 2 + 1);
-                    back.reverse();
-                    assert_eq!(forward, back);
-                    assert!(
-                        forward
-                            .iter()
-                            .all(|p| p.order.len() == 1 && kinds.contains(&p.kind))
-                    );
-                    for &kind in kinds {
-                        let actual: Vec<_> = forward
-                            .iter()
-                            .filter(|pass| pass.kind == kind)
-                            .map(|pass| pass.order[0])
-                            .collect();
-                        assert_eq!(actual, cells(&o, kind, pair * 2));
-                    }
-                }
+            for pair in 0..3 {
+                let forward = schedule(&options, &ALL, pair * 2);
+                let reverse = schedule(&options, &ALL, pair * 2 + 1);
+                assert_eq!(forward.len(), 1);
+                assert_eq!(reverse.len(), 1);
+                assert_eq!(forward[0].kind, BackendKind::Transport);
+                let mut mirrored = reverse[0].order.clone();
+                mirrored.reverse();
+                assert_eq!(forward[0].order, mirrored);
+                assert_eq!(forward[0].order.len(), if owned { 24 } else { 12 });
             }
         }
     }
 
     #[test]
-    fn paired_groups_are_adjacent_and_counterbalanced_per_cell() {
-        let o = Options {
-            paired: true,
-            fresh: true,
-            owned: true,
+    fn matched_config_sets_the_transport_window_and_custom_batches() {
+        let defaults = Options::default();
+        assert_eq!(transport_config(&defaults), SharedConfig::default());
+        let matched = Options {
+            matched: true,
             ..Options::default()
         };
-        let rounds: Vec<_> = (0..6).map(|r| schedule(&o, &ALL, r)).collect();
-        for cell in cells(&o, BackendKind::Twin, 0) {
-            let mut orders = Vec::new();
-            for plan in &rounds {
-                let indices: Vec<_> = plan
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, pass)| pass.order == [cell])
-                    .map(|(i, _)| i)
-                    .collect();
-                assert_eq!(
-                    indices.len(),
-                    if cell.mode == ReplyMode::Owned { 3 } else { 2 }
-                );
-                assert!(indices.windows(2).all(|w| w[1] == w[0] + 1));
-                let order: Vec<_> = indices.iter().map(|&i| plan[i].kind).collect();
-                if cell.mode == ReplyMode::Owned {
-                    assert!(ALL.iter().all(|kind| order.contains(kind)));
-                    assert!(!orders.contains(&order));
-                } else {
-                    assert!(
-                        order.contains(&BackendKind::Twin)
-                            && order.contains(&BackendKind::Transport)
-                    );
-                }
-                orders.push(order);
-            }
-            if cell.mode == ReplyMode::View {
-                assert_eq!(
-                    orders.iter().filter(|o| o[0] == BackendKind::Twin).count(),
-                    3
-                );
-            }
-        }
+        let config = transport_config(&matched);
+        assert_eq!(
+            (
+                config.queue_commands,
+                config.queue_bytes,
+                config.batch_commands,
+                config.batch_bytes,
+                config.batches,
+                config.far_batches,
+            ),
+            (256, 4 * 1024 * 1024, 64, 16 * 1024, 2, 2)
+        );
+        let configured = Options {
+            batches: 8,
+            ..Options::default()
+        };
+        let config = transport_config(&configured);
+        assert_eq!(config.batches, 8);
+        assert_eq!(config.far_batches, SharedConfig::default().far_batches);
+    }
+
+    #[test]
+    fn seed_commands_use_independent_resp2_framing() {
+        let mut wire = Vec::new();
+        write_command(&mut wire, &[b"SET", b"k", b"a\0b"]);
+        assert_eq!(wire, b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$3\r\na\0b\r\n");
     }
 
     #[test]
@@ -1589,7 +1387,6 @@ mod tests {
             on_time(Ok(()), budget * 2, budget),
             Err(Failure::Timeout)
         ));
-        // Late driver failures still retain their cause in diagnostics.
         for cause in [
             Failure::Unknown,
             Failure::Server,
@@ -1602,131 +1399,48 @@ mod tests {
         }
     }
 
-    #[test]
-    fn matched_freezes_both_windows_and_defaults_stay_distinct() {
-        let defaults = Options::default();
-        assert_eq!(
-            twin_config(&defaults).max_batches,
-            TwinConfig::default().max_batches
-        );
-        assert_eq!(transport_config(&defaults), SharedConfig::default());
-        let matched = Options {
-            matched: true,
-            ..defaults
-        };
-        let a = twin_config(&matched);
-        let b = transport_config(&matched);
-        assert_eq!(
-            (a.queue, a.batch_commands, a.batch_bytes, a.max_batches),
-            (256, 64, 16384, 2)
-        );
-        assert_eq!(
-            (b.queue_commands, b.batch_commands, b.batch_bytes, b.batches),
-            (256, 64, 16384, 2)
-        );
-        assert_eq!(b.far_batches, b.batches);
-        assert_eq!(b.queue_bytes, a.waiting_bytes);
-    }
-
-    #[test]
-    fn six_rounds_cover_every_backend_order() {
-        let kinds = [
-            BackendKind::Uplink,
-            BackendKind::Twin,
-            BackendKind::Transport,
-        ];
-        let mut seen = Vec::new();
-        for round in 0..6 {
-            let order = ordered_kinds(&kinds, round);
-            assert!(kinds.iter().all(|k| order.contains(k)));
-            assert!(!seen.contains(&order));
-            seen.push(order);
-        }
-    }
-
-    #[test]
-    fn mirrored_pairs_cover_each_mode_workload_and_width_once() {
-        let options = Options {
-            owned: true,
-            concurrency: vec![1, 8, 64],
-            ..Options::default()
-        };
-        for kind in [
-            BackendKind::Uplink,
-            BackendKind::Twin,
-            BackendKind::Transport,
-        ] {
-            for pair in 0..3 {
-                let forward = cells(&options, kind, 2 * pair);
-                let mut reverse = cells(&options, kind, 2 * pair + 1);
-                reverse.reverse();
-                assert_eq!(forward, reverse);
-                assert_eq!(forward[0].callers, options.concurrency[pair]);
-                assert_eq!(
-                    forward.len(),
-                    if kind == BackendKind::Uplink { 9 } else { 18 }
-                );
-                for (index, entry) in forward.iter().enumerate() {
-                    assert!(!forward[..index].contains(entry));
-                    if kind == BackendKind::Uplink {
-                        assert_eq!(entry.mode, ReplyMode::Owned);
-                    }
-                }
-            }
-        }
-    }
-
     #[tokio::test]
-    async fn all_adapters_check_identical_commands_and_the_last_payload_byte() {
+    async fn transport_checks_identical_commands_and_the_last_payload_byte() {
         let options = Options::default();
         let ops = [
             get_op(b"test:bytes".to_vec()),
             eval_op(SYNTHETIC_SHA, 1),
             mget_op(),
         ];
-        for kind in [
-            BackendKind::Uplink,
-            BackendKind::Twin,
-            BackendKind::Transport,
-        ] {
-            for mode in modes(kind, true) {
-                let (io, mut peer) = tokio::io::duplex(64 * 1024);
-                let client = timeout(DEFAULT_TIMEOUT, attach(kind, io, &options))
-                    .await
-                    .expect("stalled setup")
-                    .expect("client setup");
-                let mut input = BytesMut::with_capacity(4096);
-                for op in &ops {
-                    for corrupt in [false, true] {
-                        let answer = async {
-                            let words = loop {
-                                if let Some(words) = command(&mut input).unwrap() {
-                                    break words;
-                                }
-                                assert_ne!(peer.read_buf(&mut input).await.unwrap(), 0);
-                            };
-                            assert_eq!(words, op.args);
-                            let mut bytes = synthetic_reply(&words).unwrap();
-                            if corrupt {
-                                let last_payload_byte = bytes.len() - 3;
-                                bytes[last_payload_byte] ^= 1;
+        for mode in modes(true) {
+            let (io, mut peer) = tokio::io::duplex(64 * 1024);
+            let client = attach(io, transport_config(&options));
+            let mut input = BytesMut::with_capacity(4096);
+            for op in &ops {
+                for corrupt in [false, true] {
+                    let answer = async {
+                        let words = loop {
+                            if let Some(words) = command(&mut input).unwrap() {
+                                break words;
                             }
-                            peer.write_all(&bytes).await.unwrap();
+                            assert_ne!(peer.read_buf(&mut input).await.unwrap(), 0);
                         };
-                        let result = timeout(DEFAULT_TIMEOUT, async {
-                            tokio::join!(
-                                execute(&client, op, Instant::now() + DEFAULT_TIMEOUT, mode),
-                                answer
-                            )
-                        })
-                        .await
-                        .expect("stalled request")
-                        .0;
+                        assert_eq!(words, op.args);
+                        let mut bytes = synthetic_reply(&words).unwrap();
                         if corrupt {
-                            assert!(matches!(result, Err(Failure::Protocol)));
-                        } else {
-                            assert!(result.is_ok(), "{kind:?} {mode:?} {:?}", op.args[0]);
+                            let last_payload_byte = bytes.len() - 3;
+                            bytes[last_payload_byte] ^= 1;
                         }
+                        peer.write_all(&bytes).await.unwrap();
+                    };
+                    let result = timeout(DEFAULT_TIMEOUT, async {
+                        tokio::join!(
+                            execute(&client, op, Instant::now() + DEFAULT_TIMEOUT, mode),
+                            answer
+                        )
+                    })
+                    .await
+                    .expect("stalled request")
+                    .0;
+                    if corrupt {
+                        assert!(matches!(result, Err(Failure::Protocol)));
+                    } else {
+                        assert!(result.is_ok(), "{mode:?} {:?}", op.args[0]);
                     }
                 }
             }

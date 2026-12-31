@@ -24,6 +24,7 @@
 // The harness library is Unix-only (see `src/entry.rs`).
 #![cfg(unix)]
 
+use redis_transport::Request as RedisRequest;
 use std::{
     collections::BTreeMap,
     env, fs,
@@ -31,6 +32,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tunnel_test_harness::redis_fixture;
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use http::{Method, Request, Response};
@@ -1424,16 +1426,14 @@ fn replace_config_value(path: &Path, from: &str, to: &str) -> Result<()> {
 
 async fn corrupt_membership(fixture: &ProcessFixture) -> Result<()> {
     let key = membership_directory_key(&fixture.namespace);
-    let client = redis::Client::open(fixture.upstream_url.as_str())
+    let client = redis_fixture::Client::open(fixture.upstream_url.as_str())
         .map_err(|error| HarnessError::Redis(format!("opening mutation client: {error}")))?;
     let mut connection = client
-        .get_multiplexed_async_connection()
+        .connect()
         .await
         .map_err(|error| HarnessError::Redis(format!("opening mutation connection: {error}")))?;
-    let encoded: Vec<u8> = redis::cmd("HGET")
-        .arg(&key)
-        .arg(&fixture.node_id)
-        .query_async(&mut connection)
+    let encoded: Vec<u8> = connection
+        .query(RedisRequest::new("HGET").arg(&key).arg(&fixture.node_id))
         .await
         .map_err(|error| HarnessError::Redis(format!("reading membership envelope: {error}")))?;
     if encoded.is_empty() {
@@ -1459,11 +1459,13 @@ async fn corrupt_membership(fixture: &ProcessFixture) -> Result<()> {
     record.issued_at += ChronoDuration::seconds(1);
     envelope.bytes = serde_json::to_vec(&record)?;
     let replacement = serde_json::to_vec(&envelope)?;
-    let updated: i32 = redis::cmd("HSET")
-        .arg(&key)
-        .arg(&fixture.node_id)
-        .arg(replacement)
-        .query_async(&mut connection)
+    let updated: i32 = connection
+        .query(
+            RedisRequest::new("HSET")
+                .arg(&key)
+                .arg(&fixture.node_id)
+                .arg(replacement),
+        )
         .await
         .map_err(|error| HarnessError::Redis(format!("corrupting membership envelope: {error}")))?;
     if updated != 0 {
@@ -1476,16 +1478,14 @@ async fn corrupt_membership(fixture: &ProcessFixture) -> Result<()> {
 
 async fn delete_membership(fixture: &ProcessFixture) -> Result<()> {
     let key = membership_directory_key(&fixture.namespace);
-    let client = redis::Client::open(fixture.upstream_url.as_str())
+    let client = redis_fixture::Client::open(fixture.upstream_url.as_str())
         .map_err(|error| HarnessError::Redis(format!("opening mutation client: {error}")))?;
     let mut connection = client
-        .get_multiplexed_async_connection()
+        .connect()
         .await
         .map_err(|error| HarnessError::Redis(format!("opening mutation connection: {error}")))?;
-    let removed: i32 = redis::cmd("HDEL")
-        .arg(&key)
-        .arg(&fixture.node_id)
-        .query_async(&mut connection)
+    let removed: i32 = connection
+        .query(RedisRequest::new("HDEL").arg(&key).arg(&fixture.node_id))
         .await
         .map_err(|error| HarnessError::Redis(format!("removing membership envelope: {error}")))?;
     if removed != 1 {

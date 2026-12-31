@@ -1,6 +1,6 @@
 # Cache operation budgets
 
-Run from this directory using the worktree's shared `CARGO_TARGET_DIR`. The meter is a separate Cargo workspace. It imports the allocator and macOS instruction counter from the sibling `redis-twin/measure` directory. It uses a current-thread Tokio clock, explicitly polls each cache future and runs no background tasks, sockets or servers.
+Run from this directory using the worktree's managed Cargo target. The meter is local to this standalone package and provides the allocator and macOS instruction counter. It uses a current-thread Tokio clock, explicitly polls each cache future and runs no background tasks, sockets or servers.
 
 ```sh
 cargo test --release --locked
@@ -273,7 +273,7 @@ of 16,384 verified operations per case after 256 warmup operations. The
 baseline production source was `cf533f98`. Its measurement overlay
 (`2024bb40`, local witness) used the identical benchmark sources from
 candidate `42d61a62`: the measure directory,
-`mesh-test-support/src/measurement.rs`, and `redis-twin/measure/src/meter.rs`.
+`mesh-test-support/src/measurement.rs`, and `mesh-cache-distributed/measure/src/meter.rs`.
 Both rounds used one host with the same workload bounds and compared every
 record with the profile checker.
 

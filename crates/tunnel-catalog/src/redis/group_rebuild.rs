@@ -4,6 +4,7 @@
 //! must stop catalog writers and owner-bearing relays before invoking the
 //! rebuild. The readiness marker is absent while this method runs, so a
 //! partial rebuild remains invisible to legacy readers.
+use super::command;
 
 use serde_json::Value;
 use uuid::Uuid;
@@ -347,7 +348,7 @@ impl RedisCatalog {
             return Ok(());
         }
 
-        let mut pipeline = redis::pipe();
+        let mut pipeline = command::pipeline();
         for ids in &records {
             let tenant = ids[0];
             let device = ids[1];
@@ -388,7 +389,7 @@ impl RedisCatalog {
             return Ok(());
         }
 
-        let mut pipeline = redis::pipe();
+        let mut pipeline = command::pipeline();
         for ids in &records {
             let tenant = ids[0];
             let device = ids[1];
@@ -705,7 +706,7 @@ impl RedisCatalog {
     }
 
     async fn validate_tenant_binding(&self, tenant: Uuid) -> Result<(), CatalogError> {
-        let mut command = redis::cmd("HMGET");
+        let mut command = command::command("HMGET");
         command.arg(self.tenant_key(tenant)).arg("tenant_id");
         let fields: Vec<Option<String>> = self.shared.connection.query(&command).await?;
         let expected = tenant.to_string();
@@ -725,7 +726,7 @@ impl RedisCatalog {
         if devices.is_empty() {
             return Ok(());
         }
-        let mut pipeline = redis::pipe();
+        let mut pipeline = command::pipeline();
         for device in devices {
             pipeline
                 .cmd("HMGET")
@@ -762,7 +763,7 @@ impl RedisCatalog {
         if devices.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let mut counts_pipeline = redis::pipe();
+        let mut counts_pipeline = command::pipeline();
         for device in devices {
             counts_pipeline
                 .cmd("SCARD")
@@ -782,7 +783,7 @@ impl RedisCatalog {
             return Ok(None);
         }
 
-        let mut members_pipeline = redis::pipe();
+        let mut members_pipeline = command::pipeline();
         for device in devices {
             members_pipeline
                 .cmd("SMEMBERS")
@@ -813,7 +814,7 @@ impl RedisCatalog {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
-        let mut pipeline = redis::pipe();
+        let mut pipeline = command::pipeline();
         for (device, service) in entries {
             pipeline
                 .cmd("HMGET")

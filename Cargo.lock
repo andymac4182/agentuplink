@@ -142,12 +142,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arcstr"
-version = "1.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "03918c3dbd7701a85c6b9887732e2921175f26c350b4563841d0958c21d57e6d"
-
-[[package]]
 name = "argon2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -202,17 +196,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "async-lock"
-version = "3.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0876700b0d007ad25d5508865a4259c3af9af6d296bf663a0d586d0bc3369f6f"
-dependencies = [
- "event-listener",
- "event-listener-strategy",
- "pin-project-lite",
 ]
 
 [[package]]
@@ -333,15 +316,6 @@ dependencies = [
  "tower-layer",
  "tower-service",
  "tracing",
-]
-
-[[package]]
-name = "backon"
-version = "1.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb749c29d5eec277b9d87fa91883d43b3c11057adf8c4c6e1a257943ecbcdf9b"
-dependencies = [
- "fastrand",
 ]
 
 [[package]]
@@ -583,20 +557,6 @@ name = "cmov"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
-
-[[package]]
-name = "combine"
-version = "4.6.10"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4975c25ba6a0c525b83d1595ce81a38c8fdfe494c9d54a16d4b5509c57f8dc22"
-dependencies = [
- "bytes",
- "futures-core",
- "memchr",
- "pin-project-lite",
- "tokio",
- "tokio-util",
-]
 
 [[package]]
 name = "const-oid"
@@ -1104,16 +1064,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5a23add41df1562121a9393cb065eab5146a1242410f23a644851e90cfd669d2"
 dependencies = [
  "parking",
- "pin-project-lite",
-]
-
-[[package]]
-name = "event-listener-strategy"
-version = "0.5.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
-dependencies = [
- "event-listener",
  "pin-project-lite",
 ]
 
@@ -2063,13 +2013,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "mesh-redis"
-version = "0.1.0"
-dependencies = [
- "tokio",
-]
-
-[[package]]
 name = "mesh-test-support"
 version = "0.1.0"
 dependencies = [
@@ -2844,35 +2787,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "redis"
-version = "1.8.6"
-dependencies = [
- "arc-swap",
- "arcstr",
- "async-lock",
- "backon",
- "bytes",
- "cfg-if",
- "combine",
- "futures-channel",
- "futures-util",
- "itoa",
- "percent-encoding",
- "pin-project-lite",
- "rustls",
- "rustls-native-certs",
- "ryu",
- "sha1_smol",
- "socket2",
- "tokio",
- "tokio-rustls",
- "tokio-util",
- "url",
- "webpki-roots",
- "xxhash-rust",
-]
-
-[[package]]
 name = "redis-transport"
 version = "0.2.0"
 dependencies = [
@@ -3461,12 +3375,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "sha1_smol"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
-
-[[package]]
 name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3727,7 +3635,7 @@ dependencies = [
  "chrono",
  "http",
  "http-body-util",
- "redis",
+ "redis-transport",
  "serde",
  "serde_json",
  "serde_urlencoded",
@@ -4309,7 +4217,6 @@ dependencies = [
  "chrono",
  "jsonwebtoken",
  "mesh-test-support",
- "redis",
  "redis-transport",
  "rustls",
  "serde",
@@ -4775,7 +4682,7 @@ dependencies = [
  "jsonwebtoken",
  "meshmallow-http",
  "rcgen",
- "redis",
+ "redis-transport",
  "rustls",
  "serde",
  "serde_json",
@@ -5022,7 +4929,7 @@ dependencies = [
  "pem",
  "quinn",
  "rcgen",
- "redis",
+ "redis-transport",
  "rmcp",
  "rustix",
  "rustls",
@@ -5059,7 +4966,9 @@ dependencies = [
  "tunnel-public",
  "tunnel-relay",
  "tunnel-transport",
+ "url",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]

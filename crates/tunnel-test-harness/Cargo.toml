@@ -69,12 +69,9 @@ sha2 = "0.11.3"
 tempfile = "3.27.0"
 time = "0.3.55"
 tokio = { version = "1.55.1", features = ["full"] }
-redis = { version = "1.8.6", default-features = false, features = [
-    "tokio-comp",
-    "script",
-    "tokio-rustls-comp",
-    "tls-rustls-webpki-roots",
-] }
+redis-transport = { path = "../redis-transport" }
+url = "2.5.9"
+webpki-roots = "1.0.12"
 tokio-rustls.workspace = true
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "__rustls-tls"] }
 tunnel-acp = { path = "../tunnel-acp" }

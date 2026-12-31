@@ -14,6 +14,9 @@
 //! same-primary reconnect contract from `redis_lane_reconnect` is unchanged:
 //! the discovering command never retries, the next command reconnects once.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::{
     collections::{BTreeSet, VecDeque},
     net::SocketAddr,
@@ -24,8 +27,8 @@ use std::{
     time::Duration as StdDuration,
 };
 
+use crate::support::redis::{self as redis, IntoConnectionInfo};
 use chrono::{Duration, Utc};
-use redis::IntoConnectionInfo;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{
@@ -37,8 +40,8 @@ use tokio::{
     time::{Instant, timeout},
 };
 use tunnel_catalog::{
-    Catalog, CatalogError, CatalogFixture, CredentialRecord, FixtureDevice, GrantSpec,
-    MembershipRecord, MembershipRole, OwnerClaimRequest, OwnerToken, PermissionSet,
+    Catalog, CatalogDatabaseError, CatalogError, CatalogFixture, CredentialRecord, FixtureDevice,
+    GrantSpec, MembershipRecord, MembershipRole, OwnerClaimRequest, OwnerToken, PermissionSet,
     PrincipalIdentity, RedisCatalog, RelayBeacon, ServiceSpec, TenantRecord, UserRecord,
 };
 use uuid::Uuid;
@@ -525,7 +528,7 @@ async fn run_grouped_mixed_renewal_scenario(catalog: RedisCatalog) {
     }
 }
 
-fn database_error<'a>(error: &'a CatalogError, context: &str) -> &'a redis::RedisError {
+fn database_error<'a>(error: &'a CatalogError, context: &str) -> &'a CatalogDatabaseError {
     match error {
         CatalogError::Database(database) => database,
         other => panic!("{context}: reported {other} instead of a database error"),
@@ -671,28 +674,34 @@ async fn run_scenario(proxied: RedisCatalog, proxy: &DelayingProxy) {
         "exactly one fresh connection replaces the timed-out lane"
     );
 
-    // A severed connection is a transport loss, distinguishable from a
-    // timeout; the discovering command fails closed once and the next
-    // command reconnects once.
+    // A command racing a severed connection either observes the transport
+    // loss or runs on a replacement verified after the driver observed EOF.
     proxy.sever_all().await;
-    let lost = resolve(&proxied)
-        .await
-        .expect_err("the first command after the loss must fail closed");
-    let database = database_error(&lost, "severed lane");
-    assert!(
-        (database.is_io_error() || database.is_connection_dropped()) && !database.is_timeout(),
-        "severed lane reported {database} instead of a transport loss"
-    );
+    let first_reconnected = match resolve(&proxied).await {
+        Ok(identity) => {
+            assert_eq!(identity.map(|identity| identity.device_id), Some(device_id));
+            1
+        }
+        Err(lost) => {
+            let database = database_error(&lost, "severed lane");
+            assert!(
+                (database.is_io_error() || database.is_connection_dropped())
+                    && !database.is_timeout(),
+                "severed lane reported {database} instead of a transport loss"
+            );
+            0
+        }
+    };
     assert_eq!(
         proxy.accepted(),
-        lanes_at_startup + 1,
-        "the discovering command must neither retry nor reconnect"
+        lanes_at_startup + 1 + first_reconnected,
+        "an in-flight failure does not reconnect or replay the command"
     );
     let after = resolve(&proxied)
         .await
         .expect("the next command reconnects to the same primary");
     assert_eq!(after.map(|identity| identity.device_id), Some(device_id));
-    assert_eq!(proxy.accepted(), lanes_at_startup + 2);
+    assert_eq!(proxy.accepted(), lanes_at_startup + 2 + first_reconnected);
     let renewed = renew(&proxied)
         .await
         .expect("the sibling maintenance lane probes and reconnects before its caller's command");

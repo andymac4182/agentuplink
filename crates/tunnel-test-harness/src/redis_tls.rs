@@ -3,12 +3,11 @@
 //! The dedicated Redis service remains plaintext on loopback. This fixture
 //! terminates a synthetic TLS/mTLS connection and forwards bounded RESP bytes
 //! to that service, so `RedisCatalog::connect_with_tls` performs the actual
-//! redis-rs `rediss://` handshake and PING/INFO exchange. It is deliberately
+//! `redis-transport` TLS handshake and PING/INFO exchange. It is deliberately
 //! separate from the ordinary plaintext Redis lease and never mutates the
 //! Redis catalog.
 
 use crate::{FixturePki, HarnessError, Result};
-use redis::{ConnectionAddr, IntoConnectionInfo};
 use std::{
     net::SocketAddr,
     sync::{
@@ -43,7 +42,7 @@ pub struct RedisTlsEvidence {
 /// Run the bounded TLS/mTLS Redis probe against a plaintext loopback Redis
 /// URL. A fresh namespace is used for every catalog connection attempt.
 pub async fn verify(redis_url: &str) -> Result<RedisTlsEvidence> {
-    let upstream = parse_plaintext_upstream(redis_url)?;
+    let upstream = crate::redis_fixture::loopback_upstream(redis_url)?;
     // Redis/OpenSSL compatibility remains an explicit classical profile;
     // direct rustls relay and peer fixtures use the ML-DSA default.
     let pki = FixturePki::new_classical()?;
@@ -203,34 +202,6 @@ async fn expect_rejected(
             "{label} failed before Redis TLS reported a rejection: {error}"
         ))),
     }
-}
-
-fn parse_plaintext_upstream(redis_url: &str) -> Result<SocketAddr> {
-    let info = redis_url
-        .into_connection_info()
-        .map_err(|error| HarnessError::InvalidRedisUrl {
-            message: error.to_string(),
-        })?;
-    let (host, port) = match info.addr() {
-        ConnectionAddr::Tcp(host, port) => (host, port),
-        _ => {
-            return Err(HarnessError::InvalidInput(
-                "Redis TLS fixture requires a plaintext redis:// TCP upstream".to_owned(),
-            ));
-        }
-    };
-    let ip = host.parse().map_err(|error| {
-        HarnessError::InvalidInput(format!(
-            "Redis TLS fixture requires a loopback IP upstream: {error}"
-        ))
-    })?;
-    let address = SocketAddr::new(ip, *port);
-    if !address.ip().is_loopback() {
-        return Err(HarnessError::InvalidInput(
-            "Redis TLS fixture refuses a non-loopback upstream".to_owned(),
-        ));
-    }
-    Ok(address)
 }
 
 struct RedisTlsForwarder {

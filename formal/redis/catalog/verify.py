@@ -20,10 +20,13 @@ ORIGINAL_REV = "d7223d51e97c7a339e48133238dc8ccabb2412cc"
 DIGEST = "4e5f3abb58c4c52562589e178a386e9237fd45a513acff3892f76434fd30b699"
 COUNT_REV = "356dab1429b0587a0c7efb08dc681a870ade3ca8"
 COUNT_DIGEST = "7e18ec6c72065840199cbd685e91520500f1a72de5f70efe96c90268bb15c0b6"
-HISTORICAL = {ORIGINAL_REV[:8]: (ORIGINAL_REV, DIGEST), COUNT_REV[:8]: (COUNT_REV, COUNT_DIGEST)}
-# 8855727c adds an owned script adapter. The current checkout adds the
-# read-only diagnostics accessor. Both keep the 629b89f4 gather and delivery.
-SCAN_DIGEST = "48fece362653659fa319b4aa28f5b33dd313576e52b376993e5797fa5511b9ca"
+SCAN_REV = "629b89f40f49675ed06aeb7ce0b0b6be63740af7"
+SCAN_DIGEST = "a13e2b1b849fd8c047f329cdf118bd61837212dfc6d9041c6cdeab4ede1a0279"
+HISTORICAL = {
+    ORIGINAL_REV[:8]: (ORIGINAL_REV, DIGEST),
+    COUNT_REV[:8]: (COUNT_REV, COUNT_DIGEST),
+    SCAN_REV[:8]: (SCAN_REV, SCAN_DIGEST),
+}
 # Original scripts from 541dd60d. Reuse their checks without copying a second
 # version of the client proof suite into this tree.
 PINS = {
@@ -44,21 +47,9 @@ HARNESSES = {
     "atomic_pipeline": 2,
     "ordinary_pipeline": 2,
     "coalesced": 2,
-    "fifo::follower": 3,
+    "follower": 3,
     "fifo::live_pipeline": 2,
     "fifo::refused_pipeline": 2,
-}
-# Give headroom to bounded harnesses that timed out at their configured cap or
-# ran close to it under shared-host load. All other cases retain 30 seconds.
-KANI_TIMEOUTS = {
-    "admission": 60,
-    "reply_pair": 120,
-    "reply_three": 120,
-    "ordinary_pipeline": 240,
-    "atomic_pipeline": 120,
-    "coalesced": 120,
-    "adapter_pipeline": 120,
-    "adapter_single": 120,
 }
 PIPELINE_READ = ".send_packed_commands(pipeline, *offset, *count)\n                .await?;"
 MUTATIONS = [
@@ -97,7 +88,7 @@ MUTATIONS = [
     ("first_poll", "Poll::Ready(future.as_mut().poll(context))",
      "let _ = future.as_mut().poll(context); Poll::Ready(future.as_mut().poll(context))",
      "repolled the handoff"),
-    ("fifo::follower", "if leaves(&next) {", "if next.ticket.settle(Ticket::SENT) {",
+    ("follower", "if leaves(&next) {", "if next.ticket.settle(Ticket::SENT) {",
      "wrong second admission"),
     ("fifo::live_pipeline", "let mut bytes = first.work.size();", "let mut bytes = Some(0);",
      "pipeline went with successor"),
@@ -126,7 +117,7 @@ def regressions(checks_counts, bounded_scan):
     for _, before, after, label in MUTATIONS:
         if label in REGRESSIONS:
             yield before, after, *REGRESSIONS[label]
-    yield "Ok(proof_vec![proof_vec![value]])", "Ok(proof_vec![Vec::new()])", ORDINARY, "sentinel result"
+    yield "Ok(vec![vec![value]])", "Ok(vec![Vec::new()])", ORDINARY, "sentinel result"
     if checks_counts:
         yield ("results.and_then(|answers| exact_count(answers, replies.len()))", "results",
                "malformed_groups_at_delivery", "delivered a malformed group list")
@@ -171,17 +162,8 @@ def batch_source(revision):
     digest = hashlib.sha256(raw).hexdigest()
     if digest != expected:
         raise SystemExit(f"Unexpected batch.rs SHA-256 {digest}. Review before updating the pin.")
-    source = raw.decode("utf-8")
-    if not revision:
-        marker = "pub(super) fn transport_diagnostics(&self) -> Option<redis_transport::Diagnostics> {"
-        required = (
-            "Carrier::Batches(_) => None,",
-            "Carrier::Transport(transport) => Some(transport.diagnostics()),",
-        )
-        if source.count(marker) != 1 or any(source.count(line) != 1 for line in required):
-            raise SystemExit("Unexpected catalog transport diagnostics projection")
     print(f"Checked batch.rs SHA-256 {digest}", flush=True)
-    return source, digest != DIGEST, digest == SCAN_DIGEST
+    return raw.decode("utf-8"), digest != DIGEST, digest == SCAN_DIGEST
 
 
 def excerpts(src, item, checks_counts, bounded_scan):
@@ -198,36 +180,6 @@ def excerpts(src, item, checks_counts, bounded_scan):
         delivery = ["fn distribute<G>(replies: Vec<oneshot::Sender<RedisResult<G>>>,",
                     "                 results: RedisResult<Vec<G>>) -> bool {",
                     span("    match results {", "/// The values of each piece of work.")]
-    if not delivery or not delivery[0].startswith("fn distribute<G>("):
-        raise SystemExit("Ambiguous reply distributor extraction")
-    delivery[0] = delivery[0].replace("fn distribute<G>(", "pub(super) fn distribute<G>(", 1)
-    request_exact_count = None
-    delivery_exports = "use reply_delivery::distribute;"
-    delivery_imports = "use super::{closed, lane_lost, oneshot, RedisResult};"
-    if checks_counts:
-        if len(delivery) != 2 or not delivery[1].startswith("fn exact_count<T>("):
-            raise SystemExit("Ambiguous exact reply-count extraction")
-        request_exact_count = delivery[1]
-        delivery_imports = "use super::{closed, lane_lost, oneshot, redis, RedisResult};"
-
-    queue_next = item(src, "async fn next(")
-    queue_gather = item(src, "fn gather(")
-    request = item(src, "async fn request(")
-    if request.count("vec!") != 4:
-        raise SystemExit("Ambiguous request vector construction")
-    # Keep the extracted request algorithm while letting the fixture choose
-    # allocator-backed Vec in Rust tests and checked inline Vec under Kani.
-    request = request.replace("vec!", "proof_vec!")
-    if queue_gather.count("Ticket::SENT") != 1:
-        raise SystemExit("Ambiguous ticket settlement in gather")
-    # Let the FIFO submodule instantiate the exact gather body over its
-    # single-writer ticket and finite-batch abstractions. Rust tests retain
-    # the original Vec and production ticket.
-    queue_gather = queue_gather.replace("Ticket::SENT", "<$ticket>::SENT")
-    if queue_gather.count(") -> Vec<Waiting> {") != 1 or queue_gather.count("let mut batch = Vec::new();") != 1:
-        raise SystemExit("Ambiguous gather batch construction")
-    queue_gather = queue_gather.replace(") -> Vec<Waiting> {", ") -> $batch {")
-    queue_gather = queue_gather.replace("let mut batch = Vec::new();", "let mut batch = <$batch>::new();")
 
     return "\n".join([
         "#[cfg(test)]",
@@ -243,14 +195,11 @@ def excerpts(src, item, checks_counts, bounded_scan):
         item(src, "impl Batches {"),
         item(src, "impl ConnectionLike for BatchedConnection {"),
         # Instantiate the same two bodies for shared and inline tickets.
-        "macro_rules! queue_methods { ($ticket:ty, $batch:ty) => {",
-        queue_next,
-        queue_gather,
+        "macro_rules! queue_methods { () => {",
+        item(src, "async fn next("),
+        item(src, "fn gather("),
         "} }",
-        "#[cfg(test)]",
-        "queue_methods!(Ticket, Vec<Waiting>);",
-        "#[cfg(kani)]",
-        "queue_methods!(Ticket, FixedBatch<Waiting>);",
+        "queue_methods!();",
         span("async fn poll_once<", "async fn next("),
         # Factor send at the external select. Keep its original work/reply
         # split, request and delivery branch, including reverse pop order.
@@ -259,14 +208,8 @@ def excerpts(src, item, checks_counts, bounded_scan):
         span("    let (work, replies):", "    let results = tokio::select!"),
         "    distribute(replies, request(connection, work).await)",
         "}",
-        "mod reply_delivery {",
-        f"    {delivery_imports}",
-        "    use std::vec::Vec;",
         *delivery,
-        "}",
-        delivery_exports,
-        request_exact_count or "",
-        request,
+        item(src, "async fn request("),
     ]) + "\n"
 
 
@@ -373,7 +316,8 @@ def rust(crate, original, negative, checks_counts, bounded_scan):
             (crate / "production.rs").write_text(original)
 
 
-def kani(work, target, crate, runner, original, selected, negative, timeout_override):
+def kani(work, crate, runner, original, selected, negative):
+    target = work / "target"
     if not target.exists():
         # Let Cargo tag the private target, so cargo clean will accept it.
         subprocess.run(["cargo", "check", "--locked", "--offline", "--lib"],
@@ -381,26 +325,16 @@ def kani(work, target, crate, runner, original, selected, negative, timeout_over
     runner.ROOT = crate
     driver = work / "tools/kani-0.69.0/bin/kani-driver"
     env = dict(os.environ, RUSTUP_TOOLCHAIN="beta-2026-12-22",
-               CARGO_PROFILE_DEV_OPT_LEVEL="2",
                PATH=str(driver.parent) + os.pathsep + os.environ["PATH"])
     args = [driver, "kani", "--manifest-path", crate / "Cargo.toml", "--lib", "-j", "1"]
     names = {f"batch::proofs::{k}": v for k, v in HARNESSES.items()
              if not selected or k in selected}
-    def limit(full_name):
-        name = full_name.removeprefix("batch::proofs::")
-        if timeout_override is not None:
-            return timeout_override
-        return KANI_TIMEOUTS.get(name, 30)
-
-    groups = {}
-    for full_name, covers in names.items():
-        groups.setdefault(limit(full_name), {})[full_name] = covers
-    for timeout, group in groups.items():
-        filters = ["--exact"]
-        for full_name in group:
-            filters.extend(["--harness", full_name])
-        runner.run_kani(target, work / f"kani-positive-{timeout}.json", args + filters, group,
-                        timeout_seconds=timeout, env=env)
+    filters = ["--exact"] if selected else []
+    if selected:
+        for name in names:
+            filters.extend(["--harness", name])
+    runner.run_kani(target, crate / "original.json", args + filters, names,
+                    timeout_seconds=30, env=env)
     controls = 0
     if negative:
         for i, (name, before, after, failure) in enumerate(MUTATIONS):
@@ -409,9 +343,9 @@ def kani(work, target, crate, runner, original, selected, negative, timeout_over
                 continue
             runner.check(original.count(before) == 1, f"Missing mutation site: {before}")
             (crate / "production.rs").write_text(original.replace(before, after))
-            runner.run_kani(target, work / f"kani-control{i}.json",
+            runner.run_kani(target, crate / f"control{i}.json",
                             args + ["--exact", "--harness", full], {full: names[full]},
-                            failure, timeout_seconds=limit(full), env=env)
+                            failure, timeout_seconds=30, env=env)
             controls += 1
         runner.check(controls > 0, "No mutation selected")
     print(f"Kani verified {len(names)} harnesses, reached {sum(names.values())} covers "
@@ -499,42 +433,24 @@ def main():
     parser.add_argument("work", type=Path)
     parser.add_argument("--source", choices=list(HISTORICAL),
                         help="Read a pinned historical batcher from local Git instead of the checkout")
-    parser.add_argument("--target-dir", type=Path,
-                        help="Reuse an existing Cargo target directory (for example, a supplied warm proof target)")
     parser.add_argument("--only", choices=["audit", "rust", "kani", "lean", "compare"])
     parser.add_argument("--harness", choices=list(HARNESSES), action="append")
-    parser.add_argument("--timeout-seconds", type=int,
-                        help="Override the per-harness Kani timeouts for this run")
     parser.add_argument("--negative", action="store_true")
     opt = parser.parse_args()
     if opt.harness and opt.only != "kani":
         parser.error("--harness requires --only kani")
     if opt.harness and len(opt.harness) != len(set(opt.harness)):
         parser.error("Duplicate --harness")
-    if opt.timeout_seconds is not None and opt.timeout_seconds < 1:
-        parser.error("--timeout-seconds must be positive")
     if opt.only == "audit" and opt.negative:
         parser.error("The source audit does not execute mutations")
     work = opt.work.resolve(strict=True)
     if work.parent != ROOT / "work" or not work.name.startswith("catalog."):
         parser.error("Use a private catalog.* directory in this checkout's work/")
-    private_target = work / "target"
-    if private_target.is_symlink():
+    if (work / "target").is_symlink():
         parser.error("Refusing a redirected target directory")
-    if opt.target_dir is None:
-        target = private_target
-    else:
-        if opt.target_dir.is_symlink():
-            parser.error("--target-dir must be a real directory, not a symlink")
-        try:
-            target = opt.target_dir.resolve(strict=True)
-        except FileNotFoundError:
-            parser.error("--target-dir must name an existing directory")
-        if not target.is_dir() or target.is_symlink():
-            parser.error("--target-dir must be an existing, real directory")
     tools = work / "tools"
     os.umask(0o077)
-    os.environ.update(CARGO_TARGET_DIR=str(target), TMPDIR=str(work),
+    os.environ.update(CARGO_TARGET_DIR=str(work / "target"), TMPDIR=str(work),
                       RUSTUP_HOME=str(tools / "rustup"), CARGO_HOME=str(tools / "cargo"),
                       RUSTUP_TOOLCHAIN="1.100.1", KANI_HOME=str(tools), CARGO_BUILD_JOBS="1",
                       CARGO_NET_OFFLINE="true", CARGO_INCREMENTAL="0", CARGO_PROFILE_DEV_DEBUG="0",
@@ -555,8 +471,7 @@ def main():
         if opt.only in (None, "lean", "compare"):
             lean(work, crate, opt.negative, bounded_scan)
         if opt.only in (None, "kani"):
-            kani(work, target, crate, runner, original, opt.harness, opt.negative,
-                 opt.timeout_seconds)
+            kani(work, crate, runner, original, opt.harness, opt.negative)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@
 //! identifier from the start.  Revoking the device ends its address in the
 //! same script, whether or not it ever joined, so there is no state in which
 //! one of the two is left.
+use super::command;
 
 use std::sync::LazyLock;
 
@@ -348,7 +349,7 @@ impl RedisCatalog {
         tenant_id: Uuid,
         device_id: Uuid,
     ) -> Result<Option<PublicAddress>, CatalogError> {
-        let mut command = redis::cmd("HMGET");
+        let mut command = command::command("HMGET");
         command
             .arg(self.address_key(tenant_id, device_id))
             .arg(&FIELDS);
@@ -369,7 +370,7 @@ impl RedisCatalog {
     ) -> Result<Vec<PublicAddress>, CatalogError> {
         let mut found = Vec::new();
         for devices in self.public_addresses(tenant).await?.chunks(PAGE) {
-            let mut pipeline = redis::pipe();
+            let mut pipeline = command::pipeline();
             for device in devices {
                 let key = self.address_key(tenant, *device);
                 pipeline.cmd("HMGET").arg(key).arg(&FIELDS);
@@ -417,7 +418,7 @@ impl RedisCatalog {
     /// # Errors
     /// Redis.
     pub async fn public_addresses(&self, tenant: Uuid) -> Result<Vec<Uuid>, CatalogError> {
-        let mut command = redis::cmd("SMEMBERS");
+        let mut command = command::command("SMEMBERS");
         command.arg(self.addresses_index(tenant));
         let devices: Vec<String> = self.shared.connection.query(&command).await?;
         devices
@@ -440,14 +441,14 @@ impl RedisCatalog {
         tenant: Uuid,
         device: Uuid,
     ) -> Result<Vec<String>, CatalogError> {
-        let mut command = redis::cmd("SMEMBERS");
+        let mut command = command::command("SMEMBERS");
         command.arg(self.credentials_index(tenant, device));
         let credentials: Vec<String> = self.shared.connection.query(&command).await?;
         let mut keys = Vec::with_capacity(credentials.len());
         for credential in credentials {
             let invalid = || CatalogError::Serialization("invalid credential record".into());
             let credential = credential.parse().map_err(|_| invalid())?;
-            let mut command = redis::cmd("HMGET");
+            let mut command = command::command("HMGET");
             command
                 .arg(self.credential_key(tenant, device, credential))
                 .arg("spki_fingerprint")

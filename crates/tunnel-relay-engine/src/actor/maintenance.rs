@@ -318,16 +318,9 @@ impl MaintenanceAuthorityFailure {
 pub(super) fn maintenance_authority_category(error: &CatalogError) -> MaintenanceAuthorityCategory {
     match error {
         CatalogError::Database(redis) => {
-            // redis-rs wraps the I/O error behind a shared pointer, so the
-            // `source()` chain never downcasts to `std::io::Error`; ask the
-            // library directly whether this was a reply deadline.
             if redis.is_timeout() {
                 MaintenanceAuthorityCategory::Timeout
-            } else if redis
-                .detail()
-                .is_some_and(|detail| detail.contains("WRONGTYPE"))
-                || redis.category() == "type error"
-            {
+            } else if redis.is_type_error() {
                 MaintenanceAuthorityCategory::WrongType
             } else if redis.code() == Some("LOADING") {
                 MaintenanceAuthorityCategory::RedisLoading

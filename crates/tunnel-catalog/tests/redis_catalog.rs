@@ -4,6 +4,11 @@
 //! external authority. The M1 harness runs it explicitly with a disposable
 //! primary and a unique namespace; a missing URL is an error, never a pass.
 
+#[path = "support/mod.rs"]
+mod support;
+
+use crate::support::redis;
+
 use chrono::{Duration, Utc};
 use std::collections::BTreeSet;
 use tunnel_catalog::{
@@ -2402,4 +2407,46 @@ async fn redis_pinned_service_observes_current_memberships_and_device_revocation
     let revoked = pin(None, tenant).await;
     assert!(revoked.device.is_none() && revoked.grant.is_none());
     catalog.cleanup_fixture_namespace().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn fixture_cleanup_deletes_a_key_above_the_shared_command_budget() {
+    let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("Redis primary fixture");
+    let namespace = format!("test-cleanup-large-key-{}", Uuid::new_v4());
+    let catalog = RedisCatalog::connect_for_recovery(&url, &namespace, "cleanup-large-key")
+        .await
+        .expect("connect Redis catalog");
+    catalog
+        .activate_deployment_incarnation()
+        .await
+        .expect("activate fixture incarnation");
+
+    let key = format!(
+        "tunnel-catalog:{namespace}:large:{}",
+        "k".repeat(4 * 1024 * 1024 + 1)
+    );
+    let client = redis::Client::open(&url).expect("open Redis client");
+    let direct = client
+        .get_multiplexed_async_connection()
+        .await
+        .expect("connect Redis client");
+    let _: () = direct
+        .run_leased(
+            redis_transport::Request::new("SET")
+                .arg(&key)
+                .arg("fixture cleanup payload"),
+        )
+        .await
+        .expect("insert oversized scoped key through a verified lease");
+
+    catalog
+        .cleanup_fixture_namespace()
+        .await
+        .expect("cleanup uses its verified lease for the oversized DEL");
+    let remaining: u64 = direct
+        .run_leased(redis_transport::Request::new("EXISTS").arg(&key))
+        .await
+        .expect("check the oversized scoped key was deleted");
+    assert_eq!(remaining, 0);
 }

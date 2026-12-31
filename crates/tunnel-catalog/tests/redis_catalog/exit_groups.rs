@@ -1,6 +1,6 @@
 use super::*;
+use crate::support::redis::{self as redis, AsyncCommands};
 use chrono::{Duration, Utc};
-use redis::AsyncCommands;
 use std::collections::BTreeSet;
 use tunnel_catalog::{
     Catalog, CatalogError, CredentialRecord, FixtureDevice, OwnerClaimRequest, ServiceOwnerQuery,

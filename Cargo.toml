@@ -4,7 +4,6 @@ exclude = [
     "vendor/eventsource-stream",
     "vendor/quinn-proto",
     "vendor/h3",
-    "vendor/redis",
     "vendor/rustls",
 ]
 members = [
@@ -12,7 +11,6 @@ members = [
     "crates/mesh-cache-distributed",
     "crates/mesh-coordination",
     "crates/mesh-http",
-    "crates/mesh-redis",
     "crates/mesh-transport",
     "crates/mesh-test-support",
     "crates/ninep-wire",
@@ -166,7 +164,7 @@ libraries = [
     "ninep-wire",
     "redis-transport",
 ]
-compatibility = ["mesh-redis"]
+compatibility = []
 fixtures = ["mesh-test-support"]
 protocol-patches = ["h3", "h3-quinn", "quinn-proto"]
 
@@ -210,8 +208,6 @@ eventsource-stream = { path = "vendor/eventsource-stream" }
 h3 = { path = "vendor/h3" }
 h3-quinn = { path = "vendor/h3-quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
-# The Redis Tokio client builds a fresh TLS configuration for every dial.
-redis = { path = "vendor/redis" }
 # Start post-handshake TLS receive buffers compact and grow on demand.
 rustls = { path = "vendor/rustls" }
 # Our patch: a WebSocket on which nothing moves keeps no buffers.

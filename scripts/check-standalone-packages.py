@@ -10,11 +10,10 @@ ROOT = Path(__file__).resolve().parents[1]
 package_paths = runpy.run_path(str(ROOT / "scripts" / "rust_packages.py"))["package_paths"]
 
 # Each profile is a separate invocation. In particular, enabling transport
-# replaces the Redis Twin adapter in the shared contract test.
+# selects the production client in the shared Redis contract test.
 PROFILES = {
     "redis-contract-probe": ("upstream", "upstream,transport"),
     "mesh-coordination-model-tests": ("", "redis"),
-    "redis-budgets": ("", "peak-allocation"),
     "mesh-cache-budgets": ("", "peak-allocation"),
 }
 

@@ -2,27 +2,19 @@
 
 [AU-CATALOG-PROOF-01](../../../docs/tasks.md#switchyard-connection-and-adapter-checks)
 covers the `Carrier::Batches` path in
-[batch.rs](../../../crates/tunnel-catalog/src/redis/batch.rs).
-The verifier pins the entire checked-out file, including the owned script
-adapter from `8855727c` and the read-only transport diagnostics accessor.
-It checks both carrier branches of that accessor in source. The Lean and
-Kani models cover the batcher's ticket and queue transitions. Historical
-comparisons use two earlier snapshots from Git. See
-[local evidence](#local-evidence) for each run's scope.
+[batch.rs](../../../crates/tunnel-catalog/src/redis/batch.rs)
+at `629b89f40f49675ed06aeb7ce0b0b6be63740af7`. Run
+`verify.py --source 629b89f4 WORK_DIR` to reproduce the previous batcher
+proof using the pinned Git source. The checkout guard still checks the
+reviewed source digest. The current `redis-transport` catalog carrier needs
+a new source review before its proof can be pinned. See
+[local evidence](#local-evidence) for the scope of each previous run.
 
 | Source | Check reply counts before delivery | Candidates examined per gather |
 | --- | --- | --- |
-| Default, checked-out source | Yes | At most 256, including the first |
+| `--source 629b89f4` | Yes | At most 256, including the first |
 | `--source 356dab14` | Yes | No bound under replenishment |
 | `--source d7223d51` | No | No bound under replenishment |
-
-The owned single-command entry point passes Redis scripts to the same queue.
-Its call to `Batches::ask` uses the handle deadline and the same `Work::One`
-variant. The Rust bodies extracted by the verifier are byte-for-byte
-identical to those at `629b89f4`. The extracted adapter proof covers
-the borrowed `ConnectionLike` methods. Production unit tests cover the
-[new adapter](../../../crates/tunnel-catalog/src/redis/batch.rs#L150),
-including queue cancellation, buffer ownership and nested Redis errors.
 
 Dispatch means winning the `SENT` ticket and selecting work for a batch.
 A lost answer after that point is ambiguous for an outcome-sensitive write.
@@ -32,15 +24,15 @@ A lost answer after that point is ambiguous for an outcome-sensitive write.
 | Boundary | What the wrapper establishes |
 | --- | --- |
 | [Ticket](../../../crates/tunnel-catalog/src/redis/batch.rs#L73) | At most one strong compare-exchange from `WAITING` wins per ticket. Only `SENT` and `GIVEN_UP` compete. Neither can be overwritten. Any number of subsequent attempts adds zero dispatches. |
-| [Caller](../../../crates/tunnel-catalog/src/redis/batch.rs#L207) | `has_sent()` tries to give up. A false result precludes any subsequent dispatch on that ticket. A true result means the driver won. The later acquire load after a failed compare-exchange sees a terminal word. |
-| [Adapter](../../../crates/tunnel-catalog/src/redis/batch.rs#L280) | Both request methods pass the handle deadline to `ask`. They clone the command or pipeline. The pipeline keeps its offset and count. A successful single returns the last value of its own group. |
-| [Selection](../../../crates/tunnel-catalog/src/redis/batch.rs#L417) | A receiver observed closed or an item sampled at or after its deadline skips the driver's claim. A previously cancelled ticket also fails. The item is removed and a timeout is attempted. Skipping the claim alone leaves a fresh word waiting. |
-| [FIFO](../../../crates/tunnel-catalog/src/redis/batch.rs#L404) | In receive order, the selected prefix followed by the eligible portion of the unprocessed suffix equals the eligible input. A nonfitting head is deferred **before** its eligibility check, then reconsidered first. Pipelines stand alone. Rejection costs one scan step. Up to 64 commands can win, and the 16 KiB test uses estimated sizes. A large first single can go alone. |
-| [Replies](../../../crates/tunnel-catalog/src/redis/batch.rs#L480) | For ordered, exact-sized successful results, accepted single `i` owns `[i, i+1)` within its call, starting at zero. A lone pipeline forwards its own `offset` and `count` and owns the entire returned group for `[offset, offset+count)`. Splitting work and senders keeps their order. Reversing the senders and popping answers preserves the pairing. A failed send still consumes that sender's group. |
+| [Caller](../../../crates/tunnel-catalog/src/redis/batch.rs#L192) | `has_sent()` tries to give up. A false result precludes any subsequent dispatch on that ticket. A true result means the driver won. The later acquire load after a failed compare-exchange sees a terminal word. |
+| [Adapter](../../../crates/tunnel-catalog/src/redis/batch.rs#L257) | Both request methods pass the handle deadline to `ask`. They clone the command or pipeline. The pipeline keeps its offset and count. A successful single returns the last value of its own group. |
+| [Selection](../../../crates/tunnel-catalog/src/redis/batch.rs#L394) | A receiver observed closed or an item sampled at or after its deadline skips the driver's claim. A previously cancelled ticket also fails. The item is removed and a timeout is attempted. Skipping the claim alone leaves a fresh word waiting. |
+| [FIFO](../../../crates/tunnel-catalog/src/redis/batch.rs#L381) | In receive order, the selected prefix followed by the eligible portion of the unprocessed suffix equals the eligible input. A nonfitting head is deferred **before** its eligibility check, then reconsidered first. Pipelines stand alone. Rejection costs one scan step. Up to 64 commands can win, and the 16 KiB test uses estimated sizes. A large first single can go alone. |
+| [Replies](../../../crates/tunnel-catalog/src/redis/batch.rs#L457) | For ordered, exact-sized successful results, accepted single `i` owns `[i, i+1)` within its call, starting at zero. A lone pipeline forwards its own `offset` and `count` and owns the entire returned group for `[offset, offset+count)`. Splitting work and senders keeps their order. Reversing the senders and popping answers preserves the pairing. A failed send still consumes that sender's group. |
 
-The [lane](../../../crates/tunnel-catalog/src/redis/lane.rs#L1576) sets
+The [lane](../../../crates/tunnel-catalog/src/redis/lane.rs#L1557) sets
 `send_before` before running an operation. This resets a stale ticket even
-if the future never runs. [Batches::ask](../../../crates/tunnel-catalog/src/redis/batch.rs#L254)
+if the future never runs. [Batches::ask](../../../crates/tunnel-catalog/src/redis/batch.rs#L231)
 installs a fresh ticket on **first poll**, before reserving queue space.
 It shares that ticket with the queued item. Classify on the same handle
 after the **last poll** and completion or cancellation of that ask, before
@@ -62,7 +54,7 @@ These schedules describe the wrapper with a synthetic clock and sink.
    `send` poll hands A to the sink at 2. There is no recheck before that
    poll. The strict cutoff applies at the per-item sample. A wall-clock
    cutoff at the CAS, first poll, write or execution is stronger.
-2. **First poll can precede acceptance.** [run](../../../crates/tunnel-catalog/src/redis/batch.rs#L380)
+2. **First poll can precede acceptance.** [run](../../../crates/tunnel-catalog/src/redis/batch.rs#L357)
    polls the send future once before spawning a pending continuation.
    In `first_poll_order_does_not_force_sink_acceptance_order` A is marked
    sent. At tick 1 the sink returns pending without accepting A. It
@@ -90,7 +82,7 @@ These schedules describe the wrapper with a synthetic clock and sink.
    The selected count stayed at one while the driver kept scanning. At
    `629b89f4` a claimed head can have at most 255 followers examined before
    handoff. An empty scan with more queued work calls `yield_now`. The
-   [production tests](../../../crates/tunnel-catalog/src/redis/batch.rs#L704)
+   [production tests](../../../crates/tunnel-catalog/src/redis/batch.rs#L601)
    exercise refill and the empty turn. The proof fixture covers selection
    only. Tokio can wait for a concurrent sender inside `try_recv`, and the
    clock can advance between any two samples.
@@ -140,31 +132,16 @@ treats closed and parse errors as lane loss. It omits the full lane policy.
 
 The [fixtures](rust/fixture.rs) supply single-argument length tags, byte
 ticks, a FIFO input, observable reply slots, an uninhabited alternate carrier
-and an identity `unconstrained` wrapper. Kani request proofs use checked inline
-`VecSlots` variants for zero through four elements; `proof_vec!` initializes a
-known variant directly. The reply-pair and reply-three proofs use Kani's
-standard `Vec` storage through `proof_vec_std!` for their reverse-pop path.
-Their exact extracted `distribute` body runs in a nested module with the
-standard vector type, while request proofs retain the finite inline vector
-model.
-Rust tests use `std::vec::Vec`. The projected `request` body keeps its
-production branches and changes only vector constructors.
-[Manual polls](rust/runtime.rs)
+and an identity `unconstrained` wrapper. [Manual polls](rust/runtime.rs)
 use a one-slot mailbox and an explicitly pausable sink. The adapter harnesses
 use a successful reservation and a permanently pending answer. They check
 the first poll, shared ticket and queued fields. The request harnesses use
 an independent expected sink call and symbolic answers. Only the executable
 Rust tests compose the adapter, selection, request, delivery and sentinel.
-The bounded queue holds two items behind the first. The four
-[FIFO checks](rust/fifo.rs) instantiate the same `next` and `gather` bodies.
-Kani uses a four-slot inline batch, enough for the first item plus both queue
-slots, and each FIFO proof checks that its overflow flag stays clear. The
-boundary and pipeline checks use single-writer ticket cells. The follower
-check keeps a shared `AtomicU8` ticket and observes timeout delivery. The
-separate `ticket` and `admission` checks also exercise the production ticket
-word. Kani aliases `Arc` to `Rc` in the single-threaded fixture to avoid
-reference-count atomics; the executable Rust tests use `std::sync::Arc` and
-the original `Vec` batch.
+The bounded queue holds two items behind the first. The three
+[FIFO checks](rust/fifo.rs) instantiate the same `next` and `gather` with
+inline atomic tickets and always-open recipients. The other selection checks
+and Rust regressions keep `Waiting` and real `Arc<Ticket>` sharing.
 
 The Kani inventory has 15 harnesses, 43 cover sites and 20 mutations.
 
@@ -173,7 +150,7 @@ The Kani inventory has 15 harnesses, 43 cover sites and 20 mutations.
 | `ticket` | Four independent dispatch or cancellation choices on one word | 5 | 4 |
 | `reset` | Prior sent or waiting, arbitrary new deadline | 4 | 2 |
 | `admission` | Open/closed, cancellation, optional byte deadline at tick 1 | 3 | 6 |
-| `fifo::follower` | Accepted single then independently cancelled or timed single | 3 | 3 |
+| `follower` | Accepted single then independently cancelled or timed single | 3 | 3 |
 | `fifo::boundary` | A, deferred pipeline with arbitrary `usize` offset and count, B. Includes both real shapes. | 2 | 3 |
 | `fifo::live_pipeline` | Transaction due after tick 1, then B | 2 | 2 |
 | `fifo::refused_pipeline` | Ordinary pipeline due at 0 or 1, timeout observed, then B | 2 | 2 |
@@ -225,36 +202,19 @@ using a budget of 256 for the integrated driver and the available queue
 length for the two older snapshots. The verifier checks the axiom reports
 for both comparisons. The small Kani queues cannot reach this limit.
 
-The correspondence outside the finite comparison is manual. Kani checks the
-shared ticket's sequential atomic behavior, while FIFO-only single-writer
-cells model the same transitions without shared access. The arguments assume
-a linearization order for strong CAS operations, ordinary integer arithmetic
-without overflow, successful allocation, a single gathering owner, and FIFO
-input. They exclude concurrent memory-model verification, Tokio scheduling,
-queue fairness and wakeups, encoding, transport, silence and reconnect
-behavior, Redis execution, replay above this wrapper and application side
-effects.
+The correspondence outside the finite comparison is manual. Kani checks
+sequential atomics. The arguments assume a linearization order for the
+strong CAS operations, ordinary integer arithmetic without overflow,
+successful allocation, a single gathering owner, and FIFO input. They
+exclude concurrent memory-model verification, Tokio scheduling, queue
+fairness and wakeups, encoding, transport, silence and reconnect behavior,
+Redis execution, replay above this wrapper and application side effects.
 
 ## Report checks
 
-The catalog and workspace runners share [property and summary
-validation](../../kani_reports.py) and [synthetic report fixtures](../../kani_fixtures.py).
-The catalog keeps its own exceptions for generated code and its checks
-against the historical reader.
-
 [reports.py](reports.py) wraps the private copy of the pinned reader in
-memory. A harness timeout fails as incomplete before its missing count fields
-are examined. A positive result rejects every unreachable assertion except the
-exact `kani::rustc_intrinsics::ptr_offset_from::<()>.assertion.1` property
-emitted by Kani 0.69.0's `Rc` lowering. That property remains counted in the
-report. The only unreachable harness-level exception is
-`batch::proofs::atomic_pipeline.panic.2`, Kani's panic endpoint for the
-reachable and proved `atomic pipeline result` assertion. Both exceptions stay
-counted; synthetic cases reject near matches and all other dead assertions or
-harness properties. An unreachable helper `.panic.N` endpoint is accepted
-because it records that the corresponding panic path cannot occur; it remains
-counted and identified in the report. Every distinct cover must still be
-satisfied. Both modes check
+memory. A positive result requires zero unreachable checks, including
+helper and closure assertions, and every distinct cover. Both modes check
 warnings, proof and unwind settings, unsupported-operation guards, unresolved
 statuses, IDs, counts and the run summary. A successful unsupported-operation
 guard alone cannot establish a proof. The audit also checks the expected
@@ -290,7 +250,7 @@ work=$(mktemp -d "$PWD/work/catalog.XXXXXXXX")
 pin=541dd60d651e31a79238f4a0b97217e0e3cbc25f
 git show "${pin}:formal/redis/verify-kani.py" > "$work/verify-kani.py"
 verify=formal/redis/catalog/verify.py
-python3 -I -B "$verify" "$work" --only audit
+python3 -I -B "$verify" "$work" --source 629b89f4 --only audit
 python3 -I -B "$verify" "$work" --only audit --source 356dab14
 python3 -I -B "$verify" "$work" --only audit --source d7223d51
 ```
@@ -305,7 +265,7 @@ designated assertion. The original snippet is restored after the controls.
 export PATH="$(dirname "$(rustup which --toolchain 1.100.1 rustc)"):$PATH"
 export CARGO_HOME="$work/tools/cargo"
 export TMPDIR="$work" CARGO_BUILD_JOBS=1 CARGO_TARGET_DIR="$work/target"
-python3 -I -B "$verify" "$work" --only rust --negative
+python3 -I -B "$verify" "$work" --source 629b89f4 --only rust --negative
 python3 -I -B "$verify" "$work" --only rust --negative --source 356dab14
 python3 -I -B "$verify" "$work" --only rust --negative --source d7223d51
 ```
@@ -329,7 +289,7 @@ export RUSTUP_HOME="$work/tools/rustup" CARGO_HOME="$work/tools/cargo"
 export RUSTUP_TOOLCHAIN=1.100.1 CARGO_TARGET_DIR="$work/target"
 rustup toolchain install 1.100.1 --profile minimal --no-self-update \
     --component rustfmt --component clippy
-python3 -I -B "$verify" "$work" --negative
+python3 -I -B "$verify" "$work" --source 629b89f4 --negative
 ```
 
 Run `--only rust` for Rust checks alone, `--only lean` for the three static
@@ -338,22 +298,14 @@ For a short Kani subset use `--only kani --harness adapter_pipeline
 --harness atomic_pipeline --negative`. Use one invocation at a time.
 
 The runner verifies both helper scripts by digest. It reuses the pinned
-item extractor, Kani JSON validator and Lean proof auditor. Kani has one job
-and a 30-second limit per harness by default. The bounded `admission` harness
-uses 60 seconds; `reply_pair`, `reply_three`, `atomic_pipeline`, `coalesced`,
-`adapter_pipeline` and `adapter_single` use 120 seconds. `ordinary_pipeline`
-uses 240 seconds after completing at 205.01 seconds under shared-host load.
-Pass
-`--timeout-seconds N` to override the limit for a diagnostic run. Each Lean
-process has one thread and a 30-second limit. An incomplete run, missing report,
-unreachable coverage target, unsupported reachable operation, unproved unwind,
-axiom dependency or unexpected inventory fails the corresponding positive check.
+item extractor, Kani JSON validator and Lean proof auditor. Kani has one
+job and a 30-second limit **per harness**. Each Lean process has one thread
+and a 30-second limit. An incomplete run, missing report, unreachable
+coverage target, unsupported reachable operation, unproved unwind, axiom
+dependency or unexpected inventory fails the corresponding positive check.
 With `--negative`, expect Kani to print `FAILED` for each deliberate change.
 Only the named counterexample in a complete run counts. Lean must fail on
-the specified proof diagnostic. Pass `--target-dir /path/to/existing/target`
-to reuse a warm Cargo target; the runner requires a real directory and keeps
-its private `work/catalog.*` staging directory separate. The originals stay
-untouched.
+the specified proof diagnostic. The originals stay untouched.
 
 ### Cleanup
 
@@ -370,28 +322,23 @@ unset TMPDIR CARGO_TARGET_DIR RUSTUP_HOME RUSTUP_TOOLCHAIN CARGO_HOME
 rm -r -- "$work"
 ```
 
-When `--target-dir` points to a shared target, leave that target in place and
-remove only this run's private `work/catalog.*` directory.
-
 ## Development limits
 
-The fixed Kani batch and vector fixtures remove allocator work from the
-bounded selection and request proofs. `fifo::follower` still proves the shared
-ticket and timeout outcome, while separate `ticket` and `admission` proofs
-cover the production `AtomicU8` transition behavior. Deadline representatives
-preserve the exact `Instant::now() < deadline` predicate for every input byte.
-The finite queue has at most two queued entries plus the initial item; it
-does not establish behavior for a larger Kani queue. No workspace build,
-live Redis, hosted CI or deployment is part of this check.
+A three-item check with shared tickets initially hit 20 seconds. With
+smaller payload tags the shared-ticket boundary passed, including its
+control. Additional trials with the pipeline at the head, shared tickets
+and allocated payloads hit 30 seconds, both together and separately. Those
+trials are inconclusive. The listed FIFO harnesses instead keep each word
+inline and split the two deadline domains. The Rust table covers those
+cases with shared tickets. No workspace build, live Redis, hosted CI or
+deployment is part of this check.
 
 ## Local evidence
 
 ### Bounded scan integration
 
 The integration combines the batcher at `629b89f4` with the adapter
-checks at `2da5bf7f`. The catalog diagnostics accessor is included in the
-whole-file source pin and separately checked as a read-only carrier
-projection. The scan comparison has four negative Rust controls.
+checks at `2da5bf7f`. The scan comparison has four negative Rust controls.
 They stop a turn one item early, charge a refused head twice, let one extra
 item through, or make the budget depend on accepted work. Lean controls
 include preserving the scan budget on refusal, admitting a 257th item and
@@ -399,7 +346,7 @@ reducing the budget only for a closed head. These checks complement
 the production refill test, which exercises the real Tokio channel.
 
 The checkout pin is SHA-256
-`bdd0ef6a8b431fa341472bc2e579f5fc9855b2e67af7bee41104a27255e6f8d1`.
+`a13e2b1b849fd8c047f329cdf118bd61837212dfc6d9041c6cdeab4ede1a0279`.
 The `4fe466bd` source audit passed on all three inputs, including 52 synthetic report
 checks per input. As separate negative checks, the default refused both
 historical snapshots and a changed byte string. The audit rejected each
@@ -413,48 +360,8 @@ also showed that recording only winners could conceal the difference
 between consuming 256 then 1 and consuming 255 then 2 on a closed head.
 The four traces above now check consumption as well as winners.
 
-The 2026-12-29 FIFO Kani follow-up is below. An unfiltered
-`verify.py --negative` attempt passed its Rust and Lean checks but did not
-clear all Kani harnesses. This follow-up records the four FIFO harnesses and
-does not claim all 15. The earlier runs below cover different production and
-proof sources.
-
-### FIFO solver follow-up
-
-On `c4d5e38b` with the pinned macOS Kani 0.69.0 and CBMC 6.11.0 tools, this
-selected negative run completed all four FIFO proofs and their mutations:
-
-```sh
-python3 -I -B formal/redis/catalog/verify.py "$work" --only kani \
-    --harness fifo::boundary \
-    --harness fifo::live_pipeline \
-    --harness fifo::refused_pipeline \
-    --harness fifo::follower --negative
-```
-
-| Kani harness | Reached covers | Solver seconds |
-| --- | ---: | ---: |
-| `fifo::boundary` | 3 / 3 | 3.952 |
-| `fifo::live_pipeline` | 2 / 2 | 1.040 |
-| `fifo::refused_pipeline` | 2 / 2 | 0.782 |
-| `fifo::follower` | 3 / 3 | 2.923 |
-
-All four mutations failed on their named diagnostics. The positive reports
-had only classified unreachable panic endpoints: 4 for boundary, 5 for live
-pipeline, 1 for refused pipeline and 1 for follower. The report check still
-rejects every unreachable assertion and every unclassified check.
-
-The Kani batch has four inline slots for the initial item and the two queued
-items in these models. Each proof checks the overflow flag. `sampled_deadline`
-maps each arbitrary byte deadline to a representative with the same sampled
-`now < due` result. The follower's shared ticket and timeout are observed
-through static atomic words. These proofs do not model concurrent memory
-ordering, a full 256-entry queue or live Redis.
-
-The unfiltered Kani run did not complete in this follow-up: `coalesced`
-reached its 30-second harness timeout, and other root harnesses had separate
-cover, unwind or report issues. The focused results above do not clear those
-remaining harnesses.
+The combined rerun awaits the shared build slot. The earlier runs below
+cover different production and proof sources.
 
 ### Review follow-up
 
@@ -505,41 +412,3 @@ The Lean controls change cutoff, classification, deferral, selection order,
 pipeline isolation, offset/count, answer consumption and the batch limit used
 for comparison. Separate source-guard checks refused altered file and helper
 bytes, missing or duplicate methods and duplicate section markers.
-
-### Kani completeness follow-up
-
-On the `dff33ed7` baseline with Kani 0.69.0 and CBMC 6.11.0, request proofs
-use the four-slot inline vector model. Reply-pair and reply-three use standard
-`Vec` storage and the exact extracted `distribute` body. The source audit
-accepted 60 synthetic reports and checked all 15 harnesses, 43 cover sites and
-20 Kani mutation sites.
-
-All 15 positive harnesses completed in individual timeout groups or a focused
-diagnostic run. Every required cover was reached:
-
-| Harness | Covers | Solver seconds |
-| --- | ---: | ---: |
-| `fifo::boundary` | 3 / 3 | 4.537 |
-| `fifo::live_pipeline` | 2 / 2 | 1.085 |
-| `fifo::refused_pipeline` | 2 / 2 | 1.453 |
-| `fifo::follower` | 3 / 3 | 1.624 |
-| `ticket` | 4 / 4 | 3.501 |
-| `first_poll` | 2 / 2 | 0.117 |
-| `reset` | 2 / 2 | 1.556 |
-| `admission` | 6 / 6 | 20.562 |
-| `reply_pair` | 4 / 4 | 3.218 |
-| `reply_three` | 2 / 2 | 19.028 |
-| `coalesced` | 2 / 2 | 81.586 |
-| `atomic_pipeline` | 2 / 2 | 55.429 |
-| `adapter_pipeline` | 4 / 4 | 13.743 |
-| `adapter_single` | 3 / 3 | 6.957 |
-| `ordinary_pipeline` | 2 / 2 | 205.008 |
-
-`ordinary_pipeline` timed out at 120 seconds in the grouped run, then passed
-with both covers in a focused 240-second run. The committed default cap is
-240 seconds from that measurement. The full `--only kani --negative` run
-stopped before mutation controls because of the grouped timeout. Therefore all
-positive properties and covers have passed, but the 20 Kani mutation controls
-remain unverified in this follow-up. The host's free space fell below the
-pinned helper's 7 GiB start gate during the parent workspace Rust run, so no
-further solver invocation was started here.

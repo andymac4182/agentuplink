@@ -4,8 +4,9 @@
 //! script and the one with the quick body in front of it inside one script,
 //! with one clock, and compares the replies and the errors.
 use super::super::service_owners::{DEVICE_ONCE_SOURCE, DEVICE_SOURCE};
+use super::super::{REDIS_OPERATION_TIMEOUT, command, recovery::RecoveryConnection};
 use super::CONSUMER_DEVICE;
-use redis::Value;
+use redis_transport::{Decode, Value};
 
 const TENANT: &str = "00000001-0000-4000-8000-000000000001";
 const USER: &str = "00000002-0000-4000-8000-000000000001";
@@ -172,52 +173,60 @@ impl Names {
     }
 
     /// A working catalog, in place of whatever the last case left.
-    fn write(&self, pipe: &mut redis::Pipeline) {
+    fn write(&self, pipe: &mut command::Pipeline) {
         for (key, fields) in self.hashes() {
-            pipe.del(&key).ignore();
-            pipe.hset_multiple(&key, &fields).ignore();
+            pipe.cmd("DEL").arg(&key).ignore();
+            let mut args = vec![key];
+            for (field, value) in fields {
+                args.push(field.to_owned());
+                args.push(value);
+            }
+            pipe.cmd("HSET").arg(&args).ignore();
         }
         for (key, value) in self.strings() {
-            pipe.set(&key, value).ignore();
+            pipe.cmd("SET").arg(&key).arg(value).ignore();
         }
         for (key, member) in self.sets() {
-            pipe.del(&key).ignore();
-            pipe.sadd(&key, member).ignore();
+            pipe.cmd("DEL").arg(&key).ignore();
+            pipe.cmd("SADD").arg(&key).arg(member).ignore();
         }
-        pipe.del(self.key(&format!("tenant:{OTHER}"))).ignore();
-        pipe.del(self.key(&format!("membership:{OTHER}:{USER}")))
+        pipe.cmd("DEL")
+            .arg(self.key(&format!("tenant:{OTHER}")))
+            .ignore();
+        pipe.cmd("DEL")
+            .arg(self.key(&format!("membership:{OTHER}:{USER}")))
             .ignore();
     }
 
     /// Damage one thing and say what.
-    fn damage(&self, dice: &mut Dice, pipe: &mut redis::Pipeline) -> String {
+    fn damage(&self, dice: &mut Dice, pipe: &mut command::Pipeline) -> String {
         let (hashes, strings, sets) = (self.hashes(), self.strings(), self.sets());
         match dice.below(12) {
             0..=6 => {
                 let (key, fields) = &hashes[dice.below(hashes.len())];
                 let field = fields[dice.below(fields.len())].0;
                 if dice.below(4) == 0 {
-                    pipe.hdel(key, field).ignore();
+                    pipe.cmd("HDEL").arg(key).arg(field).ignore();
                     format!("{key} without {field}")
                 } else {
                     let value = dice.one(ODD);
-                    pipe.hset(key, field, value).ignore();
+                    pipe.cmd("HSET").arg(key).arg(field).arg(value).ignore();
                     format!("{key} {field} = {value}")
                 }
             }
             7 => {
                 let (key, _) = &strings[dice.below(strings.len())];
                 if dice.below(2) == 0 {
-                    pipe.del(key).ignore();
+                    pipe.cmd("DEL").arg(key).ignore();
                     format!("no {key}")
                 } else {
-                    pipe.set(key, "x").ignore();
+                    pipe.cmd("SET").arg(key).arg("x").ignore();
                     format!("{key} = x")
                 }
             }
             8 => {
                 let (key, member) = &sets[dice.below(sets.len())];
-                pipe.srem(key, *member).ignore();
+                pipe.cmd("SREM").arg(key).arg(*member).ignore();
                 format!("{key} without {member}")
             }
             9 => {
@@ -229,35 +238,38 @@ impl Names {
                     .chain(sets.iter().map(|(key, _)| key))
                     .collect();
                 let key = keys[dice.below(keys.len())];
-                pipe.del(key).ignore();
+                pipe.cmd("DEL").arg(key).ignore();
                 if dice.below(3) == 0 {
                     return format!("no {key}");
                 }
-                pipe.rpush(key, "x").ignore();
+                pipe.cmd("RPUSH").arg(key).arg("x").ignore();
                 format!("{key} is a list")
             }
             10 => {
                 let tenant = dice.one(ODD_TENANTS);
-                pipe.sadd(self.key(&format!("idx:user_tenants:{USER}")), tenant)
+                pipe.cmd("SADD")
+                    .arg(self.key(&format!("idx:user_tenants:{USER}")))
+                    .arg(tenant)
                     .ignore();
                 let active = dice.one(&["1", "0"]);
-                pipe.hset(self.key(&format!("tenant:{tenant}")), "active", active)
+                pipe.cmd("HSET")
+                    .arg(self.key(&format!("tenant:{tenant}")))
+                    .arg("active")
+                    .arg(active)
                     .ignore();
-                pipe.hset(
-                    self.key(&format!("membership:{tenant}:{USER}")),
-                    "active",
-                    "1",
-                )
-                .ignore();
+                pipe.cmd("HSET")
+                    .arg(self.key(&format!("membership:{tenant}:{USER}")))
+                    .arg("active")
+                    .arg("1")
+                    .ignore();
                 format!("tenant {tenant:?} too, active {active}")
             }
             _ => {
-                pipe.hset(
-                    self.key(&format!("device:{TENANT}:{DEVICE}")),
-                    "note",
-                    "kept",
-                )
-                .ignore();
+                pipe.cmd("HSET")
+                    .arg(self.key(&format!("device:{TENANT}:{DEVICE}")))
+                    .arg("note")
+                    .arg("kept")
+                    .ignore();
                 "nothing that is read".into()
             }
         }
@@ -299,7 +311,7 @@ impl Names {
 
 /// The ordinary answer, the new one and the quick body's own, each as
 /// `[1, reply]` or `[0, error]`.  All three see one clock.
-fn side_by_side(ordinary: &str, new: &str, quick: &str) -> redis::Script {
+fn side_by_side(ordinary: &str, new: &str, quick: &str) -> String {
     let mut source = String::from(
         "local clock = redis.call('TIME')\nclock = {ARGV[#ARGV - 1], ARGV[#ARGV]}\n\
          ARGV[#ARGV] = nil ARGV[#ARGV] = nil\n",
@@ -320,7 +332,65 @@ end
 return {run(ordinary), run(new), run(quick)}
 "#,
     );
-    redis::Script::new(&source)
+    source
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum ObservedValue {
+    Status(Vec<u8>),
+    Integer(i64),
+    Bulk(Vec<u8>),
+    Null,
+    NullArray,
+    Array(Vec<ObservedValue>),
+    Error(String),
+}
+
+fn observed(value: Value<'_>) -> ObservedValue {
+    match value {
+        Value::Status(bytes) => ObservedValue::Status(bytes.to_vec()),
+        Value::Integer(number) => ObservedValue::Integer(number),
+        Value::Bulk(bytes) => ObservedValue::Bulk(bytes.to_vec()),
+        Value::Null => ObservedValue::Null,
+        Value::NullArray => ObservedValue::NullArray,
+        Value::Array(values) => ObservedValue::Array(values.map(observed).collect()),
+        Value::Error(error) => ObservedValue::Error(error.code().unwrap_or("OTHER").to_owned()),
+    }
+}
+
+async fn run_pipeline(
+    connection: &mut RecoveryConnection,
+    pipeline: command::Pipeline,
+) -> Result<(), crate::CatalogError> {
+    let Some((request, ignored)) = pipeline.request() else {
+        return Ok(());
+    };
+    let reply = connection
+        .run(request, super::super::REDIS_OPERATION_TIMEOUT)
+        .await?;
+    let mut values = reply.values();
+    for _ in ignored {
+        let value = values.next().ok_or_else(|| {
+            crate::CatalogError::Serialization("once-test pipeline reply shape".into())
+        })?;
+        command::decode::<()>(value).map_err(crate::CatalogError::from)?;
+    }
+    if values.next().is_some() {
+        return Err(crate::CatalogError::Serialization(
+            "once-test pipeline reply shape".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn outcome(values: Vec<Value<'_>>) -> (i64, ObservedValue) {
+    let [status, reply]: [Value<'_>; 2] = values
+        .try_into()
+        .expect("the side-by-side script returns status and reply");
+    (
+        command::decode(status).expect("integer answer status"),
+        observed(reply),
+    )
 }
 
 /// What the quick body leaves out of a listing: other services of the device,
@@ -330,9 +400,7 @@ return {run(ordinary), run(new), run(quick)}
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn each_key_once_answers_as_the_ordinary_scripts_do() {
     let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("TUNNEL_CATALOG_REDIS_URL");
-    let client = redis::Client::open(url).expect("client");
-    let mut connection = client
-        .get_multiplexed_async_connection()
+    let mut connection = super::super::recovery::open_test_connection(&url)
         .await
         .expect("connect");
     let names = Names {
@@ -358,29 +426,29 @@ async fn each_key_once_answers_as_the_ordinary_scripts_do() {
         for _ in 0..4 {
             dice.below(2);
         }
-        let mut pipe = redis::pipe();
+        let mut pipe = command::pipeline();
         names.write(&mut pipe);
-        pipe.query_async::<()>(&mut connection)
-            .await
-            .expect("write");
+        run_pipeline(&mut connection, pipe).await.expect("write");
         let mut damage = Vec::new();
         if let Some((key, field, value)) = single.get(case) {
             // First every field alone with every value, and without one.
-            let mut pipe = redis::pipe();
+            let mut pipe = command::pipeline();
             match value {
-                Some(value) => pipe.hset(key, field, *value),
-                None => pipe.hdel(key, field),
-            };
-            pipe.query_async::<()>(&mut connection)
-                .await
-                .expect("damage");
+                Some(value) => {
+                    pipe.cmd("HSET").arg(key).arg(*field).arg(*value).ignore();
+                }
+                None => {
+                    pipe.cmd("HDEL").arg(key).arg(*field).ignore();
+                }
+            }
+            run_pipeline(&mut connection, pipe).await.expect("damage");
             damage.push(format!("{key} {field} = {value:?}"));
         } else {
             for _ in 0..[0, 1, 1, 1, 2, 2, 3, 4][dice.below(8)] {
-                let mut pipe = redis::pipe();
+                let mut pipe = command::pipeline();
                 damage.push(names.damage(&mut dice, &mut pipe));
                 // Refused where an earlier damage left a key of another type.
-                let _ = pipe.query_async::<()>(&mut connection).await;
+                let _ = run_pipeline(&mut connection, pipe).await;
             }
         }
         // Redis's clock beside the caller's, up to both limits and past them.
@@ -406,51 +474,61 @@ async fn each_key_once_answers_as_the_ordinary_scripts_do() {
         let clock = [now.div_euclid(1_000_000), now.rem_euclid(1_000_000)].map(|n| n.to_string());
         let at = AT.to_string();
         let (keys, args) = names.consumer_call(&mut dice, &at, plain);
-        let mut call = script.prepare_invoke();
-        for key in &keys {
-            call.key(key);
-        }
-        for arg in args.iter().chain(&clock) {
-            call.arg(arg);
-        }
-        let [ordinary, new, quick]: [(i64, Value); 3] = call
-            .invoke_async::<Vec<(i64, Value)>>(&mut connection)
+        let mut call_args = args.clone();
+        call_args.extend(clock);
+        let request = super::super::eval_command(&script, &keys, &call_args).request();
+        let reply = connection
+            .run(request, REDIS_OPERATION_TIMEOUT)
             .await
-            .expect("three answers")
-            .try_into()
             .expect("three answers");
+        let responses: Vec<Vec<Value<'_>>> =
+            Decode::decode(reply.value()).expect("three side-by-side answers");
+        let [ordinary, new, quick]: [Vec<Value<'_>>; 3] =
+            responses.try_into().expect("three side-by-side answers");
+        let (ordinary_status, ordinary_reply) = outcome(ordinary);
+        let (new_status, new_reply) = outcome(new);
+        let (quick_status, quick_reply) = outcome(quick);
         let about = format!("case {case}, clock {ahead}: {damage:?} {args:?}");
-        assert_eq!(new, ordinary, "{about}");
-        let left = quick == (1, Value::BulkString(b"nothing".to_vec()));
+        assert_eq!(
+            (new_status, &new_reply),
+            (ordinary_status, &ordinary_reply),
+            "{about}"
+        );
+        let left = quick_status == 1 && quick_reply == ObservedValue::Bulk(b"nothing".to_vec());
         if !left {
             // What the quick body says, or trips over, the ordinary script
             // says too.
-            assert_eq!(quick, ordinary, "{about}");
+            assert_eq!(
+                (quick_status, quick_reply),
+                (ordinary_status, ordinary_reply),
+                "{about}"
+            );
         }
-        seen[match (ordinary.0, left) {
+        seen[match (ordinary_status, left) {
             (1, false) => 0,
             (1, true) => 1,
             _ => 2,
         }] += 1;
     }
-    let mut pipe = redis::pipe();
+    let mut pipe = command::pipeline();
     for (key, _) in names.hashes() {
-        pipe.del(key).ignore();
+        pipe.cmd("DEL").arg(key).ignore();
     }
     for (key, _) in names.strings() {
-        pipe.del(key).ignore();
+        pipe.cmd("DEL").arg(key).ignore();
     }
     for (key, _) in names.sets() {
-        pipe.del(key).ignore();
+        pipe.cmd("DEL").arg(key).ignore();
     }
     for tenant in ODD_TENANTS {
-        pipe.del(names.key(&format!("tenant:{tenant}"))).ignore();
-        pipe.del(names.key(&format!("membership:{tenant}:{USER}")))
+        pipe.cmd("DEL")
+            .arg(names.key(&format!("tenant:{tenant}")))
+            .ignore();
+        pipe.cmd("DEL")
+            .arg(names.key(&format!("membership:{tenant}:{USER}")))
             .ignore();
     }
-    pipe.query_async::<()>(&mut connection)
-        .await
-        .expect("clean");
+    run_pipeline(&mut connection, pipe).await.expect("clean");
     println!("quick, left to the ordinary script, failed: {seen:?}");
     // The comparison is worth something only if every way was taken often.
     assert!(seen.iter().all(|count| *count >= cases / 100));

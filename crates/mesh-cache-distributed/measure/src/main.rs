@@ -1,7 +1,6 @@
 //! Single-threaded, deterministic probes of the public cache operations.
 
 mod budget_policy;
-#[path = "../../../redis-twin/measure/src/meter.rs"]
 #[allow(
     dead_code,
     reason = "The shared probe also supports disjoint windows and batch limits"

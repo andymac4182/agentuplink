@@ -1,4 +1,4 @@
-#[path = "../../../crates/redis-twin/measure/src/budget_policy.rs"]
+#[path = "../../../crates/mesh-cache-distributed/measure/src/budget_policy.rs"]
 mod budget_policy;
 
 #[kani::proof]

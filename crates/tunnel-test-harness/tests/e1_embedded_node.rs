@@ -40,6 +40,7 @@
 //! key and token is generated for the run.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use redis_transport::Request as RedisRequest;
 use std::{
     env, fs,
     net::SocketAddr,
@@ -48,6 +49,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tunnel_test_harness::redis_fixture;
 
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
@@ -3057,22 +3059,24 @@ async fn embedded_relay_behind_envoy_serves_a_key_proof_device_across_three_host
     let namespace = format!("test-e1-embedded-{suffix}");
     let username = format!("e1-authority-{suffix}");
     let password = Uuid::new_v4().simple().to_string();
-    let mut admin = redis::Client::open(upstream_url.as_str())
+    let mut admin = redis_fixture::Client::open(upstream_url.as_str())
         .expect("admin Redis client")
-        .get_multiplexed_async_connection()
+        .connect()
         .await
         .expect("admin Redis connection");
-    redis::cmd("ACL")
-        .arg("SETUSER")
-        .arg(&username)
-        .arg("reset")
-        .arg("on")
-        .arg(format!(">{password}"))
-        .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
-        .arg(&[
-            "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
-        ])
-        .query_async::<()>(&mut admin)
+    admin
+        .query::<()>(
+            RedisRequest::new("ACL")
+                .arg("SETUSER")
+                .arg(&username)
+                .arg("reset")
+                .arg("on")
+                .arg(format!(">{password}"))
+                .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
+                .args([
+                    "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
+                ]),
+        )
         .await
         .expect("create the publisher ACL user");
     let outcome: Gate = async {
@@ -3152,10 +3156,8 @@ async fn embedded_relay_behind_envoy_serves_a_key_proof_device_across_three_host
         result
     }
     .await;
-    let _: redis::RedisResult<i64> = redis::cmd("ACL")
-        .arg("DELUSER")
-        .arg(&username)
-        .query_async(&mut admin)
+    let _: std::result::Result<i64, redis_transport::Error> = admin
+        .query(RedisRequest::new("ACL").arg("DELUSER").arg(&username))
         .await;
     outcome.expect("E1-10 embedded deployment acceptance");
 }

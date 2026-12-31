@@ -1,4 +1,4 @@
-"""Speed beside today's client on a Redis of its own, over TLS and loopback."""
+"""Speed of shared and leased connections on Redis over TLS and loopback."""
 
 import os
 import shutil

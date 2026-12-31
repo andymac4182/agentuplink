@@ -4,8 +4,11 @@
 //! an operator-provided Redis primary.  The harness supplies
 //! `TUNNEL_CATALOG_REDIS_URL`; every test uses a disposable namespace.
 
+#[path = "support/mod.rs"]
+mod support;
+
+use crate::support::redis::{self as redis, AsyncCommands};
 use chrono::{Duration, Utc};
-use redis::AsyncCommands;
 use std::collections::BTreeSet;
 use tunnel_catalog::{
     AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest, Catalog, CatalogFixture,

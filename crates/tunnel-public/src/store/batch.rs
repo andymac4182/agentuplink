@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-use redis::aio::ConnectionManager;
+use redis_transport::{Decode, PreparedScript};
 
 use super::{Loaded, Store, StoreError};
 
@@ -26,55 +26,17 @@ while at <= #ARGV do
 end
 ";
 
-// redis::Script exposes the hash but keeps the source private. Keep the
-// same two strings so a miss can run EVAL directly, without SCRIPT LOAD.
-struct CommitScript {
-    source: String,
-    hash: String,
-}
-
-impl CommitScript {
-    fn new(result: &str) -> Self {
-        let source = format!("{APPLY}{result}");
-        let hash = redis::Script::new(&source).get_hash().to_owned();
-        Self { source, hash }
-    }
-
-    fn get_hash(&self) -> &str {
-        &self.hash
-    }
-
-    #[cold]
-    fn eval(&self, cached: redis::Cmd) -> redis::Cmd {
-        // The key count, KEYS and ARGV must be byte-identical, including
-        // the empty comparison marker and any repeated final count key.
-        let mut fields = cached.args_iter().map(|arg| match arg {
-            redis::Arg::Simple(bytes) => bytes,
-            _ => unreachable!("batch commands never contain cursors"),
-        });
-        let argc = fields.len();
-        let _ = fields.next(); // EVALSHA
-        let _ = fields.next(); // hash
-        let bytes = 4 + self.source.len() + fields.clone().map(<[u8]>::len).sum::<usize>();
-        let mut source = redis::Cmd::with_capacity(argc, bytes);
-        source.arg("EVAL").arg(&self.source);
-        for field in fields {
-            source.arg(field);
-        }
-        source
-    }
-}
-
-static COMMIT: LazyLock<CommitScript> = LazyLock::new(|| CommitScript::new("return 1\n"));
+static COMMIT: LazyLock<PreparedScript> =
+    LazyLock::new(|| PreparedScript::new(format!("{APPLY}return 1\n")));
 
 // Zero is reserved for a failed comparison. A successful empty hash
 // returns one. Pass Redis errors through before adding the offset.
-static COMMIT_WITH_HASH_LEN: LazyLock<CommitScript> = LazyLock::new(|| {
+static COMMIT_WITH_HASH_LEN: LazyLock<PreparedScript> = LazyLock::new(|| {
     const COUNT: &str = r"local length = redis.pcall('HLEN', KEYS[#KEYS])
 if type(length) == 'table' then return length end
 return 1 + length
 ";
-    CommitScript::new(COUNT)
+    PreparedScript::new(format!("{APPLY}{COUNT}"))
 });
 
 /// Writes that happen together, or not at all if a document they depend on
@@ -86,7 +48,6 @@ pub struct Batch {
     writes: Vec<Write>,
 }
 
-// Keep command names, counts and integer arguments out of the heap.
 // A write owns only the text the caller needs to keep until commit.
 #[derive(Clone, Debug)]
 struct Write {
@@ -107,17 +68,16 @@ enum Operation {
 }
 
 impl Operation {
-    // Redis verb, argument count and upper bound on argument bytes.
-    fn layout(&self) -> (&'static str, usize, usize) {
+    fn layout(&self) -> (&'static str, usize) {
         match self {
-            Self::Set(value) => ("SET", 1, value.len()),
-            Self::SetFor(value, _) => ("SET", 3, value.len() + 2 + 20),
-            Self::Delete => ("DEL", 0, 0),
-            Self::SetField(field, value) => ("HSET", 2, field.len() + value.len()),
-            Self::DeleteField(field) => ("HDEL", 1, field.len()),
-            Self::AddMember(member) => ("SADD", 1, member.len()),
-            Self::RemoveMember(member) => ("SREM", 1, member.len()),
-            Self::Expire(_) => ("EXPIRE", 1, 20),
+            Self::Set(_) => ("SET", 1),
+            Self::SetFor(_, _) => ("SET", 3),
+            Self::Delete => ("DEL", 0),
+            Self::SetField(_, _) => ("HSET", 2),
+            Self::DeleteField(_) => ("HDEL", 1),
+            Self::AddMember(_) => ("SADD", 1),
+            Self::RemoveMember(_) => ("SREM", 1),
+            Self::Expire(_) => ("EXPIRE", 1),
         }
     }
 }
@@ -197,92 +157,67 @@ impl Batch {
         self.write(key, Operation::Expire(seconds));
     }
 
-    fn prepare(self, script: &'static CommitScript, count: Option<&str>) -> redis::Cmd {
+    fn prepare(self, count: Option<&str>) -> (Vec<String>, Vec<String>) {
         // The count, if requested, uses the last key. Repeating an earlier
         // key preserves the script's existing one-based indices.
         let extra = count.filter(|key| self.keys.last().map(String::as_str) != Some(*key));
-        let keys = self.keys.len() + usize::from(extra.is_some());
-        let mut argc = 4 + keys + 2 * self.checks.len();
-        // EVALSHA, hash, key count and check count. Reserve at most 20
-        // decimal digits per integer, independent of host pointer width.
-        let mut bytes = 7 + script.get_hash().len() + 40 + extra.map_or(0, str::len);
-        bytes += self.keys.iter().map(String::len).sum::<usize>();
-        bytes += self
-            .checks
-            .iter()
-            .map(|(_, text)| 20 + text.len())
-            .sum::<usize>();
-        for write in &self.writes {
-            let (command, n, len) = write.operation.layout();
-            argc += 3 + n;
-            bytes += 1 + command.len() + 20 + len;
+        let mut keys = self.keys;
+        if let Some(key) = extra {
+            keys.push(key.to_owned());
         }
 
-        // Write directly into the two contiguous command buffers, without
-        // a per-argument Vec or a second copy of each document.
-        let mut call = redis::Cmd::with_capacity(argc, bytes);
-        call.arg("EVALSHA").arg(script.get_hash()).arg(keys);
-        for key in self.keys {
-            call.arg(key);
-        }
-        if let Some(key) = extra {
-            call.arg(key);
-        }
-        call.arg(self.checks.len());
+        let mut arguments = Vec::with_capacity(
+            1 + 2 * self.checks.len()
+                + self
+                    .writes
+                    .iter()
+                    .map(|write| 3 + write.operation.layout().1)
+                    .sum::<usize>(),
+        );
+        arguments.push(self.checks.len().to_string());
         for (index, expected) in self.checks {
-            call.arg(index).arg(expected);
+            arguments.push(index.to_string());
+            arguments.push(expected);
         }
         for write in self.writes {
-            let (command, n, _) = write.operation.layout();
-            call.arg(n).arg(command).arg(write.key);
+            let (command, count) = write.operation.layout();
+            arguments.push(count.to_string());
+            arguments.push(command.to_owned());
+            arguments.push(write.key.to_string());
             match write.operation {
                 Operation::Delete => {}
                 Operation::Set(value)
                 | Operation::DeleteField(value)
                 | Operation::AddMember(value)
-                | Operation::RemoveMember(value) => {
-                    call.arg(value);
-                }
+                | Operation::RemoveMember(value) => arguments.push(value),
                 Operation::SetField(field, value) => {
-                    call.arg(field).arg(value);
+                    arguments.push(field);
+                    arguments.push(value);
                 }
-                Operation::Expire(seconds) => {
-                    call.arg(seconds);
-                }
+                Operation::Expire(seconds) => arguments.push(seconds.to_string()),
                 Operation::SetFor(value, seconds) => {
-                    call.arg(value).arg("EX").arg(seconds);
+                    arguments.push(value);
+                    arguments.push("EX".to_owned());
+                    arguments.push(seconds.to_string());
                 }
             }
         }
-        call
+        (keys, arguments)
     }
 
     async fn execute(
         self,
-        connection: &mut impl redis::aio::ConnectionLike,
-        script: &'static CommitScript,
+        store: &Store,
+        script: &PreparedScript,
         count: Option<&str>,
     ) -> Result<usize, StoreError> {
-        let call = self.prepare(script, count);
-        // Only a top-level NOSCRIPT proves that no write ran. query_async
-        // recursively extracts nested errors, so inspect the outer reply first.
-        let error = match connection.req_packed_command(&call).await {
-            Ok(redis::Value::ServerError(error)) => error.into(),
-            Err(error) => error,
-            Ok(value) => {
-                return Ok(redis::from_redis_value(value.extract_error()?)
-                    .map_err(redis::RedisError::from)?);
-            }
-        };
-        if error.kind() != redis::ErrorKind::Server(redis::ServerErrorKind::NoScript) {
-            return Err(error.into());
-        }
-        // A lost reply may already represent a write. Never repeat EVAL.
-        Ok(script.eval(call).query_async(connection).await?)
+        let (keys, arguments) = self.prepare(count);
+        let reply = store.run_script(script, &keys, &arguments).await?;
+        usize::decode(reply.value()).map_err(StoreError::Redis)
     }
 
-    pub async fn run(self, connection: &mut ConnectionManager) -> Result<bool, StoreError> {
-        Ok(self.execute(connection, &COMMIT, None).await? == 1)
+    pub async fn run(self, store: &Store) -> Result<bool, StoreError> {
+        Ok(self.execute(store, &COMMIT, None).await? == 1)
     }
 }
 
@@ -295,143 +230,18 @@ impl Store {
         key: &str,
     ) -> Result<Option<usize>, StoreError> {
         let result = batch
-            .execute(
-                &mut self.connection.clone(),
-                &COMMIT_WITH_HASH_LEN,
-                Some(key),
-            )
+            .execute(self, &COMMIT_WITH_HASH_LEN, Some(key))
             .await?;
         Ok(result.checked_sub(1))
     }
 }
 
 #[cfg(test)]
-mod fallback_tests {
-    use super::*;
-    use redis::{RedisFuture, RedisResult, Value, parse_redis_value as reply};
-    use std::{collections::VecDeque, future::ready, io};
-
-    #[derive(Default)]
-    struct Wire {
-        replies: VecDeque<RedisResult<Value>>,
-        sent: Vec<Vec<Vec<u8>>>,
-    }
-
-    impl redis::aio::ConnectionLike for Wire {
-        fn req_packed_command<'a>(&'a mut self, cmd: &'a redis::Cmd) -> RedisFuture<'a, Value> {
-            self.sent.push(
-                cmd.args_iter()
-                    .map(|arg| match arg {
-                        redis::Arg::Simple(bytes) => bytes.to_vec(),
-                        _ => panic!("unexpected cursor"),
-                    })
-                    .collect(),
-            );
-            Box::pin(ready(self.replies.pop_front().expect("unexpected command")))
-        }
-
-        fn req_packed_commands<'a>(
-            &'a mut self,
-            _: &'a redis::Pipeline,
-            _: usize,
-            _: usize,
-        ) -> RedisFuture<'a, Vec<Value>> {
-            panic!("a script must run only once")
-        }
-
-        fn get_db(&self) -> i64 {
-            0
-        }
-    }
-
-    #[tokio::test]
-    async fn one_miss_reuses_the_exact_arguments_and_leaves_later_calls_on_hashes() {
-        for (script, count) in [(&*COMMIT, None), (&*COMMIT_WITH_HASH_LEN, Some("hash"))] {
-            let mut batch = Batch::default();
-            batch.absent("marker");
-            batch.set_field("hash", "f\0", "v\r\n");
-            batch.set_for("marker", "", 30);
-            let mut wire = Wire::default();
-            wire.replies.extend([
-                reply(b"-NOSCRIPT missing\r\n"),
-                reply(b":1\r\n"),
-                reply(b":0\r\n"),
-                reply(b":1\r\n"),
-            ]);
-            for n in [1, 0, 1] {
-                assert_eq!(
-                    batch
-                        .clone()
-                        .execute(&mut wire, script, count)
-                        .await
-                        .unwrap(),
-                    n
-                );
-            }
-            let [hash, eval, conflict, hit] = wire.sent.as_slice() else {
-                panic!("unexpected command count")
-            };
-            assert_eq!(hash[0].as_slice(), b"EVALSHA");
-            assert_eq!(
-                hash[1].as_slice(),
-                redis::Script::new(&script.source).get_hash().as_bytes()
-            );
-            assert_eq!(eval[0].as_slice(), b"EVAL");
-            assert_eq!(eval[1].as_slice(), script.source.as_bytes());
-            assert_eq!(hash[2..], eval[2..]);
-            assert_eq!(conflict, hash);
-            assert_eq!(hit, hash);
-        }
-    }
-
-    #[tokio::test]
-    async fn no_replay_for_nested_errors_rejections_lost_replies_or_a_second_miss() {
-        const MISS: &[u8] = b"-NOSCRIPT missing\r\n";
-        for (script, count) in [(&*COMMIT, None), (&*COMMIT_WITH_HASH_LEN, Some("hash"))] {
-            for after_miss in [false, true] {
-                for failure in [
-                    reply(b"-ERR NOSCRIPT is only text\r\n"),
-                    reply(b"-WRONGTYPE wrong key\r\n"),
-                    reply(b"*1\r\n-NOSCRIPT nested\r\n"),
-                    reply(b"+invalid-count\r\n"),
-                    Err(io::Error::from(io::ErrorKind::UnexpectedEof).into()),
-                    Err(io::Error::from(io::ErrorKind::TimedOut).into()),
-                ] {
-                    let mut wire = Wire::default();
-                    if after_miss {
-                        wire.replies
-                            .push_back(reply(MISS).and_then(Value::extract_error));
-                    }
-                    wire.replies.push_back(failure);
-                    assert!(
-                        Batch::default()
-                            .execute(&mut wire, script, count)
-                            .await
-                            .is_err()
-                    );
-                    assert_eq!(wire.sent.len(), 1 + usize::from(after_miss));
-                }
-            }
-            let mut wire = Wire::default();
-            wire.replies.extend([reply(MISS), reply(MISS)]);
-            assert!(
-                Batch::default()
-                    .execute(&mut wire, script, count)
-                    .await
-                    .is_err()
-            );
-            assert_eq!(wire.sent.len(), 2);
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::StoreTls;
 
     #[test]
-    fn moved_comparisons_retain_original_storage_and_exact_script_bytes() {
+    fn moved_comparisons_retain_original_storage() {
         let source = Loaded {
             value: Some(7_u32),
             raw: Some("  7 \n".to_owned()),
@@ -446,14 +256,11 @@ mod tests {
         assert_eq!(source.value, Some(7));
         assert_eq!(moved.checks[0].1.as_ptr(), address);
         assert_eq!(moved.checks[0].1, "  7 \n");
-        assert_eq!(
-            moved.prepare(&COMMIT, None).get_packed_command(),
-            borrowed.prepare(&COMMIT, None).get_packed_command()
-        );
+        assert_eq!(moved.prepare(None), borrowed.prepare(None));
     }
 
     #[test]
-    fn packed_script_preserves_argument_counts_indices_and_integer_rules() {
+    fn script_arguments_preserve_counts_indices_and_integer_rules() {
         let mut batch = Batch::default();
         batch.absent("document");
         batch.set_owned("document", "v\0\r\n".to_owned());
@@ -465,30 +272,60 @@ mod tests {
         batch.expire("set", i64::MIN);
         batch.delete("document");
 
-        // The count key is appended, leaving every previous key index intact.
-        let mut expected = redis::cmd("EVALSHA");
-        expected.arg(COMMIT_WITH_HASH_LEN.get_hash());
-        expected.arg(&["5", "document", "expiring", "hash", "set", "hash"]);
-        expected.arg(&["1", "1", ""]);
-        expected.arg(&["1", "SET", "1", "v\0\r\n"]);
-        expected.arg(&["3", "SET", "2", "", "EX", "1"]);
-        expected.arg(&["2", "HSET", "3", "field", "é"]);
-        expected.arg(&["1", "HDEL", "3", "field"]);
-        expected.arg(&["1", "SADD", "4", "member"]);
-        expected.arg(&["1", "SREM", "4", "member"]);
-        expected.arg(&["1", "EXPIRE", "4", "-9223372036854775808"]);
-        expected.arg(&["0", "DEL", "1"]);
+        let (keys, arguments) = batch.prepare(Some("hash"));
+        assert_eq!(keys, ["document", "expiring", "hash", "set", "hash"]);
         assert_eq!(
-            batch
-                .prepare(&COMMIT_WITH_HASH_LEN, Some("hash"))
-                .get_packed_command(),
-            expected.get_packed_command()
+            arguments,
+            [
+                "1",
+                "1",
+                "",
+                "1",
+                "SET",
+                "1",
+                "v\0\r\n",
+                "3",
+                "SET",
+                "2",
+                "",
+                "EX",
+                "1",
+                "2",
+                "HSET",
+                "3",
+                "field",
+                "é",
+                "1",
+                "HDEL",
+                "3",
+                "field",
+                "1",
+                "SADD",
+                "4",
+                "member",
+                "1",
+                "SREM",
+                "4",
+                "member",
+                "1",
+                "EXPIRE",
+                "4",
+                "-9223372036854775808",
+                "0",
+                "DEL",
+                "1"
+            ]
         );
+        assert!(COMMIT.as_script().paired());
+        assert!(COMMIT_WITH_HASH_LEN.as_script().paired());
     }
 
     #[tokio::test]
     #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
     async fn hash_length_follows_all_writes_and_distinguishes_zero_from_conflict() {
+        use crate::store::StoreTls;
+        use redis_transport::Request;
+
         let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").unwrap();
         let namespace = format!("test-{}", uuid::Uuid::new_v4().simple());
         let store = Store::connect(&url, &namespace, StoreTls::default())
@@ -506,7 +343,10 @@ mod tests {
             store.commit_with_hash_len(write, &hash).await.unwrap(),
             Some(1)
         );
-        let ttl: i64 = store.query(redis::cmd("TTL").arg(&hash)).await.unwrap();
+        let ttl: i64 = store
+            .query_read(Request::new("TTL").arg(&hash))
+            .await
+            .unwrap();
         assert!((1..=60).contains(&ttl));
 
         // A rejected batch does not try HLEN, even on a non-hash key.
@@ -541,19 +381,28 @@ mod tests {
             Some(0)
         );
 
-        // A failed count has the same error code as a direct HLEN and
-        // cannot roll back a write that preceded it.
+        // A failed count happens after any preceding write and preserves the
+        // server error's stable type and code.
         let mut wrong_type = Batch::default();
         wrong_type.set_for(&hash, "text", 60);
         let counted = store.commit_with_hash_len(wrong_type, &hash).await;
-        let direct = store.query::<usize>(redis::cmd("HLEN").arg(&hash)).await;
+        let direct = store
+            .query_read::<usize>(Request::new("HLEN").arg(&hash))
+            .await;
         let (Err(StoreError::Redis(counted)), Err(StoreError::Redis(direct))) = (counted, direct)
         else {
             panic!("both counts must fail on a string");
         };
-        assert_eq!(counted.kind(), direct.kind());
-        assert_eq!(counted.code(), direct.code());
-        assert_eq!(counted.code(), Some("WRONGTYPE"));
+        assert_eq!(counted.sent(), redis_transport::Sent::Answered);
+        assert_eq!(counted.sent(), direct.sent());
+        assert_eq!(
+            counted.server().and_then(|error| error.code()),
+            Some("WRONGTYPE")
+        );
+        assert_eq!(
+            counted.server().and_then(|error| error.code()),
+            direct.server().and_then(|error| error.code())
+        );
 
         // Ordinary commits still accept zero-argument writes.
         let mut clear = Batch::default();

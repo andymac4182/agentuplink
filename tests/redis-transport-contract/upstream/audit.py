@@ -18,7 +18,6 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from inventory import HERE, PIN, SOURCE_COLUMNS, SUPPLEMENT, TREES, collect_files, report, require, sources
 
 MANIFEST = HERE.parent / "Cargo.toml"
-TWIN_MANIFEST = MANIFEST.parents[2] / "crates/redis-twin/Cargo.toml"
 AUDIT_GROUP = "REDIS_TEST_AUDIT_GROUP"
 # These local checks have no matching upstream assertion. Require them
 # on each client without attaching them to source rows.
@@ -31,8 +30,8 @@ LOCAL_ONLY = {
 # The bounded debugger session exists only on Transport. Keep it mandatory
 # there and give neither client upstream compatibility credit for it.
 TRANSPORT_LOCAL = {"scripts::lua_debug_yes_sync_and_no_use_bounded_owned_sessions"}
-# Each integration binary includes the supervisor's exact-name entry point.
-# Check its complete roster separately, with no credit against redis-rs.
+# Each fixture integration binary includes the supervisor's exact-name entry
+# point. Check its complete roster separately, with no source credit.
 OFFLINE_FIXTURE = {
     "child_identity_is_unambiguous", "identity_reply_has_a_byte_limit_and_one_deadline",
     "fixture_controls_its_own_addresses_and_storage",
@@ -46,12 +45,12 @@ if os.name == "posix":
     LIVE_FIXTURE.add("teardown_reports_a_deadline_and_a_missing_directory")
 FIXTURE = OFFLINE_FIXTURE | LIVE_FIXTURE
 FIXTURE_MODULES = {"upstream": "server::disposable", "real": "disposable",
-                   "upstream_tls": "tls_disposable", "redis": "disposable",
+                   "upstream_tls": "tls_disposable", "oracle": "disposable",
                    "cluster_modes": "disposable"}
-TWIN_TARGET_KINDS = {"redis_twin": ["lib"], "redis": ["test"]}
+ORACLE_TARGET_KINDS = {"oracle": ["test"]}
 TRANSPORT = {"redis_transport", "connect", "lease", "shared", "modes", "reply_control", "pubsub",
              "real", "upstream_tls", "cluster_modes", "tracking"}
-TWIN = {"redis_twin", "redis"}
+ORACLE = {"oracle"}
 CONTRACT_GUARDS = {"setup::guarded_login", "server::replacement"}
 TLS_GUARD = "cancelled_tls_dial_cannot_redirect_a_reconnect"
 FIXTURE_PREFIXES = ("server::disposable::", "crate/disposable::", "crate/tls_disposable::")
@@ -115,12 +114,12 @@ def mapping(cases, directory=HERE / "cases"):
             where = f"{file.relative_to(directory)}:{n}"
             fields = [part.strip() for part in line.split("|")]
             require(len(fields) == 4 and all(fields), where)
-            keys, transport, twin, note = fields
+            keys, transport, oracle, note = fields
             require(len(note) >= 12, f"{where} missing scope")
             left = Target.parse(transport)
-            right = left if twin == "=" else Target.parse(twin)
+            right = left if oracle == "=" else Target.parse(oracle)
             require(not any(t.startswith("crate/") for t in right.tests),
-                    f"{where} transport crate test linked to Twin")
+                    f"{where} transport crate test linked to the oracle")
             for key in keys.split():
                 matches = index.get((path, key), [])
                 require(len(matches) == 1, f"{where} unknown or ambiguous {path}:{key}")
@@ -295,12 +294,13 @@ def binaries(options, targets):
                 for name in options[i + 1].replace(",", " ").split()}
     if "upstream-seeds" in features:
         features.add("upstream")
-    if set(TWIN_TARGET_KINDS) & targets:
+    if set(ORACLE_TARGET_KINDS) & targets:
         manifests = [options[i + 1] for i, flag in enumerate(options[:-1]) if flag == "--manifest-path"]
-        require(manifests == [str(TWIN_MANIFEST)] and not {"-p", "--package"} & set(options),
-                "Twin selectors must use its exact standalone manifest")
+        require(manifests == [str(MANIFEST)] and not {"-p", "--package"} & set(options),
+                "oracle selectors must use the contract manifest")
         require(not features and "--all-features" not in options,
-                "Twin selectors must use the default feature set")
+                "oracle selectors must use the default feature set")
+    artifact_features = features | ({"default", "io"} if str(MANIFEST) in options else set())
     output = cargo("test", *options, "--no-run", "--message-format=json")
     found = {}
     for line in output.splitlines():
@@ -316,14 +316,14 @@ def binaries(options, targets):
             require(entry.get("manifest_path") == str(MANIFEST) and entry["target"].get("kind") == ["test"]
                     and {"upstream"} <= features <= {"upstream", "upstream-seeds", "transport"},
                     "unexpected upstream test target")
-        if name in TWIN_TARGET_KINDS:
-            require(entry.get("manifest_path") == str(TWIN_MANIFEST)
-                    and entry["target"].get("kind") == TWIN_TARGET_KINDS[name],
-                    f"unexpected standalone Twin test target {name}")
+        if name in ORACLE_TARGET_KINDS:
+            require(entry.get("manifest_path") == str(MANIFEST)
+                    and entry["target"].get("kind") == ORACLE_TARGET_KINDS[name],
+                    f"unexpected contract oracle test target {name}")
         reported = entry.get("features")
         require(isinstance(reported, list) and all(isinstance(f, str) for f in reported)
-                and sorted(reported) == sorted(features),
-                f"{name}: expected Cargo features {sorted(features)}, got {reported}")
+                and sorted(reported) == sorted(artifact_features),
+                f"{name}: expected Cargo features {sorted(artifact_features)}, got {reported}")
         identity = executable_id(path)
         require(all(other.path != path and other.identity[:2] != identity[:2] for other in found.values()),
                 f"duplicate test executable for {name}")
@@ -379,7 +379,7 @@ def run_cases(command, names, *flags):
 
 
 def check_client(names, ignored, features):
-    # All ten Twin live trial names also occur in Transport. Verify a
+    # All ten oracle live trial names also occur in Transport. Verify a
     # mutually exclusive pair of scripted cases before dispatching any.
     marker = "setup::urls" if "transport" in features else "runtime::excluded_verbs"
     require(names & {"setup::urls", "runtime::excluded_verbs"} == {marker} and marker not in ignored,
@@ -463,7 +463,7 @@ def execute(transport):
     baseline = probes(cargo("run", *options))
     tests = suite([*options, "--features", "upstream-seeds", "--test", "upstream"],
                   {"upstream"}, mode="full")["upstream"]
-    client = "transport" if transport else "twin"
+    client = "transport" if transport else "oracle"
     tests = separate_fixture(tests, "upstream")
     require(not CONTRACT_GUARDS - tests, f"missing {client} guards: {sorted(CONTRACT_GUARDS-tests)}")
     tests -= CONTRACT_GUARDS
@@ -486,7 +486,7 @@ def audit(cases, rows, run, local_only=frozenset(), *, transport_local=frozenset
         for c in missing:
             print(f"unmapped {c.path}:{c.line} {c.name}", file=sys.stderr)
         raise ValueError(f"{len(missing)} missing of {len(cases)}")
-    for i, name in enumerate(("transport", "twin")):
+    for i, name in enumerate(("transport", "oracle")):
         linked = {test for c in cases for test in rows[c][i].tests}
         require(not (CONTRACT_GUARDS & linked or "crate/" + TLS_GUARD in linked
                      or any(t.startswith(FIXTURE_PREFIXES) for t in linked)),
@@ -517,16 +517,16 @@ def audit(cases, rows, run, local_only=frozenset(), *, transport_local=frozenset
             status, covered = "local_checks_passed", both + only_a + only_b
         else:
             status, covered = "adaptations_mapped", both + only_a + only_b
-        print(f"{kind}: {len(subset)} rows, both={both} transport-only={only_a} twin-only={only_b} "
+        print(f"{kind}: {len(subset)} rows, both={both} transport-only={only_a} oracle-only={only_b} "
               f"neither={categories[False, False]}, {status}={covered} "
-              f"transport={both+only_a} twin={both+only_b}", file=sys.stderr)
+              f"transport={both+only_a} oracle={both+only_b}", file=sys.stderr)
 
 
 def write(cases, rows, run, *, transport_only=False):
     writer = csv.writer(sys.stdout, delimiter="\t", lineterminator="\n")
     writer.writerow([*SOURCE_COLUMNS, "upstream_execution",
                      "transport", "transport_checks", "transport_check_result",
-                     "twin", "twin_checks", "twin_check_result", "scope", "decision", "source"])
+                     "oracle", "oracle_checks", "oracle_check_result", "scope", "decision", "source"])
     for c in cases:
         left, right, note, where = rows[c]
         writer.writerow([*c.source_fields(), "not_run",
@@ -541,7 +541,7 @@ if __name__ == "__main__":
     parser.add_argument("checkout", type=Path)
     parser.add_argument("--run", action="store_true", help="require fresh passing local results")
     parser.add_argument("--transport-only", action="store_true",
-                        help="verify only the maintained Transport client and retain the Twin mapping")
+                        help="verify only Transport and retain the independent oracle mapping")
     parser.add_argument("--revision", choices=TREES, default=PIN)
     args = parser.parse_args()
     if args.transport_only and not args.run:

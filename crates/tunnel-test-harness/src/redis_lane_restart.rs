@@ -16,6 +16,8 @@
 //! Every assertion is on a live catalog against a live Redis process, and all
 //! reported evidence is payload-free.
 
+use crate::redis_fixture;
+use redis_transport::Request;
 use std::{
     fmt, fs, io,
     path::{Path, PathBuf},
@@ -232,18 +234,14 @@ impl RedisLaneRestartEvidence {
 /// Read the primary's `run_id` on a throwaway connection.  This is evidence
 /// only: the assertions below are made by the live catalog's own lanes.
 async fn read_run_id(redis_url: &str) -> Result<String> {
-    let client = redis::Client::open(redis_url).map_err(|error| {
+    let client = redis_fixture::Client::open(redis_url).map_err(|error| {
         RedisLaneRestartError::Assertion(format!("Redis URL is not usable: {error}"))
     })?;
-    let mut connection = client
-        .get_multiplexed_async_connection()
-        .await
-        .map_err(|error| {
-            RedisLaneRestartError::Assertion(format!("reading the primary identity: {error}"))
-        })?;
-    let info: String = redis::cmd("INFO")
-        .arg("server")
-        .query_async(&mut connection)
+    let mut connection = client.connect().await.map_err(|error| {
+        RedisLaneRestartError::Assertion(format!("reading the primary identity: {error}"))
+    })?;
+    let info: String = connection
+        .query(Request::new("INFO").arg("server"))
         .await
         .map_err(|error| {
             RedisLaneRestartError::Assertion(format!("reading the primary identity: {error}"))

@@ -1,4 +1,4 @@
-"""Processor instructions for each command, beside today's client.
+"""Processor instructions for each redis-transport measurement path.
 
 Valgrind counts them, so the figures repeat on one build.  Each is the
 difference between a long and a short run, which leaves the start out.
@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 CASES = {0: "GET 256 B", 1: "script, 3 x 256 B", 2: "32 pairs of integers", 5: "MGET 128 x 256 B", 9: "SET 4 KiB", 10: "64 x GET 256 B in one request"}
-CLIENTS = ["ours", "twin", "today", "plain"]
+CLIENTS = ["ours", "kept", "leased"]
 CALLERS = [1, 8, 64, 256, 512]
 
 

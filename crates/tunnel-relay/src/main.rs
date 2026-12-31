@@ -60,7 +60,6 @@ use tunnel_relay::{
         RecoveryFenceIdentity, RecoveryProfile, RecoveryWorkflowConfig,
     },
     redis_connection::RedisTlsMaterialPaths,
-    redis_transport,
     startup::{self, ClusterListeners, ClusterRelay},
     threads,
 };
@@ -1365,7 +1364,6 @@ const AUTHORITY_RETRY: Duration = Duration::from_secs(3);
 /// supervisor expects.
 #[cfg(feature = "public")]
 async fn start_when_redis_can_be_used(
-    path: &Path,
     file: &ServeFile,
     public: &tunnel_public::ServiceConfig,
     caller_auth: Option<CallerAuth>,
@@ -1379,7 +1377,7 @@ async fn start_when_redis_can_be_used(
                 if let Some(waiting) = waiting.take() {
                     waiting.end().await;
                 }
-                match start_with(path, file, caller_auth.clone(), authority).await {
+                match start_listeners(file, caller_auth.clone(), authority).await {
                     Ok(serving) => {
                         if said.is_some() {
                             eprintln!("tunnel-relay: Redis can be used; serving");
@@ -1445,9 +1443,9 @@ fn redis_trouble(error: &(dyn Error + 'static)) -> Option<&'static str> {
     } else if let Some(RelayError::NodeFence(refused)) = error.downcast_ref() {
         return Some(refused.class());
     } else if let Some(StoreError::Redis(error)) = error.downcast_ref() {
-        CatalogConnectionFailure::classify_redis(error)
+        CatalogConnectionFailure::classify_transport(error)
     } else if let Some(StartError::Redis(StoreError::Redis(error))) = error.downcast_ref() {
-        CatalogConnectionFailure::classify_redis(error)
+        CatalogConnectionFailure::classify_transport(error)
     } else {
         return None;
     };
@@ -1567,11 +1565,29 @@ async fn start_serving(path: &Path) -> Result<Serving, Box<dyn Error>> {
     // refused: a deploy of the wrong commit is found in the first log line.
     eprintln!("{} starting", tunnel_relay::build_identity::line());
     let file = ServeFile::parse(&fs::read_to_string(path)?)?;
-    start_serving_file(path, &file).await
+    start_serving_file(&file).await
 }
 
-async fn start_serving_file(path: &Path, file: &ServeFile) -> Result<Serving, Box<dyn Error>> {
+async fn start_serving_file(file: &ServeFile) -> Result<Serving, Box<dyn Error>> {
     let config = &file.config;
+    if config.redis_transport.is_some() {
+        eprintln!(
+            "tunnel-relay: redis_transport is deprecated; all Redis lanes use redis-transport"
+        );
+        #[cfg(unix)]
+        {
+            let mut hangup =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+            tokio::spawn(async move {
+                while hangup.recv().await.is_some() {
+                    eprintln!(
+                        "tunnel-relay: SIGHUP ignored for the legacy redis_transport setting"
+                    );
+                }
+            });
+        }
+    }
+
     if config.embedded.is_some() {
         return Err(
             "this configuration has an [embedded] table: it is for a relay embedded in a host process and opens no public listener; `serve` cannot run it"
@@ -1594,93 +1610,13 @@ async fn start_serving_file(path: &Path, file: &ServeFile) -> Result<Serving, Bo
     };
     #[cfg(feature = "public")]
     if let Some(public) = &config.public {
-        return start_when_redis_can_be_used(path, file, public, caller_auth).await;
+        return start_when_redis_can_be_used(file, public, caller_auth).await;
     }
     let authority = open_authority(config).await?;
-    start_with(path, file, caller_auth, authority).await
+    start_listeners(file, caller_auth, authority).await
 }
 
 type CallerAuth = std::sync::Arc<tunnel_catalog::CallerAuth>;
-
-async fn start_with(
-    path: &Path,
-    file: &ServeFile,
-    caller_auth: Option<CallerAuth>,
-    authority: Authority,
-) -> Result<Serving, Box<dyn Error>> {
-    let config = &file.config;
-    let transport = TransportSetting::install(path, config, authority.0.clone())?;
-    if let Some(which) = config.redis_transport {
-        let line = redis_transport::use_configured(&authority.0, which).await;
-        eprintln!("{line}");
-    }
-    let serving = start_listeners(file, caller_auth, authority).await?;
-    if let Some(transport) = transport {
-        tokio::spawn(transport.follow());
-    }
-    Ok(serving)
-}
-
-/// The operator's `redis_transport`, read again on `SIGHUP` while the relay
-/// serves.  A relay without `[cluster]` that doesn't have the key keeps its
-/// `SIGHUP` disposition.
-struct TransportSetting {
-    #[cfg(unix)]
-    hangup: tokio::signal::unix::Signal,
-    path: PathBuf,
-    catalog: RedisCatalog,
-}
-
-impl TransportSetting {
-    fn install(
-        path: &Path,
-        config: &ServeConfig,
-        catalog: RedisCatalog,
-    ) -> Result<Option<Self>, Box<dyn Error>> {
-        if config.cluster.is_none() && config.redis_transport.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(Self {
-            #[cfg(unix)]
-            hangup: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?,
-            path: path.to_owned(),
-            catalog,
-        }))
-    }
-
-    // A new watch receiver considers the current value seen. A fallback
-    // during activation or listener startup still needs its first report.
-    fn include_startup_fallbacks(counter: &mut tokio::sync::watch::Receiver<u64>) {
-        if *counter.borrow() != 0 {
-            counter.mark_changed();
-        }
-    }
-
-    /// Runs for as long as the process does.
-    // Only the Unix signal branch below takes `self` mutably.
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    async fn follow(mut self) {
-        let mut gone_back = self.catalog.lanes_gone_back();
-        Self::include_startup_fallbacks(&mut gone_back);
-        loop {
-            #[cfg(unix)]
-            let asked = self.hangup.recv();
-            #[cfg(not(unix))]
-            let asked = std::future::pending::<Option<()>>();
-            tokio::select! {
-                Some(()) = asked => {
-                    let line = redis_transport::read_again(&self.catalog, &self.path).await;
-                    eprintln!("{line}");
-                }
-                Ok(()) = gone_back.changed() => eprintln!(
-                    "tunnel-relay: an answer from Redis could not be read; {} lane changes so far back to redis-rs, until SIGHUP or a restart",
-                    *gone_back.borrow_and_update()
-                ),
-                else => return,
-            }
-        }
-    }
-}
 
 async fn start_listeners(
     file: &ServeFile,
@@ -2345,26 +2281,6 @@ mod tests {
     const RSA_2048_MODULUS: &str = "wpzxK4YhVbeIGQkBFuC8Lwc5iX4NpKHeWN6c1zg6xBCJ2oDK-KD_Q19VR-_OeOcQvzeWHPnHM1c6Mg2vrBm-6obc5R4gNQd-CZz9H4QS6SUQ-S2rjWVzCWpx0SWIzS4Uw7_yu_qHsoUWQVBVZIBQ49AUBNLg6pCr-r6dwkxcr67-m5Jjw1-E9-Vq54tgGMzRocZWU79N75jXzLRzDOLbOJex-CrCcek2owQ-Cv5f61-5gacszQjnu8kjt2Zsmnr0PVzNcaBwvbt66qJLAnXLZghu6JmWEGoeGYpG7XjX9S_A8n_9pA58xDnrsxSNnlRTy3LQMUtlDcDCd0jLvBLw3w";
     /// JWK `n` of a throwaway 1024-bit RSA key: too small to approve.
     const RSA_1024_MODULUS: &str = "0bud3ILQKZXasKMJB10Q-QJZ1O9Ru63NITg3Zt2opp9wK5I985oc65LYKTCmIKPkFGNSa7CZyTbUbqyKoaz8E0nGY0ZoZj8G301LpcSbCV3wE9bE_dVjqvdUqapSDIxzsiCFKojsDnDai1YQnxGnMGeQ8yaJhadKAC9QpMFRaxE";
-
-    #[test]
-    fn redis_fallback_before_subscription_is_reported_once() {
-        let (sender, mut quiet) = tokio::sync::watch::channel(0_u64);
-        super::TransportSetting::include_startup_fallbacks(&mut quiet);
-        assert!(!quiet.has_changed().unwrap());
-
-        sender.send_replace(2);
-        let mut reports = sender.subscribe();
-        assert!(!reports.has_changed().unwrap());
-        super::TransportSetting::include_startup_fallbacks(&mut reports);
-        assert!(reports.has_changed().unwrap());
-        assert_eq!(*reports.borrow_and_update(), 2);
-        assert!(!reports.has_changed().unwrap());
-
-        sender.send_replace(3);
-        assert!(reports.has_changed().unwrap());
-        assert_eq!(*reports.borrow_and_update(), 3);
-        assert!(!reports.has_changed().unwrap());
-    }
 
     #[test]
     fn fleet_budget_is_explicit_for_recovery_reads_and_activation() {

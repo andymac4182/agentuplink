@@ -3,6 +3,7 @@
 //! This is localhost process acceptance, not an external deployment proof.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use redis_transport::Request as RedisRequest;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
@@ -12,6 +13,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tunnel_test_harness::redis_fixture;
 
 use chrono::Utc;
 use http_body_util::{BodyExt, Full, Limited};
@@ -1168,15 +1170,17 @@ impl Drop for EchoTask {
 }
 
 async fn publication_permission(
-    admin: &mut redis::aio::MultiplexedConnection,
+    admin: &mut redis_fixture::Connection,
     username: &str,
     allowed: bool,
 ) -> GateResult {
-    redis::cmd("ACL")
-        .arg("SETUSER")
-        .arg(username)
-        .arg(if allowed { "+hset" } else { "-hset" })
-        .query_async::<()>(admin)
+    admin
+        .query::<()>(
+            RedisRequest::new("ACL")
+                .arg("SETUSER")
+                .arg(username)
+                .arg(if allowed { "+hset" } else { "-hset" }),
+        )
         .await
         .map_err(|_| "change isolated publisher write permission")
 }
@@ -1199,7 +1203,7 @@ async fn wait_spent_round(fixture: &Fixture, previous: u64) -> GateResult {
 
 async fn run_scenario(
     fixture: &mut Fixture,
-    admin: &mut redis::aio::MultiplexedConnection,
+    admin: &mut redis_fixture::Connection,
     username: &str,
     catalog: &RedisCatalog,
 ) -> GateResult {
@@ -1558,9 +1562,9 @@ async fn online_authority_publishes_for_three_relays_and_fails_closed_across_lif
     let namespace = format!("test-m6-authority-{suffix}");
     let username = format!("authority-{suffix}");
     let password = Uuid::new_v4().simple().to_string();
-    let mut admin = redis::Client::open(upstream_url.as_str())
+    let mut admin = redis_fixture::Client::open(upstream_url.as_str())
         .expect("admin Redis client")
-        .get_multiplexed_async_connection()
+        .connect()
         .await
         .expect("admin Redis connection");
     let mut catalog = None;
@@ -1568,17 +1572,19 @@ async fn online_authority_publishes_for_three_relays_and_fails_closed_across_lif
     // Even an ambiguous ACL write or failed catalog activation reaches the
     // isolated-user cleanup below; no early assertion bypasses it.
     let setup: GateResult = async {
-        redis::cmd("ACL")
-            .arg("SETUSER")
-            .arg(&username)
-            .arg("reset")
-            .arg("on")
-            .arg(format!(">{password}"))
-            .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
-            .arg(&[
-                "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
-            ])
-            .query_async::<()>(&mut admin)
+        admin
+            .query::<()>(
+                RedisRequest::new("ACL")
+                    .arg("SETUSER")
+                    .arg(&username)
+                    .arg("reset")
+                    .arg("on")
+                    .arg(format!(">{password}"))
+                    .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
+                    .args([
+                        "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
+                    ]),
+            )
             .await
             .map_err(|_| "create isolated publisher ACL")?;
         catalog = Some(
@@ -1644,10 +1650,8 @@ async fn online_authority_publishes_for_three_relays_and_fails_closed_across_lif
     } else {
         Ok(())
     };
-    let users: redis::RedisResult<i64> = redis::cmd("ACL")
-        .arg("DELUSER")
-        .arg(&username)
-        .query_async(&mut admin)
+    let users: std::result::Result<i64, redis_transport::Error> = admin
+        .query(RedisRequest::new("ACL").arg("DELUSER").arg(&username))
         .await;
     keys.expect("remove only fixture namespace");
     let removed = users.expect("remove fixture publisher ACL");
@@ -1836,14 +1840,13 @@ impl OwnedRedis {
         Ok(fields[0].to_owned())
     }
 
-    async fn restart(&self, admin: &mut redis::aio::MultiplexedConnection) -> GateResult {
+    async fn restart(&self, admin: &mut redis_fixture::Connection) -> GateResult {
         require(
             self.inspect().await? == self.container_id,
             "owned Redis container was replaced",
         )?;
-        redis::cmd("ACL")
-            .arg("SAVE")
-            .query_async::<()>(admin)
+        admin
+            .query::<()>(RedisRequest::new("ACL").arg("SAVE"))
             .await
             .map_err(|_| "persist fixture ACL before owned Redis restart")?;
         // Use the inspected immutable ID, so a same-name replacement cannot
@@ -1859,15 +1862,15 @@ impl OwnedRedis {
     }
 }
 
-async fn admin_connection(url: &str) -> GateResult<redis::aio::MultiplexedConnection> {
-    let client = redis::Client::open(url).map_err(|_| "fixture Redis URL")?;
-    timeout(IO_BOUND, client.get_multiplexed_async_connection())
+async fn admin_connection(url: &str) -> GateResult<redis_fixture::Connection> {
+    let client = redis_fixture::Client::open(url).map_err(|_| "fixture Redis URL")?;
+    timeout(IO_BOUND, client.connect())
         .await
         .map_err(|_| "fixture Redis connection deadline")?
         .map_err(|_| "fixture Redis connection")
 }
 
-async fn reconnect_admin(url: &str) -> GateResult<redis::aio::MultiplexedConnection> {
+async fn reconnect_admin(url: &str) -> GateResult<redis_fixture::Connection> {
     timeout(Duration::from_secs(12), async {
         loop {
             if let Ok(connection) = admin_connection(url).await {
@@ -1880,10 +1883,9 @@ async fn reconnect_admin(url: &str) -> GateResult<redis::aio::MultiplexedConnect
     .map_err(|_| "restarted fixture Redis did not return")?
 }
 
-async fn redis_run(admin: &mut redis::aio::MultiplexedConnection) -> GateResult<String> {
-    let info: String = redis::cmd("INFO")
-        .arg("SERVER")
-        .query_async(admin)
+async fn redis_run(admin: &mut redis_fixture::Connection) -> GateResult<String> {
+    let info: String = admin
+        .query(RedisRequest::new("INFO").arg("SERVER"))
         .await
         .map_err(|_| "read actual Redis run identity")?;
     let run = info
@@ -1899,21 +1901,31 @@ async fn redis_run(admin: &mut redis::aio::MultiplexedConnection) -> GateResult<
 }
 
 async fn raw_memberships(
-    admin: &mut redis::aio::MultiplexedConnection,
+    admin: &mut redis_fixture::Connection,
     namespace: &str,
 ) -> GateResult<BTreeMap<String, Vec<u8>>> {
-    let entries: Vec<(String, Vec<u8>)> = redis::cmd("HGETALL")
-        .arg(format!(
+    let entries: Vec<Vec<u8>> = admin
+        .query(RedisRequest::new("HGETALL").arg(format!(
             "tunnel-catalog:{namespace}:membership:operator:directory"
-        ))
-        .query_async(admin)
+        )))
         .await
         .map_err(|_| "read isolated membership directory")?;
     require(
-        entries.len() <= 32 && entries.iter().all(|(_, bytes)| bytes.len() <= 256 * 1024),
-        "membership evidence exceeded fixture bounds",
+        entries.len() <= 64 && entries.len().is_multiple_of(2),
+        "membership evidence exceeded fixture bounds or omitted a value",
     )?;
-    Ok(entries.into_iter().collect())
+    let mut fields = entries.into_iter();
+    let mut records = BTreeMap::new();
+    while let Some(key) = fields.next() {
+        let key = String::from_utf8(key).map_err(|_| "invalid membership field name")?;
+        let bytes = fields.next().ok_or("missing membership field value")?;
+        require(
+            bytes.len() <= 256 * 1024,
+            "membership evidence exceeded fixture bounds",
+        )?;
+        records.insert(key, bytes);
+    }
+    Ok(records)
 }
 
 async fn committed_reply_fault(
@@ -2008,7 +2020,7 @@ async fn actual_redis_restart_fault(
     username: &str,
     password: &str,
     namespace: &str,
-    admin: &mut redis::aio::MultiplexedConnection,
+    admin: &mut redis_fixture::Connection,
 ) -> GateResult {
     fixture.start_authority().await?;
     let client = fixture.client(&fixture.relays[0].identity)?;
@@ -2031,15 +2043,14 @@ async fn actual_redis_restart_fault(
         next_run != prior_run,
         "owned Redis restart did not change process run identity",
     )?;
-    let mut credential_check = admin_connection(url).await?;
-    redis::cmd("AUTH")
-        .arg(username)
-        .arg(password)
-        .query_async::<()>(&mut credential_check)
+    let mut credential_check = redis_fixture::Client::open(url)
+        .map_err(|_| "fixture Redis URL")?
+        .with_credentials(username, password)
+        .connect()
         .await
         .map_err(|_| "persisted publisher ACL did not survive Redis restart")?;
-    let pong: String = redis::cmd("PING")
-        .query_async(&mut credential_check)
+    let pong: String = credential_check
+        .query(RedisRequest::new("PING"))
         .await
         .map_err(|_| "publisher ACL after restart")?;
     require(pong == "PONG", "publisher ACL was unusable after restart")?;
@@ -2122,17 +2133,19 @@ async fn run_owned_fault(case: FaultCase) -> GateResult {
     let mut fixture = None;
     let mut proxy = None;
     let outcome = timeout(Duration::from_secs(90), async {
-        redis::cmd("ACL")
-            .arg("SETUSER")
-            .arg(&username)
-            .arg("reset")
-            .arg("on")
-            .arg(format!(">{password}"))
-            .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
-            .arg(&[
-                "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
-            ])
-            .query_async::<()>(&mut admin)
+        admin
+            .query::<()>(
+                RedisRequest::new("ACL")
+                    .arg("SETUSER")
+                    .arg(&username)
+                    .arg("reset")
+                    .arg("on")
+                    .arg(format!(">{password}"))
+                    .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
+                    .args([
+                        "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
+                    ]),
+            )
             .await
             .map_err(|_| "create isolated fault publisher ACL")?;
         catalog = Some(
@@ -2214,15 +2227,12 @@ async fn run_owned_fault(case: FaultCase) -> GateResult {
             "owned Redis changed before ACL cleanup",
         )?;
         let mut fresh = reconnect_admin(&url).await?;
-        redis::cmd("ACL")
-            .arg("DELUSER")
-            .arg(&username)
-            .query_async::<i64>(&mut fresh)
+        fresh
+            .query::<i64>(RedisRequest::new("ACL").arg("DELUSER").arg(&username))
             .await
             .map_err(|_| "remove isolated fault publisher ACL")?;
-        redis::cmd("ACL")
-            .arg("SAVE")
-            .query_async::<()>(&mut fresh)
+        fresh
+            .query::<()>(RedisRequest::new("ACL").arg("SAVE"))
             .await
             .map_err(|_| "persist isolated fault ACL cleanup")?;
         Ok::<_, &'static str>(())

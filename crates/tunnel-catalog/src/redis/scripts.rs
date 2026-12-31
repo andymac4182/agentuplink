@@ -2,6 +2,8 @@
 
 use std::sync::{LazyLock, OnceLock};
 
+use redis_transport::PreparedScript;
+
 /// The two extra keys and arguments are removed before the original script
 /// runs. This preserves positional arguments, variable-length batches and the
 /// script's own key count. The fence and the operation are one atomic command.
@@ -20,31 +22,29 @@ end
     format!("{FENCE}{source}")
 }
 
-/// The Redis script identifier and its only valid fallback source. Neither
-/// caches a query result. The redis-rs invocation helper would need SCRIPT
-/// LOAD permission on a cache miss, so the lane issues the commands itself.
+/// The Redis script identifier and source are paired by the transport.
+/// Neither caches a query result. Only an exact top-level NOSCRIPT response
+/// permits the transport to send EVAL, so unknown mutations are never replayed.
 pub(super) struct CachedReadOnlyScript {
     pub(super) source: &'static str,
     pub(super) hash: String,
-    cluster: OnceLock<(String, String)>,
+    cluster: OnceLock<PreparedScript>,
 }
 
 impl CachedReadOnlyScript {
     pub(super) fn new(source: &'static str) -> Self {
         Self {
             source,
-            hash: redis::Script::new(source).get_hash().to_owned(),
+            hash: PreparedScript::new(source).hash().to_owned(),
             cluster: OnceLock::new(),
         }
     }
 
     pub(super) fn for_cluster(&self) -> (&str, &str) {
-        let (source, hash) = self.cluster.get_or_init(|| {
-            let guarded = fenced_cluster_source(self.source);
-            let hash = redis::Script::new(&guarded).get_hash().to_owned();
-            (guarded, hash)
-        });
-        (source, hash)
+        let guarded = self
+            .cluster
+            .get_or_init(|| PreparedScript::new(fenced_cluster_source(self.source)));
+        (guarded.source(), guarded.hash())
     }
 }
 

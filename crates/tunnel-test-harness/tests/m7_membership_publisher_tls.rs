@@ -1,8 +1,10 @@
 //! M6-C231: operator publishing uses explicit Redis TLS and a restricted ACL.
 #![cfg(unix)]
 
+use redis_transport::Request;
 use std::{env, time::Duration};
 use tunnel_catalog::{Catalog, RedisCatalog, RedisMembershipPublisher, RedisTlsOptions};
+use tunnel_test_harness::redis_fixture;
 use tunnel_test_harness::{ClusterFixture, FixturePki};
 use tunnel_transport::load_server_config_from_pem;
 use uuid::Uuid;
@@ -22,22 +24,21 @@ async fn publisher_tls_authenticates_and_cannot_write_other_catalog_keys() {
     let namespace = format!("test-publisher-tls-{suffix}");
     let username = format!("publisher-{suffix}");
     let password = Uuid::new_v4().simple().to_string();
-    let client = redis::Client::open(upstream_url.as_str()).expect("admin client");
-    let mut admin = client
-        .get_multiplexed_async_connection()
-        .await
-        .expect("admin connection");
-    let _: () = redis::cmd("ACL")
-        .arg("SETUSER")
-        .arg(&username)
-        .arg("reset")
-        .arg("on")
-        .arg(format!(">{password}"))
-        .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
-        .arg(&[
-            "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
-        ])
-        .query_async(&mut admin)
+    let client = redis_fixture::Client::open(upstream_url.as_str()).expect("admin client");
+    let mut admin = client.connect().await.expect("admin connection");
+    let _: () = admin
+        .query(
+            Request::new("ACL")
+                .arg("SETUSER")
+                .arg(&username)
+                .arg("reset")
+                .arg("on")
+                .arg(format!(">{password}"))
+                .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
+                .args([
+                    "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
+                ]),
+        )
         .await
         .expect("create isolated publisher ACL");
 
@@ -101,28 +102,28 @@ async fn publisher_tls_authenticates_and_cannot_write_other_catalog_keys() {
 
             // Same credentials and allowed HSET command; the key scope itself
             // must prevent writes outside the membership operator directory.
-            let raw = redis::Client::build_with_tls(
+            let raw = redis_fixture::Client::with_tls_identity(
                 url.as_str(),
-                redis::TlsCertificates {
-                    client_tls: Some(redis::ClientTlsConfig {
-                        client_cert: identity.certificate_pem.as_bytes().to_vec(),
-                        client_key: identity.private_key_pem.as_bytes().to_vec(),
-                    }),
-                    root_cert: Some(pki.server_ca.certificate_pem.as_bytes().to_vec()),
-                },
+                pki.server_ca.certificate_pem.as_bytes(),
+                identity.certificate_pem.as_bytes(),
+                identity.private_key_pem.as_bytes(),
             )
             .map_err(|_| "restricted raw client")?;
             let mut restricted = raw
-                .get_multiplexed_async_connection()
+                .connect()
                 .await
                 .map_err(|_| "restricted raw connection")?;
-            let denied: redis::RedisResult<i64> = redis::cmd("HSET")
-                .arg(format!("tunnel-catalog:{run_namespace}:unauthorized"))
-                .arg("field")
-                .arg("synthetic")
-                .query_async(&mut restricted)
+            let denied: std::result::Result<i64, redis_transport::Error> = restricted
+                .query(
+                    Request::new("HSET")
+                        .arg(format!("tunnel-catalog:{run_namespace}:unauthorized"))
+                        .arg("field")
+                        .arg("synthetic"),
+                )
                 .await;
-            if !denied.is_err_and(|error| error.code() == Some("NOPERM")) {
+            if !denied.is_err_and(|error| {
+                error.server().and_then(redis_transport::ServerError::code) == Some("NOPERM")
+            }) {
                 return Err("publisher ACL allowed an unrelated catalog write");
             }
 
@@ -166,17 +167,17 @@ async fn publisher_tls_authenticates_and_cannot_write_other_catalog_keys() {
         .map_err(|_| "publisher TLS gate exceeded 30 seconds")?
     });
     let result: Result<TestResult, _> = run.await;
-    let cleanup_keys: redis::RedisResult<i64> = redis::cmd("DEL")
-        .arg(format!(
-            "tunnel-catalog:{namespace}:membership:operator:directory"
-        ))
-        .arg(format!("tunnel-catalog:{namespace}:unauthorized"))
-        .query_async(&mut admin)
+    let cleanup_keys: std::result::Result<i64, redis_transport::Error> = admin
+        .query(
+            Request::new("DEL")
+                .arg(format!(
+                    "tunnel-catalog:{namespace}:membership:operator:directory"
+                ))
+                .arg(format!("tunnel-catalog:{namespace}:unauthorized")),
+        )
         .await;
-    let cleanup_user: redis::RedisResult<i64> = redis::cmd("ACL")
-        .arg("DELUSER")
-        .arg(&username)
-        .query_async(&mut admin)
+    let cleanup_user: std::result::Result<i64, redis_transport::Error> = admin
+        .query(Request::new("ACL").arg("DELUSER").arg(&username))
         .await;
     cleanup_keys.expect("remove test-owned keys");
     assert_eq!(cleanup_user.expect("remove test-owned ACL user"), 1);

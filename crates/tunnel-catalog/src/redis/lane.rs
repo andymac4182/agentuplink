@@ -1,12 +1,11 @@
 //! Verified physical lanes to the Redis authority.
 //!
-//! The catalog keeps a plain redis-rs `MultiplexedConnection` per lane and
-//! never hides a transport failure behind a generic reconnecting pool.  The
-//! command that observes the failure returns it, so authorization, ownership
-//! and recovery callers keep their fail-closed and unknown-outcome semantics;
-//! nothing is replayed.  A lane re-establishes its connection only when a
-//! *later* command needs it, and only after repeating the bounded PING/INFO
-//! identity check used at startup.
+//! Each lane holds one verified `redis-transport::Shared` connection and
+//! never hides a transport failure behind an automatic command retry. The
+//! command that observes a failure returns it, so authorization, ownership,
+//! and recovery callers keep their fail-closed and unknown-outcome semantics.
+//! A lane re-establishes its connection only when a later command needs it,
+//! after repeating the bounded PING/INFO identity check used at startup.
 //!
 //! **Reconnect budget (M6-C74).**  That reconnect has the full
 //! `REDIS_CONNECT_TIMEOUT` for DNS, TCP, TLS and `AUTH` -- a cold lookup on a
@@ -86,13 +85,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use redis::{FromRedisValue, RedisError};
+use redis_transport::{
+    Decode, Error as TransportError, Kind as TransportKind, PreparedScript, Request, Script, Sent,
+    Value,
+};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::{
     BOUND_RUN_MARKER, CachedReadOnlyScript, REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT,
-    RestartWitness, batch::BatchedConnection, bound_run_id, connector::Connector, eval_command,
-    redis_timeout,
+    RestartWitness, batch::BatchedConnection, bound_run_id, command, connector::Connector,
+    eval_command, redis_timeout,
 };
 use crate::{CatalogConnectionError, CatalogError, UnknownWriteCause};
 
@@ -148,10 +150,8 @@ struct IllegalTransition;
 
 /// The owning actor is not running: its runtime has shut down.
 fn actor_gone(what: &'static str) -> CatalogError {
-    CatalogError::Database(RedisError::from(std::io::Error::new(
-        std::io::ErrorKind::ConnectionAborted,
-        what,
-    )))
+    let _ = what;
+    CatalogError::Database(crate::CatalogDatabaseError::connection_aborted())
 }
 
 /// Most continuity tokens whose write outcome is unknown that a witness keeps
@@ -507,13 +507,19 @@ pub(super) fn persistence_is_sound(pairs: &[String]) -> bool {
 /// `CONFIG GET` (for example an ACL user without `+config|get`) is unsound,
 /// not an error: nothing proves the writes are durable.
 pub(super) async fn persistence_verified(connection: &mut BatchedConnection) -> bool {
-    let mut command = redis::cmd("CONFIG");
-    command.arg("GET");
-    for (name, _) in REQUIRED_PERSISTENCE {
-        command.arg(name);
-    }
-    match command.query_async::<Vec<String>>(connection).await {
-        Ok(pairs) => persistence_is_sound(&pairs),
+    let request = Request::new("CONFIG")
+        .arg("GET")
+        .args(REQUIRED_PERSISTENCE.map(|(name, _)| name));
+    match connection
+        .run(
+            request,
+            tokio::time::Instant::now() + REDIS_OPERATION_TIMEOUT,
+        )
+        .await
+    {
+        Ok(reply) => {
+            Vec::<String>::decode(reply.value()).is_ok_and(|pairs| persistence_is_sound(&pairs))
+        }
         Err(_) => false,
     }
 }
@@ -829,10 +835,14 @@ impl RunBinding {
             }
             None => args.push("0".to_owned()),
         }
-        let reply: Vec<String> = eval_command(SCRIPT_REBIND_RUN, &keys, &args)
-            .query_async(connection)
+        let reply = connection
+            .run(
+                eval_command(SCRIPT_REBIND_RUN, &keys, &args).request(),
+                tokio::time::Instant::now() + REDIS_OPERATION_TIMEOUT,
+            )
             .await
-            .map_err(CatalogError::Database)?;
+            .map_err(CatalogError::from)?;
+        let reply: Vec<String> = command::decode(reply.value()).map_err(CatalogError::from)?;
         match reply.first().map(String::as_str) {
             Some("ok" | "rebound") => {
                 let adopted = run_id.to_owned();
@@ -922,7 +932,7 @@ impl LaneGroup {
             .ok_or(CatalogError::Conflict("Redis Cluster incarnation required"))
     }
 
-    /// How often a lane went back to redis-rs by itself.
+    /// Compatibility counter for callers of the retired carrier switch.
     pub(super) fn went_back(&self) -> watch::Receiver<u64> {
         self.went_back.subscribe()
     }
@@ -951,15 +961,19 @@ impl LaneGroup {
         Ok(())
     }
 
-    fn cluster_redirect(&self, error: &RedisError) -> bool {
+    fn cluster_redirect(&self, error: &TransportError) -> bool {
         // MOVED/ASK is a definite reply that this cluster lane cannot serve
         // from its current slot owner. Retire only that cluster lane so its
         // next command can re-discover; leave standalone lanes unchanged.
-        self.cluster_slot.is_some()
-            && error
-                .code()
-                .is_some_and(|code| matches!(code, "MOVED" | "ASK"))
+        cluster_redirect_code(
+            self.cluster_slot,
+            error.server().and_then(redis_transport::ServerError::code),
+        )
     }
+}
+
+fn cluster_redirect_code(cluster_slot: Option<u16>, code: Option<&str>) -> bool {
+    cluster_slot.is_some() && code.is_some_and(|code| matches!(code, "MOVED" | "ASK"))
 }
 
 /// One lane's connection phase.  `C` is the connection handle; it is a type
@@ -1007,6 +1021,7 @@ enum LaneEvent<C> {
     },
     /// A connection by another connector was opened beside whatever the lane
     /// has.  Commands on the old one keep it until they have their answers.
+    #[cfg(test)]
     Replaced {
         connection: C,
         run_id: String,
@@ -1072,6 +1087,7 @@ impl<C> LaneState<C> {
                 },
                 Ok(None),
             ),
+            #[cfg(test)]
             (
                 old,
                 LaneEvent::Replaced {
@@ -1143,6 +1159,7 @@ enum LaneCommand {
     },
     /// Use this connector from now on.  A newer one takes the place of a
     /// change that is still under way.
+    #[cfg(test)]
     Change {
         connector: Connector,
         done: oneshot::Sender<Result<(), CatalogError>>,
@@ -1173,29 +1190,24 @@ struct LaneSnapshot {
 
 /// Everything a lane's actor owns.
 struct LaneActor {
-    /// What a reconnect uses.
     connector: Connector,
-    /// What the lane began with, and goes back to when the other one meets
-    /// an answer that it can't read.
-    home: Connector,
     group: Arc<LaneGroup>,
     state: LaneState<BatchedConnection>,
     telemetry: watch::Sender<LaneTelemetry>,
     reconnect_attempts: Arc<AtomicU64>,
     /// The change to another connector under way, if there is one.
+    #[cfg(test)]
     change: Option<Change>,
 }
 
 fn connector_carrier(connector: &Connector) -> super::RedisLaneCarrier {
-    match connector {
-        // Cluster discovery selects a primary for a redis-rs connection.
-        Connector::RedisRs(_) | Connector::Cluster(_) => super::RedisLaneCarrier::RedisRs,
-        Connector::Transport(_) => super::RedisLaneCarrier::RedisTransport,
-    }
+    let _ = connector;
+    super::RedisLaneCarrier::RedisTransport
 }
 
 /// A lane gets another connector while it serves: it opens a connection with
 /// it beside its own, and takes both only when that has been checked.
+#[cfg(test)]
 struct Change {
     connector: Connector,
     task: tokio::task::JoinHandle<Result<(BatchedConnection, String), CatalogError>>,
@@ -1216,12 +1228,14 @@ impl LaneActor {
                     None => break,
                 },
                 finished = reconnect_finished(&mut self.state) => self.reconnected(finished),
+                #[cfg(test)]
                 finished = change_finished(&mut self.change) => self.changed(finished),
             }
         }
         if let LanePhase::Reconnecting(attempt) = &self.state.phase {
             attempt.task.abort();
         }
+        #[cfg(test)]
         if let Some(change) = &self.change {
             change.task.abort();
         }
@@ -1236,10 +1250,7 @@ impl LaneActor {
                 if let Some(report) = probed
                     && self.state.holds(report.connection_generation)
                 {
-                    if !report.passed {
-                        self.fallback_if_unreadable();
-                        publish = true;
-                    }
+                    publish |= !report.passed;
                     let _ = self.state.transition(if report.passed {
                         LaneEvent::ProbePassed {
                             loss_generation: report.loss_generation,
@@ -1262,13 +1273,13 @@ impl LaneActor {
                 // and advances the group loss generation; a connection a
                 // sibling caller already released or replaced is left alone.
                 if self.state.holds(connection_generation) {
-                    self.fallback_if_unreadable();
                     let _ = self.state.transition(LaneEvent::ConnectionLost);
                     self.group.loss_generation.fetch_add(1, Ordering::AcqRel);
                     self.publish_telemetry();
                 }
                 let _ = done.send(());
             }
+            #[cfg(test)]
             LaneCommand::Change { connector, done } => {
                 if self.change.is_none()
                     && self.connector.same(&connector)
@@ -1310,31 +1321,10 @@ impl LaneActor {
         }
     }
 
-    /// Redis wrote something that the transport can't read.  A new connection
-    /// would meet it again, so redis-rs opens the next, until an operator
-    /// says otherwise.
-    fn fallback_if_unreadable(&mut self) {
-        if !matches!(&self.state.phase, LanePhase::Connected { connection, .. } if connection.is_unreadable())
-        {
-            return;
-        }
-        self.go_back();
-    }
-
-    fn go_back(&mut self) {
-        if let (Connector::Transport(_), Connector::RedisRs(_)) = (&self.connector, &self.home) {
-            self.connector = self.home.clone();
-            increment_saturating(&self.group.returned_to_redis_rs);
-            self.group
-                .went_back
-                .send_modify(|times| *times = (*times).saturating_add(1));
-        }
-    }
-
     fn publish_telemetry(&self) {
         let (connected, reconnecting, diagnostics) = match &self.state.phase {
             LanePhase::Connected { connection, .. } => {
-                (true, false, connection.transport_diagnostics())
+                (true, false, Some(connection.transport_diagnostics()))
             }
             LanePhase::Reconnecting(_) => (false, true, None),
             LanePhase::Disconnected => (false, false, None),
@@ -1413,6 +1403,7 @@ impl LaneActor {
     /// The change ended.  If its connection is good, the lane has it and the
     /// connector from here on, and callers that waited for a reconnect use
     /// it too.  If not, all stays as it was.
+    #[cfg(test)]
     fn changed(&mut self, finished: Result<(BatchedConnection, String), CatalogError>) {
         let Some(change) = self.change.take() else {
             return;
@@ -1442,14 +1433,7 @@ impl LaneActor {
             Ok((connection, run_id)) => {
                 (LaneEvent::ReconnectSucceeded { connection, run_id }, Ok(()))
             }
-            Err(error) => {
-                if matches!(&error, CatalogError::Database(error)
-                    if error.kind() == redis::ErrorKind::Parse)
-                {
-                    self.go_back();
-                }
-                (LaneEvent::ReconnectFailed, Err(error))
-            }
+            Err(error) => (LaneEvent::ReconnectFailed, Err(error)),
         };
         if let Ok(Some(attempt)) = self.state.transition(event) {
             attempt.outcome.send_replace(Some(outcome));
@@ -1477,6 +1461,7 @@ async fn reconnect_finished<C>(state: &mut LaneState<C>) -> Result<(C, String), 
 }
 
 /// [`reconnect_finished`] for a change of the connector.
+#[cfg(test)]
 async fn change_finished(
     change: &mut Option<Change>,
 ) -> Result<(BatchedConnection, String), CatalogError> {
@@ -1520,11 +1505,10 @@ impl AuthorityLane {
             carrier: connector_carrier(&connector),
             connected: true,
             reconnecting: false,
-            diagnostics: connection.transport_diagnostics(),
+            diagnostics: Some(connection.transport_diagnostics()),
         });
         tokio::spawn(
             LaneActor {
-                home: connector.clone(),
                 connector,
                 group: Arc::clone(&group),
                 state: LaneState {
@@ -1537,6 +1521,7 @@ impl AuthorityLane {
                 },
                 telemetry,
                 reconnect_attempts: Arc::clone(&reconnect_attempts),
+                #[cfg(test)]
                 change: None,
             }
             .run(queue),
@@ -1552,6 +1537,7 @@ impl AuthorityLane {
     /// Have `connector` open this lane's connections from now on, the next
     /// one at once.  Callers notice nothing.  On an error the lane goes on
     /// as it was.
+    #[cfg(test)]
     pub(super) async fn change(&self, connector: Connector) -> Result<(), CatalogError> {
         const GONE: &str = "Redis authority lane is not running";
         let (done, changed) = oneshot::channel();
@@ -1594,12 +1580,15 @@ impl AuthorityLane {
     /// A transport failure releases the lane's connection so the *next*
     /// command reconnects; the failed command itself is never retried and its
     /// error is returned unchanged.
-    pub(super) async fn query<T: FromRedisValue>(
+    pub(super) async fn query<T: for<'a> Decode<'a>>(
         &self,
-        command: &redis::Cmd,
+        command: &command::Command,
     ) -> Result<T, CatalogError> {
         self.execute(
-            async |connection, _run_id| command.query_async::<T>(connection).await,
+            async |connection, _run_id, deadline| {
+                let reply = connection.run(command.request(), deadline).await?;
+                command::decode(reply.value())
+            },
             DispatchedFailure::Definite,
         )
         .await
@@ -1614,12 +1603,15 @@ impl AuthorityLane {
     /// written into a stalled socket that later delivered it (M7-C189).  A
     /// failure before dispatch and an actual authority reply keep their
     /// definite shapes, and the write is never replayed.
-    pub(super) async fn query_write<T: FromRedisValue>(
+    pub(super) async fn query_write<T: for<'a> Decode<'a>>(
         &self,
-        command: &redis::Cmd,
+        command: &command::Command,
     ) -> Result<T, CatalogError> {
         self.execute(
-            async |connection, _run_id| command.query_async::<T>(connection).await,
+            async |connection, _run_id, deadline| {
+                let reply = connection.run(command.request(), deadline).await?;
+                command::decode(reply.value())
+            },
             DispatchedFailure::Unknown,
         )
         .await
@@ -1639,7 +1631,7 @@ impl AuthorityLane {
     /// caller can stay unready until it re-reads the authority; a failure
     /// before dispatch (lane admission) and an actual authority reply keep
     /// their definite shapes.  The write itself is never replayed.
-    pub(super) async fn query_eval<T: FromRedisValue>(
+    pub(super) async fn query_eval<T: for<'a> Decode<'a>>(
         &self,
         script: &str,
         keys: &[String],
@@ -1658,7 +1650,7 @@ impl AuthorityLane {
 
     /// Gathering renewals consumes part of the existing admission deadline.
     /// Resolve the run binding only on the selected physical lane.
-    pub(super) async fn query_eval_before<T: FromRedisValue>(
+    pub(super) async fn query_eval_before<T: for<'a> Decode<'a>>(
         &self,
         deadline: tokio::time::Instant,
         script: &str,
@@ -1682,11 +1674,10 @@ impl AuthorityLane {
         };
         reject_reserved_script_args(args, bound_run_id())?;
         let guarded = fence.map(|_| super::scripts::fenced_cluster_source(script));
-        let script = guarded.as_deref().unwrap_or(script);
-        let hash = redis::Script::new(script).get_hash().to_owned();
+        let source = guarded.as_deref().unwrap_or(script);
         self.execute_before(
-            async |connection, run_id| {
-                run_script(connection, script, &hash, keys, args, run_id, fence).await
+            async |connection, run_id, deadline| {
+                run_bound_script(connection, source, keys, args, run_id, deadline, fence).await
             },
             dispatched,
             deadline,
@@ -1695,7 +1686,7 @@ impl AuthorityLane {
     }
 
     /// Run one fixed read-only script, whose hash is kept.
-    pub(super) async fn query_evalsha<T: FromRedisValue>(
+    pub(super) async fn query_evalsha<T: for<'a> Decode<'a>>(
         &self,
         script: &CachedReadOnlyScript,
         keys: &[String],
@@ -1704,14 +1695,10 @@ impl AuthorityLane {
         self.group.validate_cluster_script_keys(keys)?;
         reject_reserved_script_args(args, bound_run_id())?;
         let fence = self.group.fence(script.source)?;
-        let (source, hash) = if fence.is_some() {
-            script.for_cluster()
-        } else {
-            (script.source, script.hash.as_str())
-        };
         self.execute(
-            async |connection, run_id| {
-                run_script(connection, source, hash, keys, args, run_id, fence).await
+            async |connection, run_id, deadline| {
+                run_bound_script_cached(connection, script, keys, args, run_id, deadline, fence)
+                    .await
             },
             DispatchedFailure::Definite,
         )
@@ -1720,12 +1707,44 @@ impl AuthorityLane {
 
     /// Run one bounded pipeline on this lane with the same failure contract
     /// as [`Self::query`].
-    pub(super) async fn query_pipeline<T: FromRedisValue>(
+    pub(super) async fn query_pipeline<T: for<'a> Decode<'a>>(
         &self,
-        pipeline: &redis::Pipeline,
-    ) -> Result<T, CatalogError> {
+        pipeline: &command::Pipeline,
+    ) -> Result<Vec<T>, CatalogError> {
+        if pipeline.is_atomic() {
+            return Err(CatalogError::InvalidInput(
+                "atomic pipeline requires a dedicated Redis lease",
+            ));
+        }
+        let Some((request, ignored)) = pipeline.request() else {
+            return Ok(Vec::new());
+        };
         self.execute(
-            async |connection, _run_id| pipeline.query_async::<T>(connection).await,
+            async |connection, _run_id, deadline| {
+                let reply = connection.run(request, deadline).await?;
+                let mut values = reply.values();
+                let mut decoded = Vec::with_capacity(ignored.len());
+                for ignored in ignored {
+                    let Some(value) = values.next() else {
+                        return Err(TransportError::refused(
+                            "Redis pipeline reply count mismatch",
+                        ));
+                    };
+                    if ignored {
+                        // Ignore suppresses the command's value, but still
+                        // surfaces an error returned by Redis.
+                        command::decode::<()>(value)?;
+                    } else {
+                        decoded.push(command::decode(value)?);
+                    }
+                }
+                if values.next().is_some() {
+                    return Err(TransportError::refused(
+                        "Redis pipeline reply count mismatch",
+                    ));
+                }
+                Ok(decoded)
+            },
             DispatchedFailure::Definite,
         )
         .await
@@ -1733,7 +1752,11 @@ impl AuthorityLane {
 
     async fn execute<T>(
         &self,
-        operation: impl AsyncFnOnce(&mut BatchedConnection, &str) -> Result<T, RedisError>,
+        operation: impl AsyncFnOnce(
+            &mut BatchedConnection,
+            &str,
+            tokio::time::Instant,
+        ) -> Result<T, TransportError>,
         dispatched: DispatchedFailure,
     ) -> Result<T, CatalogError> {
         self.execute_before(
@@ -1746,7 +1769,11 @@ impl AuthorityLane {
 
     async fn execute_before<T>(
         &self,
-        operation: impl AsyncFnOnce(&mut BatchedConnection, &str) -> Result<T, RedisError>,
+        operation: impl AsyncFnOnce(
+            &mut BatchedConnection,
+            &str,
+            tokio::time::Instant,
+        ) -> Result<T, TransportError>,
         dispatched: DispatchedFailure,
         deadline: tokio::time::Instant,
     ) -> Result<T, CatalogError> {
@@ -1758,41 +1785,16 @@ impl AuthorityLane {
         if tokio::time::Instant::now() >= deadline {
             return Err(CatalogError::Database(redis_timeout()));
         }
-        // The caller's budget covers admission, queueing and the answer.
-        // The default batcher samples the deadline before claiming each
-        // ticket. Time can pass before its first send poll (M6-C892).
-        // A caller that wins cancellation prevents dispatch. After a claim,
-        // `dispatched` decides how to report a lost reply.
-        connection.send_before(deadline);
-        let until = deadline + connection.patience();
-        let result = tokio::time::timeout_at(until, operation(&mut connection, &run_id)).await;
-        let dispatched = if matches!(result, Ok(Ok(_))) || connection.has_sent() {
-            dispatched
-        } else {
-            DispatchedFailure::Definite
-        };
-        match result {
-            Ok(Ok(value)) => {
+        // Shared owns the deadline through queue admission and dispatch. An
+        // outer timeout here could drop a dispatched mutation before its
+        // transport `Sent` classification reaches this lane.
+        match operation(&mut connection, &run_id, deadline).await {
+            Ok(value) => {
                 self.group.binding.contact();
                 Ok(value)
             }
-            // The operation and the caller's timer can each report a
-            // timeout. Both use the same ticket classification and release
-            // a lost connection so the next call can verify a fresh one
-            // (M7-C113). Neither path replays the command.
-            //
-            // A single caller can time out while other replies are arriving.
-            // The default batcher tracks silence separately. Retiring a
-            // connection that is still answering would interrupt unrelated
-            // work in flight (M6-C892).
-            Ok(Err(error)) if error.is_timeout() => {
-                if connection.is_lost() {
-                    self.release_lost(connection_generation).await;
-                }
-                Err(dispatched.timeout())
-            }
-            Ok(Err(error)) => {
-                let lost = lane_lost(&error);
+            Err(error) => {
+                let lost = lane_lost(&error) || (error.timed_out() && connection.is_lost());
                 if lost || self.group.cluster_redirect(&error) {
                     // Release the dead connection and tell sibling lanes to
                     // probe theirs.  This command stays failed and is never
@@ -1800,12 +1802,6 @@ impl AuthorityLane {
                     self.release_lost(connection_generation).await;
                 }
                 Err(dispatched.classify(error, lost))
-            }
-            Err(_) => {
-                if connection.is_lost() {
-                    self.release_lost(connection_generation).await;
-                }
-                Err(dispatched.timeout())
             }
         }
     }
@@ -1841,18 +1837,21 @@ impl AuthorityLane {
                     connection_generation,
                     loss_generation,
                 } => {
+                    if connection.is_lost() {
+                        self.release_lost(connection_generation).await;
+                        continue;
+                    }
                     // The lane actor is not involved while the probe waits
                     // for the authority's reply.
-                    let passed = match tokio::time::timeout_at(
-                        deadline,
-                        redis::cmd("PING").query_async::<String>(&mut connection),
-                    )
-                    .await
-                    .map_err(timed_out)?
-                    {
-                        Ok(_) => true,
+                    let passed = match connection.run(Request::new("PING"), deadline).await {
+                        Ok(reply) => matches!(reply.value(), Value::Status(b"PONG")),
                         Err(error) if lane_lost(&error) => false,
-                        Err(error) => return Err(CatalogError::Database(error)),
+                        Err(error) => {
+                            if error.timed_out() && connection.is_lost() {
+                                self.release_lost(connection_generation).await;
+                            }
+                            return Err(error.into());
+                        }
                     };
                     probed = Some(ProbeReport {
                         connection_generation,
@@ -1922,12 +1921,7 @@ async fn reconnect(
     // A different run is adopted only when the namespace proves it may
     // (see the module documentation); until then no caller command runs
     // on this connection.
-    tokio::time::timeout(
-        REDIS_OPERATION_TIMEOUT,
-        group.binding.rebind(&mut connection, &run_id),
-    )
-    .await
-    .map_err(|_| CatalogError::Database(redis_timeout()))??;
+    group.binding.rebind(&mut connection, &run_id).await?;
     Ok((connection, run_id))
 }
 
@@ -1941,34 +1935,22 @@ enum DispatchedFailure {
 }
 
 impl DispatchedFailure {
-    fn classify(self, error: RedisError, lost: bool) -> CatalogError {
+    fn classify(self, error: TransportError, lost: bool) -> CatalogError {
         match self {
-            Self::Definite => CatalogError::Database(error),
+            Self::Definite => error.into(),
             // A parse or conversion failure does not tell us whether a
             // dispatched script committed. Treat the owner as unconfirmed.
-            Self::Unknown
-                if matches!(
-                    error.kind(),
-                    redis::ErrorKind::Parse | redis::ErrorKind::UnexpectedReturnType
-                ) =>
-            {
+            Self::Unknown if invalid_reply(error.kind(), error.is_conversion_error()) => {
                 CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply)
             }
-            Self::Unknown if lost => {
-                CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ConnectionLost)
-            }
-            Self::Unknown if error.is_timeout() => {
+            Self::Unknown if error.timed_out() && error.sent() == Sent::Unknown => {
                 CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ReplyTimeout)
             }
+            Self::Unknown if lost && error.sent() == Sent::Unknown => {
+                CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ConnectionLost)
+            }
             // Keep explicit server refusals distinct from unreadable replies.
-            Self::Unknown => CatalogError::Database(error),
-        }
-    }
-
-    fn timeout(self) -> CatalogError {
-        match self {
-            Self::Definite => CatalogError::Database(redis_timeout()),
-            Self::Unknown => CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ReplyTimeout),
+            Self::Unknown => error.into(),
         }
     }
 }
@@ -1976,8 +1958,19 @@ impl DispatchedFailure {
 /// A framing failure can desynchronize a physical connection. A decoded
 /// reply of the wrong type leaves its boundary intact. A timeout is handled
 /// separately and also releases the connection.
-pub(super) fn lane_lost(error: &RedisError) -> bool {
-    error.is_io_error() || error.is_connection_dropped() || error.kind() == redis::ErrorKind::Parse
+pub(super) fn lane_lost(error: &TransportError) -> bool {
+    lane_lost_kind(error.kind())
+}
+
+fn lane_lost_kind(kind: &TransportKind) -> bool {
+    matches!(
+        kind,
+        TransportKind::Closed | TransportKind::Io(_) | TransportKind::Protocol(_)
+    )
+}
+
+fn invalid_reply(kind: &TransportKind, conversion_error: bool) -> bool {
+    conversion_error || matches!(kind, TransportKind::Protocol(_))
 }
 
 /// Only the lane-owned run placeholder may carry the reserved marker.  Keep
@@ -1998,93 +1991,103 @@ pub(super) fn reject_reserved_script_args(
     Ok(())
 }
 
-/// Run one script by its hash.  The source of an owner claim takes 5 KiB, and
-/// many commands have to fit in what Redis reads at a time (M6-C892).
-///
-/// A definite NOSCRIPT reply says that nothing ran, so it is the one reply
-/// after which the script is sent again, a write included: once, as source,
-/// which also fills Redis's script cache without SCRIPT LOAD.  Timeouts,
-/// connection failures, ACL errors and every other reply are returned
-/// unchanged and are never replayed.
-async fn run_script<T: FromRedisValue>(
+/// Run a prepared script, replacing the reserved run marker and adding the
+/// cluster incarnation/run fence to the same atomic Redis command.
+async fn run_bound_script<T: for<'a> Decode<'a>>(
     connection: &mut BatchedConnection,
     source: &str,
-    hash: &str,
+    keys: &[String],
+    args: &[String],
+    run_id: &str,
+    deadline: tokio::time::Instant,
+    fence: Option<&ClusterFence>,
+) -> Result<T, TransportError> {
+    let prepared = PreparedScript::new(source);
+    run_prepared_script(
+        connection,
+        prepared.as_script(),
+        keys,
+        args,
+        run_id,
+        deadline,
+        fence,
+    )
+    .await
+}
+
+async fn run_bound_script_cached<T: for<'a> Decode<'a>>(
+    connection: &mut BatchedConnection,
+    cached: &CachedReadOnlyScript,
+    keys: &[String],
+    args: &[String],
+    run_id: &str,
+    deadline: tokio::time::Instant,
+    fence: Option<&ClusterFence>,
+) -> Result<T, TransportError> {
+    let (source, hash) = if fence.is_some() {
+        cached.for_cluster()
+    } else {
+        (cached.source, cached.hash.as_str())
+    };
+    run_prepared_script(
+        connection,
+        Script { source, hash },
+        keys,
+        args,
+        run_id,
+        deadline,
+        fence,
+    )
+    .await
+}
+
+async fn run_prepared_script<T: for<'a> Decode<'a>>(
+    connection: &mut BatchedConnection,
+    script: Script<'_>,
+    keys: &[String],
+    args: &[String],
+    run_id: &str,
+    deadline: tokio::time::Instant,
+    fence: Option<&ClusterFence>,
+) -> Result<T, TransportError> {
+    let (script_keys, bound_args) = bind_script_inputs(keys, args, run_id, fence);
+    let bound_refs: Vec<&str> = bound_args.iter().map(String::as_str).collect();
+    let reply = connection
+        .script(script, &script_keys, &bound_refs, deadline)
+        .await?;
+    command::decode(reply.value())
+}
+
+fn bind_script_inputs(
     keys: &[String],
     args: &[String],
     run_id: &str,
     fence: Option<&ClusterFence>,
-) -> Result<T, RedisError> {
+) -> (Vec<String>, Vec<String>) {
     let placeholder = bound_run_id();
-    let command = run_bound_script_command("EVALSHA", hash, keys, args, placeholder, run_id, fence);
-    match connection.query_owned(command).await {
-        Err(error) if is_noscript(&error) => {
-            let command =
-                run_bound_script_command("EVAL", source, keys, args, placeholder, run_id, fence);
-            connection.query_owned(command).await
-        }
-        result => result,
-    }
-}
-
-fn run_bound_script_command(
-    command_name: &str,
-    script: &str,
-    keys: &[String],
-    args: &[String],
-    placeholder: &str,
-    run_id: &str,
-    fence: Option<&ClusterFence>,
-) -> redis::Cmd {
-    let bound = args.iter().map(|arg| {
-        if arg == placeholder {
-            run_id
-        } else {
-            arg.as_str()
-        }
-    });
-    // Cmd stores one offset per argument and all its bytes in a second
-    // buffer. Allow 20 bytes for the decimal key count.
-    let bytes = command_name.len()
-        + script.len()
-        + 20
-        + keys.iter().map(String::len).sum::<usize>()
-        + bound.clone().map(str::len).sum::<usize>();
-    let extra = if fence.is_some() { 2 } else { 0 };
-    let bytes = bytes
-        + fence.map_or(0, |f| {
-            f.incarnation_key.len() + f.run_key.len() + f.incarnation.len() + run_id.len()
-        });
-    let mut command = redis::Cmd::with_capacity(3 + keys.len() + args.len() + 2 * extra, bytes);
-    command
-        .arg(command_name)
-        .arg(script)
-        .arg((keys.len() + extra) as i64);
-    for key in keys {
-        command.arg(key);
-    }
+    let mut bound_args: Vec<String> = args
+        .iter()
+        .map(|arg| {
+            if arg == placeholder {
+                run_id.to_owned()
+            } else {
+                arg.clone()
+            }
+        })
+        .collect();
+    let mut script_keys = keys.to_vec();
     if let Some(fence) = fence {
-        command.arg(&fence.incarnation_key).arg(&fence.run_key);
+        script_keys.push(fence.incarnation_key.clone());
+        script_keys.push(fence.run_key.clone());
+        bound_args.push(fence.incarnation.clone());
+        bound_args.push(run_id.to_owned());
     }
-    for arg in bound {
-        command.arg(arg);
-    }
-    if let Some(fence) = fence {
-        command.arg(&fence.incarnation).arg(run_id);
-    }
-    command
-}
-
-fn is_noscript(error: &RedisError) -> bool {
-    error.kind() == redis::ErrorKind::Server(redis::ServerErrorKind::NoScript)
+    (script_keys, bound_args)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{
-        connection_config,
-        connector::{Over, with_each_carrier},
-    };
+    use super::super::carriers::{Over, with_each_carrier};
     use super::*;
     use mesh_test_support::resp::{ParsedCommand, parse_command};
     use std::{
@@ -2118,7 +2121,7 @@ mod tests {
         m6c95_callers_behind_a_stalled_sibling_probe_stay_bounded,
         the_admission_and_the_command_share_one_deadline,
         a_write_without_a_readable_answer_is_never_a_definite_failure,
-        a_lane_changes_its_carrier_and_no_caller_notices,
+        a_lane_changes_its_connector_and_no_caller_notices,
     }
 
     const TEST_DEADLINE: Duration = Duration::from_secs(5);
@@ -2133,94 +2136,22 @@ mod tests {
     /// deadline even with no other caller queued.
     const STALLED_REPLY_DELAY: Duration = Duration::from_millis(2_600);
 
-    #[test]
-    fn bound_script_bytes_keep_keys_and_replace_only_exact_argument_markers() {
-        let marker = bound_run_id();
-        let embedded = format!("prefix-{marker}");
-        let keys = [marker.to_owned(), "key\r\n二".to_owned()];
-        let args = [
-            marker.to_owned(),
-            String::new(),
-            embedded.clone(),
-            marker.to_owned(),
-        ];
-        let run = "r".repeat(128);
-        for (name, script) in [("EVALSHA", "hash"), ("EVAL", "return ARGV[1]\n")] {
-            let command = run_bound_script_command(name, script, &keys, &args, marker, &run, None);
-            let expected = redis::cmd(name)
-                .arg(script)
-                .arg(2)
-                .arg(marker)
-                .arg("key\r\n二")
-                .arg(&run)
-                .arg("")
-                .arg(&embedded)
-                .arg(&run)
-                .get_packed_command();
-            assert_eq!(command.get_packed_command(), expected);
-            let empty = run_bound_script_command(name, script, &[], &[], marker, &run, None);
-            assert_eq!(
-                empty.get_packed_command(),
-                redis::cmd(name).arg(script).arg(0).get_packed_command()
-            );
-        }
-    }
-
-    /// Compare command construction and the copy at batch handoff in isolation.
-    /// Run in release mode with --ignored --nocapture on an otherwise idle host.
-    #[test]
-    #[ignore = "local Redis script command cost, no server required"]
-    fn measure_owned_script_command() {
-        use std::hint::black_box;
-
-        const CALLS: u32 = 100_000;
-        let hash = "a".repeat(40);
-        let run = "r".repeat(40);
-        let marker = bound_run_id();
-        // Field lengths of a fleet device challenge, with a bound run argument.
-        let keys = [217, 148, 107, 144, 182, 188, 87, 81, 144].map(|n| "k".repeat(n));
-        let mut args = [16, 16, 7, 7, 38, 0, 64, 64, 36, 36].map(|n| "a".repeat(n));
-        args[5] = marker.to_owned();
-        let previous = || {
-            let mut command = redis::cmd("EVALSHA");
-            command.arg(&hash).arg(keys.len() as i64);
-            for key in &keys {
-                command.arg(key);
-            }
-            for arg in &args {
-                command.arg(if arg == marker {
-                    run.as_str()
-                } else {
-                    arg.as_str()
-                });
-            }
-            black_box(&command).clone()
-        };
-        let owned = || run_bound_script_command("EVALSHA", &hash, &keys, &args, marker, &run, None);
+    #[tokio::test]
+    async fn unexpected_pong_is_a_ping_stage_invalid_reply() {
+        let server = FakeAuthority::start("lane-run-a").await;
+        server.malformed_ping.store(true, Ordering::Release);
+        let connector = Connector::transport(&server.url(), None).expect("fixture connector");
+        let error = connector.open().await.err().expect("reject invalid PONG");
+        assert_eq!(error.stage(), crate::CatalogConnectionStage::Ping);
         assert_eq!(
-            previous().get_packed_command(),
-            owned().get_packed_command()
+            error.failure(),
+            crate::CatalogConnectionFailure::InvalidReply
         );
-        let measure = |build: &dyn Fn() -> redis::Cmd| {
-            let start = Instant::now();
-            for _ in 0..CALLS {
-                black_box(build());
-            }
-            start.elapsed().as_nanos() / u128::from(CALLS)
-        };
-        for round in 0..6 {
-            let (before, after) = if round % 2 == 0 {
-                (measure(&previous), measure(&owned))
-            } else {
-                let after = measure(&owned);
-                (measure(&previous), after)
-            };
-            println!("script command ns/call, previous={before}, owned={after}");
-        }
+        server.shutdown().await;
     }
 
     #[test]
-    fn cached_reads_keep_reserved_run_argument_rejection_and_exact_noscript_gate() {
+    fn cached_reads_reject_reserved_run_arguments() {
         let placeholder = bound_run_id();
         let reserved = vec![format!("{BOUND_RUN_MARKER}caller-controlled")];
         assert!(matches!(
@@ -2229,20 +2160,9 @@ mod tests {
                 "script argument starts with a reserved control character"
             ))
         ));
-
-        let noscript = redis::parse_redis_value(b"-NOSCRIPT missing\r\n")
-            .expect("NOSCRIPT reply")
-            .extract_error()
-            .expect_err("NOSCRIPT is an error");
-        assert!(is_noscript(&noscript));
-        let noperm = redis::parse_redis_value(b"-NOPERM denied\r\n")
-            .expect("NOPERM reply")
-            .extract_error()
-            .expect_err("NOPERM is an error");
-        assert!(!is_noscript(&noperm));
     }
 
-    async fn expired_renewal_admission_never_dispatches_on_a_ready_lane(over: Over) {
+    async fn expired_renewal_admission_never_dispatches_on_a_ready_lane(_over: Over) {
         let mut server = FakeAuthority::start("lane-run-a").await;
         let catalog = super::super::RedisCatalog::connect_for_recovery(
             &server.url(),
@@ -2251,10 +2171,9 @@ mod tests {
         )
         .await
         .unwrap();
-        over.set(&catalog).await;
         let lane = catalog.maintenance_lane();
         let expired = lane
-            .query_eval_before::<redis::Value>(
+            .query_eval_before::<String>(
                 tokio::time::Instant::now(),
                 "return 'expired'",
                 &[],
@@ -2265,19 +2184,21 @@ mod tests {
         assert!(matches!(expired, Err(CatalogError::Database(e)) if e.is_timeout()));
         // A later command on the same ordered connection witnesses that
         // the expired one never reached the primary.
-        lane.query_eval::<redis::Value>("return 'fresh'", &[], &[], true)
+        lane.query_eval::<String>("return 'fresh'", &[], &[], true)
             .await
             .unwrap();
         let command = server.next_script_command().await;
         assert_eq!(command.name, "EVALSHA");
-        let fresh = redis::Script::new("return 'fresh'");
-        assert_eq!(command.args[0], fresh.get_hash().as_bytes());
+        assert_eq!(
+            command.args[0],
+            CachedReadOnlyScript::new("return 'fresh'").hash.as_bytes()
+        );
         assert!(server.script_commands.try_recv().is_err());
         drop(catalog);
         server.shutdown().await;
     }
 
-    async fn device_challenge_uses_one_bound_script_and_only_retries_noscript(over: Over) {
+    async fn device_challenge_uses_one_bound_script_and_only_retries_noscript(_over: Over) {
         use crate::{AuthenticatedConsumer, Catalog};
         use uuid::Uuid;
 
@@ -2289,7 +2210,6 @@ mod tests {
         )
         .await
         .expect("fake catalog");
-        over.set(&catalog).await;
         let principal = AuthenticatedConsumer {
             tenant_id: Uuid::from_u128(1),
             principal_id: Uuid::from_u128(2),
@@ -2360,7 +2280,7 @@ mod tests {
         .into_bytes()
     }
 
-    async fn only_a_verified_caller_with_all_scopes_can_read_service_data(over: Over) {
+    async fn only_a_verified_caller_with_all_scopes_can_read_service_data(_over: Over) {
         use super::super::{
             RESOLVE_CONSUMER_SCRIPT,
             service_owners::{DEVICE_SCRIPT, GROUP_SCRIPT},
@@ -2375,7 +2295,6 @@ mod tests {
         )
         .await
         .unwrap();
-        over.set(&catalog).await;
         let (oidc, token) = crate::oidc::service_verifier();
         let service_id = Uuid::from_u128(1);
         let operation = "http:invoke";
@@ -2436,7 +2355,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    async fn first_service_lookup_preserves_tenant_and_read_start_on_noscript(over: Over) {
+    async fn first_service_lookup_preserves_tenant_and_read_start_on_noscript(_over: Over) {
         use crate::{Catalog, ServiceOwnerQuery, ServiceQuery};
         use uuid::Uuid;
         let mut server = FakeAuthority::start("lane-run-a").await;
@@ -2447,7 +2366,6 @@ mod tests {
         )
         .await
         .expect("fake catalog");
-        over.set(&catalog).await;
         let service_id = Uuid::from_u128(1);
         let tenant = Uuid::from_u128(2);
         let device_id = Uuid::from_u128(3);
@@ -2562,7 +2480,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    async fn service_reads_preserve_scope_and_deadlines_on_noscript(over: Over) {
+    async fn service_reads_preserve_scope_and_deadlines_on_noscript(_over: Over) {
         use crate::{AuthenticatedConsumer, Catalog};
         use uuid::Uuid;
         let mut server = FakeAuthority::start("lane-run-a").await;
@@ -2573,7 +2491,6 @@ mod tests {
         )
         .await
         .expect("fake catalog");
-        over.set(&catalog).await;
         let principal = AuthenticatedConsumer {
             tenant_id: Uuid::from_u128(1),
             principal_id: Uuid::from_u128(2),
@@ -2677,10 +2594,7 @@ mod tests {
             .await
             .expect_err("NOPERM must be returned");
         match error {
-            CatalogError::Database(error) => assert_eq!(
-                error.kind(),
-                redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm)
-            ),
+            CatalogError::Database(error) => assert_eq!(error.code(), Some("NOPERM")),
             other => panic!("NOPERM reported as {other:?}"),
         }
         assert_eq!(server.next_script_command().await.name, "EVALSHA");
@@ -2730,9 +2644,9 @@ mod tests {
         script_reply: watch::Receiver<Option<&'static [u8]>>,
     }
 
-    /// A bounded RESP2 authority double. It supports the redis-rs handshake,
-    /// PING, INFO and scripted read replies, and can sever any accepted
-    /// connection while keeping its listener.
+    /// A bounded RESP2 authority double. It supports the native PING, INFO
+    /// and scripted read exchanges, and can sever accepted connections while
+    /// keeping its listener.
     struct FakeAuthority {
         port: u16,
         /// The `run_id` every later `INFO` reply reports.
@@ -2992,7 +2906,7 @@ mod tests {
                         pending.drain(..consumed);
                         let reply = match command.name.as_str() {
                             "CLIENT" => b"+OK\r\n".to_vec(),
-                            "PING" if replies.malformed_ping.swap(false, Ordering::AcqRel) => b"?bad\r\n".to_vec(),
+                            "PING" if replies.malformed_ping.swap(false, Ordering::AcqRel) => b"+WRONG\r\n".to_vec(),
                             "PING" => b"+PONG\r\n".to_vec(),
                             "INFO" => {
                                 let body =
@@ -3068,62 +2982,24 @@ mod tests {
         AuthorityLane::new(connector.clone(), connection, run_id, Arc::clone(group))
     }
 
-    /// A lane whose startup connection has no redis-rs response timeout, so
-    /// a stalled reply can only be observed by the lane's own outer deadline
-    /// in [`AuthorityLane::execute`].  With the production configuration the
-    /// two deadlines are equal and which one fires is decided by timer ticks
-    /// and scheduling (M7-C113, M5-C17); this makes the outer one certain.
-    /// The lane's own reconnects still use the production configuration.
-    /// The transport has one deadline, so there it is a lane like any.
+    /// A lane with the production connection deadlines. The old carrier
+    /// comparison needed a second setup without a response timeout; the
+    /// native transport owns the only operation deadline.
     async fn lane_with_outer_deadline_only(
         connector: &Connector,
         run_id: &str,
         group: &Arc<LaneGroup>,
     ) -> AuthorityLane {
-        let connection = open_with_outer_deadline_only(connector, run_id).await;
-        AuthorityLane::new(
-            connector.clone(),
-            connection,
-            run_id.to_owned(),
-            Arc::clone(group),
-        )
-    }
-
-    async fn open_with_outer_deadline_only(
-        connector: &Connector,
-        run_id: &str,
-    ) -> BatchedConnection {
-        let Connector::RedisRs(with) = connector else {
-            let (connection, observed_run_id) =
-                tokio::time::timeout(TEST_DEADLINE, connector.open())
-                    .await
-                    .expect("bounded startup connection")
-                    .expect("verified startup connection");
-            assert_eq!(observed_run_id, run_id);
-            return connection;
-        };
-        let config = redis::AsyncConnectionConfig::new().set_response_timeout(None);
-        let connection = tokio::time::timeout(
-            TEST_DEADLINE,
-            with.client
-                .get_multiplexed_async_connection_with_config(&config),
-        )
-        .await
-        .expect("bounded startup connection")
-        .expect("startup connection without a response timeout");
-        BatchedConnection::new(connection)
+        verified_lane(connector, run_id, group).await
     }
 
     /// Queue [`QUEUED_CALLERS`] pings behind a reply that takes
     /// [`QUEUED_REPLY_DELAY`] and require that every one succeeds, well
     /// inside the authority deadline, on the one connection the lane holds.
     ///
-    /// Run twice by the test below: on the outer-deadline-only startup
-    /// connection, and again on the lane's own reconnected connection, which
-    /// carries the **production** redis-rs response timeout. The second run is
-    /// the review follow-up to M5-C17: the rewrite had moved the whole
-    /// queued-caller phase onto a connection with no redis-rs timeout, so the
-    /// production configuration's queueing was no longer measured.
+    /// Run twice by the test below: on the startup connection and again on
+    /// the lane's own reconnected connection. Both use the same native
+    /// per-command deadline, so this covers queueing on both paths.
     async fn assert_queued_callers_share_one_connection(
         server: &FakeAuthority,
         lane: &Arc<AuthorityLane>,
@@ -3220,26 +3096,29 @@ mod tests {
     }
 
     async fn ping(lane: &AuthorityLane) -> Result<String, CatalogError> {
-        tokio::time::timeout(TEST_DEADLINE, lane.query::<String>(&redis::cmd("PING")))
-            .await
-            .expect("bounded lane command")
+        tokio::time::timeout(
+            TEST_DEADLINE,
+            lane.query::<String>(&command::command("PING")),
+        )
+        .await
+        .expect("bounded lane command")
+    }
+
+    fn is_transport_loss(error: &crate::CatalogDatabaseError) -> bool {
+        error.is_io_error() || error.is_connection_dropped() || error.is_protocol_failure()
     }
 
     fn assert_lost(result: Result<String, CatalogError>, context: &str) {
         match result {
-            Err(CatalogError::Database(error)) if lane_lost(&error) => {}
+            Err(CatalogError::Database(error)) if is_transport_loss(&error) => {}
             Err(other) => panic!("{context}: reported {other} instead of a transport loss"),
             Ok(reply) => panic!("{context}: succeeded with {reply} on a severed connection"),
         }
     }
 
-    /// The lane learns that its idle connection was severed.  With redis-rs
-    /// that takes a caller, whose command fails.  The transport has seen it
-    /// by itself, so there nobody's does.
-    async fn discover_the_loss(over: Over, lane: &AuthorityLane, context: &str) {
-        if over == Over::RedisRs {
-            return assert_lost(ping(lane).await, context);
-        }
+    /// The lane learns that its idle connection was severed. The transport
+    /// sees the loss before a caller needs to send a command.
+    async fn discover_the_loss(_over: Over, lane: &AuthorityLane, context: &str) {
         let Ok(Verified::Ready(admitted)) = lane.verify(None).await else {
             panic!("{context}: the lane has no connection");
         };
@@ -3383,7 +3262,7 @@ mod tests {
         server.shutdown().await;
     }
 
-    fn timed_out(error: &RedisError) -> bool {
+    fn timed_out(error: &crate::CatalogDatabaseError) -> bool {
         error.is_timeout()
     }
 
@@ -3395,13 +3274,8 @@ mod tests {
     /// stalled reply and a severed connection must still fail closed, with
     /// distinguishable transport classes and no reconnect in place.
     ///
-    /// M5-C17: the stalled reply is driven twice.  First on a startup
-    /// connection without a redis-rs response timeout, so the lane's outer
-    /// deadline is certain to be the one that fires -- the path that kept the
-    /// connection before f3aaba9 and failed this test only when load let the
-    /// outer timer win a tick race.  Then on the lane's own reconnected
-    /// connection, where the production configuration makes the two
-    /// deadlines equal and either may fire.  Each stall must release the lane.
+    /// M5-C17: the stalled reply is driven on both the startup and reconnected
+    /// connection paths. Each stall must release the lane.
     async fn queued_callers_are_measured_against_the_authority_not_the_queue(over: Over) {
         let server = FakeAuthority::start_with_reply_delay("lane-run-a", QUEUED_REPLY_DELAY).await;
         let connector = over.connector(&server.url());
@@ -3424,25 +3298,14 @@ mod tests {
         assert_eq!(server.accepted(), 2);
         assert_stall_times_out_and_releases(&server, &lane, &group, "production deadlines").await;
         assert_eq!(server.accepted(), 3);
-        // The lane now holds its own reconnected connection, which carries the
-        // production redis-rs response timeout: queueing is measured there too.
+        // Queueing is measured on the lane's reconnected connection too.
         assert_queued_callers_share_one_connection(&server, &lane, "production connection").await;
         assert_eq!(server.accepted(), 3);
 
         // A severed connection is a transport loss, never a timeout, and the
         // discovering command fails closed exactly once.
         server.sever_all().await;
-        if over == Over::RedisRs {
-            match ping(&lane).await {
-                Err(CatalogError::Database(error)) => assert!(
-                    lane_lost(&error) && !timed_out(&error),
-                    "severed lane reported {error} instead of a transport loss"
-                ),
-                other => panic!("severed lane reported {other:?} instead of a transport loss"),
-            }
-        } else {
-            discover_the_loss(over, &lane, "severed lane").await;
-        }
+        discover_the_loss(over, &lane, "severed lane").await;
         assert_eq!(
             server.accepted(),
             3,
@@ -3857,21 +3720,16 @@ mod tests {
     }
 
     #[test]
-    fn lane_loss_includes_framing_but_not_a_decoded_type_mismatch() {
-        assert!(lane_lost(&RedisError::from(std::io::Error::from(
+    fn lane_loss_includes_transport_breakage_but_not_a_slow_shared_answer() {
+        assert!(lane_lost_kind(&TransportKind::Closed));
+        assert!(lane_lost_kind(&TransportKind::Io(
             std::io::ErrorKind::BrokenPipe
-        ))));
-        assert!(lane_lost(&RedisError::from(std::io::Error::from(
-            std::io::ErrorKind::ConnectionReset
-        ))));
-        assert!(!lane_lost(&RedisError::from((
-            redis::ErrorKind::UnexpectedReturnType,
-            "wrong value type"
-        ))));
-        assert!(lane_lost(&RedisError::from((
-            redis::ErrorKind::Parse,
-            "malformed reply"
-        ))));
+        )));
+        assert!(lane_lost_kind(&TransportKind::Protocol(
+            redis_transport::Violation::Syntax
+        )));
+        assert!(!lane_lost_kind(&TransportKind::TimedOut));
+        assert!(!lane_lost_kind(&TransportKind::Refused("wrong reply type")));
     }
 
     #[tokio::test]
@@ -3899,56 +3757,47 @@ mod tests {
         let cached = CachedReadOnlyScript::new(read);
         let (source, hash) = cached.for_cluster();
         assert_ne!(hash, cached.hash);
-        assert_eq!(redis::Script::new(source).get_hash(), hash);
-        for (command, text) in [("EVAL", source), ("EVALSHA", hash)] {
-            let result = run_bound_script_command(
-                command,
-                text,
-                &["{realm}:record".into()],
-                &["value".into(), bound_run_id().into()],
-                bound_run_id(),
-                "current",
-                guard,
-            );
-            let expected = redis::cmd(command)
-                .arg(text)
-                .arg(3)
-                .arg("{realm}:record")
-                .arg("{realm}:inc")
-                .arg("{realm}:run")
-                .arg("value")
-                .arg("current")
-                .arg("one")
-                .arg("current")
-                .get_packed_command();
-            assert_eq!(result.get_packed_command(), expected);
-        }
+        assert_eq!(PreparedScript::new(source).hash(), hash);
+        assert!(source.contains("table.remove(KEYS)"));
+        let placeholder = bound_run_id();
+        let (keys, args) = bind_script_inputs(
+            &["{realm}:record".into()],
+            &[
+                "value".into(),
+                placeholder.into(),
+                format!("prefix-{placeholder}"),
+            ],
+            "current",
+            guard,
+        );
+        assert_eq!(
+            keys,
+            vec![
+                "{realm}:record".to_owned(),
+                "{realm}:inc".to_owned(),
+                "{realm}:run".to_owned(),
+            ]
+        );
+        assert_eq!(
+            args,
+            vec![
+                "value".to_owned(),
+                "current".to_owned(),
+                format!("prefix-{placeholder}"),
+                "one".to_owned(),
+                "current".to_owned(),
+            ]
+        );
     }
 
-    #[tokio::test]
-    async fn cluster_redirects_retire_the_lane_without_becoming_retryable() {
-        let group = LaneGroup::for_cluster_slot(Some(1));
-        for (reply, expected) in [
-            (
-                b"-MOVED 1000 redis-b.example.test:6379\r\n".as_slice(),
-                "MOVED",
-            ),
-            (b"-ASK 1000 redis-b.example.test:6379\r\n".as_slice(), "ASK"),
-        ] {
-            let error = redis::parse_redis_value(reply)
-                .expect("cluster redirect reply")
-                .extract_error()
-                .expect_err("redirect is an error reply");
-            assert_eq!(error.code(), Some(expected));
-            assert!(!lane_lost(&error));
-            assert!(group.cluster_redirect(&error));
-            // The existing dispatch contract returns this server reply; lane
-            // loss only affects the next operation's connection selection.
-            assert!(matches!(
-                DispatchedFailure::Definite.classify(error, true),
-                CatalogError::Database(_)
-            ));
+    #[test]
+    fn cluster_redirects_retire_only_cluster_lanes() {
+        for code in [Some("MOVED"), Some("ASK")] {
+            assert!(cluster_redirect_code(Some(1), code));
+            assert!(!cluster_redirect_code(None, code));
         }
+        assert!(!cluster_redirect_code(Some(1), Some("ERR")));
+        assert!(!cluster_redirect_code(Some(1), None));
     }
 
     #[tokio::test]
@@ -3970,30 +3819,12 @@ mod tests {
 
     #[test]
     fn dispatched_owner_writes_need_a_trustworthy_reply() {
-        for kind in [
-            redis::ErrorKind::Parse,
-            redis::ErrorKind::UnexpectedReturnType,
-        ] {
-            let error = RedisError::from((kind, "unreadable reply"));
-            let lost = lane_lost(&error);
-            assert!(matches!(
-                DispatchedFailure::Unknown.classify(error.clone(), lost),
-                CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply)
-            ));
-            assert!(matches!(
-                DispatchedFailure::Definite.classify(error, lost),
-                CatalogError::Database(_)
-            ));
-        }
-        let denied = RedisError::from((
-            redis::ErrorKind::Server(redis::ServerErrorKind::NoPerm),
-            "refused",
+        assert!(invalid_reply(
+            &TransportKind::Protocol(redis_transport::Violation::Syntax),
+            false
         ));
-        assert!(!lane_lost(&denied));
-        assert!(matches!(
-            DispatchedFailure::Unknown.classify(denied, false),
-            CatalogError::Database(_)
-        ));
+        assert!(invalid_reply(&TransportKind::Refused("reply shape"), true));
+        assert!(!invalid_reply(&TransportKind::Refused("NOPERM"), false));
     }
 
     /// M6-C65 review: a token re-binding needs a token acknowledged at most
@@ -4035,13 +3866,9 @@ mod tests {
         assert!(!persistence_is_sound(&[]), "a refused or empty CONFIG GET");
     }
 
-    /// M7-C113 regression: a reply timeout reported by the lane's own outer
-    /// deadline releases the connection exactly as one reported by redis-rs.
-    ///
-    /// The startup connection here has no redis-rs response timeout, so the
-    /// outer deadline is the only one that can fire.  Before the fix that
-    /// branch kept the connection still owed the stalled reply, and the next
-    /// command queued behind it instead of re-verifying on a fresh one.
+    /// M7-C113 regression: a reply timeout reported by the lane's deadline
+    /// releases the connection, and the next command re-verifies on a fresh
+    /// connection instead of queueing behind the stalled reply.
     async fn an_outer_deadline_timeout_releases_the_connection(over: Over) {
         let server = FakeAuthority::start("lane-run-a").await;
         let connector = over.connector(&server.url());
@@ -4083,49 +3910,22 @@ mod tests {
         lookups: Arc<AtomicUsize>,
     }
 
-    impl GatedResolver {
-        fn connector(self, over: Over) -> Connector {
-            match over {
-                Over::RedisRs => Connector::redis_rs(
-                    redis::Client::open(format!(
-                        "redis://gated-reconnect.invalid:{}/",
-                        self.address.port()
-                    ))
-                    .expect("gated resolver URL"),
-                    connection_config(REDIS_CONNECT_TIMEOUT).set_dns_resolver(self),
-                ),
-                Over::Transport => Connector::over(self),
-            }
-        }
-    }
-
-    impl redis::io::AsyncDNSResolver for GatedResolver {
-        fn resolve<'a, 'b: 'a>(
-            &'a self,
-            _host: &'b str,
-            _port: u16,
-        ) -> redis::RedisFuture<'a, Box<dyn Iterator<Item = std::net::SocketAddr> + Send + 'a>>
-        {
-            Box::pin(async move {
-                self.lookups.fetch_add(1, Ordering::AcqRel);
-                let mut release = self.release.clone();
-                let _ = release.wait_for(|released| *released).await;
-                Ok(Box::new(std::iter::once(self.address))
-                    as Box<dyn Iterator<Item = std::net::SocketAddr> + Send>)
-            })
-        }
-    }
-
     impl redis_transport::Dial for GatedResolver {
         type Stream = TcpStream;
 
         async fn dial(
             &self,
-            _deadline: tokio::time::Instant,
+            deadline: tokio::time::Instant,
         ) -> Result<TcpStream, redis_transport::Error> {
             self.lookups.fetch_add(1, Ordering::AcqRel);
-            let _ = self.release.clone().wait_for(|released| *released).await;
-            Ok(TcpStream::connect(self.address).await.expect("listening"))
+            tokio::time::timeout_at(deadline, async {
+                let _ = self.release.clone().wait_for(|released| *released).await;
+                TcpStream::connect(self.address)
+                    .await
+                    .map_err(|_| redis_transport::Error::refused("test connection failed"))
+            })
+            .await
+            .map_err(|_| redis_transport::Error::refused("test dial timed out"))?
         }
     }
 
@@ -4144,7 +3944,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(60),
-            lane.query::<String>(&redis::cmd("PING")),
+            lane.query::<String>(&command::command("PING")),
         )
         .await
         .expect("measurement bound");
@@ -4179,7 +3979,7 @@ mod tests {
             address: std::net::SocketAddr::from(([127, 0, 0, 1], server.port)),
             lookups: Arc::clone(&lookups),
         };
-        let slow = resolver.connector(over);
+        let slow = Connector::over(resolver);
         let lane = Arc::new(AuthorityLane::new(
             slow,
             connection,
@@ -4303,14 +4103,17 @@ mod tests {
         let server = FakeAuthority::start("lane-run-a").await;
         let connector = over.connector(&server.url());
         let group = Arc::new(LaneGroup::default());
-        let connection = open_with_outer_deadline_only(&connector, "lane-run-a").await;
+        let (connection, run_id) = tokio::time::timeout(TEST_DEADLINE, connector.open())
+            .await
+            .expect("bounded startup connection")
+            .expect("verified startup connection");
+        assert_eq!(run_id, "lane-run-a");
         let (release_reconnect, release) = watch::channel(false);
-        let reconnect = GatedResolver {
+        let reconnect = Connector::over(GatedResolver {
             release,
             address: std::net::SocketAddr::from(([127, 0, 0, 1], server.port)),
             lookups: Arc::new(AtomicUsize::new(0)),
-        }
-        .connector(over);
+        });
         let lane = Arc::new(AuthorityLane::new(
             reconnect,
             connection,
@@ -4367,7 +4170,7 @@ mod tests {
         let group = Arc::new(LaneGroup::default());
         let lane = Arc::new(verified_lane(&connector, "lane-run-a", &group).await);
         let write = async || {
-            lane.query_eval::<redis::Value>("return 'write'", &[], &[], true)
+            lane.query_eval::<String>("return 'write'", &[], &[], true)
                 .await
         };
         let known = |result| match result {
@@ -4382,7 +4185,7 @@ mod tests {
         for reply in [b"-LOADING Redis is loading\r\n".as_slice(), b"-ERR no\r\n"] {
             server.script_reply.send_replace(Some(reply));
             let error = known(write().await);
-            assert!(!lane_lost(&error) && !error.is_timeout(), "{error}");
+            assert!(!is_transport_loss(&error) && !error.is_timeout(), "{error}");
         }
         assert_eq!(server.accepted(), 1);
         // An answer that is none, and one that breaks off for good.
@@ -4401,7 +4204,7 @@ mod tests {
         assert_eq!(unknown(written), ConnectionLost);
         // It never left: no time, and then no Redis that would take it.
         server.set_reply_delay(Duration::ZERO);
-        let late = lane.query_eval_before::<redis::Value>(
+        let late = lane.query_eval_before::<String>(
             tokio::time::Instant::now(),
             "return 'write'",
             &[],
@@ -4411,20 +4214,16 @@ mod tests {
         assert!(known(late.await).is_timeout());
         server.shutdown().await;
         let error = known(write().await);
-        assert!(lane_lost(&error), "{error}");
+        assert!(is_transport_loss(&error), "{error}");
     }
 
-    /// The carrier changes under callers that never stop, there and back,
-    /// and a command that is under way ends where it began.
-    async fn a_lane_changes_its_carrier_and_no_caller_notices(over: Over) {
+    /// A connector changes under callers that never stop, and a command that
+    /// is under way ends on the connection it started with.
+    async fn a_lane_changes_its_connector_and_no_caller_notices(over: Over) {
         let server =
             FakeAuthority::start_with_reply_delay("lane-run-a", Duration::from_millis(3)).await;
         let own = over.connector(&server.url());
-        let other = match over {
-            Over::RedisRs => Over::Transport,
-            Over::Transport => Over::RedisRs,
-        }
-        .connector(&server.url());
+        let other = Over::Transport.connector(&server.url());
         let group = Arc::new(LaneGroup::default());
         let lane = Arc::new(verified_lane(&own, "lane-run-a", &group).await);
         let stop = Arc::new(AtomicBool::new(false));
@@ -4486,117 +4285,6 @@ mod tests {
         server.shutdown().await;
     }
 
-    #[tokio::test]
-    async fn fallback_survives_a_failed_probe_and_a_competing_loss_observer() {
-        let server = FakeAuthority::start("lane-run-a").await;
-        let group = Arc::new(LaneGroup::default());
-        let home = Over::RedisRs.connector(&server.url());
-        let lane = verified_lane(&home, "lane-run-a", &group).await;
-        let transport = Over::Transport.connector(&server.url());
-        lane.change(transport.clone()).await.unwrap();
-        let diagnostics = lane.diagnostics();
-        assert_eq!(
-            diagnostics.carrier,
-            super::super::RedisLaneCarrier::RedisTransport
-        );
-        assert!(diagnostics.connected && !diagnostics.reconnecting);
-        let connection = diagnostics.connection.expect("bounded transport snapshot");
-        assert_eq!(connection.queued_commands.limit, 1_024);
-        assert_eq!(connection.queued_bytes.limit, 4 * 1024 * 1024);
-        assert!(connection.queued_commands.current <= connection.queued_commands.limit);
-        assert!(connection.queued_bytes.current <= connection.queued_bytes.limit);
-        server.malformed_ping.store(true, Ordering::Release);
-        group.loss_generation.fetch_add(1, Ordering::AcqRel);
-        assert_eq!(ping(&lane).await.unwrap(), "PONG");
-        assert_eq!(*group.went_back().borrow(), 1);
-        assert_eq!(group.returned_to_redis_rs(), 1);
-        let diagnostics = lane.diagnostics();
-        assert_eq!(diagnostics.carrier, super::super::RedisLaneCarrier::RedisRs);
-        assert!(diagnostics.connected && !diagnostics.reconnecting);
-        assert!(diagnostics.connection.is_none());
-        assert_eq!(diagnostics.reconnect_attempts, 1);
-
-        lane.change(transport).await.unwrap();
-        let Verified::Ready(mut admitted) = lane.verify(None).await.unwrap() else {
-            panic!()
-        };
-        server.malformed_ping.store(true, Ordering::Release);
-        let cmd = redis::cmd("PING");
-        let mut query = Box::pin(cmd.query_async::<String>(&mut admitted.connection));
-        // Submit once, then leave the failed request unpolled while a different
-        // caller sees the closed connection and releases its generation.
-        std::future::poll_fn(|cx| {
-            assert!(std::future::Future::poll(query.as_mut(), cx).is_pending());
-            std::task::Poll::Ready(())
-        })
-        .await;
-        discover_the_loss(Over::Transport, &lane, "competing observer").await;
-        assert_eq!(*group.went_back().borrow(), 2);
-        assert_eq!(group.returned_to_redis_rs(), 2);
-        assert!(query.await.is_err());
-        lane.release_lost(admitted.connection_generation).await;
-        assert_eq!(ping(&lane).await.unwrap(), "PONG");
-        let Verified::Ready(now) = lane.verify(None).await.unwrap() else {
-            panic!()
-        };
-        assert!(!now.connection.is_transport());
-        assert_eq!(*group.went_back().borrow(), 2);
-        server.shutdown().await;
-    }
-
-    /// An answer that the transport can't read costs its callers their
-    /// commands, and the lane is with redis-rs after that.  A loss of any
-    /// other kind changes nothing.
-    #[tokio::test]
-    async fn a_lane_goes_back_by_itself_after_an_unreadable_answer() {
-        let server = FakeAuthority::start("lane-run-a").await;
-        let ours = Over::Transport.connector(&server.url());
-        let group = Arc::new(LaneGroup::default());
-        let home = Over::RedisRs.connector(&server.url());
-        let lane = verified_lane(&home, "lane-run-a", &group).await;
-        let on_the_transport = async || match lane.verify(None).await.expect("verified") {
-            Verified::Ready(admitted) => admitted.connection.is_transport(),
-            _ => panic!("no connection"),
-        };
-        let write = async || {
-            lane.query_eval::<redis::Value>("return 'write'", &[], &[], true)
-                .await
-        };
-        for round in 1..3 {
-            lane.change(ours.clone()).await.expect("a good one");
-            server.sever_all().await;
-            discover_the_loss(Over::Transport, &lane, "severed lane").await;
-            ping(&lane).await.expect("connects again");
-            assert!(on_the_transport().await);
-            assert_eq!(*group.went_back().borrow(), round - 1);
-            let diagnostics = lane.diagnostics();
-            assert_eq!(
-                diagnostics.carrier,
-                super::super::RedisLaneCarrier::RedisTransport
-            );
-            assert!(diagnostics.connected && !diagnostics.reconnecting);
-            assert!(diagnostics.connection.is_some());
-            assert_eq!(diagnostics.reconnect_attempts, 2 * round - 1);
-
-            server.script_reply.send_replace(Some(b"?what\r\n"));
-            let error = write().await.expect_err("unreadable");
-            assert!(matches!(
-                error,
-                CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply)
-            ));
-            server.script_reply.send_replace(None);
-            write().await.expect("redis-rs");
-            assert!(!on_the_transport().await);
-            assert_eq!(*group.went_back().borrow(), round);
-            assert_eq!(group.returned_to_redis_rs(), round);
-            let diagnostics = lane.diagnostics();
-            assert_eq!(diagnostics.carrier, super::super::RedisLaneCarrier::RedisRs);
-            assert!(diagnostics.connected && diagnostics.connection.is_none());
-            assert_eq!(diagnostics.reconnect_attempts, 2 * round);
-        }
-        server.shutdown().await;
-    }
-
     /// The transport sees that an idle connection ended, and the next caller
     /// gets a new one instead of a failure.
     #[tokio::test]
@@ -4627,7 +4315,7 @@ mod tests {
         server.set_reply_delay(Duration::from_millis(1_200));
         let started = Instant::now();
         let result = lane
-            .query_write::<String>(&redis::cmd("PING"))
+            .query_write::<String>(&command::command("PING"))
             .await
             .expect_err("no time for both");
         let elapsed = started.elapsed();
@@ -4648,7 +4336,7 @@ mod tests {
         group.loss_generation.fetch_add(1, Ordering::AcqRel);
         server.set_reply_delay(STALLED_REPLY_DELAY);
         let result = lane
-            .query_write::<String>(&redis::cmd("PING"))
+            .query_write::<String>(&command::command("PING"))
             .await
             .expect_err("the probe takes all the time");
         assert!(matches!(result, CatalogError::Database(_)), "{result:?}");

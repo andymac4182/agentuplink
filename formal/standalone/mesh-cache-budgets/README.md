@@ -12,7 +12,7 @@ all three ceiling forms.
 Lean proves the same rule for natural-number counts and the exact `u64::MAX`
 fallback. It does not prove the allocator, measured workloads, instruction
 counter, shared report formatting, or the calibrated CSV contents. The cache
-meter also uses the shared `redis-twin/measure/src/meter.rs`; its per-repeat
+meter also uses the shared `mesh-cache-distributed/measure/src/meter.rs`; its per-repeat
 selection policy is covered by the `redis-budgets` suite through the same
 source file.
 

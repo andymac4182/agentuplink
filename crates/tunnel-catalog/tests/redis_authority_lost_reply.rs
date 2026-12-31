@@ -9,6 +9,9 @@
 //! write *may* have committed, and only the next authoritative owner read
 //! reconciles it.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::{
     collections::BTreeSet,
     future::Future,
@@ -21,8 +24,8 @@ use std::{
     time::Duration as StdDuration,
 };
 
+use crate::support::redis::{self as redis, AsyncCommands, IntoConnectionInfo};
 use chrono::{Duration, Utc};
-use redis::{AsyncCommands, IntoConnectionInfo};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -33,8 +36,8 @@ use tokio::{
 use tunnel_catalog::{
     Catalog, CatalogError, CatalogFixture, CredentialRecord, FixtureDevice, GrantSpec,
     MembershipRecord, MembershipRole, OwnerClaimRequest, PermissionSet, PrincipalIdentity,
-    RedisCatalog, RedisMembershipPublisher, RedisTransport, ServiceSpec, SignedMembershipRecord,
-    TenantRecord, UnknownWriteCause, UserRecord,
+    RedisCatalog, RedisMembershipPublisher, ServiceSpec, SignedMembershipRecord, TenantRecord,
+    UnknownWriteCause, UserRecord,
 };
 use uuid::Uuid;
 
@@ -157,7 +160,6 @@ fn upstream_address(url: &str) -> String {
         redis::ConnectionAddr::Unix(path) => {
             panic!("lost-reply proxy does not support Unix Redis socket {path:?}")
         }
-        _ => panic!("unsupported Redis address for lost-reply proxy"),
     }
 }
 
@@ -666,7 +668,6 @@ async fn run_renew_scenario(
     upstream_url: String,
     namespace: String,
     fault: RenewalFault,
-    transport: RedisTransport,
 ) {
     catalog
         .activate_deployment_incarnation()
@@ -695,10 +696,6 @@ async fn run_renew_scenario(
     let proxied = RedisCatalog::connect_for_recovery(&proxy.url, &namespace, INCARNATION)
         .await
         .expect("connect proxied catalog");
-    proxied
-        .use_transport(transport)
-        .await
-        .expect("change the lanes");
     control.malformed.store(
         matches!(fault, RenewalFault::GroupMalformed),
         Ordering::Release,
@@ -804,12 +801,6 @@ async fn one_malformed_group_reply_cannot_confirm_or_reject_any_renewal() {
 }
 
 async fn check_withheld_renewal(fault: RenewalFault) {
-    for transport in [RedisTransport::Off, RedisTransport::Maintenance] {
-        check_withheld_renewal_over(fault, transport).await;
-    }
-}
-
-async fn check_withheld_renewal_over(fault: RenewalFault, transport: RedisTransport) {
     let upstream_url = std::env::var("TUNNEL_CATALOG_REDIS_URL")
         .expect("EC-020 lost-reply test requires TUNNEL_CATALOG_REDIS_URL");
     let namespace = format!("test-ec020-lost-renew-{}", Uuid::new_v4());
@@ -826,7 +817,6 @@ async fn check_withheld_renewal_over(fault: RenewalFault, transport: RedisTransp
             scenario_upstream,
             scenario_namespace,
             fault,
-            transport,
         )
         .await;
     });
@@ -855,9 +845,7 @@ async fn check_withheld_renewal_over(fault: RenewalFault, transport: RedisTransp
     match (primary, cleanup) {
         (Ok(()), Ok(())) => {}
         (primary, cleanup) => {
-            panic!(
-                "EC-020 lost-renewal scenario failed ({transport:?}): primary={primary:?}; cleanup={cleanup:?}"
-            )
+            panic!("EC-020 lost-renewal scenario failed: primary={primary:?}; cleanup={cleanup:?}")
         }
     }
 }

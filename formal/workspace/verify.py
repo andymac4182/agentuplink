@@ -19,6 +19,15 @@ KANI = REPORTS["KANI"]
 require = REPORTS["require"]
 LEAN = "4.22.0"
 LEAN_BASE_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+FIXTURE_SUITES = {
+    "workspace": {"redis-contract-oracle"},
+    "standalone": {"redis-budgets", "redis-twin"},
+}
+FIXTURE_PATHS = {
+    name: HERE.parent / group / name
+    for group, names in FIXTURE_SUITES.items()
+    for name in names
+}
 
 # Kani 0.69 emits a pointer-distance assertion for these slice operations
 # even when that intrinsic path is dead. Restrict exceptions by crate,
@@ -84,6 +93,9 @@ def inventory(root=ROOT):
         for suite in sorted(directory.iterdir()):
             if not suite.is_dir() or suite.name == "__pycache__":
                 continue
+            if suite.name in FIXTURE_SUITES.get(group, set()):
+                suite_manifest(suite)
+                continue
             require(suite.name in packages, f"Unknown {group} crate {suite.name}")
             suite_manifest(suite)
             packages[suite.name] = f"{group} suite"
@@ -92,6 +104,8 @@ def inventory(root=ROOT):
     if (root / "formal/redis/catalog/verify.py").is_file():
         require(catalog == "pending", "Catalog runner has no corresponding workspace member")
         groups["workspace"]["tunnel-catalog"] = "catalog suite"
+    if Path(root).resolve() == ROOT.resolve():
+        groups["fixtures"] = {name: "fixture suite" for name in FIXTURE_PATHS}
     return groups
 
 
@@ -105,7 +119,7 @@ def select_suites(groups, requested, *, show_inventory=False, require_all=False)
             if status == "pending":
                 missing.append(name)
             elif status != "catalog suite":
-                suites[name] = HERE.parent / group / name
+                suites[name] = FIXTURE_PATHS[name] if group == "fixtures" else HERE.parent / group / name
         if show_inventory:
             covered = sum(status != "pending" for status in packages.values())
             print(f"{covered}/{len(packages)} {group} crates have proof suites")

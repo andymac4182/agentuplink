@@ -1,5 +1,7 @@
 //! A stored date that is not whole microseconds never lets anything through
 //! (task row M6-C953).
+use crate::support::redis;
+
 use super::*;
 use tunnel_catalog::{
     AttachmentTicketConsumeRequest, AttachmentTicketIssueRequest, CatalogError, ServiceQuery,

@@ -1209,19 +1209,17 @@ pub async fn verify_credential_expiry_rotation() -> Result<CredentialExpiryRotat
 }
 
 fn redis_target_address(url: &str) -> Result<SocketAddr> {
-    let client = redis::Client::open(url).map_err(|error| HarnessError::InvalidRedisUrl {
-        message: error.to_string(),
-    })?;
-    let (host, port) = match client.get_connection_info().addr() {
-        redis::ConnectionAddr::Tcp(host, port) => (host.to_owned(), *port),
-        redis::ConnectionAddr::TcpTls { host, port, .. } => (host.to_owned(), *port),
-        _ => {
-            return Err(HarnessError::Unsupported(
-                "Redis partition gate requires a TCP Redis URL".into(),
-            ));
-        }
+    let invalid = || HarnessError::InvalidRedisUrl {
+        message: "expected a TCP Redis URL with a host".into(),
     };
-    (host.as_str(), port)
+    let url = url::Url::parse(url).map_err(|_| invalid())?;
+    if !matches!(url.scheme(), "redis" | "rediss" | "valkey" | "valkeys") {
+        return Err(invalid());
+    }
+    let host = url.host_str().ok_or_else(invalid)?;
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    let port = url.port().unwrap_or(6379);
+    (host, port)
         .to_socket_addrs()
         .map_err(|error| HarnessError::InvalidRedisUrl {
             message: format!("resolving Redis endpoint {host}:{port}: {error}"),

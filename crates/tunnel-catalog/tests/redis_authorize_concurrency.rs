@@ -5,6 +5,9 @@
 //! RESP-aware. After a successful warm-up it holds one EVALSHA response
 //! while unrelated catalog reads proceed on independent lanes.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::{
     collections::BTreeSet,
     future::Future,
@@ -17,8 +20,8 @@ use std::{
     time::Duration,
 };
 
+use crate::support::redis::{self as redis, IntoConnectionInfo};
 use chrono::{Duration as ChronoDuration, Utc};
-use redis::IntoConnectionInfo;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -144,7 +147,6 @@ fn upstream_address(url: &str) -> String {
         redis::ConnectionAddr::Unix(path) => {
             panic!("deterministic authorization proxy does not support Unix Redis socket {path:?}")
         }
-        _ => panic!("unsupported Redis address for deterministic authorization proxy"),
     }
 }
 

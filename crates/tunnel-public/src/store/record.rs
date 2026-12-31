@@ -1,3 +1,4 @@
+use redis_transport::Request;
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{ATTEMPTS, Batch, Store, StoreError, encode};
@@ -69,14 +70,14 @@ impl Store {
     /// Read a record and remove it.  Of two callers at once, one gets it.
     pub async fn take<R: Record>(&self, id: &str) -> Result<Option<R>, StoreError> {
         let raw: Option<String> = self
-            .query(redis::cmd("GETDEL").arg(self.record_key::<R>(id)))
+            .query(Request::new("GETDEL").arg(self.record_key::<R>(id)))
             .await?;
         raw.map(|raw| serde_json::from_str(&raw).map_err(|_| StoreError::Corrupt(R::KIND)))
             .transpose()
     }
 
     pub async fn forget<R: Record>(&self, id: &str) -> Result<(), StoreError> {
-        self.query(redis::cmd("DEL").arg(self.record_key::<R>(id)))
+        self.query(Request::new("DEL").arg(self.record_key::<R>(id)))
             .await
     }
 

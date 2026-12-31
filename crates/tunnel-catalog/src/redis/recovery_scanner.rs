@@ -3,10 +3,9 @@
 //! The Redis I/O is separate from the schema owner: Redis applies bounded
 //! reads, while `validate_observed_catalog_with_limits` decides which keys are durable,
 //! ephemeral, orphaned, or unknown and owns canonical encoding.
+use super::command;
 
 use std::collections::BTreeSet;
-
-use redis::aio::MultiplexedConnection;
 
 use crate::{
     CatalogError,
@@ -17,8 +16,9 @@ use crate::{
 };
 
 use super::recovery::{
-    DurableCatalogObservation, exec_probe, live_redis_run_id, observation_from_snapshot,
-    query_command, query_pipeline, recovery_root_keys, unwatch_best_effort, watch_keys,
+    DurableCatalogObservation, RecoveryConnection, exec_probe, live_redis_run_id,
+    observation_from_snapshot, query_command, query_pipeline_reply, recovery_root_keys,
+    unwatch_best_effort, watch_keys,
 };
 use super::{RedisCatalog, recovery_fleet::FleetCheck};
 
@@ -139,7 +139,7 @@ pub(super) struct FullObservation {
 /// using either WATCH or the final fleet comparison.
 pub(super) async fn collect_full_observation(
     catalog: &RedisCatalog,
-    connection: &mut MultiplexedConnection,
+    connection: &mut RecoveryConnection,
     finish_watch: bool,
     limits: SnapshotLimits,
 ) -> Result<Option<FullObservation>, CatalogError> {
@@ -149,12 +149,12 @@ pub(super) async fn collect_full_observation(
     watch_keys(connection, &roots).await?;
 
     let keys = scan_namespace(connection, &catalog.prefix, limits).await?;
-    // Redis expires each ticket hash separately. A digest can outlive its
-    // hash until the next issue prunes the device's sorted set. Use this
-    // primary's clock, on the watched connection, before reading the keys.
+    // A ticket hash expires on its own. Its sorted-set digest may remain
+    // until another issue prunes the index, so classify it against the
+    // watched primary's clock when any ticket key is present.
     let ticket_prefix = format!("{}coord:tickets:", catalog.prefix);
     let ticket_cutoff_ms = if keys.iter().any(|key| key.starts_with(&ticket_prefix)) {
-        let clock: Vec<String> = query_command(connection, redis::cmd("TIME")).await?;
+        let clock: Vec<String> = query_command(connection, command::command("TIME")).await?;
         super::leases::parse_authority_time(&clock)?.timestamp_millis()
     } else {
         0
@@ -240,7 +240,7 @@ pub(super) async fn collect_full_observation(
 /// Bounded scan of the selected namespace. Redis `COUNT` is a hint, so every
 /// returned batch is checked before it is appended to the bounded key set.
 async fn scan_namespace(
-    connection: &mut MultiplexedConnection,
+    connection: &mut RecoveryConnection,
     prefix: &str,
     limits: SnapshotLimits,
 ) -> Result<Vec<String>, CatalogError> {
@@ -249,7 +249,7 @@ async fn scan_namespace(
     let mut key_bytes = 0_usize;
     let pattern = format!("{prefix}*");
     loop {
-        let mut command = redis::cmd("EVAL");
+        let mut command = command::command("EVAL");
         command
             .arg(SCRIPT_SCAN_BOUNDED)
             .arg(0_i64)
@@ -309,23 +309,29 @@ async fn scan_namespace(
 /// Fetch TYPE and PTTL only. The value commands are deliberately separate so
 /// no collection page is fetched before its cardinality bound is known.
 async fn read_key_metadata(
-    connection: &mut MultiplexedConnection,
+    connection: &mut RecoveryConnection,
     keys: &[String],
 ) -> Result<Vec<(String, String, i64)>, CatalogError> {
     let mut metadata = Vec::with_capacity(keys.len());
     for batch in keys.chunks(MAX_PIPELINE_KEYS) {
-        let mut pipeline = redis::pipe();
+        let mut pipeline = command::pipeline();
         for key in batch {
             pipeline.cmd("TYPE").arg(key);
             pipeline.cmd("PTTL").arg(key);
         }
-        let replies: Vec<redis::Value> = query_pipeline(connection, pipeline).await?;
+        let (reply, ignored) = query_pipeline_reply(connection, pipeline).await?;
+        if ignored.iter().any(|ignored| *ignored) {
+            return Err(CatalogError::Serialization(
+                "recovery namespace metadata ignored reply".into(),
+            ));
+        }
+        let replies = reply.values();
         if replies.len() != batch.len().saturating_mul(2) {
             return Err(CatalogError::Serialization(
                 "recovery namespace metadata shape".into(),
             ));
         }
-        let mut replies = replies.into_iter();
+        let mut replies = replies;
         for key in batch {
             let redis_type_value = replies.next().ok_or_else(|| {
                 CatalogError::Serialization("recovery namespace metadata shape".into())
@@ -333,10 +339,9 @@ async fn read_key_metadata(
             let ttl_value = replies.next().ok_or_else(|| {
                 CatalogError::Serialization("recovery namespace metadata shape".into())
             })?;
-            let redis_type = redis::from_redis_value::<String>(redis_type_value)
-                .map_err(|_| CatalogError::Serialization("recovery namespace type".into()))?;
-            let ttl_ms = redis::from_redis_value::<i64>(ttl_value)
-                .map_err(|_| CatalogError::Serialization("recovery namespace ttl".into()))?;
+            let redis_type =
+                command::decode::<String>(redis_type_value).map_err(CatalogError::from)?;
+            let ttl_ms = command::decode::<i64>(ttl_value).map_err(CatalogError::from)?;
             if ttl_ms == -2 || redis_type == "none" {
                 return Err(CatalogError::Conflict("recovery namespace key disappeared"));
             }
@@ -347,7 +352,7 @@ async fn read_key_metadata(
 }
 
 async fn read_observed_values(
-    connection: &mut MultiplexedConnection,
+    connection: &mut RecoveryConnection,
     metadata: &[(String, String, i64)],
     prefix: &str,
     limits: SnapshotLimits,
@@ -373,11 +378,17 @@ async fn read_observed_values(
                 )
             })
             .collect::<Result<_, _>>()?;
-        let mut pipeline = redis::pipe();
+        let mut pipeline = command::pipeline();
         for request in &requests {
             append_read_command(&mut pipeline, request, &request.batch_arguments);
         }
-        let replies: Vec<redis::Value> = query_pipeline(connection, pipeline).await?;
+        let (reply, ignored) = query_pipeline_reply(connection, pipeline).await?;
+        if ignored.iter().any(|ignored| *ignored) {
+            return Err(CatalogError::Serialization(
+                "recovery namespace value ignored reply".into(),
+            ));
+        }
+        let replies = reply.values();
         if replies.len() != requests.len() {
             return Err(CatalogError::Serialization(
                 "recovery namespace value pipeline shape".into(),
@@ -388,9 +399,8 @@ async fn read_observed_values(
         // Decode and charge every successful pipeline reply first. A later
         // fallback must see those bytes even when it appears after a bound
         // reply in the same pipeline.
-        for (index, reply) in replies.into_iter().enumerate() {
-            let reply = redis::from_redis_value::<Vec<String>>(reply)
-                .map_err(|_| CatalogError::Serialization("recovery bounded reply shape".into()))?;
+        for (index, value) in replies.enumerate() {
+            let reply = command::decode::<Vec<String>>(value).map_err(CatalogError::from)?;
             if reply.first().map(String::as_str) == Some("bound") {
                 fallback_indices.push(index);
                 continue;
@@ -537,7 +547,7 @@ fn read_request<'a>(
 }
 
 fn append_read_command(
-    pipeline: &mut redis::Pipeline,
+    pipeline: &mut command::Pipeline,
     request: &ReadRequest<'_>,
     arguments: &[i64],
 ) {
@@ -621,12 +631,12 @@ fn observed_type(redis_type: &str) -> Result<ObservedRedisType, CatalogError> {
 }
 
 async fn read_bounded_reply(
-    connection: &mut MultiplexedConnection,
+    connection: &mut RecoveryConnection,
     script: &str,
     key: &str,
     arguments: &[i64],
 ) -> Result<Option<Vec<String>>, CatalogError> {
-    let mut command = redis::cmd("EVAL");
+    let mut command = command::command("EVAL");
     command.arg(script).arg(1_i64).arg(key);
     for argument in arguments {
         command.arg(*argument);
@@ -668,9 +678,9 @@ fn remaining_value_bytes(total: usize, limits: SnapshotLimits) -> usize {
 
 async fn read_catalog_generation(
     catalog: &RedisCatalog,
-    connection: &mut MultiplexedConnection,
+    connection: &mut RecoveryConnection,
 ) -> Result<String, CatalogError> {
-    let mut command = redis::cmd("GET");
+    let mut command = command::command("GET");
     command.arg(catalog.catalog_generation_key());
     let value: Option<String> = query_command(connection, command).await?;
     let Some(value) = value else {
@@ -693,9 +703,7 @@ mod tests {
     #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
     async fn later_successes_reduce_earlier_fallback_budgets_before_redis_sends_them() {
         let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").unwrap();
-        let mut connection = redis::Client::open(url)
-            .unwrap()
-            .get_multiplexed_async_connection()
+        let mut connection = super::super::recovery::open_test_connection(&url)
             .await
             .unwrap();
         let prefix = format!("tunnel-catalog:test-budget-{}:", uuid::Uuid::new_v4());
@@ -704,12 +712,9 @@ mod tests {
         for (name, width) in [("a", 33), ("b", 33), ("c", 30)] {
             let key = format!("{prefix}{name}");
             let value = name.repeat(width);
-            redis::cmd("SADD")
-                .arg(&key)
-                .arg(&value)
-                .query_async::<usize>(&mut connection)
-                .await
-                .unwrap();
+            let mut write = command::command("SADD");
+            write.arg(&key).arg(&value);
+            query_command::<i64>(&mut connection, write).await.unwrap();
             expected.push(ObservedRedisKey::set(&key, -1, vec![value]));
             metadata.push((key, "set".to_owned(), -1));
         }
@@ -726,11 +731,11 @@ mod tests {
         // B must be rejected by Lua before sending the 33 bytes. Failing
         // later in the client's total-byte check would be a different error.
         let result = read_observed_values(&mut connection, &metadata, &prefix, limits).await;
-        redis::cmd("DEL")
-            .arg(metadata.iter().map(|(key, _, _)| key).collect::<Vec<_>>())
-            .query_async::<usize>(&mut connection)
-            .await
-            .unwrap();
+        let mut delete = command::command("DEL");
+        for (key, _, _) in &metadata {
+            delete.arg(key);
+        }
+        query_command::<i64>(&mut connection, delete).await.unwrap();
         assert!(matches!(
             result,
             Err(CatalogError::Conflict("recovery value bound"))
@@ -810,15 +815,13 @@ mod tests {
     #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
     async fn recovery_collection_pages_share_one_exact_reply_budget() {
         let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").unwrap();
-        let mut connection = redis::Client::open(url)
-            .unwrap()
-            .get_multiplexed_async_connection()
+        let mut connection = super::super::recovery::open_test_connection(&url)
             .await
             .unwrap();
         let prefix = format!("tunnel-catalog:test-paged-{}:", uuid::Uuid::new_v4());
         for (kind, name, width) in [("hash", "HSET", 2), ("set", "SADD", 1), ("zset", "ZADD", 2)] {
             let key = format!("{prefix}{kind}");
-            let mut write = redis::cmd(name);
+            let mut write = command::command(name);
             write.arg(&key);
             let mut expected = Vec::new();
             // Enough entries to cross both the scan hint and compact encodings.
@@ -838,7 +841,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                write.query_async::<usize>(&mut connection).await.unwrap(),
+                query_command::<i64>(&mut connection, write).await.unwrap(),
                 1_025
             );
             let total = reply_bytes(&expected).unwrap();
@@ -884,11 +887,9 @@ mod tests {
                 ),
                 "individual value budget for {kind}"
             );
-            redis::cmd("DEL")
-                .arg(key)
-                .query_async::<()>(&mut connection)
-                .await
-                .unwrap();
+            let mut delete = command::command("DEL");
+            delete.arg(key);
+            query_command::<i64>(&mut connection, delete).await.unwrap();
         }
     }
 }

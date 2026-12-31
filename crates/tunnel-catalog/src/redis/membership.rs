@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::command;
 use super::{
     LUA_DECIMAL_HELPERS, RedisCatalog, RedisClusterConfig, RedisTlsOptions,
     SCRIPT_PUBLISH_MEMBERSHIP_DIRECTORY, SCRIPT_READ_MEMBERSHIP_DIRECTORY, parse_u64_decimal,
@@ -178,7 +179,7 @@ impl RedisCatalog {
             None
         };
         self.validate_cluster_keys(&keys)?;
-        let mut command = redis::cmd("EVAL");
+        let mut command = command::command("EVAL");
         command
             .arg(source)
             .arg(keys.len())

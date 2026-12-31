@@ -1,4 +1,8 @@
-use std::{error::Error, fmt};
+use std::{error::Error, fmt, io};
+
+use redis_transport::{
+    Kind as TransportKind, Sent, Stage as TransportStage, TlsFailure, Violation,
+};
 
 /// The bounded operation boundary where a Redis authority connection failed.
 /// These stages describe catalog call sites, not inferred backend causes.
@@ -31,9 +35,9 @@ impl CatalogConnectionStage {
 /// boundary without retaining a URL, credential, or backend error string.
 ///
 /// Its `Debug` and `Display` print only the stage, lane and failure class,
-/// and it exposes no `source()`: the wrapped [`CatalogError`] can hold a raw
-/// `RedisError` whose text includes server replies or I/O messages, so it is
-/// reachable only by consuming the wrapper with [`Self::into_catalog_error`].
+/// and it exposes no `source()`: the wrapped [`CatalogError`] may hold a
+/// low-level transport error class, but diagnostics should use only this
+/// wrapper's fixed stage, lane, and failure label.
 pub struct CatalogConnectionError {
     stage: CatalogConnectionStage,
     lane: Option<CatalogConnectionLane>,
@@ -52,10 +56,10 @@ pub struct CatalogConnectionLane {
 
 /// A bounded class for the failure behind a [`CatalogConnectionError`].
 ///
-/// The class is derived from typed error kinds only (the redis-rs error kind,
-/// the I/O error kind, the rustls error variant, or the catalog's own fixed
-/// error shape), never from backend or peer-supplied text, so it can be
-/// printed without disclosing a URL, a credential, or a server message.
+/// The class is derived from typed transport kinds only (the transport stage,
+/// I/O error kind, TLS failure variant, or the catalog's own fixed error
+/// shape), never from backend or peer-supplied text, so it can be printed
+/// without disclosing a URL, a credential, or a server message.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CatalogConnectionFailure {
     /// The bounded operation deadline elapsed.
@@ -142,15 +146,10 @@ impl CatalogConnectionFailure {
         }
     }
 
-    /// [`Self::classify`] for an error of a connection of one's own.
-    pub fn classify_redis(error: &redis::RedisError) -> Self {
-        classify_redis_error(error)
-    }
-
     /// Classify a catalog error by its typed shape only.
     pub fn classify(error: &CatalogError) -> Self {
         match error {
-            CatalogError::Database(error) => classify_redis_error(error),
+            CatalogError::Database(error) => error.classification(),
             CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ReplyTimeout) => Self::Timeout,
             CatalogError::WriteOutcomeUnknown(UnknownWriteCause::ConnectionLost) => Self::Io,
             CatalogError::WriteOutcomeUnknown(UnknownWriteCause::InvalidReply) => {
@@ -182,79 +181,194 @@ impl CatalogConnectionFailure {
             | CatalogError::RevisionOverflow => Self::Catalog,
         }
     }
-}
 
-/// The typed marker the catalog's own DNS resolver wraps in the I/O error it
-/// returns when a Redis host name does not resolve, so the failure is
-/// classified by type rather than by redis-rs's or the resolver's text.
-#[derive(Debug)]
-pub(crate) struct DnsLookupFailed;
-
-impl fmt::Display for DnsLookupFailed {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Redis host name lookup failed")
+    /// Classify a Redis transport error by its typed fields only.
+    ///
+    /// This lets callers with a transport error that has not yet crossed the
+    /// catalog boundary produce the same bounded startup diagnostic without
+    /// exposing its peer supplied text.
+    pub fn classify_transport(error: &redis_transport::Error) -> Self {
+        if error.stage() == TransportStage::Resolve {
+            return if error.timed_out() {
+                Self::Timeout
+            } else {
+                Self::Dns
+            };
+        }
+        CatalogDatabaseError::from_transport(error).classification()
     }
 }
 
-impl Error for DnsLookupFailed {}
+/// Bounded Redis failure information retained by [`CatalogError::Database`].
+/// It stores no URL, command arguments, server message, or I/O error text.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CatalogDatabaseError {
+    kind: CatalogDatabaseErrorKind,
+    sent: Sent,
+    code: Option<String>,
+}
 
-fn classify_redis_error(error: &redis::RedisError) -> CatalogConnectionFailure {
-    use redis::{ErrorKind, ServerErrorKind};
-    match error.kind() {
-        ErrorKind::AuthenticationFailed => return CatalogConnectionFailure::Auth,
-        ErrorKind::Server(ServerErrorKind::NoPerm) => return CatalogConnectionFailure::NoPerm,
-        ErrorKind::InvalidClientConfig | ErrorKind::Client => {
-            return CatalogConnectionFailure::Config;
+/// The non-secret portion of a Redis transport error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CatalogDatabaseErrorKind {
+    TimedOut,
+    Closed,
+    Io(io::ErrorKind),
+    Tls(TlsFailure),
+    Protocol(Violation),
+    TypeMismatch,
+    Server,
+    Refused,
+    TooLarge,
+}
+
+impl CatalogDatabaseError {
+    pub(crate) fn timeout() -> Self {
+        Self {
+            kind: CatalogDatabaseErrorKind::TimedOut,
+            sent: Sent::No,
+            code: None,
         }
-        ErrorKind::Parse | ErrorKind::UnexpectedReturnType | ErrorKind::RESP3NotSupported => {
-            return CatalogConnectionFailure::InvalidReply;
+    }
+
+    pub(crate) fn connection_aborted() -> Self {
+        Self::from(io::Error::from(io::ErrorKind::ConnectionAborted))
+    }
+
+    #[cfg(test)]
+    fn test(kind: CatalogDatabaseErrorKind, sent: Sent, code: Option<&str>) -> Self {
+        Self {
+            kind,
+            sent,
+            code: code.map(str::to_owned),
         }
-        ErrorKind::Io => {}
-        _ => {
-            // Redis error replies carry a fixed code word; only a small
-            // allow-list of codes is interpreted, and the code itself is
-            // never printed.
-            return match error.code() {
+    }
+
+    pub(crate) fn from_transport(error: &redis_transport::Error) -> Self {
+        let sent = error.sent();
+        let code = error
+            .server()
+            .and_then(|server| server.code())
+            .map(str::to_owned);
+        let kind = if error.is_conversion_error() {
+            CatalogDatabaseErrorKind::TypeMismatch
+        } else {
+            match error.kind() {
+                TransportKind::TimedOut => CatalogDatabaseErrorKind::TimedOut,
+                TransportKind::Closed => CatalogDatabaseErrorKind::Closed,
+                TransportKind::Io(kind) => CatalogDatabaseErrorKind::Io(*kind),
+                TransportKind::Tls(kind) => CatalogDatabaseErrorKind::Tls(*kind),
+                TransportKind::Protocol(kind) => CatalogDatabaseErrorKind::Protocol(*kind),
+                TransportKind::Server(_) => CatalogDatabaseErrorKind::Server,
+                TransportKind::Refused(_) => CatalogDatabaseErrorKind::Refused,
+                TransportKind::TooLarge => CatalogDatabaseErrorKind::TooLarge,
+            }
+        };
+        Self { kind, sent, code }
+    }
+
+    pub fn kind(&self) -> CatalogDatabaseErrorKind {
+        self.kind
+    }
+
+    pub fn sent(&self) -> Sent {
+        self.sent
+    }
+
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
+    pub fn is_timeout(&self) -> bool {
+        self.kind == CatalogDatabaseErrorKind::TimedOut
+    }
+
+    pub fn is_io_error(&self) -> bool {
+        matches!(self.kind, CatalogDatabaseErrorKind::Io(_))
+    }
+
+    pub fn is_connection_dropped(&self) -> bool {
+        match self.kind {
+            CatalogDatabaseErrorKind::Closed => true,
+            CatalogDatabaseErrorKind::Io(kind) => matches!(
+                kind,
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+            ),
+            _ => false,
+        }
+    }
+
+    /// Whether Redis returned a wrong-type error or a decoded value did not
+    /// match the caller's requested response type.
+    pub fn is_type_error(&self) -> bool {
+        self.kind == CatalogDatabaseErrorKind::TypeMismatch || self.code() == Some("WRONGTYPE")
+    }
+
+    pub(crate) fn is_protocol_failure(&self) -> bool {
+        matches!(self.kind, CatalogDatabaseErrorKind::Protocol(_))
+    }
+
+    fn classification(&self) -> CatalogConnectionFailure {
+        match self.kind {
+            CatalogDatabaseErrorKind::TimedOut => CatalogConnectionFailure::Timeout,
+            CatalogDatabaseErrorKind::Closed => CatalogConnectionFailure::Io,
+            CatalogDatabaseErrorKind::Io(io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock) => {
+                CatalogConnectionFailure::Timeout
+            }
+            CatalogDatabaseErrorKind::Io(io::ErrorKind::NotFound) => CatalogConnectionFailure::Dns,
+            CatalogDatabaseErrorKind::Io(io::ErrorKind::ConnectionRefused) => {
+                CatalogConnectionFailure::Refused
+            }
+            CatalogDatabaseErrorKind::Io(_) => CatalogConnectionFailure::Io,
+            CatalogDatabaseErrorKind::Tls(TlsFailure::Certificate) => {
+                CatalogConnectionFailure::TlsCertificate
+            }
+            CatalogDatabaseErrorKind::Tls(TlsFailure::Alert) => CatalogConnectionFailure::TlsAlert,
+            CatalogDatabaseErrorKind::Tls(TlsFailure::Other) => CatalogConnectionFailure::Tls,
+            CatalogDatabaseErrorKind::Protocol(_) => CatalogConnectionFailure::InvalidReply,
+            CatalogDatabaseErrorKind::TypeMismatch => CatalogConnectionFailure::InvalidReply,
+            CatalogDatabaseErrorKind::Server => match self.code() {
                 Some("WRONGPASS" | "NOAUTH") => CatalogConnectionFailure::Auth,
                 Some("NOPERM") => CatalogConnectionFailure::NoPerm,
                 _ => CatalogConnectionFailure::Reply,
-            };
+            },
+            CatalogDatabaseErrorKind::Refused => CatalogConnectionFailure::Config,
+            CatalogDatabaseErrorKind::TooLarge => CatalogConnectionFailure::InvalidReply,
         }
-    }
-    // redis-rs keeps the I/O error behind an `Arc<dyn Error>`, which is what
-    // `source()` returns; unwrap that one layer to reach the typed error.
-    let Some(io_error) = std::error::Error::source(error).and_then(|source| {
-        source
-            .downcast_ref::<std::sync::Arc<dyn Error + Send + Sync>>()
-            .and_then(|shared| shared.downcast_ref::<std::io::Error>())
-            .or_else(|| source.downcast_ref::<std::io::Error>())
-    }) else {
-        return CatalogConnectionFailure::Io;
-    };
-    if io_error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<DnsLookupFailed>())
-    {
-        return CatalogConnectionFailure::Dns;
-    }
-    if let Some(tls) = io_error
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-    {
-        return match tls {
-            rustls::Error::InvalidCertificate(_) => CatalogConnectionFailure::TlsCertificate,
-            rustls::Error::AlertReceived(_) => CatalogConnectionFailure::TlsAlert,
-            _ => CatalogConnectionFailure::Tls,
-        };
-    }
-    match io_error.kind() {
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
-            CatalogConnectionFailure::Timeout
-        }
-        std::io::ErrorKind::ConnectionRefused => CatalogConnectionFailure::Refused,
-        _ => CatalogConnectionFailure::Io,
     }
 }
+
+impl From<redis_transport::Error> for CatalogDatabaseError {
+    fn from(error: redis_transport::Error) -> Self {
+        Self::from_transport(&error)
+    }
+}
+
+impl From<io::Error> for CatalogDatabaseError {
+    fn from(error: io::Error) -> Self {
+        Self {
+            kind: if error.kind() == io::ErrorKind::TimedOut {
+                CatalogDatabaseErrorKind::TimedOut
+            } else {
+                CatalogDatabaseErrorKind::Io(error.kind())
+            },
+            sent: Sent::No,
+            code: None,
+        }
+    }
+}
+
+impl fmt::Display for CatalogDatabaseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "Redis authority failure ({:?})", self.kind)
+    }
+}
+
+impl Error for CatalogDatabaseError {}
 
 impl CatalogConnectionError {
     pub(crate) fn new(stage: CatalogConnectionStage, source: CatalogError) -> Self {
@@ -364,7 +478,7 @@ impl UnknownWriteCause {
 /// caller that waited on it (M6-C74).
 #[derive(Clone, Debug)]
 pub enum CatalogError {
-    Database(redis::RedisError),
+    Database(CatalogDatabaseError),
     /// An owner-affecting write (`claim_owner`, `renew_owner`,
     /// `release_owner`) was dispatched but its reply was lost.  The write may
     /// have committed.  Callers keep the affected session unready until a
@@ -400,20 +514,14 @@ impl CatalogError {
     /// it may have been done.
     #[must_use]
     pub fn is_no_answer(&self) -> bool {
-        use redis::{ErrorKind, ServerErrorKind};
         let Self::Database(error) = self else {
             return false;
         };
-        matches!(
-            error.kind(),
-            ErrorKind::Parse | ErrorKind::Server(ServerErrorKind::BusyLoading)
-        ) || matches!(
-            classify_redis_error(error),
-            CatalogConnectionFailure::Timeout
-                | CatalogConnectionFailure::Refused
-                | CatalogConnectionFailure::Dns
-                | CatalogConnectionFailure::Io
-        )
+        error.is_timeout()
+            || error.is_io_error()
+            || error.is_connection_dropped()
+            || error.is_protocol_failure()
+            || error.code() == Some("LOADING")
     }
 }
 
@@ -450,9 +558,21 @@ impl Error for CatalogError {
     }
 }
 
-impl From<redis::RedisError> for CatalogError {
-    fn from(error: redis::RedisError) -> Self {
+impl From<CatalogDatabaseError> for CatalogError {
+    fn from(error: CatalogDatabaseError) -> Self {
         Self::Database(error)
+    }
+}
+
+impl From<redis_transport::Error> for CatalogError {
+    fn from(error: redis_transport::Error) -> Self {
+        Self::Database(error.into())
+    }
+}
+
+impl From<io::Error> for CatalogError {
+    fn from(error: io::Error) -> Self {
+        Self::Database(error.into())
     }
 }
 
@@ -464,94 +584,53 @@ impl From<serde_json::Error> for CatalogError {
 
 #[cfg(test)]
 mod tests {
-    use super::{CatalogConnectionFailure as Failure, CatalogError, UnknownWriteCause};
-    use redis::{ErrorKind, RedisError, ServerErrorKind};
+    use super::{
+        CatalogConnectionError, CatalogConnectionFailure as Failure, CatalogConnectionLane,
+        CatalogConnectionStage, CatalogDatabaseError, CatalogDatabaseErrorKind as Kind,
+        CatalogError, UnknownWriteCause,
+    };
+    use redis_transport::{Sent, TlsFailure, Violation};
     use std::io;
 
-    fn classify(error: RedisError) -> Failure {
-        Failure::classify(&CatalogError::Database(error))
+    fn database(kind: Kind, code: Option<&str>) -> CatalogError {
+        CatalogError::Database(CatalogDatabaseError::test(kind, Sent::Answered, code))
     }
 
-    fn io_error(kind: io::ErrorKind) -> RedisError {
-        io::Error::new(kind, "peer-supplied text that is never printed").into()
-    }
-
-    fn tls_error(error: rustls::Error) -> RedisError {
-        io::Error::new(io::ErrorKind::InvalidData, error).into()
-    }
-
-    fn server_reply(line: &str) -> RedisError {
-        redis::parse_redis_value(format!("-{line}\r\n").as_bytes())
-            .expect("server error reply")
-            .extract_error()
-            .expect_err("a server error reply is an error")
-    }
-
-    /// M6-C72: every class comes from a typed kind, and distinct failures
-    /// get distinct classes.
     #[test]
-    fn connection_failures_classify_by_typed_kind_only() {
-        let cases = [
-            (io_error(io::ErrorKind::TimedOut), Failure::Timeout),
-            (io_error(io::ErrorKind::ConnectionRefused), Failure::Refused),
-            (io_error(io::ErrorKind::ConnectionReset), Failure::Io),
-            (io_error(io::ErrorKind::UnexpectedEof), Failure::Io),
+    fn catalog_failure_classification_uses_only_typed_error_fields() {
+        for (error, expected) in [
+            (database(Kind::TimedOut, None), Failure::Timeout),
             (
-                tls_error(rustls::Error::InvalidCertificate(
-                    rustls::CertificateError::UnknownIssuer,
-                )),
+                database(Kind::Io(io::ErrorKind::NotFound), None),
+                Failure::Dns,
+            ),
+            (
+                database(Kind::Io(io::ErrorKind::ConnectionRefused), None),
+                Failure::Refused,
+            ),
+            (
+                database(Kind::Tls(TlsFailure::Certificate), None),
                 Failure::TlsCertificate,
             ),
             (
-                tls_error(rustls::Error::AlertReceived(
-                    rustls::AlertDescription::CertificateRequired,
-                )),
+                database(Kind::Tls(TlsFailure::Alert), None),
                 Failure::TlsAlert,
             ),
+            (database(Kind::Tls(TlsFailure::Other), None), Failure::Tls),
             (
-                tls_error(rustls::Error::General("peer text".into())),
-                Failure::Tls,
-            ),
-            (
-                RedisError::from((
-                    ErrorKind::AuthenticationFailed,
-                    "Password authentication failed",
-                )),
-                Failure::Auth,
-            ),
-            (
-                server_reply("WRONGPASS invalid username-password pair"),
-                Failure::Auth,
-            ),
-            (
-                server_reply("NOAUTH Authentication required."),
-                Failure::Auth,
-            ),
-            (
-                server_reply("NOPERM User x has no permissions to run the 'info' command"),
-                Failure::NoPerm,
-            ),
-            (
-                RedisError::from((ErrorKind::Server(ServerErrorKind::NoPerm), "denied")),
-                Failure::NoPerm,
-            ),
-            (server_reply("ERR unknown command"), Failure::Reply),
-            (server_reply("LOADING Redis is loading"), Failure::Reply),
-            (
-                RedisError::from((ErrorKind::InvalidClientConfig, "bad URL")),
-                Failure::Config,
-            ),
-            (
-                RedisError::from((ErrorKind::Parse, "bad reply")),
+                database(Kind::Protocol(Violation::Framing), None),
                 Failure::InvalidReply,
             ),
-        ];
-        let dns: RedisError = io::Error::other(super::DnsLookupFailed).into();
-        let mut cases = cases.to_vec();
-        cases.push((dns, Failure::Dns));
-        for (error, expected) in cases {
-            let shown = error.to_string();
-            assert_eq!(classify(error), expected, "{shown}");
+            (database(Kind::TypeMismatch, None), Failure::InvalidReply),
+            (database(Kind::Server, Some("WRONGPASS")), Failure::Auth),
+            (database(Kind::Server, Some("NOAUTH")), Failure::Auth),
+            (database(Kind::Server, Some("NOPERM")), Failure::NoPerm),
+            (database(Kind::Server, Some("WRONGTYPE")), Failure::Reply),
+            (database(Kind::Server, Some("ERR")), Failure::Reply),
+            (database(Kind::Refused, None), Failure::Config),
+            (database(Kind::TooLarge, None), Failure::InvalidReply),
+        ] {
+            assert_eq!(Failure::classify(&error), expected, "{error}");
         }
         assert_eq!(
             Failure::classify(&CatalogError::WriteOutcomeUnknown(
@@ -569,37 +648,25 @@ mod tests {
         );
     }
 
-    /// T3C-67: what may be repeated, and what is an answer or not understood.
     #[test]
-    fn only_silence_is_no_answer() {
-        let dns: RedisError = io::Error::other(super::DnsLookupFailed).into();
+    fn only_no_answer_shapes_are_repeatable() {
         for error in [
-            io_error(io::ErrorKind::TimedOut),
-            io_error(io::ErrorKind::ConnectionRefused),
-            io_error(io::ErrorKind::ConnectionReset),
-            io_error(io::ErrorKind::UnexpectedEof),
-            io_error(io::ErrorKind::BrokenPipe),
-            server_reply("LOADING Redis is loading the dataset in memory"),
-            dns,
-            // A connection that ends within a reply.
-            RedisError::from((ErrorKind::Parse, "broken off")),
+            database(Kind::TimedOut, None),
+            database(Kind::Closed, None),
+            database(Kind::Io(io::ErrorKind::ConnectionReset), None),
+            database(Kind::Io(io::ErrorKind::BrokenPipe), None),
+            database(Kind::Protocol(Violation::Framing), None),
+            database(Kind::Server, Some("LOADING")),
         ] {
-            let shown = error.to_string();
-            assert!(CatalogError::Database(error).is_no_answer(), "{shown}");
+            assert!(error.is_no_answer(), "{error}");
         }
         for error in [
-            tls_error(rustls::Error::General("peer text".into())),
-            server_reply("NOAUTH Authentication required."),
-            server_reply("NOPERM no permissions"),
-            server_reply("READONLY You can't write against a read only replica."),
-            server_reply("ERR unknown command"),
-            RedisError::from((ErrorKind::UnexpectedReturnType, "another reply")),
-            RedisError::from((ErrorKind::InvalidClientConfig, "bad URL")),
-        ] {
-            let shown = error.to_string();
-            assert!(!CatalogError::Database(error).is_no_answer(), "{shown}");
-        }
-        for error in [
+            database(Kind::Tls(TlsFailure::Other), None),
+            database(Kind::TypeMismatch, None),
+            database(Kind::Server, Some("NOAUTH")),
+            database(Kind::Server, Some("NOPERM")),
+            database(Kind::Server, Some("WRONGTYPE")),
+            database(Kind::Server, Some("ERR")),
             CatalogError::Conflict(crate::redis::RUN_BINDING_CHANGED),
             CatalogError::Conflict(crate::redis::CONTINUITY_MISMATCH),
             CatalogError::Conflict(crate::redis::PERSISTENCE_UNSOUND),
@@ -614,52 +681,33 @@ mod tests {
         }
     }
 
-    /// `Debug`, `Display` and the error chain of a connection error print
-    /// only the bounded stage, lane and class, whatever the wrapped error
-    /// carries.
     #[test]
-    fn connection_error_formatting_never_includes_the_wrapped_text() {
-        use super::{CatalogConnectionError, CatalogConnectionLane, CatalogConnectionStage};
-        let leaky = concat!(
-            "peer text ",
-            "rediss",
-            "://m6c74-user:",
-            "m6c74-synthetic-pass",
-            "@redis.example.test/0"
-        );
-        for source in [
-            RedisError::from(io::Error::new(io::ErrorKind::ConnectionReset, leaky)),
-            server_reply(&format!("ERR {leaky}")),
+    fn connection_diagnostics_do_not_retain_peer_text() {
+        let error = CatalogConnectionError::new(
+            CatalogConnectionStage::Ping,
+            database(Kind::Server, Some("ERR")),
+        )
+        .with_lane(CatalogConnectionLane { index: 2, total: 6 });
+        for shown in [
+            format!("{error:?}"),
+            format!("{error:#?}"),
+            error.to_string(),
         ] {
-            let error = CatalogConnectionError::new(
-                CatalogConnectionStage::Ping,
-                CatalogError::Database(source),
-            )
-            .with_lane(CatalogConnectionLane { index: 2, total: 6 });
-            for shown in [
-                format!("{error:?}"),
-                format!("{error:#?}"),
-                error.to_string(),
-            ] {
-                assert!(!shown.contains("m6c74-synthetic-pass"), "{shown}");
-                assert!(!shown.contains("rediss"), "{shown}");
-                assert!(!shown.contains("peer text"), "{shown}");
-            }
-            assert!(std::error::Error::source(&error).is_none());
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "Redis catalog connection failed; stage=ping lane=2/6 class={}",
-                    error.failure().as_str()
-                )
-            );
+            assert!(!shown.contains("redis.example"), "{shown}");
+            assert!(!shown.contains("m6c74-synthetic-pass"), "{shown}");
         }
+        assert!(std::error::Error::source(&error).is_none());
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Redis catalog connection failed; stage=ping lane=2/6 class={}",
+                error.failure().as_str()
+            )
+        );
     }
 
-    /// M6-C65: the run-binding refusals carry their own classes; any other
-    /// conflict stays `catalog`.
     #[test]
-    fn run_binding_refusals_are_classified_by_their_label() {
+    fn run_binding_refusals_keep_their_classes() {
         for (label, class) in [
             (crate::redis::NAMESPACE_UNBOUND, Failure::Unbound),
             (crate::redis::RUN_BINDING_CHANGED, Failure::RunChanged),
@@ -674,6 +722,17 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn public_database_error_compatibility_methods_are_bounded() {
+        let io = CatalogDatabaseError::from(io::Error::from(io::ErrorKind::TimedOut));
+        assert!(io.is_timeout());
+        assert!(!io.is_io_error());
+        let wrong_type =
+            CatalogDatabaseError::test(Kind::Server, Sent::Answered, Some("WRONGTYPE"));
+        assert!(wrong_type.is_type_error());
+        assert_eq!(wrong_type.code(), Some("WRONGTYPE"));
     }
 
     #[test]

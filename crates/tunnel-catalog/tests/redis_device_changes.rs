@@ -5,6 +5,11 @@
 //! name it or say that it may be any; if none does, the answer has to be
 //! empty, or an idle relay would read all its devices for nothing.
 
+#[path = "support/mod.rs"]
+mod support;
+
+use crate::support::redis;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,

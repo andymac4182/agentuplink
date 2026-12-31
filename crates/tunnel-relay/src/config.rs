@@ -402,10 +402,8 @@ pub struct ServeConfig {
     /// `[public]` it is `redis-restart-witness` in `state_dir` by default.
     #[serde(default)]
     pub redis_restart_witness_path: Option<PathBuf>,
-    /// Which connections to Redis `redis-transport` carries in place of
-    /// redis-rs: `"off"`, `"maintenance"` or `"authorization"`.  `serve`
-    /// reads this one key again on `SIGHUP`, if it is in the file at the
-    /// start or there is a `[cluster]` (docs/redis-transport-switch.md).
+    /// Legacy configuration accepted for upgrades. All Redis connections use
+    /// redis-transport.
     #[serde(default)]
     pub redis_transport: Option<tunnel_catalog::RedisTransport>,
     /// Task row M6-C24: the address of the private metrics listener, plain
@@ -1299,7 +1297,7 @@ impl std::fmt::Debug for ServeConfig {
 }
 
 impl ServeConfig {
-    /// What carries the connections to Redis.  Absent, it is redis-rs.
+    /// The legacy setting, with its historical default for config callers.
     #[must_use]
     pub fn redis_transport(&self) -> tunnel_catalog::RedisTransport {
         self.redis_transport.unwrap_or_default()
@@ -1696,11 +1694,6 @@ impl ServeConfig {
             if self.public.is_some() {
                 return Err(ConfigError::Invalid(
                     "[redis_cluster] cannot be combined with [public]; the public address store does not use the catalog partition",
-                ));
-            }
-            if self.redis_transport() != tunnel_catalog::RedisTransport::Off {
-                return Err(ConfigError::Invalid(
-                    "[redis_cluster] requires redis_transport off to preserve cluster routing",
                 ));
             }
         }
@@ -2867,7 +2860,6 @@ consumer_tls_private_key = "consumer-key.pem"
         for invalid in [
             text.replace(hostname, "tenant-ro.abcdef.use1.cache.amazonaws.com"),
             text.replace(hostname, "tenant.serverless.use1.cache.amazonaws.com"),
-            format!("redis_transport = 'maintenance'\n{text}"),
             format!("{checked}redis_url = 'rediss://other.example.test:6379/0'\n"),
             format!(
                 "{}{recovery}deployment_id = 'east-deployment'\n",
@@ -4529,7 +4521,7 @@ profiles = ["http-proxy-v1"]
     /// with `[cluster]`, where two relays would each hold only their own
     /// tokens.
     #[test]
-    fn redis_transport_is_off_unless_named() {
+    fn redis_transport_accepts_legacy_values() {
         use tunnel_catalog::RedisTransport::{Authorization, Maintenance, Off};
         let without = ServeConfig::parse(valid_toml()).unwrap();
         assert_eq!(

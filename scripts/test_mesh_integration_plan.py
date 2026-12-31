@@ -195,7 +195,7 @@ class MeshIntegrationPlanTests(unittest.TestCase):
         self.assertEqual(len(catalog["test_invocations"]), 7)
         restart = catalog["test_invocations"][-1]
         self.assertIn("t3-connect", restart["argv"])
-        self.assertEqual(restart["test_name"], "restart::redis_transport_switch_survives_restart_and_returns_to_default")
+        self.assertEqual(restart["test_name"], "restart::redis_transport_recovers_with_legacy_configuration")
 
     def test_report_paths_are_relative_to_plan_and_each_receipt_is_distinct(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -69,13 +69,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
-name = "mesh-redis"
-version = "0.1.0"
-dependencies = [
- "tokio",
-]
-
-[[package]]
 name = "mio"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -120,8 +113,10 @@ dependencies = [
 name = "redis-contract-probe"
 version = "0.1.0"
 dependencies = [
+ "atomic-waker",
+ "bytes",
+ "crossbeam-queue",
  "redis-transport",
- "redis-twin",
  "tokio",
 ]
 
@@ -133,17 +128,6 @@ dependencies = [
  "crossbeam-queue",
  "tokio",
  "tokio-rustls",
-]
-
-[[package]]
-name = "redis-twin"
-version = "0.1.0"
-dependencies = [
- "atomic-waker",
- "bytes",
- "crossbeam-queue",
- "mesh-redis",
- "tokio",
 ]
 
 [[package]]
@@ -217,9 +201,9 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "syn"
-version = "3.0.12"
+version = "3.0.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b72eeaa69e2cd64084ba427a92c2838858189ee7942021345e2e5cedf20f3ae5"
+checksum = "eb102dd243519ded5f695c9d8e4dcf10756668fc35e65f6ed224d41b6f616c01"
 dependencies = [
  "proc-macro2",
  "quote",

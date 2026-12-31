@@ -337,6 +337,10 @@ They do not select a catalog client or verify relay recovery.
 
 ### Redis contract fixture review
 
+The commands below record the earlier trial at `14840ac1`. For the current
+checkout use the [standalone Redis contract harness](../tests/redis-transport-contract/README.md),
+which contains the independent oracle.
+
 **Wait for the coordinator to release the host before building. Live
 runs also require independent review and explicit clearance.** The
 [fixture](#disposable-redis-startup), driver through `72d9d269` and client
@@ -344,7 +348,7 @@ tests through `7279fcc9` are joined at `14840ac1` with main `4eaec5c4`.
 The [combined results](#combined-transport-and-twin-result) and earlier
 [Transport-only results](#maintained-transport-trial-result) cover both
 pinned source audits. The combined trial also checks the
-experimental [Redis Twin](../crates/redis-twin/README.md) package through
+experimental Redis Twin package at that revision through
 its own manifest and lockfile. It stays outside the application workspace.
 
 Run this fixture procedure on Linux, starting at the repository root in a
@@ -2280,10 +2284,9 @@ a competing withdrawal. Wider network acceptance and hosted CI remain separate.
 
 ### Disposable Redis startup
 
-The opt-in [Transport](../crates/redis-transport/tests/real.rs) and
-[Twin](../crates/redis-twin/tests/redis.rs) tests start their own
-`redis-server` children on IPv4 loopback. Twin ignores
-`REDIS_TWIN_TEST_ADDRESS`. No running Redis or endpoint settings are needed.
+The opt-in [transport tests](../crates/redis-transport/tests/real.rs) start
+disposable Redis children on IPv4 loopback. The independent oracle lives in
+the [contract harness](../tests/redis-transport-contract/README.md).
 
 The [launcher](../crates/redis-transport/tests/support/disposable.rs)
 waits for the live child's private log to report readiness after binding.

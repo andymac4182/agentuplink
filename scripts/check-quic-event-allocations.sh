@@ -18,7 +18,7 @@ trap 'rm -f "$meter"; rmdir "$meter_dir"' EXIT
 # Reuse the existing System allocator counters without instrumenting Quinn
 # in normal builds, the workspace, or any of the measured dependencies.
 {
-    cat crates/redis-twin/measure/src/meter.rs
+    cat crates/mesh-cache-distributed/measure/src/meter.rs
     # Keep the queue's four-counter interface independent of the optional
     # process-wide high-water mark reported by the shared meter.
     cat <<'RS'
@@ -30,7 +30,7 @@ RS
 } | (
     # rustc resolves modules in a stdin crate relative to its working directory.
     # Keep budget_policy.rs and any further siblings next to the shared meter.
-    cd crates/redis-twin/measure/src
+    cd crates/mesh-cache-distributed/measure/src
     rustc +1.100.1 --edition 2024 --crate-type rlib --crate-name queue_heap - -o "$meter"
 )
 

@@ -4,8 +4,11 @@
 //! the ordinary workspace suite and run through the dedicated catalog Redis
 //! command documented in the crate README.
 
+#[path = "support/mod.rs"]
+mod support;
+
+use crate::support::redis::{self as redis, AsyncCommands};
 use chrono::{Duration, Utc};
-use redis::AsyncCommands;
 use tunnel_catalog::{
     Catalog, CatalogError, CatalogFixture, CredentialRecord, DeviceKeyReplacement, FixtureDevice,
     MembershipRecord, MembershipRole, PrincipalIdentity, RedisCatalog, TenantRecord, UserRecord,

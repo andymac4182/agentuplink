@@ -9,9 +9,7 @@ publish = false
 
 [dependencies]
 bytes = "=1.12.2"
-redis = { version = "=1.8.6", default-features = false, features = ["tokio-comp"] }
 redis-transport = { path = "../../../crates/redis-transport" }
-redis-twin = { path = "../../../crates/redis-twin" }
 tokio = { version = "=1.55.1", features = [
     "io-util",
     "macros",

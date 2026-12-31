@@ -75,9 +75,9 @@ class Decisions(unittest.TestCase):
             item, = csv.DictReader(result.getvalue().splitlines(), delimiter="\t")
             self.assertEqual(item["upstream_execution"], "not_run")
             self.assertEqual(item["transport"], status)
-            self.assertEqual(item["twin_check_result"], "passed" if run else "not_run")
-            self.assertEqual(item["twin"], "excluded")
-            self.assertEqual(item["twin_checks"], "wire::guard")
+            self.assertEqual(item["oracle_check_result"], "passed" if run else "not_run")
+            self.assertEqual(item["oracle"], "excluded")
+            self.assertEqual(item["oracle_checks"], "wire::guard")
             self.assertEqual(item["decision"], "review.cases:2")
             self.assertEqual(item["source"], self.case.url)
 
@@ -97,7 +97,7 @@ class Decisions(unittest.TestCase):
         rows = self.parse(f"12 | wire::check {both} | - wire::guard {both} | Check the client boundary.")
         actual = [({"wire::check"}, audit.PROBE_NAMES), (set(), audit.PROBE_NAMES)]
         with patch.object(audit, "execute", side_effect=actual), redirect_stderr(StringIO()):
-            with self.assertRaisesRegex(ValueError, "missing twin checks"):
+            with self.assertRaisesRegex(ValueError, "missing oracle checks"):
                 audit.audit([self.case], rows, True)
         with patch.object(audit, "execute", return_value=({"wire::check", "extra"}, audit.PROBE_NAMES)):
             with self.assertRaisesRegex(ValueError, "unmapped transport checks"):
@@ -118,13 +118,13 @@ class Decisions(unittest.TestCase):
             with redirect_stderr(StringIO()) as summary:
                 audit.audit([self.case], rows, True, **options)
         self.assertIn("transport: 2 local tests passed (1 local-only)", summary.getvalue())
-        self.assertIn("twin: 1 local tests passed (0 local-only)", summary.getvalue())
+        self.assertIn("oracle: 1 local tests passed (0 local-only)", summary.getvalue())
         for left, right in ((debugger, "wire::check"), ("wire::check", debugger)):
             linked = self.parse(f"12 | {left} {probes} | {right} {probes} | Invalid attribution.")
             with self.assertRaisesRegex(ValueError, "local-only checks linked"):
                 audit.audit([self.case], linked, False, **options)
 
-    def test_transport_only_never_runs_or_credits_the_twin_mapping(self):
+    def test_transport_only_never_runs_or_credits_the_oracle_mapping(self):
         both = " ".join(sorted(audit.PROBE_NAMES))
         rows = self.parse(f"12 | wire::check {both} | wire::legacy {both} | Client choices.")
         with patch.object(audit, "execute", return_value=({"wire::check"}, audit.PROBE_NAMES)) as execute:
@@ -136,8 +136,8 @@ class Decisions(unittest.TestCase):
             audit.write([self.case], rows, True, transport_only=True)
         item, = csv.DictReader(result.getvalue().splitlines(), delimiter="\t")
         self.assertEqual(item["transport_check_result"], "passed")
-        self.assertEqual(item["twin"], "adaptation_mapped")
-        self.assertEqual(item["twin_check_result"], "not_run")
+        self.assertEqual(item["oracle"], "adaptation_mapped")
+        self.assertEqual(item["oracle_check_result"], "not_run")
 
     def test_supervisor_and_login_guards_never_earn_source_credit(self):
         both = " ".join(sorted(audit.PROBE_NAMES))
@@ -235,37 +235,40 @@ class CaseIsolation(unittest.TestCase):
         return (f"test {name} ... ok\n"
                 "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out;\n")
 
-    def artifact(self, name="upstream", features=("upstream",), *, manifest_path=None, kind=("test",)):
+    def artifact(self, name="upstream", features=("upstream",), *, manifest_path=None,
+                 kind=("test",), defaults=False):
         path = self.root / (name + "-current")
         path.write_text("synthetic")
         path.chmod(0o700)
+        reported = set(features) | ({"default", "io"} if defaults else set())
         return {"reason": "compiler-artifact", "profile": {"test": True},
-                "manifest_path": str(manifest_path or audit.MANIFEST), "features": list(features),
+                "manifest_path": str(manifest_path or audit.MANIFEST), "features": sorted(reported),
                 "target": {"name": name, "kind": list(kind)}, "executable": str(path)}
 
-    def test_twin_binaries_require_the_standalone_manifest_and_default_features(self):
-        options = ["--manifest-path", str(audit.TWIN_MANIFEST), "--test", "redis"]
-        artifact = self.artifact("redis", (), manifest_path=audit.TWIN_MANIFEST)
+    def test_oracle_binaries_require_the_contract_manifest_and_default_features(self):
+        options = ["--manifest-path", str(audit.MANIFEST), "--test", "oracle"]
+        artifact = self.artifact("oracle", (), manifest_path=audit.MANIFEST, defaults=True)
         with redirect_stderr(self.log), patch.object(audit, "cargo", return_value=json.dumps(artifact)) as run:
-            program, = audit.binaries(options, {"redis"}).values()
+            program, = audit.binaries(options, {"oracle"}).values()
         self.assertEqual(program.features, frozenset())
         run.assert_called_once_with("test", *options, "--no-run", "--message-format=json")
 
-        for invalid in [["-p", "redis-twin", "--test", "redis"],
-                        ["--manifest-path", str(audit.MANIFEST), "--test", "redis"],
-                        [*options, "--features", "transport"]]:
+        other_manifest = str(self.root / "other" / "Cargo.toml")
+        for invalid in [["-p", "redis-contract-probe", "--test", "oracle"],
+                        ["--manifest-path", other_manifest, "--test", "oracle"],
+                        [*options, "--features", "transport"], [*options, "--all-features"]]:
             with self.subTest(options=invalid), patch.object(audit, "cargo") as run, \
-                    self.assertRaisesRegex(ValueError, "standalone manifest|default feature"):
-                audit.binaries(invalid, {"redis"})
+                    self.assertRaisesRegex(ValueError, "contract manifest|default feature"):
+                audit.binaries(invalid, {"oracle"})
             run.assert_not_called()
 
-        for changed in [dict(artifact, manifest_path=str(audit.MANIFEST)),
+        for changed in [dict(artifact, manifest_path=other_manifest),
                         dict(artifact, features=["transport"]),
-                        dict(artifact, target={"name": "redis", "kind": ["lib"]})]:
+                        dict(artifact, target={"name": "oracle", "kind": ["lib"]})]:
             with self.subTest(artifact=changed), redirect_stderr(self.log), \
                     patch.object(audit, "cargo", return_value=json.dumps(changed)), \
                     self.assertRaises(ValueError):
-                audit.binaries(options, {"redis"})
+                audit.binaries(options, {"oracle"})
 
     def test_one_invocation_and_result_for_each_selected_name(self):
         entry = self.artifact("shared", ())
@@ -316,7 +319,7 @@ class CaseIsolation(unittest.TestCase):
 
     @staticmethod
     def contract_listing(transport):
-        # Both binaries can answer every name in the short Twin live trial.
+        # Both binaries can answer every name in the short oracle live trial.
         live = trial.CONTRACT_LIVE | trial.fixture("server::disposable", audit.LIVE_FIXTURE)
         if transport:
             live |= trial.TRANSPORT_LIVE
@@ -325,10 +328,10 @@ class CaseIsolation(unittest.TestCase):
                 for items in (live | trial.SCRIPTED | other, live)]
 
     def test_shared_live_names_require_the_requested_client(self):
-        twin = self.artifact()
-        transport = self.artifact(features=("transport", "upstream"))
+        oracle = self.artifact(defaults=True)
+        transport = self.artifact(features=("transport", "upstream"), defaults=True)
         answers = []
-        for entry, client in ((twin, False), (transport, True)):
+        for entry, client in ((oracle, False), (transport, True)):
             names = trial.CONTRACT_LIVE | (trial.TRANSPORT_LIVE if client else set())
             answers.extend([json.dumps(entry), *self.contract_listing(client), *map(self.ok, sorted(names))])
         with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=answers) as run:
@@ -343,7 +346,7 @@ class CaseIsolation(unittest.TestCase):
         # Even a complete set of matching live names cannot establish identity.
         for entry, listing, reason in [
             (transport, self.contract_listing(True), "Cargo features"),
-            (twin, self.contract_listing(True), "wrong client listing"),
+            (oracle, self.contract_listing(True), "wrong client listing"),
         ]:
             outputs = [json.dumps(entry), *listing]
             with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=outputs) as run, \
@@ -352,7 +355,7 @@ class CaseIsolation(unittest.TestCase):
             self.assertFalse(any("--exact" in call.args[0] for call in run.call_args_list))
 
     def test_contract_rejects_incomplete_or_unrelated_artifacts(self):
-        entry = self.artifact()
+        entry = self.artifact(defaults=True)
         wrong = [
             {k: v for k, v in entry.items() if k != "features"},
             dict(entry, features=["upstream", "upstream"]),
@@ -400,8 +403,8 @@ class CaseIsolation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit.check_client(names, ignored, enabled)
 
-    def test_replacing_twin_after_listing_prevents_first_live_case(self):
-        entry = self.artifact()
+    def test_replacing_oracle_after_listing_prevents_first_live_case(self):
+        entry = self.artifact(defaults=True)
         path = Path(entry["executable"])
         listed = audit.listed
 
@@ -426,7 +429,7 @@ class CaseIsolation(unittest.TestCase):
 
     def test_in_place_change_invalidates_listing_or_passing_result(self):
         for phase in (1, 2, 3):
-            entry = self.artifact()
+            entry = self.artifact(defaults=True)
             outputs = [json.dumps(entry), *self.contract_listing(False), self.ok(min(trial.CONTRACT_LIVE))]
             responses = enumerate(outputs)
 
@@ -471,39 +474,42 @@ class CaseIsolation(unittest.TestCase):
             audit.suite([], {"real"}, mode="offline", selected={"real": real})
         run.assert_not_called()
 
-    def test_offline_twin_contract_uses_the_disposable_roster(self):
+    def test_offline_oracle_contract_uses_the_disposable_roster(self):
         with patch.object(trial, "transport_offline_suites"), patch.object(trial, "contracts"), \
-                patch.object(trial, "twin_doctests"), patch.object(trial, "repeat_offline"), \
+                patch.object(trial, "oracle_doctests"), patch.object(trial, "repeat_offline"), \
                 patch.object(audit, "suite") as suite:
             trial.offline()
-        self.assertEqual(suite.call_args.kwargs["selected"]["redis"],
+        self.assertEqual(suite.call_args_list[0].args,
+                         (["--manifest-path", str(audit.MANIFEST), "--lib"], {"redis_contract_probe"}))
+        oracle_call = suite.call_args_list[1]
+        self.assertEqual(oracle_call.kwargs["selected"]["oracle"],
                          trial.fixture("disposable", audit.OFFLINE_FIXTURE)
                          | {"coalesced_tail_is_processed_without_a_follow_up_read"})
-        self.assertEqual(suite.call_args.args[0], ["--manifest-path", str(audit.TWIN_MANIFEST)])
-        self.assertEqual(suite.call_args.kwargs["strict_ignored"],
-                         {"redis_twin": set(), "redis": trial.TWIN_LIVE})
+        self.assertEqual(oracle_call.args,
+                         (["--manifest-path", str(audit.MANIFEST), "--test", "oracle"], {"oracle"}))
+        self.assertEqual(oracle_call.kwargs["strict_ignored"], {"oracle": trial.ORACLE_LIVE})
 
-    def test_live_twin_selector_uses_standalone_manifest_and_exact_ignored_names(self):
+    def test_live_oracle_selector_uses_contract_manifest_and_exact_ignored_names(self):
         with patch.object(trial, "contracts"), patch.object(trial, "transport_live_suites"), \
                 patch.object(audit, "suite") as suite:
             trial.live()
         options, targets = suite.call_args.args
-        self.assertEqual(options, ["--manifest-path", str(audit.TWIN_MANIFEST), "--test", "redis"])
-        self.assertEqual(targets, {"redis"})
-        self.assertEqual(suite.call_args.kwargs["selected"], {"redis": trial.TWIN_LIVE})
-        self.assertEqual(suite.call_args.kwargs["strict_ignored"], {"redis": trial.TWIN_LIVE})
+        self.assertEqual(options, ["--manifest-path", str(audit.MANIFEST), "--test", "oracle"])
+        self.assertEqual(targets, {"oracle"})
+        self.assertEqual(suite.call_args.kwargs["selected"], {"oracle": trial.ORACLE_LIVE})
+        self.assertEqual(suite.call_args.kwargs["strict_ignored"], {"oracle": trial.ORACLE_LIVE})
 
-    def test_repeat_live_twin_selector_uses_standalone_manifest_and_exact_ignored_names(self):
+    def test_repeat_live_oracle_selector_uses_contract_manifest_and_exact_ignored_names(self):
         with patch.object(audit, "suite") as suite:
             trial.repeat_live()
-        twin_calls = [call for call in suite.call_args_list
-                      if call.args[0][:2] == ["--manifest-path", str(audit.TWIN_MANIFEST)]]
-        self.assertEqual(len(twin_calls), 3)
+        oracle_calls = [call for call in suite.call_args_list
+                        if call.args[0] == ["--manifest-path", str(audit.MANIFEST), "--test", "oracle"]]
+        self.assertEqual(len(oracle_calls), 3)
         expected = trial.fixture("disposable", audit.LIVE_FIXTURE)
-        for call in twin_calls:
-            self.assertEqual(call.args[0], ["--manifest-path", str(audit.TWIN_MANIFEST), "--test", "redis"])
-            self.assertEqual(call.kwargs["selected"], {"redis": expected})
-            self.assertEqual(call.kwargs["strict_ignored"], {"redis": trial.TWIN_LIVE})
+        for call in oracle_calls:
+            self.assertEqual(call.args[0], ["--manifest-path", str(audit.MANIFEST), "--test", "oracle"])
+            self.assertEqual(call.kwargs["selected"], {"oracle": expected})
+            self.assertEqual(call.kwargs["strict_ignored"], {"oracle": trial.ORACLE_LIVE})
 
     def test_current_live_plan_selects_transport_connection_modes(self):
         with patch.object(audit, "suite") as suite:
@@ -574,8 +580,8 @@ class CaseIsolation(unittest.TestCase):
                     self.assertRaises(ValueError):
                 audit.listed(["cargo", "test", "--doc"])
 
-    def test_twin_doctests_use_unique_filters_and_keep_full_names(self):
-        names = [f"src/lib.rs - (line {n})" for n in (11, 27)]
+    def test_oracle_doctests_use_unique_filters_and_keep_full_names(self):
+        names = [f"tests/redis-transport-contract/src/lib.rs - (line {n})" for n in (11, 27)]
 
         def rustdoc(command, **kwargs):
             if "--list" in command:
@@ -589,37 +595,39 @@ class CaseIsolation(unittest.TestCase):
             return self.ok(match)
 
         with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=rustdoc) as run:
-            trial.twin_doctests()
+            trial.oracle_doctests()
         commands = [c.args[0] for c in run.call_args_list]
         docs = ["cargo", "test", "--locked", "--offline", "-j", "1",
-                "--manifest-path", str(audit.TWIN_MANIFEST), "--doc", "--"]
+                "--manifest-path", str(audit.MANIFEST), "--doc", "--"]
         self.assertEqual(commands, [[*docs, "--list", "--format=terse"],
                                     *[[*docs, "--test-threads=1", "--format=pretty", token]
-                                      for token in ("11)", "27)")]])
+                                      for token in ("11", "27")]])
 
-    def test_twin_doctests_reject_ambiguous_inventory_before_dispatch(self):
+    def test_oracle_doctests_reject_ambiguous_inventory_before_dispatch(self):
         for entries in [(), ("11",), ("11", "27", "33"), ("11", "111"), ("11", "x"), ("11", "0")]:
-            listing = "".join(f"src/lib.rs - (line {n}): test\n" for n in entries)
+            listing = "".join(
+                f"tests/redis-transport-contract/src/lib.rs - (line {n}): test\n" for n in entries)
             with self.subTest(entries=entries), \
                     patch.object(audit, "checked_command", side_effect=[listing]) as run, \
                     self.assertRaisesRegex(ValueError, "doctest"):
-                trial.twin_doctests()
+                trial.oracle_doctests()
             run.assert_called_once()
 
-    def test_twin_doctests_require_standalone_source_and_distinct_names(self):
-        for second, message in [("src/lib.rs - (line 11)", "ambiguous libtest listing"),
+    def test_oracle_doctests_require_contract_source_and_distinct_names(self):
+        source = "tests/redis-transport-contract/src/lib.rs"
+        for second, message in [(f"{source} - (line 11)", "ambiguous libtest listing"),
                                 ("other.rs - (line 27)", "doctest"),
                                 ("crates/redis-twin/src/lib.rs - (line 27)", "doctest")]:
-            listing = f"src/lib.rs - (line 11): test\n{second}: test\n"
+            listing = f"{source} - (line 11): test\n{second}: test\n"
             with self.subTest(second=second), \
                     patch.object(audit, "checked_command", side_effect=[listing]) as run, \
                     self.assertRaisesRegex(ValueError, message):
-                trial.twin_doctests()
+                trial.oracle_doctests()
             run.assert_called_once()
 
     def test_doctest_filter_never_relaxes_result_or_cleanup_checks(self):
-        a, b = ("src/lib.rs - (line 11)",
-                "src/lib.rs - (line 27)")
+        a, b = ("tests/redis-transport-contract/src/lib.rs - (line 11)",
+                "tests/redis-transport-contract/src/lib.rs - (line 27)")
         listing = f"{a}: test\n{b}: test\n"
         for output in ["test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out;\n",
                        self.ok("11)"), self.ok("other.rs - (line 11)"), self.ok(b),
@@ -627,7 +635,7 @@ class CaseIsolation(unittest.TestCase):
             with self.subTest(output=output), redirect_stderr(self.log), \
                     patch.object(audit, "checked_command", side_effect=[listing, output]) as run, \
                     self.assertRaises(ValueError):
-                trial.twin_doctests()
+                trial.oracle_doctests()
             self.assertEqual(run.call_count, 2)
 
         def leave_residue(command, **kwargs):
@@ -638,7 +646,7 @@ class CaseIsolation(unittest.TestCase):
 
         with redirect_stderr(self.log), patch.object(audit, "checked_command", side_effect=leave_residue) as run, \
                 self.assertRaisesRegex(ValueError, "fixture residue"):
-            trial.twin_doctests()
+            trial.oracle_doctests()
         self.assertEqual(run.call_count, 2)
 
     def test_bad_result_failure_or_timeout_stops_before_the_next_case(self):

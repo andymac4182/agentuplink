@@ -113,8 +113,8 @@ impl From<jsonwebtoken::errors::Error> for HarnessError {
     }
 }
 
-impl From<redis::RedisError> for HarnessError {
-    fn from(error: redis::RedisError) -> Self {
+impl From<redis_transport::Error> for HarnessError {
+    fn from(error: redis_transport::Error) -> Self {
         Self::Redis(error.to_string())
     }
 }

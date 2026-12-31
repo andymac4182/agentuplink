@@ -1,7 +1,6 @@
 //! Allocation and CPU probes for shared mesh APIs. Instrumentation is linked
 //! only into this standalone measurement binary, never into a product library.
 
-#[path = "../../../redis-twin/measure/src/meter.rs"]
 #[allow(
     dead_code,
     reason = "this binary uses the meter samples and its own JSONL reporter"

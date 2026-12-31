@@ -1,6 +1,6 @@
 # redis-transport
 
-One bounded RESP2 transport for Redis and Valkey: connections that many callers share in batches, connections leased to one caller, and separately verified exclusive connections for connection-scoped modes. Production adoption remains opt-in.
+One bounded RESP2 transport for Redis and Valkey: connections that many callers share in batches, connections leased to one caller, and separately verified exclusive connections for connection-scoped modes. The relay catalog and public store use it for Redis connections.
 
 ```rust
 let (endpoint, login) = Endpoint::from_url(&url, Some(tls))?; // rediss://…
@@ -296,9 +296,9 @@ The same with answers that take 2 ms longer:
 
 With 8 callers the scripts are 4 to 11 % slower than with redis-rs alone. Redis never rests then with either client, and with this one it spends 13 to 19 % more time in the kernel for each command. Most likely it has to wake the client's threads more often, as they are done sooner and sleep. Over loopback Redis pays for that itself, and over a network it does not.
 
-## Beside redis-twin
+## Historical comparison with Redis Twin
 
-The other new client, measured in the same runs. Both pass all 78 cases of `tests/redis-transport-contract`. 0 ms of delay, 4 connections, over TLS; "worst" is again the slowest call of a middle round:
+These measurements are from the pre-consolidation runs. Redis Twin is now an independent test-only oracle in `tests/redis-transport-contract`; the figures below are historical. Both clients passed all 78 cases of that fixture. 0 ms of delay, 4 connections, over TLS; "worst" is again the slowest call of a middle round:
 
 | Answer | Callers | | This crate | redis-twin | Today's batches |
 |---|---:|---|---:|---:|---:|

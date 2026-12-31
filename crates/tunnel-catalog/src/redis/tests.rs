@@ -9,27 +9,26 @@ use std::{
     time::Duration,
 };
 
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
-/// Task row M6-C124: every catalog Redis client, plaintext or TLS, opens
-/// its sockets with `TCP_NODELAY` set.  redis-rs's default is off.
+/// Catalog connection profiles select native plaintext and verified TLS
+/// connectors before any socket is opened.
 #[test]
-fn catalog_clients_disable_nagle_on_every_connection() {
-    let plain = super::build_catalog_client("redis://127.0.0.1:6379/", None)
-        .expect("plaintext catalog client");
-    assert!(
-        plain.get_connection_info().tcp_settings().nodelay(),
-        "plaintext catalog lanes must set TCP_NODELAY"
-    );
-    let tls = super::build_catalog_client(
+fn catalog_builds_plaintext_and_tls_native_connectors() {
+    super::build_catalog_connectors("redis://127.0.0.1:6379/", None)
+        .expect("plaintext catalog connector");
+    super::build_catalog_connectors(
         "rediss://localhost:6379/",
         Some(super::RedisTlsOptions::default()),
     )
-    .expect("TLS catalog client");
-    assert!(
-        tls.get_connection_info().tcp_settings().nodelay(),
-        "TLS catalog lanes must set TCP_NODELAY"
-    );
+    .expect("TLS catalog connector");
+}
+
+#[test]
+fn catalog_handles_do_not_embed_connector_or_lane_state() {
+    // One shared resource pointer, three handle-local string pointers,
+    // a limit, and flags. The Cluster key prefix stays local to the handle.
+    assert!(std::mem::size_of::<RedisCatalog>() <= 9 * std::mem::size_of::<usize>());
 }
 
 #[test]
@@ -70,7 +69,10 @@ fn cached_read_scripts_keep_fixed_hashes_and_have_no_mutating_calls() {
     ];
     for (cached, source) in scripts {
         assert_eq!(cached.source, source);
-        assert_eq!(cached.hash, redis::Script::new(source).get_hash());
+        assert_eq!(
+            cached.hash,
+            redis_transport::PreparedScript::new(source).hash()
+        );
         // These literal calls are audited as reads. A new operation or
         // dynamic invocation needs review before it can use this path.
         for call in source.split("redis.").skip(1) {
@@ -96,9 +98,7 @@ fn cached_read_scripts_keep_fixed_hashes_and_have_no_mutating_calls() {
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn seed_rollback_that_stops_at_the_scan_bound_is_not_reported_as_nothing_written() {
     let url = std::env::var("TUNNEL_CATALOG_REDIS_URL").expect("TUNNEL_CATALOG_REDIS_URL");
-    let client = redis::Client::open(url).expect("client");
-    let mut connection = client
-        .get_multiplexed_async_connection()
+    let mut connection = super::recovery::open_test_connection(&url)
         .await
         .expect("connect");
     for (bound, expected_reply, expected_left) in
@@ -125,14 +125,16 @@ async fn seed_rollback_that_stops_at_the_scan_bound_is_not_reported_as_nothing_w
         ops.command(&["NO-SUCH-COMMAND"]);
         let mut args = vec![prefix.clone(), bound.to_owned()];
         args.extend(ops.0);
-        let reply: Vec<String> = super::eval_command(&super::seed_script(), &keys, &args)
-            .query_async(&mut connection)
-            .await
-            .expect("seed script reply");
+        let reply: Vec<String> = super::recovery::query_command(
+            &mut connection,
+            super::eval_command(&super::seed_script(), &keys, &args),
+        )
+        .await
+        .expect("seed script reply");
         assert_eq!(reply, [expected_reply], "bound {bound}");
-        let left: Vec<String> = redis::cmd("KEYS")
-            .arg(format!("{prefix}*"))
-            .query_async(&mut connection)
+        let mut keys = super::command::command("KEYS");
+        keys.arg(format!("{prefix}*"));
+        let left: Vec<String> = super::recovery::query_command(&mut connection, keys)
             .await
             .expect("KEYS");
         assert_eq!(left.len(), expected_left, "bound {bound}: {left:?}");
@@ -154,9 +156,9 @@ async fn seed_rollback_that_stops_at_the_scan_bound_is_not_reported_as_nothing_w
             other => panic!("bound {bound}: unexpected mapping {other:?}"),
         }
         if !left.is_empty() {
-            let _: () = redis::cmd("DEL")
-                .arg(&left)
-                .query_async(&mut connection)
+            let mut delete = super::command::command("DEL");
+            delete.arg(&left);
+            super::recovery::query_command::<()>(&mut connection, delete)
                 .await
                 .expect("DEL");
         }
@@ -495,6 +497,28 @@ struct ObservedStream {
     fault: TransportFault,
 }
 
+struct ObservedDial {
+    observation: Arc<TransportObservation>,
+    fault: TransportFault,
+}
+
+impl redis_transport::Dial for ObservedDial {
+    type Stream = ObservedStream;
+
+    async fn dial(
+        &self,
+        _deadline: tokio::time::Instant,
+    ) -> Result<Self::Stream, redis_transport::Error> {
+        let (client_stream, server_stream) = tokio::io::duplex(16 * 1024);
+        tokio::spawn(serve_observed_redis(server_stream, self.fault));
+        Ok(ObservedStream {
+            inner: client_stream,
+            observation: Arc::clone(&self.observation),
+            fault: self.fault,
+        })
+    }
+}
+
 impl AsyncRead for ObservedStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -585,8 +609,6 @@ async fn serve_observed_redis(
     fault: TransportFault,
 ) -> io::Result<()> {
     let mut pending = Vec::new();
-    let mut setup_responses = 0;
-    let mut ping_replied = false;
     let mut buffer = [0_u8; 1024];
     loop {
         let read = stream.read(&mut buffer).await?;
@@ -600,36 +622,23 @@ async fn serve_observed_redis(
                 "bounded Redis observer request buffer exceeded",
             ));
         }
-        while setup_responses < 2
-            && pending
-                .windows(b"CLIENT".len())
-                .any(|window| window == b"CLIENT")
-        {
-            stream.write_all(b"+OK\r\n").await?;
-            setup_responses += 1;
-        }
-        if !ping_replied
-            && pending
-                .windows(b"$4\r\nPING\r\n".len())
-                .any(|window| window == b"$4\r\nPING\r\n")
-        {
-            stream.write_all(b"+PONG\r\n").await?;
-            ping_replied = true;
-        }
-        if ping_replied
-            && pending
-                .windows(b"$4\r\nINFO\r\n".len())
-                .any(|window| window == b"$4\r\nINFO\r\n")
-        {
-            if matches!(fault, TransportFault::InfoRead) {
-                return Ok(());
+        while let Some((command, consumed)) = mesh_test_support::resp::parse_command(&pending) {
+            pending.drain(..consumed);
+            match command.name.as_str() {
+                "PING" => stream.write_all(b"+PONG\r\n").await?,
+                "INFO" => {
+                    if matches!(fault, TransportFault::InfoRead) {
+                        return Ok(());
+                    }
+                    let body = b"# Server\r\nrun_id: transport-observer\r\n\r\n";
+                    let header = format!("${}\r\n", body.len());
+                    stream.write_all(header.as_bytes()).await?;
+                    stream.write_all(body).await?;
+                    stream.write_all(b"\r\n").await?;
+                    return Ok(());
+                }
+                _ => stream.write_all(b"+OK\r\n").await?,
             }
-            let body = b"# Server\r\nrun_id: transport-observer\r\n\r\n";
-            let header = format!("${}\r\n", body.len());
-            stream.write_all(header.as_bytes()).await?;
-            stream.write_all(body).await?;
-            stream.write_all(b"\r\n").await?;
-            return Ok(());
         }
     }
 }
@@ -638,47 +647,13 @@ async fn run_observed_transport(
     fault: TransportFault,
 ) -> (super::CatalogConnectionError, ObservationSnapshot) {
     const OBSERVER_DEADLINE: Duration = Duration::from_secs(3);
-    const HANDLE_CLEANUP_DEADLINE: Duration = Duration::from_secs(1);
-
-    let (client_stream, server_stream) = tokio::io::duplex(16 * 1024);
     let observation = Arc::new(TransportObservation::default());
-    let server = tokio::spawn(serve_observed_redis(server_stream, fault));
-    let observed_stream = ObservedStream {
-        inner: client_stream,
+    let connector = super::connector::Connector::over(ObservedDial {
         observation: Arc::clone(&observation),
         fault,
-    };
-    let connection_info = redis::RedisConnectionInfo::default().set_skip_set_lib_name();
-    let constructed = tokio::time::timeout(
-        OBSERVER_DEADLINE,
-        redis::aio::MultiplexedConnection::new(&connection_info, observed_stream),
-    )
-    .await;
-    let (connection, driver) = match constructed {
-        Ok(Ok(connection)) => connection,
-        Ok(Err(error)) => {
-            let server_result = join_observed_server(server, HANDLE_CLEANUP_DEADLINE).await;
-            assert!(server_result.is_ok());
-            panic!("construct observed Redis connection: {error}");
-        }
-        Err(_) => {
-            let server_result = join_observed_server(server, HANDLE_CLEANUP_DEADLINE).await;
-            assert!(server_result.is_ok());
-            panic!("construct observed Redis connection timed out");
-        }
-    };
-    // Drive the borrowed Redis future in this scope. redis-rs 1.7 captures
-    // connection_info in its returned future, so spawning it would require
-    // leaking that configuration. The bounded join owns both futures and
-    // drops them together on timeout.
-    let probe = tokio::time::timeout(OBSERVER_DEADLINE, async {
-        let (result, ()) = tokio::join!(super::verify_connection_identity(connection), driver);
-        result
-    })
-    .await;
-    let server_result = join_observed_server(server, HANDLE_CLEANUP_DEADLINE).await;
-    assert!(server_result.is_ok());
-    let error = match probe {
+    });
+    let result = tokio::time::timeout(OBSERVER_DEADLINE, connector.open()).await;
+    let error = match result {
         Ok(Err(error)) => error,
         Ok(Ok((_connection, _redis_run_id))) => {
             panic!("injected transport fault unexpectedly passed PING/INFO verification")
@@ -688,131 +663,91 @@ async fn run_observed_transport(
     (error, observation.snapshot())
 }
 
-async fn join_observed_server(
-    mut handle: tokio::task::JoinHandle<io::Result<()>>,
-    cleanup_deadline: Duration,
-) -> io::Result<()> {
-    match tokio::time::timeout(cleanup_deadline, &mut handle).await {
-        Ok(joined) => joined.expect("observed Redis server task must join"),
-        Err(_) => {
-            handle.abort();
-            match handle.await {
-                Ok(result) => result,
-                Err(error) => {
-                    assert!(
-                        error.is_cancelled(),
-                        "observed Redis server task failed while joining: {error}"
-                    );
-                    Ok(())
+/// A dial that waits before yielding a test stream, standing in for a cold
+/// name lookup before TCP connect.
+struct DelayedDial {
+    delay: Duration,
+}
+
+impl redis_transport::Dial for DelayedDial {
+    type Stream = tokio::io::DuplexStream;
+
+    async fn dial(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<Self::Stream, redis_transport::Error> {
+        tokio::time::timeout_at(deadline, tokio::time::sleep(self.delay))
+            .await
+            .map_err(|_| redis_transport::Error::refused("test dial deadline"))?;
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        tokio::spawn(serve_setup_peer(server));
+        Ok(client)
+    }
+}
+
+async fn serve_setup_peer(mut stream: tokio::io::DuplexStream) -> io::Result<()> {
+    let mut pending = Vec::new();
+    let mut buffer = [0_u8; 1024];
+    loop {
+        let read = stream.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(());
+        }
+        pending.extend_from_slice(&buffer[..read]);
+        while let Some((command, consumed)) = mesh_test_support::resp::parse_command(&pending) {
+            pending.drain(..consumed);
+            match command.name.as_str() {
+                "PING" => stream.write_all(b"+PONG\r\n").await?,
+                "INFO" => {
+                    let body = b"# Server\r\nrun_id: delayed-dial\r\n\r\n";
+                    let header = format!("${}\r\n", body.len());
+                    stream.write_all(header.as_bytes()).await?;
+                    stream.write_all(body).await?;
+                    stream.write_all(b"\r\n").await?;
+                    return Ok(());
                 }
+                _ => stream.write_all(b"+OK\r\n").await?,
             }
         }
     }
 }
 
-/// A resolver that answers after `delay`, standing in for the cold first
-/// DNS lookup measured on a fresh Fly machine (M6-C73).
-struct SlowResolver {
-    delay: Duration,
-    address: std::net::SocketAddr,
-}
-
-impl redis::io::AsyncDNSResolver for SlowResolver {
-    fn resolve<'a, 'b: 'a>(
-        &'a self,
-        _host: &'b str,
-        _port: u16,
-    ) -> redis::RedisFuture<'a, Box<dyn Iterator<Item = std::net::SocketAddr> + Send + 'a>> {
-        Box::pin(async move {
-            tokio::time::sleep(self.delay).await;
-            Ok(Box::new(std::iter::once(self.address))
-                as Box<dyn Iterator<Item = std::net::SocketAddr> + Send>)
-        })
-    }
-}
-
-/// A minimal RESP peer: answers every command with `+OK`, which is all
-/// redis-rs's connection setup needs.
-async fn answering_peer() -> std::net::SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind answering peer");
-    let address = listener.local_addr().expect("peer address");
-    tokio::spawn(async move {
-        while let Ok((socket, _)) = listener.accept().await {
-            tokio::spawn(async move {
-                let (read, mut write) = socket.into_split();
-                let mut reader = tokio::io::BufReader::new(read);
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    match reader.read_line(&mut line).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(_) => {}
-                    }
-                    let Some(count) = line
-                        .strip_prefix('*')
-                        .and_then(|rest| rest.trim_end().parse::<usize>().ok())
-                    else {
-                        continue;
-                    };
-                    // Each argument is a length line and a data line.
-                    for _ in 0..count * 2 {
-                        line.clear();
-                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                            return;
-                        }
-                    }
-                    if write.write_all(b"+OK\r\n").await.is_err() {
-                        return;
-                    }
-                }
-            });
-        }
-    });
-    address
-}
-
-/// A peer that accepts TCP and never answers.
-async fn silent_peer() -> std::net::SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind silent peer");
-    let address = listener.local_addr().expect("peer address");
-    tokio::spawn(async move {
-        let mut held = Vec::new();
-        while let Ok((socket, _)) = listener.accept().await {
-            held.push(socket);
-        }
-    });
-    address
-}
-
 const COLD_DNS: Duration = Duration::from_millis(2_000);
 
-fn slow_dns_client() -> redis::Client {
-    redis::Client::open("redis://cold-dns.invalid:6379/").expect("client")
+fn delayed_factory(
+    delay: Duration,
+    budget: Duration,
+    step: Duration,
+) -> redis_transport::Factory<super::connector::RunId, DelayedDial> {
+    redis_transport::Factory::new(
+        DelayedDial { delay },
+        redis_transport::Login::default(),
+        super::connector::RunId,
+        redis_transport::ConnectConfig {
+            budget,
+            step,
+            ..redis_transport::ConnectConfig::default()
+        },
+    )
 }
 
-/// M6-C73: a cold two-second DNS lookup fits the catalog's connect budget.
+/// M6-C73: a cold two-second resolution fits the native connector budget.
 #[tokio::test]
 async fn m6c73_cold_dns_lookup_connects_within_the_catalog_budget() {
-    let address = answering_peer().await;
-    let config =
-        super::connection_config(super::REDIS_CONNECT_TIMEOUT).set_dns_resolver(SlowResolver {
-            delay: COLD_DNS,
-            address,
-        });
+    let factory = delayed_factory(
+        COLD_DNS,
+        super::REDIS_CONNECT_TIMEOUT,
+        super::REDIS_OPERATION_TIMEOUT,
+    );
     let started = std::time::Instant::now();
-    let connected =
-        super::connect_within(&slow_dns_client(), &config, super::REDIS_CONNECT_TIMEOUT).await;
+    let connected = factory
+        .connect(tokio::time::Instant::now() + super::REDIS_CONNECT_TIMEOUT)
+        .await;
     let elapsed = started.elapsed();
     assert!(
         connected.is_ok(),
-        "connect with a cold DNS lookup: {:?}",
-        connected
-            .err()
-            .map(|error| (error.stage(), error.failure()))
+        "connect after a cold lookup: {:?}",
+        connected.err().map(|error| error.stage())
     );
     assert!(
         elapsed >= COLD_DNS,
@@ -820,75 +755,41 @@ async fn m6c73_cold_dns_lookup_connects_within_the_catalog_budget() {
     );
 }
 
-/// The pre-M6-C73 configuration: redis-rs's default connection timeout
-/// (one second, covering DNS) inside the two-second outer deadline.  The
-/// same cold lookup fails as a connection-establishment timeout before
-/// TCP connect starts, which is what the Fly deployment printed.
+/// The native factory's explicit deadline owns a slow lookup without a
+/// second library default shrinking the configured connect budget.
 #[tokio::test]
-async fn m6c73_library_default_connect_budget_fails_the_cold_lookup_as_a_timeout() {
-    let address = answering_peer().await;
-    let config = redis::AsyncConnectionConfig::new()
-        .set_response_timeout(Some(super::REDIS_OPERATION_TIMEOUT))
-        .set_dns_resolver(SlowResolver {
-            delay: COLD_DNS,
-            address,
-        });
+async fn native_factory_applies_its_configured_connect_budget() {
+    const BUDGET: Duration = Duration::from_millis(250);
+    let factory = delayed_factory(COLD_DNS, BUDGET, Duration::from_millis(100));
     let started = std::time::Instant::now();
-    let error = super::connect_within(&slow_dns_client(), &config, super::REDIS_OPERATION_TIMEOUT)
-        .await
-        .expect_err("the library default must not fit a two-second lookup");
+    let result = factory
+        .connect(tokio::time::Instant::now() + Duration::from_secs(2))
+        .await;
     let elapsed = started.elapsed();
-    assert_eq!(
-        error.stage(),
-        CatalogConnectionStage::ConnectionEstablishment
-    );
-    assert_eq!(error.failure(), crate::CatalogConnectionFailure::Timeout);
-    // The library's one-second default decided, not the two-second
-    // outer deadline around it.
+    assert!(result.is_err(), "the dial exceeded the native budget");
     assert!(
-        elapsed < Duration::from_millis(1_500),
-        "redis-rs's one-second default expired first: {elapsed:?}"
+        elapsed >= BUDGET - Duration::from_millis(50) && elapsed < Duration::from_millis(1_000),
+        "the configured {BUDGET:?} decided: {elapsed:?}"
     );
 }
 
-/// M6-C74 review: a host name that does not resolve is classified `dns`,
-/// not `config` (redis-rs's own resolver reports an empty lookup as an
-/// invalid client configuration).
+/// M6-C74 review: an unresolved native endpoint is classified `dns`, not
+/// `config`, and does not include host text in its error.
 #[tokio::test]
 async fn unresolvable_host_is_classified_dns() {
-    let client = redis::Client::open("redis://m6c74-no-such-host.invalid:6379/").expect("client");
-    let error = super::connect_within(
-        &client,
-        &super::connection_config(super::REDIS_CONNECT_TIMEOUT),
-        super::REDIS_CONNECT_TIMEOUT,
-    )
-    .await
-    .expect_err("an .invalid host never resolves");
+    let connector =
+        super::connector::Connector::transport("redis://m6c74-no-such-host.invalid:6379/", None)
+            .expect("valid native endpoint configuration");
+    let error = connector
+        .open()
+        .await
+        .err()
+        .expect("an .invalid host never resolves");
     assert_eq!(
         error.stage(),
         CatalogConnectionStage::ConnectionEstablishment
     );
     assert_eq!(error.failure(), crate::CatalogConnectionFailure::Dns);
-}
-
-/// The effective connect budget is the configured one, inside redis-rs
-/// and around it, so a library default cannot silently shrink it again.
-#[tokio::test]
-async fn m6c73_effective_connect_budget_is_the_configured_one() {
-    const BUDGET: Duration = Duration::from_secs(3);
-    let address = silent_peer().await;
-    let client = redis::Client::open(format!("redis://{address}/")).expect("client");
-    let started = std::time::Instant::now();
-    let error = super::connect_within(&client, &super::connection_config(BUDGET), BUDGET)
-        .await
-        .expect_err("a silent peer never completes setup");
-    let elapsed = started.elapsed();
-    assert_eq!(error.failure(), crate::CatalogConnectionFailure::Timeout);
-    assert!(
-        elapsed >= BUDGET - Duration::from_millis(100)
-            && elapsed < BUDGET + Duration::from_millis(1_500),
-        "the configured {BUDGET:?} decided, not a library default: {elapsed:?}"
-    );
 }
 
 #[tokio::test]

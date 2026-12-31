@@ -129,7 +129,7 @@ struct PreapprovalEvidence {
 impl PreapprovalEvidence {
     async fn read(
         fixture: &Fixture,
-        admin: &mut redis::aio::MultiplexedConnection,
+        admin: &mut redis_fixture::Connection,
         prefix: &str,
         fence: &Path,
     ) -> GateResult<Self> {
@@ -151,12 +151,12 @@ impl PreapprovalEvidence {
             binding: [
                 bounded_redis(
                     admin,
-                    redis::cmd("GET").arg(format!("{prefix}meta:active_incarnation")),
+                    RedisRequest::new("GET").arg(format!("{prefix}meta:active_incarnation")),
                 )
                 .await?,
                 bounded_redis(
                     admin,
-                    redis::cmd("GET").arg(format!("{prefix}meta:redis_run_id")),
+                    RedisRequest::new("GET").arg(format!("{prefix}meta:redis_run_id")),
                 )
                 .await?,
             ],
@@ -303,32 +303,32 @@ impl Container {
     }
 }
 
-async fn bounded_redis<T: redis::FromRedisValue>(
-    admin: &mut redis::aio::MultiplexedConnection,
-    command: &mut redis::Cmd,
+async fn bounded_redis<T: for<'a> redis_transport::Decode<'a>>(
+    admin: &mut redis_fixture::Connection,
+    command: RedisRequest,
 ) -> GateResult<T> {
-    timeout(IO_BOUND, command.query_async(admin))
+    timeout(IO_BOUND, admin.query(command))
         .await
         .map_err(|_| "owned Redis command deadline")?
         .map_err(|_| "owned Redis command refused")
 }
 
 async fn publisher_acl(
-    admin: &mut redis::aio::MultiplexedConnection,
+    admin: &mut redis_fixture::Connection,
     namespace: &str,
     username: &str,
     password: &str,
 ) -> GateResult {
     bounded_redis::<()>(
         admin,
-        redis::cmd("ACL")
+        RedisRequest::new("ACL")
             .arg("SETUSER")
             .arg(username)
             .arg("reset")
             .arg("on")
             .arg(format!(">{password}"))
             .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
-            .arg(&[
+            .args([
                 "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
             ]),
     )
@@ -777,7 +777,7 @@ impl Revocations {
     async fn raw_flags(
         &self,
         fixture: &Fixture,
-        admin: &mut redis::aio::MultiplexedConnection,
+        admin: &mut redis_fixture::Connection,
         namespace: &str,
         active: bool,
     ) -> GateResult {
@@ -792,7 +792,7 @@ impl Revocations {
         );
         for key in [credential, grant] {
             let value: String =
-                bounded_redis(admin, redis::cmd("HGET").arg(key).arg("active")).await?;
+                bounded_redis(admin, RedisRequest::new("HGET").arg(key).arg("active")).await?;
             require(
                 value == if active { "1" } else { "0" },
                 "restored/reconciled revocation flags differ from external fixture evidence",
@@ -946,8 +946,8 @@ async fn drill(
 
     // Capture the old physical backup before any device sessions/tickets.
     // The named publisher ACL is control-plane input, copied separately.
-    bounded_redis::<()>(&mut admin, redis::cmd("ACL").arg("SAVE")).await?;
-    bounded_redis::<()>(&mut admin, &mut redis::cmd("SAVE")).await?;
+    bounded_redis::<()>(&mut admin, RedisRequest::new("ACL").arg("SAVE")).await?;
+    bounded_redis::<()>(&mut admin, RedisRequest::new("SAVE")).await?;
     old.inspect().await?;
     let size = docker_output(&[
         "exec".into(),
@@ -1055,7 +1055,7 @@ async fn drill(
     )?;
     bounded_redis::<()>(
         &mut admin,
-        redis::cmd("CONFIG")
+        RedisRequest::new("CONFIG")
             .arg("SET")
             .arg("appendfsync")
             .arg("always"),
@@ -1063,13 +1063,16 @@ async fn drill(
     .await?;
     bounded_redis::<()>(
         &mut admin,
-        redis::cmd("CONFIG").arg("SET").arg("appendonly").arg("yes"),
+        RedisRequest::new("CONFIG")
+            .arg("SET")
+            .arg("appendonly")
+            .arg("yes"),
     )
     .await?;
     timeout(Duration::from_secs(20), async {
         loop {
             let info: String =
-                bounded_redis(&mut admin, redis::cmd("INFO").arg("PERSISTENCE")).await?;
+                bounded_redis(&mut admin, RedisRequest::new("INFO").arg("PERSISTENCE")).await?;
             if info.lines().any(|line| line.trim() == "aof_enabled:1")
                 && info
                     .lines()
@@ -1237,12 +1240,12 @@ async fn drill(
     // asserted; general readiness failure is insufficient evidence.
     let active: String = bounded_redis(
         &mut admin,
-        redis::cmd("GET").arg(format!("{prefix}meta:active_incarnation")),
+        RedisRequest::new("GET").arg(format!("{prefix}meta:active_incarnation")),
     )
     .await?;
     let bound_run: String = bounded_redis(
         &mut admin,
-        redis::cmd("GET").arg(format!("{prefix}meta:redis_run_id")),
+        RedisRequest::new("GET").arg(format!("{prefix}meta:redis_run_id")),
     )
     .await?;
     require(

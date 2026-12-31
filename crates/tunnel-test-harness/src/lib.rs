@@ -53,6 +53,9 @@ pub mod protected_proxy;
 #[cfg(unix)]
 pub mod redis_cluster_local;
 #[cfg(unix)]
+#[doc(hidden)]
+pub mod redis_fixture;
+#[cfg(unix)]
 pub mod redis_lane_restart;
 #[cfg(unix)]
 pub mod redis_restart;

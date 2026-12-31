@@ -8,7 +8,7 @@
 use std::{
     collections::BTreeMap,
     env, fs, io,
-    net::{IpAddr, SocketAddr, TcpListener, UdpSocket},
+    net::{SocketAddr, TcpListener, UdpSocket},
     path::{Path, PathBuf},
     process::ExitStatus,
     sync::{
@@ -22,7 +22,6 @@ use chrono::{DateTime, Utc};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{Request, body::Bytes};
 use hyper_util::rt::TokioIo;
-use redis::{ConnectionAddr, IntoConnectionInfo};
 use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::{
@@ -465,31 +464,7 @@ pub(crate) fn set_mode(path: &Path, mode: u32) {
     let _ = (path, mode);
 }
 
-pub(crate) fn parse_plaintext_upstream(redis_url: &str) -> Result<SocketAddr> {
-    let info = redis_url
-        .into_connection_info()
-        .map_err(|error| HarnessError::InvalidRedisUrl {
-            message: error.to_string(),
-        })?;
-    let (host, port) = match info.addr() {
-        ConnectionAddr::Tcp(host, port) => (host, *port),
-        _ => {
-            return Err(HarnessError::InvalidInput(
-                "process gate requires a plaintext redis:// TCP upstream".into(),
-            ));
-        }
-    };
-    let ip: IpAddr = host.parse().map_err(|error| {
-        HarnessError::InvalidInput(format!("Redis upstream must use a loopback IP: {error}"))
-    })?;
-    let address = SocketAddr::new(ip, port);
-    if !address.ip().is_loopback() {
-        return Err(HarnessError::InvalidInput(
-            "process gate refuses a non-loopback Redis upstream".into(),
-        ));
-    }
-    Ok(address)
-}
+pub(crate) use tunnel_test_harness::redis_fixture::loopback_upstream as parse_plaintext_upstream;
 
 /// Resolve a workspace binary from Cargo's profile directory, with the
 /// running test executable as a fallback anchor.  `env!` is intentional here

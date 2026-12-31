@@ -6,6 +6,9 @@
 //! bounded and RESP-aware: it holds one selected command boundary, not an
 //! arbitrary sleep or an unbounded byte stream.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::{
     collections::BTreeSet,
     future::Future,
@@ -18,8 +21,8 @@ use std::{
     time::Duration,
 };
 
+use crate::support::redis::{self as redis, AsyncCommands, IntoConnectionInfo};
 use chrono::{Duration as ChronoDuration, Utc};
-use redis::{AsyncCommands, IntoConnectionInfo};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -164,7 +167,6 @@ fn upstream_address(url: &str) -> String {
         redis::ConnectionAddr::Unix(path) => {
             panic!("deterministic recovery proxy does not support Unix Redis socket {path:?}")
         }
-        _ => panic!("unsupported Redis address for deterministic recovery proxy"),
     }
 }
 

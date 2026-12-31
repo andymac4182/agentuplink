@@ -1,12 +1,13 @@
 use crate::error::{HarnessError, Result};
-use redis::Client;
+use crate::redis_fixture::Client;
+use redis_transport::Request;
 use std::time::Duration;
 use tokio::time::timeout;
 use uuid::Uuid;
 
 const REDIS_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
-const MARKER_TTL_SECONDS: u64 = 60 * 60;
-const SCAN_COUNT: u64 = 128;
+const MARKER_TTL_SECONDS: i64 = 60 * 60;
+const SCAN_COUNT: i64 = 128;
 // RedisCatalog accepts namespaces up to 96 bytes and its guarded fixture
 // cleanup recognizes `-fixture-` namespaces. Keep room for that marker and
 // the complete UUID suffix.
@@ -88,41 +89,32 @@ impl RedisLease {
                 env_var: "TEST_REDIS_URL",
                 guidance: "Start the CI Redis service and export TEST_REDIS_URL, for example `redis://127.0.0.1:6379/`. The M1 suite fails closed when this is absent.".to_owned(),
             })?;
-        let client =
-            Client::open(redis_url.clone()).map_err(|error| HarnessError::InvalidRedisUrl {
-                message: error.to_string(),
-            })?;
+        let client = Client::open(&redis_url).map_err(|error| HarnessError::InvalidRedisUrl {
+            message: error.to_string(),
+        })?;
         let namespace = make_namespace_name(
             options.namespace_prefix.as_deref().unwrap_or("m1-fixture"),
             Uuid::new_v4(),
         );
         let run_id = Uuid::new_v4();
 
-        let mut connection = timeout(
-            REDIS_OPERATION_TIMEOUT,
-            client.get_multiplexed_async_connection(),
-        )
-        .await
-        .map_err(|_| HarnessError::Timeout("connecting to TEST_REDIS_URL timed out".to_owned()))?
-        .map_err(|error| redis_error("connecting to TEST_REDIS_URL", error))?;
-        let _: String = timeout(
-            REDIS_OPERATION_TIMEOUT,
-            redis::cmd("PING").query_async(&mut connection),
-        )
-        .await
-        .map_err(|_| HarnessError::Timeout("Redis PING timed out".to_owned()))?
-        .map_err(|error| redis_error("Redis PING", error))?;
-
+        let mut connection = timeout(REDIS_OPERATION_TIMEOUT, client.connect())
+            .await
+            .map_err(|_| {
+                HarnessError::Timeout("connecting to TEST_REDIS_URL timed out".to_owned())
+            })?
+            .map_err(|error| redis_error("connecting to TEST_REDIS_URL", error))?;
         let marker = marker_key(&namespace);
         let created: Option<String> = timeout(
             REDIS_OPERATION_TIMEOUT,
-            redis::cmd("SET")
-                .arg(&marker)
-                .arg(run_id.to_string())
-                .arg("NX")
-                .arg("EX")
-                .arg(MARKER_TTL_SECONDS)
-                .query_async(&mut connection),
+            connection.query(
+                Request::new("SET")
+                    .arg(&marker)
+                    .arg(run_id.to_string())
+                    .arg("NX")
+                    .arg("EX")
+                    .number(MARKER_TTL_SECONDS),
+            ),
         )
         .await
         .map_err(|_| {
@@ -221,7 +213,7 @@ impl Drop for RedisLease {
 
 async fn cleanup_namespace(client: Client, namespace: String) -> Result<()> {
     let mut connection = client
-        .get_multiplexed_async_connection()
+        .connect()
         .await
         .map_err(|error| redis_error("connecting for Redis fixture cleanup", error))?;
     // RedisCatalog namespaces keys below `tunnel-catalog:<namespace>:` while
@@ -234,25 +226,24 @@ async fn cleanup_namespace(client: Client, namespace: String) -> Result<()> {
     ] {
         let mut cursor = 0_u64;
         loop {
-            let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
-                .arg(cursor)
-                .arg("MATCH")
-                .arg(&pattern)
-                .arg("COUNT")
-                .arg(SCAN_COUNT)
-                .query_async(&mut connection)
+            let (next_cursor, keys): (u64, Vec<String>) = connection
+                .query(
+                    Request::new("SCAN")
+                        .arg(cursor.to_string())
+                        .arg("MATCH")
+                        .arg(&pattern)
+                        .arg("COUNT")
+                        .number(SCAN_COUNT),
+                )
                 .await
                 .map_err(|error| redis_error("scanning Redis fixture namespace", error))?;
             for batch in keys.chunks(64) {
                 if batch.is_empty() {
                     continue;
                 }
-                let mut command = redis::cmd("UNLINK");
-                for key in batch {
-                    command.arg(key);
-                }
-                let _: u64 = command
-                    .query_async(&mut connection)
+                let command = Request::new("UNLINK").args(batch);
+                let _: u64 = connection
+                    .query(command)
                     .await
                     .map_err(|error| redis_error("unlinking Redis fixture keys", error))?;
             }
@@ -297,7 +288,7 @@ fn is_safe_key_suffix(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
 }
 
-fn redis_error(context: &str, error: redis::RedisError) -> HarnessError {
+fn redis_error(context: &str, error: redis_transport::Error) -> HarnessError {
     HarnessError::Redis(format!("{context}: {error}"))
 }
 

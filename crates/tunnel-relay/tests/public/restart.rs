@@ -632,7 +632,7 @@ async fn a_relay_that_may_not_write_its_directory_serves_and_can_be_given_anothe
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires redis-server"]
-async fn redis_transport_switch_survives_restart_and_returns_to_default() {
+async fn redis_transport_recovers_with_legacy_configuration() {
     let mut machine = Machine::new().await;
     machine.start_redis(DURABLE).await;
     assert!(machine.operate(&["public", "init"], &[]));
@@ -649,14 +649,14 @@ async fn redis_transport_switch_survives_restart_and_returns_to_default() {
     assert!(
         fs::read_to_string(&log)
             .unwrap()
-            .contains("Redis transport in use: authorization")
+            .contains("redis_transport is deprecated; all Redis lanes use redis-transport")
     );
     assert!(machine.add_tenant());
     a_token_later().await;
     machine.restart_redis().await;
     machine.until("ok").await;
 
-    // Removing the key on reload must restore the default on the same process.
+    // A legacy reload request must leave the relay serving.
     fs::write(&path, original).unwrap();
     let id = machine.relay.as_ref().unwrap().id();
     assert!(
@@ -669,12 +669,12 @@ async fn redis_transport_switch_survives_restart_and_returns_to_default() {
     tokio::time::timeout(SOON, async {
         while !fs::read_to_string(&log)
             .unwrap()
-            .contains("Redis transport in use: off")
+            .contains("SIGHUP ignored for the legacy redis_transport setting")
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await
-    .expect("relay did not confirm return to redis-rs");
+    .expect("relay did not receive the legacy SIGHUP reload");
     machine.until("ok").await;
 }

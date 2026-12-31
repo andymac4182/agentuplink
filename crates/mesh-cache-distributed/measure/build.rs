@@ -10,7 +10,7 @@ fn main() {
         );
         return;
     }
-    let source = "../../redis-twin/measure/counts.c";
+    let source = "counts.c";
     println!("cargo:rerun-if-changed={source}");
     println!("cargo:rerun-if-env-changed=CC");
     let object = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("counts.o");

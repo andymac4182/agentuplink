@@ -540,6 +540,29 @@ fn number(bytes: &[u8]) -> Option<(bool, u64, usize)> {
     None
 }
 
+/// The common short bulk length lines, including nil. The scanner still
+/// checks the reply budget and trailer.
+#[inline]
+fn short_bulk_number(rest: &[u8]) -> Option<(bool, u64, usize)> {
+    let digit = |byte: u8| u64::from(byte - b'0');
+    match rest {
+        [a @ b'0'..=b'9', b'\r', b'\n', ..] => Some((false, digit(*a), 4)),
+        [a @ b'0'..=b'9', b @ b'0'..=b'9', b'\r', b'\n', ..] => {
+            Some((false, digit(*a) * 10 + digit(*b), 5))
+        }
+        [b'-', b'1', b'\r', b'\n', ..] => Some((true, 1, 5)),
+        [
+            a @ b'0'..=b'9',
+            b @ b'0'..=b'9',
+            c @ b'0'..=b'9',
+            b'\r',
+            b'\n',
+            ..,
+        ] => Some((false, digit(*a) * 100 + digit(*b) * 10 + digit(*c), 6)),
+        _ => None,
+    }
+}
+
 /// Where the text, number or missing value at the front ends, if all of it is
 /// here and there is nothing wrong with it.  Most values are read in this one
 /// step, and what this does not know the scanner takes byte by byte.
@@ -549,7 +572,11 @@ fn whole_value(bytes: &[u8]) -> Option<usize> {
     if marker != b'$' && marker != b':' {
         return None;
     }
-    let (negative, number, after) = number(bytes)?;
+    let (negative, number, after) = if marker == b'$' {
+        short_bulk_number(&bytes[1..]).or_else(|| number(bytes))?
+    } else {
+        number(bytes)?
+    };
     if marker == b':' {
         // The least and the largest number are for the scanner.
         return (number < i64::MAX as u64).then_some(after);
@@ -674,6 +701,35 @@ mod tests {
 
     fn scan_all(input: &[u8], limits: ReplyLimits) -> Result<Scan, Violation> {
         Scanner::new(limits).scan(input, 1)
+    }
+
+    #[test]
+    fn short_bulk_lengths_preserve_fragment_and_budget_boundaries() {
+        for size in [0, 9, 10, 99, 100, 999, 1000] {
+            let value = Held::Bulk(vec![b'x'; size]);
+            let mut wire = Vec::new();
+            value.write(&mut wire);
+            let limits = ReplyLimits {
+                bytes: wire.len(),
+                ..ReplyLimits::default()
+            };
+            let one_short = ReplyLimits {
+                bytes: wire.len() - 1,
+                ..limits
+            };
+            assert_eq!(scan_all(&wire, one_short), Err(Violation::Limit));
+            assert_eq!(scan_all(&wire, limits), Ok(Scan::Whole(wire.len())));
+            assert_eq!(hold(Values::new(&wire, 1).next().unwrap()), value);
+            let split = wire.iter().position(|&byte| byte == b'\r').unwrap() + 2;
+            let mut scanner = Scanner::new(limits);
+            assert_eq!(scanner.scan(&wire[..split], 1), Ok(Scan::More));
+            assert_eq!(
+                scanner.scan(&wire[split..], 1),
+                Ok(Scan::Whole(wire.len() - split))
+            );
+            *wire.last_mut().unwrap() = b'!';
+            assert_eq!(scan_all(&wire, limits), Err(Violation::Framing));
+        }
     }
 
     #[test]

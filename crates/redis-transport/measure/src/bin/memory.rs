@@ -1,4 +1,4 @@
-//! What a connection keeps, beside today's client, without a server.
+//! What a connection keeps, without a server.
 //!
 //! The buffers of TLS and of the system come on top, the same for each.
 
@@ -7,17 +7,31 @@ use std::{
     time::Duration,
 };
 
+use redis_transport::{Dial, Error};
 use redis_transport_measure::{
-    Case, Client, Ours, Plain, Today, Twin,
+    Alone, Case, Client, Ours,
     canned::Canned,
     live::{Counting, LIVE},
-    multiplexed,
 };
+use tokio::time::Instant;
 
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
 const CONNECTIONS: usize = 200;
+
+struct Door {
+    command: usize,
+    answer: Arc<[u8]>,
+}
+
+impl Dial for Door {
+    type Stream = Canned;
+
+    async fn dial(&self, _: Instant) -> Result<Canned, Error> {
+        Ok(Canned::new(self.command, Arc::clone(&self.answer)))
+    }
+}
 
 async fn keep<C: Client>(name: &str, connect: impl AsyncFn(Canned) -> C, case: &Case) {
     let live = || LIVE.load(Relaxed);
@@ -64,13 +78,22 @@ async fn main() {
     println!("|---|---|---:|---:|---:|---:|");
     let all = Case::all();
     for case in [&all[0], &all[5]] {
-        let today = async |stream| Today::over(multiplexed(stream).await);
+        let answer: Arc<[u8]> = case.wire.as_slice().into();
+        let command = case.command().len();
+        let door = || Door {
+            command,
+            answer: Arc::clone(&answer),
+        };
         keep(Ours::NAME, async |stream| Ours::new(stream), case).await;
-        keep(Twin::NAME, async |stream| Twin::new(stream), case).await;
-        keep(Today::NAME, today, case).await;
         keep(
-            Plain::NAME,
-            async |stream| Plain(multiplexed(stream).await),
+            "leased once",
+            async |_| Alone::<Canned, true>::new(door()),
+            case,
+        )
+        .await;
+        keep(
+            "leased for each",
+            async |_| Alone::<Canned, false>::new(door()),
             case,
         )
         .await;

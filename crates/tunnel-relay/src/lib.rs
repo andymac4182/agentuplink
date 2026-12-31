@@ -22,7 +22,6 @@ mod protected_proxy;
 pub mod provisioning;
 #[cfg(feature = "public")]
 pub mod public;
-pub mod redis_transport;
 pub mod startup;
 pub mod threads;
 

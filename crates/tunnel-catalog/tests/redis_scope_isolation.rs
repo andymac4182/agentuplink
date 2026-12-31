@@ -1,10 +1,15 @@
 //! EC-002 Redis scope and opaque-identity integration coverage.
 //!
 //! These checks use one disposable fixture namespace and are ignored in the
-//! ordinary workspace suite because Redis is an external authority.  The
+//! ordinary workspace suite because Redis is an external authority. The
 //! fixture intentionally exercises byte-sensitive principal identity inputs:
 //! the catalog has no Unicode normalization contract, so canonically similar
 //! strings must remain separate identities rather than silently aliasing.
+
+#[path = "support/mod.rs"]
+mod support;
+
+use crate::support::redis;
 
 use std::{collections::BTreeSet, time::Duration};
 

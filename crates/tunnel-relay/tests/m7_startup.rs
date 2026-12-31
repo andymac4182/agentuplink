@@ -524,7 +524,7 @@ fn serve_rejects_malformed_and_unknown_toml_before_any_listener() {
 fn serve_rejects_required_and_mismatched_cluster_identity() {
     let fixture = StartupFixture::new();
     let mismatch = fixture.write_config(
-        &format!("rediss://{DIAGNOSTIC_SECRET}@127.0.0.1:1/0"),
+        &format!("rediss://:{DIAGNOSTIC_SECRET}@127.0.0.1:1/0"),
         "https://checkpoint.m7-startup.invalid/v1/checkpoint",
         "relay-local",
         Some("relay-other"),
@@ -541,7 +541,7 @@ fn serve_rejects_required_and_mismatched_cluster_identity() {
     );
 
     let missing_identity = fixture.write_config(
-        &format!("rediss://{DIAGNOSTIC_SECRET}@127.0.0.1:1/0"),
+        &format!("rediss://:{DIAGNOSTIC_SECRET}@127.0.0.1:1/0"),
         "https://checkpoint.m7-startup.invalid/v1/checkpoint",
         "",
         None,
@@ -558,7 +558,7 @@ fn serve_rejects_required_and_mismatched_cluster_identity() {
     );
 
     let missing_state = fixture.write_config(
-        &format!("rediss://{DIAGNOSTIC_SECRET}@127.0.0.1:1/0"),
+        &format!("rediss://:{DIAGNOSTIC_SECRET}@127.0.0.1:1/0"),
         "https://checkpoint.m7-startup.invalid/v1/checkpoint",
         "relay-local",
         None,
@@ -578,7 +578,7 @@ fn serve_rejects_unavailable_verified_redis_before_binding() {
     let fixture = StartupFixture::new();
     let closed_port = free_tcp_addr().port();
     let config = fixture.valid_config(&format!(
-        "rediss://{DIAGNOSTIC_SECRET}@127.0.0.1:{closed_port}/0"
+        "rediss://:{DIAGNOSTIC_SECRET}@127.0.0.1:{closed_port}/0"
     ));
     let output = run_relay_bounded([
         OsStr::new("serve"),
@@ -891,7 +891,7 @@ fn signal_while_connecting_to_redis(signal: &str, inherited_ignored: bool) {
     let fixture = StartupFixture::new();
     let redis = SilentPeer::start();
     let config = fixture.valid_config(&format!(
-        "rediss://{DIAGNOSTIC_SECRET}@127.0.0.1:{}/0",
+        "rediss://:{DIAGNOSTIC_SECRET}@127.0.0.1:{}/0",
         redis.address.port()
     ));
     let (output, after_signal) =
@@ -1033,7 +1033,7 @@ fn a_writing_command_finishes_and_reports_its_own_outcome_after_one_sigterm() {
     let fixture = StartupFixture::new();
     let redis = SilentPeer::start();
     let config = fixture.valid_config(&format!(
-        "rediss://{DIAGNOSTIC_SECRET}@127.0.0.1:{}/0",
+        "rediss://:{DIAGNOSTIC_SECRET}@127.0.0.1:{}/0",
         redis.address.port()
     ));
     let (output, _) = signal_relay_command(
@@ -1074,7 +1074,7 @@ fn a_second_stop_request_abandons_a_writing_command() {
     let fixture = StartupFixture::new();
     let redis = SilentPeer::start();
     let config = fixture.valid_config(&format!(
-        "rediss://{DIAGNOSTIC_SECRET}@127.0.0.1:{}/0",
+        "rediss://:{DIAGNOSTIC_SECRET}@127.0.0.1:{}/0",
         redis.address.port()
     ));
     let (output, after_signal) = signal_relay_command(

@@ -4,7 +4,9 @@
 //! data connection is replaced twice.
 
 use super::*;
+use redis_transport::Request;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tunnel_test_harness::redis_fixture;
 
 /// Where the first connection goes, and every later one.
 struct Steered {
@@ -159,21 +161,23 @@ async fn in_a_mixed_group(old: [bool; 3], entrance: usize, maintenance: bool) {
     let namespace = format!("test-mixed-group-{suffix}");
     let username = format!("mixed-{suffix}");
     let password = Uuid::new_v4().simple().to_string();
-    let mut admin = redis::Client::open(upstream_url.as_str())
+    let mut admin = redis_fixture::Client::open(upstream_url.as_str())
         .expect("admin Redis client")
-        .get_multiplexed_async_connection()
+        .connect()
         .await
         .expect("admin Redis connection");
-    redis::cmd("ACL")
-        .arg("SETUSER")
-        .arg(&username)
-        .arg(&["reset", "on"])
-        .arg(format!(">{password}"))
-        .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
-        .arg(&[
-            "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
-        ])
-        .query_async::<()>(&mut admin)
+    admin
+        .query::<()>(
+            Request::new("ACL")
+                .arg("SETUSER")
+                .arg(&username)
+                .args(["reset", "on"])
+                .arg(format!(">{password}"))
+                .arg(format!("~tunnel-catalog:{namespace}:membership:operator:*"))
+                .args([
+                    "+ping", "+info", "+eval", "+hget", "+hlen", "+hset", "+expire",
+                ]),
+        )
         .await
         .expect("publisher user");
     let catalog =
@@ -205,9 +209,8 @@ async fn in_a_mixed_group(old: [bool; 3], entrance: usize, maintenance: bool) {
     .unwrap_or(Err("the mixed group ran past its bound"));
     let cleanup = fixture.cleanup().await;
     let keys = catalog.cleanup_fixture_namespace().await;
-    let user: redis::RedisResult<i64> = redis::cmd("ACL")
-        .arg(&["DELUSER", &username])
-        .query_async(&mut admin)
+    let user: std::result::Result<i64, redis_transport::Error> = admin
+        .query(Request::new("ACL").args(["DELUSER", &username]))
         .await;
     outcome.expect("the mixed group");
     cleanup.expect("end the mixed group");

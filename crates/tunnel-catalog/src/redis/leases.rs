@@ -377,7 +377,7 @@ impl RedisCatalog {
         }
         self.shared
             .connection
-            .query::<String>(&redis::cmd("PING"))
+            .query::<String>(&super::command::command("PING"))
             .await
             .map(drop)
     }
@@ -770,7 +770,11 @@ impl RedisCatalog {
     /// Redis `TIME` on the catalog lane (M7-C175): the server clock every
     /// authority script compares a caller's timestamp with.
     pub(super) async fn authority_time_op(&self) -> Result<Option<DateTime<Utc>>, CatalogError> {
-        let reply: Vec<String> = self.shared.connection.query(&redis::cmd("TIME")).await?;
+        let reply: Vec<String> = self
+            .shared
+            .connection
+            .query(&super::command::command("TIME"))
+            .await?;
         parse_authority_time(&reply).map(Some)
     }
 }

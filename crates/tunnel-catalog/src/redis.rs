@@ -7,7 +7,7 @@ use std::{
 };
 
 use chrono::{DateTime, Utc};
-use redis::FromRedisValue;
+use redis_transport::Decode;
 use uuid::Uuid;
 
 use crate::{AuthenticatedConsumer, CatalogError, DeviceListFilter, memory::valid_fingerprint};
@@ -23,6 +23,7 @@ mod batch;
 mod carriers;
 mod catalog_impl;
 mod cluster_routing;
+mod command;
 mod connect;
 mod connector;
 mod crud;
@@ -47,22 +48,16 @@ mod service_owners;
 mod standings;
 #[cfg(test)]
 mod tests;
-mod transport;
 mod witness;
 
 #[cfg(test)]
 use crate::error::{CatalogConnectionError, CatalogConnectionStage};
 pub use addresses::{AddressAccess, AddressAddition, MAX_ADDRESS_NAME, PublicAddress};
 pub use cluster_routing::{RedisClusterConfig, RedisClusterNamespaceConfig};
-pub(crate) use connect::connection_config;
-pub use connect::{RedisRunRebind, RedisTlsOptions, RedisTransport};
 #[cfg(test)]
-use connect::{build_catalog_client, connect_within, verify_connection_identity};
-use connect::{
-    catalog_connection_error, eval_command, open_verified_connection_with, parse_redis_run_id,
-    redis_timeout,
-};
-use connector::Connector;
+use connect::build_catalog_connectors;
+pub use connect::{RedisRunRebind, RedisTlsOptions, RedisTransport};
+use connect::{eval_command, parse_redis_run_id, redis_timeout};
 pub(crate) use crud::validate_fixture;
 use crud::{NamespaceReservation, day2_reply};
 #[cfg(test)]
@@ -137,13 +132,14 @@ pub const MAX_REDIS_NAMESPACE_BYTES: usize = 96;
 /// The reply deadline of one Redis authority command.
 pub const REDIS_OPERATION_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Which client currently owns one Redis catalog lane.
+/// The transport reported for one Redis catalog lane.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RedisLaneCarrier {
-    /// The catalog's existing redis-rs connection and batcher.
-    #[default]
+    /// Retired carrier value kept for diagnostics compatibility. No lane
+    /// uses this carrier.
     RedisRs,
-    /// The opt-in bounded `redis-transport` connection.
+    /// The catalog's bounded `redis-transport` connection.
+    #[default]
     RedisTransport,
 }
 
@@ -159,11 +155,11 @@ pub struct RedisLaneDiagnostics {
     /// Reconnect attempts started by this lane since catalog construction.
     pub reconnect_attempts: u64,
     /// Queue and recovery counters for the active `redis-transport`
-    /// connection. This is absent for redis-rs and while disconnected.
+    /// connection. This is absent while disconnected.
     pub connection: Option<redis_transport::DiagnosticsSnapshot>,
 }
 
-/// Fixed-size diagnostics for the six lanes that may use `redis-transport`.
+/// Fixed-size diagnostics for the six catalog lanes using `redis-transport`.
 ///
 /// The arrays follow the catalog's stable physical order within each lane
 /// family. They contain no keys, endpoints, credentials, or payloads.
@@ -173,7 +169,7 @@ pub struct RedisTransportDiagnostics {
     pub maintenance: [RedisLaneDiagnostics; 2],
     /// The four grant authorization lanes.
     pub authorization: [RedisLaneDiagnostics; 4],
-    /// Number of lane-local protocol failures that returned to redis-rs.
+    /// Compatibility counter for the retired redis-rs fallback path.
     pub returned_to_redis_rs: u64,
 }
 
@@ -194,13 +190,11 @@ fn bound_run_id() -> &'static str {
 const BOUND_RUN_MARKER: char = '\u{1}';
 
 /// The budget for opening one authority connection: DNS resolution, TCP
-/// connect, the TLS handshake and redis-rs's setup exchange (`AUTH`,
-/// `CLIENT SETINFO`).  It is separate from the two-second per-command
-/// [`REDIS_OPERATION_TIMEOUT`], and it is set explicitly both inside
-/// redis-rs and around it (M6-C73): redis-rs's own default is one second and
-/// covers DNS, and the first lookup on a fresh Fly machine was measured at
-/// 2,038 ms, so the old budget expired before TCP connect began.  Ten seconds
-/// is that cold lookup with about 4x headroom, and still bounded.
+/// connect, the TLS handshake, and Redis authentication and identity checks.
+/// It is separate from the two-second per-command
+/// [`REDIS_OPERATION_TIMEOUT`] and is enforced both by `redis-transport` and
+/// around the complete open (M6-C73). Ten seconds is the measured cold lookup
+/// time on a fresh Fly machine, 2,038 ms, with about 4x headroom.
 ///
 /// It governs the connections a catalog opens (the primary and its lanes),
 /// recovery connections, and a lane reconnect inside a running relay.  A
@@ -270,10 +264,10 @@ const MAX_TICKET_INDEX_ITEMS: usize = crate::MAX_ATTACHMENT_TICKETS_PER_DEVICE;
 const MAX_REDIS_TLS_PEM_BYTES: usize = 1024 * 1024;
 
 /// The authoritative M1 catalog. Redis is the only durable state authority;
-/// this type deliberately uses plain multiplexed connections and does not
-/// enable redis-rs' reconnecting `ConnectionManager`. A connection error is
-/// surfaced to the caller that observed it and authorization/ownership fail
-/// closed; the failed command is never replayed. Each lane reconnects only
+/// this type uses `redis-transport` shared connections with no automatic
+/// command retry. A connection error is surfaced to the caller that observed
+/// it and authorization/ownership fail closed; the failed command is never
+/// replayed. Each lane reconnects only
 /// for a later command. Standalone Redis may explicitly adopt an allowed new
 /// process run; Redis Cluster remains bound to its primary node ID, slot
 /// config epoch and process run ID, and requires approval-gated recovery when
@@ -299,14 +293,10 @@ pub struct RedisCatalog {
 /// Catalog handles keep their own configuration and share the connections
 /// and the authority state that those connections observe.
 struct CatalogResources {
-    client: redis::Client,
-    /// Opens a lane's connections with redis-rs.
-    connector: Connector,
+    connectors: connect::CatalogConnectors,
     /// Present only for explicit partitioned Redis Cluster mode. Recovery
     /// uses this router too; it never falls back to the configuration seed.
     cluster_router: Option<Arc<cluster_routing::ClusterConnector>>,
-    /// The same with `redis-transport`, or why it can't.
-    transport: Result<Connector, CatalogError>,
     connection: Arc<AuthorityLane>,
     /// Authorization snapshots use a bounded set of separate physical
     /// connections so a delayed atomic authorization EVAL cannot
@@ -430,7 +420,7 @@ impl RedisCatalog {
             .ok_or(CatalogError::InvalidOwner)
     }
 
-    async fn eval<T: FromRedisValue>(
+    async fn eval<T: for<'a> Decode<'a>>(
         &self,
         script: &str,
         keys: &[String],
@@ -448,7 +438,7 @@ impl RedisCatalog {
         &self.shared.maintenance_connections[lane]
     }
 
-    async fn eval_maintenance<T: FromRedisValue>(
+    async fn eval_maintenance<T: for<'a> Decode<'a>>(
         &self,
         script: &str,
         keys: &[String],
@@ -458,7 +448,7 @@ impl RedisCatalog {
             .await
     }
 
-    async fn eval_on<T: FromRedisValue>(
+    async fn eval_on<T: for<'a> Decode<'a>>(
         &self,
         lane: &AuthorityLane,
         script: &str,
@@ -471,7 +461,7 @@ impl RedisCatalog {
     /// Run one owner-affecting write script (`claim_owner`, `release_owner`)
     /// on the catalog lane.  A reply lost after dispatch is the typed
     /// [`CatalogError::WriteOutcomeUnknown`], never a replay.
-    async fn eval_owner_write<T: FromRedisValue>(
+    async fn eval_owner_write<T: for<'a> Decode<'a>>(
         &self,
         device_id: Uuid,
         script: &str,
@@ -489,7 +479,7 @@ impl RedisCatalog {
     /// script, a missing reply is [`CatalogError::WriteOutcomeUnknown`]; the
     /// caller must reconcile by reading Redis and must never replay the
     /// mutation.
-    async fn eval_durable_write<T: FromRedisValue>(
+    async fn eval_durable_write<T: for<'a> Decode<'a>>(
         &self,
         script: &str,
         keys: &[String],

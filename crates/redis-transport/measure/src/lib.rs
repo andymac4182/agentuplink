@@ -1,4 +1,4 @@
-//! The same work for this crate and for today's client.
+//! Small measurements for `redis-transport` itself.
 
 use std::{future::Future, sync::Arc, time::Duration};
 
@@ -15,12 +15,6 @@ mod lookup_counts;
 
 pub mod canned;
 pub mod live;
-
-mod today;
-mod twin;
-
-pub use today::Today;
-pub use twin::Twin;
 
 pub const WAIT: Duration = Duration::from_secs(2);
 
@@ -267,68 +261,4 @@ impl Client for Ours {
         let reply = self.0.run(request(case), deadline).await.unwrap();
         reply.values().map(weigh).fold((0, 0), add)
     }
-}
-
-fn weigh_redis(value: &redis::Value) -> (usize, usize) {
-    match value {
-        redis::Value::Array(values) => values.iter().map(weigh_redis).fold((0, 0), add),
-        redis::Value::BulkString(bytes) => (1, bytes.len()),
-        redis::Value::Okay => (1, 2),
-        redis::Value::Int(_) => (1, 1),
-        redis::Value::Nil => (1, 0),
-        other => panic!("{other:?}"),
-    }
-}
-
-/// The case's answers through any of redis-rs's connections.
-pub(crate) async fn query(
-    case: &Case,
-    connection: &mut (impl redis::aio::ConnectionLike + Send),
-) -> redis::RedisResult<(usize, usize)> {
-    let command = redis_command(case);
-    if case.times == 1 {
-        return Ok(weigh_redis(&command.query_async(connection).await?));
-    }
-    let mut pipeline = redis::pipe();
-    for _ in 0..case.times {
-        pipeline.add_command(command.clone());
-    }
-    let values: Vec<redis::Value> = pipeline.query_async(connection).await?;
-    Ok(values.iter().map(weigh_redis).fold((0, 0), add))
-}
-
-fn redis_command(case: &Case) -> redis::Cmd {
-    let mut command = redis::cmd(std::str::from_utf8(&case.words[0]).unwrap());
-    for word in &case.words[1..] {
-        command.arg(word);
-    }
-    command
-}
-
-#[derive(Clone)]
-pub struct Plain(pub redis::aio::MultiplexedConnection);
-
-impl Client for Plain {
-    const NAME: &'static str = "redis-rs alone";
-
-    async fn run(&mut self, case: &Case) -> (usize, usize) {
-        query(case, &mut self.0.clone()).await.unwrap()
-    }
-}
-
-/// redis-rs on a stream that is ready to use.
-pub async fn multiplexed<S: AsyncRead + AsyncWrite + Send + Unpin + 'static>(
-    stream: S,
-) -> redis::aio::MultiplexedConnection {
-    let (opened, connection) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        // It keeps the information borrowed as long as it runs.
-        let info = redis::RedisConnectionInfo::default().set_skip_set_lib_name();
-        let (connection, driver) = redis::aio::MultiplexedConnection::new(&info, stream)
-            .await
-            .unwrap();
-        assert!(opened.send(connection).is_ok());
-        driver.await;
-    });
-    connection.await.unwrap()
 }

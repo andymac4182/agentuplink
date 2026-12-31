@@ -6,6 +6,7 @@ use crate::contract::{
     wire::{AgentActivityState, DevicePreferences, DeviceRegistration, Platform},
 };
 use chrono::{DateTime, Utc};
+use redis_transport::{Decode, Request, Value, Values};
 use serde::{Deserialize, Serialize};
 
 use super::{Batch, EnvironmentIdentity, Records, StoreError, encode};
@@ -13,6 +14,7 @@ use super::{Batch, EnvironmentIdentity, Records, StoreError, encode};
 const ACTIVITY_SECONDS: i64 = (MAX_TTL_HOURS + 1) * 60 * 60;
 /// Threads kept per environment before old ones are dropped on write.
 const MAX_THREADS: usize = 256;
+const DISPLAY_BATCH_COMMANDS: usize = 100;
 
 /// A registered phone.  Push tokens are not kept.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -31,43 +33,29 @@ fn thread_state(raw: &str) -> Result<AgentActivityState, StoreError> {
     serde_json::from_str(raw).map_err(|_| StoreError::Corrupt("activity"))
 }
 
-fn thread_query(key: &str) -> redis::Cmd {
-    let mut command = redis::Cmd::with_capacity(2, "HGETALL".len() + key.len());
-    command.arg("HGETALL").arg(key);
-    command
+fn thread_query(key: &str) -> Request {
+    Request::new("HGETALL").arg(key)
 }
 
 // Rendering reads the thread ID from the JSON. Only trimming needs a
 // field name for each value it might remove after a concurrent update.
-fn display_queries(keys: impl Iterator<Item = String>) -> redis::Pipeline {
-    let mut pipeline = redis::Pipeline::with_capacity(keys.size_hint().0);
-    for key in keys {
-        let mut command = redis::Cmd::with_capacity(2, "HVALS".len() + key.len());
-        command.arg("HVALS").arg(key);
-        pipeline.add_command(command);
-    }
-    pipeline
+fn display_queries(mut keys: impl Iterator<Item = String>) -> Option<Request> {
+    let first = Request::new("HVALS").arg(keys.next()?);
+    Some(keys.fold(first, |request, key| request.and("HVALS").arg(key)))
 }
 
-fn display_states(environments: Vec<redis::Value>) -> Result<Vec<AgentActivityState>, StoreError> {
-    // Reuse each HVALS array and consume its strings in place. Redis has
-    // already parsed the response, so no second vector per environment.
-    let count = environments
-        .iter()
-        .filter_map(redis::Value::as_sequence)
-        .map(<[_]>::len)
-        .sum();
-    let mut states = Vec::with_capacity(count);
+fn display_states<'a>(
+    environments: impl Iterator<Item = Value<'a>>,
+    states: &mut Vec<AgentActivityState>,
+) -> Result<(), StoreError> {
     for group in environments {
-        let values = group
-            .into_sequence()
-            .map_err(|_| StoreError::Corrupt("activity"))?;
+        let values = Values::decode(group)?;
+        states.reserve(values.len());
         for value in values {
-            let raw = redis::from_redis_value::<String>(value).map_err(redis::RedisError::from)?;
-            states.push(thread_state(&raw)?);
+            states.push(thread_state(<&str>::decode(value)?)?);
         }
     }
-    Ok(states)
+    Ok(())
 }
 
 // Keep the original JSON for comparison. Re-encoding a parsed state can
@@ -109,7 +97,7 @@ fn trim_command(
     key: &str,
     fields: HashMap<String, String>,
     now: DateTime<Utc>,
-) -> Result<Option<redis::Cmd>, StoreError> {
+) -> Result<Option<Request>, StoreError> {
     let mut threads = Vec::with_capacity(fields.len());
     for (thread, raw) in fields {
         // Validate every full record, including fields outside the prefix.
@@ -120,26 +108,14 @@ fn trim_command(
     if dropped.is_empty() {
         return Ok(None);
     }
-    let bytes = "EVAL".len()
-        + TRIM_UNCHANGED.len()
-        + 1
-        + key.len()
-        + 40 // Two decimal usize arguments, each at most 20 bytes.
-        + dropped
-            .iter()
-            .map(|(_, id, raw)| id.len() + raw.len())
-            .sum::<usize>();
-    let mut command = redis::Cmd::with_capacity(6 + 2 * dropped.len(), bytes);
-    command
-        .arg("EVAL")
+    let expired = i64::try_from(expired).map_err(|_| StoreError::Corrupt("activity"))?;
+    let command = Request::new("EVAL")
         .arg(TRIM_UNCHANGED)
-        .arg(1)
+        .number(1)
         .arg(key)
-        .arg(expired)
-        .arg(MAX_THREADS);
-    for (_, thread, raw) in dropped {
-        command.arg(thread).arg(raw);
-    }
+        .number(expired)
+        .number(MAX_THREADS as i64)
+        .args(dropped.iter().flat_map(|(_, thread, raw)| [thread, raw]));
     Ok(Some(command))
 }
 
@@ -184,34 +160,34 @@ impl Records {
         Ok(true)
     }
 
-    fn activity_reads<'a>(
-        &self,
-        identities: impl IntoIterator<Item = EnvironmentIdentity<'a>>,
-    ) -> redis::Pipeline {
-        display_queries(
-            identities
-                .into_iter()
-                .map(|identity| self.activity_key(&identity.digest())),
-        )
-    }
-
-    /// What several environments may show, in one round trip.
+    /// What several environments may show, in bounded Redis pipelines.
     pub async fn activity(
         &self,
         identities: impl IntoIterator<Item = EnvironmentIdentity<'_>>,
     ) -> Result<Vec<AgentActivityState>, StoreError> {
-        let pipeline = self.activity_reads(identities);
-        if pipeline.is_empty() {
-            return Ok(Vec::new());
+        let pipelines = {
+            let mut keys = identities
+                .into_iter()
+                .map(|identity| self.activity_key(&identity.digest()));
+            let mut pipelines = Vec::new();
+            while let Some(pipeline) = display_queries(keys.by_ref().take(DISPLAY_BATCH_COMMANDS)) {
+                pipelines.push(pipeline);
+            }
+            pipelines
+        };
+        let mut states = Vec::new();
+        for pipeline in pipelines {
+            let reply = self.query_raw(pipeline).await?;
+            display_states(reply.values(), &mut states)?;
         }
-        display_states(self.query_all(&pipeline).await?)
+        Ok(states)
     }
 
     /// Drop what no screen would show, then the oldest above the limit.
     async fn drop_old_threads(&self, key: &str, now: DateTime<Utc>) -> Result<(), StoreError> {
-        let fields = self.query(&thread_query(key)).await?;
+        let fields = self.query(thread_query(key)).await?;
         if let Some(command) = trim_command(key, fields, now)? {
-            self.query::<usize>(&command).await?;
+            self.query::<usize>(command).await?;
         }
         Ok(())
     }
@@ -237,7 +213,7 @@ impl Records {
             updated_at: now,
         };
         self.query(
-            redis::cmd("HSET")
+            Request::new("HSET")
                 .arg(self.devices_key(user_id))
                 .arg(&record.device_id)
                 .arg(encode(&record)?),
@@ -247,7 +223,7 @@ impl Records {
 
     pub async fn has_device(&self, user_id: &str, device_id: &str) -> Result<bool, StoreError> {
         self.query(
-            redis::cmd("HEXISTS")
+            Request::new("HEXISTS")
                 .arg(self.devices_key(user_id))
                 .arg(device_id),
         )
@@ -260,7 +236,7 @@ impl Records {
         device_id: &str,
     ) -> Result<(), StoreError> {
         self.query(
-            redis::cmd("HDEL")
+            Request::new("HDEL")
                 .arg(self.devices_key(user_id))
                 .arg(device_id),
         )
@@ -270,7 +246,7 @@ impl Records {
     /// An account's phones, most recent first.
     pub async fn devices(&self, user_id: &str) -> Result<Vec<Device>, StoreError> {
         let records: Vec<String> = self
-            .query(redis::cmd("HVALS").arg(self.devices_key(user_id)))
+            .query(Request::new("HVALS").arg(self.devices_key(user_id)))
             .await?;
         let mut devices = records
             .iter()
@@ -345,91 +321,83 @@ mod tests {
         .to_string()
     }
 
-    struct DisplayWire {
-        request: Vec<u8>,
-        answers: Option<Vec<redis::Value>>,
+    async fn exchange(
+        request: Request,
+        expected: &[u8],
+        response: Vec<u8>,
+    ) -> redis_transport::Reply {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (client, mut server) = tokio::io::duplex(4096);
+        let connection = redis_transport::share_verified(client, Default::default());
+        let server = async move {
+            let mut actual = vec![0; expected.len()];
+            server.read_exact(&mut actual).await.unwrap();
+            assert_eq!(actual, expected);
+            server.write_all(&response).await.unwrap();
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let (reply, ()) = tokio::time::timeout_at(deadline, async {
+            tokio::join!(connection.run(request, deadline), server)
+        })
+        .await
+        .expect("activity wire exchange timed out");
+        reply.unwrap()
     }
 
-    impl redis::aio::ConnectionLike for DisplayWire {
-        fn req_packed_command<'a>(
-            &'a mut self,
-            _: &'a redis::Cmd,
-        ) -> redis::RedisFuture<'a, redis::Value> {
-            panic!("separate activity read")
-        }
-
-        fn req_packed_commands<'a>(
-            &'a mut self,
-            request: &'a redis::Pipeline,
-            offset: usize,
-            count: usize,
-        ) -> redis::RedisFuture<'a, Vec<redis::Value>> {
-            let answers = self.answers.take().expect("second activity round trip");
-            assert_eq!((offset, count), (0, answers.len()));
-            assert_eq!(request.get_packed_pipeline(), self.request);
-            Box::pin(std::future::ready(Ok(answers)))
-        }
-
-        fn get_db(&self) -> i64 {
-            0
-        }
-    }
-
-    fn values(rows: &[&str]) -> redis::Value {
-        use std::fmt::Write as _;
-        let mut reply = format!("*{}\r\n", rows.len());
+    fn values(rows: &[&str]) -> Vec<u8> {
+        use std::io::Write as _;
+        let mut reply = format!("*{}\r\n", rows.len()).into_bytes();
         for raw in rows {
             write!(reply, "${}\r\n{raw}\r\n", raw.len()).unwrap();
         }
-        redis::parse_redis_value(reply.as_bytes()).unwrap()
+        reply
     }
 
     #[tokio::test]
     async fn display_reads_one_pipeline_with_empty_groups_duplicate_values_and_equal_times() {
-        assert!(display_queries(std::iter::empty()).is_empty());
-        assert!(display_states(vec![]).unwrap().is_empty());
+        assert!(display_queries(std::iter::empty()).is_none());
         let at = DateTime::UNIX_EPOCH;
         let a = raw_state("a", at);
         let z = raw_state("z", at);
-        let commands = display_queries(["x", "y", "z"].into_iter().map(str::to_owned));
-        let mut wire = DisplayWire {
-            request: b"*2\r\n$5\r\nHVALS\r\n$1\r\nx\r\n*2\r\n$5\r\nHVALS\r\n$1\r\ny\r\n*2\r\n$5\r\nHVALS\r\n$1\r\nz\r\n".to_vec(),
-            answers: Some(vec![values(&[&z,&z]), values(&[]), values(&[&a])]),
-        };
-        let rows = display_states(commands.query_async(&mut wire).await.unwrap()).unwrap();
-        assert!(wire.answers.is_none());
+        let commands = display_queries(["x", "y", "z"].into_iter().map(str::to_owned)).unwrap();
+        let reply = exchange(
+            commands,
+            b"*2\r\n$5\r\nHVALS\r\n$1\r\nx\r\n*2\r\n$5\r\nHVALS\r\n$1\r\ny\r\n*2\r\n$5\r\nHVALS\r\n$1\r\nz\r\n",
+            [values(&[&z, &z]), values(&[]), values(&[&a])].concat(),
+        ).await;
+        let mut rows = Vec::new();
+        display_states(reply.values(), &mut rows).unwrap();
         let ids: Vec<_> = rows.iter().map(|row| row.thread_id.as_str()).collect();
         assert_eq!(ids, ["z", "z", "a"]);
         let summary = crate::contract::activity::aggregate(&rows, at).unwrap();
         assert_eq!(summary.active_count, 3);
         assert_eq!(summary.activities[0].thread_id, "z");
         assert_eq!(summary.activities[2].thread_id, "a");
-        assert_eq!(
-            thread_query("x").get_packed_command(),
-            b"*2\r\n$7\r\nHGETALL\r\n$1\r\nx\r\n"
-        );
+        exchange(
+            thread_query("x"),
+            b"*2\r\n$7\r\nHGETALL\r\n$1\r\nx\r\n",
+            b"*0\r\n".to_vec(),
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn display_reads_reject_bad_values_and_redis_errors_in_any_group() {
         let good = raw_state("good", DateTime::UNIX_EPOCH);
-        let query = display_queries(["x", "y"].into_iter().map(str::to_owned));
         for bad in [
             values(&["{}"]),
-            redis::parse_redis_value(b"*1\r\n$1\r\n\xff\r\n").unwrap(),
-            redis::parse_redis_value(b"-WRONGTYPE activity\r\n").unwrap(),
+            b"*1\r\n$1\r\n\xff\r\n".to_vec(),
+            b"-WRONGTYPE activity\r\n".to_vec(),
         ] {
-            let mut wire = DisplayWire {
-                request: query.get_packed_pipeline(),
-                answers: Some(vec![values(&[&good]), bad]),
-            };
-            let result = query
-                .query_async(&mut wire)
-                .await
-                .map_err(StoreError::from)
-                .and_then(display_states);
+            let query = display_queries(["x", "y"].into_iter().map(str::to_owned)).unwrap();
+            let reply = exchange(
+                query,
+                b"*2\r\n$5\r\nHVALS\r\n$1\r\nx\r\n*2\r\n$5\r\nHVALS\r\n$1\r\ny\r\n",
+                [values(&[&good]), bad].concat(),
+            )
+            .await;
             assert!(matches!(
-                result,
+                display_states(reply.values(), &mut Vec::new()),
                 Err(StoreError::Corrupt("activity") | StoreError::Redis(_))
             ));
         }
@@ -467,6 +435,11 @@ mod tests {
         assert_eq!(names, ["z", "z", "a"]);
         let duplicated = records.activity([ids[2], ids[2]]).await.unwrap();
         assert_eq!(duplicated, [rows[2].clone(), rows[2].clone()]);
+        let across_batches = records
+            .activity(std::iter::repeat_n(ids[1], DISPLAY_BATCH_COMMANDS - 1).chain(ids))
+            .await
+            .unwrap();
+        assert_eq!(across_batches, rows);
         let mut damage = Batch::default();
         damage.set_field(&empty, "malformed", "{}");
         damage.expire(&empty, 60);
@@ -532,8 +505,9 @@ mod tests {
                 }
                 seed.expire(&key, 60);
                 assert!(records.commit(seed).await.unwrap());
-                let fields = records.query(&thread_query(&key)).await.unwrap();
-                let pending = trim_command(&key, fields, now).unwrap().unwrap();
+                let fields: HashMap<String, String> =
+                    records.query(thread_query(&key)).await.unwrap();
+                let pending = || trim_command(&key, fields.clone(), now).unwrap().unwrap();
 
                 if removed {
                     let mut update = Batch::default();
@@ -541,10 +515,10 @@ mod tests {
                     assert!(records.commit(update).await.unwrap());
                 }
                 let expected = usize::from(expired) + usize::from(!removed);
-                assert_eq!(records.query::<usize>(&pending).await.unwrap(), expected);
-                assert_eq!(records.query::<usize>(&pending).await.unwrap(), 0);
+                assert_eq!(records.query::<usize>(pending()).await.unwrap(), expected);
+                assert_eq!(records.query::<usize>(pending()).await.unwrap(), 0);
                 let remaining: HashMap<String, String> =
-                    records.query(&thread_query(&key)).await.unwrap();
+                    records.query(thread_query(&key)).await.unwrap();
                 assert_eq!(remaining.len(), MAX_THREADS);
                 assert!(!remaining.contains_key("expired"));
                 assert_eq!(remaining.contains_key("oldest"), removed);
@@ -580,8 +554,8 @@ mod tests {
             records.commit_with_hash_len(seed, &key).await.unwrap(),
             Some(MAX_THREADS + 1)
         );
-        let fields = records.query(&thread_query(&key)).await.unwrap();
-        let pending = trim_command(&key, fields, now).unwrap().unwrap();
+        let fields: HashMap<String, String> = records.query(thread_query(&key)).await.unwrap();
+        let pending = || trim_command(&key, fields.clone(), now).unwrap().unwrap();
 
         // A second publisher commits between the old HGETALL and its trim.
         // One value has new activity. Another is byte-different but decodes
@@ -594,9 +568,9 @@ mod tests {
         update.delete_field(&key, "gone");
         assert!(records.commit(update).await.unwrap());
 
-        assert_eq!(records.query::<usize>(&pending).await.unwrap(), 1);
-        assert_eq!(records.query::<usize>(&pending).await.unwrap(), 0);
-        let remaining: HashMap<String, String> = records.query(&thread_query(&key)).await.unwrap();
+        assert_eq!(records.query::<usize>(pending()).await.unwrap(), 1);
+        assert_eq!(records.query::<usize>(pending()).await.unwrap(), 0);
+        let remaining: HashMap<String, String> = records.query(thread_query(&key)).await.unwrap();
         assert_eq!(remaining.len(), MAX_THREADS - 1);
         assert_eq!(remaining["fresh"], fresh);
         assert_eq!(remaining["reformatted"], reformatted);

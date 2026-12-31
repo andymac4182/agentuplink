@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use redis_transport::Request;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -57,7 +58,8 @@ impl Store {
     #[must_use]
     pub fn of_tenant(&self, tenant: Uuid) -> Self {
         Self {
-            connection: self.connection.clone(),
+            owner: self.owner.clone(),
+            leases: self.leases.clone(),
             prefix: format!("{{{}:{}}}:", self.namespace, tenant.simple()),
             namespace: self.namespace.clone(),
         }
@@ -65,7 +67,7 @@ impl Store {
 
     /// Changes whenever the directory does.
     pub async fn directory_revision(&self) -> Result<Option<u64>, StoreError> {
-        self.query(redis::cmd("GET").arg(self.singleton(REVISION)))
+        self.query_read(Request::new("GET").arg(self.singleton(REVISION)))
             .await
     }
 
@@ -102,7 +104,7 @@ impl Store {
     /// Delete every key of a store made by [`Self::of_tenant`].
     pub async fn erase(&self) -> Result<(), StoreError> {
         self.scan(&format!("{}*", self.prefix), async |keys| {
-            self.query::<u64>(redis::cmd("UNLINK").arg(keys))
+            self.query::<u64>(Request::new("UNLINK").args(keys))
                 .await
                 .map(drop)
         })
@@ -117,13 +119,13 @@ impl Store {
         let mut cursor = 0_u64;
         loop {
             let (next, keys): (u64, Vec<String>) = self
-                .query(
-                    redis::cmd("SCAN")
-                        .arg(cursor)
+                .query_read(
+                    Request::new("SCAN")
+                        .arg(cursor.to_string())
                         .arg("MATCH")
                         .arg(pattern)
                         .arg("COUNT")
-                        .arg(1000),
+                        .arg("1000"),
                 )
                 .await?;
             if !keys.is_empty() {

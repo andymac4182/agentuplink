@@ -1,9 +1,11 @@
 use std::sync::LazyLock;
 
+use redis_transport::{Decode, PreparedScript};
+
 use super::{Batch, Store, StoreError};
 
-static COUNT: LazyLock<redis::Script> = LazyLock::new(|| {
-    redis::Script::new(
+static COUNT: LazyLock<PreparedScript> = LazyLock::new(|| {
+    PreparedScript::new(
         r"
 local count = redis.call('INCR', KEYS[1])
 if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
@@ -45,11 +47,10 @@ impl Store {
         window_seconds: u32,
     ) -> Result<bool, StoreError> {
         let key = self.key("rate", &[limiter, subject]);
-        let count: u32 = COUNT
-            .key(key)
-            .arg(window_seconds)
-            .invoke_async(&mut self.connection.clone())
+        let reply = self
+            .run_script(&COUNT, &[key], &[window_seconds.to_string()])
             .await?;
+        let count = u32::decode(reply.value()).map_err(StoreError::Redis)?;
         Ok(count <= limit)
     }
 }

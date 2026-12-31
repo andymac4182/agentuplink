@@ -5,14 +5,20 @@
 //! retries: a redirect fails that command, retires its lane, and a later
 //! command performs one fresh, bounded topology discovery before it can run.
 
-use std::{collections::HashSet, net::IpAddr, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::HashSet, net::IpAddr, str::FromStr, sync::Arc};
 
-use redis::aio::MultiplexedConnection;
+use redis_transport::{
+    Endpoint, Error, Exclusive, Factory, Fresh, Login, Request, SharedConfig, Stream, Value,
+    Verified, Verify,
+};
+use rustls::ClientConfig;
+use tokio::time::{Instant, timeout};
 
 use super::{
-    REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT, catalog_connection_error,
-    connect::catalog_connection_info, connect::connection_config, connect::redis_timeout,
-    connect::verify_connection_identity,
+    REDIS_CONNECT_TIMEOUT, REDIS_OPERATION_TIMEOUT,
+    batch::BatchedConnection,
+    connect::catalog_connection_error,
+    connector::{self, Opening, Opens, RunId},
 };
 use crate::{
     CatalogError,
@@ -255,25 +261,9 @@ fn validate_cluster_endpoint(
     allows_host: impl FnOnce(&str) -> bool,
 ) -> Result<(), CatalogError> {
     let invalid = || CatalogError::InvalidInput("Redis Cluster TLS endpoint");
-    let rest = url.strip_prefix("rediss://").ok_or_else(invalid)?;
-    let authority = rest
-        .split_once('/')
-        .map_or(rest, |(authority, _)| authority);
-    if url.len() > 2048
-        || url
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        || rest.contains(['#', '?', '\\'])
-        || authority.matches('@').count() > 1
-        || !matches!(&rest[authority.len()..], "" | "/" | "/0")
-    {
-        return Err(invalid());
-    }
-    let info = catalog_connection_info(url).map_err(|_| invalid())?;
-    let (host, port) = tls_host_port(info.addr()).ok_or_else(invalid)?;
+    let (host, port) = cluster_host_port(url).map_err(|_| invalid())?;
     if port == 0
-        || info.redis_settings().db() != 0
-        || !allows_host(host)
+        || !allows_host(&host)
         || ((host.ends_with(".cache.amazonaws.com") || host.ends_with(".cache.amazonaws.com.cn"))
             && (host.contains(".serverless.") || host.contains("-ro.")))
     {
@@ -282,23 +272,71 @@ fn validate_cluster_endpoint(
     Ok(())
 }
 
+fn cluster_host_port(url: &str) -> Result<(String, u16), ()> {
+    let invalid = || ();
+    let rest = url.strip_prefix("rediss://").ok_or_else(invalid)?;
+    if url.len() > 2048
+        || url
+            .bytes()
+            .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        || rest.contains(['#', '?', '\\'])
+    {
+        return Err(());
+    }
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if !matches!(path, "" | "0") {
+        return Err(());
+    }
+    if authority.matches('@').count() > 1 {
+        return Err(());
+    }
+    let address = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, address)| address);
+    let (host, raw_port) = if let Some(bracketed) = address.strip_prefix('[') {
+        let (host, suffix) = bracketed.split_once(']').ok_or_else(invalid)?;
+        let port = match suffix {
+            "" => None,
+            suffix => Some(suffix.strip_prefix(':').ok_or_else(invalid)?),
+        };
+        (host, port)
+    } else {
+        match address.split_once(':') {
+            Some((host, port)) if !port.contains(':') => (host, Some(port)),
+            Some(_) => return Err(()),
+            None => (address, None),
+        }
+    };
+    let port = match raw_port {
+        Some(port) if !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()) => {
+            port.parse::<u16>().map_err(|_| ())?
+        }
+        Some(_) => return Err(()),
+        None => 6379,
+    };
+    if !valid_cluster_host(host) || port == 0 {
+        return Err(());
+    }
+    Ok((host.to_owned(), port))
+}
+
 /// One route for one catalog slot. Discovery is deliberately repeated only
 /// when a new lane is opened, and it is bounded to one seed, one topology
 /// snapshot, and one verified primary connection.
 pub(super) struct ClusterConnector {
-    seed_client: redis::Client,
-    seed_info: redis::ConnectionInfo,
-    tls_certificates: Option<redis::TlsCertificates>,
+    seed_endpoint: Endpoint,
+    login: Login,
+    tls: Option<Arc<ClientConfig>>,
+    seed_host: String,
+    seed_port: u16,
     config: ClusterRoutingConfig,
     slot: u16,
-    connection_config: redis::AsyncConnectionConfig,
 }
 
 impl ClusterConnector {
     pub(super) fn new(
         redis_url: &str,
-        seed_client: redis::Client,
-        tls_certificates: Option<redis::TlsCertificates>,
+        tls: Option<&super::RedisTlsOptions>,
         config: ClusterRoutingConfig,
         namespace: &str,
     ) -> Result<Self, CatalogConnectionError> {
@@ -306,14 +344,26 @@ impl ClusterConnector {
             catalog_connection_error(CatalogConnectionStage::AuthorityProfile, error)
                 .with_failure(CatalogConnectionFailure::Config)
         })?;
-        let seed_info = catalog_connection_info(redis_url)?;
+        let (seed_host, seed_port) = cluster_host_port(redis_url).map_err(|_| {
+            catalog_connection_error(
+                CatalogConnectionStage::AuthorityProfile,
+                CatalogError::InvalidInput("Redis Cluster TLS endpoint"),
+            )
+            .with_failure(CatalogConnectionFailure::Config)
+        })?;
+        let (seed_endpoint, login, tls) =
+            connector::transport_parts(redis_url, tls).map_err(|error| {
+                catalog_connection_error(CatalogConnectionStage::TlsSetup, error)
+                    .with_failure(CatalogConnectionFailure::Config)
+            })?;
         Ok(Self {
             slot: config.slot(namespace),
-            seed_client,
-            seed_info,
-            tls_certificates,
+            seed_endpoint,
+            login,
+            tls,
+            seed_host,
+            seed_port,
             config,
-            connection_config: connection_config(REDIS_CONNECT_TIMEOUT),
         })
     }
 
@@ -322,8 +372,8 @@ impl ClusterConnector {
             return None;
         };
         route.validate_endpoint(url).ok()?;
-        let info = catalog_connection_info(url).ok()?;
-        (tls_host_port(info.addr())? == tls_host_port(self.seed_info.addr())?).then_some(route)
+        let (host, port) = cluster_host_port(url).ok()?;
+        (host == self.seed_host && port == self.seed_port).then_some(route)
     }
 
     pub(super) fn partition(&self) -> Option<&str> {
@@ -342,161 +392,75 @@ impl ClusterConnector {
         self.config.recovery_scope(namespace)
     }
 
-    pub(super) async fn open(
+    pub(super) async fn open_for_recovery(
         &self,
-    ) -> Result<(MultiplexedConnection, String), CatalogConnectionError> {
-        self.open_with_owner_timeout(None).await
+    ) -> Result<(Exclusive<Stream, String>, String), CatalogConnectionError> {
+        let owner = self.open_verified().await?;
+        let authority_id = owner.identity().clone();
+        Ok((owner.exclusive(), authority_id))
     }
 
-    async fn open_with_owner_timeout(
-        &self,
-        owner_response_timeout: Option<Duration>,
-    ) -> Result<(MultiplexedConnection, String), CatalogConnectionError> {
+    async fn open_verified(&self) -> Result<Verified<Stream, String>, CatalogConnectionError> {
         let discovery_budget = REDIS_CONNECT_TIMEOUT * 2 + REDIS_OPERATION_TIMEOUT * 10;
-        tokio::time::timeout(discovery_budget, self.open_bounded(owner_response_timeout))
+        timeout(discovery_budget, self.open_bounded())
             .await
             .map_err(|_| {
                 catalog_connection_error(
                     CatalogConnectionStage::ConnectionEstablishment,
-                    redis_timeout(),
+                    super::connect::redis_timeout(),
                 )
             })?
     }
 
-    async fn open_bounded(
-        &self,
-        owner_response_timeout: Option<Duration>,
-    ) -> Result<(MultiplexedConnection, String), CatalogConnectionError> {
-        let seed = super::connect::connect_within(
-            &self.seed_client,
-            &self.connection_config,
-            REDIS_CONNECT_TIMEOUT,
-        )
-        .await?;
-        // Verify the TLS seed before trusting any endpoint it advertises.
-        let (mut seed, _) = verify_connection_identity(seed).await?;
-        let slot_reply = bounded_query::<redis::Value>(
-            &mut seed,
-            redis::cmd("CLUSTER").arg("SLOTS"),
-            CatalogConnectionStage::PrimaryIdentity,
-        )
-        .await?;
-        let (seed_host, _) = tls_host_port(self.seed_info.addr()).ok_or_else(topology_error)?;
-        let ranges = parse_slot_ranges(&slot_reply, seed_host, &self.config)
-            .map_err(|()| topology_error())?;
-        let owner = ranges
-            .iter()
-            .find(|range| range.start <= self.slot && self.slot <= range.end)
-            .ok_or_else(topology_error)?;
-
-        let nodes_reply = bounded_query::<String>(
-            &mut seed,
-            redis::cmd("CLUSTER").arg("NODES"),
-            CatalogConnectionStage::PrimaryIdentity,
-        )
-        .await?;
-        if nodes_reply.len() > MAX_CLUSTER_NODES_BYTES {
-            return Err(topology_error());
-        }
-        let config_epoch = owner_config_epoch(&nodes_reply, &owner.node_id, self.slot)
-            .map_err(|()| topology_error())?;
-
-        let address = redis::ConnectionAddr::TcpTls {
-            host: owner.host.clone(),
-            port: owner.port,
-            insecure: false,
-            tls_params: None,
-        };
-        let owner_info = self.seed_info.clone().set_addr(address);
-        let owner_client = match &self.tls_certificates {
-            Some(certificates) => redis::Client::build_with_tls(owner_info, certificates.clone())
-                .map_err(|error| {
-                catalog_connection_error(CatalogConnectionStage::ConnectionEstablishment, error)
-            })?,
-            None => redis::Client::open(owner_info).map_err(|error| {
-                catalog_connection_error(CatalogConnectionStage::ConnectionEstablishment, error)
-            })?,
-        };
-        let owner_config = owner_response_timeout.map_or_else(
-            || self.connection_config.clone(),
-            |timeout| {
-                self.connection_config
-                    .clone()
-                    .set_response_timeout(Some(timeout))
+    async fn open_bounded(&self) -> Result<Verified<Stream, String>, CatalogConnectionError> {
+        let checks = REDIS_OPERATION_TIMEOUT * 4;
+        let seed_factory = Factory::new(
+            self.seed_endpoint.clone(),
+            self.login.clone(),
+            SeedTopology {
+                slot: self.slot,
+                seed_host: self.seed_host.clone(),
+                config: self.config.clone(),
             },
+            connector::connect_config(),
         );
-        let owner_connection =
-            super::connect::connect_within(&owner_client, &owner_config, REDIS_CONNECT_TIMEOUT)
-                .await?;
-        let (mut owner_connection, process_run_id) =
-            verify_connection_identity(owner_connection).await?;
-        if !valid_node_id(&process_run_id) {
-            return Err(topology_error());
-        }
-
-        let role = bounded_query::<redis::Value>(
-            &mut owner_connection,
-            &mut redis::cmd("ROLE"),
-            CatalogConnectionStage::PrimaryIdentity,
-        )
-        .await?;
-        if !role_is_primary(&role) {
-            return Err(topology_error());
-        }
-        let node_id = bounded_query::<String>(
-            &mut owner_connection,
-            redis::cmd("CLUSTER").arg("MYID"),
-            CatalogConnectionStage::PrimaryIdentity,
-        )
-        .await?;
-        if node_id != owner.node_id {
-            return Err(topology_error());
-        }
-        // The seed may not yet know the primary is migrating this slot.
-        // Migration markers are local to the participants. Verify the named
-        // owner and epoch again on the connection we will actually use.
-        let owner_nodes = bounded_query::<String>(
-            &mut owner_connection,
-            redis::cmd("CLUSTER").arg("NODES"),
-            CatalogConnectionStage::PrimaryIdentity,
-        )
-        .await?;
-        if owner_nodes.len() > MAX_CLUSTER_NODES_BYTES
-            || owner_config_epoch(&owner_nodes, &node_id, self.slot) != Ok(config_epoch)
-        {
-            return Err(topology_error());
-        }
-        let cluster_info = bounded_query::<String>(
-            &mut owner_connection,
-            redis::cmd("CLUSTER").arg("INFO"),
-            CatalogConnectionStage::PrimaryIdentity,
-        )
-        .await?;
-        if !cluster_is_healthy(&cluster_info) {
-            return Err(topology_error());
-        }
-
-        // Redis run_id fences process restarts. The owner node ID and its
-        // slot config epoch also fence automatic promotion and reassignment.
-        let authority_id = format!("cluster:{}:{config_epoch}:{process_run_id}", owner.node_id);
-        Ok((owner_connection, authority_id))
-    }
-
-    /// Recovery can inspect the newly routed primary, but cannot make a
-    /// serving lane adopt it. The caller must still verify an external,
-    /// partition-scoped recovery approval before activation.
-    pub(super) async fn open_for_recovery(
-        &self,
-    ) -> Result<(MultiplexedConnection, String), CatalogConnectionError> {
-        self.open_with_owner_timeout(None).await
-    }
-
-    pub(super) async fn open_for_fleet_recovery(
-        &self,
-        final_response_timeout: Duration,
-    ) -> Result<(MultiplexedConnection, String), CatalogConnectionError> {
-        self.open_with_owner_timeout(Some(final_response_timeout))
+        let seed_deadline = Instant::now() + REDIS_CONNECT_TIMEOUT + checks;
+        let seed = seed_factory
+            .connect_with_verification_budget(seed_deadline, checks)
             .await
+            .map_err(cluster_error)?;
+        let owner = seed.identity().clone();
+        drop(seed);
+
+        let endpoint = Endpoint::new(&owner.host, owner.port, self.tls.clone())
+            .map_err(|error| connector::stage(&error))?;
+        let owner_factory = Factory::new(
+            endpoint,
+            self.login.clone(),
+            OwnerTopology {
+                owner,
+                slot: self.slot,
+            },
+            connector::connect_config(),
+        );
+        let owner_deadline = Instant::now() + REDIS_CONNECT_TIMEOUT + checks;
+        owner_factory
+            .connect_with_verification_budget(owner_deadline, checks)
+            .await
+            .map_err(cluster_error)
+    }
+}
+
+impl Opens for ClusterConnector {
+    fn open(&self) -> Opening<'_> {
+        Box::pin(async {
+            let owner = self.open_verified().await?;
+            let (shared, authority_id) = owner.share(SharedConfig {
+                silence: REDIS_OPERATION_TIMEOUT,
+                ..SharedConfig::default()
+            });
+            Ok((BatchedConnection::new(shared), authority_id))
+        })
     }
 }
 
@@ -511,6 +475,128 @@ impl std::fmt::Debug for ClusterConnector {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+enum ClusterValue {
+    Array(Vec<ClusterValue>),
+    Int(i64),
+    BulkString(Vec<u8>),
+    SimpleString(String),
+    Nil,
+}
+
+fn owned_value(value: Value<'_>) -> Option<ClusterValue> {
+    Some(match value {
+        Value::Status(text) => ClusterValue::SimpleString(std::str::from_utf8(text).ok()?.into()),
+        Value::Integer(number) => ClusterValue::Int(number),
+        Value::Bulk(bytes) => ClusterValue::BulkString(bytes.to_vec()),
+        Value::Null | Value::NullArray => ClusterValue::Nil,
+        Value::Array(values) => {
+            ClusterValue::Array(values.map(owned_value).collect::<Option<Vec<_>>>()?)
+        }
+        Value::Error(_) => return None,
+    })
+}
+
+async fn cluster_reply(
+    connection: &mut Fresh<'_>,
+    request: Request,
+) -> Result<ClusterValue, Error> {
+    let reply = connection.run(request).await?;
+    owned_value(reply.value()).ok_or_else(|| Error::refused("invalid Redis Cluster topology"))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ClusterTarget {
+    host: String,
+    port: u16,
+    node_id: String,
+    config_epoch: u64,
+}
+
+struct SeedTopology {
+    slot: u16,
+    seed_host: String,
+    config: ClusterRoutingConfig,
+}
+
+impl Verify for SeedTopology {
+    type Identity = ClusterTarget;
+
+    async fn verify(&self, connection: &mut Fresh<'_>) -> Result<Self::Identity, Error> {
+        RunId.verify(connection).await?;
+        let slots = cluster_reply(connection, Request::new("CLUSTER").arg("SLOTS")).await?;
+        let ranges = parse_slot_ranges(&slots, &self.seed_host, &self.config)
+            .map_err(|_| Error::refused("invalid Redis Cluster topology"))?;
+        let owner = ranges
+            .iter()
+            .find(|range| range.start <= self.slot && self.slot <= range.end)
+            .ok_or_else(|| Error::refused("invalid Redis Cluster topology"))?;
+        let nodes = cluster_reply(connection, Request::new("CLUSTER").arg("NODES")).await?;
+        let nodes = value_string(&nodes)
+            .filter(|nodes| nodes.len() <= MAX_CLUSTER_NODES_BYTES)
+            .ok_or_else(|| Error::refused("invalid Redis Cluster topology"))?;
+        let config_epoch = owner_config_epoch(&nodes, &owner.node_id, self.slot)
+            .map_err(|_| Error::refused("invalid Redis Cluster topology"))?;
+        Ok(ClusterTarget {
+            host: owner.host.clone(),
+            port: owner.port,
+            node_id: owner.node_id.clone(),
+            config_epoch,
+        })
+    }
+}
+
+struct OwnerTopology {
+    owner: ClusterTarget,
+    slot: u16,
+}
+
+impl Verify for OwnerTopology {
+    type Identity = String;
+
+    async fn verify(&self, connection: &mut Fresh<'_>) -> Result<Self::Identity, Error> {
+        let process_run_id = RunId.verify(connection).await?;
+        if !valid_node_id(&process_run_id) {
+            return Err(Error::refused("invalid Redis Cluster topology"));
+        }
+        let role = cluster_reply(connection, Request::new("ROLE")).await?;
+        if !role_is_primary(&role) {
+            return Err(Error::refused("invalid Redis Cluster topology"));
+        }
+        let node_id = cluster_reply(connection, Request::new("CLUSTER").arg("MYID")).await?;
+        let node_id = value_string(&node_id)
+            .ok_or_else(|| Error::refused("invalid Redis Cluster topology"))?;
+        if node_id != self.owner.node_id {
+            return Err(Error::refused("invalid Redis Cluster topology"));
+        }
+        let nodes = cluster_reply(connection, Request::new("CLUSTER").arg("NODES")).await?;
+        let nodes = value_string(&nodes)
+            .filter(|nodes| nodes.len() <= MAX_CLUSTER_NODES_BYTES)
+            .ok_or_else(|| Error::refused("invalid Redis Cluster topology"))?;
+        if owner_config_epoch(&nodes, &node_id, self.slot) != Ok(self.owner.config_epoch) {
+            return Err(Error::refused("invalid Redis Cluster topology"));
+        }
+        let info = cluster_reply(connection, Request::new("CLUSTER").arg("INFO")).await?;
+        let info =
+            value_string(&info).ok_or_else(|| Error::refused("invalid Redis Cluster topology"))?;
+        if !cluster_is_healthy(&info) {
+            return Err(Error::refused("invalid Redis Cluster topology"));
+        }
+        Ok(format!(
+            "cluster:{}:{}:{process_run_id}",
+            self.owner.node_id, self.owner.config_epoch
+        ))
+    }
+}
+
+fn cluster_error(error: Error) -> CatalogConnectionError {
+    if error.kind() == &redis_transport::Kind::Refused("invalid Redis Cluster topology") {
+        topology_error()
+    } else {
+        connector::stage(&error)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct SlotRange {
     start: u16,
     end: u16,
@@ -520,10 +606,10 @@ struct SlotRange {
 }
 
 // Redis 7 CLUSTER SLOTS may include optional networking metadata as a
-// RESP2 flat array or RESP3 map. Reject ambiguous alternate identities.
-fn advertised_dns(metadata: &redis::Value) -> Result<String, ()> {
+// RESP2 flat array. Reject ambiguous alternate identities.
+fn advertised_dns(metadata: &ClusterValue) -> Result<String, ()> {
     let mut name = None;
-    let mut visit = |key: &redis::Value, value: &redis::Value| {
+    let mut visit = |key: &ClusterValue, value: &ClusterValue| {
         if value_string(key).ok_or(())? == "hostname" {
             if name.is_some() {
                 return Err(());
@@ -532,18 +618,14 @@ fn advertised_dns(metadata: &redis::Value) -> Result<String, ()> {
         }
         Ok(())
     };
-    match metadata {
-        redis::Value::Map(entries) => {
-            for (key, value) in entries {
-                visit(key, value)?;
-            }
-        }
-        redis::Value::Array(entries) if entries.len() % 2 == 0 => {
-            for [key, value] in entries.as_chunks::<2>().0 {
-                visit(key, value)?;
-            }
-        }
-        _ => return Err(()),
+    let ClusterValue::Array(entries) = metadata else {
+        return Err(());
+    };
+    if entries.len() % 2 != 0 {
+        return Err(());
+    }
+    for [key, value] in entries.as_chunks::<2>().0 {
+        visit(key, value)?;
     }
     let name = name.ok_or(())?;
     if name.parse::<IpAddr>().is_ok() {
@@ -553,11 +635,11 @@ fn advertised_dns(metadata: &redis::Value) -> Result<String, ()> {
 }
 
 fn parse_slot_ranges(
-    value: &redis::Value,
+    value: &ClusterValue,
     seed_host: &str,
     config: &ClusterRoutingConfig,
 ) -> Result<Vec<SlotRange>, ()> {
-    let redis::Value::Array(entries) = value else {
+    let ClusterValue::Array(entries) = value else {
         return Err(());
     };
     if entries.is_empty() || entries.len() > MAX_CLUSTER_RANGES {
@@ -565,7 +647,7 @@ fn parse_slot_ranges(
     }
     let mut ranges = Vec::with_capacity(entries.len());
     for entry in entries {
-        let redis::Value::Array(fields) = entry else {
+        let ClusterValue::Array(fields) = entry else {
             return Err(());
         };
         if fields.len() < 3 || fields.len() > MAX_ALLOWED_HOSTS + 3 {
@@ -576,7 +658,7 @@ fn parse_slot_ranges(
         if start > end || end >= REDIS_CLUSTER_SLOTS {
             return Err(());
         }
-        let redis::Value::Array(primary) = &fields[2] else {
+        let ClusterValue::Array(primary) = &fields[2] else {
             return Err(());
         };
         if primary.len() < 3 {
@@ -585,7 +667,7 @@ fn parse_slot_ranges(
         // Redis specifies NULL host as the address used for the node that
         // answered CLUSTER SLOTS, here the already verified configuration seed.
         let mut host = match &primary[0] {
-            redis::Value::Nil => seed_host.to_owned(),
+            ClusterValue::Nil => seed_host.to_owned(),
             value => value_string(value).ok_or(())?,
         };
         let filter = match config {
@@ -698,8 +780,8 @@ fn transition_involves_slot(token: &str, slot: u16) -> bool {
         .map_or(true, |transition_slot| transition_slot == slot)
 }
 
-fn role_is_primary(value: &redis::Value) -> bool {
-    let redis::Value::Array(fields) = value else {
+fn role_is_primary(value: &ClusterValue) -> bool {
+    let ClusterValue::Array(fields) = value else {
         return false;
     };
     fields
@@ -708,20 +790,9 @@ fn role_is_primary(value: &redis::Value) -> bool {
         .is_some_and(|role| role == "master")
 }
 
-async fn bounded_query<T: redis::FromRedisValue>(
-    connection: &mut MultiplexedConnection,
-    command: &mut redis::Cmd,
-    stage: CatalogConnectionStage,
-) -> Result<T, CatalogConnectionError> {
-    tokio::time::timeout(REDIS_OPERATION_TIMEOUT, command.query_async(connection))
-        .await
-        .map_err(|_| catalog_connection_error(stage, redis_timeout()))?
-        .map_err(|error| catalog_connection_error(stage, error))
-}
-
-fn value_u16(value: &redis::Value) -> Result<u16, ()> {
+fn value_u16(value: &ClusterValue) -> Result<u16, ()> {
     match value {
-        redis::Value::Int(value) => u16::try_from(*value).map_err(|_| ()),
+        ClusterValue::Int(value) => u16::try_from(*value).map_err(|_| ()),
         _ => value_string(value)
             .ok_or(())?
             .parse::<u16>()
@@ -729,22 +800,10 @@ fn value_u16(value: &redis::Value) -> Result<u16, ()> {
     }
 }
 
-fn value_string(value: &redis::Value) -> Option<String> {
+fn value_string(value: &ClusterValue) -> Option<String> {
     match value {
-        redis::Value::BulkString(bytes) => String::from_utf8(bytes.clone()).ok(),
-        redis::Value::SimpleString(text) => Some(text.clone()),
-        _ => None,
-    }
-}
-
-fn tls_host_port(address: &redis::ConnectionAddr) -> Option<(&str, u16)> {
-    match address {
-        redis::ConnectionAddr::TcpTls {
-            host,
-            port,
-            insecure: false,
-            ..
-        } => Some((host, *port)),
+        ClusterValue::BulkString(bytes) => String::from_utf8(bytes.clone()).ok(),
+        ClusterValue::SimpleString(text) => Some(text.clone()),
         _ => None,
     }
 }
@@ -830,18 +889,18 @@ fn topology_error() -> CatalogConnectionError {
 mod tests {
     use super::*;
 
-    fn primary(host: &str, port: i64, node_id: &str) -> redis::Value {
-        redis::Value::Array(vec![
-            redis::Value::BulkString(host.as_bytes().to_vec()),
-            redis::Value::Int(port),
-            redis::Value::BulkString(node_id.as_bytes().to_vec()),
+    fn primary(host: &str, port: i64, node_id: &str) -> ClusterValue {
+        ClusterValue::Array(vec![
+            ClusterValue::BulkString(host.as_bytes().to_vec()),
+            ClusterValue::Int(port),
+            ClusterValue::BulkString(node_id.as_bytes().to_vec()),
         ])
     }
 
-    fn range(start: i64, end: i64, host: &str, node_id: &str) -> redis::Value {
-        redis::Value::Array(vec![
-            redis::Value::Int(start),
-            redis::Value::Int(end),
+    fn range(start: i64, end: i64, host: &str, node_id: &str) -> ClusterValue {
+        ClusterValue::Array(vec![
+            ClusterValue::Int(start),
+            ClusterValue::Int(end),
             primary(host, 6_379, node_id),
             // Replica data is intentionally ignored; no connection is ever
             // routed to a replica advertised by this field.
@@ -950,7 +1009,7 @@ mod tests {
         let allowed = vec!["redis-a.example.test".into(), "redis-b.example.test".into()];
         let first = "a".repeat(40);
         let second = "c".repeat(40);
-        let reply = redis::Value::Array(vec![
+        let reply = ClusterValue::Array(vec![
             range(0, 8_191, "redis-a.example.test", &first),
             range(8_192, 16_383, "redis-b.example.test", &second),
         ]);
@@ -962,14 +1021,14 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[1].node_id, second);
 
-        let overlap = redis::Value::Array(vec![
+        let overlap = ClusterValue::Array(vec![
             range(0, 8_192, "redis-a.example.test", &first),
             range(8_192, 16_383, "redis-b.example.test", &second),
         ]);
         assert!(parse_slot_ranges(&overlap, "seed.example.test", &config).is_err());
 
         let untrusted_primary =
-            redis::Value::Array(vec![range(0, 16_383, "redis-outside.example.test", &first)]);
+            ClusterValue::Array(vec![range(0, 16_383, "redis-outside.example.test", &first)]);
         assert!(parse_slot_ranges(&untrusted_primary, "seed.example.test", &config).is_err());
     }
 
@@ -998,14 +1057,14 @@ mod tests {
         );
 
         let primary = range(0, 16_383, "primary.cluster.example.test", &"a".repeat(40));
-        assert!(parse_slot_ranges(&redis::Value::Array(vec![primary]), "seed", &config).is_ok());
+        assert!(parse_slot_ranges(&ClusterValue::Array(vec![primary]), "seed", &config).is_ok());
         let outside = range(0, 16_383, "primary.other.example.test", &"a".repeat(40));
-        assert!(parse_slot_ranges(&redis::Value::Array(vec![outside]), "seed", &config).is_err());
+        assert!(parse_slot_ranges(&ClusterValue::Array(vec![outside]), "seed", &config).is_err());
     }
 
     #[test]
     fn namespace_primary_filter_handles_dns_metadata_and_cannot_widen_trust() {
-        use redis::Value::{Array, Int, Map, SimpleString};
+        use ClusterValue::{Array, Int, SimpleString};
         let route = RedisClusterNamespaceConfig::new("example.test").unwrap();
         let plain = ClusterRoutingConfig::Namespace(route.clone());
         let strict = ClusterRoutingConfig::Namespace(
@@ -1027,13 +1086,10 @@ mod tests {
         let key = SimpleString("hostname".into());
         let dns = SimpleString("db-1.example.test".into());
         let v2 = Array(vec![key.clone(), dns.clone()]);
-        let v3 = Map(vec![(key.clone(), dns.clone())]);
-        for meta in [v2.clone(), v3] {
-            assert!(parse(&plain, "192.0.2.4", 6379, meta.clone()).is_err());
-            let ranges = parse(&strict, "192.0.2.4", 6379, meta).unwrap();
-            assert_eq!(ranges[0].host, "db-1.example.test");
-        }
-        assert!(parse(&strict, "db-1.example.test", 6379, redis::Value::Nil).is_ok());
+        assert!(parse(&plain, "192.0.2.4", 6379, v2.clone()).is_err());
+        let ranges = parse(&strict, "192.0.2.4", 6379, v2.clone()).unwrap();
+        assert_eq!(ranges[0].host, "db-1.example.test");
+        assert!(parse(&strict, "db-1.example.test", 6379, ClusterValue::Nil).is_ok());
         for (host, port) in [
             ("db-1.invalid", 6379),
             ("other.example.test", 6379),
@@ -1043,7 +1099,7 @@ mod tests {
             assert!(parse(&strict, host, port, v2.clone()).is_err());
         }
         for meta in [
-            redis::Value::Nil,
+            ClusterValue::Nil,
             Array(vec![key.clone()]),
             Array(vec![key.clone(), SimpleString("db-1.invalid".into())]),
             Array(vec![key.clone(), dns.clone(), key, dns]),
@@ -1061,7 +1117,7 @@ mod tests {
         let config = ClusterRoutingConfig::Namespace(route);
         let primary = range(0, 16_383, "127.0.0.1", &"a".repeat(40));
         assert!(
-            parse_slot_ranges(&redis::Value::Array(vec![primary]), "127.0.0.1", &config).is_ok()
+            parse_slot_ranges(&ClusterValue::Array(vec![primary]), "127.0.0.1", &config).is_ok()
         );
     }
 

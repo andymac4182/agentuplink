@@ -1,4 +1,4 @@
-#[path = "../../../crates/redis-twin/src/capacity_word.rs"]
+#[path = "../../../tests/redis-transport-contract/src/capacity_word.rs"]
 mod capacity_word;
 
 use capacity_word::{

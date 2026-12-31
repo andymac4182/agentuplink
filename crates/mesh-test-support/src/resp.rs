@@ -1,7 +1,7 @@
 //! Read command arrays from a buffered test Redis client connection.
 //!
 //! The fixture owns socket reads, buffer limits, scheduling and replies.
-//! This module only handles the RESP2 array of bulk strings sent by redis-rs.
+//! This module handles RESP2 command arrays of bulk strings.
 
 /// A command received by a test server.
 #[derive(Debug)]

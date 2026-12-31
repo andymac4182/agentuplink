@@ -13,8 +13,10 @@ use super::{
     connect_failure_to_harness, open_consumer_stream,
 };
 use crate::acceptance::helpers::{DeviceProfile, write_device_profile};
+use crate::redis_fixture;
 use crate::{Harness, HarnessError, HarnessOptions, ManagedProcess, ProcessSpec, Result};
 use chrono::Utc;
+use redis_transport::Request;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -740,36 +742,31 @@ pub(super) async fn seed_high_owner_epoch(
     let generation_key = format!("{prefix}meta:catalog_generation");
     let epoch_key = format!("{prefix}coord:epoch:{tenant_id}:{device_id}");
     let active_incarnation_key = format!("{prefix}meta:active_incarnation");
-    let client = redis::Client::open(harness.redis.redis_url()).map_err(|error| {
+    let client = redis_fixture::Client::open(harness.redis.redis_url()).map_err(|error| {
         HarnessError::Redis(format!("opening high-epoch guard connection: {error}"))
     })?;
-    let mut connection = timeout(
-        HIGH_EPOCH_REDIS_TIMEOUT,
-        client.get_multiplexed_async_connection(),
-    )
-    .await
-    .map_err(|_| HarnessError::Timeout("connecting high-epoch guard to Redis timed out".into()))?
-    .map_err(|error| {
-        HarnessError::Redis(format!("connecting high-epoch guard to Redis: {error}"))
-    })?;
+    let mut connection = timeout(HIGH_EPOCH_REDIS_TIMEOUT, client.connect())
+        .await
+        .map_err(|_| {
+            HarnessError::Timeout("connecting high-epoch guard to Redis timed out".into())
+        })?
+        .map_err(|error| {
+            HarnessError::Redis(format!("connecting high-epoch guard to Redis: {error}"))
+        })?;
 
-    let mut command = redis::cmd("EVAL");
-    command
+    let command = Request::new("EVAL")
         .arg(SEED_HIGH_EPOCH_SCRIPT)
-        .arg(4)
+        .number(4)
         .arg(&owner_key)
         .arg(&generation_key)
         .arg(&epoch_key)
         .arg(&active_incarnation_key)
         .arg(HIGH_EPOCH_BASE.to_string())
         .arg(super::DEPLOYMENT_INCARCATION);
-    let reply: Vec<String> = timeout(
-        HIGH_EPOCH_REDIS_TIMEOUT,
-        command.query_async(&mut connection),
-    )
-    .await
-    .map_err(|_| HarnessError::Timeout("high-epoch Redis guard timed out".into()))?
-    .map_err(|error| HarnessError::Redis(format!("running high-epoch Redis guard: {error}")))?;
+    let reply: Vec<String> = timeout(HIGH_EPOCH_REDIS_TIMEOUT, connection.query(command))
+        .await
+        .map_err(|_| HarnessError::Timeout("high-epoch Redis guard timed out".into()))?
+        .map_err(|error| HarnessError::Redis(format!("running high-epoch Redis guard: {error}")))?;
     if reply.first().map(String::as_str) != Some("ok") {
         return Err(HarnessError::Process(format!(
             "high-epoch Redis guard refused fresh fixture state ({})",
@@ -790,9 +787,7 @@ pub(super) async fn seed_high_owner_epoch(
 
     let generation_after: Option<String> = timeout(
         HIGH_EPOCH_REDIS_TIMEOUT,
-        redis::cmd("GET")
-            .arg(&generation_key)
-            .query_async(&mut connection),
+        connection.query(Request::new("GET").arg(&generation_key)),
     )
     .await
     .map_err(|_| HarnessError::Timeout("reading high-epoch catalog generation timed out".into()))?
@@ -806,9 +801,7 @@ pub(super) async fn seed_high_owner_epoch(
     }
     let epoch_after: Option<String> = timeout(
         HIGH_EPOCH_REDIS_TIMEOUT,
-        redis::cmd("GET")
-            .arg(&epoch_key)
-            .query_async(&mut connection),
+        connection.query(Request::new("GET").arg(&epoch_key)),
     )
     .await
     .map_err(|_| HarnessError::Timeout("reading high-epoch owner epoch timed out".into()))?

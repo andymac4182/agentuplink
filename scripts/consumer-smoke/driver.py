@@ -96,7 +96,6 @@ def write_external_workspace(source_dir: Path, destination: Path, checkout: Path
                 f"h3 = {{ path = {quote_toml(str(checkout / 'vendor/h3'))} }}",
                 f"h3-quinn = {{ path = {quote_toml(str(checkout / 'vendor/h3-quinn'))} }}",
                 f"quinn-proto = {{ path = {quote_toml(str(checkout / 'vendor/quinn-proto'))} }}",
-                f"redis = {{ path = {quote_toml(str(checkout / 'vendor/redis'))} }}",
                 f"tungstenite = {{ path = {quote_toml(str(checkout / 'vendor/tungstenite'))} }}",
             ]
         )
@@ -150,11 +149,16 @@ def verify_metadata(metadata: dict, checkout: Path, mode: str) -> None:
             if package["id"] not in members and not (package.get("source") or "").startswith("registry+"):
                 raise RuntimeError(f"non-registry dependency in published graph: {package['name']}")
     else:
-        redis_manifests = {
-            Path(package["manifest_path"]).resolve() for package in packages if package["name"] == "redis"
+        retired_redis_clients = names & {"redis", "redis-twin", "mesh-redis"}
+        if retired_redis_clients:
+            raise RuntimeError(f"checkout consumer resolved retired Redis clients: {sorted(retired_redis_clients)}")
+        transport = (checkout / "crates/redis-transport/Cargo.toml").resolve()
+        transport_manifests = {
+            Path(package["manifest_path"]).resolve()
+            for package in packages if package["name"] == "redis-transport"
         }
-        if redis_manifests != {(checkout / "vendor/redis/Cargo.toml").resolve()}:
-            raise RuntimeError("checkout consumer did not resolve the vendored Redis package")
+        if transport_manifests != {transport}:
+            raise RuntimeError("checkout consumer did not resolve redis-transport from this checkout")
 
     for package_name in FIRST_PARTY:
         expected_name = registry_package(package_name) if mode == "published" else package_name

@@ -8,7 +8,7 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     net::SocketAddr,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use futures_util::{StreamExt, future::join_all, stream::FuturesUnordered};
@@ -39,7 +39,6 @@ fn paths(args: &[OsString]) -> Result<Vec<&Path>, &'static str> {
 }
 
 struct Profile {
-    path: PathBuf,
     file: ServeFile,
     slot: u16,
 }
@@ -82,11 +81,7 @@ fn read_profiles(args: &[OsString]) -> Result<Vec<Profile>, Box<dyn Error>> {
                 reserve(&mut listeners, metrics)?;
             }
         }
-        profiles.push(Profile {
-            path: path.to_owned(),
-            file,
-            slot,
-        });
+        profiles.push(Profile { file, slot });
     }
     Ok(profiles)
 }
@@ -183,7 +178,7 @@ pub(super) async fn serve(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     let result: Result<(), Box<dyn Error>> = async {
         for profile in profiles {
             let started = tokio::select! {
-                result = start_serving_file(&profile.path, &profile.file) => result?,
+                result = start_serving_file(&profile.file) => result?,
                 signal = stop.recv() => {
                     first = signal?;
                     return Err(Box::new(ServeInterrupted {

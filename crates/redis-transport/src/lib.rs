@@ -5,10 +5,13 @@
 //! holds, is its user's to decide.  It never sends a command twice by itself,
 //! except a prepared script's source once after a complete top-level
 //! `NOSCRIPT`. Eligible scripts reserve that error for Redis.
+//!
+//! The relay catalog and public store use it for their Redis connections.
 #![forbid(unsafe_code)]
 
 mod batch_reads;
 mod connect;
+mod decode;
 mod diagnostics;
 mod error;
 mod inbox;
@@ -38,6 +41,7 @@ mod atomics {
 
 pub use batch_reads::{BatchLimits, DrainStop, OpKind, QueuedOp, cancel_at, drain_reads};
 pub use connect::{ConnectConfig, Dial, Endpoint, Factory, Fresh, Login, Stream, Verified, Verify};
+pub use decode::Decode;
 pub use diagnostics::{Diagnostics, DiagnosticsSnapshot, Gauge, Reasons, TimingSummary};
 pub use error::{Error, ErrorLine, Kind, Sent, ServerError, Stage, TlsFailure, Violation};
 pub use lease::{LeaseConfig, Leased, Leases};

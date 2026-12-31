@@ -3,10 +3,13 @@
 //! Every test requires an operator-supplied Redis primary and uses a unique
 //! `test-recovery-*` namespace.
 
+#[path = "support/mod.rs"]
+mod support;
+
 use std::collections::BTreeSet;
 
+use crate::support::redis::{self as redis, AsyncCommands};
 use chrono::{Duration, Utc};
-use redis::AsyncCommands;
 use tunnel_catalog::{
     Catalog, CatalogFixture, CredentialRecord, FixtureDevice, GrantSpec, MembershipRecord,
     MembershipRole, RecoveryApproval, RecoveryApprovalIssuer, RecoveryApprovalVerifier,
