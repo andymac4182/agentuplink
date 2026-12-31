@@ -1579,27 +1579,8 @@ impl QueueBudget {
     }
 
     fn reserve(self: &Arc<Self>, bytes: usize) -> Result<(), CoreError> {
-        if bytes > self.maximum {
-            return Err(CoreError::QueueLimit);
-        }
-        let mut current = self.bytes.load(Ordering::Acquire);
-        loop {
-            let Some(next) = current.checked_add(bytes) else {
-                return Err(CoreError::QueueLimit);
-            };
-            if next > self.maximum {
-                return Err(CoreError::QueueLimit);
-            }
-            match self.bytes.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(observed) => current = observed,
-            }
-        }
+        mesh_cache::budget::try_reserve_acq_rel(&self.bytes, bytes, self.maximum)
+            .map_err(|_| CoreError::QueueLimit)
     }
 
     fn release(&self, bytes: usize) {

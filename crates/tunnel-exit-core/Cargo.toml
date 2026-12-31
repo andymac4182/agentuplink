@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+mesh-cache = { package = "meshmallow-cache", path = "../mesh-cache", default-features = false }
 tunnel-core.workspace = true
 tunnel-connector = { path = "../tunnel-connector" }
 tunnel-protocol = { path = "../tunnel-protocol", features = ["network"] }
