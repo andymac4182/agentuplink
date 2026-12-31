@@ -48,6 +48,7 @@ pub mod peer_fragmentation;
 pub mod peer_frames;
 #[cfg(unix)]
 pub mod production_cluster;
+#[cfg(unix)]
 pub mod protected_proxy;
 #[cfg(unix)]
 pub mod redis_cluster_local;

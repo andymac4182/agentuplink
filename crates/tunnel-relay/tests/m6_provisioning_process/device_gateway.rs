@@ -2,6 +2,7 @@
 //! Inspect only the first head of a connection. Device sockets must upgrade
 //! immediately. The rest of the connection is an opaque byte stream.
 
+#[cfg(unix)]
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::io::{AsyncRead, AsyncReadExt};

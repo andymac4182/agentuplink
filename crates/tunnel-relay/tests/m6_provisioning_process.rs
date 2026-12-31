@@ -253,6 +253,7 @@ impl RedisTlsForwarder {
         self.stop = Some(stop);
     }
 
+    #[cfg(unix)]
     async fn stop(&mut self) {
         if let Some(stop) = self.stop.take() {
             stop.cancel();
@@ -383,6 +384,7 @@ impl TestTlsTerminator {
         self.stop = Some(stop);
     }
 
+    #[cfg(unix)]
     async fn stop(&mut self) {
         if let Some(stop) = self.stop.take() {
             stop.cancel();
@@ -1002,7 +1004,15 @@ struct Provisioned {
     namespace: String,
     work: PathBuf,
     pki: ServerPki,
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "kept alive until the fixture drops")
+    )]
     redis_tls: RedisTlsForwarder,
+    #[cfg_attr(
+        not(unix),
+        expect(dead_code, reason = "kept alive until the fixture drops")
+    )]
     proxy: Option<TestTlsTerminator>,
     issuer_key: jsonwebtoken::EncodingKey,
     consumer: SocketAddr,
@@ -1022,6 +1032,7 @@ struct Provisioned {
     /// The relay binary and configuration the day-2 commands use (M6-C31).
     relay_bin: PathBuf,
     relay_config: PathBuf,
+    #[cfg(unix)]
     proxy_origin: Option<SocketAddr>,
 }
 
@@ -1623,6 +1634,7 @@ async fn provision_and_serve_with(
         _dir: dir,
         relay_bin,
         relay_config,
+        #[cfg(unix)]
         proxy_origin,
     }
 }
