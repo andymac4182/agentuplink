@@ -385,6 +385,7 @@ async fn exercise_mount(programmatic: bool) {
         response_body_bytes: None,
         deadline_seconds: Some(20),
         public_url: None,
+        mounts: Vec::new(),
     }
     .exports()
     .expect("http proxy profile")

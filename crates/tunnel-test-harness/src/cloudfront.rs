@@ -261,13 +261,19 @@ pub(crate) async fn run_connected_flow(
     )?;
     profile.config.connection.device_auth = device_auth;
     let cancellation = CancellationToken::new();
+    let mut extensions = tunnel_exit_node::ClientExtensions::default();
+    if let Some(provider) = gateway_credential_provider {
+        extensions = extensions.with_gateway_credential_provider(provider);
+    }
     let mut handle = timeout(
         STARTUP_TIMEOUT,
-        tunnel_exit_node::connect(ConnectOptions {
-            config: profile.config.clone(),
-            cancellation: cancellation.clone(),
-            gateway_credential_provider,
-        }),
+        tunnel_exit_node::connect_with_extensions(
+            ConnectOptions {
+                config: profile.config.clone(),
+                cancellation: cancellation.clone(),
+            },
+            extensions,
+        ),
     )
     .await
     .map_err(|_| HarnessError::Timeout("CloudFront device connect timed out".to_owned()))?
