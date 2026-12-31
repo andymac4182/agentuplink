@@ -6,8 +6,9 @@ candidate source commits, plus the already-built `relay_groups` harness and
 `tunnel-authority` helper. This script never builds, starts Docker, or contacts
 an external service. The harness creates one disposable loopback Redis and a
 three-relay mTLS cluster. Six load-balanced exits carry continuous calls.
-One additional fixed exit per relay checks default/off, maintenance and
-authorization Redis lanes in both directions, then restores the prior binary.
+One additional fixed exit per relay checks traffic in both directions.
+Only candidates switch to maintenance and authorization and return to
+default off. Prior relays retain their original settings through rollback.
 Build both relays with tunnel-relay/rolling-update and the fleet harness
 with the matching relay and exit-node features. The 20-second departure
 window lets exits move before the restart and preserves the membership fence.
@@ -222,6 +223,14 @@ def validate_acceptance_facts(evidence: dict[str, Any], teardown: dict[str, Any]
     for name, expected in expected_counts.items():
         if type(evidence.get(name)) is not int or evidence[name] != expected:
             raise ValueError(f"incorrect {name}, expected {expected}")
+    expected_mode_checks = [
+        {"mode": mode, "relays": list(range(evidence["candidate_relays"]))}
+        for mode in ("maintenance", "authorization", "off")
+    ]
+    mode_checks = evidence.get("managed_mode_checks")
+    if (mode_checks != expected_mode_checks or
+            any(type(i) is not int for check in mode_checks for i in check["relays"])):
+        raise ValueError("managed Redis modes were not confirmed on candidate relays in order")
     traffic = evidence.get("answered_per_traffic_exit")
     if (not isinstance(traffic, list) or len(traffic) != 6
             or any(type(count) is not int or count <= 0 for count in traffic)):

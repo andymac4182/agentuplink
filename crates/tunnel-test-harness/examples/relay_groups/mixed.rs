@@ -47,7 +47,10 @@ pub(super) fn traffic_receipts(
 }
 
 #[derive(Default)]
-pub(super) struct Probes(Vec<Probe>);
+pub(super) struct Probes {
+    receipts: Vec<Probe>,
+    managed_mode_checks: Vec<Value>,
+}
 
 struct Probe {
     record: Value,
@@ -155,7 +158,7 @@ impl Probes {
         let probe = timeout(Duration::from_secs(30), fixture.probe(group, phase, route))
             .await
             .map_err(|_| format!("{phase} {} timed out", route.name()))??;
-        self.0.push(probe);
+        self.receipts.push(probe);
         Ok(())
     }
 
@@ -181,11 +184,15 @@ impl Probes {
         group: &mut Group,
         rolled: usize,
     ) -> Outcome {
-        if group
+        let candidate_relays = group
             .relays
             .iter()
             .enumerate()
-            .any(|(i, relay)| (relay.binaries == fixture.candidate) != (i < rolled))
+            .filter_map(|(index, relay)| (relay.binaries == fixture.candidate).then_some(index))
+            .collect::<Vec<_>>();
+        if rolled == 0
+            || rolled >= group.relays.len()
+            || !candidate_relays.iter().copied().eq(0..rolled)
         {
             return Err("partial roll installed the wrong relay versions".into());
         }
@@ -196,7 +203,13 @@ impl Probes {
             ("returned_to_default_off", Some("off")),
         ] {
             if let Some(mode) = mode {
-                group.set_all_redis_transport(Some(mode)).await?;
+                group
+                    .set_redis_transport_on(&candidate_relays, Some(mode))
+                    .await?;
+                self.managed_mode_checks.push(json!({
+                    "mode": mode,
+                    "relays": candidate_relays,
+                }));
                 if mode == "maintenance" {
                     // Allow the 500 ms device-check and renewal tick to run.
                     sleep(Duration::from_secs(1)).await;
@@ -206,13 +219,13 @@ impl Probes {
                 self.observe(fixture, group, phase, route).await?;
             }
         }
-        group.assert_redis_transport_logs_clean()
+        group.assert_redis_transport_logs_clean(&candidate_relays)
     }
 
     // Separate these explicitly checked probes from the existing background
     // workload. Never discard a receipt by prefix or suppress unrelated traffic.
     pub(super) fn reconcile(&self, receipts: &mut HashMap<String, usize>) -> Outcome {
-        for probe in &self.0 {
+        for probe in &self.receipts {
             if receipts.remove(&probe.admitted) != Some(1) || receipts.contains_key(&probe.denied) {
                 return Err("expected one admitted service receipt and no denied receipt".into());
             }
@@ -225,8 +238,9 @@ impl Probes {
             "same_disposable_redis": true,
             "answered_per_traffic_exit": traffic,
             "prior_relays": relays - rolled, "candidate_relays": rolled, "relays": relays,
-            "lanes": self.0.iter().map(|probe| &probe.record).collect::<Vec<_>>(),
-            "admitted_receipts": self.0.len(), "denied_receipts": 0,
+            "lanes": self.receipts.iter().map(|probe| &probe.record).collect::<Vec<_>>(),
+            "managed_mode_checks": self.managed_mode_checks,
+            "admitted_receipts": self.receipts.len(), "denied_receipts": 0,
             "return_to_off_confirmed_for_every_relay": true,
             "prior_relays_after_rollback": relays,
         })
@@ -261,11 +275,14 @@ mod tests {
 
     #[test]
     fn reconcile_only_exactly_once_probes_and_preserve_all_other_receipts() {
-        let probes = Probes(vec![Probe {
-            record: Value::Null,
-            admitted: "/probe".into(),
-            denied: "/denied".into(),
-        }]);
+        let probes = Probes {
+            receipts: vec![Probe {
+                record: Value::Null,
+                admitted: "/probe".into(),
+                denied: "/denied".into(),
+            }],
+            managed_mode_checks: Vec::new(),
+        };
         for (admitted, denied, valid) in [(1, 0, true), (0, 0, false), (2, 0, false), (1, 1, false)]
         {
             let mut receipts = HashMap::from([("/probe-other".to_owned(), 2)]);
@@ -278,5 +295,26 @@ mod tests {
             assert_eq!(probes.reconcile(&mut receipts).is_ok(), valid);
             assert_eq!(receipts.get("/probe-other"), Some(&2));
         }
+    }
+
+    #[test]
+    fn managed_mode_evidence_names_only_the_candidate_relays() {
+        let probes = Probes {
+            receipts: Vec::new(),
+            managed_mode_checks: vec![
+                json!({"mode": "maintenance", "relays": [0]}),
+                json!({"mode": "authorization", "relays": [0]}),
+                json!({"mode": "off", "relays": [0]}),
+            ],
+        };
+        let evidence = probes.evidence(3, 1, vec![1; 6]);
+        assert_eq!(
+            evidence["managed_mode_checks"],
+            json!([
+                {"mode": "maintenance", "relays": [0]},
+                {"mode": "authorization", "relays": [0]},
+                {"mode": "off", "relays": [0]},
+            ])
+        );
     }
 }

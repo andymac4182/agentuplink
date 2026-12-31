@@ -17,6 +17,10 @@ def stdout_for(phases, *, prior=2, candidate=1, teardown=True, redis=True):
         "candidate_relays": candidate,
         "relays": 3,
         "return_to_off_confirmed_for_every_relay": True,
+        "managed_mode_checks": [
+            {"mode": mode, "relays": list(range(candidate))}
+            for mode in ("maintenance", "authorization", "off")
+        ],
         "answered_per_traffic_exit": [9, 8, 14, 13, 18, 19],
         "admitted_receipts": 10,
         "denied_receipts": 0,
@@ -142,6 +146,19 @@ class MixedRelayVersions(unittest.TestCase):
             lambda row: row.update(denied_receipts=False),
             lambda row: row.update(prior_relays_after_rollback=2),
             lambda row: row.update(return_to_off_confirmed_for_every_relay=1),
+            lambda row: row.pop("managed_mode_checks"),
+            lambda row: row["managed_mode_checks"][0].update(relays=[False]),
+            lambda row: row["managed_mode_checks"][0].update(relays=[0.0]),
+            lambda row: row.update(managed_mode_checks=[
+                {"mode": "maintenance", "relays": [0, 1]},
+                {"mode": "authorization", "relays": [0, 1]},
+                {"mode": "off", "relays": [0, 1]},
+            ]),
+            lambda row: row.update(managed_mode_checks=[
+                {"mode": "authorization", "relays": [0]},
+                {"mode": "maintenance", "relays": [0]},
+                {"mode": "off", "relays": [0]},
+            ]),
         ):
             before, after = stdout_for(script["EXPECTED_LANES"]).splitlines()
             data = json.loads(before)

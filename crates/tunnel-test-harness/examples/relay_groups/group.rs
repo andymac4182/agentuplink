@@ -702,15 +702,25 @@ allowed_ports = [{ports}]
         }
     }
 
-    pub async fn set_all_redis_transport(&mut self, mode: Option<&str>) -> Outcome {
-        for index in 0..self.relays.len() {
+    pub async fn set_redis_transport_on(
+        &mut self,
+        relays: &[usize],
+        mode: Option<&str>,
+    ) -> Outcome {
+        for &index in relays {
             self.set_redis_transport(index, mode).await?;
         }
         Ok(())
     }
 
-    pub fn assert_redis_transport_logs_clean(&self) -> Outcome {
-        for relay in &self.relays {
+    pub fn assert_redis_transport_logs_clean(&self, managed_relays: &[usize]) -> Outcome {
+        if managed_relays
+            .iter()
+            .any(|&index| index >= self.relays.len())
+        {
+            return Err("managed Redis transport check names a missing relay".to_owned());
+        }
+        for (index, relay) in self.relays.iter().enumerate() {
             let log_path = self.directory.join(format!("{}.log", relay.name));
             let log = fs::read_to_string(log_path).map_err(|error| error.to_string())?;
             if log.contains("lane changes so far back to redis-rs")
@@ -722,14 +732,34 @@ allowed_ports = [{ports}]
                     relay.name
                 ));
             }
-            for mode in ["maintenance", "authorization", "off"] {
-                let expected = format!("tunnel-relay: Redis transport in use: {mode}");
-                if !log.lines().any(|line| line == expected.as_str()) {
-                    return Err(format!(
-                        "relay {} did not confirm Redis transport {mode}",
-                        relay.name
-                    ));
+            let config = fs::read_to_string(&relay.config).map_err(|error| error.to_string())?;
+            if config
+                .lines()
+                .any(|line| line.trim_start().starts_with("redis_transport ="))
+            {
+                return Err(format!(
+                    "relay {} did not finish at default Redis transport off",
+                    relay.name
+                ));
+            }
+            if managed_relays.contains(&index) {
+                for mode in ["maintenance", "authorization", "off"] {
+                    let expected = format!("tunnel-relay: Redis transport in use: {mode}");
+                    if !log.lines().any(|line| line == expected.as_str()) {
+                        return Err(format!(
+                            "relay {} did not confirm Redis transport {mode}",
+                            relay.name
+                        ));
+                    }
                 }
+            } else if ["maintenance", "authorization"].iter().any(|mode| {
+                let expected = format!("tunnel-relay: Redis transport in use: {mode}");
+                log.lines().any(|line| line == expected.as_str())
+            }) {
+                return Err(format!(
+                    "prior relay {} changed from its default Redis transport",
+                    relay.name
+                ));
             }
         }
         Ok(())
