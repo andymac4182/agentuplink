@@ -23,6 +23,22 @@
       "mcp_cloud_rotations": 20,
       "round": 3,
       "started_at": "2026-12-31T16:43:05Z"
+    },
+    {
+      "ended_at": "2026-12-31T16:56:02Z",
+      "exit_status": 0,
+      "log_sha256": "2fe4ff5ab2d70235f4219d119d22499c9e16b67d263c3e14f1e0aabb861e311c",
+      "mcp_cloud_rotations": 20,
+      "round": 4,
+      "started_at": "2026-12-31T16:49:33Z"
+    },
+    {
+      "ended_at": "2026-12-31T17:02:57Z",
+      "exit_status": 0,
+      "log_sha256": "e6a38c120bde8cbd2ea343a3e2783c6e4db08840630756433e8457ef6fc385f3",
+      "mcp_cloud_rotations": 20,
+      "round": 5,
+      "started_at": "2026-12-31T16:56:02Z"
     }
   ],
   "schema_version": 1
