@@ -74,8 +74,9 @@ fn actor_event_queue_item_size() {
         queued < inline_failure,
         "rotation identity inflates every queue slot"
     );
-    // Allow the largest ordinary event (WriterFailed) plus tag and padding.
-    let budget = size_of::<CarrierKey>() + size_of::<&'static str>() + size_of::<u64>();
+    // Fit one owned binary buffer, its carrier key, and the enum tags.
+    // Queue slots should not include space for a decoded frame.
+    let budget = size_of::<CarrierKey>() + size_of::<bytes::Bytes>() + 2 * size_of::<u64>();
     assert!(
         queued <= budget,
         "ActorEvent uses {queued} bytes, budget is {budget}"

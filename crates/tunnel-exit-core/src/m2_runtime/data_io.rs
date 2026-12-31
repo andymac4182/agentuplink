@@ -457,7 +457,7 @@ impl M2Actor {
             return Ok(());
         }
         match message.into() {
-            CarrierMessage::Binary(prepared) => {
+            CarrierMessage::Binary(encoded) => {
                 let recovery_candidate = is_candidate
                     && self.rotation.phase() == RotationPhase::Recovering
                     && self.recovery.is_some();
@@ -469,7 +469,9 @@ impl M2Actor {
                         "candidate emitted payload before ROTATE_COMMIT".to_owned(),
                     ));
                 }
-                let held = prepared.map_err(|error| ClientError::Protocol(error.to_string()))?;
+                let held = encoded
+                    .and_then(HeldFrame::decode_owned)
+                    .map_err(|error| ClientError::Protocol(error.to_string()))?;
                 if held.frame().epoch != self.session.epoch
                     || held.frame().generation != key.generation
                 {

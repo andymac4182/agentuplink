@@ -452,10 +452,10 @@ struct QueuedCarrierFrame {
     budget: Arc<QueueBudget>,
 }
 
-/// Decode and hash large DATA before the bounded actor handoff. Preserve
-/// errors in order so the actor checks the carrier and rotation fence first.
+/// Transfer the WebSocket buffer through the bounded actor handoff. The
+/// actor can check the carrier and rotation fence before decoding it.
 enum CarrierMessage {
-    Binary(Result<HeldFrame, FrameError>),
+    Binary(Result<bytes::Bytes, FrameError>),
     Keepalive,
     Text,
     Close,
@@ -464,7 +464,7 @@ enum CarrierMessage {
 impl From<Message> for CarrierMessage {
     fn from(message: Message) -> Self {
         match message {
-            Message::Binary(bytes) => Self::Binary(HeldFrame::decode_owned(bytes)),
+            Message::Binary(bytes) => Self::Binary(Ok(bytes)),
             Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => Self::Keepalive,
             Message::Text(_) => Self::Text,
             Message::Close(_) => Self::Close,
@@ -506,8 +506,6 @@ impl Drop for QueuedCarrierFrame {
 enum CarrierEvent {
     Message {
         key: CarrierKey,
-        // The candidate variants already reserve space for an entire
-        // rotation identity. Use that space instead of boxing each DATA.
         message: CarrierMessage,
     },
     ReaderClosed {
