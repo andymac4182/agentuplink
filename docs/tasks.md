@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-31T15:36:34+10:00
+Last updated: 2026-12-31T15:41:38+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -7296,3 +7296,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-31T15:36:34+10:00 | E1-105 | new scope | Fix the peer verifier scope in the common listener startup path. |
 
 | 2026-12-31T15:40:16+10:00 | AU-SHARD-AWS-07, AU-SHARD-AWS-08 | partial verification | With signed membership, cache.t4g.small cleared the launch floor once at 1,250/s but missed the sizing screen. The 1,750/s follow-up failed. [Evidence](shard-valkey-compact-20261231.json). |
+| 2026-12-31T15:41:38+10:00 | IDP-404-INT, IDP-407-INT, IDP-412, M7-HARNESS-INT | published deployment verification checkpoint | At `eabd4b337`, local formatting, strict workspace Clippy, release packaging and dispatcher checks passed. Hosted macOS M1 passed. Hosted Linux M2 passed the accelerated fault sequence and three 300-second rotations with 18,005 echoes and zero replayed frames. The Linux public relay tests exposed an owner policy mismatch when the public edge's distinct issuer crossed a peer. Main `0c51d035e` selects the public-edge caller policy and export together. Repeat the failing public relay cases on that change. The Windows broker file lint fix is on main at `c8c0628cd` and its Windows run is pending. On `79c1cc080`, three broker-file tests and 25 embedded-ingress tests passed locally. The workspace and final integration builds stopped at low disk space. Hosted M7 is tracked at the original publication revision. [Original CI](https://github.com/andymac4182/agentuplink/actions/runs/52901120211) [Policy-fix CI](https://github.com/andymac4182/agentuplink/actions/runs/52909437009) |
