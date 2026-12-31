@@ -5,10 +5,10 @@
 //! each open stream at each step, so an exit with 250 calls spent almost all
 //! of its one task counting.
 //!
-//! A stream is counted into `settled` once nothing may change it. The few
-//! streams that were handed out for a change stay in `loose` and are counted
-//! when somebody asks, so a total is exact at any moment, also between two
-//! changes of the same stream.
+//! Only the last stream returned by `get_mut` or inserted can be absent
+//! from the running totals. Asking for a different mutable stream ends the
+//! previous borrow, so we can count that stream once and keep only the new one
+//! out. Repeated queries then read at most one map entry.
 
 use std::collections::BTreeMap;
 use std::ops::Deref;
@@ -17,9 +17,6 @@ use tunnel_protocol::Direction;
 
 use super::M2Stream;
 use super::m2_http::DeviceHttpState;
-
-/// How many streams may be loose. A turn of the actor touches one or two.
-const MAX_LOOSE: usize = 4;
 
 /// Sums that wrap, so that taking a stream out always undoes counting it in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -103,7 +100,10 @@ pub(super) struct LiveStreams {
     streams: BTreeMap<u64, Box<M2Stream>>,
     /// The totals of every stream that is not in `loose`.
     settled: StreamTotals,
-    loose: Vec<u64>,
+    loose: Option<u64>,
+    /// Bulk mutation is only used by tests; its many outstanding streams need a full recount.
+    #[cfg(test)]
+    recount_after_values_mut: bool,
 }
 
 impl Deref for LiveStreams {
@@ -116,13 +116,20 @@ impl Deref for LiveStreams {
 
 impl LiveStreams {
     pub(super) fn totals(&self) -> StreamTotals {
-        let totals = self
-            .loose
-            .iter()
-            .filter_map(|id| self.streams.get(id))
-            .fold(self.settled, |sum, stream| {
-                sum.plus(StreamTotals::of(stream))
-            });
+        let totals = match self.loose {
+            Some(id) => self.settled.plus(StreamTotals::of(&self.streams[&id])),
+            None => self.settled,
+        };
+        #[cfg(test)]
+        let totals = if self.recount_after_values_mut {
+            self.streams
+                .values()
+                .fold(StreamTotals::default(), |sum, stream| {
+                    sum.plus(StreamTotals::of(stream))
+                })
+        } else {
+            totals
+        };
         // Every debug build and test recounts at each question.
         debug_assert_eq!(
             totals,
@@ -137,25 +144,28 @@ impl LiveStreams {
     }
 
     pub(super) fn get_mut(&mut self, id: &u64) -> Option<&mut M2Stream> {
-        if !self.loose.contains(id) {
-            let counted = StreamTotals::of(self.streams.get(id)?);
-            self.settled = self.settled.minus(counted);
-            self.loosen(*id);
+        if self.loose == Some(*id) {
+            return self.streams.get_mut(id).map(Box::as_mut);
         }
-        self.streams.get_mut(id).map(Box::as_mut)
+        self.settle();
+        let stream = self.streams.get_mut(id)?;
+        self.settled = self.settled.minus(StreamTotals::of(stream));
+        self.loose = Some(*id);
+        Some(stream.as_mut())
     }
 
     pub(super) fn insert(&mut self, id: u64, stream: M2Stream) -> Option<Box<M2Stream>> {
         let replaced = self.remove(&id);
+        self.settle();
         self.streams.insert(id, Box::new(stream));
-        self.loosen(id);
+        self.loose = Some(id);
         replaced
     }
 
     pub(super) fn remove(&mut self, id: &u64) -> Option<Box<M2Stream>> {
         let removed = self.streams.remove(id)?;
-        if let Some(at) = self.loose.iter().position(|loose| loose == id) {
-            self.loose.remove(at);
+        if self.loose == Some(*id) {
+            self.loose = None;
         } else {
             self.settled = self.settled.minus(StreamTotals::of(&removed));
         }
@@ -165,7 +175,8 @@ impl LiveStreams {
     #[cfg(test)]
     pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut M2Stream> {
         self.settled = StreamTotals::default();
-        self.loose = self.streams.keys().copied().collect();
+        self.loose = None;
+        self.recount_after_values_mut = true;
         self.streams.values_mut().map(Box::as_mut)
     }
 
@@ -174,14 +185,9 @@ impl LiveStreams {
         *self = Self::default();
     }
 
-    /// `id` is in no total now. Make room for it by settling the oldest.
-    fn loosen(&mut self, id: u64) {
-        while self.loose.len() >= MAX_LOOSE {
-            let oldest = self.loose.remove(0);
-            if let Some(stream) = self.streams.get(&oldest) {
-                self.settled = self.settled.plus(StreamTotals::of(stream));
-            }
+    fn settle(&mut self) {
+        if let Some(id) = self.loose.take() {
+            self.settled = self.settled.plus(StreamTotals::of(&self.streams[&id]));
         }
-        self.loose.push(id);
     }
 }

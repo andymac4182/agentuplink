@@ -2545,6 +2545,22 @@ The tests covered split and coalesced capsules, truncated payloads,
 held short frames, EOF cleanup, and reader cancellation. Workspace
 and Redis acceptance remain open.
 
+### Receive history, stream accounting and relay startup on main
+
+The compact history port keeps the existing payload fingerprint and exact
+header and ACK comparisons. It packs the repeated metadata for regular
+DATA into one set of fields and keeps irregular data in a bounded ring.
+The exit recounts at most one mutable stream when a caller asks for
+totals. The relay constructs its two boxed startup futures in separate
+frames while retaining the current listener and shutdown paths.
+
+The main integration based on `9e64b7c04` passed 218 protocol library
+tests, 46 focused stream-accounting and replay tests, and three relay
+CLI tests. Workspace formatting and strict locked all-targets Clippy
+passed on the same integration. The production ports still need a
+fresh matched comparison, workspace tests and Redis acceptance. The earlier isolated profiling results
+cover different source snapshots.
+
 ### Checking the fivefold goal
 
 Run the comparison with an explicit target to report the limit and

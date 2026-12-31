@@ -150,6 +150,35 @@ fn the_running_totals_follow_every_change_of_every_stream() {
 }
 
 #[test]
+fn stream_totals_survive_missing_lookups_and_replacing_the_last_mutable_stream() {
+    let mut streams = LiveStreams::default();
+    streams.insert(1, test_stream());
+    streams.get_mut(&1).unwrap().pending_bytes = 17;
+    assert!(streams.get_mut(&2).is_none());
+    assert_eq!(streams.totals().retained_bytes, 17);
+    streams.get_mut(&1).unwrap().pending_bytes += 3;
+    streams.insert(2, test_stream());
+    streams.get_mut(&2).unwrap().pending_bytes = 11;
+    assert_eq!(streams.totals().retained_bytes, 31);
+    assert_eq!(streams.insert(2, test_stream()).unwrap().pending_bytes, 11);
+    assert_eq!(streams.totals().retained_bytes, 20);
+    assert_eq!(streams.remove(&2).unwrap().pending_bytes, 0);
+    assert_eq!(streams.remove(&1).unwrap().pending_bytes, 20);
+    assert_eq!(streams.totals(), StreamTotals::default());
+}
+
+#[test]
+fn multi_value_test_helper_keeps_stream_totals_exact() {
+    let mut streams = LiveStreams::default();
+    streams.insert(1, test_stream());
+    streams.insert(2, test_stream());
+    for stream in streams.values_mut() {
+        stream.pending_bytes += 7;
+    }
+    assert_eq!(streams.totals().retained_bytes, 14);
+}
+
+#[test]
 fn reset_admission_is_idempotent_before_and_after_flush() {
     let mut stream = test_stream();
     assert!(queue_reset_once(&mut stream));
