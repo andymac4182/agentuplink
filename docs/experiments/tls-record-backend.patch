@@ -1,3 +1,15 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 4dba7fc1e..ebc85d767 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -3102,6 +3102,7 @@ checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
+ dependencies = [
+  "aws-lc-rs",
+  "once_cell",
++ "ring",
+  "rustls-pki-types",
+  "rustls-webpki",
+  "subtle",
 diff --git a/crates/tunnel-transport/Cargo.toml b/crates/tunnel-transport/Cargo.toml
 index e72ceb3d4..ff1f9ceda 100644
 --- a/crates/tunnel-transport/Cargo.toml

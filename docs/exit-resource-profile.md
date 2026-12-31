@@ -2662,7 +2662,8 @@ on `dffe5fabe`. Both arms negotiate `TLS13_AES_256_GCM_SHA384`, use
 the same AWS-LC handshake, trust and HKDF implementation, and use
 the same published key-use limit. Only the existing TLS record AEAD
 implementation varies. The patch is scoped to the test example, with
-ring enabled only for dev targets.
+ring enabled only for dev targets. The locked offline example check
+passed on arm64 macOS with the existing ring version.
 
 Build `record_cost_receive_modes` through MBX in the isolated worktree
 and run the [paired backend driver](experiments/compare-tls-record-backends.py)
