@@ -1,8 +1,13 @@
 //! TLS credentials and resolver-based configurations for relay peers.
 //! Credential loading is independent of transport, enrollment and membership.
 
-use std::{fmt, net::IpAddr, sync::Arc, time::Duration};
+#[cfg(feature = "peer-generation")]
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::{fmt, sync::Arc};
+#[cfg(feature = "peer-generation")]
+use std::{net::IpAddr, time::Duration};
 
+#[cfg(feature = "peer-generation")]
 use rcgen::{
     CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, PKCS_ML_DSA_65,
     SanType,
@@ -10,7 +15,7 @@ use rcgen::{
 use rustls::{
     client::ResolvesClientCert,
     crypto::CryptoProvider,
-    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime},
+    pki_types::{CertificateDer, UnixTime},
     server::ResolvesServerCert,
     sign::{CertifiedKey, SingleCertAndKey},
 };
@@ -92,8 +97,9 @@ impl StagedPeerIdentity {
     ///
     /// The leaf carries the exact peer node URI SAN and every supplied DNS or
     /// IP SAN. It is suitable for one bounded rotation; call this again and pass
-    /// the result to [`RotatingPeerIdentity::install`] before the current
+    /// the result to `RotatingPeerIdentity::install` before the current
     /// certificate expires. The private key is never serialized.
+    #[cfg(feature = "peer-generation")]
     pub fn self_signed_peer(
         node_id: impl Into<String>,
         server_names: impl IntoIterator<Item = String>,
@@ -347,6 +353,7 @@ impl From<StagedPeerIdentity> for PeerCredential {
     }
 }
 
+#[cfg(feature = "peer-generation")]
 fn valid_peer_node_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
@@ -355,6 +362,7 @@ fn valid_peer_node_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
 }
 
+#[cfg(feature = "peer-generation")]
 fn server_name_san(value: &str) -> crate::SanName {
     let Ok(address) = value.parse::<IpAddr>() else {
         return crate::SanName::Dns(value.to_owned());

@@ -52,7 +52,7 @@ tunnel-masque = { path = "../tunnel-masque", default-features = false }
 tunnel-mcp = { path = "../tunnel-mcp" }
 tunnel-protocol = { path = "../tunnel-protocol" }
 tunnel-tcp-start = { path = "../tunnel-tcp-start" }
-tunnel-transport = { path = "../tunnel-transport", default-features = false }
+tunnel-transport = { path = "../tunnel-transport", default-features = false, features = ["peer-generation"] }
 serde.workspace = true
 toml.workspace = true
 t3-connect = { path = "../t3-connect", optional = true }

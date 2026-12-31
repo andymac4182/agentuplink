@@ -67,6 +67,13 @@ The device still has two steady-state sockets and at most one replacement data s
 
 ## Identity types and ownership
 
+The relay application enables the `peer-generation` feature of
+`tunnel-transport` for Redis-backed membership. Embedders calling
+`RotatingPeerIdentity::from_self_signed_peer` must enable that feature too.
+Direct users of `StagedPeerIdentity::self_signed_peer` enable
+`tunnel-identity/peer-generation`. Loading, verifying and rotating
+operator-provisioned identities requires no certificate generator.
+
 | Identity | Meaning and source |
 | --- | --- |
 | `deployment_id` | Operator-provisioned cluster trust domain; cannot be selected by a request. |

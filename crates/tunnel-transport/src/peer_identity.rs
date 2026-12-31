@@ -16,7 +16,9 @@
 //! relay, which gates the switch on a verified signed membership record that
 //! approves the successor's SPKI (see `docs/cluster.md`).
 
-use std::{fmt, sync::Arc, time::Duration};
+#[cfg(any(test, feature = "peer-generation"))]
+use std::time::Duration;
+use std::{fmt, sync::Arc};
 
 use rustls::{
     SignatureScheme,
@@ -79,6 +81,7 @@ impl RotatingPeerIdentity {
     /// authoritative peer roster. A later certificate can be generated with
     /// [`StagedPeerIdentity::self_signed_peer`] and installed before this
     /// leaf expires.
+    #[cfg(any(test, feature = "peer-generation"))]
     pub fn from_self_signed_peer(
         node_id: impl Into<String>,
         server_names: impl IntoIterator<Item = String>,

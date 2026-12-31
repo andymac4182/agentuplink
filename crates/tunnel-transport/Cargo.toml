@@ -9,6 +9,8 @@ publish = false
 
 [features]
 default = []
+# Only applications provisioning their own peer certificates need generation.
+peer-generation = ["tunnel-identity/peer-generation"]
 # HTTP/3 is available to embedders that opt in. The default peer transport is
 # the existing HTTP/1 and HTTP/2 TCP path, with no h3 dependencies in its
 # normal dependency graph.
@@ -94,6 +96,7 @@ tracing = "0.1.45"
 rustix = { version = "1.1.7", default-features = false, features = ["std"] }
 
 [dev-dependencies]
+tunnel-identity = { path = "../tunnel-identity", features = ["peer-generation"] }
 # The relay's own QUIC runtime, for `mesh_bench`.
 tunnel-masque = { path = "../tunnel-masque" }
 mesh-test-support = { path = "../mesh-test-support", features = ["quic", "listener", "capacity"] }

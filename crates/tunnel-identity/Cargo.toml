@@ -9,16 +9,20 @@ publish.workspace = true
 
 [features]
 peer-support = []
+peer-generation = ["peer-support", "dep:rcgen", "dep:time"]
 
 [dependencies]
-rcgen.workspace = true
+rcgen = { workspace = true, optional = true }
 rustls.workspace = true
 rustls-pki-types = { version = "1.16.0", features = ["std"] }
 sha2 = "0.11.3"
 thiserror = "2.0.27"
-time = "0.3.55"
+time = { version = "0.3.55", optional = true }
 webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std"] }
 x509-parser = "0.18.1"
+
+[dev-dependencies]
+rcgen.workspace = true
 
 [lints]
 workspace = true
