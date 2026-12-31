@@ -579,6 +579,9 @@ impl From<RuntimeConfigError> for ClientError {
     }
 }
 
+/// Shared, bounded host measurements.
+pub use tunnel_core::observation;
+
 #[cfg(test)]
 mod facade_tests {
     use super::*;
@@ -638,6 +641,3 @@ mod facade_tests {
         assert!(!error.retryable);
     }
 }
-
-/// Shared, bounded host measurements.
-pub use tunnel_core::observation;

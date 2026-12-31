@@ -5,6 +5,8 @@
 //! invokes this test. The test keeps its own namespace and catalog handles so
 //! slot movement and failover exercise live production catalog connections.
 
+#![cfg(unix)]
+
 use chrono::{Duration, Utc};
 use std::{
     env,
