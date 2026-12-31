@@ -22,6 +22,7 @@ pub struct EmbeddedHttpMount {
     pub(crate) path: String,
     caller_auth: Arc<CallerAuth>,
     mount: HttpProxyMount,
+    exit_node_group_id: Option<Uuid>,
 }
 
 impl EmbeddedHttpMount {
@@ -67,6 +68,41 @@ impl EmbeddedHttpMount {
             path,
             caller_auth,
             mount,
+            exit_node_group_id: None,
+        })
+    }
+
+    /// Mount a fixed service selected from one configured exit-node group,
+    /// using a host-supplied caller policy. Requests cannot choose a group or
+    /// service, and group admission and revalidation use the same path as the
+    /// public HTTP proxy route.
+    ///
+    /// # Errors
+    /// Refuses invalid literal paths and nil group or service identifiers.
+    pub fn new_group_with_caller_auth(
+        path: impl Into<String>,
+        exit_node_group_id: Uuid,
+        service_id: Uuid,
+        caller_auth: Arc<CallerAuth>,
+    ) -> Result<Self, &'static str> {
+        let path = path.into();
+        if !crate::embedded_rules::embedded_path_prefix_is_valid(&path) {
+            return Err("embedded HTTP mount paths must be valid literal path prefixes");
+        }
+        if exit_node_group_id.is_nil() || service_id.is_nil() {
+            return Err("embedded HTTP mount identifiers must not be nil");
+        }
+        let mount = HttpProxyMount::from_embedded(
+            &path,
+            exit_node_group_id,
+            service_id,
+            Arc::clone(&caller_auth),
+        );
+        Ok(Self {
+            path,
+            caller_auth,
+            mount,
+            exit_node_group_id: Some(exit_node_group_id),
         })
     }
 
@@ -126,6 +162,7 @@ struct MountState {
     relay: HttpState,
     mount: HttpProxyMount,
     caller_auth: Arc<CallerAuth>,
+    exit_node_group_id: Option<Uuid>,
     metadata_path: String,
 }
 
@@ -153,6 +190,7 @@ pub(crate) fn add_routes(
             relay: HttpState::from(fields),
             mount: mount.mount.clone(),
             caller_auth: Arc::clone(&mount.caller_auth),
+            exit_node_group_id: mount.exit_node_group_id,
             metadata_path: metadata_path.clone(),
         };
         router = router
@@ -196,10 +234,28 @@ async fn embedded_http_route(State(state): State<MountState>, mut request: Reque
     }
 
     // Preserve the original request head for verification. The shared
-    // fixed-mount route selects the device and strips the origin path.
+    // fixed-mount route applies the configured device or group selector and
+    // strips the origin path.
     retain_forwardable_headers(request.headers_mut());
-    super::forward::http_proxy_mount_route(State(state.relay), Extension(state.mount), request)
-        .await
+    match state.exit_node_group_id {
+        Some(group_id) => {
+            super::forward::http_proxy_group_mount_route(
+                State(state.relay),
+                Extension(state.mount),
+                group_id,
+                request,
+            )
+            .await
+        }
+        None => {
+            super::forward::http_proxy_mount_route(
+                State(state.relay),
+                Extension(state.mount),
+                request,
+            )
+            .await
+        }
+    }
 }
 
 fn has_workload_credentials(headers: &HeaderMap) -> bool {
@@ -284,9 +340,14 @@ async fn protected_resource_metadata(
         .strip_prefix(&state.metadata_path)
         .unwrap_or_default();
     let resource = format!("{origin}{}{suffix}", exports.mount_prefix());
+    let caller_route = if state.exit_node_group_id.is_some() {
+        CallerRoute::ExitGroup
+    } else {
+        CallerRoute::HttpForward
+    };
     let authorization_servers: Vec<_> = state
         .caller_auth
-        .metadata_for(CallerRoute::HttpForward)
+        .metadata_for(caller_route)
         .map(|metadata| metadata.authorization_server)
         .into_iter()
         .collect();
@@ -296,7 +357,7 @@ async fn protected_resource_metadata(
             "resource": resource,
             "authorization_servers": authorization_servers,
             "scopes_supported": super::forward::authorization::scopes_supported_for_caller_auth(
-                &state.caller_auth, CallerRoute::HttpForward
+                &state.caller_auth, caller_route
             ),
             "bearer_methods_supported": ["header"],
             "resource_name": "Embedded HTTP mount",
@@ -364,6 +425,41 @@ mod tests {
             .is_err()
         );
         assert!(EmbeddedHttpMount::new("/api", Uuid::nil(), Uuid::new_v4(), verifier).is_err());
+    }
+
+    #[test]
+    fn group_mount_fixes_group_and_service_and_rejects_nil_ids() {
+        let group_id = Uuid::new_v4();
+        let service_id = Uuid::new_v4();
+        let mount = EmbeddedHttpMount::new_group_with_caller_auth(
+            "/api/group",
+            group_id,
+            service_id,
+            Arc::new(CallerAuth::oidc(verifier()).expect("caller auth")),
+        )
+        .expect("valid group mount");
+
+        assert_eq!(mount.path(), "/api/group");
+        assert_eq!(mount.exit_node_group_id, Some(group_id));
+        assert_eq!(mount.mount.service_id(), service_id);
+        assert!(
+            EmbeddedHttpMount::new_group_with_caller_auth(
+                "/api/group",
+                Uuid::nil(),
+                service_id,
+                Arc::new(CallerAuth::oidc(verifier()).expect("caller auth")),
+            )
+            .is_err()
+        );
+        assert!(
+            EmbeddedHttpMount::new_group_with_caller_auth(
+                "/api/group",
+                group_id,
+                Uuid::nil(),
+                Arc::new(CallerAuth::oidc(verifier()).expect("caller auth")),
+            )
+            .is_err()
+        );
     }
 
     #[test]

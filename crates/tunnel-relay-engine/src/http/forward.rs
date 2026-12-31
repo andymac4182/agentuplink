@@ -120,8 +120,9 @@ use proxy_admission::*;
 pub(super) use proxy_admission::{connects, forwards_workload, proxy_group_capability_matches};
 #[allow(unused_imports)]
 pub(crate) use proxy_admission::{
-    has_http_proxy_headers, http_forward_route, http_proxy_health_gate,
-    http_proxy_mount_health_gate, http_proxy_mount_route, http_proxy_route, is_http_proxy_only,
+    has_http_proxy_headers, http_forward_route, http_proxy_group_mount_route,
+    http_proxy_health_gate, http_proxy_mount_health_gate, http_proxy_mount_route, http_proxy_route,
+    is_http_proxy_only,
 };
 #[allow(unused_imports)]
 use remote::*;
@@ -601,12 +602,17 @@ fn request_is_upgrade(headers: &HeaderMap) -> bool {
 }
 
 fn caller_route_for(target: &PublicForwardTarget, headers: &HeaderMap) -> CallerRoute {
-    if matches!(target, PublicForwardTarget::HttpProxy)
-        && headers.contains_key(tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID)
-    {
-        CallerRoute::ExitGroup
-    } else {
-        CallerRoute::HttpForward
+    match target {
+        PublicForwardTarget::FixedHttpProxy {
+            exit_node_group_id: Some(_),
+            ..
+        } => CallerRoute::ExitGroup,
+        PublicForwardTarget::HttpProxy
+            if headers.contains_key(tunnel_http_forward::proxy::EXIT_NODE_GROUP_ID) =>
+        {
+            CallerRoute::ExitGroup
+        }
+        _ => CallerRoute::HttpForward,
     }
 }
 
@@ -1007,12 +1013,16 @@ async fn forward_known_call(
             .map(|target| (target, Ask::Connect))
     } else if let PublicForwardTarget::FixedHttpProxy {
         mount,
+        exit_node_group_id,
         path_and_query,
     } = &target
     {
         Some((
             HttpProxyTarget {
-                selector: HttpProxySelector::ExitNode(mount.device_id()),
+                selector: exit_node_group_id.map_or_else(
+                    || HttpProxySelector::ExitNode(mount.device_id()),
+                    HttpProxySelector::Group,
+                ),
                 service_id: mount.service_id(),
                 path_and_query: path_and_query.clone(),
             },
@@ -1157,7 +1167,7 @@ async fn forward_known_call(
             };
             (id, service, None, None, Ask::Http)
         }
-        PublicForwardTarget::HttpProxy => {
+        PublicForwardTarget::HttpProxy | PublicForwardTarget::FixedHttpProxy { .. } => {
             let Some((target, ask)) = proxy else {
                 return proxy_target_error();
             };
@@ -1208,16 +1218,6 @@ async fn forward_known_call(
                 ask,
             )
         }
-        PublicForwardTarget::FixedHttpProxy {
-            mount,
-            path_and_query,
-        } => (
-            mount.device_id(),
-            mount.service_id().to_string(),
-            Some(path_and_query),
-            None,
-            Ask::Http,
-        ),
     };
     let selection_us = proxy_stage_us(&mut stage_start);
     // A WebSocket is asked for with `upgrade`, and only where it is allowed.

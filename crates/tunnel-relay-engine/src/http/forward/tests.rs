@@ -2101,6 +2101,18 @@ fn exit_group_headers_select_the_exact_caller_policy() {
         ),
         tunnel_catalog::CallerRoute::HttpForward
     );
+    assert_eq!(
+        caller_route_for(
+            &PublicForwardTarget::FixedHttpProxy {
+                mount: HttpProxyMount::new("/fixed/", Uuid::new_v4(), Uuid::new_v4())
+                    .expect("valid fixed mount"),
+                exit_node_group_id: Some(Uuid::new_v4()),
+                path_and_query: "/resource".to_owned(),
+            },
+            &headers,
+        ),
+        tunnel_catalog::CallerRoute::ExitGroup
+    );
 }
 
 #[test]

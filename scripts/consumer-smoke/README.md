@@ -17,12 +17,15 @@ identity is involved.
 
 The test waits for six reachable routes. A single supervised exit connects
 through a TCP pass-through with viewer mTLS and independent device key
-proof. The fixture provisions the device in the catalog. A synthetic OAuth
-device flow supplies the HTTP caller token. The test sends GET and binary
-POST through a non-owner, checks refusals and credential isolation, then
-switches new connections to a third relay while the first drains. It requires
-the in-flight POST to finish once, the original CLI to reconnect, the new
-owner to serve traffic, and revocation to take effect.
+proof. The fixture provisions the device and its fixed service group in the
+catalog. A synthetic OAuth device flow supplies the HTTP caller token. The
+test sends GET and binary POST through a non-owner, then routes authenticated
+GET requests through a fixed group mount before and after owner handoff. It
+checks caller-selected destination refusals, credential isolation, grant
+revocation, and the group route's peer forwarding. The test switches new
+connections to a third relay while the first drains. It requires the
+in-flight POST to finish once, the original CLI to reconnect, and the new
+owner to serve traffic.
 
 Checkout mode carries the workspace's vendored h3, h3-quinn, quinn-proto
 and tungstenite overrides in the disposable manifest. It never modifies

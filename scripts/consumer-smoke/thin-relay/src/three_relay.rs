@@ -43,6 +43,8 @@ use super::{
 };
 use crate::redis_cluster::RedisCluster;
 
+const GROUP_MOUNT_PATH: &str = "/group";
+
 pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let args = std::env::args_os().collect::<Vec<_>>();
     let cli_path = args
@@ -54,6 +56,7 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     let ungranted_user_id = Uuid::new_v4();
     let device_id = Uuid::new_v4();
     let service_id = Uuid::new_v4();
+    let group_id = Uuid::new_v4();
     let now = Utc::now();
     let incarnation = format!("fixture-{}", Uuid::new_v4());
     let namespace = format!("fixture-consumer-smoke-{}", Uuid::new_v4());
@@ -162,7 +165,9 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
             service_type: "http-forward".to_owned(),
             display_name: "consumer smoke fixed origin".to_owned(),
             capabilities: serde_json::json!({
-                tunnel_relay::HTTP_FORWARD_PROFILE_CAPABILITY: "http-proxy-v1"
+                tunnel_relay::HTTP_FORWARD_PROFILE_CAPABILITY: "http-proxy-v1",
+                tunnel_relay::service_capabilities::EXIT_NODE_GROUP_ID_CAPABILITY:
+                    group_id.to_string(),
             }),
             version: 1,
             active: true,
@@ -256,6 +261,7 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         Arc::clone(&caller_verifier),
         device_id,
         service_id,
+        group_id,
     )
     .await?;
     let (relay_b, ingress_b) = start_relay(
@@ -264,6 +270,7 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         Arc::clone(&caller_verifier),
         device_id,
         service_id,
+        group_id,
     )
     .await?;
     let (relay_c, ingress_c) = start_relay(
@@ -272,6 +279,7 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         Arc::clone(&caller_verifier),
         device_id,
         service_id,
+        group_id,
     )
     .await?;
 
@@ -439,6 +447,23 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     assert_eq!(status, StatusCode::CREATED);
     assert_eq!(body, post_body);
 
+    let group_nonce = Uuid::new_v4();
+    let group_path = format!("/tunnel/group/group-read?nonce={group_nonce}");
+    let (status, body) = request(
+        &mut sender,
+        Method::GET,
+        &group_path,
+        Some(accepted_access.expose()),
+        None,
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        format!("GET /group-read?nonce={group_nonce}").as_bytes()
+    );
+
     let before_denials = origin_state.requests.load(Ordering::SeqCst);
     let (status, _) = request(
         &mut sender,
@@ -486,6 +511,22 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (name, value) in [
+        ("x-exit-node-id", device_id.to_string()),
+        ("x-exit-node-group-id", group_id.to_string()),
+        ("x-service-id", service_id.to_string()),
+    ] {
+        let (status, _) = request(
+            &mut sender,
+            Method::GET,
+            "/tunnel/group/selector-denied",
+            Some("opaque-fixture"),
+            Some((name, &value)),
+            b"",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name} is refused");
+    }
     assert_eq!(origin_state.requests.load(Ordering::SeqCst), before_denials);
 
     // Neither restarting the CLI nor dropping a socket can satisfy this check.
@@ -541,6 +582,21 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         body,
         format!("GET /after-switch?nonce={switched_nonce}").as_bytes()
     );
+    let switched_group_nonce = Uuid::new_v4();
+    let (status, body) = request(
+        &mut sender,
+        Method::GET,
+        &format!("/tunnel/group/after-group-switch?nonce={switched_group_nonce}"),
+        Some(accepted_access.expose()),
+        None,
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body,
+        format!("GET /after-group-switch?nonce={switched_group_nonce}").as_bytes()
+    );
 
     let principal = catalog_queries
         .resolve_consumer(ISSUER, "granted-subject", None)
@@ -566,7 +622,17 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(origin_state.requests.load(Ordering::SeqCst), 4, "no replay");
+    let (status, _) = request(
+        &mut sender,
+        Method::GET,
+        "/tunnel/group/revoked",
+        Some("opaque-fixture"),
+        None,
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(origin_state.requests.load(Ordering::SeqCst), 6, "no replay");
     assert!(
         !origin_state.leaked_credentials.load(Ordering::SeqCst),
         "caller credentials never reach the fixed origin"
@@ -681,11 +747,18 @@ async fn start_relay(
     verifier: Arc<OidcVerifier>,
     device_id: Uuid,
     service_id: Uuid,
+    group_id: Uuid,
 ) -> Result<(ClusterRelay, EmbeddedIngress), Box<dyn Error + Send + Sync>> {
     let caller_auth = Arc::new(CallerAuth::oidc(Arc::clone(&verifier))?);
     let mount = EmbeddedHttpMount::new_with_caller_auth(
         MOUNT_PATH,
         device_id,
+        service_id,
+        Arc::clone(&caller_auth),
+    )?;
+    let group_mount = EmbeddedHttpMount::new_group_with_caller_auth(
+        GROUP_MOUNT_PATH,
+        group_id,
         service_id,
         Arc::clone(&caller_auth),
     )?;
@@ -698,7 +771,7 @@ async fn start_relay(
         mounts: Vec::new(),
     }
     .exports()?
-    .with_embedded_http_mounts(vec![mount])?;
+    .with_embedded_http_mounts(vec![mount, group_mount])?;
     let (relay, _credentials) = start_embedded_with_inputs(
         config,
         RelayOptions::new_with_caller_auth(caller_auth),

@@ -21,6 +21,7 @@ pub(super) enum PublicForwardTarget {
     HttpProxy,
     FixedHttpProxy {
         mount: HttpProxyMount,
+        exit_node_group_id: Option<Uuid>,
         path_and_query: String,
     },
 }
@@ -340,6 +341,30 @@ pub(crate) async fn http_proxy_mount_route(
     Extension(mount): Extension<HttpProxyMount>,
     request: Request,
 ) -> Response {
+    http_proxy_fixed_mount_route(State(state), Extension(mount), None, request).await
+}
+
+pub(crate) async fn http_proxy_group_mount_route(
+    State(state): State<HttpState>,
+    Extension(mount): Extension<HttpProxyMount>,
+    exit_node_group_id: Uuid,
+    request: Request,
+) -> Response {
+    http_proxy_fixed_mount_route(
+        State(state),
+        Extension(mount),
+        Some(exit_node_group_id),
+        request,
+    )
+    .await
+}
+
+async fn http_proxy_fixed_mount_route(
+    State(state): State<HttpState>,
+    Extension(mount): Extension<HttpProxyMount>,
+    exit_node_group_id: Option<Uuid>,
+    request: Request,
+) -> Response {
     let path_and_query = match fixed_mount_path(&mount, &request) {
         Ok(path_and_query) => path_and_query,
         Err(()) => return proxy_target_error(),
@@ -352,6 +377,7 @@ pub(crate) async fn http_proxy_mount_route(
         request,
         PublicForwardTarget::FixedHttpProxy {
             mount,
+            exit_node_group_id,
             path_and_query,
         },
     )
