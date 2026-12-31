@@ -1,14 +1,14 @@
 --- a/crates/tunnel-protocol/src/sequence.rs
 +++ b/crates/tunnel-protocol/src/sequence.rs
-@@ -2163,7 +2163,10 @@ impl FrameFingerprint {
+@@ -2552,7 +2552,10 @@
          // The hash only spares keeping application bytes to tell a repeated
          // frame from a changed one.  It authenticates nothing: whichever
          // way the comparison goes, a repeat is never delivered.
--        let payload_hash = xxh3_128_with_seed(&frame.payload, *FINGERPRINT_SEED);
+-        let payload_hash = xxh3_128_with_seed(&frame.payload, *FINGERPRINT_SEED).to_ne_bytes();
 +        // Disposable HTTP comparison build only: the hash before MPATH-08.
 +        let _ = (xxh3_128_with_seed, &FINGERPRINT_SEED);
 +        let digest = <sha2::Sha256 as sha2::Digest>::digest(&frame.payload);
-+        let payload_hash = u128::from_be_bytes(*digest.first_chunk().expect("32 bytes"));
++        let payload_hash = *digest.first_chunk::<16>().expect("32 bytes");
+         let [a, b, c, _] = (frame.payload.len() as u32).to_le_bytes();
          Self {
-             kind: frame.kind,
-             flags: frame.flags,
+             recent: RecentFrame {

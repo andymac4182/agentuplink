@@ -43,7 +43,7 @@ class ReplayComparison(unittest.TestCase):
             experiment = (copy / sequence).read_text().splitlines()
             removed = [line.strip() for line in production if line not in experiment]
             self.assertEqual(removed, [
-                "let payload_hash = xxh3_128_with_seed(&frame.payload, *FINGERPRINT_SEED);",
+                "let payload_hash = xxh3_128_with_seed(&frame.payload, *FINGERPRINT_SEED).to_ne_bytes();",
             ])
             added = "\n".join(line for line in experiment if line not in production)
             self.assertEqual(added.count("Digest>::digest(&frame.payload)"), 1)
