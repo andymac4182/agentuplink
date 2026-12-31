@@ -1965,15 +1965,24 @@ discarded. Measure kernel switches separately.
 
 Apply the diagnostic patch to `146843b7a` and build only the relay
 through MBX. Use the pinned exit and MCP fixture from the same release.
-For each workload, run the authenticated profile with 512 rounds and
-one worker. Set `AGENT_TUNNEL_ACK_OCCUPANCY_LOG=1` and set
-`AGENT_TUNNEL_ACK_OCCUPANCY_CAPTURE` to a distinct output file for
-each run. The fixture captures only tagged counters after the
-relay closes. Divide superseded ACKs by verified exchanges, and compare
-ACK-headed nonempty batches with total batches. The counters include
-socket startup and teardown, so these are occupancy samples. Use
-separate uninstrumented runs for timing if enough ACKs are superseded
-to justify them. The release build and live samples are pending.
+Use the [occupancy runner](experiments/carrier-ack-occupancy.py) with
+the patched fixture scripts and the three pinned binaries:
+
+```sh
+python3 -IB docs/experiments/carrier-ack-occupancy.py PATCHED_SCRIPTS PINNED_BINARIES
+```
+
+Each fresh fixture runs one worker per server, 512 rounds and its
+own Redis instance. The runner verifies every response and checks the
+stream, device socket and empty queue gauges. It captures only tagged
+counters after the relay closes and rejects missing, duplicate or
+inconsistent reports. The parser passed 11 standalone cases. The
+release build and live samples are pending.
+
+Divide superseded ACKs by verified exchanges and ACK-headed nonempty
+batches by total batches. The counters include startup and teardown.
+Use separate uninstrumented matched runs to measure instructions and
+kernel switches if enough ACKs are superseded to justify them.
 
 ### Live allocation sites after stream accounting
 
