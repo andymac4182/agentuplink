@@ -39,10 +39,15 @@
 //! * `streaming`: 48 progress events of 4 KiB each, gated so the owner
 //!   observes the open response at three distinct rotations, byte-exact and
 //!   in order, with one dispatch.
+//! * `resources-prompts-subscriptions`: list and read both resources, list
+//!   and render the prompt, then receive an update through the subscription
+//!   method selected by each profile.
 //!
 //! All payloads, credentials and processes are synthetic.
 
 pub(super) mod wire;
+mod surface;
+pub use surface::McpSurfaceEvidence;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -91,10 +96,11 @@ pub const PROFILE_2025: &str = "mcp-2025-11-25";
 pub const KIND_STDIO: &str = "stdio";
 pub const KIND_HTTP: &str = "streamable-http";
 /// The cases every combination runs, in order.
-pub const MCP_CASES: [&str; 8] = [
+pub const MCP_CASES: [&str; 9] = [
     "discovery",
     "notifications",
     "server-requests",
+    "resources-prompts-subscriptions",
     "cancellation",
     "crash",
     "rotation-discovery",
@@ -130,8 +136,7 @@ const MEMBERSHIP_RECORD_LIFETIME: Duration = Duration::from_secs(60);
 const PROCESS_EXIT_BOUND: Duration = Duration::from_secs(15);
 /// What this gate does not exercise; recorded in the evidence and docs.
 pub const NOT_COVERED: &[&str] = &[
-    "2026-07-28 MRTR input requests and subscriptions/listen (M3-13)",
-    "resources and prompts (M3-13)",
+    "2026-07-28 MRTR input requests (M3-13)",
     "Last-Event-ID resume across the cluster: by decision the stdio export offers none, and the Streamable HTTP export forwards the header to its backend; both are pinned by tunnel-mcp-fixture tests, not by this gate (M3-10)",
     "process-group kill for a Streamable HTTP backend, which the device does not own",
     "session isolation, concurrent correlation, lost acknowledgements and revocation: covered by verify-m3-mcp-isolation (M3-04), not by this gate",
@@ -301,6 +306,7 @@ pub struct McpComboEvidence {
     pub discovery: DiscoveryEvidence,
     pub notifications: NotificationEvidence,
     pub server_requests: ServerRequestEvidence,
+    pub surface: McpSurfaceEvidence,
     pub cancellation: CancellationEvidence,
     pub crash: CrashEvidence,
     pub rotation_discovery: HeldRotationEvidence,
@@ -354,6 +360,7 @@ impl McpComboEvidence {
                 .map(|client| ("server-requests", &client.wire)),
         );
         wires.extend([
+            ("resources-prompts-subscriptions", &self.surface.wire),
             ("cancellation", &self.cancellation.wire),
             ("crash", &self.crash.wire),
             ("rotation-discovery", &self.rotation_discovery.wire),
@@ -631,6 +638,72 @@ pub fn validate_mcp_cloud_client_evidence(evidence: &McpCloudClientEvidence) -> 
             ),
             server_request_profile,
         ));
+        let surface = &combo.surface;
+        let subscription_method = if current {
+            "subscriptions/listen"
+        } else {
+            "resources/subscribe"
+        };
+        let expected_surface_posts = if current { 7 } else { 8 };
+        let surface_posts = surface.wire.posts.values().sum::<u64>();
+        checks.extend([
+            (
+                format!("{name} surface: resources/list and both resource reads are exact"),
+                surface.resources_list_exact
+                    && surface.text_resource_exact
+                    && surface.blob_resource_exact
+                    && surface.wire.post("resources/list") >= 1
+                    && surface.wire.result("resources/list") == 1
+                    && surface.wire.error("resources/list") == 0
+                    && surface.wire.post("resources/read") >= 2
+                    && surface.wire.result("resources/read") == 2
+                    && surface.wire.error("resources/read") == 0,
+            ),
+            (
+                format!("{name} surface: prompts/list and prompts/get are exact"),
+                surface.prompts_list_exact
+                    && surface.prompt_get_exact
+                    && surface.wire.post("prompts/list") >= 1
+                    && surface.wire.result("prompts/list") == 1
+                    && surface.wire.error("prompts/list") == 0
+                    && surface.wire.post("prompts/get") >= 1
+                    && surface.wire.result("prompts/get") == 1
+                    && surface.wire.error("prompts/get") == 0,
+            ),
+            (
+                format!("{name} surface: selected {subscription_method} accepted the resource URI"),
+                surface.subscription_method == subscription_method
+                    && surface.subscription_accepted,
+            ),
+            (
+                format!("{name} surface: selected subscription delivered the exact resource update"),
+                surface.resource_update_received
+                    && surface.wire.post(subscription_method) >= 1
+                    && surface.wire.error(subscription_method) == 0,
+            ),
+            (
+                format!("{name} surface: profile-specific subscription completion"),
+                if current {
+                    surface.touch_result_exact.is_none()
+                        && surface.subscription_ended_cleanly == Some(true)
+                        && surface.wire.post("resources/subscribe") == 0
+                        && surface.wire.post("tools/call:touch") == 0
+                } else {
+                    surface.touch_result_exact == Some(true)
+                        && surface.subscription_ended_cleanly.is_none()
+                        && surface.wire.result("resources/subscribe") == 1
+                        && surface.wire.error("resources/subscribe") == 0
+                        && surface.wire.post("subscriptions/listen") == 0
+                        && surface.wire.post("tools/call:touch") >= 1
+                        && surface.wire.result("tools/call:touch") == 1
+                        && surface.wire.error("tools/call:touch") == 0
+                },
+            ),
+            (
+                format!("{name} surface: every extra POST was a bounded not-dispatched retry"),
+                surface_posts == expected_surface_posts + surface.wire.not_dispatched_retries,
+            ),
+        ]);
         let c = &combo.cancellation;
         checks.extend([
             (
@@ -2571,6 +2644,11 @@ async fn run(
                         last_combo(&mut evidence)?.server_requests = case.clone();
                         case
                     }),
+                    "resources-prompts-subscriptions" => format!("{:?}", {
+                        let case = surface::exercise(&gate, combo).await?;
+                        last_combo(&mut evidence)?.surface = case.clone();
+                        case
+                    }),
                     "cancellation" => format!("{:?}", {
                         let case = gate.cancellation(combo).await?;
                         last_combo(&mut evidence)?.cancellation = case.clone();
@@ -2857,6 +2935,45 @@ mod tests {
                         },
                     ],
                 }
+            },
+            surface: McpSurfaceEvidence {
+                resources_list_exact: true,
+                text_resource_exact: true,
+                blob_resource_exact: true,
+                prompts_list_exact: true,
+                prompt_get_exact: true,
+                subscription_method: if current {
+                    "subscriptions/listen".to_owned()
+                } else {
+                    "resources/subscribe".to_owned()
+                },
+                subscription_accepted: true,
+                resource_update_received: true,
+                touch_result_exact: (!current).then_some(true),
+                subscription_ended_cleanly: current.then_some(true),
+                wire: counts(
+                    &[
+                        (lifecycle, 1),
+                        ("resources/list", 1),
+                        ("resources/read", 2),
+                        ("prompts/list", 1),
+                        ("prompts/get", 1),
+                        (if current {
+                            "subscriptions/listen"
+                        } else {
+                            "resources/subscribe"
+                        }, 1),
+                        ("tools/call:touch", u64::from(!current)),
+                    ],
+                    &[
+                        ("resources/list", 1),
+                        ("resources/read", 2),
+                        ("prompts/list", 1),
+                        ("prompts/get", 1),
+                        ("resources/subscribe", u64::from(!current)),
+                        ("tools/call:touch", u64::from(!current)),
+                    ],
+                ),
             },
             cancellation: CancellationEvidence {
                 stream_id: 3,
