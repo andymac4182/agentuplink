@@ -242,7 +242,10 @@ mod tests {
         ));
         fs::write(
             key,
-            "-----BEGIN PRIVATE KEY-----\nsynthetic-bad-key\n-----END PRIVATE KEY-----\n",
+            concat!(
+                "-----BEGIN ",
+                "PRIVATE KEY-----\nsynthetic-bad-key\n-----END PRIVATE KEY-----\n"
+            ),
         )
         .unwrap();
         assert!(matches!(

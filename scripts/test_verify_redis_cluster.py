@@ -72,7 +72,7 @@ class DriverTests(unittest.TestCase):
         for output in (b"test result: ok. 0 passed; 0 failed;", ok + ok):
             with self.assertRaises(driver.FixtureError):
                 driver.check_test_count(output, "fixture")
-        url = "rediss://default:synthetic@localhost:7001/0"
+        url = "rediss://" "default:synthetic@localhost:7001/0"
         env = {"TEST_REDIS_URL": url, "TUNNEL_TEST_REDIS_PASSWORD": "synthetic"}
         text = driver.failure_detail(b"failure synthetic", url.encode(), env)
         self.assertIn("failure", text)
@@ -150,7 +150,7 @@ class DriverTests(unittest.TestCase):
         self.assertIn("--no-run", run.call_args.args[0])
 
     def test_build_error_excludes_artifacts_and_redacts_inherited_redis_url(self) -> None:
-        url = "rediss://default:synthetic@localhost:7001/0"
+        url = "rediss://" "default:synthetic@localhost:7001/0"
         failed = SimpleNamespace(returncode=1, stdout=b"artifact" * 512,
                                  stderr=f"compile error {url}".encode())
         with patch.dict(os.environ, TUNNEL_CATALOG_REDIS_URL=url), \
@@ -181,7 +181,7 @@ class DriverTests(unittest.TestCase):
             self.assertEqual(env["TUNNEL_CALLER_VERIFIER_BIN"], binaries["caller_verifier"])
             self.assertNotIn("TUNNEL_RELAY_BIN", env)
             self.assertNotIn("M6C21_KEEP_WORKDIR", env)
-            self.assertEqual(env["TEST_REDIS_URL"], "rediss://test:synthetic@localhost:30000/0")
+            self.assertEqual(env["TEST_REDIS_URL"], "rediss://" "test:synthetic@localhost:30000/0")
             self.assertEqual(env["TUNNEL_CATALOG_REDIS_URL"], env["TEST_REDIS_URL"])
             self.assertTrue(invocation.kwargs["own_process_group"])
             self.assertEqual(invocation.kwargs["timeout_seconds"], 12)

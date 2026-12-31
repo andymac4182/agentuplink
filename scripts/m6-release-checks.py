@@ -388,6 +388,7 @@ class Allow:
     digest: str
     path_regex: str
     reason: str
+    blob_digest: str | None = None
 
 
 SECRET_ALLOWLIST: tuple[Allow, ...] = (
@@ -686,6 +687,55 @@ SECRET_ALLOWLIST: tuple[Allow, ...] = (
             "refuses it at Stage::Check before any network I/O. Since b34b7844 "
             "the test generates that byte's escape instead of storing the URL."
         ),
+    ),
+    Allow(
+        pattern_name="pem-private-key",
+        digest="3021d90eb9437b2d8f30e8363695c4418b5e5f1870801b5c317e9398ee0f572d",
+        path_regex=r"^crates/tunnel\-exit\-node/src/credentials/viewer_mtls\.rs$",
+        blob_digest="960353116f93829836370bcdfd52c622fc0373e3b862c49c444f9f23dccf441b",
+        reason="Invalid synthetic key used to test diagnostic redaction. Only this entire historical file is exempt for this header.",
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="0fc4f6fa3a5e07ee93c40c805476c7ac1509218afcf67552afb2d5b2bded1c44",
+        path_regex=r"^crates/tunnel\-exit\-node/src/connector/oauth\.rs$",
+        blob_digest="c4cd8e2bd399ebe91c6eb954aa6db18baa31a93c9969c4745bb0334f224e538e",
+        reason="Rejected issuer.test URL in the negative OAuth issuer test.",
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="9ad15437b823320a33291538e791596837ddf9fabd561eb78459065f195a4e67",
+        path_regex=r"^scripts/test_verify_redis_cluster\.py$",
+        blob_digest="56903bb2981718d41dd1e8e5beb8355d05613e45e182220703c7579561fda63a",
+        reason="Synthetic loopback URLs used in the mocked Redis cluster driver and build redaction tests.",
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="9ad15437b823320a33291538e791596837ddf9fabd561eb78459065f195a4e67",
+        path_regex=r"^scripts/test_verify_redis_cluster\.py$",
+        blob_digest="398253720833d29f38b0e13ef233720344aecb03fdc27bf76de1dc9a6826f643",
+        reason="Synthetic loopback URLs used in the mocked Redis cluster driver and build redaction tests.",
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="51efa56894713ce6e0bbdc1afe1497edda69eb6cf9ea06c299e30b12c97f6c69",
+        path_regex=r"^scripts/test_verify_redis_cluster\.py$",
+        blob_digest="398253720833d29f38b0e13ef233720344aecb03fdc27bf76de1dc9a6826f643",
+        reason="Synthetic loopback URLs used in the mocked Redis cluster driver and build redaction tests.",
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="9ad15437b823320a33291538e791596837ddf9fabd561eb78459065f195a4e67",
+        path_regex=r"^scripts/test_verify_redis_cluster\.py$",
+        blob_digest="2fe8111935b9359eb04782cc6069a5a13fd7d8ccb989fc83e43c609dd763bece",
+        reason="Synthetic loopback URLs used in the mocked Redis cluster driver and build redaction tests.",
+    ),
+    Allow(
+        pattern_name="url-inline-password",
+        digest="9ad15437b823320a33291538e791596837ddf9fabd561eb78459065f195a4e67",
+        path_regex=r"^scripts/test_verify_redis_cluster\.py$",
+        blob_digest="aa4d6c92a00459055beb16885032dafec150512a609959e36552b7324cdab46a",
+        reason="Synthetic loopback URLs used in the mocked Redis cluster driver and build redaction tests.",
     ),
 )
 
@@ -1270,6 +1320,7 @@ def scan_bytes(data: bytes, where: str, path: str, blob: str) -> list[Finding]:
                     allow.pattern_name == name
                     and allow.digest == digest
                     and re.search(allow.path_regex, path)
+                    and (allow.blob_digest is None or hashlib.sha256(data).hexdigest() == allow.blob_digest)
                 ):
                     ALLOWLIST_HITS[index] = ALLOWLIST_HITS.get(index, 0) + 1
                     suppressed = True
@@ -2584,6 +2635,14 @@ def control_scanner_does_not_match_its_own_source() -> tuple[bool, str]:
     )
 
 
+def control_changed_key_fixture_is_scanned() -> tuple[bool, str]:
+    path = "crates/tunnel-exit-node/src/credentials/viewer_mtls.rs"
+    different = b"-----BEGIN " + b"PRIVATE KEY-----\nchanged-test-content\n"
+    hits = scan_bytes(different, "history", path, "synthetic")
+    return (any(hit.pattern_name == "pem-private-key" for hit in hits),
+            "the same header in a different file revision must remain visible")
+
+
 def control_digest_allowlist_cannot_hide_another_secret() -> tuple[bool, str]:
     """A digest-scoped exception must not suppress a different secret.
 
@@ -3224,6 +3283,10 @@ CONTROLS: dict[str, list[tuple[str, object]]] = {
         (
             "a digest exception cannot hide a different secret in the same file",
             control_digest_allowlist_cannot_hide_another_secret,
+        ),
+        (
+            "a historical invalid key fixture cannot hide a changed file",
+            control_changed_key_fixture_is_scanned,
         ),
         (
             "the authority documentation placeholder exception is exact",

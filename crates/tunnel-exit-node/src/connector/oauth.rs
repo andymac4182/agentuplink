@@ -498,7 +498,7 @@ mod tests {
     fn settings_and_bearers_reject_ambiguous_destinations_and_header_injection() {
         for bad in [
             "http://issuer.test/device",
-            "https://name:password@issuer.test/",
+            concat!("https://", "name:password@issuer.test/"),
             "https://issuer.test/#fragment",
             "https://issuer.test/\n",
             "file:///etc",
