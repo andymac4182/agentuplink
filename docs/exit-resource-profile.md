@@ -3012,6 +3012,16 @@ focused cancellation test passed. Locked offline checks compiled
 formatting passed. The authenticated stack samples and overload and
 rotation acceptance remain pending.
 
+Hosted validation at `c88c88fed` also passed the
+[macOS real-socket M1 job](https://github.com/andymac4182/agentuplink/actions/runs/53002299222/job/164111244446),
+including the Redis catalog, verified relay and exit paths, and
+partition and primary failover checks. The
+[Windows Rust job](https://github.com/andymac4182/agentuplink/actions/runs/53002299222/job/164111244600)
+passed format, lint, tests and example validation on that commit.
+These jobs used the default helper-off configuration of the original
+prototype. The enabled multiplexed helper still needs the
+[dedicated hosted Mac run](https://github.com/andymac4182/agentuplink/actions/runs/53004597859).
+
 The [multiplexed helper follow-up](experiments/multiplexed-tls-stack.patch)
 removes the single-handshake wait. Apply it after the isolated
 handoff patch or on `c88c88fed`. It uses one stack helper for the
