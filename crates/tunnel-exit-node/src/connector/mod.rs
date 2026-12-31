@@ -18,7 +18,7 @@ mod sealed;
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -29,7 +29,7 @@ use tunnel_connector::{
 };
 
 pub use crate::connect::{Rule, Rules};
-pub use approval::{Asked, Request, ask, leave};
+pub use approval::{Asked, Request, ask, ask_with_auth, leave};
 pub use direct::{Direct, From};
 pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
 pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder};
@@ -37,8 +37,9 @@ pub use oauth::SignIn;
 pub use sealed::Sealing;
 
 use crate::{
-    ClientError, ConnectConfig, ConnectOptions, ConnectionConfig, CredentialConfig, DeviceAuth,
-    HttpProxyConfig, LimitsConfig, LocalExport, LocalExportKind, Readiness,
+    ClientError, ClientExtensions, ConnectConfig, ConnectOptions, ConnectionConfig,
+    CredentialConfig, DeviceAuth, HttpProxyConfig, LimitsConfig, LocalExport, LocalExportKind,
+    Readiness,
     connect::{Opener, Places, follow},
     credentials::PinnedCredentials,
     http_forward::{HttpExport, HttpHandlers},
@@ -152,6 +153,20 @@ pub async fn run(
     observer: Arc<dyn Observer>,
     stop: CancellationToken,
 ) -> Result<(), String> {
+    run_with_extensions(options, ClientExtensions::default(), observer, stop).await
+}
+
+/// Serve until `stop`, using host-supplied credentials and HTTP handlers for
+/// every session while retaining the native connector retry loop.
+///
+/// # Errors
+/// A key or trusted CAs that cannot be used.
+pub async fn run_with_extensions(
+    options: ConnectorOptions,
+    extensions: ClientExtensions,
+    observer: Arc<dyn Observer>,
+    stop: CancellationToken,
+) -> Result<(), String> {
     observer.event(&Event::Started {
         protocol: PROTOCOL,
         version: env!("CARGO_PKG_VERSION"),
@@ -183,7 +198,7 @@ pub async fn run(
         }
         std::future::pending::<()>().await;
     };
-    let serve = serve(&options, &shared, &stop);
+    let serve = serve(&options, &extensions, &shared, &stop);
     let direct = async {
         match &shared.sealed {
             Some(sealed) => sealed.serve_directly(&*shared.observer).await,
@@ -230,6 +245,7 @@ async fn beat(shared: &Shared) {
 
 async fn serve(
     options: &ConnectorOptions,
+    extensions: &ClientExtensions,
     shared: &Arc<Shared>,
     stop: &CancellationToken,
 ) -> Result<(), String> {
@@ -251,6 +267,7 @@ async fn serve(
         ca_pem,
         tls,
         proxy: options.proxy.clone(),
+        extensions: extensions.clone(),
     };
 
     let mut waits = Waits::default();
@@ -410,6 +427,7 @@ struct Connector {
     ca_pem: Vec<u8>,
     tls: Arc<rustls::ClientConfig>,
     proxy: Option<String>,
+    extensions: ClientExtensions,
 }
 
 impl Connector {
@@ -475,9 +493,11 @@ impl Connector {
             let export = shared.opener.clone().export().map_err(failed)?;
             handlers = handlers.with_export(service.service_id.to_string(), export);
         }
-        let mut connection = crate::connect_with_http_handlers(options, handlers)
-            .await
-            .map_err(refused)?;
+        let hello_sent = AtomicBool::new(false);
+        let mut connection =
+            crate::connect_and_note_hello(options, handlers, &self.extensions, &hello_sent, None)
+                .await
+                .map_err(refused)?;
         tokio::select! {
             () = stop.cancelled() => {
                 let _ = tokio::time::timeout(STOP_BUDGET, connection.stop()).await;

@@ -155,6 +155,9 @@ pub struct HttpProxyService {
 pub const JOINS_PATH: &str = "/agentuplink/joins";
 /// `POST` `{"device_code": …}`: what the person said, a [`JoinAnswer`].
 pub const JOIN_RESULT_PATH: &str = "/agentuplink/joins/result";
+/// `POST` with a bearer: directly ask a trusted tenant policy to authorize a
+/// device and issue its connector token.
+pub const NATIVE_JOINS_PATH: &str = "/agentuplink/joins/native";
 
 /// What a device that has no token yet wants.
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize)]

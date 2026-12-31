@@ -8,11 +8,13 @@ use std::{path::Path, pin::Pin, sync::Arc};
 use axum::Router;
 use http::HeaderMap;
 use serde_json::{Map, Value};
-use tunnel_catalog::PublicAddress;
+use tunnel_catalog::{AddressAccess, PublicAddress};
+use tunnel_connector::LoopbackOrigin;
 pub use tunnel_http_forward::proxy::Options as HttpProxyOptions;
+use uuid::Uuid;
 
 use crate::{
-    identity::AccessError,
+    identity::{AccessError, Person},
     settings::TenantSettings,
     signin::Client,
     store::{HeldRequest, Store, StoreError},
@@ -20,6 +22,63 @@ use crate::{
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The checked service a device asks the host policy to authorize.
+#[derive(Clone, Copy, Debug)]
+pub struct NativeEnrollmentRequest<'a> {
+    pub device: Uuid,
+    pub fingerprint: &'a str,
+    pub name: &'a str,
+    pub origin: LoopbackOrigin,
+    pub access: AddressAccess,
+    pub webhooks: Option<&'a str>,
+}
+
+/// The identity and exact service exposure authorized by a host.
+///
+/// The relay requires each exposure field to equal the checked request before
+/// it reserves an address or issues a connector token. The person must already
+/// be remembered in the tenant's identity store; enrollment does not create or
+/// restore identity records.
+#[derive(Clone, Debug)]
+pub struct NativeEnrollmentAuthorization {
+    pub person: Person,
+    pub device: Uuid,
+    pub fingerprint: String,
+    pub name: String,
+    pub origin: LoopbackOrigin,
+    pub access: AddressAccess,
+    pub webhooks: Option<String>,
+}
+
+/// A host policy could not authenticate the bearer or could not answer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeEnrollmentError {
+    /// The bearer or the requested service is not authorized.
+    Rejected,
+    /// The policy could not make a decision now.
+    Unavailable,
+}
+
+/// Host supplied policy for authenticated native enrollment.
+///
+/// `trusted_issuer` must be the exact normalized issuer represented by
+/// `Person::issuer`. The policy must validate the bearer for this tenant and
+/// authorize the complete requested exposure, including the loopback origin,
+/// public access level and held webhook path. Its returned authorization is
+/// checked against the request before the relay issues a token. Return a
+/// `Person::seen_at` no earlier than the authentication represented by this
+/// bearer; the relay uses it to reject credentials predating sign-out. Never
+/// log or include the bearer in an error.
+pub trait NativeEnrollmentPolicy: Send + Sync {
+    fn trusted_issuer(&self) -> &str;
+
+    fn authorize<'a>(
+        &'a self,
+        bearer: &'a str,
+        request: NativeEnrollmentRequest<'a>,
+    ) -> BoxFuture<'a, Result<NativeEnrollmentAuthorization, NativeEnrollmentError>>;
+}
 
 /// One kind of adapter, as a tenant's file names it.
 pub trait Adapter: Send + Sync {
@@ -59,6 +118,12 @@ pub trait Adapter: Send + Sync {
 
 /// An adapter at work for one tenant.
 pub trait Opened: Send + Sync {
+    /// A policy for authenticated native enrollment. `None` keeps the route
+    /// closed; existing passkey and device-code enrollment remains available.
+    fn native_enrollment_policy(&self) -> Option<&dyn NativeEnrollmentPolicy> {
+        None
+    }
+
     /// The apps that sign people in here.
     fn clients(&self) -> Vec<Client> {
         Vec::new()

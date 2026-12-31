@@ -53,9 +53,13 @@ pub mod tunnels;
 mod unread;
 mod visit;
 
-pub use adapter::{Adapter, Opened};
+pub use adapter::{
+    Adapter, NativeEnrollmentAuthorization, NativeEnrollmentError, NativeEnrollmentPolicy,
+    NativeEnrollmentRequest, Opened,
+};
 pub use cluster::{Whereabouts, process_name};
 pub use config::{ConfigError, Connect, HttpForward, ServiceConfig};
+pub use identity::Person;
 pub use keys::{KeysError, State};
 pub use operator::Operator;
 pub use service::{RelayAccess, Service, StartError};
@@ -65,4 +69,5 @@ pub use settings::{
 };
 pub use store::{Store, StoreError, StoreTls};
 pub use tenant::Tenant;
+pub use tunnel_catalog::AddressAccess;
 pub use tunnels::{edge_profile, edge_user, edge_verifier, proxy_profile};

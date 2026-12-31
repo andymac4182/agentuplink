@@ -28,7 +28,7 @@ use chrono::Utc;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, header};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tunnel_connector::{JOIN_RESULT_PATH, JOINS_PATH, JoinAnswer, JoinRequest};
+use tunnel_connector::{JOIN_RESULT_PATH, JOINS_PATH, JoinAnswer, JoinRequest, NATIVE_JOINS_PATH};
 
 mod passkey;
 
@@ -282,6 +282,7 @@ pub fn token_routes() -> Router<Arc<Tenant>> {
         .route("/oauth/userinfo", get(user_information))
         .route("/oauth/device_authorization", post(device_authorization))
         .route(JOINS_PATH, post(ask_to_join))
+        .route(NATIVE_JOINS_PATH, post(ask_native_to_join))
         .route(JOIN_RESULT_PATH, post(join_result))
         .layer(DefaultBodyLimit::max(MAX_BODY))
 }
@@ -1376,6 +1377,159 @@ async fn ask_to_join(
     Ok(Json(shown))
 }
 
+/// Authorize a native device directly through the host's trusted policy.
+/// This path never creates or approves a passkey device-code request.
+async fn ask_native_to_join(
+    State(app): AppState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<JoinAnswer>, Response> {
+    let Some(adapter) = app.adapter.as_ref() else {
+        return Err(native_enrollment_disabled());
+    };
+    let Some(policy) = adapter.native_enrollment_policy() else {
+        return Err(native_enrollment_disabled());
+    };
+    let Some(bearer) = native_bearer(&headers) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "invalid_token" })),
+        )
+            .into_response());
+    };
+    let request: JoinRequest = serde_json::from_slice(&body)
+        .map_err(|_| join::problem("the request cannot be read").into_response())?;
+    let join = Join::check(request).map_err(|problem| join::problem(&problem).into_response())?;
+    if adapter.keeps_name(&join.name) {
+        return Err(join::problem(
+            "names of this form are given out by the server; choose another with --name",
+        )
+        .into_response());
+    }
+
+    let authorization = match policy
+        .authorize(bearer, join.native_enrollment_request())
+        .await
+    {
+        Ok(authorization) => authorization,
+        Err(crate::adapter::NativeEnrollmentError::Rejected) => {
+            return Err(native_policy_error(
+                crate::adapter::NativeEnrollmentError::Rejected,
+            ));
+        }
+        Err(crate::adapter::NativeEnrollmentError::Unavailable) => {
+            return Err(native_policy_error(
+                crate::adapter::NativeEnrollmentError::Unavailable,
+            ));
+        }
+    };
+
+    let trusted_issuer = policy.trusted_issuer();
+    if trusted_issuer.is_empty()
+        || trusted_issuer == passkeys::ISSUER
+        || authorization.person.issuer != trusted_issuer
+        || authorization.person.seen_at <= 0
+        || !join.matches_native_authorization(&authorization)
+        || !app.identity.admits(&authorization.person)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "access_denied" })),
+        )
+            .into_response());
+    }
+
+    // Native enrollment may use only an already remembered, currently allowed
+    // non-passkey identity. Do not call `remember` here: doing so could restore
+    // a person that was signed out, revoked, or forgotten after this bearer
+    // was issued.
+    let account = app.identity.account_of(&authorization.person);
+    let current = app
+        .identity
+        .person(&account)
+        .await
+        .map_err(|error| Refusal::from(error).into_response())?;
+    let Some(current) = current else {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "access_denied" })),
+        )
+            .into_response());
+    };
+    if current.issuer != trusted_issuer
+        || current.subject != authorization.person.subject
+        || !app.identity.admits(&current)
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "access_denied" })),
+        )
+            .into_response());
+    }
+    let allowed = app
+        .identity
+        .is_allowed_since(&account, authorization.person.seen_at)
+        .await
+        .map_err(|error| Refusal::from(error).into_response())?;
+    if !allowed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "access_denied" })),
+        )
+            .into_response());
+    }
+
+    match join
+        .reserve(&app, &account)
+        .await
+        .map_err(|error| Refusal::from(error).into_response())?
+    {
+        Ok(()) => Ok(Json(JoinAnswer::Approved {
+            token: app.connector_token(join.device),
+            hostname: app.public_host(&join.name),
+        })),
+        Err(problem) => Ok(Json(JoinAnswer::Refused { problem })),
+    }
+}
+
+fn native_bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer")
+        || token.is_empty()
+        || token.len() > 8192
+        || token.contains(',')
+        || token.bytes().any(|byte| byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(token)
+}
+
+fn native_enrollment_disabled() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({ "error": "native_enrollment_disabled" })),
+    )
+        .into_response()
+}
+
+fn native_policy_error(error: crate::adapter::NativeEnrollmentError) -> Response {
+    let (status, code) = match error {
+        crate::adapter::NativeEnrollmentError::Rejected => {
+            (StatusCode::UNAUTHORIZED, "invalid_token")
+        }
+        crate::adapter::NativeEnrollmentError::Unavailable => {
+            (StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable")
+        }
+    };
+    (status, Json(json!({ "error": code }))).into_response()
+}
+
 /// Give a device that was approved its address, once.
 async fn collect(app: &Tenant, id: &str) -> Result<(), Refusal> {
     let Some(device) = app.store.read::<Device>(id).await? else {
@@ -1652,5 +1806,43 @@ mod tests {
         assert_eq!(scopes(None).unwrap(), SCOPES.join(" "));
         assert_eq!(scopes(Some("email openid email")).unwrap(), "openid email");
         assert!(scopes(Some("openid admin")).is_none());
+    }
+
+    #[test]
+    fn native_enrollment_rejects_missing_or_ambiguous_bearers() {
+        let mut headers = HeaderMap::new();
+        assert!(native_bearer(&headers).is_none());
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        assert!(native_bearer(&headers).is_none());
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer one"),
+        );
+        headers.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer two"),
+        );
+        assert!(native_bearer(&headers).is_none());
+    }
+
+    #[test]
+    fn native_enrollment_refuses_by_default_and_rejects_policy_auth() {
+        struct DefaultOpened;
+        impl crate::adapter::Opened for DefaultOpened {
+            fn welcome(&self) -> String {
+                String::new()
+            }
+
+            fn router(&self, _tenant: &Arc<Tenant>) -> Result<Router, String> {
+                Ok(Router::new())
+            }
+        }
+
+        assert!(crate::adapter::Opened::native_enrollment_policy(&DefaultOpened).is_none());
+        assert_eq!(native_enrollment_disabled().status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            native_policy_error(crate::adapter::NativeEnrollmentError::Rejected).status(),
+            StatusCode::UNAUTHORIZED
+        );
     }
 }

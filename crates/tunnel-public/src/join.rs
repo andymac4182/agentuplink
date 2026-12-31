@@ -16,6 +16,7 @@ use tunnel_connector::{DeviceRequest, JoinRequest, LoopbackOrigin};
 use uuid::Uuid;
 
 use crate::{
+    adapter::{NativeEnrollmentAuthorization, NativeEnrollmentRequest},
     config::is_label,
     held,
     identity::AccessError,
@@ -70,6 +71,30 @@ impl Join {
 
     fn access(&self) -> AddressAccess {
         AddressAccess::parse(&self.access).unwrap_or(AddressAccess::Owner)
+    }
+
+    pub(crate) fn native_enrollment_request(&self) -> NativeEnrollmentRequest<'_> {
+        NativeEnrollmentRequest {
+            device: self.device,
+            fingerprint: &self.fingerprint,
+            name: &self.name,
+            origin: self.origin,
+            access: self.access(),
+            webhooks: (!self.webhooks.is_empty()).then_some(self.webhooks.as_str()),
+        }
+    }
+
+    pub(crate) fn matches_native_authorization(
+        &self,
+        authorization: &NativeEnrollmentAuthorization,
+    ) -> bool {
+        authorization.name == self.name
+            && authorization.device == self.device
+            && authorization.fingerprint == self.fingerprint
+            && authorization.origin == self.origin
+            && authorization.access == self.access()
+            && authorization.webhooks.as_deref()
+                == (!self.webhooks.is_empty()).then_some(self.webhooks.as_str())
     }
 
     /// The question to the person, as HTML.
@@ -198,5 +223,39 @@ mod tests {
         assert!(with(|it| it.access = "everyone".into()).is_err());
         assert!(with(|it| it.webhooks = Some("/".into())).is_err());
         assert!(with(|it| it.webhooks = Some("/hooks/../admin".into())).is_err());
+    }
+
+    #[test]
+    fn native_authorization_must_cover_the_exact_device_and_exposure() {
+        let join = Join::check(request(Uuid::from_u128(3))).unwrap();
+        let authorization = NativeEnrollmentAuthorization {
+            person: crate::Person {
+                issuer: "https://issuer.example".into(),
+                subject: "subject".into(),
+                verified: Vec::new(),
+                unverified: None,
+                email: None,
+                name: None,
+                picture: None,
+                seen_at: 1,
+                signed_out_at: 0,
+            },
+            device: join.device,
+            fingerprint: join.fingerprint.clone(),
+            name: join.name.clone(),
+            origin: join.origin,
+            access: join.access(),
+            webhooks: None,
+        };
+        assert!(join.matches_native_authorization(&authorization));
+        let mut changed = authorization.clone();
+        changed.access = AddressAccess::Service;
+        assert!(!join.matches_native_authorization(&changed));
+        changed = authorization.clone();
+        changed.webhooks = Some("/hooks".into());
+        assert!(!join.matches_native_authorization(&changed));
+        changed = authorization;
+        changed.device = Uuid::from_u128(4);
+        assert!(!join.matches_native_authorization(&changed));
     }
 }
