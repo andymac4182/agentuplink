@@ -6486,87 +6486,52 @@ async fn start_relay(
         .map_err(HarnessError::Io)?;
     let consumer_bind = consumer_listener.local_addr().map_err(HarnessError::Io)?;
     let device_bind = device_listener.local_addr().map_err(HarnessError::Io)?;
-    let mut config = ServeConfig {
-        consumer_bind,
-        device_bind,
-        device_masque: harness.device_masque,
-        device_masque_congestion: Default::default(),
-        device_tcp_congestion: Default::default(),
-        device_follow_network: false,
-        device_tcp_slow_start: Default::default(),
-        cloudfront: None,
-        protected_proxy: None,
-        oidc_issuer: harness.oidc.issuer.clone(),
-        oidc_audience: vec![harness.oidc.audience.clone()],
-        oidc_jwks_path: oidc_jwks_path.into(),
-        caller_verification: None,
-        redis_url_path: None,
-        redis_url: harness.redis.redis_url().to_owned(),
-        redis_namespace: harness.redis.namespace().to_owned(),
-        redis_cluster: None,
-        redis_tls_root_ca_path: None,
-        redis_tls_client_cert_path: None,
-        redis_tls_client_key_path: None,
-        device_tls_cert_chain: server_cert_path.clone(),
-        device_tls_private_key: server_key_path.clone(),
-        device_tls_client_ca: device_ca_path,
-        consumer_tls_cert_chain: server_cert_path,
-        consumer_tls_private_key: server_key_path,
-        consumer_tls_client_ca: None,
-        embedded: None,
-        proxy_terminated: None,
-        node_id: node.node_id.clone(),
-        boot_id: String::new(),
-        deployment_incarnation: fixture.deployment_incarnation.clone(),
-        max_devices: 1024,
-        max_devices_per_user: 16,
-        // The production fixture keeps the documented per-owner consumer
-        // admission bound; scenarios that need a narrower relay-global bound
-        // override `limits.max_pending_operations` below, and the effective
-        // per-owner bound is clamped to it.
-        max_pending_operations_per_owner: tunnel_relay::DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER,
-        max_queue_bytes: if harness.http_window_kib.is_standard() {
-            4 * 1024 * 1024
-        } else {
-            tunnel_relay::HttpWindow::RELAY_QUEUE_BYTES
-        },
-        max_streams_per_device: tunnel_relay::RelayLimits::default().max_streams_per_device,
-        max_pending_operations: tunnel_relay::RelayLimits::default().max_pending_operations,
-        max_waiting_calls: tunnel_relay::RelayLimits::default().max_waiting_calls,
-        max_waiting_per_exit: None,
-        exit_wait_ms: None,
-        new_call_reserve: None,
-        share_exit_between_callers: None,
-        exit_groups: Default::default(),
-        exit_group_list_ms: 0,
-        exit_group_move: false,
-        max_queue_messages: tunnel_relay::RelayLimits::default().max_queue_messages,
-        http_window_kib: harness.http_window_kib,
-        http_open_reservations: tunnel_relay::RelayLimits::default().http_open_reservations,
-        http_open_renew: false,
-        http_window_large_pool: false,
-        http_wide_credit_mib: tunnel_relay::DEFAULT_HTTP_WIDE_CREDIT_MIB,
-        http_open_profile: Default::default(),
-        // As an operator who sets nothing gets it.
-        http_body_zstd: tunnel_relay::RelayLimits::default().http_body_zstd,
-        // Except that every exit here is near.
-        http_body_zstd_min_rtt_ms: 0,
-        // And that a test machine is often busy.
-        http_body_zstd_max_busy_percent: 100,
-        rotation: harness.rotation_config(),
-        cluster: Some(cluster_config),
-        recovery: None,
-        http_forward: None,
-        public: None,
-        redis_restart_continuity_seconds: None,
-        redis_transport: None,
-        redis_restart_witness_path: None,
-        metrics_bind: None,
-        listener_max_connections: tunnel_transport::DEFAULT_MAX_CONCURRENT_HANDSHAKES,
-        listener_refusal_margin: tunnel_transport::DEFAULT_REFUSAL_MARGIN,
-        listener_turnover_max_age_seconds: tunnel_transport::DEFAULT_TURNOVER_MAX_AGE.as_secs(),
-        listener_turnover_max_requests: tunnel_transport::DEFAULT_TURNOVER_MAX_REQUESTS,
+    let mut config: ServeConfig = serde_json::from_value(serde_json::json!({
+        "redis_namespace": harness.redis.namespace(),
+    }))
+    .map_err(|error| HarnessError::Process(format!("building relay fixture config: {error}")))?;
+    config.consumer_bind = consumer_bind;
+    config.device_bind = device_bind;
+    config.device_masque = harness.device_masque;
+    config.oidc_issuer = harness.oidc.issuer.clone();
+    config.oidc_audience = vec![harness.oidc.audience.clone()];
+    config.oidc_jwks_path = oidc_jwks_path.into();
+    config.redis_url = harness.redis.redis_url().to_owned();
+    config.device_tls_cert_chain = server_cert_path.clone();
+    config.device_tls_private_key = server_key_path.clone();
+    config.device_tls_client_ca = device_ca_path;
+    config.consumer_tls_cert_chain = server_cert_path;
+    config.consumer_tls_private_key = server_key_path;
+    config.node_id = node.node_id.clone();
+    config.deployment_incarnation = fixture.deployment_incarnation.clone();
+    config.max_devices = 1024;
+    config.max_devices_per_user = 16;
+    // Scenarios that need a narrower relay-global bound override it below.
+    // The effective per-owner bound is clamped to the global bound.
+    config.max_pending_operations_per_owner =
+        tunnel_relay::DEFAULT_MAX_PENDING_OPERATIONS_PER_OWNER;
+    config.max_queue_bytes = if harness.http_window_kib.is_standard() {
+        4 * 1024 * 1024
+    } else {
+        tunnel_relay::HttpWindow::RELAY_QUEUE_BYTES
     };
+    let relay_limits = tunnel_relay::RelayLimits::default();
+    config.max_streams_per_device = relay_limits.max_streams_per_device;
+    config.max_pending_operations = relay_limits.max_pending_operations;
+    config.max_waiting_calls = relay_limits.max_waiting_calls;
+    config.exit_group_list_ms = 0;
+    config.max_queue_messages = relay_limits.max_queue_messages;
+    config.http_window_kib = harness.http_window_kib;
+    config.http_open_reservations = relay_limits.http_open_reservations;
+    config.http_open_renew = false;
+    config.http_window_large_pool = false;
+    config.http_wide_credit_mib = tunnel_relay::DEFAULT_HTTP_WIDE_CREDIT_MIB;
+    config.http_body_zstd = relay_limits.http_body_zstd;
+    // Every exit is near and the test machine may be busy.
+    config.http_body_zstd_min_rtt_ms = 0;
+    config.http_body_zstd_max_busy_percent = 100;
+    config.rotation = harness.rotation_config();
+    config.cluster = Some(cluster_config);
     if let Some(tune) = harness.tune_relay {
         tune(&node.node_id, &mut config);
     }
