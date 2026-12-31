@@ -326,7 +326,6 @@ impl PeerBackend for TestPeers {
             self.0.put_mask.fetch_or(1usize << index, Ordering::Relaxed);
         }
         self.0.puts.fetch_add(1, Ordering::Release);
-        self.0.put_started.store(true, Ordering::Release);
         if let Some(expected) = &self.0.expected_put
             && expected.as_ref() != hit.value.as_ref()
         {
@@ -336,6 +335,7 @@ impl PeerBackend for TestPeers {
             count: Arc::clone(&self.0.put_cancelled),
             armed: self.0.stall_put,
         };
+        self.0.put_started.store(true, Ordering::Release);
         if self.0.stall_put {
             pending::<()>().await;
         }
@@ -786,7 +786,16 @@ async fn stalled_maintenance_does_not_block_reads_and_cancellation_releases_put(
     assert_eq!(cached.value, b"source bytes".as_slice());
 
     task.abort();
-    let _ = task.await;
+    assert!(task.await.unwrap_err().is_cancelled());
+    // Dropping maintenance aborts its placement tasks. Tokio can drop a
+    // child future after the parent has already completed cancellation.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while peers.0.put_cancelled.load(Ordering::Relaxed) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the stalled replica write must be cancelled");
     assert_eq!(peers.0.put_cancelled.load(Ordering::Relaxed), 1);
     assert_eq!(peers.0.adverts.load(Ordering::Relaxed), 0);
 }

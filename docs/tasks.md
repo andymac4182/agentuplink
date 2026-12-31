@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-31T14:03:56+10:00
+Last updated: 2026-12-31T14:04:45+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -2210,6 +2210,7 @@ cargo test --workspace --locked
 | PERF-HOST-65 | [x] Compile the queue meter with its sibling policy module. | verified (local and hosted Linux) | Codex | The [Linux allocation check](https://github.com/andymac4182/agentuplink/actions/runs/52805009429/job/163466834123) at 74f6d5d49 passed the queue tests but could not resolve budget_policy.rs while compiling meter.rs on standard input. Retain the four counters, both feature layouts and the exact allocation assertions with a private target. At `b8ab63ae7` each layout passed four queue tests and the instrumented test. Short packets used zero heap allocations in both builds. The compact layout allocated 80 bytes for each isolated long packet and 112 for the coalesced input. The [Ubuntu CI job](https://github.com/andymac4182/agentuplink/actions/runs/52816203076/job/163519009638) passed the check for both allocation layouts. | 2026-12-31T13:06:49+10:00 |
 | PERF-HOST-66 | [x] Keep the virtual X server available across successive Electron test launches. | verified (local and hosted Electron) | Codex | In the [Linux utility job](https://github.com/andymac4182/agentuplink/actions/runs/52805009429/job/163466834652) a launch lost its display just after an earlier application exited. Other launches used the same display successfully. Preserve the sandbox, all seven runtime cases, exit checks and deadlines. At `080829a35` the Linux job passes `-noreset` to Xvfb. The workflow passed actionlint. All seven Electron cases passed in [Ubuntu CI](https://github.com/andymac4182/agentuplink/actions/runs/52816203076/job/163518911559) at 6e924c2c2, with the sandbox and original deadlines enabled. | 2026-12-31T13:06:49+10:00 |
 | PERF-HOST-67 | [ ] Check the TCP partition fixture for loss before shutdown. | in progress | Codex | The [Linux workspace run](https://github.com/andymac4182/agentuplink/actions/runs/52888486251/job/163734454177) completed all three exchanges and drained both forwarding workers, then failed after recording 24 dropped bytes. Check losses and buffers before closing the endpoints. Retain the dispatch counts, response checks and shutdown assertions. Report teardown losses separately and rerun the carrier suite. | — |
+| PERF-HOST-68 | [ ] Wait for the replica write to observe maintenance cancellation. | in progress | Codex | The [Windows workspace run](https://github.com/andymac4182/agentuplink/actions/runs/52888750045/job/163735331474) joined the aborted maintenance task before its child released a stalled put. Wait for the child's cancellation count under a deadline and retain the exact count and zero-advertisement assertions. | — |
 
 ### Idle connections on the relay
 
@@ -7093,3 +7094,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-31T14:01:39+10:00 | REDIS-RESP2-01 | Expanded conditional string and stream coverage | At `9b47a7c9b`, 190 tests and five fixture cleanup checks passed across two Valkey and three Redis versions. Both lanes also checked SUBSTR and XSETID on all five servers. Strict crate Clippy, 175 unit tests and 38 live macOS tests passed. |
 | 2026-12-31T13:59:15+10:00 | CRATE-24 | new scope (open) | Begin the remaining Meshmallow registry releases in dependency order. |
 | 2026-12-31T14:03:56+10:00 | E1-105 | new scope | Share the existing bounded CloudFront certificate decoder with hosts that explicitly select this wire format after authenticating the proxy. |
+| 2026-12-31T14:04:45+10:00 | PERF-HOST-68 | new scope | Wait for the replica write to observe maintenance cancellation. The [Windows workspace run](https://github.com/andymac4182/agentuplink/actions/runs/52888750045/job/163735331474) joined the aborted maintenance task before its child released a stalled put. Wait for the child's cancellation count under a deadline and retain the exact count and zero-advertisement assertions. |
