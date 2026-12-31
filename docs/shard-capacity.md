@@ -42,8 +42,10 @@ highest repeatable rate. If workers saturate or no higher rate fails,
 report only a lower bound. Retest smaller cache nodes separately.
 
 Run `python3 scripts/aws_relay_rates.py TRIAL --rate 1250` against the
-private AWS trial directory. The checker joins per-relay calls, exit
-observations and 4 Hz samples for a common 60-second window. Each relay
+private AWS trial directory. For a six-minute rotation check, use
+`--duration 360` on a matching capture. The checker joins per-relay
+calls, exit observations and 4 Hz samples over the entire common window
+(default 60 seconds). Each relay
 must meet the 1,000/s launch floor without failed calls, lost exits or a
 restart. For sizing, also require at least 99% of the offer on average and
 90% in every second. These are screening thresholds. Review latency,

@@ -61,7 +61,7 @@ def measure(calls, samples, exits, start, rate, duration=60, population=20_000):
                 launch_floor=floor_ok, sweep_pass=floor_ok and tracks_offer)
 
 
-def assess(directory, rate):
+def assess(directory, rate, duration=60):
     start = int((directory / "measure-start.txt").read_text())
     cluster = json.loads((directory / "capacity-hosts.json").read_text())["cluster"]
     instances = {i["Instance"]: i for i in json.loads(
@@ -75,8 +75,8 @@ def assess(directory, rate):
             return (directory / f"relay-{letter}-{name}").read_text()
         results[letter] = measure(json.loads(read("calls.json")),
                                   list(map(json.loads, read("metrics.jsonl").splitlines())),
-                                  list(map(json.loads, read("exits.jsonl").splitlines())), start, rate)
-    return dict(instance_type=hosts[0]["Type"], start=start, offered_per_relay=rate,
+                                  list(map(json.loads, read("exits.jsonl").splitlines())), start, rate, duration=duration)
+    return dict(instance_type=hosts[0]["Type"], start=start, duration=duration, offered_per_relay=rate,
                 relays=results, sweep_pass=all(r["sweep_pass"] for r in results.values()))
 
 
@@ -84,7 +84,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--rate", type=int, required=True)
+    parser.add_argument("--duration", type=int, default=60, help="measured seconds, excluding warmup (minimum 60)")
     args = parser.parse_args()
-    result = assess(args.directory, args.rate)
+    result = assess(args.directory, args.rate, args.duration)
     print(json.dumps(result, indent=2, allow_nan=False))
     raise SystemExit(0 if result["sweep_pass"] else 1)
