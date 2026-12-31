@@ -2619,6 +2619,24 @@ Combined ready heap was 2,077 KiB before opening benchmark streams,
 above the approximately 1,178 and 1,198 KiB open-heap targets. The
 checker exits 1 because every resource ratio is below 5×.
 
+#### Live allocations at dfcb42dcb
+
+Run one separate 64-stream fixture per build with 16 rounds at 1 KiB
+and `MallocStackLogging=1` on the two server processes. Capture
+`malloc_history PID -forkCorpse -allBySize` at the authenticated ready
+and open memory snapshots. These traces verified another 2,048
+echoes and are excluded from the timed comparison.
+
+The grouped stacks containing the relay's rustls deframer grew from
+120.2 to 450.2 KiB in both builds. The published exit's receive-history
+allocation stacks occupied 46 KiB while streams were open, down from
+256 KiB in the clean exit. The corresponding relay stacks fell from
+64 to 46 KiB. At ready, both relays showed 184.5 KiB in stacks that
+included the rustls client resumption store and 48 KiB in the Tokio
+runtime's Mio event allocation. Each process also showed 144.6 KiB in
+AWS-LC entropy allocation stacks. These are independently selected
+stack groups. Instrumentation changes the live heap totals.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
