@@ -1,0 +1,32 @@
+{
+  "cancellation": {
+    "backend_dispatches": 1,
+    "caller_response_observed": false,
+    "fixture_click_delta": 1,
+    "fresh_capture": true,
+    "lease_released": true,
+    "no_retry_observed_for_ms": 11000,
+    "ok": true
+  },
+  "cluster_proof": {
+    "active_generation": 2,
+    "ingress_node": "relay-b",
+    "ok": true,
+    "owner_node": "relay-a",
+    "post_rotation_requests": 23,
+    "pre_rotation_requests": 16,
+    "rotations_completed": 1
+  },
+  "completed_at": "2026-12-31T23:00:13Z",
+  "guest_cleanup_observed": true,
+  "guest_exit_and_deadman_revision": "55c2d04aada3a4e12c85e9932c9302073e492d31",
+  "host_relay_harness_revision": "15c9b7351c28937e94cab27220efe12725cb49a8",
+  "host_runner_revision": "7419ee3843478d5461f3e096f709851eda876c41",
+  "raw_evidence_sha256": {
+    "suite_log": "453f167f6b9f163f09d8c4669eeddda06ef162f2eec14150699dc92a57024381",
+    "verdict_json": "eeacd6d6fa4ea454a3abb8353e34bbf480b58635d04d25d7a44901fe32b703a4"
+  },
+  "schema_version": 1,
+  "started_at": "2026-12-31T22:58:34Z",
+  "suite_exit_status": 0
+}
