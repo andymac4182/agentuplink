@@ -1423,6 +1423,14 @@ before allocator rounding. Verify actual allocation classes, whole
 open heap and latency in the matched release comparison before
 considering retention.
 
+The [hosted macOS comparison](https://github.com/andymac4182/agentuplink/actions/runs/53011034506)
+builds control `dac6de249` and the patched relay on the same runner.
+It shares one exit and fixture binary between arms, records their
+hashes, and runs four alternating pairs on both workloads. This
+isolates the consumer change against its parent source. A retained
+candidate still requires the clean `1b1c6975b` comparison and the
+applicable correctness gates.
+
 #### Verification of local consumer tasks
 
 The first two new tests waited for a DATA frame when the fixture
