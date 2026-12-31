@@ -2762,6 +2762,53 @@ Ring used more instructions in every pair on this code path.
 The result supports leaving the production AWS-LC backend in
 place. The measurements apply to this host and in-memory workload.
 
+#### OpenSSL memory BIO record check
+
+The [OpenSSL fixture](experiments/openssl-record-cost/openssl-record-cost.c)
+uses stock OpenSSL 3.6.4 with verified synthetic peers and the same
+TLS 1.3 AES-256-GCM suite. A fixed in-memory BIO pair transports the
+records. Each iteration verifies the payload after three seals and
+three opens. The [driver](experiments/openssl-record-cost/compare.py)
+uses identical parent-process counter reads for this C fixture and
+the pinned optimized AWS-LC borrowed-plaintext fixture. It excludes
+the handshake and warm-up, then alternates order for four pairs at
+each size. The [16 samples](openssl-tls-record-samples.csv) verified
+8,192 iterations on arm64 macOS.
+
+| Payload | AWS-LC instructions | OpenSSL instructions | OpenSSL lower pairs |
+| --- | ---: | ---: | ---: |
+| 1 KiB | 32,845.5 | 50,496.8 | 0/4 |
+| 16 KiB | 327,177.8 | 358,621.4 | 0/4 |
+
+These figures include each fixture's TLS and buffering API. The
+OpenSSL read copies into a reusable caller buffer and the Rust
+fixture verifies borrowed plaintext. The result does not isolate the
+cryptographic primitive. It does not justify an OpenSSL provider
+change, and the production TLS configuration is unchanged.
+
+From the repository root, set `openssl_prefix` to the tested OpenSSL
+installation and `aws_lc_example` to the pinned `record_cost_backends`
+binary described above. Generate a fresh identity and run:
+
+```sh
+fixture_dir="$(mktemp -d)"
+fixture_source="$PWD/docs/experiments/openssl-record-cost"
+(
+  cd "$fixture_dir"
+  umask 077
+  "$openssl_prefix/bin/openssl" req -x509 -newkey ec \
+    -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 \
+    -subj '/CN=localhost' -addext 'subjectAltName=DNS:localhost' \
+    -keyout key.pem -out cert.pem
+  clang -std=c11 -O3 -Wall -Wextra -Werror -I"$openssl_prefix/include" \
+    "$fixture_source/openssl-record-cost.c" -L"$openssl_prefix/lib" \
+    -Wl,-rpath,"$openssl_prefix/lib" -lssl -lcrypto -o openssl-record-cost
+)
+PYTHONPATH="$PWD/scripts" python3 -B "$fixture_source/compare.py" \
+  "$aws_lc_example" "$fixture_dir/openssl-record-cost" \
+  "$fixture_dir/cert.pem" "$fixture_dir/key.pem"
+```
+
 #### Record packing and instruction cost
 
 The [packed record screen](tls-packed-record-samples.csv) uses the
