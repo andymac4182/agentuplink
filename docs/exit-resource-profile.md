@@ -2632,6 +2632,27 @@ used 32,859.9 instructions at 1 KiB and 327,136.9 at 16 KiB.
 ChaCha20-Poly1305 used more instructions in every suite pair.
 Both experiments leave the production suite preferences unchanged.
 
+To reproduce the two tables, apply the
+[tooling patch](experiments/tls-record-probes.patch) to a detached
+worktree at `dffe5fabe`. The example generates a disposable test
+identity at runtime. Build and run through MBX on arm64 macOS with
+Python 3.13. Use the release binaries and run the two comparisons
+without other timed workloads.
+
+```sh
+export PATH="$HOME/Library/Application Support/mbx/bin:$HOME/.local/bin:$PATH"
+test "$(command -v cargo)" = "$HOME/Library/Application Support/mbx/bin/cargo"
+cargo build --release --locked -p tunnel-transport \
+  --example record_cost --example record_cost_receive_modes
+record_bin="$PWD/target/release/examples/record_cost_receive_modes"
+record_results=$(mktemp -d "${TMPDIR:-/tmp}/uplink-record-results.XXXXXXXX")
+mbx reserve --cpus 2 -- python3 -IB scripts/record-cost-probes/compare.py \
+  "$PWD" "$record_bin" > "$record_results/receive-modes.csv"
+mbx reserve --cpus 2 -- python3 -IB scripts/record-cost-probes/compare-existing-suites.py \
+  "$PWD" "$record_bin" > "$record_results/existing-suites.csv"
+python3 -IB scripts/record-cost-probes/summarize.py "$record_results"
+```
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)

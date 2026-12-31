@@ -1,0 +1,901 @@
+diff --git a/crates/tunnel-transport/examples/record_cost.rs b/crates/tunnel-transport/examples/record_cost.rs
+new file mode 100644
+index 000000000..366a7dd02
+--- /dev/null
++++ b/crates/tunnel-transport/examples/record_cost.rs
+@@ -0,0 +1,288 @@
++//! In-memory TLS 1.3 record cost for the byte volume of one echo.
++//! See docs/exit-resource-profile.md for the scope and counter protocol.
++use std::{
++    io::{Read, Write},
++    sync::Arc,
++};
++
++use rustls::{ClientConfig, ClientConnection, Connection, RootCertStore, ServerConnection};
++
++fn endpoint_configs() -> (Arc<ClientConfig>, Arc<rustls::ServerConfig>) {
++    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
++    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
++        .expect("parameters")
++        .self_signed(&key)
++        .expect("certificate");
++    let config = tunnel_transport::load_consumer_server_config_from_pem(
++        cert.pem().as_bytes(),
++        key.serialize_pem().as_bytes(),
++        None,
++    )
++    .expect("server config");
++    let mut roots = RootCertStore::empty();
++    roots.add(cert.der().clone()).expect("root");
++    let mut client =
++        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
++            .with_protocol_versions(&[&rustls::version::TLS13])
++            .expect("TLS 1.3")
++            .with_root_certificates(roots)
++            .with_no_client_auth();
++    client.alpn_protocols = vec![b"http/1.1".to_vec()];
++    (Arc::new(client), config)
++}
++
++fn endpoints() -> (Connection, Connection) {
++    let (client, config) = endpoint_configs();
++    let name = "localhost".try_into().expect("name");
++    (
++        ClientConnection::new(client, name).expect("client").into(),
++        ServerConnection::new(config).expect("server").into(),
++    )
++}
++
++fn transfer(from: &mut Connection, to: &mut Connection, wire: &mut Vec<u8>, mut reply: &mut [u8]) {
++    wire.clear();
++    while from.wants_write() {
++        assert_ne!(from.write_tls(wire).expect("TLS write"), 0);
++    }
++    let mut input = wire.as_slice();
++    while !input.is_empty() {
++        assert_ne!(to.read_tls(&mut input).expect("TLS read"), 0);
++        let ready = to.process_new_packets().expect("process record");
++        let (chunk, rest) = reply.split_at_mut(ready.plaintext_bytes_to_read());
++        to.reader().read_exact(chunk).expect("read body");
++        reply = rest;
++    }
++    assert!(reply.is_empty());
++}
++
++fn main() {
++    let mut args = std::env::args().skip(1);
++    let size: usize = args.next().expect("bytes").parse().expect("bytes");
++    let rounds: u32 = args.next().expect("rounds").parse().expect("rounds");
++    assert!((12..=65536).contains(&size));
++    match args.next().as_deref() {
++        Some("unbuffered") => {
++            assert!(args.next().is_none());
++            unbuffered(size, rounds);
++            return;
++        }
++        None => {}
++        Some(mode) => panic!("unexpected mode: {mode}"),
++    }
++    let (mut client, mut server) = endpoints();
++    let mut wire = Vec::new();
++    for _ in 0..16 {
++        transfer(&mut client, &mut server, &mut wire, &mut []);
++        transfer(&mut server, &mut client, &mut wire, &mut []);
++        if !client.wants_write() && !server.wants_write() {
++            break;
++        }
++    }
++    assert!(!client.is_handshaking() && !server.is_handshaking());
++    let suite = client.negotiated_cipher_suite().expect("suite").suite();
++    let mut body = vec![0x55; size];
++    let mut reply = vec![0; size];
++    // Three seals and three opens across the two servers per echo.
++    // Exclude the consumer process, framing, ACKs and network scheduling.
++    let mut exchange = |seq: u32| {
++        for leg in 0..3 {
++            let (from, to) = if leg == 1 {
++                (&mut client, &mut server)
++            } else {
++                (&mut server, &mut client)
++            };
++            body[..4].copy_from_slice(&seq.to_be_bytes());
++            body[4] = leg;
++            from.writer().write_all(&body).expect("write body");
++            transfer(from, to, &mut wire, &mut reply);
++            assert_eq!(body, reply);
++        }
++    };
++    run_sample(suite, rounds, &mut exchange);
++}
++
++fn run_sample(suite: rustls::CipherSuite, rounds: u32, mut exchange: impl FnMut(u32)) {
++    for i in 0..16 {
++        exchange(i);
++    }
++    println!("ready {suite:?}");
++    assert_eq!(
++        std::io::stdin()
++            .lines()
++            .next()
++            .expect("start")
++            .expect("line"),
++        "start"
++    );
++    for i in 0..rounds {
++        exchange(i);
++    }
++    println!("verified {rounds}");
++    assert_eq!(
++        std::io::stdin()
++            .lines()
++            .next()
++            .expect("stop")
++            .expect("line"),
++        "stop"
++    );
++}
++
++const WIRE_CAPACITY: usize = 128 * 1024;
++
++enum Endpoint {
++    Client(rustls::client::UnbufferedClientConnection),
++    Server(rustls::server::UnbufferedServerConnection),
++}
++
++impl Endpoint {
++    fn process<'c, 'i>(&'c mut self, input: &'i mut [u8], output: &mut RecordIo<'_>) -> bool {
++        match self {
++            Self::Client(connection) => handle_state(connection.process_tls_records(input), output),
++            Self::Server(connection) => handle_state(connection.process_tls_records(input), output),
++        }
++    }
++
++    fn suite(&self) -> rustls::CipherSuite {
++        match self {
++            Self::Client(connection) => connection.negotiated_cipher_suite(),
++            Self::Server(connection) => connection.negotiated_cipher_suite(),
++        }
++        .expect("suite")
++        .suite()
++    }
++}
++
++struct RecordIo<'a> {
++    discarded: usize,
++    written: usize,
++    copied: usize,
++    wire: &'a mut [u8],
++    body: &'a [u8],
++    reply: &'a mut [u8],
++}
++
++fn handle_state<Data>(
++    status: rustls::unbuffered::UnbufferedStatus<'_, '_, Data>,
++    io: &mut RecordIo<'_>,
++) -> bool {
++    use rustls::unbuffered::ConnectionState;
++
++    io.discarded += status.discard;
++    match status.state.expect("process TLS records") {
++        ConnectionState::ReadTraffic(mut traffic) => {
++            while let Some(record) = traffic.next_record() {
++                let record = record.expect("read authenticated record");
++                io.discarded += record.discard;
++                let end = io.copied + record.payload.len();
++                io.reply[io.copied..end].copy_from_slice(record.payload);
++                io.copied = end;
++            }
++            false
++        }
++        ConnectionState::EncodeTlsData(mut handshake) => {
++            io.written += handshake
++                .encode(&mut io.wire[io.written..])
++                .expect("encode handshake");
++            false
++        }
++        ConnectionState::TransmitTlsData(handshake) => {
++            // The output slice is the peer's in-memory inbox.
++            assert!(io.written > 0);
++            handshake.done();
++            false
++        }
++        ConnectionState::WriteTraffic(mut traffic) => {
++            if !io.body.is_empty() {
++                io.written += traffic
++                    .encrypt(io.body, &mut io.wire[io.written..])
++                    .expect("write record");
++            }
++            true
++        }
++        ConnectionState::BlockedHandshake => true,
++        other => panic!("unexpected record state: {other:?}"),
++    }
++}
++
++fn pump(
++    endpoint: &mut Endpoint,
++    input: &mut [u8],
++    wire: &mut [u8],
++    body: &[u8],
++    reply: &mut [u8],
++) -> usize {
++    let mut io = RecordIo {
++        discarded: 0,
++        written: 0,
++        copied: 0,
++        wire,
++        body,
++        reply,
++    };
++    while !endpoint.process(&mut input[io.discarded..], &mut io) {}
++    assert_eq!(io.discarded, input.len());
++    assert_eq!(io.copied, io.reply.len());
++    io.written
++}
++
++fn unbuffered(size: usize, rounds: u32) {
++    let (client, server) = endpoint_configs();
++    let name = "localhost".try_into().expect("name");
++    let mut client = Endpoint::Client(
++        rustls::client::UnbufferedClientConnection::new(client, name).expect("client"),
++    );
++    let mut server =
++        Endpoint::Server(rustls::server::UnbufferedServerConnection::new(server).expect("server"));
++    let mut to_server = vec![0; WIRE_CAPACITY];
++    let mut to_client = vec![0; WIRE_CAPACITY];
++    let mut client_input = 0;
++    for _ in 0..16 {
++        let server_input = pump(
++            &mut client,
++            &mut to_client[..client_input],
++            &mut to_server,
++            &[],
++            &mut [],
++        );
++        client_input = pump(
++            &mut server,
++            &mut to_server[..server_input],
++            &mut to_client,
++            &[],
++            &mut [],
++        );
++        if client_input == 0 && server_input == 0 {
++            break;
++        }
++    }
++    assert_eq!(client_input, 0);
++    let suite = client.suite();
++    assert_eq!(suite, server.suite());
++    let mut body = vec![0x55; size];
++    let mut reply = vec![0; size];
++    let mut exchange = |seq: u32| {
++        for leg in 0..3 {
++            let (from, to) = if leg == 1 {
++                (&mut client, &mut server)
++            } else {
++                (&mut server, &mut client)
++            };
++            body[..4].copy_from_slice(&seq.to_be_bytes());
++            body[4] = leg;
++            let available = pump(from, &mut [], &mut to_server, &body, &mut []);
++            assert!(available > 0);
++            let output = pump(
++                to,
++                &mut to_server[..available],
++                &mut to_client,
++                &[],
++                &mut reply,
++            );
++            assert_eq!(output, 0);
++            assert_eq!(body, reply);
++        }
++    };
++    run_sample(suite, rounds, &mut exchange);
++}
+diff --git a/crates/tunnel-transport/examples/record_cost_receive_modes.rs b/crates/tunnel-transport/examples/record_cost_receive_modes.rs
+new file mode 100644
+index 000000000..f8a824d6a
+--- /dev/null
++++ b/crates/tunnel-transport/examples/record_cost_receive_modes.rs
+@@ -0,0 +1,327 @@
++//! In-memory TLS 1.3 record cost for the byte volume of one echo.
++//! See docs/exit-resource-profile.md for the scope and counter protocol.
++use std::{
++    io::{Read, Write},
++    sync::Arc,
++};
++
++use rustls::{ClientConfig, ClientConnection, Connection, RootCertStore, ServerConnection};
++
++fn endpoint_configs() -> (Arc<ClientConfig>, Arc<rustls::ServerConfig>) {
++    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("key");
++    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
++        .expect("parameters")
++        .self_signed(&key)
++        .expect("certificate");
++    let config = tunnel_transport::load_consumer_server_config_from_pem(
++        cert.pem().as_bytes(),
++        key.serialize_pem().as_bytes(),
++        None,
++    )
++    .expect("server config");
++    let mut roots = RootCertStore::empty();
++    roots.add(cert.der().clone()).expect("root");
++    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
++    if let Some(requested) = std::env::var_os("AGENTUPLINK_RECORD_TLS_SUITE") {
++        let suite = match requested.to_str() {
++            Some("aes256-gcm") => rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
++            Some("chacha20-poly1305") => rustls::CipherSuite::TLS13_CHACHA20_POLY1305_SHA256,
++            _ => panic!("unknown record-probe suite"),
++        };
++        provider
++            .cipher_suites
++            .retain(|candidate| candidate.suite() == suite);
++        assert_eq!(provider.cipher_suites.len(), 1, "suite is unavailable");
++    }
++    let mut client = ClientConfig::builder_with_provider(provider.into())
++        .with_protocol_versions(&[&rustls::version::TLS13])
++        .expect("TLS 1.3")
++        .with_root_certificates(roots)
++        .with_no_client_auth();
++    client.alpn_protocols = vec![b"http/1.1".to_vec()];
++    (Arc::new(client), config)
++}
++
++fn endpoints() -> (Connection, Connection) {
++    let (client, config) = endpoint_configs();
++    let name = "localhost".try_into().expect("name");
++    (
++        ClientConnection::new(client, name).expect("client").into(),
++        ServerConnection::new(config).expect("server").into(),
++    )
++}
++
++fn transfer(from: &mut Connection, to: &mut Connection, wire: &mut Vec<u8>, mut reply: &mut [u8]) {
++    wire.clear();
++    while from.wants_write() {
++        assert_ne!(from.write_tls(wire).expect("TLS write"), 0);
++    }
++    let mut input = wire.as_slice();
++    while !input.is_empty() {
++        assert_ne!(to.read_tls(&mut input).expect("TLS read"), 0);
++        let ready = to.process_new_packets().expect("process record");
++        let (chunk, rest) = reply.split_at_mut(ready.plaintext_bytes_to_read());
++        to.reader().read_exact(chunk).expect("read body");
++        reply = rest;
++    }
++    assert!(reply.is_empty());
++}
++
++fn main() {
++    let mut args = std::env::args().skip(1);
++    let size: usize = args.next().expect("bytes").parse().expect("bytes");
++    let rounds: u32 = args.next().expect("rounds").parse().expect("rounds");
++    assert!((12..=65536).contains(&size));
++    match args.next().as_deref() {
++        Some(mode @ ("unbuffered" | "unbuffered-borrowed")) => {
++            assert!(args.next().is_none());
++            unbuffered(size, rounds, mode == "unbuffered-borrowed");
++            return;
++        }
++        None => {}
++        Some(mode) => panic!("unexpected mode: {mode}"),
++    }
++    let (mut client, mut server) = endpoints();
++    let mut wire = Vec::new();
++    for _ in 0..16 {
++        transfer(&mut client, &mut server, &mut wire, &mut []);
++        transfer(&mut server, &mut client, &mut wire, &mut []);
++        if !client.wants_write() && !server.wants_write() {
++            break;
++        }
++    }
++    assert!(!client.is_handshaking() && !server.is_handshaking());
++    let suite = client.negotiated_cipher_suite().expect("suite").suite();
++    let mut body = vec![0x55; size];
++    let mut reply = vec![0; size];
++    // Three seals and three opens across the two servers per echo.
++    // Exclude the consumer process, framing, ACKs and network scheduling.
++    let mut exchange = |seq: u32| {
++        for leg in 0..3 {
++            let (from, to) = if leg == 1 {
++                (&mut client, &mut server)
++            } else {
++                (&mut server, &mut client)
++            };
++            body[..4].copy_from_slice(&seq.to_be_bytes());
++            body[4] = leg;
++            from.writer().write_all(&body).expect("write body");
++            transfer(from, to, &mut wire, &mut reply);
++            assert_eq!(body, reply);
++        }
++    };
++    run_sample(suite, rounds, &mut exchange);
++}
++
++fn run_sample(suite: rustls::CipherSuite, rounds: u32, mut exchange: impl FnMut(u32)) {
++    for i in 0..16 {
++        exchange(i);
++    }
++    println!("ready {suite:?}");
++    assert_eq!(
++        std::io::stdin()
++            .lines()
++            .next()
++            .expect("start")
++            .expect("line"),
++        "start"
++    );
++    for i in 0..rounds {
++        exchange(i);
++    }
++    println!("verified {rounds}");
++    assert_eq!(
++        std::io::stdin()
++            .lines()
++            .next()
++            .expect("stop")
++            .expect("line"),
++        "stop"
++    );
++}
++
++const WIRE_CAPACITY: usize = 128 * 1024;
++
++enum Endpoint {
++    Client(rustls::client::UnbufferedClientConnection),
++    Server(rustls::server::UnbufferedServerConnection),
++}
++
++impl Endpoint {
++    fn process<'c, 'i>(&'c mut self, input: &'i mut [u8], output: &mut RecordIo<'_>) -> bool {
++        match self {
++            Self::Client(connection) => handle_state(connection.process_tls_records(input), output),
++            Self::Server(connection) => handle_state(connection.process_tls_records(input), output),
++        }
++    }
++
++    fn suite(&self) -> rustls::CipherSuite {
++        match self {
++            Self::Client(connection) => connection.negotiated_cipher_suite(),
++            Self::Server(connection) => connection.negotiated_cipher_suite(),
++        }
++        .expect("suite")
++        .suite()
++    }
++}
++
++enum Receive<'a> {
++    Copy(&'a mut [u8]),
++    Verify(&'a [u8]),
++}
++
++impl Receive<'_> {
++    fn len(&self) -> usize {
++        match self {
++            Self::Copy(reply) => reply.len(),
++            Self::Verify(expected) => expected.len(),
++        }
++    }
++
++    fn accept(&mut self, offset: usize, payload: &[u8]) {
++        let end = offset + payload.len();
++        match self {
++            Self::Copy(reply) => reply[offset..end].copy_from_slice(payload),
++            Self::Verify(expected) => assert_eq!(&expected[offset..end], payload),
++        }
++    }
++}
++
++struct RecordIo<'a> {
++    discarded: usize,
++    written: usize,
++    received: usize,
++    wire: &'a mut [u8],
++    body: &'a [u8],
++    receive: Receive<'a>,
++}
++
++fn handle_state<Data>(
++    status: rustls::unbuffered::UnbufferedStatus<'_, '_, Data>,
++    io: &mut RecordIo<'_>,
++) -> bool {
++    use rustls::unbuffered::ConnectionState;
++
++    io.discarded += status.discard;
++    match status.state.expect("process TLS records") {
++        ConnectionState::ReadTraffic(mut traffic) => {
++            while let Some(record) = traffic.next_record() {
++                let record = record.expect("read authenticated record");
++                io.discarded += record.discard;
++                io.receive.accept(io.received, record.payload);
++                io.received += record.payload.len();
++            }
++            false
++        }
++        ConnectionState::EncodeTlsData(mut handshake) => {
++            io.written += handshake
++                .encode(&mut io.wire[io.written..])
++                .expect("encode handshake");
++            false
++        }
++        ConnectionState::TransmitTlsData(handshake) => {
++            // The output slice is the peer's in-memory inbox.
++            assert!(io.written > 0);
++            handshake.done();
++            false
++        }
++        ConnectionState::WriteTraffic(mut traffic) => {
++            if !io.body.is_empty() {
++                io.written += traffic
++                    .encrypt(io.body, &mut io.wire[io.written..])
++                    .expect("write record");
++            }
++            true
++        }
++        ConnectionState::BlockedHandshake => true,
++        other => panic!("unexpected record state: {other:?}"),
++    }
++}
++
++fn pump(
++    endpoint: &mut Endpoint,
++    input: &mut [u8],
++    wire: &mut [u8],
++    body: &[u8],
++    receive: Receive<'_>,
++) -> usize {
++    let mut io = RecordIo {
++        discarded: 0,
++        written: 0,
++        received: 0,
++        wire,
++        body,
++        receive,
++    };
++    while !endpoint.process(&mut input[io.discarded..], &mut io) {}
++    assert_eq!(io.discarded, input.len());
++    assert_eq!(io.received, io.receive.len());
++    io.written
++}
++
++fn unbuffered(size: usize, rounds: u32, borrowed: bool) {
++    let (client, server) = endpoint_configs();
++    let name = "localhost".try_into().expect("name");
++    let mut client = Endpoint::Client(
++        rustls::client::UnbufferedClientConnection::new(client, name).expect("client"),
++    );
++    let mut server =
++        Endpoint::Server(rustls::server::UnbufferedServerConnection::new(server).expect("server"));
++    let mut to_server = vec![0; WIRE_CAPACITY];
++    let mut to_client = vec![0; WIRE_CAPACITY];
++    let mut client_input = 0;
++    for _ in 0..16 {
++        let server_input = pump(
++            &mut client,
++            &mut to_client[..client_input],
++            &mut to_server,
++            &[],
++            Receive::Copy(&mut []),
++        );
++        client_input = pump(
++            &mut server,
++            &mut to_server[..server_input],
++            &mut to_client,
++            &[],
++            Receive::Copy(&mut []),
++        );
++        if client_input == 0 && server_input == 0 {
++            break;
++        }
++    }
++    assert_eq!(client_input, 0);
++    let suite = client.suite();
++    assert_eq!(suite, server.suite());
++    let mut body = vec![0x55; size];
++    let mut reply = vec![0; size];
++    let mut exchange = |seq: u32| {
++        for leg in 0..3 {
++            let (from, to) = if leg == 1 {
++                (&mut client, &mut server)
++            } else {
++                (&mut server, &mut client)
++            };
++            body[..4].copy_from_slice(&seq.to_be_bytes());
++            body[4] = leg;
++            let available = pump(from, &mut [], &mut to_server, &body, Receive::Copy(&mut []));
++            assert!(available > 0);
++            let receive = if borrowed {
++                Receive::Verify(&body)
++            } else {
++                Receive::Copy(&mut reply)
++            };
++            let output = pump(
++                to,
++                &mut to_server[..available],
++                &mut to_client,
++                &[],
++                receive,
++            );
++            assert_eq!(output, 0);
++            if !borrowed {
++                assert_eq!(body, reply);
++            }
++        }
++    };
++    run_sample(suite, rounds, &mut exchange);
++}
+diff --git a/scripts/record-cost-probes/compare-existing-suites.py b/scripts/record-cost-probes/compare-existing-suites.py
+new file mode 100644
+index 000000000..cdaad2025
+--- /dev/null
++++ b/scripts/record-cost-probes/compare-existing-suites.py
+@@ -0,0 +1,48 @@
++"""Compare two enabled suites with the same verified TLS 1.3 record path."""
++import argparse
++import csv
++import os
++from pathlib import Path
++import sys
++
++SUITES = (
++    ("aes256-gcm", "TLS13_AES_256_GCM_SHA384"),
++    ("chacha20-poly1305", "TLS13_CHACHA20_POLY1305_SHA256"),
++)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("checkout", type=Path)
++    parser.add_argument("binary", type=Path)
++    args = parser.parse_args()
++    if sys.platform != "darwin":
++        parser.error("requires macOS process counters")
++    sys.path.insert(0, str(args.checkout.resolve() / "scripts"))
++    from record_cost import libproc, sample
++
++    binary = args.binary.resolve()
++    if not binary.is_file() or not os.access(binary, os.X_OK):
++        parser.error("binary must name the release record probe")
++    os.environ["AGENTUPLINK_RECORD_PROBE"] = str(binary)
++    wrapper = Path(__file__).resolve().with_name("unbuffered-borrowed")
++    counters = libproc()
++    writer = None
++    for pair in range(1, 5):
++        order = 1 if pair % 2 else -1
++        for size in (1024, 16384)[::order]:
++            for name, expected in SUITES[::order]:
++                os.environ["AGENTUPLINK_RECORD_TLS_SUITE"] = name
++                result = sample(counters, wrapper, size, 4096)
++                if result["suite"] != expected:
++                    raise RuntimeError(f"expected {expected}, negotiated {result['suite']}")
++                row = dict(pair=pair, payload_bytes=size, count=4096, **result)
++                if writer is None:
++                    writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")
++                    writer.writeheader()
++                writer.writerow(row)
++                sys.stdout.flush()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/record-cost-probes/compare.py b/scripts/record-cost-probes/compare.py
+new file mode 100644
+index 000000000..b646e3bef
+--- /dev/null
++++ b/scripts/record-cost-probes/compare.py
+@@ -0,0 +1,48 @@
++"""Measure verified in-place plaintext reads against copying the same records."""
++import argparse
++import csv
++import os
++from pathlib import Path
++import sys
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("checkout", type=Path)
++    parser.add_argument("binary", type=Path)
++    args = parser.parse_args()
++    if sys.platform != "darwin":
++        parser.error("requires macOS process counters")
++    sys.path.insert(0, str(args.checkout.resolve() / "scripts"))
++    from record_cost import libproc, sample
++
++    binary = args.binary.resolve()
++    if not binary.is_file() or not os.access(binary, os.X_OK):
++        parser.error("binary must name the executable containing both receive modes")
++    os.environ["AGENTUPLINK_RECORD_PROBE"] = str(binary)
++    os.environ.pop("AGENTUPLINK_RECORD_TLS_SUITE", None)
++    directory = Path(__file__).resolve().parent
++    wrappers = {
++        "copy": directory / "unbuffered-copy",
++        "borrowed": directory / "unbuffered-borrowed",
++    }
++    counters = libproc()
++    writer = None
++    for pair in range(1, 5):
++        order = 1 if pair % 2 else -1
++        for size in (1024, 16384)[::order]:
++            results = [(mode, sample(counters, wrappers[mode], size, 4096))
++                       for mode in tuple(wrappers)[::order]]
++            if results[0][1]["suite"] != results[1][1]["suite"]:
++                raise RuntimeError("the paired receive modes negotiated different TLS suites")
++            for mode, result in results:
++                row = dict(pair=pair, receive=mode, payload_bytes=size, count=4096, **result)
++                if writer is None:
++                    writer = csv.DictWriter(sys.stdout, fieldnames=row, lineterminator="\n")
++                    writer.writeheader()
++                writer.writerow(row)
++            sys.stdout.flush()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/record-cost-probes/summarize.py b/scripts/record-cost-probes/summarize.py
+new file mode 100644
+index 000000000..a69bea963
+--- /dev/null
++++ b/scripts/record-cost-probes/summarize.py
+@@ -0,0 +1,53 @@
++"""Summarize the in-memory TLS instruction screens without scoring the product."""
++import argparse
++from collections import defaultdict
++import csv
++from pathlib import Path
++from statistics import median
++
++PAYLOADS = (1024, 16384)
++PASSES = 4096
++
++
++def comparison(path, field, modes):
++    groups = defaultdict(dict)
++    with path.open(newline="") as stream:
++        for row in csv.DictReader(stream):
++            payload, pair, count = (int(row[name]) for name in ("payload_bytes", "pair", "count"))
++            mode = row[field]
++            if payload not in PAYLOADS or pair not in range(1, 5) or count != PASSES or mode not in modes:
++                raise ValueError(f"unexpected sample at {path.name}: {payload}, {pair}, {mode}, {count}")
++            group = groups[payload, pair]
++            if mode in group or int(row["instructions"]) < 1:
++                raise ValueError("duplicate mode or invalid instruction count")
++            group[mode] = row
++
++    for payload in PAYLOADS:
++        by_mode = {mode: [] for mode in modes}
++        for pair in range(1, 5):
++            group = groups[payload, pair]
++            if group.keys() != set(modes):
++                raise ValueError(f"missing mode for {payload} bytes in pair {pair}")
++            if field == "receive" and len({row["suite"] for row in group.values()}) != 1:
++                raise ValueError(f"suite differs between receive modes in pair {pair}")
++            for mode, row in group.items():
++                by_mode[mode].append(int(row["instructions"]) / PASSES)
++        left, right = (by_mode[mode] for mode in modes)
++        wins = sum(b < a for a, b in zip(left, right, strict=True))
++        base, trial = median(left), median(right)
++        print(f"{payload:>5} bytes | {modes[0]} {base:,.1f} | {modes[1]} {trial:,.1f} "
++              f"| {base / trial:.3f}× | lower in {wins}/4 pairs")
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("results", type=Path)
++    args = parser.parse_args()
++    print("Retired instructions per verified in-memory iteration of three seals and three opens.")
++    comparison(args.results / "receive-modes.csv", "receive", ("copy", "borrowed"))
++    comparison(args.results / "existing-suites.csv", "suite",
++               ("TLS13_AES_256_GCM_SHA384", "TLS13_CHACHA20_POLY1305_SHA256"))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/scripts/record-cost-probes/unbuffered-borrowed b/scripts/record-cost-probes/unbuffered-borrowed
+new file mode 100755
+index 000000000..02e156fb8
+--- /dev/null
++++ b/scripts/record-cost-probes/unbuffered-borrowed
+@@ -0,0 +1,2 @@
++#!/bin/sh
++exec "${AGENTUPLINK_RECORD_PROBE:?missing probe executable}" "$@" unbuffered-borrowed
+diff --git a/scripts/record-cost-probes/unbuffered-copy b/scripts/record-cost-probes/unbuffered-copy
+new file mode 100755
+index 000000000..eb380bd51
+--- /dev/null
++++ b/scripts/record-cost-probes/unbuffered-copy
+@@ -0,0 +1,2 @@
++#!/bin/sh
++exec "${AGENTUPLINK_RECORD_PROBE:?missing probe executable}" "$@" unbuffered
+diff --git a/scripts/record_cost.py b/scripts/record_cost.py
+index 1ccf93861..c8187eb01 100644
+--- a/scripts/record_cost.py
++++ b/scripts/record_cost.py
+@@ -19,9 +19,16 @@ def line(child):
+     return child.stdout.readline().strip()
+ 
+ 
+-def sample(lib, binary, size, count):
+-    with subprocess.Popen([binary, str(size), str(count)], text=True,
+-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
++def sample(lib, binary, size, count, *, caller_owned=False):
++    command = [binary, str(size), str(count)]
++    if caller_owned:
++        command.append("unbuffered")
++    with subprocess.Popen(
++        command,
++        text=True,
++        stdin=subprocess.PIPE,
++        stdout=subprocess.PIPE,
++    ) as child:
+         try:
+             ready = line(child)
+             if not ready.startswith("ready TLS13_"):
+@@ -44,11 +51,66 @@ def sample(lib, binary, size, count):
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__)
+     parser.add_argument("binary", type=Path)
++    parser.add_argument(
++        "--paired-modes",
++        action="store_true",
++        help=(
++            "compare buffered and caller-owned TLS records in four alternating "
++            "4096-exchange pairs"
++        ),
++    )
+     args = parser.parse_args()
+     if sys.platform != "darwin":
+         parser.error("requires macOS libproc")
+     lib = libproc()
+     sizes = [12, 1024, 4096, 16384, 32768, 65536]
++    if args.paired_modes:
++        orders = (
++            sizes,
++            sizes[::-1],
++            sizes[2:] + sizes[:2],
++            sizes[4:] + sizes[:4],
++        )
++        writer = None
++        binary = args.binary.resolve()
++        for pair, order in enumerate(orders, 1):
++            mode_order = (
++                ("buffered", "unbuffered")
++                if pair % 2
++                else ("unbuffered", "buffered")
++            )
++            for size in order:
++                results = {}
++                for variant in mode_order:
++                    results[variant] = sample(
++                        lib,
++                        binary,
++                        size,
++                        4096,
++                        caller_owned=variant == "unbuffered",
++                    )
++                if results["buffered"]["suite"] != results["unbuffered"]["suite"]:
++                    raise RuntimeError(
++                        "paired TLS modes negotiated different cipher suites"
++                    )
++                for variant in mode_order:
++                    row = dict(
++                        pair=pair,
++                        variant=variant,
++                        payload_bytes=size,
++                        count=4096,
++                        **results[variant],
++                    )
++                    if writer is None:
++                        writer = csv.DictWriter(
++                            sys.stdout,
++                            fieldnames=row,
++                            lineterminator="\n",
++                        )
++                        writer.writeheader()
++                    writer.writerow(row)
++        return
++
+     writer = None
+     for pair, order in enumerate([sizes, sizes[::-1], sizes[2:] + sizes[:2]], 1):
+         for size in order:
