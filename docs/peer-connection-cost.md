@@ -361,6 +361,15 @@ with both endpoints and the load driver on the same host. The
 were verified against the hosted test log and cost artifact. The peer-fleet
 workflow now verifies these fields and includes them in its JSONL report.
 
+The [hosted repeat at `e7bd03447`](https://github.com/andymac4182/agentuplink/actions/runs/52992585128)
+produced the [verified JSONL record](benchmarks/peer-capacity-e7bd03447.jsonl).
+All 20,000 peers replied. The 60-second window counted 719,985 verified replies,
+with a minimum of 11,981 in one second. There were 15 unsent offers, zero errors
+and zero replies after the window. Scheduled-to-response p50 was 1.103 ms and
+p99 was 2.872 ms. Idle and active RSS were 120.14 and 133.71 KiB per pair.
+Idle and active CPU were 14.18 and 50.71 µs per pair per second, and active
+CPU cost was 84.52 µs per verified reply.
+
 The ignored `sustained_peer_capacity` test keeps one authenticated
 HTTP/3 connection per destination and rotates 1 KiB echoes through all
 of them. The client and server share the process. This isolates the
