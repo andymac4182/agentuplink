@@ -3,11 +3,11 @@
 
 use bytes::Bytes;
 use mesh_cache::admission::TierBudget;
-use mesh_cache_distributed::{
+use mesh_coordination::redis::RedisBackend;
+use meshmallow_cache_distributed::{
     reference::{ReferenceConfig, ReferenceCoordinator, ReferenceMutationError, ReferenceStore},
     stream::{Verified, Verifier},
 };
-use mesh_coordination::redis::RedisBackend;
 use redis_transport::Owner;
 use sha2::{Digest, Sha256};
 use std::{
@@ -219,13 +219,13 @@ impl ReferenceStore for MemoryReferenceStore {
     async fn commit_verified(
         &self,
         reference: &Self::Reference,
-        stage: &mut Verified<mesh_cache_distributed::reference::AdmittedStage<Self::Stage>>,
+        stage: &mut Verified<meshmallow_cache_distributed::reference::AdmittedStage<Self::Stage>>,
         expires_at: Instant,
         deadline: Instant,
     ) -> Result<(), ReferenceMutationError<Self::Error>> {
         if Instant::now() >= deadline {
             return Err(ReferenceMutationError::new(
-                mesh_cache_distributed::engine::FailureCertainty::NotApplied,
+                meshmallow_cache_distributed::engine::FailureCertainty::NotApplied,
                 io::Error::new(io::ErrorKind::TimedOut, "reference commit deadline elapsed"),
             ));
         }
@@ -244,7 +244,7 @@ impl ReferenceStore for MemoryReferenceStore {
                 return Ok(());
             }
             return Err(ReferenceMutationError::new(
-                mesh_cache_distributed::engine::FailureCertainty::NotApplied,
+                meshmallow_cache_distributed::engine::FailureCertainty::NotApplied,
                 io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "reference version already differs",

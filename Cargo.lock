@@ -2065,23 +2065,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "mesh-cache-distributed"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "mesh-test-support",
- "mesh-transport",
- "meshmallow-cache",
- "meshmallow-coordination",
- "redis-transport",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "mesh-redis"
 version = "0.1.0"
 dependencies = [
@@ -2107,9 +2090,9 @@ dependencies = [
  "h3",
  "h3-quinn",
  "http",
- "mesh-cache-distributed",
  "mesh-test-support",
  "meshmallow-cache",
+ "meshmallow-cache-distributed",
  "meshmallow-coordination",
  "meshmallow-http",
  "quinn",
@@ -2137,6 +2120,23 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "meshmallow-cache-distributed"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "mesh-test-support",
+ "mesh-transport",
+ "meshmallow-cache",
+ "meshmallow-coordination",
+ "redis-transport",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]

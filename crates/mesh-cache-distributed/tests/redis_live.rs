@@ -1,6 +1,6 @@
 //! Run against a disposable Redis using an established redis-transport connection.
 use mesh_cache::store::Store;
-use mesh_cache_distributed::redis::{MAX_REQUEST, RedisError, RedisStore, TransportError};
+use meshmallow_cache_distributed::redis::{MAX_REQUEST, RedisError, RedisStore, TransportError};
 use redis_transport::{ReplyLimits, Request, Shared, SharedConfig, Value, share_verified};
 use std::{net::SocketAddr, time::Duration};
 use tokio::{

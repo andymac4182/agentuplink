@@ -1,7 +1,7 @@
 //! Exercise the real shared connection and count commands on its socket, without a server.
 use bytes::BytesMut;
 use mesh_cache::store::Store;
-use mesh_cache_distributed::redis::{MAX_REQUEST, RedisError, RedisStore, TransportError};
+use meshmallow_cache_distributed::redis::{MAX_REQUEST, RedisError, RedisStore, TransportError};
 use redis_transport::{Shared, SharedConfig, share_verified};
 use std::time::Duration;
 use tokio::{
@@ -311,7 +311,7 @@ async fn a_seven_digit_physical_key_can_just_fill_the_lane_request_limit() {
 
 #[tokio::test(start_paused = true)]
 async fn unpromoted_redis_hits_move_only_after_the_last_reader() {
-    use mesh_cache_distributed::{
+    use meshmallow_cache_distributed::{
         MemoryStore,
         layers::{Layered, Limits},
     };

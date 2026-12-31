@@ -1,7 +1,7 @@
 //! Compose an in-memory front with the optional disk store and shared admission.
 
 use mesh_cache::admission::TierBudget;
-use mesh_cache_distributed::{
+use meshmallow_cache_distributed::{
     MemoryStore, Store,
     disk::{DiskError, DiskStore, DiskStoreConfig},
     layers::{Layered, Limits},
@@ -48,7 +48,10 @@ impl Store for SharedDisk {
     type Error = DiskError;
     const COMPACT_HITS: bool = <DiskStore as Store>::COMPACT_HITS;
 
-    async fn get(&self, key: &[u8]) -> Result<Option<mesh_cache_distributed::Hit>, Self::Error> {
+    async fn get(
+        &self,
+        key: &[u8],
+    ) -> Result<Option<meshmallow_cache_distributed::Hit>, Self::Error> {
         self.reads.fetch_add(1, Ordering::Relaxed);
         self.store.get(key).await
     }

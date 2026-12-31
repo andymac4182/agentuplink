@@ -1,10 +1,10 @@
 use bytes::Bytes;
 use mesh_cache::memory::MemoryError;
 #[cfg(feature = "coordination")]
-use mesh_cache_distributed::engine::{
+use meshmallow_cache_distributed::engine::{
     HolderDiscoveryConfig, HolderDiscoveryRequest, ReplicaObjectMetadata,
 };
-use mesh_cache_distributed::{
+use meshmallow_cache_distributed::{
     Hit, MemoryStore, Observation, Store,
     engine::{
         Acquire, CoordinatorError, Engine, EngineConfig, EngineError, FailureCertainty,

@@ -58,10 +58,11 @@ def check(root=ROOT, cargo="cargo"):
             target = dependency.get("package", key) if isinstance(dependency, dict) else key
             if target not in package_dirs:
                 continue
+            registry_libraries = inventory.get("registry-libraries", ())
             local_fixture = (
                 section == "dev-dependencies"
-                and package_dirs[target] in inventory["fixtures"]
-                and name in inventory.get("registry-libraries", ())
+                and package_dirs[target] not in registry_libraries
+                and name in registry_libraries
             )
             if (
                 not isinstance(dependency, dict)

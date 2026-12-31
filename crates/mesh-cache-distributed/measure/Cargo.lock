@@ -103,20 +103,11 @@ name = "mesh-cache-budgets"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "mesh-cache-distributed",
  "mesh-test-support",
  "meshmallow-cache",
+ "meshmallow-cache-distributed",
  "meshmallow-coordination",
  "meshmallow-http",
- "tokio",
-]
-
-[[package]]
-name = "mesh-cache-distributed"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "meshmallow-cache",
  "tokio",
 ]
 
@@ -133,6 +124,15 @@ version = "0.1.1"
 dependencies = [
  "arc-swap",
  "bytes",
+ "tokio",
+]
+
+[[package]]
+name = "meshmallow-cache-distributed"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "meshmallow-cache",
  "tokio",
 ]
 

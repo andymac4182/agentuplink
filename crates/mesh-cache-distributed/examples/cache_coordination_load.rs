@@ -19,7 +19,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use mesh_cache_distributed::{Store, redis::RedisStore};
 use mesh_coordination::{
     AcquireOutcome, BackendError, BackendErrorKind, LeaseBackend, LeaseKey, LeaseToken,
     MutationOutcome, PublishedOutcome, PublishedValue, redis::RedisBackend,
@@ -31,6 +30,7 @@ use mesh_test_support::{
     },
     qualification::{FixtureAvailability, FixtureRecord, RunMetadata},
 };
+use meshmallow_cache_distributed::{Store, redis::RedisStore};
 use redis_transport::{Shared, SharedConfig, share_verified};
 use tokio::{
     net::TcpStream,
@@ -1018,8 +1018,8 @@ async fn measure_operation(
     }
 }
 
-fn cache_error(error: mesh_cache_distributed::redis::RedisError) -> DriverError {
-    use mesh_cache_distributed::redis::{RedisError, TransportError};
+fn cache_error(error: meshmallow_cache_distributed::redis::RedisError) -> DriverError {
+    use meshmallow_cache_distributed::redis::{RedisError, TransportError};
     match error {
         RedisError::InvalidConfiguration
         | RedisError::KeyTooLarge

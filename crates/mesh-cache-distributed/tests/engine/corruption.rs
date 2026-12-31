@@ -44,7 +44,7 @@ impl DigestVerifier {
     }
 }
 
-impl mesh_cache_distributed::stream::Verifier for DigestVerifier {
+impl meshmallow_cache_distributed::stream::Verifier for DigestVerifier {
     fn update(&mut self, chunk: &[u8]) {
         self.hash.update(chunk);
     }
@@ -184,7 +184,7 @@ fn damage_expiry_metadata(path: &Path) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn corruption_qualification_joins_faults_fallback_cleanup_and_restart() {
-    use mesh_cache_distributed::stream::{VerifyError, verify_to_stage};
+    use meshmallow_cache_distributed::stream::{VerifyError, verify_to_stage};
 
     let small_good = b"verified payload";
     let expected_small = TrustedContent::from_bytes(small_good);

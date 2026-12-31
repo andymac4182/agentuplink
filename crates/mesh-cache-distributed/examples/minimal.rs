@@ -1,6 +1,6 @@
 //! A bounded process-local cache with no optional storage or Redis features.
 
-use mesh_cache_distributed::{MemoryStore, Store};
+use meshmallow_cache_distributed::{MemoryStore, Store};
 use std::time::Duration;
 use tokio::time::{Instant, timeout_at};
 

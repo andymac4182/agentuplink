@@ -3,12 +3,12 @@
 use super::{NodeStores, REPLICA_NAMESPACE};
 use bytes::Bytes;
 use mesh_cache::disk::DiskError;
-use mesh_cache_distributed::{
+use mesh_coordination::{LeaseToken, redis::RedisBackend};
+use meshmallow_cache_distributed::{
     Hit, Store,
     coordination::ReplicaAdvertisementCoordinator,
     engine::{AdvertisementRegistration, HolderDiscoveryRequest, PeerBackend},
 };
-use mesh_coordination::{LeaseToken, redis::RedisBackend};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,

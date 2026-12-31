@@ -1,0 +1,57 @@
+[package]
+name = "meshmallow-transport"
+description = "Bounded peer transport primitives and authenticated HTTP/2"
+version = "0.2.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+publish = ["crates-io"]
+repository = "https://github.com/andymac4182/agentuplink"
+readme = "README.md"
+include = ["/src/**", "/tests/http2_peer.rs", "/examples/authenticated_http2.rs", "/README.md", "/LICENSE", "/SOURCE.md"]
+
+[features]
+default = ["http2"]
+http2 = [
+    "dep:bytes",
+    "dep:h2",
+    "dep:http",
+    "dep:rustls",
+    "dep:tokio-rustls",
+    "tokio/io-util",
+    "tokio/net",
+]
+pinned-origin = []
+
+[dependencies]
+arc-swap = "1.9"
+bytes = { version = "1.12.2", optional = true }
+h2 = { version = "0.4.21", optional = true }
+http = { version = "1.6.0", optional = true }
+mesh-http = { package = "meshmallow-http", version = "0.2.0" }
+rustls = { version = "0.23.49", default-features = false, features = ["std"], optional = true }
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", default-features = false, features = ["macros", "rt", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, optional = true }
+tokio-util = { version = "0.7.20", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+bytes = "1.12.2"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std", "aws_lc_rs"] }
+tokio = { version = "1.55.1", default-features = false, features = ["test-util"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("http3", "quic"))'] }
+
+[[test]]
+name = "http2_peer"
+required-features = ["http2"]
+
+[[example]]
+name = "authenticated_http2"
+required-features = ["http2"]

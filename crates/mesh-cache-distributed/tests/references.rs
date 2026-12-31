@@ -1,16 +1,16 @@
 use bytes::Bytes;
 use mesh_cache::admission::TierBudget;
-use mesh_cache_distributed::{
+use mesh_coordination::{
+    AcquireOutcome, BackendError, BackendErrorKind, BackendFuture, BackendOperation,
+    InMemoryBackend, Lease, LeaseBackend, LeaseKey, LeaseToken, MutationOutcome,
+    OperationCertainty, PublishedOutcome,
+};
+use meshmallow_cache_distributed::{
     reference::{
         AdmittedStage, ReferenceConfig, ReferenceCoordinator, ReferenceMutationError,
         ReferenceStore, VerifiedObject,
     },
     stream::{Verified, Verifier},
-};
-use mesh_coordination::{
-    AcquireOutcome, BackendError, BackendErrorKind, BackendFuture, BackendOperation,
-    InMemoryBackend, Lease, LeaseBackend, LeaseKey, LeaseToken, MutationOutcome,
-    OperationCertainty, PublishedOutcome,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -274,7 +274,7 @@ impl ReferenceStore for TestStore {
         }
         if stage.as_inner().as_inner().data.as_slice() != &self.expected[..] {
             return Err(ReferenceMutationError::new(
-                mesh_cache_distributed::engine::FailureCertainty::NotApplied,
+                meshmallow_cache_distributed::engine::FailureCertainty::NotApplied,
                 TestError("stage differs from trusted test object"),
             ));
         }
@@ -439,9 +439,11 @@ async fn corrupt_source_is_never_committed_and_releases_its_stage_reservation() 
         .await;
     assert!(matches!(
         &result,
-        Err(mesh_cache_distributed::reference::ReferenceError::Verify(
-            mesh_cache_distributed::stream::VerifyError::Rejected
-        ))
+        Err(
+            meshmallow_cache_distributed::reference::ReferenceError::Verify(
+                meshmallow_cache_distributed::stream::VerifyError::Rejected
+            )
+        )
     ));
     assert_eq!(store.commits.load(Ordering::Acquire), 0);
     assert_eq!(store.active_stages.load(Ordering::Acquire), 0);
@@ -471,7 +473,7 @@ async fn stage_admission_rejects_an_object_larger_than_available_budget() {
 
     assert!(matches!(
         result,
-        Err(mesh_cache_distributed::reference::ReferenceError::StageCapacity)
+        Err(meshmallow_cache_distributed::reference::ReferenceError::StageCapacity)
     ));
     assert_eq!(store.active_stages.load(Ordering::Acquire), 0);
     assert_eq!(store.commits.load(Ordering::Acquire), 0);
@@ -513,9 +515,11 @@ async fn corrupt_follower_reference_is_never_returned_or_repaired_as_valid() {
         .await;
     assert!(matches!(
         result,
-        Err(mesh_cache_distributed::reference::ReferenceError::Verify(
-            mesh_cache_distributed::stream::VerifyError::Rejected
-        ))
+        Err(
+            meshmallow_cache_distributed::reference::ReferenceError::Verify(
+                meshmallow_cache_distributed::stream::VerifyError::Rejected
+            )
+        )
     ));
     assert_eq!(store.commits.load(Ordering::Acquire), 1);
     assert_eq!(store.active_stages.load(Ordering::Acquire), 0);
@@ -613,7 +617,7 @@ async fn a_fenced_out_leader_drops_its_verified_stage_without_committing() {
         .await;
     assert!(matches!(
         result,
-        Err(mesh_cache_distributed::reference::ReferenceError::LostOwnership)
+        Err(meshmallow_cache_distributed::reference::ReferenceError::LostOwnership)
     ));
     assert_eq!(store.commits.load(Ordering::Acquire), 0);
     assert_eq!(store.active_stages.load(Ordering::Acquire), 0);
@@ -650,7 +654,7 @@ async fn the_winner_renews_its_exact_lease_during_a_slow_backing_commit() {
 
 #[tokio::test(start_paused = true)]
 async fn losing_the_lease_during_backing_commit_stops_the_commit_future() {
-    use mesh_cache_distributed::reference::ReferenceError;
+    use meshmallow_cache_distributed::reference::ReferenceError;
 
     let expected = data();
     let store = TestStore::new(expected.clone());
@@ -770,8 +774,8 @@ async fn a_lost_publish_reply_is_unknown_and_retry_reconciles_the_reference() {
         .await;
     assert!(matches!(
         result,
-        Err(mesh_cache_distributed::reference::ReferenceError::Coordination(ref error))
-            if error.certainty() == mesh_cache_distributed::engine::FailureCertainty::Unknown
+        Err(meshmallow_cache_distributed::reference::ReferenceError::Coordination(ref error))
+            if error.certainty() == meshmallow_cache_distributed::engine::FailureCertainty::Unknown
     ));
 
     let retry = coordinator
@@ -830,7 +834,7 @@ async fn an_expired_reference_is_not_served_after_a_slow_follower_read() {
         .await;
     assert!(matches!(
         result,
-        Err(mesh_cache_distributed::reference::ReferenceError::Expired)
+        Err(meshmallow_cache_distributed::reference::ReferenceError::Expired)
     ));
     assert_eq!(store.active_stages.load(Ordering::Acquire), 0);
     assert_eq!(budget.available_bytes(), 2 * OBJECT_LEN);
@@ -860,12 +864,12 @@ async fn commit_deadline_reports_unknown_and_drops_the_private_stage() {
         .await;
     assert!(matches!(
         &result,
-        Err(mesh_cache_distributed::reference::ReferenceError::CommitUnknown)
+        Err(meshmallow_cache_distributed::reference::ReferenceError::CommitUnknown)
     ));
     assert_eq!(
         result.as_ref().err().map(|error| error.certainty()),
         Some(Some(
-            mesh_cache_distributed::engine::FailureCertainty::Unknown
+            meshmallow_cache_distributed::engine::FailureCertainty::Unknown
         ))
     );
     assert_eq!(store.commits.load(Ordering::Acquire), 0);
@@ -937,7 +941,7 @@ async fn inline_objects_are_refused_before_source_or_stage_admission() {
         .await;
     assert!(matches!(
         result,
-        Err(mesh_cache_distributed::reference::ReferenceError::InlineValue)
+        Err(meshmallow_cache_distributed::reference::ReferenceError::InlineValue)
     ));
     assert_eq!(budget.available_bytes(), OBJECT_LEN);
     assert_eq!(store.active_stages.load(Ordering::Acquire), 0);
@@ -966,7 +970,7 @@ async fn encoded_references_cannot_cross_the_existing_64k_limit() {
         .await;
     assert!(matches!(
         &result,
-        Err(mesh_cache_distributed::reference::ReferenceError::ReferenceTooLarge)
+        Err(meshmallow_cache_distributed::reference::ReferenceError::ReferenceTooLarge)
     ));
     assert_eq!(store.commits.load(Ordering::Acquire), 0);
     assert_eq!(store.active_stages.load(Ordering::Acquire), 0);

@@ -1,6 +1,6 @@
 //! Deterministic cache/Owner recovery cases over synthetic RESP2 duplex peers.
 use mesh_cache::store::Store;
-use mesh_cache_distributed::redis::{RedisError, RedisStore, TransportError};
+use meshmallow_cache_distributed::redis::{RedisError, RedisStore, TransportError};
 use redis_transport::{
     ConnectConfig, Dial, Error, Factory, Fresh, Login, Owner, OwnerConfig, Request, SharedConfig,
     Value, Verify,

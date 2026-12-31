@@ -1,11 +1,11 @@
-# mesh-cache-distributed
+# Meshmallow Distributed Cache
 
 Combine a bounded in-memory front with a backing store, or use the peer lookup and placement helpers independently. The crate has no dependency on a relay, filesystem, discovery service or a particular network transport. Rust 1.95 and newer.
 
 ## A local front over shared data
 
 ```rust
-use mesh_cache_distributed::{MemoryStore, Store, layers::{Layered, Limits}};
+use meshmallow_cache_distributed::{MemoryStore, Store, layers::{Layered, Limits}};
 use std::{sync::Arc, time::Duration};
 
 # async fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -20,7 +20,7 @@ cache.invalidate(key).await?;
 # }
 ```
 
-Add `mesh-cache-distributed` as a path dependency in a checkout, or a Git dependency pinned to the reviewed commit. Add Tokio with the runtime and time driver enabled. The Redis backend is opt-in. These crates are internal Git dependencies and do not require a registry release.
+Install with `cargo add meshmallow-cache-distributed`. Add Tokio with the runtime and time driver enabled. The Redis backend is opt-in.
 
 Use the same [Store](../mesh-cache/src/store.rs) contract for an in-process store, Redis, or a [custom backend](examples/custom_store.rs). A cache miss, an empty value, and a read error are distinct. Keys and values may contain arbitrary bytes. A TTL below one millisecond removes an older value. A hit carries an absolute local expiry. Never recreate the original TTL when promoting an observation. A remote adapter should conservatively deduct transit time. Leave `COMPACT_HITS` at its default if returned buffers might retain a larger allocation.
 
@@ -116,7 +116,7 @@ across processes, also enable `redis` and pass a
 ```rust
 # #[cfg(feature = "coordination")]
 # mod example {
-use mesh_cache_distributed::{
+use meshmallow_cache_distributed::{
     MemoryStore, Store, coordination::CacheCoordinator,
     engine::{Engine, EngineConfig, PeerBackend},
 };
@@ -166,7 +166,7 @@ Run the in-process scenario with Rust 1.95:
 ```sh
 AGENT_UPLINK_REVISION="$(git rev-parse HEAD)" \
 AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)" \
-cargo +1.95.0 test --locked -p mesh-cache-distributed --features coordination \
+cargo +1.95.0 test --locked -p meshmallow-cache-distributed --features coordination \
   --test coordination origin_amplification_qualification_reports_memory_controls \
   -- --exact --nocapture
 ```
@@ -185,7 +185,7 @@ after the test exits:
 AGENT_UPLINK_REVISION="$(git rev-parse HEAD)" \
 AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)" \
 REDIS_TWIN_TEST_ADDRESS=127.0.0.1:16379 \
-cargo +1.95.0 test --locked -p mesh-cache-distributed \
+cargo +1.95.0 test --locked -p meshmallow-cache-distributed \
   --features 'coordination redis' --test coordination \
   origin_amplification_qualification_reports_redis_controls \
   -- --exact --ignored --nocapture
@@ -229,7 +229,7 @@ Run the focused fixture with Rust 1.95.0 or newer:
 ```sh
 AGENT_UPLINK_REVISION="$(git rev-parse HEAD)" \
 AGENT_UPLINK_TOOLCHAIN="$(rustc +1.95.0 --version)" \
-cargo +1.95.0 run --locked -p mesh-cache-distributed \
+cargo +1.95.0 run --locked -p meshmallow-cache-distributed \
   --features hedge-qualification --example hedge_qualification -- \
   --seed 741 --rounds 3 --operations 8 \
   --output /tmp/mesh-hedge-354.jsonl
@@ -271,16 +271,16 @@ and stale leases cannot publish a shared reference.
 ## Checks
 
 ```sh
-cargo test --locked -p mesh-cache-distributed --all-features
-cargo test --locked -p mesh-cache-distributed --features coordination --test references
-cargo run --locked -p mesh-cache-distributed --example custom_store
+cargo test --locked -p meshmallow-cache-distributed --all-features
+cargo test --locked -p meshmallow-cache-distributed --features coordination --test references
+cargo run --locked -p meshmallow-cache-distributed --example custom_store
 ```
 
 With a disposable Redis instance on loopback, set `REDIS_TWIN_TEST_ADDRESS` to its socket address and run the following in the same shell.
 
 ```sh
-cargo test --locked -p mesh-cache-distributed --features redis --test redis_live --test store_contract -- --ignored --test-threads=1
-cargo run --locked -p mesh-cache-distributed --features redis --example redis
+cargo test --locked -p meshmallow-cache-distributed --features redis --test redis_live --test store_contract -- --ignored --test-threads=1
+cargo run --locked -p meshmallow-cache-distributed --features redis --example redis
 ```
 
 The [standalone meter](measure/README.md) checks allocation limits and includes calibration instructions for CPU counts. Keep runtime, compiler and machine fixed when comparing instruction ceilings.
@@ -298,8 +298,8 @@ are recorded in [#355](https://github.com/andymac4182/agentuplink/issues/355)
 and [#356](https://github.com/andymac4182/agentuplink/issues/356).
 
 ```sh
-cargo +1.95.0 test --locked -p mesh-cache-distributed --all-features
-cargo +1.95.0 test --locked -p mesh-cache-distributed --no-default-features
+cargo +1.95.0 test --locked -p meshmallow-cache-distributed --all-features
+cargo +1.95.0 test --locked -p meshmallow-cache-distributed --no-default-features
 cargo +1.95.0 test --locked -p redis-transport
 ```
 
@@ -307,6 +307,6 @@ With `REDIS_TWIN_TEST_ADDRESS` set to a dedicated loopback Redis instance,
 run the shared contract:
 
 ```sh
-cargo +1.95.0 test --locked -p mesh-cache-distributed --features redis --test store_contract \
+cargo +1.95.0 test --locked -p meshmallow-cache-distributed --features redis --test store_contract \
   shared_managed_and_layered_redis_follow_the_same_contract -- --exact --ignored
 ```

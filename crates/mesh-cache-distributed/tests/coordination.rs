@@ -1,15 +1,6 @@
 #![cfg(feature = "coordination")]
 
 use bytes::Bytes;
-use mesh_cache_distributed::{
-    Hit, MemoryStore, Store,
-    coordination::{CacheCoordinator, ReplicaAdvertisementCoordinator},
-    engine::{
-        Acquire, AdvertisementLeaseState, AdvertisementRegistration, CoordinatorError, Engine,
-        EngineConfig, EngineError, FillCoordinator, HolderDiscoveryRequest, LeaseStatus,
-        PeerBackend, PublishStatus, ReplicaObjectMetadata,
-    },
-};
 use mesh_coordination::{
     AcquireOutcome, BackendFuture, HolderAdvertisement, InMemoryBackend, Lease, LeaseBackend,
     LeaseKey, LeaseToken, MAX_TTL, MutationOutcome, PublishedOutcome, PublishedValue,
@@ -17,6 +8,15 @@ use mesh_coordination::{
 use mesh_test_support::qualification::{
     Counts, FixtureState, Load, RunMetadata, Scenario, ScenarioContext, ScenarioDescriptor,
     ScenarioRecord, Verdict, run_scenario,
+};
+use meshmallow_cache_distributed::{
+    Hit, MemoryStore, Store,
+    coordination::{CacheCoordinator, ReplicaAdvertisementCoordinator},
+    engine::{
+        Acquire, AdvertisementLeaseState, AdvertisementRegistration, CoordinatorError, Engine,
+        EngineConfig, EngineError, FillCoordinator, HolderDiscoveryRequest, LeaseStatus,
+        PeerBackend, PublishStatus, ReplicaObjectMetadata,
+    },
 };
 use sha2::{Digest, Sha256};
 #[cfg(feature = "redis")]
@@ -1813,7 +1813,7 @@ async fn run_parallel_identity_control<B: LeaseBackend + 'static>(
 #[tokio::test]
 async fn a_reopened_disk_tier_serves_a_new_engine_without_coordination_or_origin() {
     use mesh_cache::admission::TierBudget;
-    use mesh_cache_distributed::disk::{DiskStore, DiskStoreConfig};
+    use meshmallow_cache_distributed::disk::{DiskStore, DiskStoreConfig};
 
     let dir = tempfile::tempdir().unwrap();
     let memory = Arc::new(TierBudget::new(64 * 1024, 32));

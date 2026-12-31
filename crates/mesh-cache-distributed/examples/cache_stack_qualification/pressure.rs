@@ -5,7 +5,7 @@ use mesh_cache::{
     admission::TierBudget,
     disk::{DiskError, DiskStore, DiskStoreConfig},
 };
-use mesh_cache_distributed::Store;
+use meshmallow_cache_distributed::Store;
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{sync::Barrier, time::timeout};
 
