@@ -60,6 +60,10 @@ other obligations and retain integration tests for scheduling, network I/O,
 persistence, and external APIs. [The task tracker](../../docs/tasks.md#crate-factoring)
 records the rollout.
 
+Registry package renames use the workspace's source-to-package mapping.
+The proofs keep their source crate names. The staged HTTP/2 registry package
+uses the core and HTTP/2 code from `mesh-transport` and shares that suite.
+
 ## Hosted verification at `74f6d5d49`
 
 The [hosted proof run](https://github.com/andymac4182/agentuplink/actions/runs/52805009178/job/163451893289)

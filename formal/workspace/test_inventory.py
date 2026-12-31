@@ -55,6 +55,27 @@ class InventoryTests(unittest.TestCase):
             with self.subTest(names=names), self.assertRaises(SystemExit):
                 select_suites(groups, names)
 
+    def test_registry_rename_keeps_one_proof_suite_for_the_workspace_source(self):
+        self.package("crates/member", "registered-member")
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(manifest.read_text()
+                            + '\n[workspace.metadata.mesh-libraries.package-names]\n'
+                              'member = "registered-member"\n')
+        self.write("crates/member/registry/Cargo.toml.in", '[package]\nname = "registry-profile"\n')
+        groups = inventory(self.root)
+        self.assertEqual(groups["workspace"], {"member": "workspace suite"})
+        self.assertEqual(groups["standalone"], {"probe": "standalone suite"})
+        self.assertEqual(len(select_suites(groups, None, require_all=True)), 2)
+
+    def test_proof_alias_cannot_relabel_another_source(self):
+        self.package("crates/other", "registered-member")
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(manifest.read_text()
+                            + '\n[workspace.metadata.mesh-libraries.package-names]\n'
+                              'member = "registered-member"\n')
+        with self.assertRaisesRegex(SystemExit, "must identify workspace source"):
+            inventory(self.root)
+
     def test_new_package_requires_proofs_even_for_a_filtered_strict_run(self):
         self.package("fixtures/more/tools", "new-tool")
         groups = inventory(self.root)

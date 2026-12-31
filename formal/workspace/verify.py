@@ -63,8 +63,19 @@ def suite_manifest(path):
 
 
 def inventory(root=ROOT):
-    groups = {group: dict.fromkeys(packages, "pending")
-              for group, packages in package_paths(root).items()}
+    paths = package_paths(root)
+    # Proof names follow the source crate. A registry rename should change
+    # Cargo's package identity without moving or duplicating its proof suite.
+    workspace = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]
+    names = workspace.get("metadata", {}).get("mesh-libraries", {}).get("package-names", {})
+    for source, package in names.items():
+        expected = root / "crates" / source / "Cargo.toml"
+        require(paths["workspace"].get(package) == expected,
+                f"Proof package alias {source} must identify workspace source {expected}")
+        require(source == package or all(source not in packages for packages in paths.values()),
+                f"Proof package alias {source} duplicates a first-party package")
+        paths["workspace"][source] = paths["workspace"].pop(package)
+    groups = {group: dict.fromkeys(packages, "pending") for group, packages in paths.items()}
 
     for group, packages in groups.items():
         directory = root / "formal" / group

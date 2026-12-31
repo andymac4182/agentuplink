@@ -28,8 +28,8 @@ def stage(destination: Path) -> None:
         SOURCE / "src", destination / "src",
         ignore=shutil.ignore_patterns("h3_body.rs", "http3.rs", "http3"),
     )
-    for path in ("Cargo.toml", "README.md"):
-        shutil.copyfile(SOURCE / "registry" / path, destination / path)
+    shutil.copyfile(SOURCE / "registry" / "Cargo.toml.in", destination / "Cargo.toml")
+    shutil.copyfile(SOURCE / "registry" / "README.md", destination / "README.md")
     for path in ("Cargo.lock", "LICENSE"):
         shutil.copyfile(ROOT / path, destination / path)
     for path in (Path("examples/authenticated_http2.rs"), Path("tests/http2_peer.rs")):
