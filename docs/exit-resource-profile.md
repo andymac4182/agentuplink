@@ -2579,8 +2579,13 @@ with matching relay counts and zero replayed frames. The M2 fault
 suite passed all seven injected faults with four recoveries and
 three ended sessions. The default M2 run passed three actual 300-second
 rotations. The relay emitted and received 114,196 records, with no
-replayed frames. The workspace suite is being retried without debug
-symbols to reduce the build's disk use.
+replayed frames. The no-symbol workspace retry found the peer lease script inventory
+test failure addressed in `694bc8192`. A newer run exposed the harness
+configuration compilation error addressed in `7652b7417`. On
+`dfcb42dcb`, workspace formatting and the locked harness check passed.
+The release build on that revision produced the exit binary, then
+stopped below 1 GiB free before the relay binary linked. A fresh matched
+run and the full workspace and M7 checks remain pending.
 
 ### Checking the fivefold goal
 
