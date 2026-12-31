@@ -138,7 +138,7 @@ def collect(binary_dir, workload, extra_idle, device_tls=False, consumer_tls=Fal
                 stages["settled_after_idle"] = {
                     side: stack_sample(lib, process) for side, process in servers.items()
                 }
-            result = asyncio.run(profile.run(stack, workload))
+            result = asyncio.run(profile.run(stack, workload, measure_counters=False))
     if result["count"] != workload.streams * workload.rounds:
         raise RuntimeError("unexpected number of verified exchanges")
     stack_fields = ("stack_kib", "stack_kib_by_thread")

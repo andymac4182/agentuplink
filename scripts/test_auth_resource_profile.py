@@ -14,7 +14,7 @@ spec.loader.exec_module(profile)
 
 
 class ResourceProfile(unittest.TestCase):
-    def profile_phases(self, skip_ready):
+    def profile_phases(self, skip_ready, *, measure_counters=True):
         @contextlib.asynccontextmanager
         async def clients(endpoint, ids):
             yield [(i, object()) for i in ids]
@@ -39,7 +39,7 @@ class ResourceProfile(unittest.TestCase):
               patch.object(profile.echo, "connection"), patch.object(profile.echo, "clients", clients),
               patch.object(profile.echo, "exchange", AsyncMock(return_value=(1, 2))),
               patch.object(asyncio, "sleep", AsyncMock()) as sleep):
-            result = asyncio.run(profile.run(stack, args))
+            result = asyncio.run(profile.run(stack, args, measure_counters=measure_counters))
         self.assertEqual([c.args[1] for c in settled.call_args_list], [0, 0, 1, 1, 0, 0])
         self.assertEqual([c.args[0] for c in sleep.await_args_list], [.45, .45, .45, .65])
         return events, result
@@ -60,6 +60,17 @@ class ResourceProfile(unittest.TestCase):
             self.assertNotIn("before_open", result[name])
             self.assertIn("stack_kib_by_thread", result[name])
             self.assertIn("stack_kib_by_thread", result[name]["after_close"])
+
+    def test_startup_stack_snapshots_work_without_process_counters(self):
+        events, result = self.profile_phases(False, measure_counters=False)
+        self.assertEqual(events, ["snapshot"] * 6)
+        self.assertEqual(result["count"], 2)
+        for field in ("elapsed_ns", "p50_ns", "p99_ns"):
+            self.assertNotIn(field, result)
+        for side in ("relay", "exit"):
+            self.assertNotIn("instructions", result[side])
+            self.assertNotIn("switches", result[side])
+            self.assertIn("stack_kib_by_thread", result[side]["after_close"])
 
     def test_stack_pages_skip_guards_and_sum_regions(self):
         regions = """VM page size:  16384 bytes
