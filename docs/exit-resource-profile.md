@@ -2957,15 +2957,27 @@ The relay and exit record-budget patches apply together to clean
 `146843b7a`. Formatting and patch checks passed on that combined
 tree. The lockfile and vendored sources match the control.
 
-Build the patched relay and exit once from that tree. Use the
-published `146843b7a` relay and exit as control, and use the exact
-same MCP fixture executable in both arms. Run the standard paired
-profile with four alternating pairs at each workload. This measures
-the effect of changing both directions of the device carrier together.
-If the change is retained, compare that release against clean
-`1b1c6975b` with the fivefold checker and run the live transport and
-rotation gates. The combined build and authenticated comparison are
-queued for a released physical Mac slot.
+The [16 release measurements](device-record-budget-resource-samples.csv)
+use the published `146843b7a` relay and exit as control and the same
+MCP fixture executable in both arms. Four alternating pairs per
+workload verified all 393,216 exchanges using one worker per
+server. The [host and binary hashes](device-record-budget-resource-host.txt)
+record the physical arm64 Mac and counter preflight.
+
+| Workload | Instructions/exchange | Kernel switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 666,758 → 672,558 | 0.788 → 0.729 | 2,541.4 → 2,523.5 | 240 → 240 | 16,730 → 17,217 | 2.07 → 1.88 |
+| 64 × 1 KiB | 177,324 → 176,775 | 0.960 → 0.952 | 3,137.4 → 3,141.3 | 240 → 240 | 28,539 → 29,078 | 2.08 → 2.11 |
+
+At 32 streams the candidate had fewer switches and lower open
+heap in every pair, and instructions rose in every pair. The
+median of paired switch differences was −0.054 on the exit and
+−0.008 on the relay per exchange. Both binaries varied, so this
+does not establish an independent change from either patch.
+Compare the pinned candidate exit with the original relay in
+both arms to isolate the exit-side effect. Retention still
+requires live transport and rotation checks and the clean
+`1b1c6975b` comparison.
 
 ### Retained startup change versus clean baseline
 
