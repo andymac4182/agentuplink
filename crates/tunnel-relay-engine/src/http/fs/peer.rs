@@ -365,14 +365,20 @@ pub(in crate::http) async fn at_owner(
     let deadline = until(access.expires_at);
     // Both local and forwarded sessions run the normal owner pump. It owns
     // decode_exact, the provider RecordDecoder and all terminal precedence.
-    let input = futures_util::stream::unfold(recv, move |mut recv| async move {
-        let item = match recv.recv_message_until(deadline).await {
-            Ok(Some(record)) => charged_message(record),
-            Ok(None) => return None,
-            Err(err) => Err(err),
-        };
-        Some((item, recv))
-    });
+    let handle = Arc::new(handle.clone());
+    let input = futures_util::stream::unfold(
+        (recv, Arc::clone(&handle)),
+        move |(mut recv, handle)| async move {
+            let item = match recv.recv_message_until(deadline).await {
+                Ok(Some(record)) => {
+                    charged_message(record).inspect(|_| handle.record_consumer_chunk_read())
+                }
+                Ok(None) => return None,
+                Err(err) => Err(err),
+            };
+            Some((item, (recv, handle)))
+        },
+    );
     let output = futures_util::sink::unfold(send, |mut send, message: Message| async move {
         match message {
             Message::Binary(body) => {
@@ -394,7 +400,7 @@ pub(in crate::http) async fn at_owner(
     pump(
         Box::pin(output),
         Box::pin(input),
-        Arc::new(handle.clone()),
+        handle,
         session,
         access.expires_at,
     )

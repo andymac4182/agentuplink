@@ -610,11 +610,12 @@ async fn exercise(
             && session.epoch == bracket.session.epoch
     });
     if e.ingress_owns_session != (ingress_mode == IngressMode::Owner)
-        || (ingress_mode == IngressMode::Peer && e.peer_chunk_reads == 0)
+        || (e.peer_chunk_reads > 0) != (ingress_mode == IngressMode::Peer)
     {
-        return Err(fail(
-            "selected ingress did not match positive owner peer evidence",
-        ));
+        return Err(fail(&format!(
+            "{} ingress route: ingress owns session={}, owner peer chunk reads={}",
+            e.ingress_mode, e.ingress_owns_session, e.peer_chunk_reads,
+        )));
     }
     // Verify each preparation independently before the five-minute wait.
     for role in ["probe", "read"] {

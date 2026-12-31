@@ -135,7 +135,7 @@ pub fn validate_fs_adapters_rotation_evidence(e: &FsAdaptersRotationEvidence) ->
     )?;
     match e.ingress_mode.as_str() {
         "owner" => require(
-            e.owner_node == e.ingress_node && e.ingress_owns_session,
+            e.owner_node == e.ingress_node && e.ingress_owns_session && e.peer_chunk_reads == 0,
             "owner-local workload used the owner relay",
         )?,
         "peer" => require(
@@ -580,13 +580,16 @@ mod tests {
     }
 
     #[test]
-    fn fs_adapters_rotation_accepts_the_owner_local_selection() {
+    fn fs_adapters_rotation_requires_owner_local_selection_without_peer_chunks() {
         let mut evidence = valid();
         evidence.ingress_mode = "owner".into();
         evidence.ingress_node = evidence.owner_node.clone();
         evidence.peer_chunk_reads = 0;
         evidence.ingress_owns_session = true;
         validate_fs_adapters_rotation_evidence(&evidence).unwrap();
+
+        evidence.peer_chunk_reads = 1;
+        assert!(validate_fs_adapters_rotation_evidence(&evidence).is_err());
     }
 
     #[test]
