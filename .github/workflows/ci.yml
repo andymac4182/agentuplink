@@ -413,7 +413,7 @@ jobs:
           sh scripts/test_m6_shutdown_dispatch.sh
           sh scripts/test_m3_harness_dispatch.sh
           sh scripts/test_m7_harness_dispatch.sh
-          cargo +1.100.1 test --locked -p tunnel-transport --test e1_peer_liveness mesh_bursts -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/mesh-bursts.log"
+          cargo +1.100.1 test --locked -p tunnel-transport --features http3 --test e1_peer_liveness mesh_bursts -- --ignored --test-threads=1 | tee "$RUNNER_TEMP/mesh-bursts.log"
           for mode in delayed impaired; do
             grep -Fx "test ${mode}_mesh_bursts_preserve_each_stream ... ok" "$RUNNER_TEMP/mesh-bursts.log"
           done

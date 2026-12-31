@@ -70,6 +70,6 @@ if M3_OMIT=tunnel-mcp-fixture sh scripts/m3-harness-verify.sh > "$root/refused.l
   echo "missing fixture was accepted" >&2
   exit 1
 fi
-rg -Fq "expected one tunnel-mcp-fixture executable, found 0" "$root/refused.log"
+grep -Fq "expected one tunnel-mcp-fixture executable, found 0" "$root/refused.log"
 test -z "$(find "$TMPDIR" -mindepth 1 -print -quit)"
 echo "M3 dispatcher keeps the pinned fixture live through target reclamation and rejects missing artifacts"
