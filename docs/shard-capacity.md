@@ -71,6 +71,25 @@ with a worst p99 of 338.7 ms. This comparison covers two releases with
 other intervening changes. It cannot isolate the effect of rotation timing
 or establish cross-relay, failover or long-soak performance.
 
+### Relay resource usage
+
+EC2 CloudWatch CPUUtilization for 03:45–04:10 UTC on December 31 spans
+five complete five-minute periods per host, including connection ramp,
+load and idle time. Each period contained five samples. The maximum is
+the highest reported sample across those periods. Shorter bursts may
+exceed it. RSS is the relay process resident set sampled at 4 Hz during
+each phase. It excludes other processes and kernel socket memory.
+
+| Relay | Mean host CPU | Maximum reported CPU | Peak wake RSS | Peak load RSS | Peak parked RSS |
+| --- | --- | --- | --- | --- | --- |
+| A | 6.99% | 19.35% | 790.0 MiB | 784.0 MiB | 492.4 MiB |
+| B | 6.95% | 18.60% | 790.0 MiB | 784.0 MiB | 492.8 MiB |
+| C | 6.43% | 17.57% | 789.7 MiB | 786.0 MiB | 495.0 MiB |
+
+This run establishes capacity on c7g.2xlarge. Repeat the same workload
+on c7g.xlarge with per-second CPU, host memory and network allowance
+counters before reducing the relay size.
+
 ## Repeated wake regression
 
 Run the HTTP load test workflow with `suite=wake-fleet` to exercise a
