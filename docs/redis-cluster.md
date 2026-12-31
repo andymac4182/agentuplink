@@ -110,6 +110,20 @@ administrative command takes one file and operates on just that partition.
 An operation across realms requires separate outcomes and reconciliation for
 each. No global transaction spans these slots.
 
+## Signed membership publisher
+
+For deployments using the separate online authority, configure its
+`[redis_cluster]` section with the same partition and approved host list as
+the relay. Use the publisher's own named ACL in its TLS URL file. Keep the
+independently approved namespace and incarnation in the inventory. The
+cluster form of `--expected-redis-run-id` is
+`cluster:<primary-node-id>:<config-epoch>:<process-run-id>`. Verify that
+identity independently before initialization or approval. The durable state
+pins the partition. Changing the configuration cannot move a publisher to
+another partition or convert standalone state. A changed primary requires
+the existing recovery and incarnation approval procedure. A publisher
+cannot activate a catalog or approve a newly discovered primary.
+
 ## Provisioning a new realm
 
 1. Provision the Redis Cluster/Valkey topology, TLS certificates, ACL, durable

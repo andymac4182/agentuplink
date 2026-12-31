@@ -7274,3 +7274,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-31T14:49:57+10:00 | E1-105 | new scope | Keep the rotating viewer check within the workspace no-lock policy. |
 | 2026-12-31T14:50:43+10:00 | E1-105 | new scope | Introduce the opt-in peer directory storage operations for autoscaled relay groups. |
 | 2026-12-31T14:52:08+10:00 | E1-105 | new scope | Require exact live peer certificates, role identity and expiry for TCP peer TLS. |
+| 2026-12-31T14:54:41+10:00 | AU-SHARD-AWS-07 | implementation and partial verification | The signed membership service can bind a [cluster partition](redis-cluster.md#signed-membership-publisher) to durable operator approval. On the 96904bbb7 candidate, 41 focused authority tests and targeted Clippy passed. One dedicated Redis case was ignored. Live Valkey 8.1 on two shards passed TLS and topology reads for both roles. Full acceptance, live writes, recovery and capacity remain open. |

@@ -41,6 +41,8 @@ struct State {
     schema_version: u16,
     inventory: Inventory,
     expected_redis_run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    redis_partition: Option<String>,
     membership_high_water: u64,
     checkpoint_high_water: u64,
     // Redis's bounded membership directory retains removed names even across
@@ -65,6 +67,7 @@ struct Ledger {
     schema_version: u16,
     inventory: Inventory,
     expected_redis_run_id: String,
+    redis_partition: Option<String>,
     membership_high_water: u64,
     checkpoint_high_water: u64,
     known_node_ids: BTreeSet<String>,
@@ -81,11 +84,21 @@ impl MembershipVersion for Confirmation {
 }
 
 impl State {
+    fn check_partition(&self, config: &Config) -> Result<()> {
+        if self.redis_partition.as_deref()
+            != config.redis_cluster.as_ref().map(|p| p.partition.as_str())
+        {
+            return Err("Redis partition differs from the approved membership state");
+        }
+        Ok(())
+    }
+
     fn compose(ledger: Ledger, confirmed: Option<Confirmation>) -> Self {
         Self {
             schema_version: ledger.schema_version,
             inventory: ledger.inventory,
             expected_redis_run_id: ledger.expected_redis_run_id,
+            redis_partition: ledger.redis_partition,
             membership_high_water: ledger.membership_high_water,
             checkpoint_high_water: ledger.checkpoint_high_water,
             known_node_ids: ledger.known_node_ids,
@@ -98,6 +111,7 @@ impl State {
                 schema_version: self.schema_version,
                 inventory: self.inventory,
                 expected_redis_run_id: self.expected_redis_run_id,
+                redis_partition: self.redis_partition,
                 membership_high_water: self.membership_high_water,
                 checkpoint_high_water: self.checkpoint_high_water,
                 known_node_ids: self.known_node_ids,
@@ -112,7 +126,7 @@ impl State {
     }
     fn validate(&self) -> Result<()> {
         self.inventory.shape()?;
-        run_id(&self.expected_redis_run_id)?;
+        run_id(&self.expected_redis_run_id, self.redis_partition.is_some())?;
         if self.schema_version != 1
             || self.known_node_ids.len() > 32
             || self
@@ -146,7 +160,7 @@ impl State {
 }
 
 pub fn initialize(config: &Config, inventory_path: &Path, expected_run: &str) -> Result<()> {
-    run_id(expected_run)?;
+    run_id(expected_run, config.redis_cluster.is_some())?;
     let inventory = Inventory::load(inventory_path)?;
     if inventory.revision != 1 {
         return Err("initial inventory revision must be one");
@@ -155,6 +169,10 @@ pub fn initialize(config: &Config, inventory_path: &Path, expected_run: &str) ->
     let state = State {
         schema_version: 1,
         expected_redis_run_id: expected_run.into(),
+        redis_partition: config
+            .redis_cluster
+            .as_ref()
+            .map(|profile| profile.partition.clone()),
         membership_high_water: 0,
         checkpoint_high_water: 0,
         known_node_ids: inventory.nodes.iter().map(|n| n.node_id.clone()).collect(),
@@ -171,9 +189,10 @@ pub fn approve(
     expected_revision: u64,
     expected_run: &str,
 ) -> Result<()> {
-    run_id(expected_run)?;
+    run_id(expected_run, config.redis_cluster.is_some())?;
     let mut store = StateStore::open(&config.state_path)?;
     let mut state = State::decode(&store.load()?)?;
+    state.check_partition(config)?;
     let inventory = Inventory::load(inventory_path)?;
     inventory.validate(config, config.issuer(&inventory)?.as_ref(), Utc::now())?;
     if state.inventory.revision != expected_revision
@@ -226,6 +245,7 @@ impl Engine {
     pub fn open(config: Config, fatal: Arc<AtomicBool>) -> Result<Self> {
         let store = StateStore::open(&config.state_path)?;
         let state = State::decode(&store.load()?)?;
+        state.check_partition(&config)?;
         let issuer = config.issuer(&state.inventory)?;
         state.inventory.validate(&config, &issuer, Utc::now())?;
         let (state, confirmed) = state.split();

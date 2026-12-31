@@ -90,6 +90,7 @@ pub fn run(config: Config) -> Result<()> {
             Arc::clone(&application),
             redis_url,
             redis_tls,
+            config.redis_cluster,
             expected_run,
         ));
         eprintln!("authority_started: readiness=pending_publication");
@@ -332,6 +333,7 @@ async fn publish_loop(
     application: Arc<Application>,
     url: zeroize::Zeroizing<String>,
     tls: tunnel_catalog::RedisTlsOptions,
+    cluster: Option<tunnel_catalog::RedisClusterConfig>,
     expected_run: String,
 ) -> Result<()> {
     let mut publisher = None;
@@ -343,21 +345,44 @@ async fn publish_loop(
             return Err("authority persistence failed closed");
         }
         if publisher.is_none() {
-            let connected = tokio::time::timeout(
-                PUBLISH_BUDGET,
-                RedisMembershipPublisher::connect_with_tls(
-                    &url,
-                    &application.inventory.redis_namespace,
-                    tls.clone(),
-                ),
-            )
+            let connected = tokio::time::timeout(PUBLISH_BUDGET, async {
+                let namespace = &application.inventory.redis_namespace;
+                match &cluster {
+                    Some(profile) => RedisMembershipPublisher::connect_cluster_staged(
+                        &url,
+                        namespace,
+                        Some(tls.clone()),
+                        profile,
+                    )
+                    .await
+                    .map_err(|_| ()),
+                    None => {
+                        RedisMembershipPublisher::connect_with_tls(&url, namespace, tls.clone())
+                            .await
+                            .map_err(|_| ())
+                    }
+                }
+            })
             .await;
             match connected {
-                Ok(Ok(connected)) => {
+                Ok(Ok(mut connected)) => {
                     if connected.bound_redis_run_id() != expected_run {
                         return fatal_publisher(
                             &application,
                             "Redis run differs from independent durable approval; recovery required",
+                        );
+                    }
+                    if cluster.is_some()
+                        && connected
+                            .bind_cluster_authority(
+                                &application.inventory.deployment_incarnation,
+                                &expected_run,
+                            )
+                            .is_err()
+                    {
+                        return fatal_publisher(
+                            &application,
+                            "Redis Cluster authority binding failed",
                         );
                     }
                     publisher = Some(connected);

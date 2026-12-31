@@ -59,6 +59,7 @@ impl Fixture {
             bind: "127.0.0.1:8444".parse().unwrap(),
             state_path: root.join("state.json"),
             signing_key_path: root.join("signing.der"),
+            redis_cluster: None,
             redis_url_path: root.join("unused-redis-url"),
             redis_ca_path: root.join("unused-redis-ca"),
             redis_client_cert_path: None,
@@ -1121,4 +1122,49 @@ async fn publisher_survives_three_admitted_durable_checkpoint_operations() {
             .map(Duration::as_millis)
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn cluster_membership_pins_the_approved_partition_and_primary() {
+    let fixture = Fixture::new();
+    let mut config = fixture.config.clone();
+    config.redis_cluster = Some(tunnel_catalog::RedisClusterConfig {
+        partition: "east".into(),
+        allowed_hosts: vec!["cache.example.test".into()],
+    });
+    let open = |c: &Config| Engine::open(c.clone(), Arc::new(AtomicBool::new(false)));
+    assert!(open(&config).is_err());
+    config.state_path = fixture.root.join("cluster-state.json");
+    let path = fixture.inventory_file(&fixture.inventory);
+    let run = format!("cluster:{RUN_A}:3:{RUN_B}");
+    assert!(initialize(&config, &path, RUN_B).is_err());
+    initialize(&config, &path, &run).unwrap();
+    let mut engine = open(&config).unwrap();
+    assert_eq!(engine.expected_run(), run);
+    confirm_next(&mut engine);
+    drop(engine);
+    assert_eq!(open(&config).unwrap().expected_run(), run);
+    let mut revised = fixture.inventory.clone();
+    revised.revision += 1;
+    let revision = fixture.inventory_file(&revised);
+    let changed = format!("cluster:{RUN_A}:4:{RUN_B}");
+    assert!(approve(&config, &revision, 1, &changed).is_err());
+    config.redis_cluster.as_mut().unwrap().partition = "west".into();
+    assert!(open(&config).is_err());
+    assert!(approve(&config, &revision, 1, &run).is_err());
+    config.redis_cluster = None;
+    assert!(open(&config).is_err());
+}
+
+#[test]
+fn cluster_run_id_requires_two_lowercase_ids_and_a_canonical_epoch() {
+    for bad in [
+        format!("cluster:{RUN_A}:03:{RUN_B}"),
+        format!("cluster:{RUN_A}:3:{RUN_B}:"),
+        format!("cluster:{RUN_A}:3:abc"),
+        format!("cluster:{}:3:{RUN_B}", RUN_A.to_uppercase()),
+    ] {
+        assert!(run_id(&bad, true).is_err());
+    }
+    assert!(run_id(&format!("cluster:{RUN_A}:3:{RUN_B}"), false).is_err());
 }

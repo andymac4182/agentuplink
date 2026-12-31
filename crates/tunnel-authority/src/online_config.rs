@@ -27,6 +27,7 @@ pub struct Config {
     pub bind: SocketAddr,
     pub state_path: PathBuf,
     pub signing_key_path: PathBuf,
+    pub redis_cluster: Option<tunnel_catalog::RedisClusterConfig>,
     pub redis_url_path: PathBuf,
     pub redis_ca_path: PathBuf,
     pub redis_client_cert_path: Option<PathBuf>,
@@ -56,6 +57,11 @@ impl Config {
         }
         if config.redis_client_cert_path.is_some() != config.redis_client_key_path.is_some() {
             return Err("Redis client certificate and key must be supplied together");
+        }
+        if let Some(cluster) = &config.redis_cluster {
+            cluster
+                .validate()
+                .map_err(|_| "invalid Redis Cluster profile")?;
         }
         config.endpoint_policy.policy()?;
         Ok(config)
@@ -96,6 +102,11 @@ impl Config {
                 .trim()
                 .to_owned(),
         );
+        if let Some(cluster) = &self.redis_cluster {
+            cluster
+                .validate_endpoint(&url)
+                .map_err(|_| "invalid Redis Cluster endpoint")?;
+        }
         let credentials = url
             .strip_prefix("rediss://")
             .and_then(|rest| rest.split_once('@'))
@@ -324,7 +335,28 @@ pub fn digest(value: &str) -> Result<()> {
     }
     Ok(())
 }
-pub fn run_id(value: &str) -> Result<()> {
+pub fn run_id(value: &str, clustered: bool) -> Result<()> {
+    if !clustered {
+        return hex_id(value);
+    }
+    let mut fields = value.split(':');
+    if let (Some("cluster"), Some(node), Some(epoch), Some(process), None) = (
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+        fields.next(),
+    ) && epoch
+        .parse::<u64>()
+        .is_ok_and(|number| number.to_string() == epoch)
+    {
+        hex_id(node)?;
+        return hex_id(process);
+    }
+    Err("invalid independently approved Redis Cluster identity")
+}
+
+fn hex_id(value: &str) -> Result<()> {
     if value.len() != 40
         || !value
             .bytes()
