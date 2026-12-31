@@ -161,3 +161,18 @@ The cloneable public chunk keeps its existing representation. Code with
 one consumer can already use `receive_owned` and move its reservation inline.
 The [cluster measurements](../peer-receive-20261230/README.md) cover that
 production path.
+
+## Workspace repeat after the CI restart
+
+On macOS arm64 with Rust 1.100.1, Agent Uplink at `df444f5ba` passed
+formatting, the locked workspace build and strict all-targets Clippy.
+The locked all-targets suite passed 6,952 tests across 269 batches with
+465 ignored and zero failures. This repeat excludes doctests and the
+separately enabled backend fixtures. The earlier workspace and live
+acceptance evidence above remains bound to its own revision.
+
+The focused distributed-cache suite passed all 14 cases, including
+stalled replica-write cancellation. The carrier suite passed all 51
+cases, including asymmetric TCP healing. Both runs used `df444f5ba`.
+On `6c316cff0`, both official ACP client interop cases passed with
+the pinned SSE parser fix.
