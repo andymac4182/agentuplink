@@ -2645,6 +2645,16 @@ runtime's Mio event allocation. Each process also showed 144.6 KiB in
 AWS-LC entropy allocation stacks. These are independently selected
 stack groups. Instrumentation changes the live heap totals.
 
+The published relay's ready and open traces each attribute 173,184
+bytes to 11 separate redis-rs configurations built by
+`create_rustls_config`, and 15,744 bytes to the separate
+redis-transport configuration built by `Connector::transport`.
+For each configuration the `Resumption` stacks contain three
+allocations of 14,336, 1,280, and 128 bytes. The totals describe
+live allocation groups in the instrumented release. See the earlier
+[compact Redis experiment](#redis-client-storage) for a comparison
+that also varied the codec's initial buffers.
+
 #### Idle relay stack mappings
 
 Take [three additional ready-state samples](published-relay-idle-stack-dfcb42dc.csv)
