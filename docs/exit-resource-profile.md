@@ -3228,6 +3228,25 @@ Use `--consumer-tls` to repeat this public handshake before attaching
 the device. Run the device-only and consumer-first orders in fresh
 fixtures to separate the paths.
 
+#### Combine runtime handoff with the TLS helper
+
+The earlier runtime handoff saved 64 KiB at listening but reached
+the control's stack size at the first TLS handshake. The enabled
+TLS helper lowered steady authenticated stack in the later hosted
+screen. The measurements came from different runs and the savings
+cannot be added.
+
+The [combined job](https://github.com/andymac4182/agentuplink/actions/runs/53017267165)
+pins the [experiment source](https://github.com/andymac4182/agentuplink/commit/256f48634bc422c559c3c2160b9fd3526476cd15).
+Both arms use one relay executable and enable the TLS helper. Only
+the candidate launcher sets `AGENTUPLINK_PROFILE_RELAY_BOOTSTRAP=1`
+to hand the one-worker runtime and its pinned serving future back
+to the process thread after listeners start. The job samples
+listening, verified device and public TLS, authenticated readiness,
+and open and drained streams at both workload sizes. The combined
+source passes formatting and patch checks. The hosted build and
+measurements are pending.
+
 #### Touched stack after a helper thread exits
 
 A [synthetic Darwin probe](experiments/transient-stack/measure.py) uses
