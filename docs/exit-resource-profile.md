@@ -2584,6 +2584,22 @@ symbols to reduce the build's disk use.
 
 ### Checking the fivefold goal
 
+Use the same MCP fixture executable in both release binary directories.
+The directories each contain `tunnel-relay`, `tunnel-exit-node` and
+`tunnel-mcp-fixture`. The runner alternates build and workload order,
+uses one configured worker per server, and captures the ready, open
+and drained memory measurements.
+
+```sh
+python3 -IB scripts/auth_resource_pair.py /path/to/clean /path/to/candidate \
+  > paired-resources.csv
+python3 -IB scripts/compare_auth_resources.py paired-resources.csv base candidate \
+  --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512 --require-ratio 5
+```
+
+For the saved startup measurements below, the build labels are
+`base` and `startup`.
+
 Run the comparison with an explicit target to report the limit and
 further reduction needed from the current candidate in each row.
 
