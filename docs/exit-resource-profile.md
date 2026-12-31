@@ -2461,6 +2461,31 @@ TLS record before another read. Compare it against both the
 1,536-byte prototype and the published control before retention.
 The full correctness and transport gates remain open.
 
+#### Compare two compact TLS read floors
+
+The [3 KiB variant](experiments/rustls-0.23.49-adaptive-deframer-3k.patch)
+uses the same record-length validation, adaptive growth, and idle
+shrink behavior. A new unit test reads two complete 1,105-byte
+records in one call. All 264 rustls library tests passed using the
+matching upstream fixtures.
+
+Build the 3 KiB variant using the same steps as the 1,536-byte patch.
+Use the same pinned exit and fixture executables in all three arms.
+The [comparison runner](experiments/compare-tls-read-floors.py)
+runs each release in each position twice at both workloads, with
+one worker per server and 512 rounds.
+
+```sh
+PYTHONPATH=scripts python3 -B docs/experiments/compare-tls-read-floors.py \
+  STOCK COMPACT_1536 COMPACT_3072 > tls-read-floors.csv
+```
+
+Filter the CSV to `stock` and either candidate before running
+`scripts/compare_auth_resources.py` for that pair of builds. Use
+`--pairs 6 --workers 1 --case 32 16384 512 --case 64 1024 512`.
+Compare the small workload's p99 and open heap across all three arms.
+The physical release comparison is pending.
+
 ### Shared exit writer and replay storage
 
 The rebased prototype gives the exit carrier queue and sequence

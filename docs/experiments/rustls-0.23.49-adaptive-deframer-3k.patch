@@ -1,0 +1,205 @@
+diff --git a/src/conn.rs b/src/conn.rs
+index 2487900..8cc3777 100644
+--- a/src/conn.rs
++++ b/src/conn.rs
+@@ -801,9 +801,11 @@ impl<Data> ConnectionCommon<Data> {
+             return Ok(0);
+         }
+ 
++        let joining_handshake = self.core.hs_deframer.is_active();
++        let compact = !joining_handshake && !self.is_handshaking();
+         let res = self
+             .deframer_buffer
+-            .read(rd, self.core.hs_deframer.is_active());
++            .read(rd, joining_handshake, compact);
+         if let Ok(0) = res {
+             self.has_seen_eof = true;
+         }
+diff --git a/src/msgs/deframer/buffers.rs b/src/msgs/deframer/buffers.rs
+index bf09874..ceefeb5 100644
+--- a/src/msgs/deframer/buffers.rs
++++ b/src/msgs/deframer/buffers.rs
+@@ -5,7 +5,12 @@ use core::ops::Range;
+ use std::io;
+ 
+ #[cfg(feature = "std")]
+-use crate::msgs::message::MAX_WIRE_SIZE;
++use crate::msgs::codec::Reader;
++#[cfg(feature = "std")]
++use crate::msgs::message::{HEADER_SIZE, MAX_WIRE_SIZE, read_opaque_message_header};
++
++#[cfg(feature = "std")]
++const COMPACT_READ_SIZE: usize = 3 * 1024;
+ 
+ /// Conversion from a slice within a larger buffer into
+ /// a `Range` offset within.
+@@ -196,22 +201,35 @@ impl DeframerVecBuffer {
+ #[cfg(feature = "std")]
+ impl DeframerVecBuffer {
+     /// Read some bytes from `rd`, and add them to the buffer.
+-    pub(crate) fn read(&mut self, rd: &mut dyn io::Read, in_handshake: bool) -> io::Result<usize> {
+-        if let Err(err) = self.prepare_read(in_handshake) {
++    pub(crate) fn read(
++        &mut self,
++        rd: &mut dyn io::Read,
++        is_joining_hs: bool,
++        compact: bool,
++    ) -> io::Result<usize> {
++        if let Err(err) = self.prepare_read(is_joining_hs, compact) {
+             return Err(io::Error::new(io::ErrorKind::InvalidData, err));
+         }
+ 
+-        // Try to do the largest reads possible. Note that if
+-        // we get a message with a length field out of range here,
+-        // we do a zero length read.  That looks like an EOF to
+-        // the next layer up, which is fine.
+-        let new_bytes = rd.read(&mut self.buf[self.used..])?;
+-        self.used += new_bytes;
+-        Ok(new_bytes)
++        match rd.read(&mut self.buf[self.used..]) {
++            Ok(new_bytes) => {
++                self.used += new_bytes;
++                Ok(new_bytes)
++            }
++            Err(error) => {
++                if compact && self.used == 0 && error.kind() == io::ErrorKind::WouldBlock {
++                    // Keep large reads available during a run of ready data.
++                    // Once the socket stalls, release excess empty storage.
++                    self.buf.truncate(COMPACT_READ_SIZE);
++                    self.buf.shrink_to(COMPACT_READ_SIZE);
++                }
++                Err(error)
++            }
++        }
+     }
+ 
+     /// Resize the internal `buf` if necessary for reading more bytes.
+-    fn prepare_read(&mut self, is_joining_hs: bool) -> Result<(), &'static str> {
++    fn prepare_read(&mut self, is_joining_hs: bool, compact: bool) -> Result<(), &'static str> {
+         /// TLS allows for handshake messages of up to 16MB.  We
+         /// restrict that to 64KB to limit potential for denial-of-
+         /// service.
+@@ -240,10 +258,25 @@ impl DeframerVecBuffer {
+         // make sure to reduce the buffer size again (large messages should be rare).
+         // Also, reduce the buffer size if there are neither full nor partial messages in it,
+         // which usually means that the other side suspended sending data.
+-        let need_capacity = Ord::min(allow_max, self.used + READ_SIZE);
++        let requested = if compact {
++            let mut requested = self.used + COMPACT_READ_SIZE;
++            if self.used >= HEADER_SIZE && self.buf.len() < requested {
++                // Use the existing validated header length as a capacity hint.
++                // Packet processing still owns record validation and errors.
++                if let Ok((_, _, len)) =
++                    read_opaque_message_header(&mut Reader::init(self.filled()))
++                {
++                    requested = requested.max(HEADER_SIZE + usize::from(len));
++                }
++            }
++            requested
++        } else {
++            self.used + READ_SIZE
++        };
++        let need_capacity = Ord::min(allow_max, requested);
+         if need_capacity > self.buf.len() {
+             self.buf.resize(need_capacity, 0);
+-        } else if self.used == 0 || self.buf.len() > allow_max {
++        } else if (!compact && self.used == 0) || self.buf.len() > allow_max {
+             self.buf.resize(need_capacity, 0);
+             self.buf.shrink_to(need_capacity);
+         }
+@@ -294,3 +327,95 @@ impl<'a> DeframerSliceBuffer<'a> {
+         &mut self.buf[self.discard..]
+     }
+ }
++
++#[cfg(all(feature = "std", test))]
++mod compact_read_tests {
++    use std::prelude::v1::*;
++
++    use super::*;
++
++    struct Pending;
++
++    impl io::Read for Pending {
++        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
++            Err(io::ErrorKind::WouldBlock.into())
++        }
++    }
++
++    #[test]
++    fn partial_record_grows_to_its_length_and_releases_empty_storage_on_pending() {
++        let body_len: u16 = 16 * 1024;
++        let [high, low] = body_len.to_be_bytes();
++        let mut record = Vec::from([23, 3, 3, high, low]);
++        record.resize(HEADER_SIZE + usize::from(body_len), 0xa5);
++        let mut socket = record.as_slice();
++        let mut buffer = DeframerVecBuffer::default();
++
++        assert_eq!(
++            buffer
++                .read(&mut socket, false, true)
++                .unwrap(),
++            COMPACT_READ_SIZE
++        );
++        assert_eq!(
++            buffer
++                .read(&mut Pending, false, true)
++                .unwrap_err()
++                .kind(),
++            io::ErrorKind::WouldBlock
++        );
++        assert_eq!(buffer.filled(), &record[..COMPACT_READ_SIZE]);
++        assert_eq!(
++            buffer
++                .read(&mut socket, false, true)
++                .unwrap(),
++            record.len() - COMPACT_READ_SIZE
++        );
++        assert_eq!(buffer.filled(), record);
++        assert!(socket.is_empty());
++
++        buffer.discard(record.len());
++        assert_eq!(
++            buffer
++                .read(&mut Pending, false, true)
++                .unwrap_err()
++                .kind(),
++            io::ErrorKind::WouldBlock
++        );
++        assert!(buffer.filled().is_empty());
++        assert_eq!(buffer.buf.len(), COMPACT_READ_SIZE);
++    }
++
++    #[test]
++    fn compact_read_can_take_two_small_complete_records() {
++        let body_len = 1100_u16;
++        let [high, low] = body_len.to_be_bytes();
++        let mut record = Vec::from([23, 3, 3, high, low]);
++        record.resize(HEADER_SIZE + usize::from(body_len), 0xa5);
++        let mut wire = record.clone();
++        wire.extend_from_slice(&record);
++        let mut socket = wire.as_slice();
++        let mut buffer = DeframerVecBuffer::default();
++
++        assert_eq!(
++            buffer
++                .read(&mut socket, false, true)
++                .unwrap(),
++            wire.len()
++        );
++        assert!(socket.is_empty());
++        assert_eq!(buffer.filled(), wire);
++    }
++
++    #[test]
++    fn handshake_keeps_the_original_initial_read_size() {
++        let mut buffer = DeframerVecBuffer::default();
++        let mut socket = io::repeat(0);
++        assert_eq!(
++            buffer
++                .read(&mut socket, true, false)
++                .unwrap(),
++            4096
++        );
++    }
++}
