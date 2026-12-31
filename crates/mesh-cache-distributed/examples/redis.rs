@@ -1,5 +1,5 @@
 //! Use a disposable Redis on loopback. This example creates and deletes one test key.
-use mesh_cache_distributed::{
+use meshmallow_cache_distributed::{
     MemoryStore, Store,
     layers::{Layered, Limits},
     redis::RedisStore,

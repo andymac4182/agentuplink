@@ -28,10 +28,6 @@
 //! listeners, pooled permits and the private Redis port must be reaped.
 
 use bytes::Bytes;
-use mesh_cache_distributed::{
-    MemoryStore, Store,
-    stream::{Verifier, VerifyError, verify_to_stage},
-};
 use mesh_coordination::{
     AcquireOutcome, AdvertisementAcquireOutcome, BackendError, BackendErrorKind, BackendFuture,
     BackendOperation, HolderAdvertisements, Lease, LeaseBackend, LeaseKey, LeaseToken,
@@ -42,6 +38,10 @@ use mesh_test_support::redis_process::RedisProcess;
 use mesh_transport::pool::{
     Admission, Checkout, Dial, Handle, IdleEviction, LinkKey, LinkUsage, Pool, PoolAdapter,
     PoolError, PoolLimits, PoolLink, Request,
+};
+use meshmallow_cache_distributed::{
+    MemoryStore, Store,
+    stream::{Verifier, VerifyError, verify_to_stage},
 };
 use redis_transport::{SharedConfig, share_verified};
 use sha2::{Digest, Sha256};
@@ -1074,7 +1074,7 @@ impl Drop for TrackingStage {
 async fn commit_stage(
     cache: &MemoryStore,
     key: &[u8],
-    verified: mesh_cache_distributed::stream::Verified<TrackingStage>,
+    verified: meshmallow_cache_distributed::stream::Verified<TrackingStage>,
 ) -> Result<(), TestError> {
     let mut stage = verified.into_inner();
     cache.put(key, &stage.bytes, PUBLICATION_TTL).await?;

@@ -1,13 +1,13 @@
 //! Coordinate synthetic fills across two independent Redis connections.
 
 use bytes::Bytes;
-use mesh_cache_distributed::{MemoryStore, Store};
 use mesh_coordination::{
     AcquireOutcome, BackendError, BackendErrorKind, BackendFuture, BackendOperation,
     HolderAdvertisement, Lease, LeaseBackend, LeaseKey, LeaseToken, MutationOutcome,
     OperationCertainty, PublishedOutcome, PublishedValue, Singleflight, SingleflightConfig,
     SingleflightError, redis::RedisBackend,
 };
+use meshmallow_cache_distributed::{MemoryStore, Store};
 use redis_transport::{SharedConfig, share_verified};
 use std::{
     error::Error,

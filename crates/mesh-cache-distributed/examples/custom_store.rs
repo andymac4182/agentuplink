@@ -1,5 +1,5 @@
 //! Add a read counter to any byte store and share it between two fronts.
-use mesh_cache_distributed::{
+use meshmallow_cache_distributed::{
     Hit, MemoryStore, Store,
     layers::{Layered, Limits},
 };

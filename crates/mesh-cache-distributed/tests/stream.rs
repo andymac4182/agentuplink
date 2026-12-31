@@ -1,4 +1,4 @@
-use mesh_cache_distributed::{
+use meshmallow_cache_distributed::{
     read::{ReadLimits, get_from_peers},
     stream::{Verifier, VerifyError, verify_to_stage},
 };

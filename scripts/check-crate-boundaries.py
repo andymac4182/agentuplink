@@ -772,8 +772,12 @@ def manifest(fixture: Fixture) -> str:
         version = json.dumps(crate_version(name))
         features = json.dumps(fixture.features.get(name, ()))
         default = json.dumps(name not in fixture.no_default_features)
+        package_name = registered_package_name(name)
+        # A crate's examples import its own public name. Other fixtures keep
+        # the dependency alias used by their checked-in source.
+        alias = package_name if fixture.source.is_relative_to(ROOT / "crates" / name / "examples") else name
         lines.append(
-            f"{name} = {{ package = {json.dumps(registered_package_name(name))}, path = {path}, version = {version}, "
+            f"{alias} = {{ package = {json.dumps(package_name)}, path = {path}, version = {version}, "
             f"default-features = {default}, features = {features} }}"
         )
     for name in fixture.registry:

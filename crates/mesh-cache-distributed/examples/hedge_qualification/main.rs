@@ -24,18 +24,18 @@ use std::{
 };
 
 use bytes::Bytes;
-use mesh_cache_distributed::{
-    Hit, MemoryStore, Store,
-    engine::{Engine, EngineConfig, Maintenance, NoCoordination, PeerBackend},
-    peers::{Placement, SchedulerConfig},
-    stream::{Verifier, verify_to_stage},
-};
 use mesh_test_support::{
     measurement::{
         LoadModel, LogicalOperation, MeasurementCollector, MeasurementPlan, MeasurementRecord,
         OperationOutcome, compare_matched,
     },
     qualification::{FixtureAvailability, FixtureRecord, RunMetadata, Verdict},
+};
+use meshmallow_cache_distributed::{
+    Hit, MemoryStore, Store,
+    engine::{Engine, EngineConfig, Maintenance, NoCoordination, PeerBackend},
+    peers::{Placement, SchedulerConfig},
+    stream::{Verifier, verify_to_stage},
 };
 use sha2::{Digest, Sha256};
 use tokio::{

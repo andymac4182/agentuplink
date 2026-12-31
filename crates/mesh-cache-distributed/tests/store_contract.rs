@@ -1,5 +1,5 @@
 //! Every backing store must pass the same byte and mutation contract.
-use mesh_cache_distributed::{
+use meshmallow_cache_distributed::{
     MemoryStore, Store,
     layers::{Layered, Limits},
 };
@@ -78,7 +78,7 @@ async fn memory_and_layered_memory_follow_the_same_contract() {
 #[tokio::test]
 #[ignore = "requires a disposable loopback Redis"]
 async fn shared_managed_and_layered_redis_follow_the_same_contract() {
-    use mesh_cache_distributed::redis::RedisStore;
+    use meshmallow_cache_distributed::redis::RedisStore;
     use redis_transport::{ConnectConfig, Endpoint, Factory, Login, Owner, OwnerConfig};
     let addr: std::net::SocketAddr = std::env::var("REDIS_TWIN_TEST_ADDRESS")
         .unwrap()
@@ -141,7 +141,7 @@ async fn max_age_spent_in_transit_is_not_restored_after_return() {
     let _ = store
         .read_through(b"x", Duration::from_millis(10), async {
             tokio::time::advance(Duration::from_millis(9)).await;
-            Ok::<_, ()>(Some(mesh_cache_distributed::Hit {
+            Ok::<_, ()>(Some(meshmallow_cache_distributed::Hit {
                 value: bytes::Bytes::from_static(b"value"),
                 expires_at: before + Duration::from_secs(2),
             }))
@@ -185,7 +185,7 @@ async fn the_front_must_be_fresh_and_compact_values_are_shared_across_tiers() {
     origin.put(b"x", b"current", ttl).await.unwrap();
     assert!(matches!(
         Layered::new(previous, origin.clone(), Limits::default()),
-        Err(mesh_cache_distributed::layers::Error::LocalNotEmpty)
+        Err(meshmallow_cache_distributed::layers::Error::LocalNotEmpty)
     ));
     let cache = Layered::new(memory(), origin.clone(), Limits::default()).unwrap();
     let value = origin.get(b"x").await.unwrap().unwrap().value;

@@ -21,10 +21,10 @@ Build Rustdoc from that same clean candidate immediately before staging.
 
 ```sh
 cargo +1.95.0 doc --locked --no-deps --all-features \
-  -p meshmallow-cache -p mesh-cache-distributed -p meshmallow-coordination \
+  -p meshmallow-cache -p meshmallow-cache-distributed -p meshmallow-coordination \
   -p meshmallow-http -p mesh-transport -p ninep-wire -p redis-transport -p mesh-redis
 cargo +1.95.0 test --locked --doc --all-features \
-  -p meshmallow-cache -p mesh-cache-distributed -p meshmallow-coordination \
+  -p meshmallow-cache -p meshmallow-cache-distributed -p meshmallow-coordination \
   -p meshmallow-http -p mesh-transport -p ninep-wire -p redis-transport -p mesh-redis
 python3 -I -B scripts/stage-mesh-docs.py \
   --manifest /path/to/verified-mesh-release.json \

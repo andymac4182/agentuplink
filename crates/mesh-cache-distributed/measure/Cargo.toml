@@ -26,7 +26,7 @@ peak-allocation = []
 [dependencies]
 bytes = "1"
 mesh-cache = { package = "meshmallow-cache", path = "../../mesh-cache", features = ["store"] }
-mesh-cache-distributed = { path = ".." }
+mesh-cache-distributed = { package = "meshmallow-cache-distributed", path = ".." }
 mesh-coordination = { package = "meshmallow-coordination", path = "../../mesh-coordination" }
 mesh-http = { package = "meshmallow-http", path = "../../mesh-http" }
 mesh-test-support = { path = "../../mesh-test-support" }

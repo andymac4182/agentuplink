@@ -1,7 +1,7 @@
 //! Deterministic interleavings. A follower can be notified yet not polled
 //! while another caller completes a read or invalidation on the same runtime.
 use bytes::Bytes;
-use mesh_cache_distributed::{
+use meshmallow_cache_distributed::{
     Hit, MemoryStore, Store,
     layers::{Error, Layered, Limits},
 };

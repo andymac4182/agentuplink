@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use mesh_cache_distributed::{
+use meshmallow_cache_distributed::{
     peers::{PeerScheduler, Placement, SchedulerConfig, SchedulerConfigError},
     read::{ReadError, ReadTimeout},
 };
@@ -55,11 +55,11 @@ fn placement_is_deterministic_distinct_and_replication_bounded() {
     assert_eq!(placement.select(b"key-1", [id("only")]), [id("only")]);
     assert_eq!(
         Placement::new(0, 1).err().unwrap(),
-        mesh_cache_distributed::peers::PlacementError::ReplicationOutOfRange
+        meshmallow_cache_distributed::peers::PlacementError::ReplicationOutOfRange
     );
     assert_eq!(
         Placement::new(65, 1).err().unwrap(),
-        mesh_cache_distributed::peers::PlacementError::ReplicationOutOfRange
+        meshmallow_cache_distributed::peers::PlacementError::ReplicationOutOfRange
     );
 }
 

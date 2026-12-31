@@ -28,15 +28,6 @@ use mesh_cache::{
     disk::{DiskStore, DiskStoreConfig},
     memory::{BudgetAdmission, MemoryStore},
 };
-use mesh_cache_distributed::{
-    Hit, Observation, Store,
-    coordination::{CacheCoordinator, ReplicaAdvertisementCoordinator},
-    engine::{
-        AdvertisementRegistration, Engine, EngineConfig, HolderDiscoveryConfig, PeerBackend,
-        ReplicaObjectMetadata,
-    },
-    redis::RedisStore,
-};
 use mesh_coordination::{LeaseToken, redis::RedisBackend};
 use mesh_test_support::{
     qualification::{
@@ -44,6 +35,15 @@ use mesh_test_support::{
         Verdict, run_scenario,
     },
     redis_process::RedisProcess,
+};
+use meshmallow_cache_distributed::{
+    Hit, Observation, Store,
+    coordination::{CacheCoordinator, ReplicaAdvertisementCoordinator},
+    engine::{
+        AdvertisementRegistration, Engine, EngineConfig, HolderDiscoveryConfig, PeerBackend,
+        ReplicaObjectMetadata,
+    },
+    redis::RedisStore,
 };
 use redis_transport::Owner;
 use std::{

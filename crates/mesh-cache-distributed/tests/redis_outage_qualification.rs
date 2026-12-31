@@ -13,11 +13,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use mesh_cache_distributed::{
-    Hit, MemoryStore, Store,
-    coordination::CacheCoordinator,
-    engine::{Engine, EngineConfig, EngineError, FailureCertainty, PeerBackend},
-};
 use mesh_coordination::{
     AcquireOutcome, BackendError, BackendErrorKind, BackendFuture, BackendOperation,
     HolderAdvertisement, Lease, LeaseBackend, LeaseKey, LeaseToken, MutationOutcome,
@@ -29,6 +24,11 @@ use mesh_test_support::{
         ScenarioRecord, Verdict, run_scenario,
     },
     resp::parse_command,
+};
+use meshmallow_cache_distributed::{
+    Hit, MemoryStore, Store,
+    coordination::CacheCoordinator,
+    engine::{Engine, EngineConfig, EngineError, FailureCertainty, PeerBackend},
 };
 use redis_transport::{
     ConnectConfig, Dial, Error as RedisError, Factory, Fresh, Kind, Login, Owner, OwnerConfig,

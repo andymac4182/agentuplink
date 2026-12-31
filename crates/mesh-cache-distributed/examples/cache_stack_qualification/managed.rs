@@ -1,11 +1,11 @@
 //! Independent managed owners share only the scenario's disposable Redis process.
 
 use super::READERS;
-use mesh_cache_distributed::{
+use mesh_test_support::redis_process::RedisProcess;
+use meshmallow_cache_distributed::{
     Store,
     redis::{RedisError, RedisStore, TransportError},
 };
-use mesh_test_support::redis_process::RedisProcess;
 use redis_transport::{
     ConnectConfig, Dial, Error as RedisTransportError, Factory, Fresh, Login, Owner, OwnerConfig,
     OwnerStats, Request, Value, Verify,
