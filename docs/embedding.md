@@ -503,3 +503,14 @@ event per operation or drain. Gauge samples only update instruments.
 The adapter records operation counts, seconds, bytes, active exits and
 streams, and release counts by reason. Avoid a second metrics callback for
 the same samples. This feature does not install a provider or subscriber.
+
+## Composing a service group
+
+Create one certificate-checked provisioning plan per device. Pass those
+plans to `ProvisioningGroup::from_expected` with the host's tenant,
+caller, allowed device set, service policy, scope and optional grant
+deadline. Call `append_to` with the initial fixture and any explicitly
+authorized additional principals. Each principal receives at most the
+creator's operations and the earlier applicable expiry. Composition is
+atomic in memory and rejects existing services or grants. Persist the
+fixture only during initial provisioning. Never reseed a live catalog.

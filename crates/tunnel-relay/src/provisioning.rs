@@ -69,6 +69,9 @@ use crate::{
     },
 };
 
+pub mod group;
+pub use group::{ProvisioningGroup, ProvisioningGroupExpectation, ProvisioningGroupPrincipal};
+
 /// Largest records document or device certificate file accepted.
 pub const MAX_PROVISIONING_FILE_BYTES: u64 = 256 * 1024;
 
