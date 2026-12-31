@@ -170,12 +170,16 @@ async fn write_after_reset(
     if carrier == PeerCarrier::Http2 {
         return send.finish().await;
     }
+    write_until_reset(send).await
+}
+
+async fn write_until_reset(send: &mut PeerClientSend) -> Result<(), PeerTransportError> {
     let data = Bytes::from_static(&[0; 4096]);
     for _ in 0..256 {
         send.send_chunk(data.clone()).await?;
         tokio::task::yield_now().await;
     }
-    panic!("QUIC accepted a full MiB after the request was reset");
+    panic!("the peer accepted a full MiB on a refused or reset stream");
 }
 
 async fn run_carrier(
@@ -188,7 +192,7 @@ async fn run_carrier(
 
     // Three accepted handlers remain parked, while the transport permits
     // eight concurrent streams. The shared admission cap therefore refuses
-    // only the fourth request, before its handler sees it.
+    // the two additional requests before their handlers see them.
     let occupant = timeout(BOUND, fixture.handle.open(post("/occupy"))).await??;
     let (mut occupant_send, mut occupant_recv) = occupant.split();
     timeout(BOUND, occupant_send.finish()).await??;
@@ -204,6 +208,28 @@ async fn run_carrier(
     let (mut cancel_send, _cancel_recv) = locally_cancelled.split();
     let cancel_release = next_gate(&mut fixture.started, "/local-cancel").await?;
 
+    // Write first on a fresh stream, without polling its response. A native
+    // rejection may identify capacity directly. A generic transport error
+    // alone cannot show that the peer was stopping or that retry is safe.
+    let early = timeout(BOUND, fixture.handle.open(post("/write-first"))).await??;
+    let (mut early_send, mut early_recv) = early.split();
+    let early_write = timeout(BOUND, write_until_reset(&mut early_send)).await?;
+    assert!(
+        matches!(
+            early_write,
+            Err(PeerTransportError::H3(_) | PeerTransportError::Capacity)
+        ),
+        "{carrier}: unexpected write before reading the refusal: {early_write:?}"
+    );
+    let head = timeout(BOUND, early_recv.recv_response()).await?;
+    assert!(
+        matches!(head, Err(PeerTransportError::Capacity)),
+        "{carrier}: the response must still identify the refusal: {head:?}"
+    );
+    drop((early_send, early_recv));
+
+    // Reverse the order on a second stream. This time the writer must see
+    // the capacity refusal even if the carrier has discarded its details.
     let refused = timeout(BOUND, fixture.handle.open(post("/refused"))).await??;
     let (mut refused_send, mut refused_recv) = refused.split();
     let refused_head = timeout(BOUND, refused_recv.recv_response()).await?;
