@@ -1,6 +1,8 @@
-# mesh-coordination
+# Meshmallow Coordination
 
-`mesh-coordination` provides tenant-scoped renewable leases, fenced owner
+Install with `cargo add meshmallow-coordination`.
+
+`meshmallow-coordination` provides tenant-scoped renewable leases, fenced owner
 mutations, cross-process singleflight for bounded byte results, and renewable
 holder advertisements. The backend is pluggable; `InMemoryBackend` is intended
 for tests and single-process use, while the optional `redis` feature supplies a
@@ -105,7 +107,7 @@ fence. It is not shared across processes and is not durable.
 use std::sync::Arc;
 
 use bytes::Bytes;
-use mesh_coordination::{
+use meshmallow_coordination::{
     InMemoryBackend, LeaseKey, PublishedOutcome, Singleflight, SingleflightConfig,
 };
 

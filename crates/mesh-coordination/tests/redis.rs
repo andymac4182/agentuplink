@@ -1,12 +1,12 @@
 #![cfg(feature = "redis")]
 
 use bytes::Bytes;
-use mesh_coordination::{
+use mesh_test_support::redis_process::RedisProcess;
+use meshmallow_coordination::{
     AcquireOutcome, BackendErrorKind, BackendOperation, HolderAdvertisements, LeaseBackend,
     LeaseKey, LeaseToken, MAX_TTL, MAX_VALUE_BYTES, MutationOutcome, OperationCertainty,
     PublishedOutcome, redis::RedisBackend,
 };
-use mesh_test_support::redis_process::RedisProcess;
 use redis_transport::{Request, SharedConfig, Value, share_verified};
 use std::{
     net::SocketAddr,
@@ -330,8 +330,8 @@ async fn long_scoped_holder_advertisements_expire_and_withdraw_conditionally() {
         .await
         .unwrap()
     {
-        mesh_coordination::AdvertisementAcquireOutcome::Created(lease) => lease,
-        mesh_coordination::AdvertisementAcquireOutcome::AlreadyActive(_) => {
+        meshmallow_coordination::AdvertisementAcquireOutcome::Created(lease) => lease,
+        meshmallow_coordination::AdvertisementAcquireOutcome::AlreadyActive(_) => {
             panic!("first holder advertisement should be created")
         }
     };
@@ -344,7 +344,7 @@ async fn long_scoped_holder_advertisements_expire_and_withdraw_conditionally() {
             .advertise(&object, holder, Duration::from_millis(150))
             .await
             .unwrap(),
-        mesh_coordination::AdvertisementAcquireOutcome::AlreadyActive(_)
+        meshmallow_coordination::AdvertisementAcquireOutcome::AlreadyActive(_)
     ));
 
     assert_eq!(
@@ -382,8 +382,8 @@ async fn stale_holder_renewal_and_withdrawal_leave_redis_replacement_intact() {
         .await
         .unwrap()
     {
-        mesh_coordination::AdvertisementAcquireOutcome::Created(lease) => lease,
-        mesh_coordination::AdvertisementAcquireOutcome::AlreadyActive(_) => {
+        meshmallow_coordination::AdvertisementAcquireOutcome::Created(lease) => lease,
+        meshmallow_coordination::AdvertisementAcquireOutcome::AlreadyActive(_) => {
             panic!("first Redis holder advertisement should be created")
         }
     };
@@ -393,8 +393,8 @@ async fn stale_holder_renewal_and_withdrawal_leave_redis_replacement_intact() {
         .await
         .unwrap()
     {
-        mesh_coordination::AdvertisementAcquireOutcome::Created(lease) => lease,
-        mesh_coordination::AdvertisementAcquireOutcome::AlreadyActive(_) => {
+        meshmallow_coordination::AdvertisementAcquireOutcome::Created(lease) => lease,
+        meshmallow_coordination::AdvertisementAcquireOutcome::AlreadyActive(_) => {
             panic!("expired Redis holder should be replaced")
         }
     };

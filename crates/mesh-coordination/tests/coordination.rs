@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use mesh_coordination::{
+use meshmallow_coordination::{
     AcquireOutcome, AdvertisementAcquireOutcome, HolderAdvertisements, InMemoryBackend,
     LeaseBackend, LeaseKey, LeaseToken, MAX_VALUE_BYTES, MutationOutcome, PublishedOutcome,
     Singleflight, SingleflightConfig,
@@ -165,7 +165,7 @@ async fn holder_advertisements_expire_per_holder_and_old_withdrawal_is_safe() {
             .await
             .unwrap_err()
             .kind,
-        mesh_coordination::BackendErrorKind::InvalidKey
+        meshmallow_coordination::BackendErrorKind::InvalidKey
     );
     assert_eq!(
         advertisements
@@ -317,11 +317,11 @@ async fn bounded_publication_compacts_slices_and_rejects_oversized_values() {
         .unwrap_err();
     assert_eq!(
         error.kind,
-        mesh_coordination::BackendErrorKind::OversizedValue
+        meshmallow_coordination::BackendErrorKind::OversizedValue
     );
     assert_eq!(
         error.certainty,
-        mesh_coordination::OperationCertainty::NotApplied
+        meshmallow_coordination::OperationCertainty::NotApplied
     );
     assert_eq!(
         backend
@@ -371,7 +371,7 @@ async fn bounded_memory_capacity_recovers_without_reusing_generation() {
             .await
             .unwrap_err()
             .kind,
-        mesh_coordination::BackendErrorKind::Capacity
+        meshmallow_coordination::BackendErrorKind::Capacity
     );
 
     advance(Duration::from_millis(6)).await;

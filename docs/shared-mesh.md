@@ -8,12 +8,16 @@ consumer before advancing the pin.
 Meshmallow is the crate family name for the registry releases. The first two
 crates are [`meshmallow-cache` 0.1.0](https://crates.io/crates/meshmallow-cache/0.1.0)
 (from `crates/mesh-cache`) and [`ninep-wire` 0.1.0](https://crates.io/crates/ninep-wire/0.1.0).
-Both were verified in a standalone Rust 1.95.0 project using only crates.io.
+These and [`meshmallow-http` 0.2.0](https://crates.io/crates/meshmallow-http/0.2.0)
+and [`redis-transport` 0.2.0](https://crates.io/crates/redis-transport/0.2.0) were
+verified in a standalone Rust 1.95.0 project using only crates.io.
 
 ```toml
 [dependencies]
 meshmallow-cache = "0.1"
 ninep-wire = "0.1"
+meshmallow-http = "0.2"
+redis-transport = "0.2"
 ```
 
 Release maintainers run **Publish Rust crates** from the `main` branch in
@@ -561,7 +565,7 @@ cargo test --locked -p meshmallow-http -p mesh-transport -p mesh-test-support --
 cargo test --locked -p mesh-transport --no-default-features
 cargo test --locked -p tunnel-transport --test peer_pool_checkout
 cargo test --release --locked -p tunnel-transport --test peer_pool_checkout -- --ignored --nocapture
-cargo test --locked -p mesh-redis -p meshmallow-cache -p mesh-cache-distributed -p mesh-coordination --all-features
+cargo test --locked -p mesh-redis -p meshmallow-cache -p mesh-cache-distributed -p meshmallow-coordination --all-features
 cargo test --locked -p meshmallow-cache --no-default-features
 cargo test --locked --release --manifest-path crates/mesh-cache-distributed/measure/Cargo.toml
 cargo test --locked -p ninep-wire -p tunnel-fs-ninep
@@ -661,9 +665,9 @@ a disposable Redis primary on loopback for the shared tests and set
 `REDIS_TWIN_TEST_ADDRESS` to its socket address, such as `127.0.0.1:6379`.
 
 ```sh
-cargo test --locked -p mesh-coordination -p meshmallow-cache -p mesh-cache-distributed --all-features --no-fail-fast -- --include-ignored --test-threads=1
-cargo +1.95.0 test --locked -p mesh-coordination -p meshmallow-cache -p mesh-cache-distributed --all-features -- --include-ignored --test-threads=1
-cargo test --locked -p mesh-coordination -p meshmallow-cache -p mesh-cache-distributed
+cargo test --locked -p meshmallow-coordination -p meshmallow-cache -p mesh-cache-distributed --all-features --no-fail-fast -- --include-ignored --test-threads=1
+cargo +1.95.0 test --locked -p meshmallow-coordination -p meshmallow-cache -p mesh-cache-distributed --all-features -- --include-ignored --test-threads=1
+cargo test --locked -p meshmallow-coordination -p meshmallow-cache -p mesh-cache-distributed
 cargo test --locked -p meshmallow-cache --no-default-features
 ```
 

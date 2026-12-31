@@ -2069,27 +2069,16 @@ name = "mesh-cache-distributed"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "mesh-coordination",
  "mesh-test-support",
  "mesh-transport",
  "meshmallow-cache",
+ "meshmallow-coordination",
  "redis-transport",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
  "tokio-util",
-]
-
-[[package]]
-name = "mesh-coordination"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "mesh-test-support",
- "redis-transport",
- "tokio",
- "uuid",
 ]
 
 [[package]]
@@ -2119,9 +2108,9 @@ dependencies = [
  "h3-quinn",
  "http",
  "mesh-cache-distributed",
- "mesh-coordination",
  "mesh-test-support",
  "meshmallow-cache",
+ "meshmallow-coordination",
  "meshmallow-http",
  "quinn",
  "rcgen",
@@ -2138,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "meshmallow-cache"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -2148,6 +2137,17 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "meshmallow-coordination"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "mesh-test-support",
+ "redis-transport",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
