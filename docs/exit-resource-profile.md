@@ -2910,6 +2910,9 @@ TLS 1.3 connection verified the relay certificate for `localhost`
 before any device connected. Both relays reached 176 KiB immediately
 after this handshake, before any public HTTP request. Both listener
 paths can therefore reach the same relay stack size independently.
+Use `--consumer-tls` to repeat this public handshake before attaching
+the device. Run the device-only and consumer-first orders in fresh
+fixtures to separate the paths.
 
 #### Touched stack after a helper thread exits
 
@@ -2961,6 +2964,15 @@ a focused test that aborts the waiting task, observes the helper's
 future drop, and starts a following handshake. The patch applies and
 passes formatting. The Rust test, the authenticated stack samples,
 and overload and rotation acceptance remain pending.
+
+For isolated same-binary attribution, use the same pinned release
+relay, exit, and fixture in both directories. In the candidate
+directory, wrap only the relay with a launcher that exports
+`AGENTUPLINK_PROFILE_TLS_HELPER=1` and then uses `exec` to launch
+the pinned binary. Run the startup probe in fresh fixtures with
+`--device-tls` and `--consumer-tls` separately. The authenticated
+readiness snapshot occurs after attachment. The open and closed
+snapshots still require every timed echo to verify.
 
 #### Direct local consumer write selection
 
