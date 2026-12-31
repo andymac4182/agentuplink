@@ -236,6 +236,17 @@ request must be refused before dispatch. A missing or failed recovery
 verdict fails the demo. Inspect `m5-c23/verdict.json` alongside the ordinary
 fixture verdict. This covers one backend replacement on a live session.
 
+For relay owner loss, set `M5_CUA_CLUSTER_OWNER_LOSS=1` on
+`scripts/m5-cua-cluster.sh` with a fresh dedicated synthetic Linux guest.
+The runner waits for a successful backend click with the reply held and
+matches one live request across the non-owner ingress and the owner before
+stopping the owner relay. The HTTP/2 caller must receive gateway HTTP 502
+with `HTTP_STREAM_INTERRUPTED` and `execution=unknown`. The guest must
+record one click through recovery, and the replacement owner must handle
+a fresh capture and lease release. The route and guest assertions are
+recorded in `cluster-final-proof.json` and `owner-loss/validation.json`.
+[Live owner-loss receipt](../evidence/mesh/m5-cua-owner-loss.json).
+
 ## What the script does
 
 1. **Clones and boots** `cua-demo-<nonce>` from `cua-golden`, and waits until a

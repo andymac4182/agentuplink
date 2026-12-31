@@ -1,0 +1,36 @@
+{
+  "completed_at": "2026-12-31T23:19:30Z",
+  "guest_and_redis_cleanup_observed": true,
+  "guest_revision": "55c2d04aada3a4e12c85e9932c9302073e492d31",
+  "host_harness_revision": "f4d2d847824ea39a4e087e04c3a05c91fde144d1",
+  "host_runner_revision": "f4d2d847824ea39a4e087e04c3a05c91fde144d1",
+  "owner_loss": {
+    "click_delta": 1,
+    "click_dispatches": 1,
+    "fresh_capture_matches_fixture": true,
+    "fresh_lease_released": true,
+    "gateway_error": {
+      "code": "HTTP_STREAM_INTERRUPTED",
+      "execution": "unknown"
+    },
+    "http_status": 502,
+    "http_version": 2,
+    "initial_and_stopped_owner": "relay-a",
+    "matching_request_ids": true,
+    "non_owner_ingress": "relay-b",
+    "owner_session_replaced": true,
+    "replacement_owner": "relay-c",
+    "reply_held_at_owner_shutdown": true,
+    "same_device": true
+  },
+  "raw_evidence_sha256": {
+    "fixture/cluster-final-proof.json": "804a61f02f8f7f6c7b86ec4b7304ec34b6711d4ed4ac27bf4e7dc4f633b2b99c",
+    "fixture/owner-loss/consumer.json": "6eb0ce5a1823a289c9cf17740233483a1e44dc14cd342b45629e87ee5a280202",
+    "fixture/owner-loss/guest.json": "b1a3a991c3c3e5d8c3af373e94672a60b93c1519303fc47fbacc4efcc9f0d1c8",
+    "fixture/verdict.json": "6e7efd53b8cf2154d85e241912f70492d2e61c13e90b6af2bfeaa9b9ab368f17",
+    "suite.log": "706f9cf29e6e4b56dc3204cab033e7e50cabb0fdda843dae8484417187df7c63"
+  },
+  "schema_version": 1,
+  "started_at": "2026-12-31T23:17:42Z",
+  "suite_exit_status": 0
+}
