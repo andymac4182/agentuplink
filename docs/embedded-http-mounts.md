@@ -1,18 +1,32 @@
 # Embedded HTTP mounts
 
 An embedded relay can expose selected `http-proxy-v1` services at fixed host
-routes. A mount pins one device, one service, and one [caller verifier](caller-authentication.md) to a
-literal path prefix. Requests can carry an origin-form path and query beneath
-that prefix. The caller cannot select another device or service.
+routes. A mount pins a device or an exit group, one service and a
+[caller policy](caller-authentication.md) to a literal path prefix. Requests can
+carry an origin-form path and query beneath that prefix. The caller cannot
+select another device, group or service.
 
 ## Configuration
 
-Create an `EmbeddedHttpMount` with its path, fixed device ID, fixed service
-ID, and an `Arc<CallerVerifier>`. Add one or more mounts to
-`HttpForwardExports` with `with_embedded_http_mounts`. The export set must
-serve `http-proxy-v1` as its only profile. `Relay::start_embedded` is the only
-start mode that accepts mounts. A socket listener, a mixed profile set, or a
-mount without the proxy profile is refused before the relay starts.
+Use `EmbeddedHttpMount::new` with a device ID, service ID and
+`Arc<OidcVerifier>`, or `new_with_caller_auth` with an `Arc<CallerAuth>`.
+For a fixed group, configure the group and service in the host and allow
+`CallerRoute::ExitGroup` in the caller policy.
+
+```rust,ignore
+let mount = EmbeddedHttpMount::new_group_with_caller_auth(
+    "/api/reports", group_id, service_id, caller_auth,
+)?
+.with_owner_discovery_wait(std::time::Duration::from_secs(10))?;
+let exports = exports.with_embedded_http_mounts(vec![mount])?;
+```
+
+Use only the `http-proxy-v1` profile. Pass the exports to embedded startup.
+For a cluster, `tunnel_relay::startup::start_embedded_with_inputs` accepts
+the validated serve configuration, relay options, shared Redis catalog and
+exports. The owner needs policies for the original route and
+`CallerRoute::PeerForwarded`. Each member must independently authorize
+the caller for the selected service and operation.
 
 The path is a literal prefix made of non-empty unreserved URL segments. It
 cannot contain a trailing slash, query, wildcard, parameter, percent escape,
@@ -22,9 +36,8 @@ resource metadata paths, including the device WebSocket routes. A second mount
 cannot claim a reserved path or a parent or child of another mount.
 
 The device's service record must still authorize the `http-proxy-v1` profile.
-The consumer's verified token must still identify a catalog consumer, include
-the required HTTP operation scope, and have a matching catalog grant for the
-fixed device and service. A mount does not create or widen a grant. Profile
+The verified identity must map to a catalog consumer with the required HTTP
+operation scope and a matching grant for the selected device and service. A mount does not create or widen a grant. Profile
 body limits, deadlines, bridge limits, admission limits, owner routing, and
 device-side validation are the same as the ordinary HTTP proxy path.
 Fixed-mount mode preserves the regular device and service discovery, echo,
@@ -32,13 +45,34 @@ stream, and filesystem routes. It does not install the proxy's catch-all route
 or the dynamic generic HTTP forwarding route. An HTTP caller cannot add a
 selector header or use another relay HTTP route to choose a proxy target.
 
-Consumer identity and destination authorization remain separate. The OIDC
-verifier authenticates the consumer. The catalog binds that consumer to a
-tenant and checks the grant for the mount's fixed device and service. When the
+Consumer identity and destination authorization remain separate. The configured
+caller policy authenticates the consumer. The catalog binds that consumer to a
+tenant and checks the grant for the selected device and service. When the
 selected owner is remote, the existing private peer path verifies the peer's
 mutual TLS identity and membership, and the owner repeats service profile and
 grant authorization before opening the device stream. A mount does not
 authorize a peer or trust a caller-supplied identity header.
+
+## Waiting for an owner
+
+Group mounts normally return a refusal immediately if the verified group
+has no online member or an owner's membership cannot be established.
+`with_owner_discovery_wait` opts into a bounded wait during initial group
+selection. Choose a positive duration up to 15 seconds. Leave time for both
+discovery and origin work in the client deadline. The operation timeout
+also bounds discovery.
+
+The relay takes a bounded peer waiting place and releases its general
+permit between reads. Without a peer runtime or a free waiting place it
+returns the original refusal. Each new selection reads the current group
+and verifies the owner. The relay rechecks caller identity and permissions
+before dispatch. It never forwards using an unverified binding, skips an
+untrusted member to reach another exit, or retries a submitted request on
+the basis of this setting. In particular, a 503 alone cannot prove a write
+is safe to repeat.
+
+See [the external consumer test](../scripts/consumer-smoke/README.md) for
+a pending POST and revocation during discovery.
 
 ## Request boundary
 
@@ -52,7 +86,7 @@ fields, duplicate Authorization fields, Cookie, Proxy-Authorization,
 X-Authorization and X-Api-Key. It also refuses CONNECT and WebSocket upgrades.
 The host must consume any other private credentials before dispatch.
 
-The relay checks one bearer, sets the fixed device and service identifiers
+The relay authenticates the caller, resolves the configured destination
 and strips custom fields. It retains host and framing information long enough
 to validate the request and form protected-resource metadata. Only the
 profile's ordinary request fields can reach the service. These are `accept`,

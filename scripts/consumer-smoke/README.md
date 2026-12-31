@@ -18,9 +18,12 @@ identity is involved.
 The test waits for six reachable routes. A single supervised exit connects
 through a TCP pass-through with viewer mTLS and independent device key
 proof. The fixture provisions the device and its fixed service group in the
-catalog. A synthetic OAuth device flow supplies the HTTP caller token. The
-test sends GET and binary POST through a non-owner, then routes authenticated
-GET requests through a fixed group mount before and after owner handoff. It
+catalog. A synthetic OAuth device flow supplies the HTTP caller token. A group
+POST begins before the exit is started. It waits for ownership, then
+reaches the origin exactly once. A second pending POST loses its grant
+during discovery and never reaches the origin. The test sends GET and binary
+POST through a non-owner, then routes authenticated GET requests through a
+fixed group mount before and after owner handoff. It
 checks caller-selected destination refusals, credential isolation, grant
 revocation, and the group route's peer forwarding. The test switches new
 connections to a third relay while the first drains. It requires the
