@@ -246,7 +246,7 @@ isolation and filesystem peer forwarding are not covered by this result.
 
 On 2027-01-01, both ingress modes passed on macOS with harness
 revision `c1bd7aec7`, a disposable Redis primary and Node 24.22.3.
-Each run reopened eight workload sessions, observed their host writes before
+Each run opened eight workload sessions, observed their host writes before
 the scheduled freeze, kept the same stream identities through rotation and
 recorded 20,480 written bytes across eight completed exchanges. All four
 frameworks reported non-retryable unknown outcomes when their grants were
