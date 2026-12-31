@@ -504,11 +504,13 @@ CASES: list[tuple[str, list[Edit], bool]] = [
         [
             (
                 MESSAGE,
-                """    if let (Some(session), Some(body)) = (session, message.session_id())
-        && session != body
+                """    if let Some(session) = session
+        && let Some(body_session) = body_session
+        && body_session.as_str() != Some(session)
     {""",
-                """    if let (Some(session), Some(body)) = (session, message.session_id())
-        && session != body
+                """    if let Some(session) = session
+        && let Some(body_session) = body_session
+        && body_session.as_str() != Some(session)
         && false
     {""",
             )
@@ -3162,7 +3164,7 @@ WITNESSES: dict[tuple[str, str], frozenset[str]] = {
     ('m8c1', 'a batch is refused before anything else looks at the body'): frozenset({'message::tests::a_batch_is_refused_as_a_batch_with_501_and_its_own_code', 'message::tests::a_malformed_batch_is_still_refused_for_being_a_batch', 'message::tests::the_three_headline_refusals_have_three_distinct_answers'}),
     ('m8c1', 'a lone leading surrogate escape is refused, never repaired'): frozenset({'json::tests::the_scanner_refuses_a_lone_surrogate_and_accepts_a_pair'}),
     ('m8c1', 'a protocol version that is not 1 is refused'): frozenset({'message::tests::an_initialize_negotiates_its_version_in_both_directions', 'message::tests::protocol_version_2_is_refused_by_its_own_rule_with_its_own_code', 'message::tests::the_three_headline_refusals_have_three_distinct_answers'}),
-    ('m8c1', 'a session-scoped method requires the session header'): frozenset({'message::tests::a_session_scoped_post_needs_both_headers_and_a_body_that_agrees'}),
+    ('m8c1', 'a session-scoped method requires the session header'): frozenset({'message::tests::a_session_scoped_post_needs_both_headers_and_rejects_body_disagreement'}),
     ('m8c1', 'a stop reason outside the pinned vocabulary is refused'): frozenset({'message::tests::a_v2_prompt_acknowledgement_is_never_read_as_a_v1_turn_completion'}),
     ('m8c1', 'a v2 prompt acknowledgement is not a v1 turn completion'): frozenset({'message::tests::a_v2_prompt_acknowledgement_is_never_read_as_a_v1_turn_completion'}),
     ('m8c1', 'an id must be a string or an integer'): frozenset({'message::tests::an_id_must_be_a_string_or_an_integer'}),
@@ -3197,7 +3199,7 @@ WITNESSES: dict[tuple[str, str], frozenset[str]] = {
     ('m8c1', 'the derive version matches the recorded release'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
     ('m8c1', 'the HTTP version matches the recorded release'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
     ('m8c1', 'the schema version matches the recorded release'): frozenset({'pin::tests::the_recorded_pin_names_the_published_crates_and_their_source_metadata'}),
-    ('m8c1', 'the session header and params.sessionId must agree'): frozenset({'message::tests::a_session_scoped_post_needs_both_headers_and_a_body_that_agrees'}),
+    ('m8c1', 'the session header and params.sessionId must agree'): frozenset({'message::tests::a_session_scoped_post_needs_both_headers_and_rejects_body_disagreement'}),
     ('m8c1', 'the shorthand resolves against the normative v1 name'): frozenset({'tests::the_rfd_shorthand_resolves_but_is_not_itself_an_accepted_method'}),
     ('m8c1', 'the top level classifies `[` as an array'): frozenset({'json::tests::the_top_level_is_classified_from_the_first_non_whitespace_byte'}),
     ('m8c1', 'trailing data after the top-level value'): frozenset({'json::tests::the_scanner_refuses_duplicate_names_trailing_data_and_deep_nesting'}),

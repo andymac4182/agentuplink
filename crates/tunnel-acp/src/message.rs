@@ -501,7 +501,9 @@ pub fn check_identity_headers(
         .with_id(id));
     }
 
-    let session = header(headers, headers::ACP_SESSION_ID).filter(|v| !v.is_empty());
+    // A session-scoped request can rely entirely on this header. A repeated
+    // or unreadable value cannot supply a route, even with no body ID.
+    let session = header(headers, headers::ACP_SESSION_ID).filter(|v| !v.is_empty() && *v != "\0");
     if let Some(method) = message.method.as_deref()
         && requires_session_header(method)
         && session.is_none()

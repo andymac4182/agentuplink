@@ -554,6 +554,20 @@ fn a_session_scoped_post_needs_both_headers_and_rejects_body_disagreement() {
         br#"{"jsonrpc":"2.0","id":"prompt-1","method":"session/prompt","params":{"prompt":[]}}"#;
     assert!(validate_post(&both, header_only).is_ok());
 
+    let mut repeated = both.clone();
+    repeated.append("acp-session-id", "session-other".parse().unwrap());
+    let mut unreadable = both.clone();
+    unreadable.insert(
+        "acp-session-id",
+        http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+    );
+    for bad in [repeated, unreadable] {
+        for body in [header_only.as_slice(), prompt.as_slice()] {
+            let error = validate_post(&bad, body).unwrap_err();
+            assert_eq!(error.rule, AcpRule::SessionHeaderRequired);
+        }
+    }
+
     let error = validate_post(&json_post_on("connection-demo"), prompt).unwrap_err();
     assert_eq!(error.rule, AcpRule::SessionHeaderRequired);
 

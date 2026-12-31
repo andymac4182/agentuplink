@@ -1217,15 +1217,6 @@ impl AcpExport {
             .get("params")
             .cloned()
             .unwrap_or_else(|| json!({}));
-        let params = match (
-            message.method.as_deref(),
-            header(headers, tunnel_acp::headers::ACP_SESSION_ID),
-        ) {
-            (Some("session/prompt" | "session/cancel"), Some(session)) => {
-                params_with_session_header(params, session)
-            }
-            _ => params,
-        };
         match message.kind {
             MessageKind::Response => self.answer_permission(connection, &message).await,
             MessageKind::Notification | MessageKind::Request => {
@@ -1237,9 +1228,8 @@ impl AcpExport {
                         Ok(self.prompt(connection, &message, headers, params).await)
                     }
                     Some("session/cancel") => {
-                        let session = header(headers, tunnel_acp::headers::ACP_SESSION_ID)
-                            .or_else(|| message.session_id().map(ToOwned::to_owned));
-                        if let Some(session) = session {
+                        if let Some(session) = header(headers, tunnel_acp::headers::ACP_SESSION_ID) {
+                            let params = params_with_session_header(params, &session);
                             let _ = connection.supervisor.cancel_session(&session, params).await;
                         }
                         Ok(no_body(StatusCode::ACCEPTED))
@@ -1336,6 +1326,7 @@ impl AcpExport {
         if !connection.supervisor.has_session(&session).await {
             return not_found();
         }
+        let params = params_with_session_header(params, &session);
         let ticket = match connection.supervisor.prompt_with(&session, params).await {
             Ok(ticket) => ticket,
             Err(error) => {
