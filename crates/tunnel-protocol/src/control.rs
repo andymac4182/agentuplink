@@ -1709,8 +1709,7 @@ pub fn encode_control_with_roster_limit(
     maximum: usize,
 ) -> Result<Vec<u8>, ControlError> {
     message.validate_with_roster_limit(maximum)?;
-    // Room for an ordinary message, which grew seven times on the way.
-    let mut encoded = Vec::with_capacity(512);
+    let mut encoded = Vec::with_capacity(control_capacity(message));
     serde_json::to_writer(&mut encoded, message).map_err(ControlError::Json)?;
     if encoded.len() > message.encoded_limit() {
         return Err(ControlError::MessageTooLarge {
@@ -1719,6 +1718,98 @@ pub fn encode_control_with_roster_limit(
         });
     }
     Ok(encoded)
+}
+
+// The fixed sizes count the JSON tag, keys, punctuation and empty string
+// delimiters. An exact fit lets Bytes take over the Vec without a second
+// heap allocation for spare capacity. Escapes may require growth. This is
+// only a hint, calculated after validation and never used for admission.
+fn control_capacity(message: &ControlMessage) -> usize {
+    let digits = |n: u64| n.max(1).ilog10() as usize + 1;
+    let fields = |fixed: usize, strings: &[&String], counters: &[u64]| {
+        fixed
+            + strings.iter().map(|s| s.len()).sum::<usize>()
+            + counters.iter().copied().map(digits).sum::<usize>()
+    };
+    match message {
+        ControlMessage::Ping(m) => fields(69, &[&m.message_id, &m.session_id], &[m.epoch, m.nonce]),
+        ControlMessage::Pong(m) => fields(
+            83,
+            &[&m.message_id, &m.reply_to, &m.session_id],
+            &[m.epoch, m.nonce],
+        ),
+        ControlMessage::Open(m) => {
+            let mut size = fields(
+                175,
+                &[
+                    &m.message_id,
+                    &m.session_id,
+                    &m.operation_id,
+                    &m.service_id,
+                    &m.operation,
+                ],
+                &[
+                    m.epoch,
+                    m.stream_id,
+                    m.initial_send_window,
+                    m.initial_receive_window,
+                ],
+            );
+            if !m.metadata.is_empty() {
+                // The first entry accounts for the comma before metadata.
+                size += r#""metadata":{}"#.len();
+                for (key, value) in &m.metadata {
+                    // A comma, four quotes and a colon.
+                    size += 6 + key.len() + value.len();
+                }
+            }
+            size
+        }
+        ControlMessage::Opened(m) => {
+            fields(
+                144,
+                &[&m.message_id, &m.reply_to, &m.session_id, &m.operation_id],
+                &[m.epoch, m.stream_id, m.send_window, m.receive_window],
+            ) + m.http_open_generation.map_or(0, |g| 26 + digits(g))
+        }
+        ControlMessage::Cancel(m) => {
+            fields(
+                93,
+                &[&m.message_id, &m.session_id, &m.operation_id],
+                &[m.epoch, m.stream_id],
+            ) + m.reason.as_ref().map_or(0, |reason| 12 + reason.len())
+        }
+        ControlMessage::AuthorizationChallenge(m) => fields(
+            180,
+            &[
+                &m.message_id,
+                &m.session_id,
+                &m.challenge_id,
+                &m.nonce,
+                &m.service_id,
+                &m.permission_digest,
+            ],
+            &[m.epoch, m.stream_id, m.grant_revision],
+        ),
+        ControlMessage::AuthorizationConfirmed(m) => fields(
+            196,
+            &[
+                &m.message_id,
+                &m.reply_to,
+                &m.session_id,
+                &m.challenge_id,
+                &m.nonce,
+                &m.permission_digest,
+            ],
+            &[m.epoch, m.stream_id, m.grant_revision, m.remaining_ms],
+        ),
+        ControlMessage::AuthorizationInvalidated(m) => fields(
+            144,
+            &[&m.message_id, &m.session_id, &m.challenge_id, &m.reason],
+            &[m.epoch, m.stream_id, m.grant_revision],
+        ),
+        _ => 512,
+    }
 }
 
 /// Decode one complete bounded control message and reject unknown fields.
@@ -2930,6 +3021,90 @@ mod tests {
             decode_control(&encoded).expect("round trip"),
             ControlMessage::Hello(hello)
         );
+    }
+
+    #[test]
+    fn common_control_encodings_fit_exactly_without_escapes() {
+        let mut open = Open::new("m", "s", 9, 100, "op", "service", "echo", 65536, 0);
+        let mut opened = Opened::new("m", "r", "s", u64::MAX, 1, "op", 0, 100000);
+        let mut cancel = Cancel::new("m", "s", 1000, 10, "op");
+        let plain = [
+            ping(),
+            ControlMessage::Pong(Pong::new("m", "reply", "session", 0, 0)),
+            ControlMessage::Open(open.clone()),
+            ControlMessage::Opened(opened.clone()),
+            ControlMessage::Cancel(cancel.clone()),
+            ControlMessage::AuthorizationChallenge(AuthorizationChallenge::new(
+                "m",
+                "s",
+                1,
+                13,
+                "challenge",
+                "nonce",
+                "service",
+                "digest",
+                92,
+            )),
+            ControlMessage::AuthorizationConfirmed(AuthorizationConfirmed::new(
+                "m",
+                "reply",
+                "s",
+                7,
+                109,
+                "challenge",
+                "nonce",
+                "digest",
+                92,
+                5000,
+            )),
+            ControlMessage::AuthorizationInvalidated(AuthorizationInvalidated::new(
+                "m",
+                "s",
+                9,
+                12,
+                "challenge",
+                88,
+                "expired",
+            )),
+        ];
+        open.metadata.insert("body_length".into(), "100".into());
+        open.metadata.insert("note".into(), "café".into());
+        opened.http_open_generation = Some(u64::MAX);
+        cancel.reason = Some("done".into());
+        let with_options = [
+            ControlMessage::Open(open),
+            ControlMessage::Opened(opened),
+            ControlMessage::Cancel(cancel),
+        ];
+        for message in plain.into_iter().chain(with_options) {
+            let expected = serde_json::to_vec(&message).unwrap();
+            assert_eq!(control_capacity(&message), expected.len());
+            let encoded = encode_control(&message).unwrap();
+            assert_eq!(encoded, expected);
+            assert_eq!(encoded.capacity(), encoded.len());
+            assert_eq!(decode_control(&encoded).unwrap(), message);
+        }
+    }
+
+    #[test]
+    fn control_size_estimates_never_restrict_escaped_fields() {
+        let mut open = Open::new(
+            "\\\"".repeat(120),
+            "s",
+            u64::MAX,
+            7,
+            "op",
+            "service",
+            "echo",
+            10,
+            10,
+        );
+        open.metadata.insert("key".into(), "some \"quotes\"".into());
+        let message = ControlMessage::Open(open);
+        let encoded = encode_control(&message).unwrap();
+        assert!(encoded.len() > control_capacity(&message));
+        assert_eq!(encoded, serde_json::to_vec(&message).unwrap());
+        assert_eq!(decode_control(&encoded).unwrap(), message);
     }
 
     #[test]
