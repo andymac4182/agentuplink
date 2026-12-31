@@ -203,6 +203,12 @@ impl Capabilities {
         }
     }
 
+    pub(super) fn supports_extended_bitop(&self) -> bool {
+        // These are Redis 8.2 options for an existing command, so COMMAND
+        // INFO cannot distinguish their support from the older BITOP forms.
+        self.flavor == "Redis-compatible" && self.version >= Version(8, 2, 0)
+    }
+
     pub(super) fn supports_all(&self, commands: &[&str]) -> bool {
         commands.iter().all(|command| self.supports(command))
     }

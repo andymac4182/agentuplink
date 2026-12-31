@@ -341,9 +341,42 @@ async fn check_bitmaps(p: &mut Probe<'_>) {
     let reply = p.run(&["GET", result]).await;
     bulk(reply.value(), b"\xfc", "BITOP NOT");
 
+    let third = "semantics:strings:bits:third";
+    let missing = "semantics:strings:bits:missing";
+    p.status(&["SET", third, "Ae"], "OK").await;
+    p.integer(&["BITOP", "OR", result, first, second, missing, third], 2)
+        .await;
+    let reply = p.run(&["GET", result]).await;
+    bulk(reply.value(), b"\xc3e", "BITOP OR with unequal lengths");
+
+    if p.capabilities.supports_extended_bitop() {
+        for (operation, expected) in [
+            ("DIFF", b"\x80\0"),
+            ("DIFF1", b"\x42e"),
+            ("ANDOR", b"\x01\0"),
+            ("ONE", b"\xc2e"),
+        ] {
+            p.integer(
+                &["BITOP", operation, result, first, second, missing, third],
+                2,
+            )
+            .await;
+            let reply = p.run(&["GET", result]).await;
+            bulk(reply.value(), expected, operation);
+        }
+    }
+
+    p.status(&["SET", result, "unchanged"], "OK").await;
+    p.server_error(&["BITOP", "NOT", result, first, second], "ERR")
+        .await;
+    p.bulk(&["GET", result], "unchanged").await;
+
     let wrong = "semantics:strings:bits:wrong-type";
     p.integer(&["RPUSH", wrong, "value"], 1).await;
     p.server_error(&["GETBIT", wrong, "0"], "WRONGTYPE").await;
+    p.server_error(&["BITOP", "OR", result, first, wrong], "WRONGTYPE")
+        .await;
+    p.bulk(&["GET", result], "unchanged").await;
     p.array(&["LRANGE", wrong, "0", "-1"], &["value"]).await;
 
     let field = "semantics:strings:bits:field";

@@ -68,6 +68,9 @@ async fn run(mut client: Client<'_>, lane: &str) {
     // Read-only script variants, functions and blocking multi-pop require Redis 7.
     if probe.capabilities.version >= Version(7, 0, 0) {
         strings::check(probe).await;
+        if probe.capabilities.supports_extended_bitop() {
+            println!("RESP2 BITOP DIFF DIFF1 ANDOR ONE passed on {lane} lane");
+        }
         for command in [
             "DELEX",
             "DELIFEQ",
