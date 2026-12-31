@@ -9,16 +9,16 @@ No faster host, later second or [single-relay trial](relay-capacity.md) can cove
 ## Production ElastiCache qualification
 
 Production requires **Amazon ElastiCache for Valkey with cluster mode enabled**.
-The December AWS trials used self-managed Redis on EC2. They establish
-a relay baseline only. Replace the Redis EC2 line in cost estimates with
-the selected engine, node types, shard count, replicas and applicable
-transfer charges. Record those choices with the release and test results.
+The earlier EC2 Redis trials establish a baseline. In the managed
+[December 31 tests](#managed-valkey-sizing-trials), c7g.xlarge was
+the smallest passing candidate. See the [cost comparison](#eight-vcpu-control-and-monthly-cost)
+and the remaining qualification steps below.
 
 1. Configure the [cluster profile](redis-cluster.md) with the configuration
    endpoint. Verify TLS, ACLs, advertised hosts and command support on the
    managed service. Exercise membership publication and relay discovery.
-   Resolve the current incompatibility between the public address store
-   and cluster mode before deploying a profile that needs both.
+   Verify the public address store with cluster mode before deploying
+   a profile that needs both.
 2. Record partition-to-primary placement and observe load per primary.
    Each catalog partition occupies one hash slot. Adding shards alone
    does not distribute a single partition. Check promotion and slot
@@ -185,6 +185,56 @@ results do not isolate a relay-only maximum. This is a source build,
 with owner-direct traffic and no managed failover test.
 
 [Per-second results and resource samples](shard-valkey-four-20261231.json)
+
+### Eight-vCPU control and monthly cost
+
+The same d3acb1d5b build on c7g.2xlarge verified all 60,000
+wake requests with worst p99 of 52.365 ms. Three relays each held
+20,000 exits throughout the six-minute test. Average relay CPU was
+1.59–1.67 cores at 1,250/s and 2.31–2.39 cores at 2,250/s.
+
+| Offered per relay | Windows | Lowest second | Highest second | Worst p99 (ms) | Sizing result |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1,250 | 1 × 360 s | 1,221 | 1,269 | 29.787 | Pass |
+| 1,750 | 1 × 60 s | 1,729 | 1,771 | 23.231 | Pass |
+| 1,875 | 3 × 60 s | 1,777 | 1,972 | 104.938 | Pass |
+| 2,000 | 3 × 60 s | 1,826 | 2,545 | 324.451 | Pass |
+| 2,250 | 1 × 60 s | 1,789 | 2,300 | 8,273.817 | Missed the mean |
+
+The 2,545 peak occurred in the first second after warmup. At 2,250/s
+each client drained more than 15,000 calls after the window. The
+busiest cache engine reached 94.71% CPU during the managed sweep.
+Maximum database memory usage on that primary was 8.3% and no node
+reported evictions. The catalog occupied one primary. Measure cache
+and generator headroom before attributing a ceiling to relay CPU.
+
+For the 1,000/s floor, start with **three c7g.xlarge relays**.
+The four-vCPU size passed the full six-minute repeat and costs
+$317.55 less per month than three eight-vCPU hosts. Keep four
+cache.m7g.large nodes for the next qualification test. Both smaller
+burstable cache sizes failed under load. The four-vCPU trial did
+not test a smaller non-burstable cache.
+
+US East (N. Virginia) AWS Price List API rates retrieved December 31,
+2026, on demand, 730 hours, USD. Each row includes three Linux hosts
+and two Valkey primaries with one replica each at $0.1264 per node-hour.
+The figures exclude storage, traffic, load balancing, observability,
+taxes, generators and any separate authority host.
+
+| Relay | Hourly per host | Monthly relays plus Valkey |
+| --- | ---: | ---: |
+| c7g.large | $0.0725 | $527.86 |
+| c7g.xlarge | $0.1450 | $686.64 |
+| c7g.2xlarge | $0.2900 | $1,004.19 |
+
+See [EC2 pricing](https://aws.amazon.com/ec2/pricing/on-demand/) and
+[ElastiCache pricing](https://aws.amazon.com/elasticache/pricing/).
+Production still needs a release-matched test, three load and idle
+cycles, promotion and slot movement, and validation of public routing.
+The fixture disabled the authority service. The standard AWS template
+still provisions a host for it.
+
+[Per-second results and resource samples](shard-valkey-eight-20261231.json)
 
 ## Published ARM64 release with 90-second parking
 
