@@ -5,7 +5,7 @@
 //! retries: a redirect fails that command, retires its lane, and a later
 //! command performs one fresh, bounded topology discovery before it can run.
 
-use std::{collections::HashSet, net::IpAddr, str::FromStr, time::Duration};
+use std::{collections::HashSet, net::IpAddr, str::FromStr, sync::Arc, time::Duration};
 
 use redis::aio::MultiplexedConnection;
 
@@ -100,6 +100,8 @@ impl RedisClusterConfig {
     }
 }
 
+type PrimaryFilter = Arc<dyn Fn(&str, u16) -> bool + Send + Sync>;
+
 /// Host policy for a cluster that must keep the catalog's existing
 /// `tunnel-catalog:{namespace}:` key prefix. The suffix is an explicit DNS
 /// trust boundary; it is checked against the TLS seed and each discovered
@@ -108,6 +110,7 @@ impl RedisClusterConfig {
 #[derive(Clone)]
 pub struct RedisClusterNamespaceConfig {
     allowed_host_suffix: String,
+    primary_filter: Option<PrimaryFilter>,
 }
 
 impl std::fmt::Debug for RedisClusterNamespaceConfig {
@@ -127,11 +130,26 @@ impl RedisClusterNamespaceConfig {
     pub fn new(allowed_host_suffix: impl Into<String>) -> Result<Self, CatalogError> {
         let config = Self {
             allowed_host_suffix: allowed_host_suffix.into(),
+            primary_filter: None,
         };
         if !valid_cluster_host(&config.allowed_host_suffix) {
             return Err(CatalogError::InvalidInput("Redis Cluster host suffix"));
         }
         Ok(config)
+    }
+
+    /// Restrict discovered primary endpoints further, on every discovery and
+    /// recovery. This never widens the configured suffix or changes seed
+    /// validation. For DNS-only deployments Redis may advertise an IP with a
+    /// separate hostname. In this mode only the verified DNS name is used.
+    /// The callback runs inline and should be cheap and non-blocking.
+    #[must_use]
+    pub fn with_primary_filter(
+        mut self,
+        filter: impl Fn(&str, u16) -> bool + Send + Sync + 'static,
+    ) -> Self {
+        self.primary_filter = Some(Arc::new(filter));
+        self
     }
 
     /// Check one verified TLS configuration endpoint for database zero.
@@ -480,6 +498,39 @@ struct SlotRange {
     node_id: String,
 }
 
+// Redis 7 CLUSTER SLOTS may include optional networking metadata as a
+// RESP2 flat array or RESP3 map. Reject ambiguous alternate identities.
+fn advertised_dns(metadata: &redis::Value) -> Result<String, ()> {
+    let mut name = None;
+    let mut visit = |key: &redis::Value, value: &redis::Value| {
+        if value_string(key).ok_or(())? == "hostname" {
+            if name.is_some() {
+                return Err(());
+            }
+            name = Some(value_string(value).ok_or(())?);
+        }
+        Ok(())
+    };
+    match metadata {
+        redis::Value::Map(entries) => {
+            for (key, value) in entries {
+                visit(key, value)?;
+            }
+        }
+        redis::Value::Array(entries) if entries.len() % 2 == 0 => {
+            for [key, value] in entries.as_chunks::<2>().0 {
+                visit(key, value)?;
+            }
+        }
+        _ => return Err(()),
+    }
+    let name = name.ok_or(())?;
+    if name.parse::<IpAddr>().is_ok() {
+        return Err(());
+    }
+    Ok(name)
+}
+
 fn parse_slot_ranges(
     value: &redis::Value,
     seed_host: &str,
@@ -512,15 +563,22 @@ fn parse_slot_ranges(
         }
         // Redis specifies NULL host as the address used for the node that
         // answered CLUSTER SLOTS, here the already verified configuration seed.
-        let host = match &primary[0] {
+        let mut host = match &primary[0] {
             redis::Value::Nil => seed_host.to_owned(),
             value => value_string(value).ok_or(())?,
         };
+        let filter = match config {
+            ClusterRoutingConfig::Namespace(route) => route.primary_filter.as_ref(),
+            ClusterRoutingConfig::Partition(_) => None,
+        };
+        if filter.is_some() && host.parse::<IpAddr>().is_ok() && !config.allows_host(&host) {
+            host = advertised_dns(primary.get(3).ok_or(())?)?;
+        }
         if !valid_cluster_host(&host) || !config.allows_host(&host) {
             return Err(());
         }
         let port = value_u16(&primary[1])?;
-        if port == 0 {
+        if port == 0 || filter.is_some_and(|accept| !accept(&host, port)) {
             return Err(());
         }
         let node_id = value_string(&primary[2]).ok_or(())?;
@@ -922,6 +980,55 @@ mod tests {
         assert!(parse_slot_ranges(&redis::Value::Array(vec![primary]), "seed", &config).is_ok());
         let outside = range(0, 16_383, "primary.other.example.test", &"a".repeat(40));
         assert!(parse_slot_ranges(&redis::Value::Array(vec![outside]), "seed", &config).is_err());
+    }
+
+    #[test]
+    fn namespace_primary_filter_handles_dns_metadata_and_cannot_widen_trust() {
+        use redis::Value::{Array, Int, Map, SimpleString};
+        let route = RedisClusterNamespaceConfig::new("example.test").unwrap();
+        let plain = ClusterRoutingConfig::Namespace(route.clone());
+        let strict = ClusterRoutingConfig::Namespace(
+            route.with_primary_filter(|name, port| name.starts_with("db-") && port == 6379),
+        );
+        let parse = |config: &ClusterRoutingConfig, host: &str, port: i64, meta| {
+            let node = Array(vec![
+                SimpleString(host.into()),
+                Int(port),
+                SimpleString("a".repeat(40)),
+                meta,
+            ]);
+            parse_slot_ranges(
+                &Array(vec![Array(vec![Int(0), Int(16383), node])]),
+                "seed.example.test",
+                config,
+            )
+        };
+        let key = SimpleString("hostname".into());
+        let dns = SimpleString("db-1.example.test".into());
+        let v2 = Array(vec![key.clone(), dns.clone()]);
+        let v3 = Map(vec![(key.clone(), dns.clone())]);
+        for meta in [v2.clone(), v3] {
+            assert!(parse(&plain, "192.0.2.4", 6379, meta.clone()).is_err());
+            let ranges = parse(&strict, "192.0.2.4", 6379, meta).unwrap();
+            assert_eq!(ranges[0].host, "db-1.example.test");
+        }
+        assert!(parse(&strict, "db-1.example.test", 6379, redis::Value::Nil).is_ok());
+        for (host, port) in [
+            ("db-1.invalid", 6379),
+            ("other.example.test", 6379),
+            ("db-1.example.test", 6380),
+            ("192.0.2.4", 6380),
+        ] {
+            assert!(parse(&strict, host, port, v2.clone()).is_err());
+        }
+        for meta in [
+            redis::Value::Nil,
+            Array(vec![key.clone()]),
+            Array(vec![key.clone(), SimpleString("db-1.invalid".into())]),
+            Array(vec![key.clone(), dns.clone(), key, dns]),
+        ] {
+            assert!(parse(&strict, "192.0.2.4", 6379, meta).is_err());
+        }
     }
 
     #[test]
