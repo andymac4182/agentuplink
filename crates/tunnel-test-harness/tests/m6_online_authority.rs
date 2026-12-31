@@ -698,7 +698,7 @@ impl Fixture {
         require(status.success(), "authority did not stop successfully")
     }
 
-    async fn start_relays(&mut self) -> GateResult {
+    async fn start_relays(&mut self, spacing: Duration) -> GateResult {
         for relay in &self.relays {
             command(
                 &self.relay_binary,
@@ -709,6 +709,12 @@ impl Fixture {
                 ],
             )
             .await?;
+        }
+        // Finish durable initialization before starting any periodic writers.
+        for (index, relay) in self.relays.iter().enumerate() {
+            if index != 0 && !spacing.is_zero() {
+                sleep(spacing).await;
+            }
             let process = ManagedProcess::spawn(
                 "m6-authority-relay",
                 common::relay_serve_process_spec(&self.relay_binary)
@@ -1271,7 +1277,7 @@ async fn run_scenario(
             "current node, role or SPKI authorization was bypassed",
         )?;
     }
-    fixture.start_relays().await?;
+    fixture.start_relays(Duration::ZERO).await?;
     fixture.connect_device().await?;
     let original_session = fixture.session_evidence(catalog).await?;
     fixture.canary("initial-public-through-relay-a").await?;

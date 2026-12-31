@@ -1132,3 +1132,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-31T17:47:48+10:00 — [M7-H3-ACCEPTANCE](tasks.md#deployment-identity-extensions) verified at `983ec4db5`. The [full hosted M7 rerun](https://github.com/andymac4182/agentuplink/actions/runs/52919088946/job/163839258270) ran all three relay health cases and both configured peer certificate replacements with HTTP/3 enabled. It completed all ten diagnostic correlation rows.
 
 - 2026-12-31T19:52:54+10:00 — Additional local verification for EC-029 and EC-032 on the `dfcb42dcb` runtime. The lifecycle fixture held the identified device data route until the stalled stream's owner queue or replay storage was observable, then released it. Both live runs confirmed the typed physical writer timeout, sibling progress, bounded cleanup and two device sockets.
+
+- 2027-01-01T07:50:45+10:00 — [M6-C243-INT and M6-C677](tasks.md) verification in progress. The restored three-relay fixture now staggers its periodic writers. The local drill passed through both refreshes with the original deadlines and no canary retries. Hosted M7 remains required.

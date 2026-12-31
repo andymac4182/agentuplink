@@ -20,6 +20,14 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(GATE.last_recovery_milestone(first + later + ignored), "older-rdb-restored")
         self.assertEqual(GATE.last_recovery_milestone(ignored), "none")
 
+    def test_post_recovery_progress_excludes_private_fields(self):
+        log = b"c243 phase=actual-cli-recovery consumed_version=1\n"
+        for phase in ("old-startups-refused", "candidate-approved", "candidate-checkpoint",
+                      "candidate-relays-ready", "fresh-session", "adoption-and-denials",
+                      "first-refresh", "second-refresh"):
+            log += f"c243 phase={phase} private=fixture\n".encode()
+            self.assertEqual(GATE.last_recovery_milestone(log + b"c243 phase=PASS-extra\n"), phase)
+
     def test_pinned_binary_survives_target_collection(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

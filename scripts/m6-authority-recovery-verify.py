@@ -37,7 +37,9 @@ RECOVERY_MILESTONES = frozenset({
     b"operator-channel", b"old-backup", b"live-three-relays",
     b"independent-revocation-evidence", b"old-processes-fenced",
     b"older-rdb-restored", b"preapproval-old-startups", b"negative-controls",
-    b"actual-cli-recovery", b"PASS",
+    b"actual-cli-recovery", b"old-startups-refused", b"candidate-approved",
+    b"candidate-checkpoint", b"candidate-relays-ready", b"fresh-session",
+    b"adoption-and-denials", b"first-refresh", b"second-refresh", b"PASS",
 })
 INSPECT_FORMAT = (
     '{{json .Id}}\n{{json .Name}}\n{{json .Config.Labels}}\n'

@@ -987,7 +987,7 @@ async fn drill(
     let initial = fixture
         .wait_checkpoint(&fixture.client(&fixture.relays[0].identity)?)
         .await?;
-    fixture.start_relays().await?;
+    fixture.start_relays(Duration::ZERO).await?;
     fixture.connect_device().await?;
     let old_session = fixture.session_evidence(&catalog).await?;
     drop(catalog);
@@ -1286,6 +1286,7 @@ async fn drill(
             "old inventory start altered authority high-water",
         )?;
     }
+    println!("c243 phase=old-startups-refused");
     fixture.redis_run = new_run;
     move_to_candidate(fixture)?;
     fixture.approve(false, 1).await?;
@@ -1300,6 +1301,7 @@ async fn drill(
         approved["confirmed"].is_null(),
         "approval retained old confirmation",
     )?;
+    println!("c243 phase=candidate-approved");
     fixture.start_authority().await?;
     let first = fixture
         .wait_checkpoint(&fixture.client(&fixture.relays[0].identity)?)
@@ -1319,7 +1321,14 @@ async fn drill(
                 .all(|value| *value > membership_high),
         "candidate reused old authority allocations",
     )?;
-    fixture.start_relays().await?;
+    println!("c243 phase=candidate-checkpoint");
+    // Keep the old deployment's simultaneous startup as a control. On the
+    // restored deployment, spread the three periodic checkpoint requests
+    // across a reconcile interval instead of bursting on one durable writer
+    // throughout both refreshes. No delay or retry once probes begin.
+    let spacing = Duration::from_secs(common::MEMBERSHIP_RECONCILE_SECONDS) / 3;
+    fixture.start_relays(spacing).await?;
+    println!("c243 phase=candidate-relays-ready");
     fixture.connect_device().await?;
     let fresh_catalog =
         RedisCatalog::connect_with_deployment_incarnation(url, namespace, CANDIDATE)
@@ -1332,10 +1341,12 @@ async fn drill(
             && new_session.owner.deployment_incarnation == CANDIDATE,
         "recovery reused the old device session or incarnation",
     )?;
+    println!("c243 phase=fresh-session");
     fixture
         .wait_relay_adoption(&AdoptionTarget::from(&first), &fresh_catalog, &new_session)
         .await?;
     revocations.denied(fixture).await?;
+    println!("c243 phase=adoption-and-denials");
     let before_refreshes = fixture.publication(None)?;
     let second = fixture
         .next_publication(
@@ -1345,6 +1356,7 @@ async fn drill(
             "waiting-next-publication",
         )
         .await?;
+    println!("c243 phase=first-refresh");
     fixture
         .next_publication(
             &fresh_catalog,
@@ -1353,6 +1365,7 @@ async fn drill(
             "waiting-next-publication",
         )
         .await?;
+    println!("c243 phase=second-refresh");
     revocations.denied(fixture).await?;
     for (path, hash) in old_relay_states {
         require(
