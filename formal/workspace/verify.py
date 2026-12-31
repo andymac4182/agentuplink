@@ -143,13 +143,22 @@ def verify_report(report, expected, *, crate):
     REPORTS["validate"](report, expected, allowed_assertions=exceptions)
 
 
+def kani_rustflags(crate):
+    # The standalone driver does not inherit Cargo features. Exercise both
+    # GOAWAY write failure and deadline transitions in the HTTP/3 drain proof.
+    flags = "--edition=2024"
+    if crate == "tunnel-transport":
+        flags += ' --cfg=feature="http3"'
+    return flags
+
+
 def verify_kani(tools, suite, target, expected, harness_timeout, *, timeout_multiplier=1):
     require(type(harness_timeout) is int and harness_timeout > 0,
             f"{suite.name}: harness timeout must be a positive integer")
     harness_timeout *= timeout_multiplier
     driver = tools / f"kani-{KANI}" / "bin" / "kani-driver"
     env = dict(os.environ, RUSTUP_HOME=str(tools / "rustup"), CARGO_HOME=str(tools / "cargo"),
-               RUSTFLAGS="--edition=2024",
+               RUSTFLAGS=kani_rustflags(suite.name),
                PATH=f"{driver.parent}{os.pathsep}{os.environ['PATH']}")
     report = target / f"{suite.name}.json"
     subprocess.run(

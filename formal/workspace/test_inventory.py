@@ -16,6 +16,11 @@ SPEC = 'theorems = ["valid"]\n[harnesses]\ncheck = 1\n'
 
 
 class InventoryTests(unittest.TestCase):
+    def test_only_transport_enables_http3_drain_events(self):
+        flags = VERIFY["kani_rustflags"]
+        self.assertEqual(flags("tunnel-transport"), '--edition=2024 --cfg=feature="http3"')
+        self.assertEqual(flags("tunnel-protocol"), "--edition=2024")
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
