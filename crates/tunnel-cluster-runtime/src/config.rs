@@ -171,6 +171,16 @@ impl PrivateEndpointPolicyConfig {
     }
 }
 
+/// Select a Redis-authoritative peer registry instead of an operator-signed
+/// inventory. Anyone able to write this registry can admit a new peer.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RedisMembershipConfig {
+    /// Private TCP endpoint reachable by every other relay. May differ from
+    /// the listener bind address when the host maps ports.
+    pub advertise: SocketAddr,
+}
+
 /// Optional M7 relay-cluster configuration.
 ///
 /// The executable consumes this boundary to construct the private QUIC/H3
@@ -182,11 +192,14 @@ impl PrivateEndpointPolicyConfig {
 pub struct ClusterConfig {
     pub deployment_id: String,
     pub peer_bind: SocketAddr,
-    #[serde(alias = "peer_certificate")]
+    /// Opt in explicitly. An absent table always requires operator trust.
+    #[serde(default)]
+    pub redis_membership: Option<RedisMembershipConfig>,
+    #[serde(default, alias = "peer_certificate")]
     pub peer_tls_cert_chain: PathBuf,
-    #[serde(alias = "peer_key")]
+    #[serde(default, alias = "peer_key")]
     pub peer_tls_private_key: PathBuf,
-    #[serde(alias = "peer_ca")]
+    #[serde(default, alias = "peer_ca")]
     pub peer_tls_client_ca: PathBuf,
 
     /// At least one operator-installed public-key or trust-bundle path is
@@ -201,7 +214,9 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub membership_signer_trust_path: Option<PathBuf>,
 
+    #[serde(default)]
     pub checkpoint_authority_endpoint: String,
+    #[serde(default)]
     pub checkpoint_authority_trust_path: PathBuf,
 
     /// Optional HTTPS client identity, separate from membership signing trust.
@@ -213,6 +228,7 @@ pub struct ClusterConfig {
 
     /// Required local high-water fence file.  The relay opens this path in
     /// persisted cluster mode and never silently creates an empty state.
+    #[serde(default)]
     pub membership_version_state_path: PathBuf,
 
     #[serde(default)]
@@ -311,67 +327,11 @@ impl ClusterConfig {
         if !each_once(self.accepted_peer_transports()) {
             return Err("cluster.peer_accept must name at least one transport, and none twice");
         }
-        validate_config_path(&self.peer_tls_cert_chain, "cluster.peer_tls_cert_chain")?;
-        validate_config_path(&self.peer_tls_private_key, "cluster.peer_tls_private_key")?;
-        validate_config_path(&self.peer_tls_client_ca, "cluster.peer_tls_client_ca")?;
-
-        if self
-            .membership_signer_public_key_path
-            .as_ref()
-            .is_none_or(|path| path.as_os_str().is_empty())
-            && self
-                .membership_signer_trust_path
-                .as_ref()
-                .is_none_or(|path| path.as_os_str().is_empty())
-        {
-            return Err("cluster requires a membership signer public-key or trust-bundle path");
+        if let Some(redis) = &self.redis_membership {
+            self.validate_redis_membership(redis)?;
+        } else {
+            self.validate_operator_membership()?;
         }
-        if let Some(path) = &self.membership_signer_public_key_path {
-            validate_config_path(path, "cluster.membership_signer_public_key_path")?;
-            if self.membership_signer_trust_path.is_none()
-                && self
-                    .membership_signer_key_id
-                    .as_deref()
-                    .is_none_or(str::is_empty)
-            {
-                return Err(
-                    "cluster.membership_signer_key_id is required with a direct public-key path",
-                );
-            }
-        } else if self.membership_signer_key_id.is_some() {
-            return Err("cluster.membership_signer_key_id requires a direct public-key path");
-        }
-        if let Some(key_id) = &self.membership_signer_key_id {
-            validate_cluster_identifier(key_id, "cluster.membership_signer_key_id")?;
-        }
-        if let Some(path) = &self.membership_signer_trust_path {
-            validate_config_path(path, "cluster.membership_signer_trust_path")?;
-        }
-
-        validate_https_endpoint(&self.checkpoint_authority_endpoint)?;
-        validate_config_path(
-            &self.checkpoint_authority_trust_path,
-            "cluster.checkpoint_authority_trust_path",
-        )?;
-        match (
-            &self.checkpoint_authority_client_cert_chain,
-            &self.checkpoint_authority_client_private_key,
-        ) {
-            (Some(chain), Some(key)) => {
-                validate_config_path(chain, "cluster.checkpoint_authority_client_cert_chain")?;
-                validate_config_path(key, "cluster.checkpoint_authority_client_private_key")?;
-            }
-            (None, None) => {}
-            _ => {
-                return Err(
-                    "cluster checkpoint authority client certificate and private key must be set together",
-                );
-            }
-        }
-        validate_config_path(
-            &self.membership_version_state_path,
-            "cluster.membership_version_state_path",
-        )?;
         self.endpoint_policy.validate_policy()?;
 
         if let Some(node_id) = &self.node_id {
@@ -469,6 +429,127 @@ impl ClusterConfig {
         {
             return Err(
                 "cluster.peer_rekey_overlap_seconds must be at least the peer drain timeout and at most 600",
+            );
+        }
+        Ok(())
+    }
+
+    fn validate_operator_membership(&self) -> Result<(), &'static str> {
+        validate_config_path(&self.peer_tls_cert_chain, "cluster.peer_tls_cert_chain")?;
+        validate_config_path(&self.peer_tls_private_key, "cluster.peer_tls_private_key")?;
+        validate_config_path(&self.peer_tls_client_ca, "cluster.peer_tls_client_ca")?;
+
+        if self
+            .membership_signer_public_key_path
+            .as_ref()
+            .is_none_or(|path| path.as_os_str().is_empty())
+            && self
+                .membership_signer_trust_path
+                .as_ref()
+                .is_none_or(|path| path.as_os_str().is_empty())
+        {
+            return Err("cluster requires a membership signer public-key or trust-bundle path");
+        }
+        if let Some(path) = &self.membership_signer_public_key_path {
+            validate_config_path(path, "cluster.membership_signer_public_key_path")?;
+            if self.membership_signer_trust_path.is_none()
+                && self
+                    .membership_signer_key_id
+                    .as_deref()
+                    .is_none_or(str::is_empty)
+            {
+                return Err(
+                    "cluster.membership_signer_key_id is required with a direct public-key path",
+                );
+            }
+        } else if self.membership_signer_key_id.is_some() {
+            return Err("cluster.membership_signer_key_id requires a direct public-key path");
+        }
+        if let Some(key_id) = &self.membership_signer_key_id {
+            validate_cluster_identifier(key_id, "cluster.membership_signer_key_id")?;
+        }
+        if let Some(path) = &self.membership_signer_trust_path {
+            validate_config_path(path, "cluster.membership_signer_trust_path")?;
+        }
+
+        validate_https_endpoint(&self.checkpoint_authority_endpoint)?;
+        validate_config_path(
+            &self.checkpoint_authority_trust_path,
+            "cluster.checkpoint_authority_trust_path",
+        )?;
+        match (
+            &self.checkpoint_authority_client_cert_chain,
+            &self.checkpoint_authority_client_private_key,
+        ) {
+            (Some(chain), Some(key)) => {
+                validate_config_path(chain, "cluster.checkpoint_authority_client_cert_chain")?;
+                validate_config_path(key, "cluster.checkpoint_authority_client_private_key")?;
+            }
+            (None, None) => {}
+            _ => {
+                return Err(
+                    "cluster checkpoint authority client certificate and private key must be set together",
+                );
+            }
+        }
+        validate_config_path(
+            &self.membership_version_state_path,
+            "cluster.membership_version_state_path",
+        )?;
+        Ok(())
+    }
+
+    fn validate_redis_membership(&self, redis: &RedisMembershipConfig) -> Result<(), &'static str> {
+        if !self.peer_tls_cert_chain.as_os_str().is_empty()
+            || !self.peer_tls_private_key.as_os_str().is_empty()
+            || !self.peer_tls_client_ca.as_os_str().is_empty()
+            || self.membership_signer_public_key_path.is_some()
+            || self.membership_signer_key_id.is_some()
+            || self.membership_signer_trust_path.is_some()
+            || !self.checkpoint_authority_endpoint.is_empty()
+            || !self.checkpoint_authority_trust_path.as_os_str().is_empty()
+            || self.checkpoint_authority_client_cert_chain.is_some()
+            || self.checkpoint_authority_client_private_key.is_some()
+            || !self.membership_version_state_path.as_os_str().is_empty()
+            || self.peer_tls_next_cert_chain.is_some()
+            || self.peer_tls_next_private_key.is_some()
+            || self.peer_rekey_convergence_seconds.is_some()
+            || self.peer_rekey_overlap_seconds.is_some()
+        {
+            return Err(
+                "cluster.redis_membership cannot be mixed with operator trust or key files",
+            );
+        }
+        if self.peer_transport != [PeerCarrier::Http2]
+            || self.accepted_peer_transports() != [PeerCarrier::Http2]
+        {
+            return Err("cluster.redis_membership requires http2 peer transport and acceptance");
+        }
+        let address = redis.advertise;
+        let private = match address.ip() {
+            IpAddr::V4(ip) => ip.is_private() || ip.is_loopback(),
+            IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
+        };
+        if !private
+            || !self.endpoint_policy.require_private_ip
+            || !self.endpoint_policy.allowed_ports.contains(&address.port())
+            || !self.endpoint_policy.allowed_server_names.is_empty()
+            || !self.endpoint_policy.allowed_hosts.is_empty()
+            || self.peer_bind.port() == 0
+        {
+            return Err(
+                "cluster.redis_membership requires private IPs and an allowed advertised port",
+            );
+        }
+        if self.membership_refresh_seconds.saturating_mul(2)
+            > self.membership_record_lifetime_seconds
+            || self.membership_refresh_seconds
+                + self.membership_reconcile_seconds
+                + self.max_clock_skew_seconds
+                >= self.membership_record_lifetime_seconds
+        {
+            return Err(
+                "cluster.redis_membership needs time for two renewals and room to reconcile within clock skew",
             );
         }
         Ok(())

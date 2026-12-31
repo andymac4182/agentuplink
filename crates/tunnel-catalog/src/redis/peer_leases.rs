@@ -92,9 +92,15 @@ if lease_type == 'hash' then
     end
     local version = redis.call('HGET', KEYS[5], 'version')
     version = normalize_decimal(version)
-    if not version or decimal_compare(version, '0') <= 0 then return {'corrupt'} end
+    local revision = normalize_decimal(redis.call('GET', KEYS[4]))
+    if not version or decimal_compare(version, '0') <= 0
+       or not revision or decimal_compare(revision, version) < 0 then return {'corrupt'} end
     return {'ok', version, expiry}
   end
+  local old_version = normalize_decimal(redis.call('HGET', KEYS[5], 'version'))
+  local revision = normalize_decimal(redis.call('GET', KEYS[4]))
+  if not old_version or decimal_compare(old_version, '0') <= 0
+     or not revision or decimal_compare(revision, old_version) < 0 then return {'corrupt'} end
   redis.call('DEL', KEYS[5])
   redis.call('ZREM', KEYS[3], ARGV[3])
 else
@@ -130,13 +136,21 @@ if (index_type ~= 'none' and index_type ~= 'zset')
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
-if lease_type ~= 'hash' or redis.call('HLEN', KEYS[5]) ~= 7 then return {'stale'} end
+if lease_type ~= 'hash' then
+  redis.call('ZREM', KEYS[3], ARGV[3])
+  return {'stale'}
+end
+if redis.call('HLEN', KEYS[5]) ~= 7 then return {'corrupt'} end
 local expiry = redis.call('HGET', KEYS[5], 'expires_at_millis')
 if not expiry or string.find(expiry, '[^0-9]') or #expiry > 16 then return {'corrupt'} end
 local old_expiry = tonumber(expiry)
 local score = redis.call('ZSCORE', KEYS[3], ARGV[3])
 if not old_expiry then return {'corrupt'} end
 if old_expiry <= now then
+  local old_version = normalize_decimal(redis.call('HGET', KEYS[5], 'version'))
+  local revision = normalize_decimal(redis.call('GET', KEYS[4]))
+  if not old_version or decimal_compare(old_version, '0') <= 0
+     or not revision or decimal_compare(revision, old_version) < 0 then return {'corrupt'} end
   redis.call('DEL', KEYS[5])
   redis.call('ZREM', KEYS[3], ARGV[3])
   return {'stale'}
@@ -154,6 +168,9 @@ if not same_lease then
 end
 local revision = normalize_decimal(redis.call('GET', KEYS[4]))
 if not revision then return {'corrupt'} end
+local current_version = normalize_decimal(redis.call('HGET', KEYS[5], 'version'))
+if not current_version or decimal_compare(current_version, '0') <= 0
+   or decimal_compare(revision, current_version) < 0 then return {'corrupt'} end
 local next_revision = decimal_increment(revision)
 if not next_revision then return {'overflow'} end
 local expiry_at = now + tonumber(ARGV[8])
@@ -202,7 +219,11 @@ const READ_PEER_LEASES_SCRIPT: &str = r#"
 if redis.call('GET', KEYS[1]) ~= ARGV[1] then return {'incarnation'} end
 if redis.call('GET', KEYS[2]) ~= ARGV[2] then return {'authority'} end
 local index_type = redis.call('TYPE', KEYS[3]).ok
-if index_type ~= 'none' and index_type ~= 'zset' then return {'corrupt'} end
+local revision_type = redis.call('TYPE', KEYS[4]).ok
+if (index_type ~= 'none' and index_type ~= 'zset')
+   or (revision_type ~= 'none' and revision_type ~= 'string') then return {'corrupt'} end
+local revision = normalize_decimal(redis.call('GET', KEYS[4]))
+if not revision then return {'corrupt'} end
 local clock = redis.call('TIME')
 local now = tonumber(clock[1]) * 1000 + math.floor(tonumber(clock[2]) / 1000)
 redis.call('ZREMRANGEBYSCORE', KEYS[3], '-inf', now)
@@ -214,7 +235,7 @@ if actual ~= expected then return {'changed'} end
 local reply = {'ok', tostring(actual)}
 for index = 1, expected do
   local node_id = ARGV[index + 4]
-  local lease_key = KEYS[index + 3]
+  local lease_key = KEYS[index + 4]
   if not redis.call('ZSCORE', KEYS[3], node_id) then return {'changed'} end
   local lease_type = redis.call('TYPE', lease_key).ok
   if lease_type == 'none' then
@@ -242,7 +263,8 @@ for index = 1, expected do
   if stored_node ~= node_id or #stored_node > 128 or #boot_id == 0 or #boot_id > 128
      or #endpoint == 0 or #endpoint > 128 or #server_name == 0 or #server_name > 255
      or #certificate == 0 or #certificate > tonumber(ARGV[4])
-     or not version or decimal_compare(version, '0') <= 0 then return {'corrupt'} end
+     or not version or decimal_compare(version, '0') <= 0
+     or decimal_compare(revision, version) < 0 then return {'corrupt'} end
   table.insert(reply, stored_node)
   table.insert(reply, boot_id)
   table.insert(reply, endpoint)
@@ -415,6 +437,7 @@ impl RedisCatalog {
                 self.active_incarnation_key(),
                 self.redis_run_id_key(),
                 index,
+                self.peer_lease_revision_key(),
             ];
             keys.extend(
                 nodes
@@ -792,6 +815,23 @@ mod tests {
                 .await
                 .is_ok_and(|released| !released)
         );
+        let mut rewind = redis::cmd("SET");
+        rewind.arg(catalog.peer_lease_revision_key()).arg(0);
+        catalog
+            .connection
+            .query_write::<()>(&rewind)
+            .await
+            .expect("rewind fixture");
+        assert!(matches!(
+            catalog.live_peer_leases().await,
+            Err(crate::CatalogError::Serialization(_))
+        ));
+        assert!(matches!(
+            catalog
+                .renew_peer_lease(&next_boot, Duration::from_secs(1))
+                .await,
+            Err(crate::CatalogError::Serialization(_))
+        ));
         catalog
             .cleanup_fixture_namespace()
             .await

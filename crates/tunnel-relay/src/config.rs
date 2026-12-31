@@ -3200,6 +3200,45 @@ consumer_tls_private_key = "consumer-key.pem"
         assert!(ServeConfig::parse(&toml).is_err());
     }
 
+    #[test]
+    fn redis_membership_requires_explicit_exclusive_private_tcp_configuration() {
+        let base = format!(
+            r#"{}
+node_id = "relay-a"
+[cluster]
+deployment_id = "deployment-a"
+peer_bind = "0.0.0.0:8788"
+peer_transport = "http2"
+membership_record_lifetime_seconds = 30
+membership_refresh_seconds = 8
+membership_reconcile_seconds = 2
+[cluster.endpoint_policy]
+allowed_ports = [8788]
+[cluster.redis_membership]
+advertise = "10.0.0.2:8788"
+"#,
+            valid_toml()
+        );
+        ServeConfig::parse(&base).expect("no external signer, CA or checkpoint endpoint");
+        for invalid in [
+            base.replace("10.0.0.2", "192.0.2.1"),
+            base.replace("10.0.0.2:8788", "10.0.0.2:8777"),
+            base.replace("http2", "http3"),
+            base.replace("seconds = 8", "seconds = 18"),
+            base.replace("[cluster]", "[cluster]\npeer_tls_private_key = 'peer.pem'"),
+            base.replace(
+                "[cluster]",
+                "[cluster]\ncheckpoint_authority_endpoint = 'https://example.test'",
+            ),
+            base.split("[cluster.redis_membership]")
+                .next()
+                .unwrap()
+                .to_owned(),
+        ] {
+            assert!(ServeConfig::parse(&invalid).is_err(), "{invalid}");
+        }
+    }
+
     fn valid_cluster_toml() -> String {
         format!(
             "{}\nnode_id = \"relay-a\"\n\n[cluster]\ndeployment_id = \"deployment-a\"\npeer_bind = \"127.0.0.1:8443\"\npeer_tls_cert_chain = \"peer-cert.pem\"\npeer_tls_private_key = \"peer-key.pem\"\npeer_tls_client_ca = \"peer-ca.pem\"\nmembership_signer_public_key_path = \"membership-signer.pub\"\nmembership_signer_trust_path = \"membership-trust.pem\"\ncheckpoint_authority_endpoint = \"https://checkpoint.example.test/v1/checkpoint\"\ncheckpoint_authority_trust_path = \"checkpoint-ca.pem\"\nmembership_version_state_path = \"state/membership-version-state.json\"\n\n[cluster.endpoint_policy]\nallowed_ports = [8443]\nrequire_private_ip = true\n",

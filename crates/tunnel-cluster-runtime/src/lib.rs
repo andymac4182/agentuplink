@@ -24,6 +24,7 @@ pub mod peer_runtime;
 pub mod peer_transport_diagnostics;
 pub mod recovery;
 pub mod redis_connection;
+mod redis_membership;
 pub mod relay_beacon;
 pub mod routing;
 
@@ -76,6 +77,7 @@ pub use recovery::{
     QuiescenceAcknowledgement, QuiescenceStatus, RecoverRequest, RecoveryObservation,
     RecoveryOutcome, RecoveryWorkflowConfig, RecoveryWorkflowError,
 };
+pub use redis_membership::redis_membership_runtime;
 #[cfg(feature = "test-hooks")]
 pub use relay_beacon::DepartureBarrier;
 pub use relay_beacon::{

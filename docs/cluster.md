@@ -37,7 +37,7 @@ The current M1 Redis layout keeps owner fields and their expiry in durable devic
 - One relay owns a device connection epoch. Public ingress forwards echo, HTTP services, 9P sessions and device sockets directly to that owner over the relays' private transport. The owner alone pairs control/data attachments, admits streams, and coordinates rotation.
 - Multiple relays, users, devices, and consumers are an initial product requirement. A single relay is a development configuration using the same interfaces.
 - In the standalone profile, support one authoritative Redis primary without automatic promotion. The Redis Cluster catalog profile supports operator-selected slot partitions, while any uncertain catalog/run identity still requires fail-closed operator recovery. Relay failure is recoverable through fresh device sessions; Redis replication does not prove strongly consistent failover.
-- Cluster membership is operator authority. Device enrollment and user/service authorization are separate authorities; a relay certificate cannot enroll a device or substitute for a consumer grant.
+- Cluster membership defaults to operator approval. [Redis membership](#redis-membership) delegates admission to writers of the registration namespace. Device enrollment and user/service authorization are separate authorities; a relay certificate cannot enroll a device or substitute for a consumer grant.
 
 In an end-user deployment, the Redis primary, relay/authority and any public
 Node server run on controlled server hosts. Each enrolled desktop runs
@@ -88,7 +88,7 @@ The owner actor contains control and data bindings, rotation state, stream autho
 
 Use the single authoritative Redis deployment in the first cluster milestone, accessed through a narrow typed repository interface. Keep the durable catalog, signed membership directory and ephemeral coordination namespaces separate. The durable catalog contains tenants, users and memberships, consumer/device identities, service exports, grants and revocation versions, and device certificate serial/key state. Catalog keys carry tenant/device scope and explicit monotonic revisions; catalog records have no lease TTL and survive a deployment-incarnation change. Ephemeral presence, owner leases and one-use ticket records are TTL-bound, include the current deployment incarnation, and are never used as catalog authorization. Local tests can use an in-process fake; tests claiming cluster behavior must use the single authoritative Redis profile.
 
-An operator-authorized membership publisher can change authorized node keys and advance deployment incarnations. Ordinary relays can read those records but cannot grant themselves that authority. The publisher's signing key, issuing CA keys, and root verification bundle remain outside Redis and normal relay configuration. Redis stores signed authority records, never private keys, and a signed peer key or Redis key presence cannot bootstrap root trust.
+In the default mode, an operator-authorized membership publisher can change authorized node keys and advance deployment incarnations. Ordinary relays can read those records but cannot grant themselves that authority. The publisher's signing key, issuing CA keys, and root verification bundle remain outside Redis and normal relay configuration. Redis stores signed authority records, never private keys, and a signed peer key or Redis key presence cannot bootstrap root trust.
 
 Authorization changes commit before acknowledgment. Use tenant-qualified Redis key components, explicit uniqueness/version records, and one bounded atomic script or Redis Function for each cross-record revision update; never implement authorization with check-then-set client round trips. Perform policy evaluation against one consistent catalog revision. A concurrent removal cannot be lost through an unrelated grant edit. Schema/version migrations must support the negotiated rolling-upgrade window without dual authorities.
 
@@ -176,9 +176,64 @@ On restart, restore, rollback or any ambiguous primary identity, stop admission,
 
 A single relay without `[cluster]` has a narrower path for one case, an in-place restart of its own Redis (task row M6-C65, [operator.md](operator.md) section 4): the namespace keeps its incarnation and moves its `meta:redis_run_id` binding to the new run, either by the serving relay itself when Redis still holds the last continuity token that relay wrote and Redis acknowledged (`redis_restart_continuity_seconds`; the relay requires `appendonly yes`, `appendfsync always` and `no-appendfsync-on-rewrite no` through `CONFIG GET`), or by `tunnel-relay rebind-redis-run` on the operator's declaration that Redis was not restored or replaced. An empty namespace or an older continuity token stays refused. The token proves only that Redis is not older than that token, so it is no evidence across replica promotion or a restore taken shortly before the loss. A `[cluster]` relay never enables the lane re-binding at all (its catalog refuses every other run, as before), and the recovery above applies unchanged.
 
+## Redis membership
+
+For deployments where the Redis registry controls peer admission, configure
+each relay with a unique node ID and the private address its peers can reach.
+The embedded and standalone paths use the same bootstrap. This example shows
+the membership portion of a relay configuration. Keep the usual device,
+caller and catalog settings.
+
+```toml
+node_id = "relay-a"
+
+[cluster]
+deployment_id = "example"
+peer_bind = "0.0.0.0:8788"
+peer_transport = "http2"
+membership_record_lifetime_seconds = 30
+membership_refresh_seconds = 8
+membership_reconcile_seconds = 2
+tolerated_unreachable_peers = 1
+
+[cluster.endpoint_policy]
+allowed_ports = [8788]
+
+[cluster.redis_membership]
+advertise = "10.0.0.2:8788"
+```
+
+Give the other two nodes distinct IDs and private IPs in the same deployment
+incarnation and catalog partition. Restrict this TCP port to relays. Use
+loopback only for a local group. No leader, signing service, shared signing
+key, CA file, checkpoint URL or local version file is needed for peers.
+Mixing the two trust configurations is rejected. Switch a whole group
+together. The default operator-managed profile remains available.
+
+**A registry writer can admit a rogue relay.** Such a relay can receive
+forwarded traffic and attest to callers. Restrict writes, protect Redis with
+TLS and isolate the partition. Use operator-managed trust if registry writers
+must be unable to admit peers. Device authentication, current catalog grants
+and ownership fences still apply.
+
+Each boot generates a new private key in memory, publishes its self-signed
+public certificate and endpoint after binding, and renews its own lease.
+Each relay validates the bounded live roster locally, including its own
+boot. It signs an in-process snapshot for the existing membership verifier.
+These local signatures need no coordination and confer no trust beyond the
+Redis snapshot. Private HTTP/2 connections require mutual TLS, the current
+exact leaf, its role and key pin, and the advertised IP on the server leaf.
+
+An expired or superseded boot cannot renew or release its replacement.
+Ordered shutdown retires the lease after active work. A crash leaves an
+expiring entry. Redis remains a dependency. If no current roster can be
+verified, admissions fail closed. The revision history in this mode lasts
+for the process lifetime. After a rollback of Redis state, reconcile the
+catalog and use a new deployment incarnation before serving again.
+
 ## Relay trust bootstrap and Redis key distribution
 
-A public key in Redis is insufficient evidence that a machine belongs to this deployment or that Redis is the authority root. Redis distributes signed records whose authority was established elsewhere; the operator-installed root/checkpoint must already be trusted before any Redis key is accepted. TLS identity verification still uses normal certificate validation and proof of possession; never accept an arbitrary key merely because a Redis key exists.
+In the default operator-managed profile, a public key in Redis is insufficient evidence that a machine belongs to this deployment or that Redis is the authority root. Redis distributes signed records whose authority was established elsewhere; the operator-installed root/checkpoint must already be trusted before any Redis key is accepted. TLS identity verification still uses normal certificate validation and proof of possession; never accept an arbitrary key merely because a Redis key exists.
 
 The deployment installation provisions a trusted relay CA bundle, a membership-signing verification key, `deployment_id`, and private-network address policy through operator-controlled configuration. An existing issuer provisions each relay's private key/certificate via a protected enrollment workflow. Private keys stay on their node or in its secret store. CA and membership signing private keys are unavailable to normal relay processes.
 

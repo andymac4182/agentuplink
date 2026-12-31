@@ -4,8 +4,9 @@
 //! module supplies the missing process boundary around it: a fresh checkpoint
 //! is obtained from an operator-provisioned HTTPS authority, the opaque Redis
 //! record is read through the catalog, and only then is a peer admitted.  The
-//! runtime deliberately keeps no private signing material and never treats a
-//! Redis value as a trust anchor.
+//! default runtime keeps no private signing material and never treats Redis
+//! as a trust anchor. See [`crate::redis_membership_runtime`] for the separate,
+//! opt-in authority model for a trusted lease directory.
 
 mod admission;
 mod authority;
@@ -137,6 +138,8 @@ impl VerifiedEvidence {
 
 /// The membership state, owned by the one membership task.
 struct RuntimeState {
+    /// Only lease-backed membership binds each relay key to one boot.
+    boot_bound: bool,
     /// Shared with the published snapshots; replaced, never mutated in
     /// place, while a snapshot still holds it.
     verifier: Arc<MembershipVerifier>,
@@ -245,6 +248,7 @@ pub struct MembershipRuntime {
 /// The owning task alone writes the two published values. An opt-in relay
 /// can also register one weak readiness observer before startup.
 struct Shared {
+    leases: Option<Arc<crate::redis_membership::LeaseDirectory>>,
     config: MembershipRuntimeConfig,
     catalog: Arc<dyn MembershipRecordSource>,
     authority: Arc<dyn CheckpointAuthority>,
@@ -610,7 +614,14 @@ impl MembershipRuntime {
         config: MembershipRuntimeConfig,
         trusted_publishers: impl IntoIterator<Item = TrustedPublisherKey>,
     ) -> Result<Arc<Self>, MembershipRuntimeError> {
-        Self::with_source_and_optional_store(catalog, authority, config, trusted_publishers, None)
+        Self::with_source_and_optional_store(
+            catalog,
+            authority,
+            config,
+            trusted_publishers,
+            None,
+            None,
+        )
     }
 
     /// Construct a runtime around an injected source and an already-open,
@@ -628,15 +639,17 @@ impl MembershipRuntime {
             config,
             trusted_publishers,
             Some(store),
+            None,
         )
     }
 
-    fn with_source_and_optional_store(
+    pub(crate) fn with_source_and_optional_store(
         catalog: Arc<dyn MembershipRecordSource>,
         authority: Arc<dyn CheckpointAuthority>,
         config: MembershipRuntimeConfig,
         trusted_publishers: impl IntoIterator<Item = TrustedPublisherKey>,
         version_store: Option<Arc<MembershipVersionStateStore>>,
+        leases: Option<Arc<crate::redis_membership::LeaseDirectory>>,
     ) -> Result<Arc<Self>, MembershipRuntimeError> {
         config.validate()?;
         let policy = config.verifier_policy()?;
@@ -680,6 +693,7 @@ impl MembershipRuntime {
         };
         Ok(Arc::new(Self {
             shared: Arc::new(Shared {
+                leases,
                 catalog,
                 authority,
                 cancellation: CancellationToken::new(),
@@ -993,7 +1007,7 @@ impl MembershipRuntime {
     /// and currently valid public SPKI pins needed for an authenticated
     /// readiness probe; it is never included in the public health snapshot.
     ///
-    /// A signed membership record does not carry a boot ID.  The probe uses
+    /// Ordinary signed membership does not bind a boot ID. The probe uses
     /// the authenticated certificate's node/SPKI identity, while owner
     /// routing continues to bind the catalog-selected boot ID before any
     /// request body is admitted.
@@ -1035,6 +1049,11 @@ impl MembershipRuntime {
         &self,
         version_state: MembershipVersionState,
     ) -> Result<(), MembershipRuntimeError> {
+        // This mode's checkpoint sequence and issuer belong to one process.
+        // Its global lease fence is owned by the directory itself.
+        if self.shared.leases.is_some() {
+            return Err(MembershipRuntimeError::InvalidConfiguration);
+        }
         self.request(|reply| Command::RestoreVersionState {
             version_state,
             reply,
@@ -1077,15 +1096,12 @@ impl MembershipRuntime {
         if !matches!(view.readiness, MembershipReadiness::Ready) {
             return Err(MembershipRuntimeError::NotReady);
         }
-        published
-            .verifier
-            .bind_peer(
-                &identity.node_id,
-                &identity.boot_id,
-                &identity.spki_sha256,
-                now_wall,
-            )
-            .map_err(|_| MembershipRuntimeError::PeerRejected)
+        bind_peer(
+            &published.verifier,
+            identity,
+            now_wall,
+            self.shared.leases.is_some(),
+        )
     }
 
     /// Perform one full nonce/checkpoint/catalog reconciliation pass.
@@ -1280,6 +1296,28 @@ fn route_targets_observing(
         .collect()
 }
 
+/// Lease keys are issued for one specific boot. Apply the same comparison to
+/// lookups, new admissions and already open streams on every refresh.
+fn bind_peer(
+    verifier: &MembershipVerifier,
+    identity: &PeerIdentity,
+    now: DateTime<Utc>,
+    boot_bound: bool,
+) -> Result<VerifiedPeerBinding, MembershipRuntimeError> {
+    let binding = verifier
+        .bind_peer(
+            &identity.node_id,
+            &identity.boot_id,
+            &identity.spki_sha256,
+            now,
+        )
+        .map_err(|_| MembershipRuntimeError::PeerRejected)?;
+    if boot_bound && binding.key_id() != identity.boot_id {
+        return Err(MembershipRuntimeError::PeerRejected);
+    }
+    Ok(binding)
+}
+
 impl RuntimeState {
     /// The signed wall-clock trust boundary of the last `Ready` pass.
     fn trust_expires_at(&self) -> Option<DateTime<Utc>> {
@@ -1344,15 +1382,7 @@ impl RuntimeState {
             if !matches!(state.readiness, MembershipReadiness::Ready) {
                 return Err(MembershipRuntimeError::NotReady);
             }
-            let binding = state
-                .verifier
-                .bind_peer(
-                    &identity.node_id,
-                    &identity.boot_id,
-                    &identity.spki_sha256,
-                    now_wall,
-                )
-                .map_err(|_| MembershipRuntimeError::PeerRejected)?;
+            let binding = bind_peer(&state.verifier, &identity, now_wall, state.boot_bound)?;
             let trust_deadline = state
                 .trust_deadline()
                 .ok_or(MembershipRuntimeError::CheckpointExpired)?;
@@ -1688,12 +1718,7 @@ impl RuntimeState {
         let mut invalidations = Vec::new();
         let peers = std::mem::take(&mut self.active_peers);
         for (identity, mut peer) in peers {
-            let current = self.verifier.bind_peer(
-                &identity.node_id,
-                &identity.boot_id,
-                &identity.spki_sha256,
-                now,
-            );
+            let current = bind_peer(&self.verifier, &identity, now, self.boot_bound);
             let current_version = self
                 .verifier
                 .retained_membership(&identity.node_id)

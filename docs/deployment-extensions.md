@@ -171,6 +171,8 @@ one partition. Give that partition its own provisioning, owner fences and
 recovery approval. A primary change requires reconciliation before that
 realm can serve traffic again. Peer membership is a separate choice.
 
+To run without a membership authority server, see [Redis membership](cluster.md#redis-membership). Only choose this mode if registry writers may admit relay peers.
+
 For relay groups using the online membership authority, test the authority's
 state volume under the write load you expect during rollout and recovery.
 The one-second checkpoint limit includes creating the temporary file,

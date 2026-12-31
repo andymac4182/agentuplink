@@ -29,6 +29,7 @@ use rustls::{
 };
 use tunnel_identity::{
     CertificateRole, SpkiSha256, TlsIdentity, leaf_identity_from_der, spki_sha256_from_der,
+    validate_ml_dsa_65_certificate_chain,
 };
 
 /// Maximum number of simultaneously approved peer leaves in this mode.
@@ -78,6 +79,8 @@ impl ApprovedPeerCertificate {
             return Err(PeerTrustError::InvalidPeerCertificate);
         }
         let identity = leaf_identity_from_der(&certificate_der)
+            .map_err(|_| PeerTrustError::InvalidPeerCertificate)?;
+        validate_ml_dsa_65_certificate_chain(&[CertificateDer::from(certificate_der.as_slice())])
             .map_err(|_| PeerTrustError::InvalidPeerCertificate)?;
         if !matches!(identity.role(), CertificateRole::Peer { .. })
             || identity.role_id() != node_id

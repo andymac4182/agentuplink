@@ -122,6 +122,7 @@ pub struct ClusterRelay {
     /// Stops `beacon_task` if the relay is dropped without `shutdown`; the
     /// beacon then lapses by its lifetime, as after a crash.
     beacon_guard: tokio_util::sync::DropGuard,
+    registration: Option<redis_peers::Registration>,
 }
 
 impl ClusterRelay {
@@ -167,6 +168,7 @@ impl ClusterRelay {
             liveness,
             beacon_task,
             beacon_guard,
+            registration,
         } = self;
         // Unready from here; a peer's probe is still answered until the
         // peer listener stops, after the departure marker (E1-39).
@@ -205,6 +207,11 @@ impl ClusterRelay {
         drop(beacon_guard);
         let _ = beacon_task.await;
         let _ = liveness.clear().await;
+        // Keep renewing until forwarded work, fenced ownership, departure
+        // and listener shutdown have completed.
+        if let Some(registration) = registration {
+            registration.stop().await?;
+        }
         running_result?;
         peer_result?;
         membership_result?;
@@ -283,6 +290,7 @@ fn peer_endpoint(
 
 mod jwks;
 mod jwks_http;
+mod redis_peers;
 pub use crate::caller_verification::caller_auth;
 pub use jwks::{oidc_verifier, parse_jwks};
 
@@ -593,7 +601,7 @@ fn validate_embedded_http_exports(exports: &HttpForwardExports) -> Result<(), St
 /// only place that reads private peer TLS keys and membership trust files.
 /// The rest of the library receives already-authenticated TLS configs, an
 /// empty-or-verified dynamic pin set, and a typed owner runtime.  Redis
-/// records never become trust anchors and an unready membership runtime never
+/// records authorize peers only in explicit Redis membership mode. An unready runtime never
 /// starts a listener or hands out a router.
 pub async fn start_cluster(
     config: &ServeConfig,
@@ -651,45 +659,61 @@ async fn start_cluster_inner(
     options.deployment_incarnation = config.deployment_incarnation.clone();
     let shutdown = options.shutdown.clone();
 
-    let peer_cert = fs::read(&cluster.peer_tls_cert_chain)?;
-    crate::certificate_expiry::observe(
-        crate::certificate_expiry::ServingCertificate::Peer,
-        &peer_cert,
-    );
-    let peer_key = fs::read(&cluster.peer_tls_private_key)?;
-    let peer_ca = fs::read(&cluster.peer_tls_client_ca)?;
-    let local_spki = first_certificate_spki(&peer_cert)?;
-
-    let trusted_publishers = load_membership_publishers(cluster)?;
-    let authority = crate::HttpsCheckpointAuthority::from_cluster_config(cluster)?;
     let membership_config = MembershipRuntimeConfig::from_cluster_config(
         cluster,
         options.node_id.clone(),
         options.boot_id.clone(),
         options.deployment_incarnation.clone(),
-    )?
-    .with_local_spki_sha256(local_spki.to_hex())?;
-    let state_path = cluster.membership_version_state_path.clone();
-    let state_identity = MembershipVersionStateIdentity::new(
-        &cluster.deployment_id,
-        &config.deployment_incarnation,
-        &config.node_id,
     )?;
-    let authority: Arc<dyn crate::CheckpointAuthority> = Arc::new(authority);
-    let membership_catalog = catalog.clone();
-    let membership = tokio::task::spawn_blocking(move || {
-        let store = MembershipVersionStateStore::open(state_path, state_identity)
-            .map_err(crate::MembershipRuntimeError::Persistence)?;
-        MembershipRuntime::new_with_store(
-            membership_catalog,
-            authority,
-            membership_config,
-            trusted_publishers,
-            Arc::new(store),
+    let (peer_identity, peer_ca, membership, registry) = if let Some(redis) =
+        &cluster.redis_membership
+    {
+        let registry =
+            redis_peers::Registry::prepare(&catalog, redis.advertise, membership_config)?;
+        (
+            Arc::clone(&registry.identity),
+            Vec::new(),
+            Arc::clone(&registry.membership),
+            Some(registry),
         )
-    })
-    .await
-    .map_err(|_| "membership state load task failed")??;
+    } else {
+        let peer_cert = fs::read(&cluster.peer_tls_cert_chain)?;
+        crate::certificate_expiry::observe(
+            crate::certificate_expiry::ServingCertificate::Peer,
+            &peer_cert,
+        );
+        let peer_key = fs::read(&cluster.peer_tls_private_key)?;
+        let peer_ca = fs::read(&cluster.peer_tls_client_ca)?;
+        let local_spki = first_certificate_spki(&peer_cert)?;
+
+        let trusted_publishers = load_membership_publishers(cluster)?;
+        let authority = crate::HttpsCheckpointAuthority::from_cluster_config(cluster)?;
+        let membership_config = membership_config.with_local_spki_sha256(local_spki.to_hex())?;
+        let state_path = cluster.membership_version_state_path.clone();
+        let state_identity = MembershipVersionStateIdentity::new(
+            &cluster.deployment_id,
+            &config.deployment_incarnation,
+            &config.node_id,
+        )?;
+        let authority: Arc<dyn crate::CheckpointAuthority> = Arc::new(authority);
+        let membership_catalog = catalog.clone();
+        let membership = tokio::task::spawn_blocking(move || {
+            let store = MembershipVersionStateStore::open(state_path, state_identity)
+                .map_err(crate::MembershipRuntimeError::Persistence)?;
+            MembershipRuntime::new_with_store(
+                membership_catalog,
+                authority,
+                membership_config,
+                trusted_publishers,
+                Arc::new(store),
+            )
+        })
+        .await
+        .map_err(|_| "membership state load task failed")??;
+
+        let identity = RotatingPeerIdentity::from_pem_at_startup(&peer_cert, &peer_key)?;
+        (identity, peer_ca, membership, None)
+    };
 
     let pins = SharedPeerPins::empty();
 
@@ -712,12 +736,6 @@ async fn start_cluster_inner(
     // One replaceable identity slot backs both directions, so a live
     // peer-key rotation (M8-C45) changes what new handshakes present without
     // a restart.  The private key stays in this process's memory.
-    let peer_identity = RotatingPeerIdentity::from_pem_at_startup(&peer_cert, &peer_key)?;
-    drop(peer_key);
-    let mut peer_server_config = peer_identity.quinn_server_config(&peer_ca)?;
-    peer_limits.apply_to_server_config(&mut peer_server_config)?;
-    let mut peer_client_config = peer_identity.quinn_client_config(&peer_ca)?;
-    peer_limits.apply_to_client_config(&mut peer_client_config)?;
     if !crate::relay_beacon::ROLLING_UPDATE {
         // E1-33: a departure marker this node's previous boot left is deleted
         // before the private peer endpoint is bound and before anything is
@@ -733,6 +751,8 @@ async fn start_cluster_inner(
     let accepted = cluster.accepted_peer_transports();
     let client_bind = std::net::SocketAddr::new(cluster.peer_bind.ip(), 0);
     let peer_server_endpoint = if accepted.contains(&PeerCarrier::Http3) {
+        let mut peer_server_config = peer_identity.quinn_server_config(&peer_ca)?;
+        peer_limits.apply_to_server_config(&mut peer_server_config)?;
         peer_endpoint(Some(peer_server_config), cluster.peer_bind)?
     } else {
         peer_endpoint(None, client_bind)?
@@ -743,7 +763,10 @@ async fn start_cluster_inner(
     {
         Some(PeerTcpListener::new(
             bind_peer_tcp(cluster.peer_bind).await?,
-            peer_identity.tcp_server_config(&peer_ca)?,
+            match &registry {
+                Some(redis) => peer_identity.tcp_server_config_with_peer_trust(&redis.trust)?,
+                None => peer_identity.tcp_server_config(&peer_ca)?,
+            },
             accepted,
         ))
     } else {
@@ -751,7 +774,11 @@ async fn start_cluster_inner(
     };
     report_peer_transports(&cluster.peer_transport, accepted);
     let mut peer_client_endpoint = peer_endpoint(None, client_bind)?;
-    peer_client_endpoint.set_default_client_config(peer_client_config);
+    if registry.is_none() {
+        let mut peer_client_config = peer_identity.quinn_client_config(&peer_ca)?;
+        peer_limits.apply_to_client_config(&mut peer_client_config)?;
+        peer_client_endpoint.set_default_client_config(peer_client_config);
+    }
     let peer_admission = Arc::new(peer_limits.default_bidirectional_admission_directory()?);
     let peer_client =
         PeerClient::new_with_pin_provider(peer_client_endpoint, pins.clone(), peer_limits.clone())?
@@ -759,7 +786,10 @@ async fn start_cluster_inner(
             .with_local_identity(Arc::clone(&peer_identity))
             .with_carriers(
                 &cluster.peer_transport,
-                peer_identity.tcp_client_config(&peer_ca)?,
+                match &registry {
+                    Some(redis) => peer_identity.tcp_client_config_with_peer_trust(&redis.trust)?,
+                    None => peer_identity.tcp_client_config(&peer_ca)?,
+                },
             )?;
     let rekey = PeerRekey::new(
         Arc::clone(&peer_identity),
@@ -811,6 +841,10 @@ async fn start_cluster_inner(
     // reconciliation task.  Refuse to bind any listener unless that first
     // pass reached Ready; an unready supervisor is useful for an explicit
     // operator restart but is unsafe for a serving process.
+    let registration = match registry {
+        Some(redis) => Some(redis.register(cluster, shutdown.clone()).await?),
+        None => None,
+    };
     let membership_handle = membership.start().await?;
     let membership_readiness = membership.readiness();
     if !matches!(&membership_readiness, MembershipReadiness::Ready) {
@@ -958,6 +992,7 @@ async fn start_cluster_inner(
         liveness,
         beacon_task,
         beacon_guard,
+        registration,
     })
 }
 

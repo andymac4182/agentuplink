@@ -672,6 +672,7 @@ impl MembershipOwner {
     pub(super) fn new(shared: &Arc<Shared>) -> Self {
         let initial = Arc::clone(&shared.published.borrow());
         let state = RuntimeState {
+            boot_bound: shared.leases.is_some(),
             verifier: Arc::clone(&initial.verifier),
             readiness: initial.readiness.clone(),
             generation: initial.generation,
@@ -822,6 +823,11 @@ impl MembershipOwner {
                 let _ = reply.send(());
             }
             Command::Cancel { reply } => {
+                if let Some(shared) = self.shared.upgrade()
+                    && let Some(leases) = &shared.leases
+                {
+                    leases.withdraw();
+                }
                 self.cancelled = true;
                 self.state.readiness =
                     MembershipReadiness::Unready(MembershipUnreadyReason::Cancelled);
@@ -966,6 +972,11 @@ impl MembershipOwner {
     /// starting from the store, refuses -- and report a lower one as a failed
     /// write.  Raising a fence here never lowers one and accepts no bytes.
     pub(super) fn candidate_verifier(&self) -> Result<MembershipVerifier, MembershipError> {
+        if let Some(shared) = self.shared.upgrade()
+            && let Some(leases) = &shared.leases
+        {
+            return leases.candidate(&self.state.verifier);
+        }
         let mut candidate = MembershipVerifier::clone(&self.state.verifier);
         if let Some(persisted) = self.state.last_persisted_version_state.clone() {
             candidate.restore_version_state(persisted)?;
@@ -988,7 +999,19 @@ impl MembershipOwner {
     /// Install what the pass concluded, count it, publish, dispatch its
     /// invalidations, answer its caller, and start whatever waited for it.
     pub(super) fn conclude_pass(&mut self, output: PassOutput) {
-        let PassOutput { conclusion, notes } = output;
+        let PassOutput {
+            mut conclusion,
+            notes,
+        } = output;
+        let shared = self.shared.upgrade();
+        let leases = shared.as_ref().and_then(|shared| shared.leases.as_ref());
+        if !self.cancelled
+            && let PassConclusion::Ready(install) = &conclusion
+            && let Some(leases) = leases
+            && let Err(error) = leases.install_pins(&install.verifier)
+        {
+            conclusion = PassConclusion::Failed(error.into());
+        }
         self.state.last_persisted_version_state = notes.last_persisted;
         let mut invalidations = Vec::new();
         let result = match conclusion {
@@ -1018,6 +1041,9 @@ impl MembershipOwner {
             }
         };
         if let Err(error) = &result {
+            if let Some(leases) = leases {
+                leases.withdraw();
+            }
             invalidations.extend(self.state.mark_error(error));
         }
         // Passes are counted in the order they completed, each as one step

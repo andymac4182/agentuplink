@@ -594,7 +594,7 @@ impl MembershipRuntimeConfig {
         Ok(())
     }
 
-    pub(super) fn verifier_policy(&self) -> Result<MembershipPolicy, MembershipRuntimeError> {
+    pub(crate) fn verifier_policy(&self) -> Result<MembershipPolicy, MembershipRuntimeError> {
         let mut policy = MembershipPolicy::new(
             self.deployment_id.clone(),
             self.deployment_incarnation.clone(),

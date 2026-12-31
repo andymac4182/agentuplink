@@ -6175,6 +6175,7 @@ async fn start_relay(
     let cluster_config = ClusterConfig {
         deployment_id: fixture.deployment_id.clone(),
         peer_bind: node.addresses.udp,
+        redis_membership: None,
         peer_tls_cert_chain: peer_cert_path.clone(),
         peer_tls_private_key: peer_key_path.clone(),
         peer_tls_client_ca: peer_ca_path.clone(),
