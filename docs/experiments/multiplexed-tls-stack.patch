@@ -1,5 +1,18 @@
+diff --git a/crates/tunnel-rush/Cargo.toml b/crates/tunnel-rush/Cargo.toml
+index be6dacd54..25e573b9d 100644
+--- a/crates/tunnel-rush/Cargo.toml
++++ b/crates/tunnel-rush/Cargo.toml
+@@ -12,7 +12,7 @@ mesh-cache = { package = "meshmallow-cache", path = "../mesh-cache", default-fea
+ tokio = { version = "1.55.1", features = ["macros", "rt", "sync", "time"] }
+ 
+ [dev-dependencies]
+-tokio = { version = "1.55.1", features = ["macros", "rt", "test-util"] }
++tokio = { version = "1.55.1", features = ["io-util", "macros", "rt", "test-util"] }
+ 
+ [lints]
+ workspace = true
 diff --git a/crates/tunnel-rush/src/transient.rs b/crates/tunnel-rush/src/transient.rs
-index a6e9018fb..fd8865ba1 100644
+index a6e9018fb..9d35331db 100644
 --- a/crates/tunnel-rush/src/transient.rs
 +++ b/crates/tunnel-rush/src/transient.rs
 @@ -1,24 +1,38 @@
@@ -61,7 +74,7 @@ index a6e9018fb..fd8865ba1 100644
          run_on_helper(handshake).await
      } else {
          handshake.await
-@@ -40,27 +56,85 @@ async fn run_on_helper<T>(
+@@ -40,56 +56,153 @@ async fn run_on_helper<T>(
  where
      T: Send + 'static,
  {
@@ -164,7 +177,13 @@ index a6e9018fb..fd8865ba1 100644
  #[cfg(test)]
  mod tests {
      use std::future::pending;
-@@ -70,26 +144,27 @@ mod tests {
+ 
+-    use tokio::time::timeout;
++    use tokio::{
++        io::{AsyncReadExt, AsyncWriteExt, duplex},
++        time::timeout,
++    };
+ 
      use super::*;
  
      #[tokio::test]
@@ -203,5 +222,40 @@ index a6e9018fb..fd8865ba1 100644
 -                .unwrap(),
 -            7
 -        );
++    }
++
++    #[tokio::test]
++    async fn helper_exchanges_io_and_a_new_worker_starts_after_idle() {
++        let runtime = Handle::current();
++        let original = sender(&runtime).unwrap();
++        let (mut caller, mut peer) = duplex(4);
++        let limit = Duration::from_secs(5);
++        let (handled, observed) = timeout(limit, async {
++            tokio::join!(
++                run_on_helper(async move {
++                    let mut request = [0; 4];
++                    peer.read_exact(&mut request).await?;
++                    assert_eq!(&request, b"ping");
++                    peer.write_all(b"pong").await?;
++                    Ok(thread::current().id())
++                }),
++                async {
++                    caller.write_all(b"ping").await.unwrap();
++                    let mut response = [0; 4];
++                    caller.read_exact(&mut response).await.unwrap();
++                    response
++                },
++            )
++        })
++        .await
++        .unwrap();
++        assert_eq!(&observed, b"pong");
++
++        timeout(limit, original.closed()).await.unwrap();
++        let replacement = timeout(limit, run_on_helper(async { Ok(thread::current().id()) }))
++            .await
++            .unwrap()
++            .unwrap();
++        assert_ne!(handled.unwrap(), replacement);
      }
  }
