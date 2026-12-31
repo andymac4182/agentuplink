@@ -375,9 +375,6 @@ async fn run() -> Result<(), Box<dyn Error>> {
         [command, rest @ ..] if rest.len() >= 4 && command == OsStr::new("check-serve-config") => {
             redis_partitions::check(rest)?;
         }
-        [command, rest @ ..] if rest.len() >= 4 && command == OsStr::new("serve") => {
-            redis_partitions::serve(rest).await?;
-        }
         [command, flag, path]
             if command == OsStr::new("check-credentials") && flag == OsStr::new("--config") =>
         {
@@ -394,6 +391,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                 && socket_flag == OsStr::new("--status-socket") =>
         {
             serve(Path::new(config_path), Some(Path::new(socket_path))).await?;
+        }
+        [command, rest @ ..] if rest.len() >= 4 && command == OsStr::new("serve") => {
+            redis_partitions::serve(rest).await?;
         }
         [command, flag, path]
             if command == OsStr::new("status") && flag == OsStr::new("--socket") =>
