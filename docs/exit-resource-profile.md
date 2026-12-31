@@ -2584,8 +2584,40 @@ test failure addressed in `694bc8192`. A newer run exposed the harness
 configuration compilation error addressed in `7652b7417`. On
 `dfcb42dcb`, workspace formatting and the locked harness check passed.
 The release build on that revision produced the exit binary, then
-stopped below 1 GiB free before the relay binary linked. A fresh matched
-run and the full workspace and M7 checks remain pending.
+stopped below 1 GiB free before the relay binary linked. The guarded release retry completed in 15 minutes and 5 seconds.
+Full workspace and M7 checks remain pending.
+
+### Matched Mac release at dfcb42dcb
+
+The [16 release runs](published-resource-samples-dfcb42dc.csv) compare
+the clean `1b1c6975b` release with the published `dfcb42dcb` release.
+Both builds used one configured worker per server, the same MCP fixture
+executable, the same TLS and Redis fixture procedure, and 512 rounds
+per stream. The runner alternated the build and workload order across
+four pairs and verified 393,216 authenticated exchanges.
+
+The runs used arm64 macOS 27.0, Python 3.13.15 with OpenSSL 3.5.8 and
+websockets 16.1.1, and OpenSSL 3.6.4 on `PATH` for the fixture CLI.
+The `mbx` reservation held two CPU cores from 07:40:53 to 07:45:25 UTC
+on 2026-12-31. One-minute host load was 3.04 at the start and 4.56 at
+the end. The CSV records the relay and exit counts and memory separately
+before the checker aggregates them.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+| --- | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 823,101 → 695,130 (1.18×) | 2.511 → 0.929 (2.70×) | 5,889 → 2,854 (2.06×) | 544 → 240 (2.27×) |
+| 64 × 1 KiB | 217,929 → 181,420 (1.20×) | 1.183 → 1.201 (0.99×) | 5,990 → 3,452 (1.74×) | 544 → 240 (2.27×) |
+
+Instructions, open heap and touched stack fell in every pair. Switches
+fell in all four 16 KiB pairs and two of four 1 KiB pairs. Median
+throughput at 16 KiB rose from 2,260 to 14,052 exchanges per second and
+p99 fell from 80.47 to 2.34 ms. At 1 KiB, throughput rose from 24,450
+to 25,157 per second and p99 rose from 2.32 to 2.54 ms.
+
+The published relay accounted for 176 KiB of the 240 KiB touched stack.
+Combined ready heap was 2,077 KiB before opening benchmark streams,
+above the approximately 1,178 and 1,198 KiB open-heap targets. The
+checker exits 1 because every resource ratio is below 5×.
 
 ### Checking the fivefold goal
 
