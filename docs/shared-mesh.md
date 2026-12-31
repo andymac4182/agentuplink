@@ -75,6 +75,15 @@ failback retries. The caller keeps one setup deadline, cancels losing dials,
 and decides whether application work may be retried. Carrier selection never
 replays a request or turns a lost response into proof of non-execution.
 
+## Agent Uplink registry release
+
+The 24 `agentuplink-*` version 0.1.0 artifacts were staged and package-verified
+from `46b0a4324` and published by
+[the trusted publisher workflow](https://github.com/andymac4182/agentuplink/actions/runs/52909222506).
+The staging patch landed as `0605b3e18` with identical changes outside the task
+tracker. The tested revision identifies the published artifacts and the
+landed revision identifies the staging change on main.
+
 ## Agent Uplink runtime consumers
 
 The locked normal dependency graph at `4d844fb59` for the relay, exit node
