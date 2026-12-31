@@ -50,6 +50,39 @@ restart. For sizing, also require at least 99% of the offer on average and
 caller scheduling delay, drain, CPU, network allowances, cache credits,
 evictions and failover independently before recommending a size.
 
+### Managed Valkey sizing trials
+
+On December 31 the experimental ARM64 build used relay source
+`96904bbb7`, the cluster publisher changes later committed in
+`44ea10265`, and the synthetic fleet driver with a cluster-aware seed.
+This is separate from the attested release trial. Three c7g.large
+relays used a pending connection limit of 3,072 and 90-second parking.
+Three c7g.4xlarge clients called the owners directly. Each used 384
+callers and sent and received 256 bytes. One membership authority ran
+on t4g.small. The two-shard Valkey 8.1 replication group had one replica
+per shard, TLS, automatic failover and no eviction. All keys for this
+catalog partition occupied one primary.
+
+**cache.t4g.micro failed.** All three workers connected 20,000 exits
+without errors. The populated primary used about 96% of its memory
+while the other held no catalog keys. The 25-second wake at 800 calls/s
+per relay returned 815 HTTP 503s across 60,000 requests. The follow-up
+60-second window at 1,250/s also lost sessions. It is a failure
+diagnostic after an unsuccessful primer. The relays were stopped after
+the window while clients still had outstanding work, so exclude drain
+errors from the measured counts.
+
+| Relay | Minimum / mean / peak verified calls per second | Minimum sessions |
+| --- | --- | --- |
+| A | 0 / 797.32 / 1511 | 18306 |
+| B | 0 / 798.1 / 1523 | 18609 |
+| C | 0 / 795.87 / 1521 | 17837 |
+
+The [recorded seconds](shard-valkey-micro-20261231.json) show a collapse
+after initially keeping up. Catalog lookup, lease and node refresh errors
+appeared. The peak second does not establish sustainable capacity or
+identify the limiting component.
+
 ## Published ARM64 release with 90-second parking
 
 For the lazy WebSocket profile merge the [capacity settings](../deploy/aws/relay-capacity.toml)
