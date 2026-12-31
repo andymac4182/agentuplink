@@ -1,0 +1,903 @@
+{
+  "input_sha256": {
+    "baseline_jsonl": "d078cc27c7f448acdd177d6f099bd23786407a54a4e4633945f324ca1ef1d366",
+    "candidate_jsonl": "5019e21b9ce7154e4f5048f239b9c8e272ef5578509067007ef6f5403355c36a",
+    "run_log": "411d0c5cc855c70c42ab80f1091f746e7e5dcd6110cf20c27bc649c71197efb6"
+  },
+  "schema_version": 1,
+  "settings": {
+    "baseline_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+    "binary_sha256": {
+      "baseline": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "candidate": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41"
+    },
+    "buffer_ms": null,
+    "bulk_bytes": 32768,
+    "bulk_k": 7,
+    "bulk_slots": 7,
+    "call_c": 1,
+    "call_in": 256,
+    "call_out": 1024,
+    "candidate_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+    "conn_window": 8388608,
+    "duration_s": 4,
+    "host": {
+      "arch": "arm64",
+      "cpus": 10,
+      "release": "27.0.0",
+      "system": "Darwin"
+    },
+    "link": "loopback",
+    "min_samples": 100,
+    "modes": [
+      "h2",
+      "h3"
+    ],
+    "mtu": null,
+    "pause_ms": 25,
+    "peer_measure": true,
+    "pin": false,
+    "profiles": [
+      "bulk-down-paused"
+    ],
+    "queue_slots": 64,
+    "rate_mbit": null,
+    "rounds": 4,
+    "rpc_slots": 1,
+    "seed": 741,
+    "streams": 8,
+    "toolchain": "rustc-1.100.1",
+    "warm_ms": 0,
+    "workers": 2
+  },
+  "trials": [
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 0,
+      "loads": [
+        {
+          "bytes_per_second": 7970816.0,
+          "done": 973,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 69136,
+          "peak_queue": 2,
+          "queue_delay_max_ms": 1.225834,
+          "queue_delay_total_ms": 32.229832,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 31883264,
+          "verified_replies": 973,
+          "verified_reply_bytes": 31883264,
+          "verified_request_bytes": 0,
+          "verified_requests": 973
+        }
+      ],
+      "match_id": "e2fcc6b01a16355066df6a42",
+      "mode": "h2",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "baseline",
+        "candidate"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 0.328972,
+          "peak_rss_bytes": 11010048
+        },
+        "server": {
+          "cpu_s": 0.243153,
+          "peak_rss_bytes": 8912896
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 1,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 0,
+      "variant": "baseline"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 0,
+      "loads": [
+        {
+          "bytes_per_second": 8028160.0,
+          "done": 980,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 2844,
+          "peak_queue": 2,
+          "queue_delay_max_ms": 1.565916,
+          "queue_delay_total_ms": 43.902199,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 32112640,
+          "verified_replies": 980,
+          "verified_reply_bytes": 32112640,
+          "verified_request_bytes": 0,
+          "verified_requests": 980
+        }
+      ],
+      "match_id": "afa93d1620b59294fed44a84",
+      "mode": "h3",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "baseline",
+        "candidate"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 1.067264,
+          "peak_rss_bytes": 11042816
+        },
+        "server": {
+          "cpu_s": 0.939511,
+          "peak_rss_bytes": 9764864
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 1,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 0,
+      "variant": "baseline"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 0,
+      "loads": [
+        {
+          "bytes_per_second": 7970816.0,
+          "done": 973,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 71536,
+          "peak_queue": 2,
+          "queue_delay_max_ms": 1.955834,
+          "queue_delay_total_ms": 32.157981,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 31883264,
+          "verified_replies": 973,
+          "verified_reply_bytes": 31883264,
+          "verified_request_bytes": 0,
+          "verified_requests": 973
+        }
+      ],
+      "match_id": "204f3e4512f509525977dfdc",
+      "mode": "h2",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "candidate",
+        "baseline"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 0.309834,
+          "peak_rss_bytes": 11059200
+        },
+        "server": {
+          "cpu_s": 0.23111099999999998,
+          "peak_rss_bytes": 8814592
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 2,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 1,
+      "variant": "baseline"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 0,
+      "loads": [
+        {
+          "bytes_per_second": 7864320.0,
+          "done": 960,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 2844,
+          "peak_queue": 4,
+          "queue_delay_max_ms": 3.456709,
+          "queue_delay_total_ms": 53.199407,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 31457280,
+          "verified_replies": 960,
+          "verified_reply_bytes": 31457280,
+          "verified_request_bytes": 0,
+          "verified_requests": 960
+        }
+      ],
+      "match_id": "2c6508214dc66af6c35ecdb1",
+      "mode": "h3",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "candidate",
+        "baseline"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 1.040093,
+          "peak_rss_bytes": 11059200
+        },
+        "server": {
+          "cpu_s": 0.8773409999999999,
+          "peak_rss_bytes": 9814016
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 2,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 1,
+      "variant": "baseline"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 0,
+      "loads": [
+        {
+          "bytes_per_second": 8085504.0,
+          "done": 987,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 71536,
+          "peak_queue": 2,
+          "queue_delay_max_ms": 0.646208,
+          "queue_delay_total_ms": 30.037331,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 32342016,
+          "verified_replies": 987,
+          "verified_reply_bytes": 32342016,
+          "verified_request_bytes": 0,
+          "verified_requests": 987
+        }
+      ],
+      "match_id": "9db373c9a2b30daab03a211a",
+      "mode": "h2",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "baseline",
+        "candidate"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 0.3286,
+          "peak_rss_bytes": 11550720
+        },
+        "server": {
+          "cpu_s": 0.239695,
+          "peak_rss_bytes": 8880128
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 3,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 0,
+      "variant": "baseline"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 0,
+      "loads": [
+        {
+          "bytes_per_second": 8085504.0,
+          "done": 987,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 2844,
+          "peak_queue": 2,
+          "queue_delay_max_ms": 2.805958,
+          "queue_delay_total_ms": 35.732468,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 32342016,
+          "verified_replies": 987,
+          "verified_reply_bytes": 32342016,
+          "verified_request_bytes": 0,
+          "verified_requests": 987
+        }
+      ],
+      "match_id": "c7fd421b0692c0ba56acb52b",
+      "mode": "h3",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "baseline",
+        "candidate"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 0.975581,
+          "peak_rss_bytes": 10977280
+        },
+        "server": {
+          "cpu_s": 0.805513,
+          "peak_rss_bytes": 9895936
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 3,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 0,
+      "variant": "baseline"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 0,
+      "loads": [
+        {
+          "bytes_per_second": 7970816.0,
+          "done": 973,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 71536,
+          "peak_queue": 2,
+          "queue_delay_max_ms": 0.851916,
+          "queue_delay_total_ms": 35.686904,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 31883264,
+          "verified_replies": 973,
+          "verified_reply_bytes": 31883264,
+          "verified_request_bytes": 0,
+          "verified_requests": 973
+        }
+      ],
+      "match_id": "2b36e26f0011a9ba9e4cdac8",
+      "mode": "h2",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "candidate",
+        "baseline"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 0.331998,
+          "peak_rss_bytes": 11206656
+        },
+        "server": {
+          "cpu_s": 0.240695,
+          "peak_rss_bytes": 8896512
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 4,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 1,
+      "variant": "baseline"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 0,
+      "loads": [
+        {
+          "bytes_per_second": 7897088.0,
+          "done": 964,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 2842,
+          "peak_queue": 2,
+          "queue_delay_max_ms": 1.363708,
+          "queue_delay_total_ms": 37.374367,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 31588352,
+          "verified_replies": 964,
+          "verified_reply_bytes": 31588352,
+          "verified_request_bytes": 0,
+          "verified_requests": 964
+        }
+      ],
+      "match_id": "5b6f46f325e3e92dedb1a65b",
+      "mode": "h3",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "candidate",
+        "baseline"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 1.111094,
+          "peak_rss_bytes": 11010048
+        },
+        "server": {
+          "cpu_s": 0.929562,
+          "peak_rss_bytes": 9879552
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 4,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 1,
+      "variant": "baseline"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 1,
+      "loads": [
+        {
+          "bytes_per_second": 8028160.0,
+          "done": 980,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 71536,
+          "peak_queue": 1,
+          "queue_delay_max_ms": 1.020291,
+          "queue_delay_total_ms": 37.615484,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 32112640,
+          "verified_replies": 980,
+          "verified_reply_bytes": 32112640,
+          "verified_request_bytes": 0,
+          "verified_requests": 980
+        }
+      ],
+      "match_id": "e2fcc6b01a16355066df6a42",
+      "mode": "h2",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "baseline",
+        "candidate"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 0.34593799999999997,
+          "peak_rss_bytes": 11059200
+        },
+        "server": {
+          "cpu_s": 0.25491199999999997,
+          "peak_rss_bytes": 8847360
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 1,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 1,
+      "variant": "candidate"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 1,
+      "loads": [
+        {
+          "bytes_per_second": 8028160.0,
+          "done": 980,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 2844,
+          "peak_queue": 1,
+          "queue_delay_max_ms": 3.690209,
+          "queue_delay_total_ms": 48.981682,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 32112640,
+          "verified_replies": 980,
+          "verified_reply_bytes": 32112640,
+          "verified_request_bytes": 0,
+          "verified_requests": 980
+        }
+      ],
+      "match_id": "afa93d1620b59294fed44a84",
+      "mode": "h3",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "baseline",
+        "candidate"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 1.0179719999999999,
+          "peak_rss_bytes": 11010048
+        },
+        "server": {
+          "cpu_s": 0.918724,
+          "peak_rss_bytes": 9797632
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 1,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 1,
+      "variant": "candidate"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 1,
+      "loads": [
+        {
+          "bytes_per_second": 7970816.0,
+          "done": 973,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 71536,
+          "peak_queue": 1,
+          "queue_delay_max_ms": 1.018917,
+          "queue_delay_total_ms": 28.792009,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 31883264,
+          "verified_replies": 973,
+          "verified_reply_bytes": 31883264,
+          "verified_request_bytes": 0,
+          "verified_requests": 973
+        }
+      ],
+      "match_id": "204f3e4512f509525977dfdc",
+      "mode": "h2",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "candidate",
+        "baseline"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 0.33574899999999996,
+          "peak_rss_bytes": 11304960
+        },
+        "server": {
+          "cpu_s": 0.241404,
+          "peak_rss_bytes": 8863744
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 2,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 0,
+      "variant": "candidate"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 1,
+      "loads": [
+        {
+          "bytes_per_second": 7970816.0,
+          "done": 973,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 2843,
+          "peak_queue": 1,
+          "queue_delay_max_ms": 1.312958,
+          "queue_delay_total_ms": 37.4822,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 31883264,
+          "verified_replies": 973,
+          "verified_reply_bytes": 31883264,
+          "verified_request_bytes": 0,
+          "verified_requests": 973
+        }
+      ],
+      "match_id": "2c6508214dc66af6c35ecdb1",
+      "mode": "h3",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "candidate",
+        "baseline"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 0.9879549999999999,
+          "peak_rss_bytes": 11108352
+        },
+        "server": {
+          "cpu_s": 0.850642,
+          "peak_rss_bytes": 9797632
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 2,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 0,
+      "variant": "candidate"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 1,
+      "loads": [
+        {
+          "bytes_per_second": 8028160.0,
+          "done": 980,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 71536,
+          "peak_queue": 1,
+          "queue_delay_max_ms": 0.910958,
+          "queue_delay_total_ms": 32.652347,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 32112640,
+          "verified_replies": 980,
+          "verified_reply_bytes": 32112640,
+          "verified_request_bytes": 0,
+          "verified_requests": 980
+        }
+      ],
+      "match_id": "9db373c9a2b30daab03a211a",
+      "mode": "h2",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "baseline",
+        "candidate"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 0.327646,
+          "peak_rss_bytes": 11354112
+        },
+        "server": {
+          "cpu_s": 0.242286,
+          "peak_rss_bytes": 8896512
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 3,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 1,
+      "variant": "candidate"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 1,
+      "loads": [
+        {
+          "bytes_per_second": 8028160.0,
+          "done": 980,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 2844,
+          "peak_queue": 1,
+          "queue_delay_max_ms": 1.969416,
+          "queue_delay_total_ms": 41.356994,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 32112640,
+          "verified_replies": 980,
+          "verified_reply_bytes": 32112640,
+          "verified_request_bytes": 0,
+          "verified_requests": 980
+        }
+      ],
+      "match_id": "c7fd421b0692c0ba56acb52b",
+      "mode": "h3",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "baseline",
+        "candidate"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 1.060852,
+          "peak_rss_bytes": 10993664
+        },
+        "server": {
+          "cpu_s": 0.900702,
+          "peak_rss_bytes": 9846784
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 3,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 1,
+      "variant": "candidate"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 1,
+      "loads": [
+        {
+          "bytes_per_second": 7970816.0,
+          "done": 973,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 71536,
+          "peak_queue": 1,
+          "queue_delay_max_ms": 1.123416,
+          "queue_delay_total_ms": 34.848512,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 31883264,
+          "verified_replies": 973,
+          "verified_reply_bytes": 31883264,
+          "verified_request_bytes": 0,
+          "verified_requests": 973
+        }
+      ],
+      "match_id": "2b36e26f0011a9ba9e4cdac8",
+      "mode": "h2",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "candidate",
+        "baseline"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 0.323939,
+          "peak_rss_bytes": 11042816
+        },
+        "server": {
+          "cpu_s": 0.24906,
+          "peak_rss_bytes": 8863744
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 4,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 0,
+      "variant": "candidate"
+    },
+    {
+      "actual_dials": 1,
+      "binary_revision": "2c4eee0a9dcae2a1133bbd77912eac62a923f698",
+      "binary_sha256": "e2922f147d07002e39951a3dd3a2d107cf83963294003258eac8173a26bcfd41",
+      "campaign": "seven-worker-control",
+      "isolation": 1,
+      "loads": [
+        {
+          "bytes_per_second": 7970816.0,
+          "done": 973,
+          "errors": 0,
+          "latency_samples": null,
+          "load": "bulk",
+          "p50_ms": null,
+          "p95_ms": null,
+          "p99_ms": null,
+          "peak_charged_bytes": 2844,
+          "peak_queue": 1,
+          "queue_delay_max_ms": 1.423625,
+          "queue_delay_total_ms": 41.341574,
+          "refusals": 0,
+          "timeouts": 0,
+          "useful_bytes": 31883264,
+          "verified_replies": 973,
+          "verified_reply_bytes": 31883264,
+          "verified_request_bytes": 0,
+          "verified_requests": 973
+        }
+      ],
+      "match_id": "5b6f46f325e3e92dedb1a65b",
+      "mode": "h3",
+      "overlapped_operations": 0,
+      "pair_order": [
+        "candidate",
+        "baseline"
+      ],
+      "process_usage": {
+        "client": {
+          "cpu_s": 1.03588,
+          "peak_rss_bytes": 11042816
+        },
+        "server": {
+          "cpu_s": 0.947287,
+          "peak_rss_bytes": 9666560
+        }
+      },
+      "profile": "bulk-down-paused",
+      "repeat": 4,
+      "runner_source_clean": true,
+      "runner_source_commit": "1d744d65ffeed3231179cb68b141d3f9d2a1c32f",
+      "trial_order": 0,
+      "variant": "candidate"
+    }
+  ]
+}

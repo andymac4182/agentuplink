@@ -1,5 +1,41 @@
 # Small RPCs beside bulk relay traffic
 
+## Same-binary holdout
+
+On 2027-01-01, the baseline and isolated candidate used the same
+`2c4eee0a9` executable on macOS. Each used one connection with an
+eight-stream limit. Isolation reserved one slot for RPC and seven for bulk.
+The host held eight MBX scheduler slots throughout calibration, holdout
+and the control. An earlier attempt stopped when a concurrent build
+started, before it produced any calibration rows.
+
+Four counterbalanced pairs per carrier and profile provided 112 validated
+calibration windows and 112 fresh holdout windows. The
+[reviewed policy](evidence/mesh-mixed/same-binary-2c4eee0a9.limits.json)
+was fixed before the holdout began. The
+[holdout report](evidence/mesh-mixed/same-binary-2c4eee0a9.report.json) and
+[sanitized trials](evidence/mesh-mixed/same-binary-2c4eee0a9.trials.jsonl.gz)
+record **19 of 48 bulk throughput floors missed** and **zero of 32 RPC
+latency limits missed**. Both classes progressed in all 48 mixed windows.
+The runs verified 1,006,253 RPCs and 2,925,184 bulk operations without
+errors, refusals or timeouts.
+
+Eight misses came from paused bulk-only downloads. The other misses
+were seven unpaused HTTP/2 bulk windows and four paused mixed HTTP/3
+downloads. The [paired control](evidence/mesh-mixed/same-binary-2c4eee0a9.control.json)
+repeated the paused bulk-only profile with seven offered workers on both
+sides. The ratios below are the minimum and maximum isolated throughput
+relative to its paired shared-pool run.
+
+| Carrier | Eight-worker holdout | Seven-worker control |
+| --- | ---: | ---: |
+| HTTP/2 | 86.25–88.13% | 99.29–100.72% |
+| HTTP/3 | 86.27–88.76% | 99.29–101.35% |
+
+Matching offered concurrency removed the systematic loss in the
+paused bulk-only profile. Isolation stays opt-in. The other throughput
+misses require separate controls before changing admission behavior.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
