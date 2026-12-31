@@ -11,7 +11,7 @@ on:
         options:
           - checkout
           - published
-        default: checkout
+        default: published
         required: true
 
 permissions:

@@ -177,7 +177,7 @@ def verify_metadata(metadata: dict, checkout: Path, mode: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkout", type=Path, required=True)
-    parser.add_argument("--mode", choices=("checkout", "published"), default="checkout")
+    parser.add_argument("--mode", choices=("checkout", "published"), default="published")
     parser.add_argument("--target-dir", type=Path)
     args = parser.parse_args()
 

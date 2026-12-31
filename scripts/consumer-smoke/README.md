@@ -4,11 +4,11 @@ Use Python 3.11 or newer, Rust 1.100.1 and Redis 7 or newer with TLS
 (`redis-server` and `redis-cli`). Run from the checkout root on Linux or macOS.
 
 ```sh
-python3 -I -B scripts/consumer-smoke/driver.py --checkout "$PWD" --mode checkout
+python3 -I -B scripts/consumer-smoke/driver.py --checkout "$PWD"
 ```
 
 The driver creates a disposable workspace outside this repository. The relay
-and exit CLI use the public crates from the same checkout. The test uses
+and exit CLI use the pinned releases from crates.io. The test uses
 synthetic credentials on loopback. It starts three TLS Redis primaries and
 selects the owner of one hash-tagged catalog partition. The three embedded
 relays advertise private TCP listeners and discover one another using Redis
@@ -30,10 +30,9 @@ connections to a third relay while the first drains. It requires the
 in-flight POST to finish once, the original CLI to reconnect, and the new
 owner to serve traffic.
 
-Checkout mode carries the workspace's vendored h3, h3-quinn, quinn-proto
+Pass `--mode checkout` to test a local source revision. Checkout mode carries the workspace's vendored h3, h3-quinn, quinn-proto
 and tungstenite overrides in the disposable manifest. It never modifies
-upstream sources. To test the exact registry versions without paths or
-patches, use `--mode published`. The driver resolves the staged
+upstream sources. Published mode is the default and resolves dependencies from crates.io. The driver resolves the staged
 `agentuplink-*` package names at the version declared by `workspace.metadata.release.registry-library-version`.
 The manual registry job fails if any package is unavailable. It generates
 a lockfile, rejects non-registry dependencies and builds with `--locked`.
