@@ -312,6 +312,46 @@ impl SplitIngress {
     }
 }
 
+/// A device can land its control and data sockets on different relays.
+/// A session count of zero says nothing about the latter's peer stream.
+#[tokio::test]
+async fn forwarded_device_drain_keeps_the_non_owner_until_the_socket_closes() {
+    let mut split = SplitIngress::start("split-drain").await;
+    {
+        let drain = split.ingress.let_exits_go(BUDGET);
+        tokio::pin!(drain);
+        assert!(
+            timeout(Duration::from_millis(200), &mut drain)
+                .await
+                .is_err(),
+            "a live device data path was abandoned by the non-owner"
+        );
+        let nonce = b"still-forwarding".to_vec();
+        split
+            .data
+            .send(WsMessage::Ping(nonce.clone().into()))
+            .await
+            .unwrap();
+        assert_eq!(next(&mut split.data).await, WsMessage::Pong(nonce.into()));
+        split.data.close(None).await.unwrap();
+        let went = timeout(BUDGET, drain).await.unwrap().expect("drained");
+        assert_eq!((went.idle, went.cut), (0, 0));
+    }
+    split.shutdown().await;
+}
+
+#[tokio::test]
+async fn forwarded_device_drain_cannot_extend_the_owner_deadline() {
+    let split = SplitIngress::start("split-timeout").await;
+    let result = timeout(
+        BUDGET,
+        split.ingress.let_exits_go(Duration::from_millis(200)),
+    )
+    .await;
+    assert!(result.expect("bounded drain").is_none());
+    split.shutdown().await;
+}
+
 /// E1-13: an idle data socket forwarded by a non-owner relay gets a Ping from
 /// that relay one interval after it attached, the device's Pong is absorbed,
 /// nothing else arrives, the socket stays open, and the next Ping follows one

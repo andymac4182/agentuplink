@@ -759,7 +759,8 @@ impl RunningRelay {
     /// before startup to track forwarded peer responses during this window.
     /// Use [`Self::drain_progress`] while waiting.
     ///
-    /// The window includes actor queueing and peer writers. A missed
+    /// The window includes actor queueing, peer writers and forwarded
+    /// device sockets, even if this relay owns no sessions. A missed
     /// deadline yields `all_gone = false`. A started drain is irreversible,
     /// even if the future is dropped. Always follow it with [`Self::shutdown`]
     /// to finish fenced cleanup. Start a fresh relay to resume serving.

@@ -636,7 +636,9 @@ pub(super) async fn handle_control_ingress(
 ) -> Option<DeviceSocketTask> {
     match Box::pin(remote_device_route(&state, &identity, true)).await {
         Ok(Some((peer, route))) => {
+            let lease = state.handle.drain.forward_device()?;
             return Some(Box::pin(async move {
+                let _lease = lease;
                 // The forwarded attach is answered on its own request stream, and
                 // a duplicate exact-scope owner is answered `409 CONFLICT`.  That
                 // is the same refusal the owner-local path closes with
@@ -710,10 +712,12 @@ pub(super) async fn handle_data_ingress(
 ) -> Option<DeviceSocketTask> {
     match Box::pin(reachable_data_route(&state, &identity)).await {
         Ok(Some((peer, route))) => {
+            let lease = state.handle.drain.forward_device()?;
             let forwarded = Box::pin(handle_remote_device_data(
                 socket, identity, ticket, peer, route,
             ));
             return Some(Box::pin(async move {
+                let _lease = lease;
                 if let Err(error) = forwarded.await {
                     tracing::debug!(?error, "remote device data forwarding stopped");
                 }

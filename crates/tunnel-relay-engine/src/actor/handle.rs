@@ -1721,6 +1721,15 @@ impl RelayHandle {
                     () = responses.wait() => {}
                 }
             }
+            // A different relay may own the session whose device socket
+            // we carry. Let it finish its active streams and send LET_GO
+            // before our peer transport shuts down. This shares the same
+            // absolute deadline, including when that owner is not leaving.
+            tokio::select! {
+                () = self.cancel.cancelled() => return None,
+                () = self.actor_completion.wait() => return None,
+                () = self.drain.forwarded_devices_gone() => {}
+            }
             // A late poll can see both the timer and the last receipt
             // ready. The timeout polls its inner future first.
             (tokio::time::Instant::now() < deadline).then_some(went)

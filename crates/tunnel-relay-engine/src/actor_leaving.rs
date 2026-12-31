@@ -47,7 +47,7 @@ pub struct ExitDrainProgress {
 /// publication run in [`RunningRelay::shutdown`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExitDrainReport {
-    /// All exits and tracked peer response writers finished before the cutoff.
+    /// All exits, tracked peer writers and forwarded device sockets finished before the cutoff.
     pub all_gone: bool,
     /// Exits released with no open work, as of the most recent actor step.
     pub idle: usize,
@@ -65,6 +65,9 @@ pub struct ExitDrainReport {
 /// actor is the sole publisher of progress, including after the host times out.
 pub(crate) struct DrainState {
     requested: AtomicBool,
+    // One receiver per live remote device pump, including upgraded sockets
+    // that have outlived both their HTTP request and the routing decision.
+    forwarding: watch::Sender<()>,
     progress: watch::Sender<Option<ExitDrainProgress>>,
 }
 
@@ -72,6 +75,7 @@ impl Default for DrainState {
     fn default() -> Self {
         Self {
             requested: AtomicBool::new(false),
+            forwarding: watch::channel(()).0,
             progress: watch::channel(None).0,
         }
     }
@@ -84,6 +88,17 @@ impl DrainState {
 
     pub(crate) fn requested(&self) -> bool {
         self.requested.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn forward_device(&self) -> Option<watch::Receiver<()>> {
+        // Register before checking the fence. Either the drain observes
+        // this lease or the late upgrade cannot start forwarding.
+        let lease = self.forwarding.subscribe();
+        (!self.requested()).then_some(lease)
+    }
+
+    pub(super) async fn forwarded_devices_gone(&self) {
+        self.forwarding.closed().await;
     }
 
     pub(super) fn progress(&self) -> Option<ExitDrainProgress> {
