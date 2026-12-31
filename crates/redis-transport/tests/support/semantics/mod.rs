@@ -1,13 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
-use redis_transport::{Place, Reply, Request, Shared, Value};
+use redis_transport::{Error, Kind, Place, Reply, Request, Sent, Shared, Stage, Value};
 
 use super::LiveLease;
 use tokio::time::Instant;
 
 mod collections;
+mod keyspace;
 mod ranked;
 mod streams;
+mod strings;
 
 const COMMANDS: &[&str] = &[
     // Fixed metadata allowlist for cases below; server inventories never
@@ -193,6 +195,27 @@ async fn run(probe: &mut Probe<'_>, lane: &str) {
     streams::check(probe).await;
     ranked::check(probe).await;
     collections::check(probe).await;
+    // BIT ranges, expiry conditions and SORT_RO require Redis 7.
+    if probe.capabilities.version >= Version(7, 0, 0) {
+        strings::check(probe).await;
+        keyspace::check(probe).await;
+    } else {
+        println!("Skipping Redis 7 strings and keyspace cases on {lane} lane");
+    }
+}
+
+fn array<'a>(value: Value<'a>, command: &str) -> Vec<Value<'a>> {
+    match value {
+        Value::Array(values) => values.collect(),
+        _ => panic!("{command} should return a RESP2 array"),
+    }
+}
+
+fn bulk<'a>(value: Value<'a>, command: &str) -> &'a [u8] {
+    match value {
+        Value::Bulk(bytes) => bytes,
+        _ => panic!("{command} array item should be a RESP2 bulk string"),
+    }
 }
 
 struct Probe<'a> {
@@ -267,6 +290,19 @@ impl<'a> Probe<'a> {
     }
 
     async fn run_args(&mut self, command: &str, arguments: &[&str]) -> Reply {
+        self.execute(command, arguments)
+            .await
+            .unwrap_or_else(|error| {
+                panic!(
+                    "{command} failed: {:?}, {:?}, {:?}",
+                    error.kind(),
+                    error.stage(),
+                    error.sent()
+                )
+            })
+    }
+
+    async fn execute(&mut self, command: &str, arguments: &[&str]) -> Result<Reply, Error> {
         let request = Request::new(command).args(arguments.iter().copied());
         assert_eq!(
             request.place(),
@@ -278,14 +314,22 @@ impl<'a> Probe<'a> {
             Client::Shared(client) => client.run(request, deadline).await,
             Client::Leased(client) => client.run(request, deadline).await,
         }
-        .unwrap_or_else(|error| {
-            panic!(
-                "{command} failed: {:?}, {:?}, {:?}",
-                error.kind(),
-                error.stage(),
-                error.sent()
-            )
-        })
+    }
+
+    async fn server_error(&mut self, words: &[&str], expected: &str) {
+        let error = self
+            .execute(words[0], &words[1..])
+            .await
+            .expect_err("server rejection");
+        assert_eq!(
+            (error.stage(), error.sent()),
+            (Stage::Reply, Sent::Answered)
+        );
+        assert!(
+            matches!(error.kind(), Kind::Server(server) if server.code() == Some(expected)),
+            "{} should return a {expected} server error",
+            words[0]
+        );
     }
 
     async fn integer(&mut self, words: &[&str], expected: i64) {

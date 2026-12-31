@@ -1,4 +1,4 @@
-use super::Probe;
+use super::{Probe, array, bulk};
 
 use redis_transport::Value;
 
@@ -6,20 +6,6 @@ const LIST: &str = "semantics:collections:list";
 const HASH: &str = "semantics:collections:hash";
 const SET: &str = "semantics:collections:set";
 const MOVED: &str = "semantics:collections:moved";
-
-fn array<'a>(value: Value<'a>, command: &str) -> Vec<Value<'a>> {
-    match value {
-        Value::Array(values) => values.collect(),
-        _ => panic!("{command} should return a RESP2 array"),
-    }
-}
-
-fn bulk<'a>(value: Value<'a>, command: &str) -> &'a [u8] {
-    match value {
-        Value::Bulk(bytes) => bytes,
-        _ => panic!("{command} array item should be a RESP2 bulk string"),
-    }
-}
 
 fn set_members(value: Value<'_>, expected: &[&str]) {
     let mut actual = array(value, "SMEMBERS")

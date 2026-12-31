@@ -1,0 +1,338 @@
+use super::{Probe, array};
+
+use redis_transport::Value;
+
+const VALUE: &str = "semantics:strings:value";
+const CONDITIONAL: &str = "semantics:strings:conditional";
+const COUNTER: &str = "semantics:strings:counter";
+const RANGE: &str = "semantics:strings:range";
+const BINARY: &str = "semantics:strings:binary\0key";
+
+pub(super) async fn check(p: &mut Probe<'_>) {
+    check_values(p).await;
+    check_counters(p).await;
+    check_ranges(p).await;
+    check_bitmaps(p).await;
+}
+
+fn bulk(value: Value<'_>, expected: &[u8], command: &str) {
+    assert!(
+        matches!(value, Value::Bulk(actual) if actual == expected),
+        "{command} bulk reply shape or value"
+    );
+}
+
+fn integer(value: Value<'_>, expected: i64, command: &str) {
+    assert!(
+        matches!(value, Value::Integer(actual) if actual == expected),
+        "{command} integer reply shape or value"
+    );
+}
+
+fn mget(value: Value<'_>, expected: &[Option<&[u8]>]) {
+    let values = array(value, "MGET");
+    assert_eq!(values.len(), expected.len(), "MGET result count");
+    for (value, expected) in values.into_iter().zip(expected) {
+        match expected {
+            Some(expected) => bulk(value, expected, "MGET"),
+            None => assert!(matches!(value, Value::Null), "MGET missing value"),
+        }
+    }
+}
+
+fn integers(value: Value<'_>, expected: &[Option<i64>], command: &str) {
+    let values = array(value, command);
+    assert_eq!(values.len(), expected.len(), "{command} result count");
+    for (value, expected) in values.into_iter().zip(expected) {
+        match expected {
+            Some(expected) => integer(value, *expected, command),
+            None => assert!(matches!(value, Value::Null), "{command} null result"),
+        }
+    }
+}
+
+async fn check_values(p: &mut Probe<'_>) {
+    p.status(
+        &["MSET", VALUE, "one", "semantics:strings:second", "two"],
+        "OK",
+    )
+    .await;
+    let reply = p
+        .run(&[
+            "MGET",
+            VALUE,
+            "semantics:strings:missing",
+            "semantics:strings:second",
+        ])
+        .await;
+    mget(reply.value(), &[Some(b"one"), None, Some(b"two")]);
+
+    p.integer(
+        &[
+            "MSETNX",
+            VALUE,
+            "changed",
+            "semantics:strings:third",
+            "three",
+        ],
+        0,
+    )
+    .await;
+    let reply = p.run(&["MGET", VALUE, "semantics:strings:third"]).await;
+    mget(reply.value(), &[Some(b"one"), None]);
+    p.integer(
+        &[
+            "MSETNX",
+            "semantics:strings:third",
+            "three",
+            "semantics:strings:fourth",
+            "four",
+        ],
+        1,
+    )
+    .await;
+    let reply = p
+        .run(&[
+            "MGET",
+            "semantics:strings:third",
+            "semantics:strings:fourth",
+        ])
+        .await;
+    mget(reply.value(), &[Some(b"three"), Some(b"four")]);
+
+    p.status(&["SET", CONDITIONAL, "seed"], "OK").await;
+    p.null(&["SET", CONDITIONAL, "ignored", "NX"]).await;
+    p.bulk(&["GET", CONDITIONAL], "seed").await;
+    p.null(&["SET", "semantics:strings:absent", "ignored", "XX"])
+        .await;
+    p.null(&["GET", "semantics:strings:absent"]).await;
+    p.status(&["SET", CONDITIONAL, "updated", "XX"], "OK").await;
+    let reply = p.run(&["SET", CONDITIONAL, "final", "GET"]).await;
+    bulk(reply.value(), b"updated", "SET GET");
+    p.bulk(&["GET", CONDITIONAL], "final").await;
+    let reply = p
+        .run(&["SET", "semantics:strings:set-get-missing", "created", "GET"])
+        .await;
+    assert!(
+        matches!(reply.value(), Value::Null),
+        "SET GET on a missing key"
+    );
+    p.bulk(&["GET", "semantics:strings:set-get-missing"], "created")
+        .await;
+
+    p.status(
+        &["SET", "semantics:strings:keep-ttl", "before", "EX", "60"],
+        "OK",
+    )
+    .await;
+    p.status(
+        &["SET", "semantics:strings:keep-ttl", "after", "KEEPTTL"],
+        "OK",
+    )
+    .await;
+    let reply = p.run(&["TTL", "semantics:strings:keep-ttl"]).await;
+    assert!(
+        matches!(reply.value(), Value::Integer(seconds) if (1..=60).contains(&seconds)),
+        "SET KEEPTTL should preserve a positive TTL no greater than 60 seconds"
+    );
+    p.bulk(&["GET", "semantics:strings:keep-ttl"], "after")
+        .await;
+
+    p.status(
+        &["SET", "semantics:strings:ttl", "before", "EX", "60"],
+        "OK",
+    )
+    .await;
+    let reply = p
+        .run(&["GETEX", "semantics:strings:ttl", "PX", "60000"])
+        .await;
+    bulk(reply.value(), b"before", "GETEX PX");
+    let reply = p.run(&["TTL", "semantics:strings:ttl"]).await;
+    assert!(
+        matches!(reply.value(), Value::Integer(seconds) if (1..=60).contains(&seconds)),
+        "GETEX PX should leave a positive TTL no greater than 60 seconds"
+    );
+    let reply = p.run(&["GETEX", "semantics:strings:ttl", "PERSIST"]).await;
+    bulk(reply.value(), b"before", "GETEX PERSIST");
+    p.integer(&["TTL", "semantics:strings:ttl"], -1).await;
+    let reply = p.run(&["GETDEL", "semantics:strings:ttl"]).await;
+    bulk(reply.value(), b"before", "GETDEL");
+    p.null(&["GET", "semantics:strings:ttl"]).await;
+
+    p.server_error(
+        &["SET", "semantics:strings:bad-expiry", "value", "EX", "0"],
+        "ERR",
+    )
+    .await;
+    p.null(&["GET", "semantics:strings:bad-expiry"]).await;
+}
+
+async fn check_counters(p: &mut Probe<'_>) {
+    p.integer(&["INCR", COUNTER], 1).await;
+    p.integer(&["INCRBY", COUNTER, "4"], 5).await;
+    p.integer(&["DECRBY", COUNTER, "2"], 3).await;
+    p.integer(&["DECR", COUNTER], 2).await;
+    p.bulk(&["GET", COUNTER], "2").await;
+
+    p.status(&["SET", "semantics:strings:float", "1.5"], "OK")
+        .await;
+    p.bulk(&["INCRBYFLOAT", "semantics:strings:float", "0.75"], "2.25")
+        .await;
+    p.bulk(&["GET", "semantics:strings:float"], "2.25").await;
+
+    p.status(&["SET", "semantics:strings:not-integer", "untouched"], "OK")
+        .await;
+    p.server_error(&["INCR", "semantics:strings:not-integer"], "ERR")
+        .await;
+    p.bulk(&["GET", "semantics:strings:not-integer"], "untouched")
+        .await;
+
+    p.status(
+        &[
+            "SET",
+            "semantics:strings:max-integer",
+            "9223372036854775807",
+        ],
+        "OK",
+    )
+    .await;
+    p.server_error(&["INCR", "semantics:strings:max-integer"], "ERR")
+        .await;
+    p.bulk(
+        &["GET", "semantics:strings:max-integer"],
+        "9223372036854775807",
+    )
+    .await;
+}
+
+async fn check_ranges(p: &mut Probe<'_>) {
+    let reply = p.run(&["SET", BINARY, "A\0B"]).await;
+    assert!(matches!(reply.value(), Value::Status(b"OK")));
+    let reply = p.run(&["GET", BINARY]).await;
+    bulk(reply.value(), b"A\0B", "GET binary");
+    p.integer(&["STRLEN", BINARY], 3).await;
+    p.integer(&["APPEND", BINARY, "\0C"], 5).await;
+    p.integer(&["STRLEN", BINARY], 5).await;
+    let reply = p.run(&["GET", BINARY]).await;
+    bulk(reply.value(), b"A\0B\0C", "GET after APPEND");
+    let reply = p.run(&["MGET", BINARY, VALUE]).await;
+    mget(reply.value(), &[Some(b"A\0B\0C"), Some(b"one")]);
+    let reply = p.run(&["GETRANGE", BINARY, "1", "3"]).await;
+    bulk(reply.value(), b"\0B\0", "GETRANGE");
+    let reply = p.run(&["GETRANGE", BINARY, "-2", "-1"]).await;
+    bulk(reply.value(), b"\0C", "GETRANGE negative indexes");
+
+    p.status(&["SET", RANGE, "A"], "OK").await;
+    p.integer(&["SETRANGE", RANGE, "4", "Z"], 5).await;
+    let reply = p.run(&["GET", RANGE]).await;
+    bulk(reply.value(), b"A\0\0\0Z", "SETRANGE gap fill");
+    p.integer(&["SETRANGE", RANGE, "2", "xy"], 5).await;
+    let reply = p.run(&["GETRANGE", RANGE, "0", "-1"]).await;
+    bulk(reply.value(), b"A\0xyZ", "GETRANGE after SETRANGE");
+    let reply = p
+        .run(&["GETRANGE", "semantics:strings:missing-range", "0", "8"])
+        .await;
+    bulk(reply.value(), b"", "GETRANGE missing key");
+}
+
+async fn check_bitmaps(p: &mut Probe<'_>) {
+    let first = "semantics:strings:bits:first";
+    let second = "semantics:strings:bits:second";
+    let result = "semantics:strings:bits:result";
+
+    p.integer(&["SETBIT", first, "0", "1"], 0).await;
+    p.integer(&["SETBIT", first, "7", "1"], 0).await;
+    p.integer(&["SETBIT", second, "6", "1"], 0).await;
+    p.integer(&["SETBIT", second, "7", "1"], 0).await;
+    p.integer(&["SETBIT", first, "0", "1"], 1).await;
+    p.integer(&["GETBIT", first, "0"], 1).await;
+    p.integer(&["GETBIT", first, "1"], 0).await;
+    p.integer(&["GETBIT", first, "7"], 1).await;
+    p.integer(&["GETBIT", "semantics:strings:bits:missing", "0"], 0)
+        .await;
+    p.integer(&["BITCOUNT", first], 2).await;
+    p.integer(&["BITCOUNT", first, "0", "0"], 2).await;
+    p.integer(&["BITCOUNT", first, "0", "7", "BIT"], 2).await;
+    p.integer(&["BITCOUNT", first, "1", "6", "BIT"], 0).await;
+    p.integer(&["BITPOS", first, "1"], 0).await;
+    p.integer(&["BITPOS", first, "1", "1", "7", "BIT"], 7).await;
+    p.integer(&["BITPOS", first, "0", "0", "0", "BIT"], -1)
+        .await;
+    p.integer(&["BITPOS", first, "0", "0", "7", "BIT"], 1).await;
+    p.integer(&["BITPOS", "semantics:strings:bits:missing", "1"], -1)
+        .await;
+
+    p.integer(&["BITOP", "OR", result, first, second], 1).await;
+    let reply = p.run(&["GET", result]).await;
+    bulk(reply.value(), b"\x83", "BITOP OR");
+    p.integer(&["BITOP", "XOR", result, first, second], 1).await;
+    let reply = p.run(&["GET", result]).await;
+    bulk(reply.value(), b"\x82", "BITOP XOR");
+    p.integer(&["BITOP", "AND", result, first, second], 1).await;
+    let reply = p.run(&["GET", result]).await;
+    bulk(reply.value(), b"\x01", "BITOP AND");
+    p.integer(&["BITOP", "NOT", result, second], 1).await;
+    let reply = p.run(&["GET", result]).await;
+    bulk(reply.value(), b"\xfc", "BITOP NOT");
+
+    let wrong = "semantics:strings:bits:wrong-type";
+    p.integer(&["RPUSH", wrong, "value"], 1).await;
+    p.server_error(&["GETBIT", wrong, "0"], "WRONGTYPE").await;
+    p.array(&["LRANGE", wrong, "0", "-1"], &["value"]).await;
+
+    let field = "semantics:strings:bits:field";
+    let reply = p.run(&["BITFIELD", field, "SET", "i8", "0", "127"]).await;
+    integers(reply.value(), &[Some(0)], "BITFIELD SET i8");
+    let reply = p
+        .run(&[
+            "BITFIELD", field, "OVERFLOW", "SAT", "INCRBY", "i8", "0", "1",
+        ])
+        .await;
+    integers(reply.value(), &[Some(127)], "BITFIELD SAT");
+    let reply = p
+        .run(&[
+            "BITFIELD", field, "OVERFLOW", "FAIL", "INCRBY", "i8", "0", "1",
+        ])
+        .await;
+    integers(reply.value(), &[None], "BITFIELD FAIL");
+    let reply = p
+        .run(&[
+            "BITFIELD", field, "OVERFLOW", "WRAP", "INCRBY", "i8", "0", "1",
+        ])
+        .await;
+    integers(reply.value(), &[Some(-128)], "BITFIELD WRAP");
+
+    let reply = p.run(&["BITFIELD", field, "SET", "u8", "8", "255"]).await;
+    integers(reply.value(), &[Some(0)], "BITFIELD SET u8");
+    let reply = p
+        .run(&[
+            "BITFIELD", field, "OVERFLOW", "SAT", "INCRBY", "u8", "8", "1",
+        ])
+        .await;
+    integers(reply.value(), &[Some(255)], "BITFIELD unsigned SAT");
+    let reply = p
+        .run(&[
+            "BITFIELD", field, "OVERFLOW", "FAIL", "INCRBY", "u8", "8", "1",
+        ])
+        .await;
+    integers(reply.value(), &[None], "BITFIELD unsigned FAIL");
+    let reply = p
+        .run(&[
+            "BITFIELD", field, "OVERFLOW", "WRAP", "INCRBY", "u8", "8", "1",
+        ])
+        .await;
+    integers(reply.value(), &[Some(0)], "BITFIELD unsigned WRAP");
+
+    let reply = p
+        .run(&["BITFIELD_RO", field, "GET", "i8", "0", "GET", "u8", "8"])
+        .await;
+    integers(reply.value(), &[Some(-128), Some(0)], "BITFIELD_RO");
+    p.server_error(&["BITFIELD_RO", field, "SET", "u8", "16", "1"], "ERR")
+        .await;
+    let reply = p.run(&["BITFIELD_RO", field, "GET", "u8", "16"]).await;
+    integers(
+        reply.value(),
+        &[Some(0)],
+        "BITFIELD_RO after rejected write",
+    );
+}
