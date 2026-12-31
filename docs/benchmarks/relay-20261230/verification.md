@@ -182,6 +182,11 @@ Rust 1.100.1. All 20 workspace doctests passed across 52 suites using
 `cargo test --workspace --doc --locked --no-fail-fast`. The
 [manual hosted qualification](https://github.com/andymac4182/agentuplink/actions/runs/52978550885)
 at `8f2772c36` uses a separate concurrency group from ordinary pushes.
+Its [macOS Rust job](https://github.com/andymac4182/agentuplink/actions/runs/52978550885/job/164126940882)
+passed formatting, strict lints, the workspace tests, the independent
+mesh-version check and example configuration validation. The separate
+[macOS M1 real-socket job](https://github.com/andymac4182/agentuplink/actions/runs/52978550885/job/164126940065)
+was still queued when the Rust job completed.
 
 ## Workspace repeat with vendored Redis
 
