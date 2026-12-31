@@ -64,6 +64,22 @@ Registry package renames use the workspace's source-to-package mapping.
 The proofs keep their source crate names. The staged HTTP/2 registry package
 uses the core and HTTP/2 code from `mesh-transport` and shares that suite.
 
+## Local verification at `8ceccf7d1`
+
+The [full proof results](../../docs/evidence/mesh/workspace-proofs-8ceccf7d1.json) include 54 workspace members
+and nine standalone packages. Lean 4.22.0 and Kani 0.69.0 ran on macOS arm64.
+The common runner used a wall-clock timeout multiplier of six.
+
+| Scope | Named Lean theorems | Kani harnesses | Reached cover sites |
+| --- | ---: | ---: | ---: |
+| Common runner, 62 suites | 389 | 176 | 664 |
+| Redis catalog, dedicated runner | 23 | 15 | 43 |
+| Total | 412 | 191 | 707 |
+
+The catalog also passed 16 Rust comparisons and 60 report controls.
+Lean detected all 11 deliberate mutations, and Kani detected all 20.
+The evidence applies to each stated property and input bound at this revision.
+
 ## Hosted verification at `74f6d5d49`
 
 The [hosted proof run](https://github.com/andymac4182/agentuplink/actions/runs/52805009178/job/163451893289)
