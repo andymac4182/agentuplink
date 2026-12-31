@@ -580,8 +580,8 @@ UID. The endpoint is Unix-only, has
 no network route, accepts one request at a time, applies a two-second request
 deadline, permits at most one snapshot per second, and caps its JSON response
 at 64 KiB. Stop and shutdown drop the status request. Socket cleanup compares
-the path's device and inode with the bound listener before unlinking; if that
-identity cannot be verified, cleanup leaves the path in place. An existing
+the path's device and inode with the filesystem entry recorded at bind.
+It leaves a path with a different identity in place. An existing
 socket path is refused, including one left by an unclean stop; verify the old
 relay is gone before removing a stale path. The client rejects an overlong
 path as invalid input before connecting.

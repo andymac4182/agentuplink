@@ -1,3 +1,4 @@
+use super::schema::{MembershipStatus, OwnerLeaseStatus};
 #[cfg(unix)]
 use super::schema::{StatusErrorCode, WireResponse};
 use super::*;
@@ -307,7 +308,7 @@ mod unix_tests {
     use super::*;
     use std::{
         fs,
-        os::unix::fs::PermissionsExt,
+        os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
         path::PathBuf,
         sync::atomic::{AtomicU64, Ordering},
     };
@@ -447,7 +448,8 @@ mod unix_tests {
         let directory = TempDir::new();
         let path = directory.socket("status.sock");
         let listener = UnixListener::bind(&path).expect("bind test socket");
-        let identity = super::super::unix::test_socket_identity(&listener);
+        let metadata = fs::symlink_metadata(&path).expect("read bound socket path");
+        let identity = (metadata.dev(), metadata.ino());
         let error = super::super::unix::verify_bound_socket_path_with(
             &path,
             identity,

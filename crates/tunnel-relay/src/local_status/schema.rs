@@ -7,7 +7,7 @@ use tunnel_relay::{
 
 use super::MAX_RESPONSE_BYTES;
 
-const SCHEMA_VERSION: u8 = 1;
+pub(super) const SCHEMA_VERSION: u8 = 1;
 const MAX_SESSIONS: usize = tunnel_relay::MAX_RELAY_STATUS_SESSIONS;
 const MAX_STREAM_CURSORS_PER_SESSION: usize =
     tunnel_relay::MAX_RELAY_STATUS_STREAM_CURSORS_PER_SESSION;

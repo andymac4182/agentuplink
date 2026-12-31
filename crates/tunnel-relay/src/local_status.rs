@@ -22,10 +22,7 @@ const MIN_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_SOCKET_PATH_BYTES: usize = 100;
 
-pub use schema::{
-    MembershipRecordStatus, MembershipStatus, OwnerLeaseStatus, RelayLocalStatus, SessionStatus,
-    StatusClientError, StreamCursorStatus,
-};
+pub use schema::{RelayLocalStatus, StatusClientError};
 
 /// The serving relay's existing typed snapshots. The status request has no
 /// tenant or device selector, so one Unix UID sees one redacted relay view.

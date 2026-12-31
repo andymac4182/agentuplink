@@ -3,13 +3,10 @@ use crate::local_status::schema::{
     StatusErrorCode, WireResponse, is_within_response_limit, trim_one_row,
 };
 use std::{
-    fs::{self, File, Metadata},
-    os::{
-        fd::AsFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{FileTypeExt, MetadataExt, PermissionsExt},
-        },
+    fs::{self, Metadata},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
     },
     path::PathBuf,
     time::Instant,
@@ -44,39 +41,17 @@ impl StatusIpc {
         }
         let listener = UnixListener::bind(path)
             .map_err(|_| io::Error::other("relay status socket could not be bound"))?;
-        let socket_file = match duplicate_socket_file(&listener) {
-            Ok(file) => file,
-            Err(_) => {
-                drop(listener);
-                return Err(io::Error::other(
-                    "relay status socket identity is unavailable",
-                ));
-            }
-        };
-        let socket_metadata = match socket_file.metadata() {
-            Ok(metadata) => metadata,
-            Err(_) => {
-                drop(listener);
-                return Err(io::Error::other(
-                    "relay status socket identity is unavailable",
-                ));
-            }
-        };
-        if !socket_metadata.file_type().is_socket() || socket_metadata.uid() != uid {
-            drop(listener);
+        // The listener descriptor belongs to the kernel socket. The pathname
+        // is a separate filesystem entry with its own device and inode.
+        let metadata = fs::symlink_metadata(path)
+            .map_err(|_| io::Error::other("relay status socket vanished after bind"))?;
+        if !metadata.file_type().is_socket() || metadata.uid() != uid {
             return Err(io::Error::other("relay status socket identity is unsafe"));
         }
-        let identity = socket_identity(&socket_metadata);
-        if verify_bound_socket_path(path, identity, uid).is_err() {
-            drop(listener);
-            return Err(io::Error::other("relay status socket changed after bind"));
-        }
-        if socket_file
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .is_err()
-        {
+        let identity = socket_identity(&metadata);
+        // Only the effective UID can write to the configured parent.
+        if fs::set_permissions(path, fs::Permissions::from_mode(0o600)).is_err() {
             cleanup_socket_if_matches(path, identity);
-            drop(listener);
             return Err(io::Error::other(
                 "relay status socket mode could not be set",
             ));
@@ -323,10 +298,6 @@ fn check_socket_file(path: &Path, uid: u32) -> Result<(), StatusClientError> {
     Ok(())
 }
 
-fn duplicate_socket_file(listener: &UnixListener) -> io::Result<File> {
-    Ok(File::from(listener.as_fd().try_clone_to_owned()?))
-}
-
 fn socket_identity(metadata: &Metadata) -> SocketIdentity {
     (metadata.dev(), metadata.ino())
 }
@@ -371,12 +342,4 @@ pub(super) fn cleanup_socket_if_matches(path: &Path, identity: SocketIdentity) {
     {
         let _ = fs::remove_file(path);
     }
-}
-
-#[cfg(test)]
-pub(super) fn test_socket_identity(listener: &UnixListener) -> SocketIdentity {
-    let metadata = duplicate_socket_file(listener)
-        .and_then(|file| file.metadata())
-        .expect("read bound socket file metadata");
-    socket_identity(&metadata)
 }
