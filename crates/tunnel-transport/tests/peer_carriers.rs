@@ -2896,6 +2896,18 @@ async fn asymmetric_tcp_directions_hold_independently_and_heal() -> TestResult {
     assert!(timeout(PATIENCE, held_reply.recv_chunk()).await??.is_none());
     assert_eq!(server.counted.load(Ordering::SeqCst), 3);
 
+    // Check the healed exchange while both endpoints are still live.
+    // Closing them can race with forwarding final connection-control bytes.
+    let healed = wire.stats();
+    assert!(healed.request_forwarded_bytes > 0);
+    assert!(healed.request_blocked_bytes > 0);
+    assert!(healed.reply_forwarded_bytes > 0);
+    assert!(healed.reply_blocked_bytes > 0);
+    assert_eq!(healed.request_dropped_bytes, 0);
+    assert_eq!(healed.reply_dropped_bytes, 0);
+    assert_eq!(healed.request_buffered_bytes, 0);
+    assert_eq!(healed.reply_buffered_bytes, 0);
+
     client.shutdown().await?;
     server.stop().await?;
     timeout(Duration::from_secs(1), async {
@@ -2906,22 +2918,18 @@ async fn asymmetric_tcp_directions_hold_independently_and_heal() -> TestResult {
     .await?;
     let stats = wire.stats();
     println!(
-        "MESH_ASYMMETRIC_TCP request_forwarded_bytes={} request_blocked_bytes={} request_dropped_bytes={} reply_forwarded_bytes={} reply_blocked_bytes={} reply_dropped_bytes={} buffered_after_cleanup={} active_workers_after_cleanup={}",
-        stats.request_forwarded_bytes,
-        stats.request_blocked_bytes,
-        stats.request_dropped_bytes,
-        stats.reply_forwarded_bytes,
-        stats.reply_blocked_bytes,
-        stats.reply_dropped_bytes,
+        "MESH_ASYMMETRIC_TCP request_forwarded_bytes={} request_blocked_bytes={} request_dropped_bytes={} reply_forwarded_bytes={} reply_blocked_bytes={} reply_dropped_bytes={} shutdown_request_dropped_bytes={} shutdown_reply_dropped_bytes={} buffered_after_cleanup={} active_workers_after_cleanup={}",
+        healed.request_forwarded_bytes,
+        healed.request_blocked_bytes,
+        healed.request_dropped_bytes,
+        healed.reply_forwarded_bytes,
+        healed.reply_blocked_bytes,
+        healed.reply_dropped_bytes,
+        stats.request_dropped_bytes - healed.request_dropped_bytes,
+        stats.reply_dropped_bytes - healed.reply_dropped_bytes,
         stats.request_buffered_bytes + stats.reply_buffered_bytes,
         stats.active_workers,
     );
-    assert!(stats.request_forwarded_bytes > 0);
-    assert!(stats.request_blocked_bytes > 0);
-    assert!(stats.reply_forwarded_bytes > 0);
-    assert!(stats.reply_blocked_bytes > 0);
-    assert_eq!(stats.request_dropped_bytes, 0);
-    assert_eq!(stats.reply_dropped_bytes, 0);
     assert_eq!(stats.request_buffered_bytes, 0);
     assert_eq!(stats.reply_buffered_bytes, 0);
     assert_eq!(stats.active_workers, 0);
