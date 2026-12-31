@@ -2555,8 +2555,11 @@ rustls's QUIC handshake API. The buffer patch applies to the separate
 buffered TLS read path. The fixture now reads the empty request to
 completion before replying. With that change, three runs of the
 same pinned harness passed transport acceptance, including exact
-response verification after restoring the UDP path. The remaining
-50 registered gates are still open.
+response verification after restoring the UDP path. The continuation
+then passed all 51 gates from transport through diagnostics. The
+two runs cover all 92 registered M7 gates on the tested worktree
+with the fixture correction. The vendored integration has its
+own validation at its exact revision.
 
 #### Matched 1.5 KiB release versus clean baseline
 
@@ -2588,7 +2591,8 @@ All four paired candidate totals were lower for each metric at
 each workload. The existing checker exited 1 with `--require-ratio 5`.
 All eight comparisons still fall short of that threshold. The combined
 instruction count needs a further 76% reduction in both workloads.
-The candidate remains experimental while the M7 rerun proceeds.
+The local-source candidate passed split M7 acceptance. Validation
+of the vendored integration is in progress.
 
 ### Shared exit writer and replay storage
 
