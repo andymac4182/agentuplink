@@ -18,7 +18,7 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["http1", "client"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 libc = "0.2.192"
-mesh-http = { path = "../mesh-http" }
+mesh-http = { package = "meshmallow-http", path = "../mesh-http" }
 rustls.workspace = true
 serde.workspace = true
 serde_json = "1.0.157"

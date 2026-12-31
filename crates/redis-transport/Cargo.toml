@@ -6,7 +6,10 @@ version = "0.2.0"
 # Another program builds it with an older compiler and Tokio than ours.
 rust-version = "1.95"
 license.workspace = true
-publish.workspace = true
+publish = ["crates-io"]
+repository = "https://github.com/andymac4182/agentuplink"
+readme = "README.md"
+include = ["/src/**", "/README.md", "/LICENSE"]
 
 # Nothing of this repository, no HTTP and no telemetry backend: another
 # program uses the crate as it is.  The caller brings the TLS provider.

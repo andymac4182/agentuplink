@@ -557,7 +557,7 @@ Run the shared tests from this checkout.
 ```sh
 cargo +1.95.0 test --locked --manifest-path crates/mesh-test-support/Cargo.toml --target-dir target/mesh-qualification
 python3 -I -B scripts/mesh-qualify.py --smoke --target-dir target/mesh-qualification --output /tmp/mesh-qualification.jsonl
-cargo test --locked -p mesh-http -p mesh-transport -p mesh-test-support --all-features
+cargo test --locked -p meshmallow-http -p mesh-transport -p mesh-test-support --all-features
 cargo test --locked -p mesh-transport --no-default-features
 cargo test --locked -p tunnel-transport --test peer_pool_checkout
 cargo test --release --locked -p tunnel-transport --test peer_pool_checkout -- --ignored --nocapture

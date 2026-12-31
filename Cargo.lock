@@ -2093,15 +2093,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mesh-http"
-version = "0.2.0"
-dependencies = [
- "bytes",
- "http",
- "meshmallow-cache",
-]
-
-[[package]]
 name = "mesh-redis"
 version = "0.1.0"
 dependencies = [
@@ -2129,9 +2120,9 @@ dependencies = [
  "http",
  "mesh-cache-distributed",
  "mesh-coordination",
- "mesh-http",
  "mesh-test-support",
  "meshmallow-cache",
+ "meshmallow-http",
  "quinn",
  "rcgen",
  "rustix",
@@ -2157,6 +2148,15 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "meshmallow-http"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "http",
+ "meshmallow-cache",
 ]
 
 [[package]]
@@ -4359,7 +4359,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
- "mesh-http",
+ "meshmallow-http",
  "quinn",
  "rcgen",
  "rustls",
@@ -4625,7 +4625,7 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
- "mesh-http",
+ "meshmallow-http",
  "tokio",
  "tokio-util",
  "tunnel-http-forward",
@@ -4763,7 +4763,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jsonwebtoken",
- "mesh-http",
+ "meshmallow-http",
  "rcgen",
  "redis",
  "rustls",
@@ -5067,9 +5067,9 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "mesh-http",
  "mesh-test-support",
  "mesh-transport",
+ "meshmallow-http",
  "quinn",
  "rcgen",
  "rustix",

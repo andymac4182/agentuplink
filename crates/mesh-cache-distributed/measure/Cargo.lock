@@ -105,9 +105,9 @@ dependencies = [
  "bytes",
  "mesh-cache-distributed",
  "mesh-coordination",
- "mesh-http",
  "mesh-test-support",
  "meshmallow-cache",
+ "meshmallow-http",
  "tokio",
 ]
 
@@ -130,15 +130,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mesh-http"
-version = "0.2.0"
-dependencies = [
- "bytes",
- "http",
- "meshmallow-cache",
-]
-
-[[package]]
 name = "mesh-test-support"
 version = "0.1.0"
 dependencies = [
@@ -152,6 +143,15 @@ dependencies = [
  "arc-swap",
  "bytes",
  "tokio",
+]
+
+[[package]]
+name = "meshmallow-http"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "http",
+ "meshmallow-cache",
 ]
 
 [[package]]
