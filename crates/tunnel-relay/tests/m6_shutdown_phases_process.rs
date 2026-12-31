@@ -1612,7 +1612,9 @@ async fn m606_relay_status_socket_reports_a_live_session_and_unlinks_on_shutdown
             .as_u64()
             .is_some_and(|value| value > 0)
     );
-    assert!(!stdout(&report).contains(CANARY));
+    let rendered = stdout(&report);
+    assert!(!rendered.contains(CANARY));
+    assert!(!rendered.contains(&format!("m606-status-socket-{}", deployment.nonce)));
     assert_eq!(
         fs::symlink_metadata(&socket).unwrap().permissions().mode() & 0o777,
         0o600
