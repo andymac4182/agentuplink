@@ -23,10 +23,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: crates-io-publish
-  cancel-in-progress: false
-
 jobs:
   verify:
     if: github.repository == 'andymac4182/agentuplink' && github.ref == 'refs/heads/main'
@@ -53,6 +49,9 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     environment: crates-io
+    concurrency:
+      group: crates-io-${{ inputs.mode }}-${{ inputs.package }}
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
