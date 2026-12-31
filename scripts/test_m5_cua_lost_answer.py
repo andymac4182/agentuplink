@@ -7,8 +7,10 @@ import importlib.util
 import json
 import os
 import stat
+import socket
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -235,9 +237,268 @@ class FaultStateTests(unittest.TestCase):
         self.assertFalse(self.evidence_path.exists())
 
 
+class CancellationStateTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.address_file = Path(self.directory.name) / "backend.address"
+        (self.arm_path, self.checkpoint_path, self.release_path,
+         self.evidence_path) = MODULE.cancellation_paths(self.address_file, NONCE)
+        self.state = MODULE.CancellationState(
+            self.address_file, NONCE, run_id="b" * 32, release_timeout=1,
+        )
+
+    def arm(self):
+        self.arm_path.write_bytes(NONCE.encode("ascii") + b"\n")
+        os.chmod(self.arm_path, 0o600)
+
+    def test_checkpoint_waits_after_success_and_returns_to_recovery(self):
+        self.arm()
+        self.assertTrue(self.state.begin_left_click_dispatch())
+
+        result = []
+        waiting = threading.Thread(
+            target=lambda: result.append(self.state.should_drop_successful_reply(True)),
+            daemon=True,
+        )
+        waiting.start()
+        deadline = time.monotonic() + 2
+        while not self.checkpoint_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(self.checkpoint_path.is_file())
+        checkpoint = json.loads(self.checkpoint_path.read_text())
+        self.assertEqual(checkpoint["schema"], "agentuplink.m5-cua-cancel-checkpoint.v1")
+        self.assertEqual(checkpoint["nonce"], NONCE)
+        self.assertEqual(checkpoint["phase"], "post_dispatch_backend_success")
+        self.assertEqual(checkpoint["run_id"], "b" * 32)
+        self.assertEqual(result, [])
+
+        self.release_path.write_bytes(NONCE.encode("ascii") + b"\n")
+        waiting.join(2)
+        self.assertFalse(waiting.is_alive())
+        self.assertEqual(result, [False])
+        evidence = json.loads(self.evidence_path.read_text())
+        self.assertEqual(evidence["armed_click_dispatches"], 1)
+        self.assertIs(evidence["backend_succeeded"], True)
+        self.assertIs(evidence["checkpoint_reached"], True)
+        self.assertIs(evidence["release_seen"], True)
+        self.assertIs(evidence["release_timed_out"], False)
+        self.assertFalse(self.release_path.exists())
+
+    def test_wrong_release_nonce_does_not_release_the_checkpoint(self):
+        self.arm()
+        self.assertTrue(self.state.begin_left_click_dispatch())
+        self.release_path.write_text("wrong-nonce\n")
+        self.assertFalse(self.state.should_drop_successful_reply(True))
+        evidence = json.loads(self.evidence_path.read_text())
+        self.assertEqual(evidence["armed_click_dispatches"], 1)
+        self.assertIs(evidence["release_seen"], False)
+        self.assertIs(evidence["release_timed_out"], True)
+
+    def test_replay_after_release_increments_the_nonce_scoped_dispatch_count(self):
+        self.arm()
+        self.assertTrue(self.state.begin_left_click_dispatch())
+        release = threading.Thread(target=self.state.should_drop_successful_reply,
+                                   args=(True,), daemon=True)
+        release.start()
+        deadline = time.monotonic() + 2
+        while not self.checkpoint_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.release_path.write_bytes(NONCE.encode("ascii") + b"\n")
+        release.join(2)
+        self.assertFalse(release.is_alive())
+        self.assertTrue(self.state.begin_left_click_dispatch())
+        evidence = json.loads(self.evidence_path.read_text())
+        self.assertEqual(evidence["armed_click_dispatches"], 2)
+
+    def test_stale_cancel_arm_checkpoint_release_or_evidence_refuses_startup(self):
+        for stale in (self.arm_path, self.checkpoint_path, self.release_path, self.evidence_path):
+            with self.subTest(stale=stale.name):
+                stale.write_text("stale\n")
+                with self.assertRaises(FileExistsError):
+                    MODULE.CancellationState(self.address_file, NONCE)
+                stale.unlink()
+
+    def test_wrong_or_symlinked_arm_does_not_count_a_dispatch(self):
+        self.arm_path.write_text("wrong\n")
+        self.assertFalse(self.state.begin_left_click_dispatch())
+        self.arm_path.unlink()
+        target = Path(self.directory.name) / "arm-target"
+        target.write_text(NONCE + "\n")
+        self.arm_path.symlink_to(target)
+        self.assertFalse(self.state.begin_left_click_dispatch())
+        self.assertFalse(self.evidence_path.exists())
+
+
+class CancellationAdapterLoopbackTests(unittest.TestCase):
+    """Hold the real adapter response after a synthetic backend click."""
+
+    def serve(self, server):
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.shutdown)
+        return server.server_port
+
+    def test_disconnected_client_gets_no_answer_and_adapter_recovers(self):
+        calls = []
+
+        class Backend(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_args):
+                pass
+
+            def do_POST(self):
+                command = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                calls.append(command["command"])
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for section in (SUCCESS[:5], SUCCESS[5:]):
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(section), section))
+                self.wfile.write(b"0\r\n\r\n")
+
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        state = MODULE.CancellationState(Path(directory.name) / "address", NONCE,
+                                         run_id="c" * 32, release_timeout=2)
+        backend = self.serve(http.server.HTTPServer(("127.0.0.1", 0), Backend))
+        port = self.serve(MODULE.AdapterServer(0, backend, state))
+        state.arm_path.write_bytes(NONCE.encode("ascii") + b"\n")
+        client = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+        results = []
+        client_sockets = []
+
+        def cancelled_request():
+            try:
+                client.request("POST", "/cmd", json.dumps({"command": "left_click"}),
+                               {"Content-Type": "application/json"})
+                client_sockets.append(client.sock)
+                answer = client.getresponse()
+                results.append(("response", answer.status, answer.read()))
+            except Exception as error:
+                results.append(("closed", type(error).__name__))
+
+        request = threading.Thread(target=cancelled_request, daemon=True)
+        request.start()
+        deadline = time.monotonic() + 3
+        while not state.checkpoint_path.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(state.checkpoint_path.is_file())
+        self.assertEqual(calls, ["left_click"])
+        self.assertEqual(results, [])
+        self.assertEqual(len(client_sockets), 1)
+        client_sockets[0].shutdown(socket.SHUT_RDWR)
+        client_sockets[0].close()
+        client.close()
+        state.release_path.write_bytes(NONCE.encode("ascii") + b"\n")
+        request.join(3)
+        self.assertFalse(request.is_alive())
+        self.assertTrue(results)
+        self.assertEqual(results[0][0], "closed")
+
+        def send(command):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                connection.request("POST", "/cmd", json.dumps({"command": command}),
+                                   {"Content-Type": "application/json"})
+                response = connection.getresponse()
+                return response.status, response.read()
+            finally:
+                connection.close()
+
+        self.assertEqual(send("screenshot"), (200, SUCCESS))
+        self.assertEqual(calls, ["left_click", "screenshot"])
+        evidence = json.loads(state.evidence_path.read_text())
+        self.assertEqual(evidence["armed_click_dispatches"], 1)
+        self.assertIs(evidence["backend_succeeded"], True)
+        self.assertIs(evidence["checkpoint_reached"], True)
+        self.assertIs(evidence["release_seen"], True)
+
+
 HOST_SPEC = importlib.util.spec_from_file_location("lost_host", ROOT / "scripts/m5-cua-lost-answer.py")
 HOST = importlib.util.module_from_spec(HOST_SPEC)
 HOST_SPEC.loader.exec_module(HOST)
+
+CANCEL_SPEC = importlib.util.spec_from_file_location(
+    "m5_cua_tunnel_cancel", ROOT / "scripts/m5-cua-tunnel-cancel.py"
+)
+assert CANCEL_SPEC is not None and CANCEL_SPEC.loader is not None
+CANCEL = importlib.util.module_from_spec(CANCEL_SPEC)
+CANCEL_SPEC.loader.exec_module(CANCEL)
+
+
+class CancellationVerdictTests(unittest.TestCase):
+    def setUp(self):
+        self.nonce = NONCE
+        self.consumer = {
+            "schema": "agentuplink.m5-cua-tunnel-cancel.v1",
+            "nonce": NONCE,
+            "operations": list(CANCEL.OPERATIONS),
+            "abort_signal_sent": True,
+            "curl_return_code": -15,
+            "curl_stdout_bytes": 0,
+            "status_trailer_observed": False,
+            "caller_response_observed": False,
+            "fresh_capture": True,
+            "capture_identity_changed": True,
+            "lease_released": True,
+            "quiet_window_ms": CANCEL.MIN_QUIET_WINDOW_MS,
+        }
+        self.checkpoint = {
+            "schema": CANCEL.CHECKPOINT_SCHEMA,
+            "nonce": NONCE,
+            "run_id": "a" * 32,
+            "phase": "post_dispatch_backend_success",
+        }
+        self.backend = {
+            "run_id": "a" * 32,
+            "nonce": NONCE,
+            "armed_click_dispatches": 1,
+            "backend_succeeded": True,
+            "checkpoint_reached": True,
+            "release_seen": True,
+            "release_timed_out": False,
+        }
+        self.before = {"title": "agentuplink-cua-fixture", "clicks": 7, "text": "synthetic"}
+        self.after = {"title": "agentuplink-cua-fixture", "clicks": 8, "text": "synthetic"}
+
+    def test_cancelled_caller_is_disconnected_but_guest_effect_and_recovery_are_known(self):
+        result = CANCEL.validate_documents(self.nonce, self.consumer, self.checkpoint,
+                                           self.backend, self.before, self.after)
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["caller_response_observed"])
+        self.assertEqual(result["backend_dispatches"], 1)
+        self.assertEqual(result["fixture_click_delta"], 1)
+        self.assertEqual(result["no_retry_observed_for_ms"], CANCEL.MIN_QUIET_WINDOW_MS)
+
+    def test_verdict_rejects_duplicate_dispatch_response_or_incomplete_recovery(self):
+        mutations = (
+            ("backend", {"armed_click_dispatches": 2}),
+            ("backend", {"release_timed_out": True}),
+            ("consumer", {"curl_stdout_bytes": 1}),
+            ("consumer", {"curl_return_code": 0}),
+            ("consumer", {"caller_response_observed": True}),
+            ("consumer", {"fresh_capture": False}),
+            ("consumer", {"lease_released": False}),
+            ("consumer", {"quiet_window_ms": CANCEL.MIN_QUIET_WINDOW_MS - 1}),
+            ("after", {"clicks": 9}),
+            ("after", {"text": "changed"}),
+        )
+        for target, change in mutations:
+            with self.subTest(target=target, change=change):
+                documents = {
+                    "consumer": dict(self.consumer), "backend": dict(self.backend),
+                    "after": dict(self.after),
+                }
+                documents[target].update(change)
+                with self.assertRaises(ValueError):
+                    CANCEL.validate_documents(self.nonce, documents["consumer"],
+                                              self.checkpoint, documents["backend"],
+                                              self.before, documents["after"])
 
 
 class GuestOnlyConsumer:

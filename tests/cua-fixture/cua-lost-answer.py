@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Fixed loopback CUA adapter for opted-in M5 guest fault tests.
 
-The only trigger is ADDRESS_FILE.m5-lost-NONCE.arm. No HTTP request can arm
-the fault. This process accepts only the pinned CUA health, discovery and
-command routes, and forwards them only to the wrapper's loopback backend.
+Lost-answer uses ADDRESS_FILE.m5-lost-NONCE.arm; cancellation uses the
+nonce-scoped ADDRESS_FILE.m5-cancel-NONCE arm and release files. No HTTP
+request can arm either case. This process accepts only the pinned CUA health,
+discovery and command routes, and forwards them only to the wrapper's
+loopback backend.
 """
 
 from __future__ import annotations
@@ -113,6 +115,13 @@ def evidence_paths(address_file: str | os.PathLike[str], nonce: str) -> tuple[Pa
             Path(base + f".m5-lost-{nonce}.json"))
 
 
+def cancellation_paths(address_file: str | os.PathLike[str], nonce: str) -> tuple[Path, Path, Path, Path]:
+    base = os.fspath(address_file)
+    stem = Path(base + f".m5-cancel-{nonce}")
+    return (Path(str(stem) + ".arm"), Path(str(stem) + ".checkpoint"),
+            Path(str(stem) + ".release"), Path(str(stem) + ".json"))
+
+
 class FaultState:
     """Nonce-scoped one-shot state with payload-free atomic evidence."""
 
@@ -211,6 +220,145 @@ class FaultState:
                 except OSError:
                     # The atomic rename already published a complete 0600 file.
                     # A directory-fsync failure cannot undo that publication.
+                    pass
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+
+
+class CancellationState:
+    """One nonce-scoped successful click held after dispatch for caller abort."""
+
+    def __init__(self, address_file: str | os.PathLike[str], nonce: str,
+                 *, run_id: str | None = None, release_timeout: float = 20.0):
+        if not valid_nonce(nonce):
+            raise ValueError("invalid M5 cancellation nonce")
+        self.arm_path, self.checkpoint_path, self.release_path, self.evidence_path = (
+            cancellation_paths(address_file, nonce)
+        )
+        if any(os.path.lexists(path) for path in (
+                self.arm_path, self.checkpoint_path, self.release_path, self.evidence_path)):
+            raise FileExistsError("stale M5 cancellation evidence exists")
+        if run_id is not None and RUN_ID_PATTERN.fullmatch(run_id) is None:
+            raise ValueError("invalid M5 cancellation run id")
+        if release_timeout <= 0:
+            raise ValueError("release timeout must be positive")
+        self.nonce = nonce
+        self.run_id = run_id or secrets.token_hex(16)
+        self.release_timeout = release_timeout
+        self.armed = False
+        self.armed_click_dispatches = 0
+        self.backend_succeeded = False
+        self.checkpoint_reached = False
+        self.release_seen = False
+        self.release_timed_out = False
+
+    def begin_left_click_dispatch(self) -> bool:
+        """Persist each armed click request before forwarding it to the backend."""
+        if not self.armed and _read_arm(self.arm_path, self.nonce):
+            self.armed = True
+        if not self.armed:
+            return False
+        previous = self.armed_click_dispatches
+        self.armed_click_dispatches += 1
+        try:
+            self._write_evidence()
+        except OSError:
+            self.armed_click_dispatches = previous
+            raise
+        return True
+
+    def should_drop_successful_reply(self, backend_succeeded: bool) -> bool:
+        """Hold the first successful reply until the host has aborted its caller.
+
+        The method name matches the shared adapter handler. Cancellation mode
+        deliberately returns false after release, preserving the normal
+        backend reply path; the disconnected caller has already been killed.
+        """
+        if not self.armed or not backend_succeeded or self.checkpoint_reached:
+            return False
+        self.backend_succeeded = True
+        self.checkpoint_reached = True
+        self._write_evidence()
+        self._write_checkpoint()
+        deadline = time.monotonic() + self.release_timeout
+        while time.monotonic() < deadline:
+            if _read_arm(self.release_path, self.nonce):
+                self.release_seen = True
+                self._write_evidence()
+                return False
+            time.sleep(0.025)
+        self.release_timed_out = True
+        self._write_evidence()
+        return False
+
+    def _write_checkpoint(self) -> None:
+        document = {
+            "schema": "agentuplink.m5-cua-cancel-checkpoint.v1",
+            "run_id": self.run_id,
+            "nonce": self.nonce,
+            "phase": "post_dispatch_backend_success",
+        }
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=f".{self.checkpoint_path.name}.tmp-", dir=self.checkpoint_path.parent
+        )
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                descriptor = -1
+                output.write(json.dumps(document, sort_keys=True, separators=(",", ":")))
+                output.write("\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.link(temporary, self.checkpoint_path)
+            os.unlink(temporary)
+            temporary = ""
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+
+    def _write_evidence(self) -> None:
+        document = {
+            "run_id": self.run_id,
+            "nonce": self.nonce,
+            "armed_click_dispatches": self.armed_click_dispatches,
+            "backend_succeeded": self.backend_succeeded,
+            "checkpoint_reached": self.checkpoint_reached,
+            "release_seen": self.release_seen,
+            "release_timed_out": self.release_timed_out,
+        }
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=f".{self.evidence_path.name}.tmp-", dir=self.evidence_path.parent
+        )
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                descriptor = -1
+                output.write(json.dumps(document, sort_keys=True, separators=(",", ":")))
+                output.write("\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, self.evidence_path)
+            temporary = ""
+            if hasattr(os, "O_DIRECTORY"):
+                try:
+                    directory_fd = os.open(self.evidence_path.parent,
+                                           os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+                except OSError:
                     pass
         finally:
             if descriptor >= 0:
@@ -368,6 +516,8 @@ class AdapterHandler(http.server.BaseHTTPRequestHandler):
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=("lost-answer", "cancel-after-dispatch"),
+                        default="lost-answer")
     parser.add_argument("--address-file", required=True)
     parser.add_argument("--nonce", required=True)
     parser.add_argument("--backend-port", required=True, type=int)
@@ -386,11 +536,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     try:
-        state = FaultState(args.address_file, args.nonce,
-                           process_loss_generation=args.process_loss_generation)
+        if args.mode == "cancel-after-dispatch":
+            if args.process_loss_generation is not None:
+                raise ValueError("cancellation and backend loss require separate runs")
+            state = CancellationState(args.address_file, args.nonce)
+        else:
+            state = FaultState(args.address_file, args.nonce,
+                               process_loss_generation=args.process_loss_generation)
         server = AdapterServer(args.bind_port, args.backend_port, state)
     except (FileExistsError, OSError, ValueError):
-        print("cua-lost-answer: refusing stale evidence or unavailable loopback port",
+        print("cua-fixture-adapter: refusing stale evidence or unavailable loopback port",
               file=sys.stderr)
         return 2
     try:

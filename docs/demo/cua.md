@@ -28,6 +28,20 @@ REDIS_BIN=/path/to/existing/redis-server GUEST_BIN_DIR=/path/to/arm64/binaries \
 RELAY_BIN=/path/to/tunnel-relay scripts/m5-cua-demo-reuse.sh /path/to/evidence
 ```
 
+For the M5-04 live cancellation case, add `M5_CUA_CANCEL_AFTER_DISPATCH=1`
+to this command and choose a new guest workspace and evidence directory. The
+runner reuses the approved running guest; it does not clone, boot, stop or
+delete it. A separate guest wrapper arms a nonce-scoped adapter checkpoint
+after the real backend reports the click succeeded. The host then terminates
+the real HTTP/2 curl request before releasing the adapter. Evidence records
+that the caller received no response, while the guest counter and adapter
+prove one successful click dispatch. After an 11-second observation window,
+the same relay path must return a fresh capture and release the input lease.
+This records the caller's disconnection separately from the side effect
+confirmed by the guest; it does not claim the disconnected caller saw a result.
+The case is separate from M5-C23 backend recovery and the cluster lost-answer
+run.
+
 The runner first requires HTTP 401 for an unauthenticated request at the exact
 relay route. The consumer calls only the relay's HTTP/2 computer route. It checks fixture
 markers before input, both unleased and post-release refusal, lease acquire and

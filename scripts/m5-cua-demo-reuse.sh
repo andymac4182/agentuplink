@@ -18,6 +18,15 @@ HEAD="$(git -C "${ROOT}" rev-parse HEAD)"
 [ -z "$(git -C "${ROOT}" status --porcelain)" ] || { echo "refusing dirty source" >&2; exit 2; }
 # shellcheck source=scripts/m5-cua-recovery.sh
 source "${ROOT}/scripts/m5-cua-recovery.sh"
+CANCEL_AFTER_DISPATCH="${M5_CUA_CANCEL_AFTER_DISPATCH:-0}"
+case "${CANCEL_AFTER_DISPATCH}" in
+  0|1) ;;
+  *) echo "refusing: M5_CUA_CANCEL_AFTER_DISPATCH must be 0 or 1" >&2; exit 2 ;;
+esac
+if [ "${CANCEL_AFTER_DISPATCH}" = 1 ] && [ "${M5_C23_RECOVERY}" = 1 ]; then
+  echo "refusing: M5-04 cancellation and M5-C23 recovery are separate guest runs" >&2
+  exit 2
+fi
 VM="${CUA_VM:?name of the explicitly approved running synthetic Tart VM}"
 EXPECTED_GUEST_IP="${CUA_GUEST_IP:?approved Tart NAT address}"
 GD="${CUA_GUEST_WORKSPACE:?new guest-only workspace under /home/cua}"
@@ -61,7 +70,7 @@ for bin in tunnel-exit-node tunnel-deadman; do
 done
 
 mkdir -p "${OUT}"
-echo "nonce=${NONCE} head=${HEAD} m5-cua-demo start $(date +%Y-%m-%dT%H:%M:%S%z) vm=${VM} namespace=${NAMESPACE} m5_c23_recovery=${M5_C23_RECOVERY}" | tee "${OUT}/run.txt" >&2
+echo "nonce=${NONCE} head=${HEAD} m5-cua-demo start $(date +%Y-%m-%dT%H:%M:%S%z) vm=${VM} namespace=${NAMESPACE} m5_c23_recovery=${M5_C23_RECOVERY} m5_cua_cancel=${CANCEL_AFTER_DISPATCH}" | tee "${OUT}/run.txt" >&2
 
 CLEANUP=()
 stop_host_jobs() {
@@ -141,7 +150,7 @@ stop_guest() {
   gexec_in sudo -u cua bash -s -- "${GD}" <<'GUEST_CLEANUP'
 set -u
 root=$1
-pattern="${root}/([t]unnel-client|[t]unnel-deadman|[c]ua-backend-supervised)"
+pattern="${root}/([t]unnel-client|[t]unnel-exit-node|[t]unnel-deadman|[c]ua-backend-supervised|[c]ua-cancel-supervised)"
 if [ -f "${root}/client.pid" ]; then
   pid=$(cat "${root}/client.pid") || exit 1
   [[ "$pid" =~ ^[0-9]+$ ]] || exit 1
@@ -288,15 +297,28 @@ CLEANUP+=("cleanup_guest_runtime")
 gexec sudo -u cua bash -c "mkdir -m 700 '${GD}' && touch '${GD}/.run-${NONCE}'"
 COPYFILE_DISABLE=1 tar -C "${GUEST_BIN_DIR}" -cf - tunnel-exit-node tunnel-deadman \
   | gexec_in sudo -u cua tar -C "${GD}" -xf -
-# Record the supervisor's process group before any native child can start.
-python3 - "${ROOT}/tests/cua-fixture/cua-backend-supervised.sh" <<'WRAPPER' | gexec_in sudo -u cua tee "${GD}/cua-backend-supervised.sh" >/dev/null
+BACKEND_WRAPPER_SOURCE="${ROOT}/tests/cua-fixture/cua-backend-supervised.sh"
+BACKEND_WRAPPER_NAME="cua-backend-supervised.sh"
+if [ "${CANCEL_AFTER_DISPATCH}" = 1 ]; then
+  BACKEND_WRAPPER_SOURCE="${ROOT}/tests/cua-fixture/cua-cancel-supervised.sh"
+  BACKEND_WRAPPER_NAME="cua-cancel-supervised.sh"
+  gexec_in sudo -u cua tee "${GD}/cua-lost-answer.py" >/dev/null \
+    <"${ROOT}/tests/cua-fixture/cua-lost-answer.py"
+  gexec sudo -u cua chmod 0600 "${GD}/cua-lost-answer.py"
+fi
+# Record the ordinary supervisor's process group before any native child can start.
+python3 - "${BACKEND_WRAPPER_SOURCE}" "${CANCEL_AFTER_DISPATCH}" <<'WRAPPER' | gexec_in sudo -u cua tee "${GD}/${BACKEND_WRAPPER_NAME}" >/dev/null
 import sys
 source = open(sys.argv[1]).read()
-source = source.replace('/usr/local/bin/cua-server-start "${backend}" "${port}" &',
-                        'ps -o pgid= -p $$ >"${address_file}.group"\n/usr/local/bin/cua-server-start "${backend}" "${port}" &')
+if sys.argv[2] == "0":
+    source, count = source.replace(
+        '/usr/local/bin/cua-server-start "${backend}" "${port}" &',
+        'ps -o pgid= -p $$ >"${address_file}.group"\n/usr/local/bin/cua-server-start "${backend}" "${port}" &',
+    ), source.count('/usr/local/bin/cua-server-start "${backend}" "${port}" &')
+    assert count == 1, "ordinary wrapper process-group marker changed"
 sys.stdout.write(source)
 WRAPPER
-gexec sudo -u cua chmod 0755 "${GD}/cua-backend-supervised.sh"
+gexec sudo -u cua chmod 0755 "${GD}/${BACKEND_WRAPPER_NAME}"
 GUEST_PORT=18444
 gexec python3 -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",18444)); s.close()'
 SSH_STATE="${M5_CUA_VM_STATE:-${HOME}/.local/state/agentuplink-m5-cua-vm}"
@@ -313,6 +335,8 @@ text = re.sub(r'(?m)^relay_url = .*$', 'relay_url = "wss://${RELAY_HOST}:${GUEST
 start = text.index("[exports.")
 end = text.index("\n\n", start)
 backend_args = ', "native", "--m5-c23-test-nonce", "${NONCE}"' if "${M5_C23_RECOVERY}" == "1" else ""
+if "${CANCEL_AFTER_DISPATCH}" == "1":
+    backend_args = ', "${NONCE}", "${GD}/cua-lost-answer.py"'
 export = '''[exports."${SERVICE}"]
 type = "http-forward"
 
@@ -323,7 +347,7 @@ point_height = 800
 operations = ["describe", "capture", "screen_info", "cursor_position", "click", "double_click", "move", "drag", "scroll", "type_text", "press_key", "hotkey"]
 
 [exports."${SERVICE}".cua.backend]
-command = "${GD}/cua-backend-supervised.sh"
+command = "${GD}/${BACKEND_WRAPPER_NAME}"
 args = ["${GD}/workspace/backend.address"''' + backend_args + ''']
 workspace = "${GD}/workspace"
 address_file = "${GD}/workspace/backend.address"
@@ -416,14 +440,29 @@ if [ "${M5_C23_RECOVERY}" = 1 ]; then
 fi
 gexec sudo -u cua cat "${GD}/workspace/backend.address" >"${OUT}/backend.address"
 sleep 1
+if [ "${CANCEL_AFTER_DISPATCH}" = 1 ]; then
+  gexec cat /tmp/cua-fixture/state.json >"${S}/state-after-normal.json"
+  python3 "${ROOT}/scripts/m5-cua-tunnel-cancel.py" run \
+    --consumer-port "${CONSUMER_PORT}" --device "${DEVICE}" --service "${SERVICE}" \
+    --ca "${S}/consumer-ca.pem" --token-file "${S}/token" \
+    --state "${S}/state-after-normal.json" --out "${OUT}/tunnel-cancel" \
+    --nonce "${NONCE}" --tart "${TART}" --vm "${VM}" \
+    --address-file "${GD}/workspace/backend.address"
+fi
 gexec cat /tmp/cua-fixture/state.json >"${S}/state-after.json"
 gexec sudo -u cua cat "${GD}/connect.log" | grep -v '^\s*$' >"${OUT}/connect.log" || true
 grep -v 'token\|Bearer' "${WORK}/relay.log" >"${OUT}/relay.log" || true
 
 # ---- the verdict, from the application's own state file --------------------------
-python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${WORK}/fixture-state-before.json" "${S}/state-after.json" "${C23_VERDICT_PATH:-}" <<'EOF'
+NORMAL_AFTER_PATH="${S}/state-after.json"
+CANCEL_VERDICT_PATH=""
+if [ "${CANCEL_AFTER_DISPATCH}" = 1 ]; then
+  NORMAL_AFTER_PATH="${S}/state-after-normal.json"
+  CANCEL_VERDICT_PATH="${OUT}/tunnel-cancel/validation.json"
+fi
+python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${WORK}/fixture-state-before.json" "${NORMAL_AFTER_PATH}" "${C23_VERDICT_PATH:-}" "${CANCEL_VERDICT_PATH}" "${S}/state-after.json" <<'EOF'
 import json, sys
-out, text, consumer_exit, c23_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[6]
+out, text, consumer_exit, c23_path, cancel_path = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[6], sys.argv[7]
 before = json.load(open(sys.argv[4]))
 after = json.load(open(sys.argv[5]))
 consumer = json.load(open(f"{out}/consumer.json"))
@@ -447,6 +486,11 @@ if c23_path:
         c23 = json.load(recovery_file)
     verdict["m5_c23_recovery"] = c23
     verdict["ok"] = verdict["ok"] and c23.get("ok") is True
+if cancel_path:
+    with open(cancel_path) as cancellation_file:
+        cancellation = json.load(cancellation_file)
+    verdict["tunnel_cancellation"] = cancellation
+    verdict["ok"] = verdict["ok"] and cancellation.get("ok") is True
 json.dump(verdict, open(f"{out}/verdict.json", "w"), indent=2, sort_keys=True)
 # Typed text is never kept, even synthetic: replace it with its length and
 # digest once the verdict has compared it.
@@ -454,6 +498,12 @@ import hashlib
 typed = after["text"]
 after["text"] = f"<redacted: {len(typed)} chars, sha256 {hashlib.sha256(typed.encode()).hexdigest()}>"
 json.dump(after, open(f"{out}/fixture-state-after.json", "w"), sort_keys=True)
+if cancel_path:
+    import hashlib
+    cancelled_state = json.load(open(sys.argv[8]))
+    typed = cancelled_state["text"]
+    cancelled_state["text"] = f"<redacted: {len(typed)} chars, sha256 {hashlib.sha256(typed.encode()).hexdigest()}>"
+    json.dump(cancelled_state, open(f"{out}/fixture-state-after-cancel.json", "w"), sort_keys=True)
 print("m5-cua-demo verdict: " + json.dumps(verdict, sort_keys=True))
 sys.exit(0 if verdict["ok"] else 1)
 EOF
