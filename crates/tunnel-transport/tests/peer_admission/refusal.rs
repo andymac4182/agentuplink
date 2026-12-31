@@ -160,14 +160,14 @@ impl Fixture {
     }
 }
 
-// HTTP/2 reports the reset on finish. Quinn explicitly treats a stopped
-// send half as a successful finish, so exercise a DATA write there. Bound
-// both the amount of data and the wait for the peer's STOP_SENDING.
+// Every TCP route ultimately uses HTTP/2, which reports the reset on
+// finish. Quinn can finish a stopped send half successfully, so use a
+// bounded DATA write there to observe the peer's STOP_SENDING.
 async fn write_after_reset(
     carrier: PeerCarrier,
     send: &mut PeerClientSend,
 ) -> Result<(), PeerTransportError> {
-    if carrier == PeerCarrier::Http2 {
+    if carrier != PeerCarrier::Http3 {
         return send.finish().await;
     }
     write_until_reset(send).await
@@ -285,11 +285,12 @@ async fn run_carrier(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_h2_and_h3_refusals_survive_same_stream_write_errors() -> TestResult {
+async fn real_refusals_survive_same_stream_write_errors_on_every_carrier() -> TestResult {
     let pki = Pki::new()?;
     let server_leaf = pki.relay("relay-b")?;
     let client_leaf = pki.relay("relay-a")?;
-    run_carrier(&pki, &server_leaf, &client_leaf, PeerCarrier::Http2).await?;
-    run_carrier(&pki, &server_leaf, &client_leaf, PeerCarrier::Http3).await?;
+    for carrier in PeerCarrier::ALL {
+        run_carrier(&pki, &server_leaf, &client_leaf, carrier).await?;
+    }
     Ok(())
 }
