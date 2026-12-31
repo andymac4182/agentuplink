@@ -39,7 +39,9 @@ use tunnel_catalog::{
     MembershipRecord, MembershipRole, MemoryCatalog, OidcVerifier, PermissionSet,
     PrincipalIdentity, ServiceSpec, TenantRecord, UserRecord, VerifiedCaller,
 };
-use tunnel_exit_node::{ConnectConfig, ConnectOptions, http_forward::HttpHandlers};
+use tunnel_exit_node::{
+    ClientExtensions, ConnectConfig, ConnectOptions, GatewayHandshakeRole, ViewerTlsIdentity,
+};
 use tunnel_relay::{
     DeviceKeyProofConfig, EmbeddedHttpMount, EmbeddedIngress, EmbeddedOptions,
     HttpForwardServeConfig, ListenerSocketOptions, Relay, RelayOptions,
@@ -94,6 +96,7 @@ async fn synthetic_origin(
         "proxy-authorization",
         "x-authorization",
         "x-example-attachment",
+        "x-example-gateway",
         "client-cert",
         "client-cert-chain",
     ]
@@ -202,6 +205,15 @@ fn write_fixture_file(directory: &tempfile::TempDir, name: &str, contents: &[u8]
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fixed_mount_uses_viewer_mtls_custom_bearer_and_real_exit_proxy() {
+    exercise_mount(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_memory_client_extensions_use_the_same_exit_and_relay() {
+    exercise_mount(true).await;
+}
+
+async fn exercise_mount(programmatic: bool) {
     let tenant_id = Uuid::from_u128(0xE133_0000_0000_0000_0000_0000_0000_0001);
     let user_id = Uuid::from_u128(0xE133_0000_0000_0000_0000_0000_0000_0002);
     let device_id = Uuid::from_u128(0xE133_0000_0000_0000_0000_0000_0000_0003);
@@ -392,6 +404,17 @@ async fn fixed_mount_uses_viewer_mtls_custom_bearer_and_real_exit_proxy() {
             if parts.extensions.get::<VerifiedOrigin>().is_none() {
                 return Err(StatusCode::FORBIDDEN);
             }
+            if programmatic {
+                let expected = match parts.uri.path() {
+                    "/tunnel/v1/tunnel/control" => Some("control-fixture"),
+                    "/tunnel/v1/tunnel/data" => Some("data-fixture"),
+                    _ => None,
+                };
+                let field = parts.headers.remove("x-example-gateway");
+                if field.as_ref().and_then(|v| v.to_str().ok()) != expected {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+            }
             let Ok(chain) = EmbeddedIngress::parse_rfc9440_viewer_certificate_chain(&parts.headers)
             else {
                 return Err(StatusCode::FORBIDDEN);
@@ -490,14 +513,83 @@ upstream = "http://{}"
         service_id,
         origin_address,
     );
-    let config = ConnectConfig::parse(&config_text).expect("validated exit profile");
-    let handlers = HttpHandlers::new()
-        .with_proxy_exports(&config)
-        .expect("configured fixed-origin exit handler");
-    let mut exit = timeout(
-        CONNECT_TIMEOUT,
-        tunnel_exit_node::connect_with_http_handlers(ConnectOptions::new(config), handlers),
+    let client_tls = tunnel_transport::load_client_config_from_pem_with_alpn(
+        viewer.certificate_pem.as_bytes(),
+        viewer.private_key_pem.as_bytes(),
+        viewer_pki.server_ca.certificate_pem.as_bytes(),
+        &[b"http/1.1"],
     )
+    .expect("viewer mTLS client config");
+    let mut config = ConnectConfig::parse(&config_text).expect("validated exit profile");
+    let mut exit = timeout(CONNECT_TIMEOUT, async {
+        if !programmatic {
+            return tunnel_exit_node::connect(ConnectOptions::new(config)).await;
+        }
+        let viewer_identity = ViewerTlsIdentity::new(client_tls.clone());
+        let extensions = ClientExtensions::default()
+            .with_viewer_identity(viewer_identity)
+            .with_gateway_credential_callback(Arc::new(|_, role| {
+                let value = match role {
+                    GatewayHandshakeRole::Control => "control-fixture",
+                    GatewayHandshakeRole::Data => "data-fixture",
+                };
+                Some(("x-example-gateway".into(), value.into()))
+            }));
+        // A file profile and in-memory viewer must never compete.
+        let conflict = tunnel_exit_node::connect_with_extensions(
+            ConnectOptions::new(config.clone()),
+            extensions.clone(),
+        )
+        .await;
+        assert!(matches!(
+            conflict,
+            Err(tunnel_exit_node::ClientError::Invalid(_))
+        ));
+        config.connection.tls_client_certificate = None;
+        config.connection.tls_client_key = None;
+        let service = service_id.to_string();
+        // Neither an unknown service nor a built-in proxy may be replaced.
+        // In both cases validation must happen before invoking any factory.
+        for name in ["undeclared-service", service.as_str()] {
+            let invalid = extensions
+                .clone()
+                .with_http_export(name, || panic!("a rejected HTTP factory must never run"))?;
+            let result = tunnel_exit_node::connect_with_extensions(
+                ConnectOptions::new(config.clone()),
+                invalid,
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(tunnel_exit_node::ClientError::Invalid(_))
+            ));
+        }
+        let proxy = config
+            .exports
+            .get_mut(&service)
+            .unwrap()
+            .proxy
+            .take()
+            .unwrap();
+        let unavailable = extensions.clone().with_http_export(&service, || None)?;
+        assert!(
+            unavailable
+                .clone()
+                .with_http_export(&service, || None)
+                .is_err()
+        );
+        let result = tunnel_exit_node::connect_with_extensions(
+            ConnectOptions::new(config.clone()),
+            unavailable,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(tunnel_exit_node::ClientError::Invalid(_))
+        ));
+        let extensions = extensions.with_http_export(service, move || proxy.export().ok())?;
+        tunnel_exit_node::connect_with_extensions(ConnectOptions::new(config), extensions).await
+    })
     .await
     .expect("exit client connects")
     .expect("exit client starts");
@@ -508,13 +600,6 @@ upstream = "http://{}"
 
     // The TLS client cert is pinned by the host, and the exit only becomes
     // ready after the separate protocol-level device proof succeeds.
-    let client_tls = tunnel_transport::load_client_config_from_pem_with_alpn(
-        viewer.certificate_pem.as_bytes(),
-        viewer.private_key_pem.as_bytes(),
-        viewer_pki.server_ca.certificate_pem.as_bytes(),
-        &[b"http/1.1"],
-    )
-    .expect("viewer mTLS client config");
     let stream = tokio::net::TcpStream::connect(host_address)
         .await
         .expect("connect consumer to embedded host");

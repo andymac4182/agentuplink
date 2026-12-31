@@ -74,6 +74,21 @@ where
     S: StopSource,
     O: Observer,
 {
+    run_with_extensions(options, crate::ClientExtensions::default(), stop, observer).await
+}
+
+/// Run the same supervisor as [`run`] with host-provided client extensions.
+/// Handler factories run once per attempt. Credentials are requested on each
+/// WebSocket handshake, including replacement data sockets.
+pub async fn run_with_extensions<S: StopSource, O: Observer>(
+    options: SupervisorOptions,
+    extensions: crate::ClientExtensions,
+    stop: &mut S,
+    observer: &mut O,
+) -> Result<(), SupervisorError> {
+    extensions
+        .validate(&options.config)
+        .map_err(SupervisorError::from_client)?;
     let SupervisorOptions {
         mut config,
         reconnect,
@@ -102,7 +117,10 @@ where
                     owner_busy_startup_grace,
                     resilience,
                 },
-                cua_opt_in,
+                Services {
+                    cua_opt_in,
+                    extensions: &extensions,
+                },
             )
             .await
         }
@@ -1540,6 +1558,12 @@ fn pin_credentials<O: Observer>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct Services<'a> {
+    cua_opt_in: bool,
+    extensions: &'a crate::ClientExtensions,
+}
+
 async fn run_supervised<S: StopSource, O: Observer>(
     config: &ConnectConfig,
     stop: &mut Stops<'_, S>,
@@ -1547,7 +1571,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
     observer: &mut O,
     (no_reconnect, offline_stop, reconnect_now): (bool, OfflineStop, &ReconnectNow),
     tolerance: Tolerance,
-    cua_opt_in: bool,
+    services: Services<'_>,
 ) -> Result<(), SupervisorError> {
     let config = config.clone();
     let stop_bound = stop_join_bound(&config);
@@ -1566,7 +1590,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
             &config,
             stop,
             stop_bound,
-            cua_opt_in,
+            services,
             (policy.failure_policy(), offline_stop),
             (retry, &state),
             publisher,
@@ -1709,7 +1733,10 @@ async fn run_one_session<S: StopSource, O: Observer>(
     stop_bound: std::time::Duration,
     // Whether this device opted in to serving CUA exports; the host's
     // decision (the CLI reads `AGENT_TUNNEL_CUA_LANE_B`), never read here.
-    cua_opt_in: bool,
+    Services {
+        cua_opt_in,
+        extensions,
+    }: Services<'_>,
     (failure_policy, offline_stop): (&'static str, OfflineStop),
     // The retry in progress, if this attempt follows a failure, and the
     // loop's state.
@@ -1758,7 +1785,7 @@ async fn run_one_session<S: StopSource, O: Observer>(
         cancellation: cancellation.clone(),
     };
     let hello_sent = AtomicBool::new(false);
-    let connect = crate::connect_and_note_hello(options, handlers, &hello_sent);
+    let connect = crate::connect_and_note_hello(options, handlers, extensions, &hello_sent);
     tokio::pin!(connect);
     // `biased`, connect first: when the attempt completes in the same poll
     // as a stop request, the session **is** ready (`connect_m2` published
