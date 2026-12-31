@@ -3597,6 +3597,31 @@ screen is still needed to establish a repeatable open-heap effect.
 python3 -IB docs/experiments/redis-lane-heap-snapshot.py scripts PINNED_BINARIES
 ```
 
+#### Compact Redis batch queue slots
+
+The [isolated patch](experiments/redis-compact-batch-queue.patch)
+allocates a queue item after the caller reserves a slot. The actor
+takes the item out of its box before checking its deadline or
+gathering it into a batch. Queue capacity, ticket transitions,
+FIFO order, deadlines and Redis commands use their existing rules.
+
+At `deb58ec05` on arm64 macOS, a temporary layout check in the
+patched crate reported 144 bytes for the inline item and eight bytes
+for the pointer-sized slot. A 32-slot block therefore has 4,352
+fewer bytes of slot storage, or 46.75 KiB across eleven lanes if
+each retains one block. This estimate excludes allocator rounding.
+Pending commands now have a separate allocation until the actor
+consumes them. Measure admission throughput and latency during
+concurrent opens as well as ready and open heap. A full queue may
+cost more than the inline representation.
+
+Workspace formatting and 33 Redis batch behavior tests passed with
+the patch, in addition to the layout check. The tests use in-memory
+connections and cover cancellation before dispatch, FIFO order,
+deadline handoff, transaction replies and Redis silence. Matched
+release measurements and live authority restart and recovery
+checks remain pending.
+
 #### Smaller initial buffers for owner lanes
 
 The [owner-lane experiment](experiments/redis-owner-buffers.patch) is

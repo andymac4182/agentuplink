@@ -1,0 +1,154 @@
+diff --git a/crates/tunnel-catalog/src/redis/batch.rs b/crates/tunnel-catalog/src/redis/batch.rs
+index 5e5748ffb..c6f34d0b0 100644
+--- a/crates/tunnel-catalog/src/redis/batch.rs
++++ b/crates/tunnel-catalog/src/redis/batch.rs
+@@ -137,7 +137,7 @@ enum Carrier {
+ 
+ #[derive(Clone)]
+ struct Batches {
+-    commands: mpsc::Sender<Waiting>,
++    commands: mpsc::Sender<Box<Waiting>>,
+     /// Since when Redis has owed an answer without sending one.
+     silent: watch::Receiver<Option<Instant>>,
+     /// The ticket of the last command of this handle.
+@@ -267,12 +267,14 @@ impl Batches {
+             return Err(if silent { redis_timeout() } else { closed() });
+         };
+         let (reply, answer) = oneshot::channel();
+-        place.send(Waiting {
++        // An idle lane keeps queue slots without keeping storage for a
++        // command in each slot. Allocate only after admission.
++        place.send(Box::new(Waiting {
+             work: work(),
+             deadline,
+             ticket: Arc::clone(&self.ticket),
+             reply,
+-        });
++        }));
+         answer.await.map_err(|_| closed())?
+     }
+ }
+@@ -330,7 +332,7 @@ fn closed() -> RedisError {
+ /// then was never sent.
+ async fn run(
+     mut connection: MultiplexedConnection,
+-    mut waiting: mpsc::Receiver<Waiting>,
++    mut waiting: mpsc::Receiver<Box<Waiting>>,
+     silent: watch::Sender<Option<Instant>>,
+ ) {
+     // The silence below ends the wait for an answer.
+@@ -354,7 +356,10 @@ async fn run(
+                 // These never left, and what kept them is Redis's silence and
+                 // not a broken connection, so that is what they hear.
+                 waiting.close();
+-                while let Some(one) = left_over.take().or_else(|| waiting.try_recv().ok()) {
++                while let Some(one) = left_over
++                    .take()
++                    .or_else(|| waiting.try_recv().ok().map(|queued| *queued))
++                {
+                     let _ = one.reply.send(Err(redis_timeout()));
+                 }
+                 hung.send_replace(true);
+@@ -403,11 +408,11 @@ async fn poll_once<T>(mut future: Pin<&mut (impl Future<Output = T> + ?Sized)>)
+ 
+ async fn next(
+     left_over: &mut Option<Waiting>,
+-    waiting: &mut mpsc::Receiver<Waiting>,
++    waiting: &mut mpsc::Receiver<Box<Waiting>>,
+ ) -> Option<Waiting> {
+     match left_over.take() {
+         Some(first) => Some(first),
+-        None => waiting.recv().await,
++        None => waiting.recv().await.map(|next| *next),
+     }
+ }
+ 
+@@ -417,7 +422,7 @@ async fn next(
+ fn gather(
+     first: Waiting,
+     left_over: &mut Option<Waiting>,
+-    waiting: &mut mpsc::Receiver<Waiting>,
++    waiting: &mut mpsc::Receiver<Box<Waiting>>,
+ ) -> Vec<Waiting> {
+     let leaves = |one: &Waiting| {
+         !one.reply.is_closed()
+@@ -444,6 +449,7 @@ fn gather(
+         && let Ok(next) = waiting.try_recv()
+     {
+         examined += 1;
++        let next = *next;
+         let total = next.work.size().map(|size| so_far + size);
+         if !batch.is_empty() && total.is_none_or(|total| total > BYTES) {
+             *left_over = Some(next);
+@@ -559,18 +565,18 @@ mod tests {
+ 
+     type Answer = oneshot::Receiver<RedisResult<Vec<Value>>>;
+ 
+-    fn ping() -> (Waiting, Answer) {
++    fn ping() -> (Box<Waiting>, Answer) {
+         let (reply, answer) = oneshot::channel();
+-        let item = Waiting {
++        let item = Box::new(Waiting {
+             work: Work::One(redis::cmd("PING")),
+             deadline: None,
+             ticket: Arc::default(),
+             reply,
+-        };
++        });
+         (item, answer)
+     }
+ 
+-    fn test_queue() -> (BatchedConnection, mpsc::Receiver<Waiting>) {
++    fn test_queue() -> (BatchedConnection, mpsc::Receiver<Box<Waiting>>) {
+         let (commands, waiting) = mpsc::channel(1);
+         let connection = BatchedConnection {
+             carrier: Carrier::Batches(Batches {
+@@ -616,7 +622,7 @@ mod tests {
+             queued
+         };
+         assert!(queued.reply.is_closed());
+-        assert!(gather(queued, &mut None, &mut waiting).is_empty());
++        assert!(gather(*queued, &mut None, &mut waiting).is_empty());
+         assert!(!connection.has_sent());
+     }
+ 
+@@ -653,13 +659,13 @@ mod tests {
+     /// Each timeout wakes the next producer synchronously. Holding all
+     /// the receipts caps this at two queues of work even without the fix.
+     fn replenish(
+-        commands: &mpsc::Sender<Waiting>,
++        commands: &mpsc::Sender<Box<Waiting>>,
+         since: watch::Receiver<Option<Instant>>,
+     ) -> mpsc::Receiver<(Arc<Ticket>, Answer)> {
+         use std::task::{Context, Wake, Waker};
+ 
+         struct Refill {
+-            commands: mpsc::Sender<Waiting>,
++            commands: mpsc::Sender<Box<Waiting>>,
+             answers: mpsc::Sender<(Arc<Ticket>, Answer)>,
+             since: watch::Receiver<Option<Instant>>,
+         }
+@@ -751,7 +757,7 @@ mod tests {
+         let second_ticket = Arc::clone(&second.ticket);
+         assert!(commands.try_send(second).is_ok());
+         let mut left = None;
+-        assert_eq!(gather(first, &mut left, &mut waiting).len(), 1);
++        assert_eq!(gather(*first, &mut left, &mut waiting).len(), 1);
+         assert!(left.is_none());
+         assert_eq!(second_ticket.0.load(Ordering::Acquire), Ticket::WAITING);
+ 
+@@ -1170,12 +1176,12 @@ mod tests {
+             let mut command = redis::cmd("ECHO");
+             command.arg("word");
+             let deadline = Instant::now() + Duration::from_millis(u64::from(in_time));
+-            let sends = commands.try_send(Waiting {
++            let sends = commands.try_send(Box::new(Waiting {
+                 work: Work::One(command),
+                 deadline: Some(deadline),
+                 ticket: Arc::clone(&ticket),
+                 reply,
+-            });
++            }));
+             assert!(sends.is_ok());
+             let mut running = Box::pin(run(connection, waiting, watch::Sender::new(None)));
+             assert_eq!(poll_once(running.as_mut()).await.is_ready(), in_time);
