@@ -2542,8 +2542,9 @@ publication. During the next Redis restart gate, Docker's container
 launch and read-only engine requests stopped responding. The run
 was stopped, and Docker Desktop was recovered with a forced stop
 and restart after its graceful restart timed out. The pinned Redis
-image ran successfully after recovery. The M7 rerun and the matched
-clean-baseline comparison remain open.
+image ran successfully after recovery. The rerun passed the Redis
+restart gate and the signed C243 recovery drill across three configured
+relays. It continues through the rest of M7.
 
 #### Matched 1.5 KiB release versus clean baseline
 
