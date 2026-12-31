@@ -42,6 +42,35 @@ All 1,080 idle samples (30 seconds at 4 Hz per relay per cycle) showed
 The throughput requirement applies to the measured windows. Cold wake
 latency remains significant. This run covers direct owner traffic only.
 
+## December 31 AWS repeated wake results
+
+All three relays matched the executable hash of the
+[published ARM64 release](https://github.com/andymac4182/agentuplink/releases/tag/v0.1.0-main.52877826880.d56cbcc21f7e).
+We repeated the December 30 direct-owner workload with the same instance
+types, 90-second parking, 20,000 exits per relay, 384 callers per worker,
+256 bytes each way and the extra primer 182 seconds before cycle 2.
+The [per-second results](shard-capacity-20261231.json) include the release
+hash and separate scheduling and request timings.
+
+| Cycle | Minimum verified calls/s A / B / C | Worst primer p99 | Worst load p99 | Peak parked RSS |
+| --- | --- | --- | --- | --- |
+| 1 | 1,170 / 1,171 / 1,171 | 279.1 ms | 74.0 ms | 475.6 MiB |
+| 2 | 1,160 / 1,161 / 1,162 | 267.0 ms | 72.3 ms | 490.8 MiB |
+| 3 | 1,159 / 1,160 / 1,160 | 314.3 ms | 74.2 ms | 495.0 MiB |
+
+Every relay exceeded 1,000 verified calls/s in all three common 60-second
+windows. All 971,250 calls verified, including warmups, primers and calls
+that finished after the window. Late completions do not count toward the
+per-second minimum. All 1,080 parked samples showed 20,000 sockets and
+20,000 sessions per relay. Relay process IDs stayed unchanged.
+
+The previous multi-second increase did not recur. Primer scheduling p99
+stayed below 2.1 ms across the nine relay windows. Dispatch-to-response
+p99 still reached 313.4 ms. The extra primer verified all 60,000 calls
+with a worst p99 of 338.7 ms. This comparison covers two releases with
+other intervening changes. It cannot isolate the effect of rotation timing
+or establish cross-relay, failover or long-soak performance.
+
 ## Repeated wake regression
 
 Run the HTTP load test workflow with `suite=wake-fleet` to exercise a
