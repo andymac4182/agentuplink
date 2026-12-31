@@ -2637,6 +2637,21 @@ runtime's Mio event allocation. Each process also showed 144.6 KiB in
 AWS-LC entropy allocation stacks. These are independently selected
 stack groups. Instrumentation changes the live heap totals.
 
+#### Idle relay stack mappings
+
+Take [three additional ready-state samples](published-relay-idle-stack-dfcb42dc.csv)
+on the `dfcb42dcb` release with the same authenticated fixture and
+one configured worker per server. Keep zero consumer streams and check
+for one device session, two device sockets and empty queues and replay
+storage. Read the live thread count and touched stack at one, 13 and
+22 seconds after the fixture returns ready.
+
+All three fixtures showed two relay threads at one second and one at
+13 and 22 seconds. The main thread held 160 KiB throughout. The other
+16 KiB remained in an unattributed stack mapping after the second
+thread exited. The relay total stayed at 176 KiB and the exit stayed at
+64 KiB. These idle probes are separate from the matched workload runs.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
