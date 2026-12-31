@@ -2514,7 +2514,7 @@ The relay accounts for the open-heap change. The medians below
 come from the same runs and report each process separately. With
 1.5 KiB the relay saves 76.6 KiB before consumer streams open and
 160.0 or 233.2 KiB while they are open. Exit heap changes stay
-within 3.1 KiB at every phase in this comparison.
+within 3.8 KiB at every phase in this comparison.
 
 | Workload | Read floor | Relay ready KiB | Relay open KiB | Relay drained KiB |
 | --- | --- | ---: | ---: | ---: |
