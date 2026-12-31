@@ -2856,11 +2856,10 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
         format!("a killed host left a departure marker or no beacon: {killed:?}"),
     )?;
     // Measurement: a consumer request issued at once, before the survivors'
-    // next refresh pass has noticed anything.  It rides the pooled peer
-    // connection to the dead owner and is bounded by the peer connection
-    // liveness timeout (15 s, E1-23), which is not safely under this proxy's
-    // 15 s stream idle timeout, so it is sent straight to the host, not
-    // through Envoy.
+    // next refresh pass has noticed anything. A pooled peer connection can
+    // still look live, or the transport can detect closure before dispatch.
+    // Send straight to the host because the peer liveness timeout (15 s,
+    // E1-23) can coincide with Envoy's 15 s stream idle timeout.
     let in_window = tokio::spawn(direct_echo(
         deployment.hosts[survivors[0]].port,
         format!(
@@ -2950,12 +2949,18 @@ async fn scenario(deployment: &mut Deployment, catalog: &RedisCatalog) -> Gate {
         "e1: case 5 request issued at the kill, before any refresh pass: {window_status} {} after {window_elapsed:?}",
         window_body.trim()
     );
-    // The request left this relay, so its outcome is unknown; and the dead
-    // connection is noticed by liveness, not by the 60 s stream allowance.
+    // The fault is injected before the request, without a dispatch barrier.
+    // A stale connection may lose a dispatched request. A closed connection
+    // can also refuse the request before any dispatch.
+    let window_error: Value = serde_json::from_str(&window_body)
+        .map_err(|error| format!("in-window response is not a relay error: {error}"))?;
     require(
         window_status == 503
-            && window_body.contains("\"PEER_UNAVAILABLE\"")
-            && window_body.contains("\"unknown\"")
+            && window_error["code"] == "PEER_UNAVAILABLE"
+            && matches!(
+                window_error["execution"].as_str(),
+                Some("unknown" | "not_dispatched")
+            )
             && window_elapsed < IN_WINDOW_BOUND,
         format!(
             "a request issued as the owner was killed answered {window_status} after {window_elapsed:?} (bound {IN_WINDOW_BOUND:?}): {window_body}"
