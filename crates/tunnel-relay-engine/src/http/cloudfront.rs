@@ -40,6 +40,26 @@ const MAX_ENCODED_CERTIFICATE_BYTES: usize = 32 * 1024;
 /// the header format or its encoded size.
 const MAX_DECODED_CERTIFICATE_BYTES: usize = 16 * 1024;
 
+impl crate::EmbeddedIngress {
+    /// Decode the CloudFront variant of viewer certificate fields using
+    /// the same bounded parser as the built-in origin listener. Unlike
+    /// [`Self::parse_rfc9440_viewer_certificate_chain`], this allows the
+    /// proxy's percent escapes within the base64 payload only.
+    ///
+    /// Authenticate the origin hop before calling this method. Parsing
+    /// does not verify the certificate chain or authorize the device.
+    pub fn parse_cloudfront_viewer_certificate_chain(
+        headers: &HeaderMap,
+    ) -> Result<Vec<CertificateDer<'static>>, crate::actor::EmbeddedViewerCertificateError> {
+        use crate::actor::EmbeddedViewerCertificateError as Error;
+        match headers.get_all(CLIENT_CERT).iter().count() {
+            0 => Err(Error::MissingLeaf),
+            1 => certificate_chain(headers).map_err(|()| Error::MalformedField),
+            _ => Err(Error::DuplicateLeaf),
+        }
+    }
+}
+
 /// Parse RFC 9440's standard structured-field certificate headers without
 /// applying any provider-specific escaping or trust assumptions.
 pub(crate) fn parse_rfc9440_certificate_chain(
@@ -399,6 +419,21 @@ mod tests {
             .unwrap(),
             der
         );
+    }
+
+    #[test]
+    fn an_embedded_host_explicitly_selects_the_proxy_wire_format() {
+        use crate::{EmbeddedIngress, EmbeddedViewerCertificateError as Error};
+        let parse = EmbeddedIngress::parse_cloudfront_viewer_certificate_chain;
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse(&headers), Err(Error::MissingLeaf));
+        headers.insert(CLIENT_CERT, HeaderValue::from_static(":%2B%2F8%3D:"));
+        assert!(EmbeddedIngress::parse_rfc9440_viewer_certificate_chain(&headers).is_err());
+        assert_eq!(parse(&headers).unwrap()[0].as_ref(), &[0xfb, 0xff]);
+        headers.append(CLIENT_CERT, HeaderValue::from_static(":MAA=:"));
+        assert_eq!(parse(&headers), Err(Error::DuplicateLeaf));
+        headers.insert(CLIENT_CERT, HeaderValue::from_static(":MAA%253D:"));
+        assert_eq!(parse(&headers), Err(Error::MalformedField));
     }
 
     #[test]

@@ -27,6 +27,11 @@ only its authenticated transport path can create. The filter can require
 that extension before applying any policy based on forwarded information.
 Never infer hop trust from a header that arrived with the request.
 
+For a trusted CloudFront origin that escapes base64 payloads, select
+`EmbeddedIngress::parse_cloudfront_viewer_certificate_chain` explicitly.
+It uses the built-in listener's parser. Choose one wire format for each
+authenticated hop. Never retry malformed input with a more permissive parser.
+
 For a host that receives [RFC 9440](https://www.rfc-editor.org/rfc/rfc9440.html)
 viewer-certificate fields, the parser is bounded and provider-neutral:
 

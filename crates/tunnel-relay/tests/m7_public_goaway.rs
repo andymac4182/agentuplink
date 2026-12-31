@@ -44,7 +44,8 @@ use tower::ServiceExt;
 use tunnel_catalog::{
     CallerKind, CallerPrincipal, Catalog, CatalogFixture, FixtureDevice, GrantSpec,
     MembershipRecord, MembershipRole, MemoryCatalog, OidcConfig, OidcVerifier, PermissionSet,
-    PrincipalIdentity, ServiceSpec, TenantRecord, UserRecord, VerifiedCallerContext as VerifiedCaller,
+    PrincipalIdentity, ServiceSpec, TenantRecord, UserRecord,
+    VerifiedCallerContext as VerifiedCaller,
 };
 use tunnel_cluster::{
     envelope::{

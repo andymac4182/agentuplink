@@ -196,7 +196,7 @@ cancellation drop the pending future.
 ```rust
 use std::{sync::Arc, time::{Duration, SystemTime}};
 use tunnel_exit_node::{
-    ConnectConfig, ConnectOptions, GatewayCredential, GatewayCredentialError,
+    ClientExtensions, ConnectConfig, ConnectOptions, GatewayCredential, GatewayCredentialError,
     GatewayCredentialFuture, GatewayCredentialProvider, GatewayHandshakeRequest,
     GatewaySocketRole,
 };
@@ -221,8 +221,10 @@ impl GatewayCredentialProvider for ExampleBroker {
     }
 }
 
-fn connect_options(config: ConnectConfig) -> ConnectOptions {
-    ConnectOptions::new(config).with_gateway_credential_provider(Arc::new(ExampleBroker))
+fn connection(config: ConnectConfig) -> (ConnectOptions, ClientExtensions) {
+    let extensions = ClientExtensions::default()
+        .with_gateway_credential_provider(Arc::new(ExampleBroker));
+    (ConnectOptions::new(config), extensions)
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -242,6 +244,8 @@ async fn main() {
 Run the examples with `cargo test --locked -p tunnel-exit-node --doc`.
 The synthetic broker uses Tokio and the `uuid` crate with its `v4` feature.
 Choose either a callback or a broker file.
+
+Pass the returned options and extensions to `tunnel_exit_node::connect_with_extensions`.
 
 For automatic reconnects, pass the same broker to the supervisor. The
 supervisor holds the broker across attempts and fetches a fresh credential

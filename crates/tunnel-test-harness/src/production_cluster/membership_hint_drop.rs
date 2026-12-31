@@ -1703,7 +1703,6 @@ async fn connect_client(config: tunnel_exit_node::ConnectConfig) -> Result<Conne
         tunnel_exit_node::connect(ConnectOptions {
             config,
             cancellation: CancellationToken::new(),
-            gateway_credential_provider: None,
         }),
     )
     .await

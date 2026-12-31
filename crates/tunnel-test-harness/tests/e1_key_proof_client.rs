@@ -560,8 +560,10 @@ async fn origin_scoped_gateway_credentials_cover_pair_rotation_and_reconnect() {
     let config = gateway.deployment.client(key_proof());
     let mut handle = timeout(
         BUDGET,
-        tunnel_exit_node::connect(
-            ConnectOptions::new(config.clone()).with_gateway_credential_provider(provider.clone()),
+        tunnel_exit_node::connect_with_extensions(
+            ConnectOptions::new(config.clone()),
+            tunnel_exit_node::ClientExtensions::default()
+                .with_gateway_credential_provider(provider.clone()),
         ),
     )
     .await
@@ -615,8 +617,10 @@ async fn origin_scoped_gateway_credentials_cover_pair_rotation_and_reconnect() {
     handle.shutdown().await.expect("first client shutdown");
     let mut reconnected = timeout(
         BUDGET,
-        tunnel_exit_node::connect(
-            ConnectOptions::new(config).with_gateway_credential_provider(provider.clone()),
+        tunnel_exit_node::connect_with_extensions(
+            ConnectOptions::new(config),
+            tunnel_exit_node::ClientExtensions::default()
+                .with_gateway_credential_provider(provider.clone()),
         ),
     )
     .await
@@ -872,8 +876,9 @@ async fn exercise_failed_replacement(failure: ReplacementFailure) {
     Arc::get_mut(&mut provider).unwrap().before_retry = Some(retry.clone());
     let mut handle = timeout(
         BUDGET,
-        tunnel_exit_node::connect(
-            ConnectOptions::new(gateway.deployment.client(key_proof()))
+        tunnel_exit_node::connect_with_extensions(
+            ConnectOptions::new(gateway.deployment.client(key_proof())),
+            tunnel_exit_node::ClientExtensions::default()
                 .with_gateway_credential_provider(provider.clone()),
         ),
     )
@@ -970,9 +975,9 @@ async fn gateway_provider_expiry_outage_cancellation_and_denial_are_bounded() {
     let (expired, _expired_requests) = SyntheticGatewayProvider::new(None, true, false);
     let expired_error = timeout(
         BUDGET,
-        tunnel_exit_node::connect(
-            ConnectOptions::new(gateway.deployment.client(key_proof()))
-                .with_gateway_credential_provider(expired),
+        tunnel_exit_node::connect_with_extensions(
+            ConnectOptions::new(gateway.deployment.client(key_proof())),
+            tunnel_exit_node::ClientExtensions::default().with_gateway_credential_provider(expired),
         ),
     )
     .await
@@ -988,8 +993,9 @@ async fn gateway_provider_expiry_outage_cancellation_and_denial_are_bounded() {
     let (unavailable, _unavailable_requests) = SyntheticGatewayProvider::new(Some(0), false, false);
     let unavailable_error = timeout(
         BUDGET,
-        tunnel_exit_node::connect(
-            ConnectOptions::new(gateway.deployment.client(key_proof()))
+        tunnel_exit_node::connect_with_extensions(
+            ConnectOptions::new(gateway.deployment.client(key_proof())),
+            tunnel_exit_node::ClientExtensions::default()
                 .with_gateway_credential_provider(unavailable),
         ),
     )
@@ -1005,10 +1011,13 @@ async fn gateway_provider_expiry_outage_cancellation_and_denial_are_bounded() {
 
     let (stalled, _stalled_requests) = SyntheticGatewayProvider::new(None, false, true);
     let cancellation = tokio_util::sync::CancellationToken::new();
-    let mut options = ConnectOptions::new(gateway.deployment.client(key_proof()))
-        .with_gateway_credential_provider(stalled.clone());
+    let mut options = ConnectOptions::new(gateway.deployment.client(key_proof()));
     options.cancellation = cancellation.clone();
-    let connect = tokio::spawn(tunnel_exit_node::connect(options));
+    let extensions = tunnel_exit_node::ClientExtensions::default()
+        .with_gateway_credential_provider(stalled.clone());
+    let connect = tokio::spawn(tunnel_exit_node::connect_with_extensions(
+        options, extensions,
+    ));
     wait_for_gateway_calls(&stalled, 1).await;
     cancellation.cancel();
     let cancelled = timeout(BUDGET, connect)
@@ -1022,9 +1031,9 @@ async fn gateway_provider_expiry_outage_cancellation_and_denial_are_bounded() {
     let (denied, _denied_requests) = SyntheticGatewayProvider::new(None, false, false);
     let denial = timeout(
         BUDGET,
-        tunnel_exit_node::connect(
-            ConnectOptions::new(gateway.deployment.client(key_proof()))
-                .with_gateway_credential_provider(denied),
+        tunnel_exit_node::connect_with_extensions(
+            ConnectOptions::new(gateway.deployment.client(key_proof())),
+            tunnel_exit_node::ClientExtensions::default().with_gateway_credential_provider(denied),
         ),
     )
     .await
@@ -1050,8 +1059,9 @@ async fn gateway_credential_does_not_replace_device_mtls_or_key_proof() {
     let (provider, _issued) = SyntheticGatewayProvider::new(None, false, false);
     let error = timeout(
         BUDGET,
-        tunnel_exit_node::connect(
-            ConnectOptions::new(gateway.deployment.client(ConnectionConfig::default()))
+        tunnel_exit_node::connect_with_extensions(
+            ConnectOptions::new(gateway.deployment.client(ConnectionConfig::default())),
+            tunnel_exit_node::ClientExtensions::default()
                 .with_gateway_credential_provider(provider),
         ),
     )

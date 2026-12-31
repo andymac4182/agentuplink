@@ -28,8 +28,9 @@ use tunnel_connector::{CONNECT_CLIENT_ID, CapsuleIo, Protocol, Target};
 use url::Url;
 
 use super::{
-    Observer,
+    Observer, SignIn,
     join::{self, dial},
+    oauth::{AccessToken, AccessTokenProvider, AuthError, DeviceCodeClient, Grant},
     through, trusted,
 };
 
@@ -39,7 +40,6 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 /// The relay pings more often.
 const SILENCE: Duration = Duration::from_secs(80);
 const MAX_HEAD: usize = 16 * 1024;
-const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 /// Between a name and its tenant's label, `app--home.example.com`.
 const SEPARATOR: &str = "--";
 
@@ -63,17 +63,6 @@ pub struct ForwardOptions {
     pub proxy: Option<String>,
 }
 
-/// What a person has to open to sign in.
-#[derive(Clone, Debug, Deserialize)]
-pub struct SignIn {
-    pub user_code: String,
-    pub verification_uri: String,
-    pub verification_uri_complete: String,
-    device_code: String,
-    expires_in: u64,
-    interval: u64,
-}
-
 /// A sign-in as it is kept.  Whoever has the file can connect as the person.
 #[derive(Clone, Deserialize, Serialize)]
 struct Kept {
@@ -82,20 +71,16 @@ struct Kept {
     refresh_token: String,
 }
 
-#[derive(Deserialize)]
-struct Granted {
-    access_token: String,
-    expires_in: u64,
-    refresh_token: String,
-}
+impl TryFrom<Grant> for Kept {
+    type Error = ForwardError;
 
-impl From<Granted> for Kept {
-    fn from(granted: Granted) -> Self {
-        Self {
-            access_token: granted.access_token,
-            expires_at: now() + granted.expires_in,
-            refresh_token: granted.refresh_token,
-        }
+    fn try_from(grant: Grant) -> Result<Self, Self::Error> {
+        let invalid = || failed(AuthError::InvalidResponse);
+        Ok(Self {
+            access_token: grant.access.expose().to_owned(),
+            expires_at: now().saturating_add(grant.expires_in.ok_or_else(invalid)?.as_secs()),
+            refresh_token: grant.refresh.ok_or_else(invalid)?.as_str().to_owned(),
+        })
     }
 }
 
@@ -181,52 +166,26 @@ impl Forwarder {
         sent.await.map_err(failed)
     }
 
+    fn oauth(&self) -> Result<DeviceCodeClient, ForwardError> {
+        DeviceCodeClient::with_tls(
+            &format!("{}/oauth/device_authorization", self.server),
+            &format!("{}/oauth/token", self.server),
+            CONNECT_CLIENT_ID,
+            self.tls.clone(),
+        )
+        .map(|client| client.through(self.proxy.clone()))
+        .map_err(failed)
+    }
+
     /// Have a person sign in, and keep the sign-in for later.
     ///
     /// # Errors
     /// What the person or the relay refused.
     pub async fn sign_in(&self, show: &(dyn Fn(&SignIn) + Sync)) -> Result<(), ForwardError> {
-        let client = [("client_id", CONNECT_CLIENT_ID)];
-        let (status, answer) = self.post("/oauth/device_authorization", &client).await?;
-        if status != StatusCode::OK {
-            return Err(ForwardError::Failed(format!(
-                "{} does not let people connect through devices ({status})",
-                self.server
-            )));
-        }
-        let asked: SignIn = serde_json::from_slice(&answer).map_err(failed)?;
-        show(&asked);
-        let until = Instant::now() + Duration::from_secs(asked.expires_in);
-        let mut interval = Duration::from_secs(asked.interval.max(1));
-        while Instant::now() < until {
-            tokio::time::sleep(interval).await;
-            let fields = [
-                ("grant_type", DEVICE_GRANT),
-                ("client_id", CONNECT_CLIENT_ID),
-                ("device_code", &asked.device_code),
-            ];
-            let Ok((status, answer)) = self.post("/oauth/token", &fields).await else {
-                // The person may still answer when the relay is back.
-                continue;
-            };
-            if status == StatusCode::OK {
-                let granted: Granted = serde_json::from_slice(&answer).map_err(failed)?;
-                let lock = Locked::take(&self.file).await.map_err(failed)?;
-                return lock.keep(Some(&granted.into())).map_err(failed);
-            }
-            match problem(&answer).as_deref() {
-                Some("authorization_pending") => {}
-                Some("slow_down") => interval += Duration::from_secs(5),
-                Some("access_denied") => {
-                    return Err(ForwardError::Failed("the sign-in was refused".into()));
-                }
-                _ if status.is_server_error() => {}
-                _ => break,
-            }
-        }
-        Err(ForwardError::Failed(
-            "nobody signed in in time; run the command again".into(),
-        ))
+        let grant = self.oauth()?.authorize(show).await.map_err(failed)?;
+        let kept = Kept::try_from(grant)?;
+        let lock = Locked::take(&self.file).await.map_err(failed)?;
+        lock.keep(Some(&kept)).map_err(failed)
     }
 
     /// A token that works for the next minutes at least.  `not` is one that
@@ -243,28 +202,18 @@ impl Forwarder {
         if kept.expires_at > now() + LEFT && not != Some(kept.access_token.as_str()) {
             return Ok(kept.access_token);
         }
-        let fields = [
-            ("grant_type", "refresh_token"),
-            ("client_id", CONNECT_CLIENT_ID),
-            ("refresh_token", &kept.refresh_token),
-        ];
-        let (status, answer) = self.post("/oauth/token", &fields).await?;
-        if status == StatusCode::OK {
-            let granted: Granted = serde_json::from_slice(&answer).map_err(failed)?;
-            let kept = Kept::from(granted);
-            lock.keep(Some(&kept)).map_err(failed)?;
-            return Ok(kept.access_token);
+        match self.oauth()?.refresh(&kept.refresh_token, None).await {
+            Ok(grant) => {
+                let kept = Kept::try_from(grant)?;
+                lock.keep(Some(&kept)).map_err(failed)?;
+                Ok(kept.access_token)
+            }
+            Err(AuthError::SignedOut) => {
+                lock.keep(None).map_err(failed)?;
+                Err(ForwardError::SignedOut)
+            }
+            Err(error) => Err(failed(error)),
         }
-        // Something on the way may refuse as well, and the sign-in still be
-        // good.
-        if problem(&answer).as_deref() != Some("invalid_grant") {
-            return Err(ForwardError::Failed(format!(
-                "{} cannot answer now ({status})",
-                self.server
-            )));
-        }
-        lock.keep(None).map_err(failed)?;
-        Err(ForwardError::SignedOut)
     }
 
     /// End the sign-in on this computer, and every connection made with it.
@@ -301,37 +250,69 @@ impl Forwarder {
             .map_err(failed)
     }
 
-    /// Open a connection to a TCP target.
-    ///
-    /// # Errors
-    /// Why there is none, in words for a person.
+    /// Open a TCP connection with the built-in sign-in.
     pub async fn open(&self, target: &Target) -> Result<Box<dyn Connection>, ForwardError> {
-        match self.opened(target).await? {
-            Opened::Direct(stream) => Ok(stream),
-            Opened::Socket(socket) => Ok(Box::new(CapsuleIo::new(Messages::new(*socket)))),
-        }
+        self.opened(target, None).await.map(Opened::connection)
     }
 
-    /// Open an exchange of datagrams with a UDP target.
-    ///
-    /// # Errors
-    /// As [`Self::open`].
+    /// Open a TCP connection with a resource-bound token provider. This
+    /// does not read or change the built-in sign-in file.
+    pub async fn open_with_auth(
+        &self,
+        target: &Target,
+        auth: &mut dyn AccessTokenProvider,
+    ) -> Result<Box<dyn Connection>, ForwardError> {
+        self.opened(target, Some(auth))
+            .await
+            .map(Opened::connection)
+    }
+
+    /// Open a UDP association with the built-in sign-in.
     pub async fn associate(&self, target: &Target) -> Result<Datagrams, ForwardError> {
-        match self.opened(target).await? {
-            Opened::Socket(socket) => Ok(Datagrams(Messages::new(*socket))),
-            Opened::Direct(_) => Err(ForwardError::Failed("CONNECT carries no UDP".into())),
-        }
+        self.opened(target, None).await?.datagrams()
     }
 
-    /// Try with the token there is, and once more with a new one.
-    async fn opened(&self, target: &Target) -> Result<Opened, ForwardError> {
-        let token = self.token(None).await?;
-        match self.once(target, &token).await {
-            Err(ForwardError::SignedOut) => {
-                let token = self.token(Some(&token)).await?;
-                self.once(target, &token).await
+    /// As [`Self::open_with_auth`], for a UDP target.
+    pub async fn associate_with_auth(
+        &self,
+        target: &Target,
+        auth: &mut dyn AccessTokenProvider,
+    ) -> Result<Datagrams, ForwardError> {
+        self.opened(target, Some(auth)).await?.datagrams()
+    }
+
+    /// Retry only a rejected handshake, before application traffic begins.
+    async fn opened(
+        &self,
+        target: &Target,
+        mut auth: Option<&mut dyn AccessTokenProvider>,
+    ) -> Result<Opened, ForwardError> {
+        let port = match (&self.connect_to, target.protocol) {
+            (Some((_, port)), Protocol::Tcp) => *port,
+            _ => self.port,
+        };
+        let origin = format!("https://{}:{port}", self.host);
+        let mut rejected: Option<AccessToken> = None;
+        loop {
+            let token = if let Some(provider) = auth.as_deref_mut() {
+                provider
+                    .access_token(&origin, rejected.is_some())
+                    .await
+                    .map_err(|error| match error {
+                        AuthError::SignedOut => ForwardError::SignedOut,
+                        other => failed(other),
+                    })?
+            } else {
+                AccessToken::new(
+                    self.token(rejected.as_ref().map(AccessToken::expose))
+                        .await?,
+                )
+                .map_err(failed)?
+            };
+            match self.once(target, token.expose()).await {
+                Err(ForwardError::SignedOut) if rejected.is_none() => rejected = Some(token),
+                result => return result,
             }
-            opened => opened,
         }
     }
 
@@ -400,7 +381,8 @@ impl Forwarder {
             .into_client_request()
             .map_err(failed)?;
         let headers = request.headers_mut();
-        let bearer = HeaderValue::try_from(format!("Bearer {token}")).map_err(failed)?;
+        let mut bearer = HeaderValue::try_from(format!("Bearer {token}")).map_err(failed)?;
+        bearer.set_sensitive(true);
         headers.insert(header::AUTHORIZATION, bearer);
         if target.protocol == Protocol::Tcp {
             let name = HeaderValue::from_static(Protocol::Tcp.upgrade_token());
@@ -436,14 +418,20 @@ enum Opened {
 pub trait Connection: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<S: AsyncRead + AsyncWrite + Send + Unpin> Connection for S {}
 
-fn problem(answer: &[u8]) -> Option<String> {
-    #[derive(Deserialize)]
-    struct Problem {
-        error: String,
+impl Opened {
+    fn connection(self) -> Box<dyn Connection> {
+        match self {
+            Self::Direct(stream) => stream,
+            Self::Socket(socket) => Box::new(CapsuleIo::new(Messages::new(*socket))),
+        }
     }
-    serde_json::from_slice::<Problem>(answer)
-        .ok()
-        .map(|problem| problem.error)
+
+    fn datagrams(self) -> Result<Datagrams, ForwardError> {
+        match self {
+            Self::Socket(socket) => Ok(Datagrams(Messages::new(*socket))),
+            Self::Direct(_) => Err(ForwardError::Failed("CONNECT carries no UDP".into())),
+        }
+    }
 }
 
 fn refused(status: &str, words: &str) -> ForwardError {

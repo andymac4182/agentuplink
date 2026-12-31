@@ -78,51 +78,41 @@ where
     S: StopSource,
     O: Observer,
 {
-    run_inner(options, None, stop, observer).await
+    run_with_extensions(options, crate::ClientExtensions::default(), stop, observer).await
 }
 
 /// Run the same reconnect loop as [`run`] with a host credential broker.
-///
 /// Each socket handshake asks the broker for a new origin-scoped credential.
-/// Only the broker is retained across sessions. The profile must omit
-/// `gateway_credential_file`.
-///
-/// # Errors
-///
-/// Returns the errors of [`run`] and rejects conflicting credential sources
-/// before starting the supervisor.
+/// The profile must omit `gateway_credential_file`.
 pub async fn run_with_gateway_credential_provider<S: StopSource, O: Observer>(
     options: SupervisorOptions,
     provider: Arc<dyn GatewayCredentialProvider>,
     stop: &mut S,
     observer: &mut O,
 ) -> Result<(), SupervisorError> {
-    if options.config.gateway_credential_file.is_some() {
-        return Err(SupervisorError {
-            cause: Cause::ConfigError,
-            message: "configure one gateway credential source: callback or gateway_credential_file"
-                .to_owned(),
-            retryable: false,
-        });
-    }
-    run_inner(options, Some(provider), stop, observer).await
+    let extensions = crate::ClientExtensions::default().with_gateway_credential_provider(provider);
+    run_with_extensions(options, extensions, stop, observer).await
 }
 
-struct SessionInputs {
-    // Host opt-in, including the CLI's AGENT_TUNNEL_CUA_LANE_B setting.
+struct SessionInputs<'a> {
     cua_opt_in: bool,
-    gateway: Option<Arc<dyn GatewayCredentialProvider>>,
-    // Just like the device pair, a viewer pair changes only on restart.
-    // Reconnects use the same validated TLS identity and origin constraint.
+    extensions: &'a crate::ClientExtensions,
+    // Reconnects reuse the validated file-based viewer identity and origin.
     viewer_transport: Option<tunnel_exit_core::DeviceTransport>,
 }
 
-async fn run_inner<S: StopSource, O: Observer>(
+/// Run the same supervisor as [`run`] with host-provided client extensions.
+/// Handler factories run once per attempt. Credentials are requested on each
+/// WebSocket handshake, including replacement data sockets.
+pub async fn run_with_extensions<S: StopSource, O: Observer>(
     options: SupervisorOptions,
-    gateway: Option<Arc<dyn GatewayCredentialProvider>>,
+    extensions: crate::ClientExtensions,
     stop: &mut S,
     observer: &mut O,
 ) -> Result<(), SupervisorError> {
+    extensions
+        .validate(&options.config)
+        .map_err(SupervisorError::from_client)?;
     let SupervisorOptions {
         mut config,
         reconnect,
@@ -153,7 +143,7 @@ async fn run_inner<S: StopSource, O: Observer>(
                 config
                     .validate()
                     .map_err(|error| SupervisorError::from_client(ClientError::Config(error)))?;
-                crate::build_device_transport(&config, &config.to_session_config())
+                crate::build_device_transport(&config, &config.to_session_config(), &extensions)
                     .map_err(SupervisorError::from_client)
             })
             .transpose()
@@ -172,7 +162,7 @@ async fn run_inner<S: StopSource, O: Observer>(
                 },
                 &SessionInputs {
                     cua_opt_in,
-                    gateway,
+                    extensions: &extensions,
                     viewer_transport,
                 },
             )
@@ -1620,7 +1610,7 @@ async fn run_supervised<S: StopSource, O: Observer>(
     observer: &mut O,
     (no_reconnect, offline_stop, reconnect_now): (bool, OfflineStop, &ReconnectNow),
     tolerance: Tolerance,
-    inputs: &SessionInputs,
+    inputs: &SessionInputs<'_>,
 ) -> Result<(), SupervisorError> {
     let config = config.clone();
     let stop_bound = stop_join_bound(&config);
@@ -1780,7 +1770,7 @@ async fn run_one_session<S: StopSource, O: Observer>(
     config: &ConnectConfig,
     stop: &mut Stops<'_, S>,
     stop_bound: std::time::Duration,
-    inputs: &SessionInputs,
+    inputs: &SessionInputs<'_>,
     (failure_policy, offline_stop): (&'static str, OfflineStop),
     // The retry in progress, if this attempt follows a failure, and the
     // loop's state.
@@ -1827,12 +1817,12 @@ async fn run_one_session<S: StopSource, O: Observer>(
     let options = ConnectOptions {
         config: config.clone(),
         cancellation: cancellation.clone(),
-        gateway_credential_provider: inputs.gateway.clone(),
     };
     let hello_sent = AtomicBool::new(false);
     let connect = crate::connect_and_note_hello(
         options,
         handlers,
+        inputs.extensions,
         &hello_sent,
         inputs.viewer_transport.as_ref(),
     );

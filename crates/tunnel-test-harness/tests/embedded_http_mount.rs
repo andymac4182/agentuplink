@@ -5,6 +5,9 @@
 //! while the host requires the companion viewer certificate at TLS. Consumers
 //! use a custom bearer verifier at the mount.
 
+#[path = "embedded_http_mount/oauth.rs"]
+mod oauth;
+
 use std::{
     collections::BTreeSet,
     fs,
@@ -39,7 +42,11 @@ use tunnel_catalog::{
     MembershipRecord, MembershipRole, MemoryCatalog, OidcVerifier, PermissionSet,
     PrincipalIdentity, ServiceSpec, TenantRecord, UserRecord, VerifiedCaller,
 };
-use tunnel_exit_node::{ConnectConfig, ConnectOptions, http_forward::HttpHandlers};
+use tunnel_exit_node::oauth::AccessTokenProvider;
+use tunnel_exit_node::{
+    ClientExtensions, ConnectConfig, ConnectOptions, GatewayHandshakeRole, HttpExchangeSummary,
+    HttpHandlerFuture, HttpObservation, ViewerTlsIdentity,
+};
 use tunnel_relay::{
     DeviceKeyProofConfig, EmbeddedHttpMount, EmbeddedIngress, EmbeddedOptions,
     HttpForwardServeConfig, ListenerSocketOptions, Relay, RelayOptions,
@@ -94,6 +101,7 @@ async fn synthetic_origin(
         "proxy-authorization",
         "x-authorization",
         "x-example-attachment",
+        "x-example-gateway",
         "client-cert",
         "client-cert-chain",
     ]
@@ -202,6 +210,33 @@ fn write_fixture_file(directory: &tempfile::TempDir, name: &str, contents: &[u8]
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fixed_mount_uses_viewer_mtls_custom_bearer_and_real_exit_proxy() {
+    exercise_mount(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_memory_client_extensions_use_the_same_exit_and_relay() {
+    exercise_mount(true).await;
+}
+
+struct ObservedExchange {
+    operation: Option<Uuid>,
+    instrumented: AtomicBool,
+    finished: tokio::sync::mpsc::Sender<(Option<Uuid>, HttpExchangeSummary)>,
+}
+
+impl HttpObservation for ObservedExchange {
+    fn instrument(&self, handler: HttpHandlerFuture) -> HttpHandlerFuture {
+        assert!(!self.instrumented.swap(true, Ordering::SeqCst));
+        handler
+    }
+
+    fn finish(&self, summary: HttpExchangeSummary) {
+        assert!(self.instrumented.load(Ordering::SeqCst));
+        self.finished.try_send((self.operation, summary)).unwrap();
+    }
+}
+
+async fn exercise_mount(programmatic: bool) {
     let tenant_id = Uuid::from_u128(0xE133_0000_0000_0000_0000_0000_0000_0001);
     let user_id = Uuid::from_u128(0xE133_0000_0000_0000_0000_0000_0000_0002);
     let device_id = Uuid::from_u128(0xE133_0000_0000_0000_0000_0000_0000_0003);
@@ -392,6 +427,17 @@ async fn fixed_mount_uses_viewer_mtls_custom_bearer_and_real_exit_proxy() {
             if parts.extensions.get::<VerifiedOrigin>().is_none() {
                 return Err(StatusCode::FORBIDDEN);
             }
+            if programmatic {
+                let expected = match parts.uri.path() {
+                    "/tunnel/v1/tunnel/control" => Some("control-fixture"),
+                    "/tunnel/v1/tunnel/data" => Some("data-fixture"),
+                    _ => None,
+                };
+                let field = parts.headers.remove("x-example-gateway");
+                if field.as_ref().and_then(|v| v.to_str().ok()) != expected {
+                    return Err(StatusCode::FORBIDDEN);
+                }
+            }
             let Ok(chain) = EmbeddedIngress::parse_rfc9440_viewer_certificate_chain(&parts.headers)
             else {
                 return Err(StatusCode::FORBIDDEN);
@@ -416,6 +462,7 @@ async fn fixed_mount_uses_viewer_mtls_custom_bearer_and_real_exit_proxy() {
         ForwardedViewerCertificate(viewer_field),
         inject_forwarded_viewer_certificate,
     ));
+    let host_router = host_router.merge(oauth::issuer());
     let host_tls = tunnel_transport::load_server_config_from_pem_with_alpn(
         host.certificate_pem.as_bytes(),
         host.private_key_pem.as_bytes(),
@@ -490,14 +537,91 @@ upstream = "http://{}"
         service_id,
         origin_address,
     );
-    let config = ConnectConfig::parse(&config_text).expect("validated exit profile");
-    let handlers = HttpHandlers::new()
-        .with_proxy_exports(&config)
-        .expect("configured fixed-origin exit handler");
-    let mut exit = timeout(
-        CONNECT_TIMEOUT,
-        tunnel_exit_node::connect_with_http_handlers(ConnectOptions::new(config), handlers),
+    let client_tls = tunnel_transport::load_client_config_from_pem_with_alpn(
+        viewer.certificate_pem.as_bytes(),
+        viewer.private_key_pem.as_bytes(),
+        viewer_pki.server_ca.certificate_pem.as_bytes(),
+        &[b"http/1.1"],
     )
+    .expect("viewer mTLS client config");
+    let mut config = ConnectConfig::parse(&config_text).expect("validated exit profile");
+    let (finished, mut observations) = tokio::sync::mpsc::channel(4);
+    let mut exit = timeout(CONNECT_TIMEOUT, async {
+        if !programmatic {
+            return tunnel_exit_node::connect(ConnectOptions::new(config)).await;
+        }
+        let viewer_identity = ViewerTlsIdentity::new(client_tls.clone());
+        let extensions = ClientExtensions::default()
+            .with_viewer_identity(viewer_identity)
+            .with_http_observer(move |operation| {
+                Box::new(ObservedExchange {
+                    operation,
+                    instrumented: AtomicBool::new(false),
+                    finished: finished.clone(),
+                })
+            })
+            .with_gateway_credential_callback(Arc::new(|_, role| {
+                let value = match role {
+                    GatewayHandshakeRole::Control => "control-fixture",
+                    GatewayHandshakeRole::Data => "data-fixture",
+                };
+                Some(("x-example-gateway".into(), value.into()))
+            }));
+        // A file profile and in-memory viewer must never compete.
+        let conflict = tunnel_exit_node::connect_with_extensions(
+            ConnectOptions::new(config.clone()),
+            extensions.clone(),
+        )
+        .await;
+        assert!(matches!(
+            conflict,
+            Err(tunnel_exit_node::ClientError::Invalid(_))
+        ));
+        config.connection.tls_client_certificate = None;
+        config.connection.tls_client_key = None;
+        let service = service_id.to_string();
+        // Neither an unknown service nor a built-in proxy may be replaced.
+        // In both cases validation must happen before invoking any factory.
+        for name in ["undeclared-service", service.as_str()] {
+            let invalid = extensions
+                .clone()
+                .with_http_export(name, || panic!("a rejected HTTP factory must never run"))?;
+            let result = tunnel_exit_node::connect_with_extensions(
+                ConnectOptions::new(config.clone()),
+                invalid,
+            )
+            .await;
+            assert!(matches!(
+                result,
+                Err(tunnel_exit_node::ClientError::Invalid(_))
+            ));
+        }
+        let proxy = config
+            .exports
+            .get_mut(&service)
+            .unwrap()
+            .proxy
+            .take()
+            .unwrap();
+        let unavailable = extensions.clone().with_http_export(&service, || None)?;
+        assert!(
+            unavailable
+                .clone()
+                .with_http_export(&service, || None)
+                .is_err()
+        );
+        let result = tunnel_exit_node::connect_with_extensions(
+            ConnectOptions::new(config.clone()),
+            unavailable,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(tunnel_exit_node::ClientError::Invalid(_))
+        ));
+        let extensions = extensions.with_http_export(service, move || proxy.export().ok())?;
+        tunnel_exit_node::connect_with_extensions(ConnectOptions::new(config), extensions).await
+    })
     .await
     .expect("exit client connects")
     .expect("exit client starts");
@@ -506,15 +630,22 @@ upstream = "http://{}"
         .expect("exit client becomes ready")
         .expect("control and data sockets attach using separate device proof");
 
+    let resource = format!("https://localhost:{}", host_address.port());
+    let mut session = if programmatic {
+        Some(
+            timeout(
+                Duration::from_secs(25),
+                oauth::sign_in(&resource, client_tls.clone()),
+            )
+            .await
+            .expect("bounded device flow"),
+        )
+    } else {
+        None
+    };
+
     // The TLS client cert is pinned by the host, and the exit only becomes
     // ready after the separate protocol-level device proof succeeds.
-    let client_tls = tunnel_transport::load_client_config_from_pem_with_alpn(
-        viewer.certificate_pem.as_bytes(),
-        viewer.private_key_pem.as_bytes(),
-        viewer_pki.server_ca.certificate_pem.as_bytes(),
-        &[b"http/1.1"],
-    )
-    .expect("viewer mTLS client config");
     let stream = tokio::net::TcpStream::connect(host_address)
         .await
         .expect("connect consumer to embedded host");
@@ -544,11 +675,36 @@ upstream = "http://{}"
     .await;
     assert_eq!(status, StatusCode::OK);
 
+    let access = if let Some(auth) = session.as_mut() {
+        let first = auth.access_token(&resource, false).await.unwrap();
+        let (status, _) = send(
+            &mut sender,
+            Method::GET,
+            "/tunnel/fixed/read?fixture=one",
+            Some(first.expose()),
+            false,
+            None,
+            b"",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(origin.requests.load(Ordering::SeqCst), 0);
+        Some(
+            auth.access_token(&resource, true)
+                .await
+                .expect("refresh on rejection"),
+        )
+    } else {
+        None
+    };
+    let caller = access
+        .as_ref()
+        .map_or(CALLER_TOKEN, |access| access.expose());
     let (status, body) = send(
         &mut sender,
         Method::GET,
         "/tunnel/fixed/read?fixture=one",
-        Some(CALLER_TOKEN),
+        Some(caller),
         true,
         None,
         b"",
@@ -572,7 +728,7 @@ upstream = "http://{}"
         &mut sender,
         Method::POST,
         "/tunnel/fixed/write",
-        Some(CALLER_TOKEN),
+        Some(caller),
         false,
         None,
         &post_body,
@@ -615,7 +771,7 @@ upstream = "http://{}"
             &mut sender,
             Method::GET,
             "/tunnel/fixed/denied",
-            Some(CALLER_TOKEN),
+            Some(caller),
             false,
             Some((name, value)),
             b"",
@@ -628,7 +784,7 @@ upstream = "http://{}"
         &mut sender,
         Method::GET,
         "/tunnel/fixed/denied",
-        Some(CALLER_TOKEN),
+        Some(caller),
         false,
         Some(("x-destination-host", "attacker.example.test")),
         b"",
@@ -645,7 +801,7 @@ upstream = "http://{}"
             &mut sender,
             Method::GET,
             path,
-            Some(CALLER_TOKEN),
+            Some(caller),
             false,
             None,
             b"",
@@ -657,7 +813,7 @@ upstream = "http://{}"
         &mut sender,
         Method::GET,
         "/tunnel/other",
-        Some(CALLER_TOKEN),
+        Some(caller),
         false,
         None,
         b"",
@@ -686,7 +842,7 @@ upstream = "http://{}"
         &mut sender,
         Method::GET,
         "/tunnel/fixed/revoked",
-        Some(CALLER_TOKEN),
+        Some(caller),
         false,
         None,
         b"",
@@ -698,7 +854,29 @@ upstream = "http://{}"
     assert_eq!(origin.requests.load(Ordering::SeqCst), 2);
     assert!(!origin.leaked.load(Ordering::SeqCst));
 
+    if let Some(session) = session {
+        oauth::invalid_grant(&resource, session).await;
+    }
+    if programmatic {
+        let mut operations = BTreeSet::new();
+        let mut statuses = BTreeSet::new();
+        for _ in 0..2 {
+            let (operation, summary) = timeout(CONNECT_TIMEOUT, observations.recv())
+                .await
+                .expect("bounded observation")
+                .expect("exchange observed");
+            assert!(operations.insert(operation.expect("relay operation UUID")));
+            statuses.insert(summary.status.expect("local HTTP status"));
+            assert!(summary.request_bytes > 0);
+            assert!(summary.response_bytes > 0);
+            assert_eq!(summary.error, None);
+            assert!(!summary.cancelled);
+            assert_eq!(summary.execution, Some("dispatched"));
+        }
+        assert_eq!(statuses, BTreeSet::from([200, 201]));
+    }
     exit.shutdown().await.expect("stop real exit client");
+    assert!(observations.try_recv().is_err());
     connection_task.abort();
     host_cancel.cancel();
     host_task.await.expect("mTLS host task joins");

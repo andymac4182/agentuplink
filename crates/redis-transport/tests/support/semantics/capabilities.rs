@@ -18,6 +18,11 @@ impl std::fmt::Display for Version {
 // A vertical bar denotes a subcommand advertised in COMMAND INFO.
 // ZRANGE's BYSCORE and BYLEX are options added in 6.2, not subcommands.
 const FEATURES: &[(&str, Version)] = &[
+    ("DELEX", Version(8, 4, 0)),
+    ("DELIFEQ", Version(9, 0, 0)),
+    ("DIGEST", Version(8, 4, 0)),
+    ("INCREX", Version(8, 8, 0)),
+    ("MSETEX", Version(8, 4, 0)),
     ("BLMOVEM", Version(8, 10, 0)),
     ("LMOVEM", Version(8, 10, 0)),
     ("HEXPIRE", Version(7, 4, 0)),
@@ -32,6 +37,9 @@ const FEATURES: &[(&str, Version)] = &[
     ("HGETDEL", Version(8, 0, 0)),
     ("HGETEX", Version(8, 0, 0)),
     ("HSETEX", Version(8, 0, 0)),
+    ("XCFGSET", Version(8, 6, 0)),
+    ("XIDMPRECORD", Version(8, 6, 2)),
+    ("XNACK", Version(8, 8, 0)),
     ("XINFO|STREAM", Version(5, 0, 0)),
     ("XINFO|GROUPS", Version(5, 0, 0)),
     ("XINFO|CONSUMERS", Version(5, 0, 0)),
@@ -39,6 +47,9 @@ const FEATURES: &[(&str, Version)] = &[
     ("XAUTOCLAIM", Version(6, 2, 0)),
     ("XACKDEL", Version(8, 2, 0)),
     ("XDELEX", Version(8, 2, 0)),
+    ("SDIFFCARD", Version(8, 10, 0)),
+    ("SUNIONCARD", Version(8, 10, 0)),
+    ("ZRANDMEMBER", Version(6, 2, 0)),
     ("ZMSCORE", Version(6, 2, 0)),
     ("ZRANGE", Version(6, 2, 0)),
     ("ZRANGESTORE", Version(6, 2, 0)),
@@ -51,6 +62,71 @@ const FEATURES: &[(&str, Version)] = &[
     ("GEOSEARCH", Version(6, 2, 0)),
     ("GEOSEARCHSTORE", Version(6, 2, 0)),
 ];
+
+pub(super) const ARRAYS: &[&str] = &[
+    "ARCOUNT",
+    "ARDEL",
+    "ARDELRANGE",
+    "ARGET",
+    "ARGETRANGE",
+    "ARGREP",
+    "ARINFO",
+    "ARINSERT",
+    "ARLASTITEMS",
+    "ARLEN",
+    "ARMGET",
+    "ARMSET",
+    "ARNEXT",
+    "AROP",
+    "ARRING",
+    "ARSCAN",
+    "ARSEEK",
+    "ARSET",
+];
+pub(super) const PATH_HASHES: &[&str] = &[
+    "PHDEL",
+    "PHGET",
+    "PHGETALL",
+    "PHMGET",
+    "PHMSET",
+    "PHPATHCOUNT",
+    "PHPATHDEL",
+    "PHPATHEXISTS",
+    "PHPATHSCAN",
+    "PHPREFIXES",
+    "PHSCAN",
+    "PHSET",
+];
+pub(super) const VECTOR_SETS: &[&str] = &[
+    "VADD",
+    "VCARD",
+    "VDIM",
+    "VEMB",
+    "VGETATTR",
+    "VINFO",
+    "VISMEMBER",
+    "VLINKS",
+    "VRANDMEMBER",
+    "VRANGE",
+    "VREM",
+    "VSETATTR",
+    "VSIM",
+];
+
+// Each multi-command probe requires its complete vocabulary. In particular,
+// VRANGE was added in 8.4, after the initial vector set commands in 8.0.
+fn features() -> impl Iterator<Item = (&'static str, Version)> {
+    let groups = [
+        (ARRAYS, Version(8, 8, 0)),
+        (PATH_HASHES, Version(9, 2, 0)),
+        (VECTOR_SETS, Version(8, 4, 0)),
+    ];
+    FEATURES.iter().copied().chain(
+        groups
+            .into_iter()
+            .flat_map(|(names, version)| names.iter().map(move |&name| (name, version))),
+    )
+}
 
 pub(super) struct Capabilities {
     pub(super) flavor: &'static str,
@@ -71,7 +147,7 @@ impl Capabilities {
             "stream probe requires Redis 5.0 or later; server reports {flavor} {version}"
         );
 
-        let commands: BTreeSet<_> = FEATURES.iter().map(|&(name, _)| base(name)).collect();
+        let commands: BTreeSet<_> = features().map(|(name, _)| base(name)).collect();
         let mut request = vec!["COMMAND", "INFO"];
         request.extend(commands.iter().copied());
         let reply = client.run(&request).await;
@@ -98,7 +174,7 @@ impl Capabilities {
         }
 
         let mut supported = HashSet::new();
-        for &(name, minimum) in FEATURES {
+        for (name, minimum) in features() {
             let Some(contexts) = advertised.get(base(name)) else {
                 continue;
             };
@@ -127,9 +203,13 @@ impl Capabilities {
         }
     }
 
+    pub(super) fn supports_all(&self, commands: &[&str]) -> bool {
+        commands.iter().all(|command| self.supports(command))
+    }
+
     pub(super) fn supports(&self, name: &str) -> bool {
         assert!(
-            FEATURES.iter().any(|&(feature, _)| feature == name),
+            features().any(|(feature, _)| feature == name),
             "unlisted semantic capability {name}"
         );
         self.supported.contains(name)

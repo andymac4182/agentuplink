@@ -1,0 +1,6 @@
+{"build": "control", "pair": 1, "relay_config_pending": {"0": 64.0}, "exit_config_pending": {"0": 64.0}, "relay_ready": {"0": 160.0, "1": 16.0}, "exit_ready": {"0": 144.0}}
+{"build": "bootstrap-stack", "pair": 1, "relay_config_pending": {"0": 64.0, "1": 48.0}, "exit_config_pending": {"0": 64.0, "1": 32.0}, "relay_ready": {"0": 160.0, "1": 16.0}, "exit_ready": {"0": 64.0}}
+{"build": "control", "pair": 2, "relay_config_pending": {"0": 64.0}, "exit_config_pending": {"0": 64.0}, "relay_ready": {"0": 160.0, "1": 16.0}, "exit_ready": {"0": 144.0}}
+{"build": "bootstrap-stack", "pair": 2, "relay_config_pending": {"0": 64.0, "1": 48.0}, "exit_config_pending": {"0": 64.0, "1": 32.0}, "relay_ready": {"0": 160.0, "1": 16.0}, "exit_ready": {"0": 64.0}}
+{"build": "control", "pair": 3, "relay_config_pending": {"0": 64.0}, "exit_config_pending": {"0": 64.0}, "relay_ready": {"0": 160.0, "1": 16.0}, "exit_ready": {"0": 144.0}}
+{"build": "bootstrap-stack", "pair": 3, "relay_config_pending": {"0": 64.0, "1": 48.0}, "exit_config_pending": {"0": 64.0, "1": 32.0}, "relay_ready": {"0": 160.0, "1": 16.0}, "exit_ready": {"0": 64.0}}

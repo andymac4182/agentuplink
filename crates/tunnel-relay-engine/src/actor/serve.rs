@@ -1135,8 +1135,8 @@ impl Relay {
                 .profile_ids()
                 .any(|id| id == tunnel_http_forward::proxy::PROFILE_ID);
             let embedded = matches!(&listeners, PublicListeners::Embedded(_));
-            let has_mounts = !exports.proxy_mounts().is_empty()
-                || !exports.embedded_http_mounts().is_empty();
+            let has_mounts =
+                !exports.proxy_mounts().is_empty() || !exports.embedded_http_mounts().is_empty();
             if (proxy_profile && !http::forward::is_http_proxy_only(exports))
                 || (proxy_profile && embedded != has_mounts)
                 || (has_mounts && !proxy_profile)

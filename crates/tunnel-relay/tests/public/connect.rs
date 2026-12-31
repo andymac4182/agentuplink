@@ -269,6 +269,75 @@ async fn ends(stream: &mut (impl AsyncReadExt + Unpin), within: Duration) {
     assert!(matches!(ended, Ok(0) | Err(_)), "{ended:?}");
 }
 
+/// A host can inject its own sign-in without making the forwarder read
+/// another profile. Rejection refreshes a handshake at most once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn an_injected_sign_in_uses_the_same_forwarding_and_owner_checks() {
+    use connector::oauth::{AccessToken, AccessTokenProvider, AuthError};
+
+    struct Host {
+        expected: String,
+        calls: Vec<bool>,
+        fresh: String,
+    }
+
+    impl AccessTokenProvider for Host {
+        fn access_token<'a>(
+            &'a mut self,
+            origin: &'a str,
+            rejected: bool,
+        ) -> std::pin::Pin<Box<dyn Future<Output = Result<AccessToken, AuthError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                assert_eq!(origin, self.expected);
+                self.calls.push(rejected);
+                AccessToken::new(if rejected {
+                    self.fresh.clone()
+                } else {
+                    "stale".into()
+                })
+            })
+        }
+    }
+
+    let port = greeter().await;
+    let laptop = Laptop::start(&[format!("tcp:{port}")]).await;
+    let owner = laptop.signed_in("ann", false).await;
+    for direct in [false, true] {
+        let computer = laptop.computer("isolated", direct).await;
+        let at = if direct {
+            laptop.connect_port
+        } else {
+            laptop.deployment.address.port()
+        };
+        let mut host = Host {
+            expected: format!("https://laptop--home.{DOMAIN}:{at}"),
+            calls: Vec::new(),
+            fresh: owner.token(None).await.expect("a current grant"),
+        };
+        let mut connection = computer
+            .open_with_auth(&tcp(port), &mut host)
+            .await
+            .expect("owner");
+        greeted(&mut connection).await;
+        assert_eq!(host.calls, [false, true]);
+        drop(connection);
+        host.calls.clear();
+        host.fresh = "still-invalid".to_owned();
+        assert_eq!(
+            computer.open_with_auth(&tcp(port), &mut host).await.err(),
+            Some(ForwardError::SignedOut)
+        );
+        assert_eq!(host.calls, [false, true]);
+        assert_eq!(
+            computer.token(None).await.err(),
+            Some(ForwardError::SignedOut)
+        );
+    }
+    laptop.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn an_owner_connects_to_what_the_device_allows() {

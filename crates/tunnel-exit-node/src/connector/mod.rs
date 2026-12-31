@@ -12,6 +12,7 @@ mod forward;
 mod handler;
 mod join;
 mod key;
+pub mod oauth;
 mod proxy;
 mod sealed;
 
@@ -31,7 +32,8 @@ pub use crate::connect::{Rule, Rules};
 pub use approval::{Asked, Request, ask, leave};
 pub use direct::{Direct, From};
 pub use event::{Disconnect, Event, Observer, PROTOCOL, Rejection};
-pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder, SignIn};
+pub use forward::{Connection, Datagrams, ForwardError, ForwardOptions, Forwarder};
+pub use oauth::SignIn;
 pub use sealed::Sealing;
 
 use crate::{

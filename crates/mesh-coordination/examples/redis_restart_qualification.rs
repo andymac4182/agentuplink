@@ -8,11 +8,6 @@ use std::{
 };
 
 use bytes::Bytes;
-use mesh_coordination::{
-    AcquireOutcome, AdvertisementAcquireOutcome, HolderAdvertisements, Lease, LeaseBackend,
-    LeaseKey, LeaseToken, MutationOutcome, OperationCertainty, PublishedOutcome, PublishedValue,
-    redis::RedisBackend,
-};
 use mesh_test_support::{
     qualification::{
         Counts, FixtureState, Load, RunMetadata, Scenario, ScenarioContext, ScenarioDescriptor,
@@ -20,6 +15,11 @@ use mesh_test_support::{
     },
     redis_process::RedisProcess,
     resp::parse_command,
+};
+use meshmallow_coordination::{
+    AcquireOutcome, AdvertisementAcquireOutcome, HolderAdvertisements, Lease, LeaseBackend,
+    LeaseKey, LeaseToken, MutationOutcome, OperationCertainty, PublishedOutcome, PublishedValue,
+    redis::RedisBackend,
 };
 use redis_transport::{
     ConnectConfig, Dial, Error as TransportError, Factory, Fresh, Login, Owner, OwnerConfig,

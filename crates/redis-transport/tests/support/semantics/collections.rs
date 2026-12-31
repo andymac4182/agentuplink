@@ -132,6 +132,41 @@ async fn check_set(p: &mut Probe<'_>) {
     let reply = p.run(&["SMEMBERS", MOVED]).await;
     unordered(reply.value(), "SMEMBERS", &["gold"]);
     p.integer(&["SCARD", SET], 2).await;
+    check_set_cardinality(p).await;
+}
+
+async fn check_set_cardinality(p: &mut Probe<'_>) {
+    let (first, second, wrongtype) = (
+        "semantics:collections:card:first",
+        "semantics:collections:card:second",
+        "semantics:collections:card:wrongtype",
+    );
+    if !(p.supports("SDIFFCARD") || p.supports("SUNIONCARD")) {
+        return;
+    }
+
+    p.integer(&["SADD", first, "a", "b", "c", "d", "shared"], 5)
+        .await;
+    p.integer(&["SADD", second, "b", "shared", "x", "y"], 4)
+        .await;
+    p.status(&["SET", wrongtype, "string"], "OK").await;
+
+    if p.supports("SDIFFCARD") {
+        p.integer(&["SDIFFCARD", "2", first, second], 3).await;
+        p.integer(&["SDIFFCARD", "2", first, second, "LIMIT", "2"], 2)
+            .await;
+        p.server_error(&["SDIFFCARD", "2", first, wrongtype], "WRONGTYPE")
+            .await;
+    }
+    if p.supports("SUNIONCARD") {
+        p.integer(&["SUNIONCARD", "2", first, second], 7).await;
+        p.integer(&["SUNIONCARD", "2", first, second, "LIMIT", "3"], 3)
+            .await;
+        p.server_error(&["SUNIONCARD", "2", first, wrongtype], "WRONGTYPE")
+            .await;
+    }
+    p.integer(&["SCARD", first], 5).await;
+    p.integer(&["SCARD", second], 4).await;
 }
 
 /// Use the same list for the ordered operations. Draining the final item

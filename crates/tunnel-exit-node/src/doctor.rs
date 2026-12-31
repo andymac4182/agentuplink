@@ -269,8 +269,8 @@ pub(crate) fn inspect(
         viewer_mtls: (config.viewer_mtls.is_some()
             || config.connection.tls_client_certificate.is_some()
             || config.connection.tls_client_key.is_some())
-        .then(|| {
-            match tunnel_exit_node::credentials::check_viewer_mtls(&config, now) {
+        .then(
+            || match tunnel_exit_node::credentials::check_viewer_mtls(&config, now) {
                 Ok(()) => ok(),
                 Err(CredentialError::Io(error))
                     if error.kind() == io::ErrorKind::PermissionDenied =>
@@ -278,8 +278,8 @@ pub(crate) fn inspect(
                     failed("CREDENTIAL_PERMISSIONS")
                 }
                 Err(refusal) => failed(credential_code(&refusal)),
-            }
-        }),
+            },
+        ),
     };
 
     let failure = first_credential_failure(&result);

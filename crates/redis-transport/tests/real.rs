@@ -928,6 +928,17 @@ async fn transactions_blocking_reads_and_replicas_work_on_leased_connections() {
     one.run(set("9"), soon()).await.unwrap();
     let reply = one.run(wait("20"), soon()).await.unwrap();
     assert!(matches!(reply.value(), Value::Integer(0)));
+    let advertised = one
+        .run(Request::new("COMMAND").arg("INFO").arg("WAITAOF"), soon())
+        .await
+        .unwrap();
+    let Value::Array(mut commands) = advertised.value() else {
+        panic!("COMMAND INFO WAITAOF must return a RESP2 array");
+    };
+    if matches!(commands.next(), Some(Value::Array(_))) {
+        assert_aof_wait(&mut one).await;
+        println!("RESP2 WAITAOF passed on leased lane");
+    }
     let replica = server.replica(&[]).await;
     let mut there = false;
     for _ in 0..50 {
@@ -946,6 +957,43 @@ async fn transactions_blocking_reads_and_replicas_work_on_leased_connections() {
     drop((one, two, leases));
     replica.close().unwrap();
     server.close().unwrap();
+}
+
+async fn assert_aof_wait(connection: &mut LiveLease) {
+    // Enable persistence only on this disposable primary. Its supervisor
+    // owns the working directory and removes the resulting files.
+    for (setting, value) in [("appendfsync", "always"), ("appendonly", "yes")] {
+        let request = Request::new("CONFIG").args(["SET", setting, value]);
+        let reply = connection.run(request, soon()).await.unwrap();
+        assert!(matches!(reply.value(), Value::Status(b"OK")));
+    }
+    let local = Request::new("SET")
+        .args(["semantics:lease:aof", "first"])
+        .and("WAITAOF")
+        .args(["1", "0", "2000"]);
+    let reply = connection.run(local, soon()).await.unwrap();
+    assert_aof_counts(&reply);
+
+    let request = Request::new("SET")
+        .arg("semantics:lease:aof")
+        .arg("synced")
+        .and("WAITAOF")
+        .args(["1", "1", "50"]);
+    assert_eq!(request.place(), Place::Leased);
+    let reply = connection.run(request, soon()).await.unwrap();
+    assert_aof_counts(&reply);
+}
+
+fn assert_aof_counts(reply: &redis_transport::Reply) {
+    let mut values = reply.values();
+    assert!(matches!(values.next(), Some(Value::Status(b"OK"))));
+    let Some(Value::Array(mut counts)) = values.next() else {
+        panic!("WAITAOF must return local and replica counts");
+    };
+    assert!(matches!(counts.next(), Some(Value::Integer(1))));
+    assert!(matches!(counts.next(), Some(Value::Integer(0))));
+    assert!(counts.next().is_none());
+    assert!(values.next().is_none());
 }
 
 #[tokio::test]

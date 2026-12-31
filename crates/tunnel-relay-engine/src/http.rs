@@ -239,8 +239,7 @@ pub use tunnel_cluster_runtime::barrier::{PeerAdmissionBarrier, PeerAdmissionSco
 
 use tunnel_cluster::{
     envelope::{
-        Destination, InternalRequest, InternalRoute, RequestEnvelope,
-        VerifiedPeerIdentity,
+        Destination, InternalRequest, InternalRoute, RequestEnvelope, VerifiedPeerIdentity,
     },
     peer_frame::{PeerRecord, PeerRecordKind},
 };

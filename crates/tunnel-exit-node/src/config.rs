@@ -565,11 +565,7 @@ impl RuntimeConfig {
             .as_deref()
             .map(resolve);
         resolved.connection.tls_client_key = self.connection.tls_client_key.as_deref().map(resolve);
-        resolved.supervisor.ipc_path = self
-            .supervisor
-            .ipc_path
-            .as_deref()
-            .map(resolve);
+        resolved.supervisor.ipc_path = self.supervisor.ipc_path.as_deref().map(resolve);
         resolved
     }
 

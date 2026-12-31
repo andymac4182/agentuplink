@@ -43,10 +43,10 @@ impl EmbeddedHttpMount {
         if device_id.is_nil() || service_id.is_nil() {
             return Err("embedded HTTP mount identifiers must not be nil");
         }
-        let caller_auth = Arc::new(
-            CallerAuth::oidc(oidc).map_err(|_| "invalid mount caller policy")?,
-        );
-        let mount = HttpProxyMount::from_embedded(&path, device_id, service_id, Arc::clone(&caller_auth));
+        let caller_auth =
+            Arc::new(CallerAuth::oidc(oidc).map_err(|_| "invalid mount caller policy")?);
+        let mount =
+            HttpProxyMount::from_embedded(&path, device_id, service_id, Arc::clone(&caller_auth));
         Ok(Self {
             path,
             caller_auth,

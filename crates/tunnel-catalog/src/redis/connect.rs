@@ -18,8 +18,7 @@ use super::{
     RestartWitness, SCRIPT_ACTIVATE_FIRST_INCARNATION, SCRIPT_ACTIVATE_INCARNATION,
     SCRIPT_ADVANCE_CONTINUITY, SCRIPT_CLEAR_CONTINUITY, SCRIPT_ENSURE_INCARNATION,
     SCRIPT_OPERATOR_REBIND_RUN, bound_run_id, cluster_routing::ClusterConnector, lane,
-    redis_partition_prefix, renewals,
-    validate_identifier, validate_redis_namespace,
+    redis_partition_prefix, renewals, validate_identifier, validate_redis_namespace,
 };
 use crate::{
     CatalogError,

@@ -360,11 +360,15 @@ impl ConnectionConfig {
                 ));
             }
             let header = validated_attachment_ticket_header(name)?;
-            if header == http::HeaderName::from_static(
-                crate::gateway_credential::GATEWAY_CREDENTIAL_HEADER,
-            ) || header == http::HeaderName::from_static(
-                crate::gateway_credential::GATEWAY_CREDENTIAL_DENIAL_HEADER,
-            ) {
+            if header
+                == http::HeaderName::from_static(
+                    crate::gateway_credential::GATEWAY_CREDENTIAL_HEADER,
+                )
+                || header
+                    == http::HeaderName::from_static(
+                        crate::gateway_credential::GATEWAY_CREDENTIAL_DENIAL_HEADER,
+                    )
+            {
                 return Err(SessionConfigError::Invalid(
                     "connection.attachment_ticket_header conflicts with a reserved gateway credential header",
                 ));

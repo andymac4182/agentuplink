@@ -1,4 +1,5 @@
 mod deletion;
+mod metadata;
 
 use super::Probe;
 
@@ -163,6 +164,9 @@ fn consumer_metadata(value: Value<'_>, expected: &[(&str, i64)]) {
 }
 
 pub(super) async fn check(p: &mut Probe<'_>) {
+    if p.capabilities.version >= super::Version(7, 0, 0) {
+        metadata::check(p).await;
+    }
     p.bulk(
         &["XADD", KEY, "1-0", "kind", "created", "owner", "one"],
         "1-0",

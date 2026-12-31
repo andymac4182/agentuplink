@@ -5,8 +5,8 @@
 //! accepts only a certificate whose public key matches that pending key and a
 //! separately supplied server CA bundle.
 
-use crate::config::{CredentialConfig, DeviceKeyPolicy, RuntimeConfig};
 use crate::ViewerMtlsConfig;
+use crate::config::{CredentialConfig, DeviceKeyPolicy, RuntimeConfig};
 mod viewer_mtls;
 use rcgen::{CertificateParams, DnType, KeyPair, SignatureAlgorithm};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -698,18 +698,11 @@ pub(crate) fn load_viewer_tls_client_config(
     let device = chain
         .first()
         .ok_or_else(|| CredentialError::CertificateUnparseable("device certificate".into()))?;
-    let client_tls = viewer_mtls::client_config(
-        &viewer,
-        device,
-        pinned.server_ca_pem(),
-        now,
-    )?;
+    let client_tls = viewer_mtls::client_config(&viewer, device, pinned.server_ca_pem(), now)?;
     Ok(Some(client_tls))
 }
 
-fn viewer_mtls_config(
-    config: &RuntimeConfig,
-) -> Result<Option<ViewerMtlsConfig>, CredentialError> {
+fn viewer_mtls_config(config: &RuntimeConfig) -> Result<Option<ViewerMtlsConfig>, CredentialError> {
     let connection_pair = match (
         config.connection.tls_client_certificate.as_ref(),
         config.connection.tls_client_key.as_ref(),

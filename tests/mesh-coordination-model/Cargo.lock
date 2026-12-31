@@ -122,22 +122,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
-name = "mesh-coordination"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "redis-transport",
- "tokio",
- "uuid",
-]
-
-[[package]]
 name = "mesh-coordination-model-tests"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "mesh-coordination",
  "mesh-test-support",
+ "meshmallow-coordination",
  "redis-transport",
  "tokio",
  "uuid",
@@ -148,6 +138,16 @@ name = "mesh-test-support"
 version = "0.1.0"
 dependencies = [
  "socket2",
+]
+
+[[package]]
+name = "meshmallow-coordination"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "redis-transport",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

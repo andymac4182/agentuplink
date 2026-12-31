@@ -20,6 +20,7 @@ mod config;
 mod connect;
 /// A device that joined its relay with a connector token.
 pub mod connector;
+pub use connector::oauth;
 pub mod credentials;
 /// The device half of a `computer.v1` (CUA) export (M5 Lane B). Present only
 /// in a build with the non-default `cua` feature.
@@ -43,12 +44,14 @@ pub(crate) mod m2_runtime {
 pub(crate) use tunnel_exit_core::LET_GO_SPREAD;
 pub(crate) use tunnel_exit_core::stream_body;
 
+mod extensions;
 pub use config::FsExportSettings;
 use config::{ExportKind, RuntimeConfig};
 use credentials::{
     CredentialError, load_client_config_for_profile, load_embedded_key_proof_client_config,
     load_viewer_tls_client_config, pinned_or_read,
 };
+pub use extensions::ClientExtensions;
 pub use http_proxy::HttpProxyConfig;
 use std::{
     error::Error,
@@ -58,6 +61,10 @@ use std::{
 };
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+pub use tunnel_exit_core::{
+    GatewayCredentialCallback, GatewayHandshakeRole, HttpExchangeSummary, HttpHandlerFuture,
+    HttpObservation, HttpObserver, ViewerTlsIdentity,
+};
 
 pub use config::{
     CUA_OPT_IN_ENV, CUA_PROFILE_ID, ConnectionConfig, ConnectionTransport, CredentialConfig,
@@ -100,9 +107,6 @@ pub struct ConnectOptions {
     /// Cancellation owned by the caller. Cancelling before or during
     /// admission closes both sockets and joins all connector tasks.
     pub cancellation: CancellationToken,
-    /// Optional host-owned gateway credential callback. It is consulted for
-    /// each configured control/data WebSocket handshake.
-    pub gateway_credential_provider: Option<Arc<dyn GatewayCredentialProvider>>,
 }
 
 impl fmt::Debug for ConnectOptions {
@@ -111,10 +115,6 @@ impl fmt::Debug for ConnectOptions {
             .debug_struct("ConnectOptions")
             .field("config", &self.config)
             .field("cancellation", &self.cancellation)
-            .field(
-                "has_gateway_credential_provider",
-                &self.gateway_credential_provider.is_some(),
-            )
             .finish()
     }
 }
@@ -125,19 +125,7 @@ impl ConnectOptions {
         Self {
             config,
             cancellation: CancellationToken::new(),
-            gateway_credential_provider: None,
         }
-    }
-
-    /// Use a host callback for short-lived gateway credentials. The profile
-    /// must not also name `gateway_credential_file`.
-    #[must_use]
-    pub fn with_gateway_credential_provider(
-        mut self,
-        provider: Arc<dyn GatewayCredentialProvider>,
-    ) -> Self {
-        self.gateway_credential_provider = Some(provider);
-        self
     }
 }
 
@@ -204,6 +192,7 @@ impl ConnectionHandle {
 fn build_device_transport(
     config: &RuntimeConfig,
     session_config: &tunnel_exit_core::SessionConfig,
+    extensions: &ClientExtensions,
 ) -> Result<tunnel_exit_core::DeviceTransport, ClientError> {
     match config.connection.device_auth {
         DeviceAuth::Mtls => {
@@ -223,7 +212,8 @@ fn build_device_transport(
             let viewer_tls =
                 load_viewer_tls_client_config(config, &credentials, std::time::SystemTime::now())
                     .map_err(ClientError::Credential)?
-                    .map(tunnel_exit_core::ViewerTlsIdentity::new);
+                    .map(ViewerTlsIdentity::new)
+                    .or_else(|| extensions.viewer.clone());
             let mut pinned = config.credentials.clone();
             pinned.pinned = Some(credentials);
             let tls = if config.connection.device_auth == DeviceAuth::MtlsAndKeyProof {
@@ -249,7 +239,14 @@ pub async fn connect_with_http_handlers(
     options: ConnectOptions,
     handlers: http_forward::HttpHandlers,
 ) -> Result<ConnectionHandle, ClientError> {
-    connect_and_note_hello(options, handlers, &AtomicBool::new(false), None).await
+    connect_and_note_hello(
+        options,
+        handlers,
+        &ClientExtensions::default(),
+        &AtomicBool::new(false),
+        None,
+    )
+    .await
 }
 
 /// [`connect_with_http_handlers`], setting `hello_sent` just before the HELLO
@@ -257,6 +254,7 @@ pub async fn connect_with_http_handlers(
 pub(crate) async fn connect_and_note_hello(
     options: ConnectOptions,
     handlers: http_forward::HttpHandlers,
+    extensions: &ClientExtensions,
     hello_sent: &AtomicBool,
     pinned_viewer_transport: Option<&tunnel_exit_core::DeviceTransport>,
 ) -> Result<ConnectionHandle, ClientError> {
@@ -265,27 +263,25 @@ pub(crate) async fn connect_and_note_hello(
         return Err(ClientError::Cancelled);
     }
     let session_config = options.config.to_session_config();
+    extensions.validate(&options.config)?;
     let mut transport = match pinned_viewer_transport {
         Some(transport) => transport.clone(),
-        None => build_device_transport(&options.config, &session_config)?,
+        None => build_device_transport(&options.config, &session_config, extensions)?,
     };
-    let credential_provider: Option<Arc<dyn GatewayCredentialProvider>> = match (
-        options.config.gateway_credential_file.as_ref(),
-        options.gateway_credential_provider,
-    ) {
-        (Some(_), Some(_)) => {
-            return Err(ClientError::Config(RuntimeConfigError::Invalid(
-                "configure one gateway credential source: callback or gateway_credential_file",
-            )));
-        }
-        (Some(path), None) => Some(Arc::new(FileGatewayCredentialProvider::new(path.clone()))),
-        (None, provider) => provider,
-    };
+    let credential_provider: Option<Arc<dyn GatewayCredentialProvider>> =
+        match &options.config.gateway_credential_file {
+            Some(path) => Some(Arc::new(FileGatewayCredentialProvider::new(path.clone()))),
+            None => extensions.gateway_provider.clone(),
+        };
     if let Some(provider) = credential_provider {
         transport = transport
             .with_gateway_credential_provider(&session_config, provider)
             .map_err(ClientError::from)?;
     }
+    if let Some(callback) = &extensions.gateway {
+        transport = transport.with_gateway_credential_callback(callback.clone());
+    }
+    let handlers = extensions.handlers(handlers)?;
     let registry = http_forward::SessionServiceRegistry::from_config(&options.config, handlers);
     let core_options = tunnel_exit_core::SessionConnectOptions {
         config: session_config,
@@ -306,10 +302,27 @@ pub(crate) async fn connect_and_note_hello(
 /// Connect the control/data pair, perform HELLO/WELCOME and DATA_READY, then
 /// return a handle for the running session actor.
 pub async fn connect(options: ConnectOptions) -> Result<ConnectionHandle, ClientError> {
+    connect_with_extensions(options, ClientExtensions::default()).await
+}
+
+/// Connect once with host-supplied credentials and handlers. The core
+/// manages both WebSockets, device proof and data rotation. Use
+/// [`supervisor::run_with_extensions`] for managed reconnects.
+pub async fn connect_with_extensions(
+    options: ConnectOptions,
+    extensions: ClientExtensions,
+) -> Result<ConnectionHandle, ClientError> {
     let handlers = http_forward::HttpHandlers::new()
         .with_proxy_exports(&options.config)
         .map_err(|error| ClientError::Config(config::RuntimeConfigError::Invalid(error)))?;
-    connect_and_note_hello(options, handlers, &AtomicBool::new(false), None).await
+    connect_and_note_hello(
+        options,
+        handlers,
+        &extensions,
+        &AtomicBool::new(false),
+        None,
+    )
+    .await
 }
 
 /// The fixed message of a key-proof handshake refused for the TLS version.

@@ -35,8 +35,8 @@ use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 use tunnel_catalog::{ApprovedJwk, Catalog, MemoryCatalog, OidcConfig, OidcVerifier};
 use tunnel_exit_node::{
-    ConnectCancellation, ConnectConfig, ConnectionConfig, CredentialConfig, DeviceAuth,
-    LocalExport, LocalExportKind, ReconnectConfig,
+    ClientExtensions, ConnectCancellation, ConnectConfig, ConnectionConfig, CredentialConfig,
+    DeviceAuth, GatewayHandshakeRole, LocalExport, LocalExportKind, ReconnectConfig,
     credentials::PinnedCredentials,
     supervisor::{
         self, Cause, Event, Observer, OfflineStop, StopChannel, StopHandle, StopRequest,
@@ -418,7 +418,18 @@ struct Embedded {
 impl Embedded {
     /// Spawn the library supervisor.  `tokio::spawn` is part of the test:
     /// the loop's future must be `Send` for a host to run it this way.
-    async fn start<S>(options: SupervisorOptions, mut stop: S) -> Self
+    async fn start<S>(options: SupervisorOptions, stop: S) -> Self
+    where
+        S: supervisor::StopSource + Send + 'static,
+    {
+        Self::start_with(options, stop, None).await
+    }
+
+    async fn start_with<S>(
+        options: SupervisorOptions,
+        mut stop: S,
+        extensions: Option<ClientExtensions>,
+    ) -> Self
     where
         S: supervisor::StopSource + Send + 'static,
     {
@@ -428,8 +439,15 @@ impl Embedded {
             events: events_tx,
             status: status_tx,
         };
-        let task =
-            tokio::spawn(async move { supervisor::run(options, &mut stop, &mut observer).await });
+        let task = tokio::spawn(async move {
+            match extensions {
+                Some(extensions) => {
+                    supervisor::run_with_extensions(options, extensions, &mut stop, &mut observer)
+                        .await
+                }
+                None => supervisor::run(options, &mut stop, &mut observer).await,
+            }
+        });
         let status = timeout(BUDGET, status_rx.recv())
             .await
             .expect("the status channel is handed over before anything else")
@@ -552,10 +570,27 @@ async fn the_library_supervisor_serves_with_pinned_credentials_and_stops_in_orde
 async fn the_library_supervisor_reconnects_after_its_connections_are_dropped() {
     let deployment = deploy(&["localhost"]).await;
     let (stop, source) = embedder_stop();
-    let mut embedded = Embedded::start(deployment.options(), source).await;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let observed = counts.clone();
+    let extensions =
+        ClientExtensions::default().with_gateway_credential_callback(Arc::new(move |_, role| {
+            let index = match role {
+                GatewayHandshakeRole::Control => 0,
+                GatewayHandshakeRole::Data => 1,
+            };
+            let attempt = observed[index].fetch_add(1, Ordering::SeqCst);
+            Some((
+                "x-example-gateway".into(),
+                format!("fixture-{index}-{attempt}"),
+            ))
+        }));
+    let mut embedded = Embedded::start_with(deployment.options(), source, Some(extensions)).await;
 
     let first = embedded.ready().await;
     deployment.expect_echo(b"before the drop").await;
+    let before = counts.each_ref().map(|count| count.load(Ordering::SeqCst));
+    assert!(before.into_iter().all(|count| count > 0));
 
     deployment.drop_device_connections();
 
@@ -634,6 +669,9 @@ async fn the_library_supervisor_reconnects_after_its_connections_are_dropped() {
     assert!(status.attempt.is_some(), "the session follows a retry");
 
     deployment.expect_echo(b"after the reconnect").await;
+    for (count, first) in counts.iter().zip(before) {
+        assert!(count.load(Ordering::SeqCst) > first);
+    }
 
     stop.request();
     let (result, seen) = embedded.join().await;

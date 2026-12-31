@@ -417,7 +417,6 @@ async fn run_actual_path_inner(
                 .config
                 .clone(),
             cancellation: tokio_util::sync::CancellationToken::new(),
-            gateway_credential_provider: None,
         }),
     )
     .await

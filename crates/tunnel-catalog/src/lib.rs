@@ -24,8 +24,8 @@ pub use caller::{
     MAX_CALLER_CREDENTIAL_BYTES, TrustedCallerContext, UpgradeRequirement,
 };
 pub use caller_compat::{
-    CallerAuthenticator, CallerVerifier, RequestCredentials, VerifiedCaller, has_request_credentials,
-    is_request_credential,
+    CallerAuthenticator, CallerVerifier, RequestCredentials, VerifiedCaller,
+    has_request_credentials, is_request_credential,
 };
 pub use cluster::{attachment_locator_matches, ticket_digest};
 pub use error::{

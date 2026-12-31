@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+from functools import cache
 import hashlib
 import json
 import os
@@ -628,7 +629,7 @@ def metadata(cargo: str, root: Path, env: dict[str, str]) -> dict:
 
 
 def activated_features(document: dict) -> dict[str, set[str]]:
-    names_by_id = {package["id"]: package["name"] for package in document.get("packages", [])}
+    names_by_id = {package["id"]: source_package_name(package["name"]) for package in document.get("packages", [])}
     result: dict[str, set[str]] = {}
     for node in document.get("resolve", {}).get("nodes", []):
         package_name = names_by_id.get(node["id"])
@@ -654,7 +655,7 @@ def normal_trees(
     if target:
         args += ["--target", target]
     for name in sorted(packages):
-        args += ["-p", name]
+        args += ["-p", registered_package_name(name)]
     output = run(cargo, args, root, env)
     return parse_normal_trees(output, packages, root)
 
@@ -675,7 +676,7 @@ def parse_normal_trees(
         match = TREE_LINE.match(line)
         if not match:
             raise GateError(f"unrecognized cargo tree line: {line[:120]}")
-        depth, name = int(match[1]), match[2]
+        depth, name = int(match[1]), source_package_name(match[2])
         if depth == 0:
             if name not in packages or name in trees:
                 raise GateError(f"unexpected or duplicate cargo tree root: {name}")
@@ -772,7 +773,7 @@ def manifest(fixture: Fixture) -> str:
         features = json.dumps(fixture.features.get(name, ()))
         default = json.dumps(name not in fixture.no_default_features)
         lines.append(
-            f"{name} = {{ path = {path}, version = {version}, "
+            f"{name} = {{ package = {json.dumps(registered_package_name(name))}, path = {path}, version = {version}, "
             f"default-features = {default}, features = {features} }}"
         )
     for name in fixture.registry:
@@ -835,7 +836,7 @@ def check_fixture(
         drift = sorted(record for record in resolved if record[2] and record[2].startswith("registry+") and record not in allowed)
         if drift:
             raise GateError("offline lock selected unrecorded packages: " + ", ".join(f"{n} {v}" for n, v, _, _ in drift))
-        packages = {package["name"] for package in document.get("packages", [])}
+        packages = {source_package_name(package["name"]) for package in document.get("packages", [])}
         missing = set(fixture.dependencies) - packages
         if missing:
             raise GateError(f"{fixture.name}: metadata omitted {', '.join(sorted(missing))}")
@@ -1097,13 +1098,24 @@ def persistent_target(path: Path, context: dict[str, object]):
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
-def workspace_mesh_inventory() -> dict[str, list[str]]:
+@cache
+def workspace_mesh_inventory() -> dict[str, list[str] | dict[str, str]]:
     try:
         workspace = tomllib.loads(WORKSPACE_MANIFEST.read_text(encoding="utf-8"))["workspace"]
         inventory = workspace["metadata"]["mesh-libraries"]
     except (KeyError, OSError, tomllib.TOMLDecodeError) as error:
         raise GateError(f"cannot read workspace mesh-library inventory: {error}") from error
-    return {name: list(values) for name, values in sorted(inventory.items())}
+    return dict(sorted(inventory.items()))
+
+
+def registered_package_name(source_name: str) -> str:
+    return workspace_mesh_inventory().get("package-names", {}).get(source_name, source_name)
+
+
+@cache
+def source_package_name(package_name: str) -> str:
+    registered = workspace_mesh_inventory().get("package-names", {})
+    return next((source for source, name in registered.items() if name == package_name), package_name)
 
 
 def print_profile(report: dict[str, object], toolchain: str) -> None:

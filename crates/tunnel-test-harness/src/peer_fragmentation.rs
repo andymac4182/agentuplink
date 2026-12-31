@@ -26,7 +26,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 use tunnel_catalog::{
-    CallerKind, CallerPrincipal, MemoryCatalog, OwnerToken, SharedCatalog, VerifiedCallerContext as VerifiedCaller,
+    CallerKind, CallerPrincipal, MemoryCatalog, OwnerToken, SharedCatalog,
+    VerifiedCallerContext as VerifiedCaller,
 };
 use tunnel_cluster::{
     envelope::{

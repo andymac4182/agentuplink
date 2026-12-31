@@ -143,6 +143,47 @@ pub(super) async fn check(p: &mut Probe<'_>) {
         .await;
     p.integer(&["ZCARD", "ranked:lex"], 1).await;
 
+    if p.supports("ZRANDMEMBER") {
+        let key = "ranked:random";
+        p.integer(
+            &["ZADD", key, "1", "alpha", "2", "bravo", "3", "charlie"],
+            3,
+        )
+        .await;
+        let reply = p.run(&["ZRANDMEMBER", key, "3", "WITHSCORES"]).await;
+        let redis_transport::Value::Array(mut entries) = reply.value() else {
+            panic!("ZRANDMEMBER WITHSCORES should return a RESP2 array");
+        };
+        assert_eq!(entries.len(), 6, "ZRANDMEMBER WITHSCORES pair count");
+        let mut scored = Vec::with_capacity(3);
+        while let Some(member) = entries.next() {
+            let Some(score) = entries.next() else {
+                panic!("ZRANDMEMBER WITHSCORES should return member-score pairs");
+            };
+            let redis_transport::Value::Bulk(member) = member else {
+                panic!("ZRANDMEMBER member should be a RESP2 bulk string");
+            };
+            let redis_transport::Value::Bulk(score) = score else {
+                panic!("ZRANDMEMBER score should be a RESP2 bulk string");
+            };
+            scored.push((member, score));
+        }
+        scored.sort_unstable();
+        assert_eq!(
+            scored,
+            vec![
+                (b"alpha".as_slice(), b"1".as_slice()),
+                (b"bravo".as_slice(), b"2".as_slice()),
+                (b"charlie".as_slice(), b"3".as_slice()),
+            ],
+            "ZRANDMEMBER WITHSCORES contents"
+        );
+        p.status(&["SET", "ranked:random:wrongtype", "string"], "OK")
+            .await;
+        p.server_error(&["ZRANDMEMBER", "ranked:random:wrongtype"], "WRONGTYPE")
+            .await;
+    }
+
     p.integer(&["ZADD", "ranked:union:a", "1", "a", "2", "shared"], 2)
         .await;
     p.integer(&["ZADD", "ranked:union:b", "3", "b", "4", "shared"], 2)
@@ -383,6 +424,61 @@ pub(super) async fn check(p: &mut Probe<'_>) {
             "ASC",
         ],
         &["Palermo", "Catania"],
+    )
+    .await;
+    p.array(
+        &[
+            "GEORADIUS_RO",
+            "ranked:geo",
+            "13.361389",
+            "38.115556",
+            "200",
+            "km",
+            "COUNT",
+            "1",
+            "ASC",
+        ],
+        &["Palermo"],
+    )
+    .await;
+    p.array(
+        &[
+            "GEORADIUSBYMEMBER_RO",
+            "ranked:geo",
+            "Palermo",
+            "200",
+            "km",
+            "COUNT",
+            "1",
+            "ASC",
+        ],
+        &["Palermo"],
+    )
+    .await;
+    p.integer(&["ZCARD", "ranked:geo"], 2).await;
+    p.status(&["SET", "ranked:geo:wrongtype", "string"], "OK")
+        .await;
+    p.server_error(
+        &[
+            "GEORADIUS_RO",
+            "ranked:geo:wrongtype",
+            "13.361389",
+            "38.115556",
+            "200",
+            "km",
+        ],
+        "WRONGTYPE",
+    )
+    .await;
+    p.server_error(
+        &[
+            "GEORADIUSBYMEMBER_RO",
+            "ranked:geo:wrongtype",
+            "Palermo",
+            "200",
+            "km",
+        ],
+        "WRONGTYPE",
     )
     .await;
 

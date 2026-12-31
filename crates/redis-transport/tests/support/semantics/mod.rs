@@ -3,17 +3,23 @@ use redis_transport::{Error, Kind, Place, Reply, Request, Sent, Shared, Stage, V
 use super::LiveLease;
 use tokio::time::Instant;
 
+mod arrays;
 mod capabilities;
 mod collections;
+mod expect;
 mod hash_expiry;
 mod keyspace;
 mod leased;
+mod path_hash;
 mod ranked;
+mod scan;
 mod scripting;
 mod streams;
 mod strings;
+mod vector_set;
 
 use capabilities::{Capabilities, Version};
+use expect::{array, bulk, bulks, integer, optional_bulks};
 
 enum Client<'a> {
     Shared(&'a Shared),
@@ -41,31 +47,50 @@ async fn run(mut client: Client<'_>, lane: &str) {
     streams::check(probe).await;
     ranked::check(probe).await;
     collections::check(probe).await;
+    for command in ["ZRANDMEMBER", "SDIFFCARD", "SUNIONCARD"] {
+        if probe.supports(command) {
+            println!("RESP2 {command} passed on {lane} lane");
+        }
+    }
     hash_expiry::check(probe).await;
+    if probe.capabilities.supports_all(capabilities::ARRAYS) {
+        arrays::check(probe).await;
+        println!("RESP2 arrays passed on {lane} lane");
+    }
+    if probe.capabilities.supports_all(capabilities::PATH_HASHES) {
+        path_hash::check(probe).await;
+        println!("RESP2 path hashes passed on {lane} lane");
+    }
+    if probe.capabilities.supports_all(capabilities::VECTOR_SETS) {
+        vector_set::check(probe).await;
+        println!("RESP2 vector sets passed on {lane} lane");
+    }
     // Read-only script variants, functions and blocking multi-pop require Redis 7.
     if probe.capabilities.version >= Version(7, 0, 0) {
         strings::check(probe).await;
+        for command in [
+            "DELEX",
+            "DELIFEQ",
+            "DIGEST",
+            "INCREX",
+            "MSETEX",
+            "XCFGSET",
+            "XIDMPRECORD",
+            "XNACK",
+        ] {
+            if probe.supports(command) {
+                println!("RESP2 {command} passed on {lane} lane");
+            }
+        }
+        println!("RESP2 SUBSTR and XSETID passed on {lane} lane");
         keyspace::check(probe).await;
+        println!("RESP2 keyspace and binary DUMP/RESTORE passed on {lane} lane");
         scripting::check(probe).await;
         if matches!(probe.client, Client::Leased(_)) {
             leased::check(probe).await;
         }
     } else {
         println!("Skipping Redis 7 strings, keyspace, scripts and blocking cases on {lane} lane");
-    }
-}
-
-fn array<'a>(value: Value<'a>, command: &str) -> Vec<Value<'a>> {
-    match value {
-        Value::Array(values) => values.collect(),
-        _ => panic!("{command} should return a RESP2 array"),
-    }
-}
-
-fn bulk<'a>(value: Value<'a>, command: &str) -> &'a [u8] {
-    match value {
-        Value::Bulk(bytes) => bytes,
-        _ => panic!("{command} array item should be a RESP2 bulk string"),
     }
 }
 
@@ -125,6 +150,15 @@ impl Client<'_> {
         expected: Place,
     ) -> Result<Reply, Error> {
         let request = Request::new(command).args(arguments.iter().copied());
+        self.execute_request(command, request, expected).await
+    }
+
+    async fn execute_request(
+        &mut self,
+        command: &str,
+        request: Request,
+        expected: Place,
+    ) -> Result<Reply, Error> {
         assert_eq!(
             request.place(),
             expected,
@@ -166,10 +200,12 @@ impl Probe<'_> {
 
     async fn integer(&mut self, words: &[&str], expected: i64) {
         let reply = self.run(words).await;
-        let Value::Integer(actual) = reply.value() else {
-            panic!("{} should return a RESP2 integer", words[0]);
-        };
-        assert_eq!(actual, expected, "{} integer reply", words[0]);
+        assert_eq!(
+            integer(reply.value(), words[0]),
+            expected,
+            "{} integer reply",
+            words[0]
+        );
     }
 
     async fn bulk(&mut self, words: &[&str], expected: &str) {
@@ -211,17 +247,5 @@ impl Probe<'_> {
     async fn array(&mut self, words: &[&str], expected: &[&str]) {
         let reply = self.run(words).await;
         bulks(reply.value(), words[0], expected);
-    }
-}
-
-fn bulks(value: Value<'_>, command: &str, expected: &[&str]) {
-    let values = array(value, command);
-    assert_eq!(values.len(), expected.len(), "{command} array length");
-    for (value, expected) in values.into_iter().zip(expected) {
-        assert_eq!(
-            bulk(value, command),
-            expected.as_bytes(),
-            "{command} array value"
-        );
     }
 }

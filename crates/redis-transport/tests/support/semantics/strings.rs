@@ -1,4 +1,4 @@
-use super::{Probe, array};
+use super::{Probe, array, integer as integer_reply};
 
 use redis_transport::Value;
 
@@ -10,7 +10,11 @@ const BINARY: &str = "semantics:strings:binary\0key";
 
 pub(super) async fn check(p: &mut Probe<'_>) {
     check_values(p).await;
+    check_conditional_strings(p).await;
     check_counters(p).await;
+    if p.supports("INCREX") {
+        check_bounded_increment(p).await;
+    }
     check_ranges(p).await;
     check_common_subsequence(p).await;
     check_bitmaps(p).await;
@@ -235,6 +239,8 @@ async fn check_ranges(p: &mut Probe<'_>) {
     mget(reply.value(), &[Some(b"A\0B\0C"), Some(b"one")]);
     let reply = p.run(&["GETRANGE", BINARY, "1", "3"]).await;
     bulk(reply.value(), b"\0B\0", "GETRANGE");
+    let reply = p.run(&["SUBSTR", BINARY, "1", "3"]).await;
+    bulk(reply.value(), b"\0B\0", "SUBSTR");
     let reply = p.run(&["GETRANGE", BINARY, "-2", "-1"]).await;
     bulk(reply.value(), b"\0C", "GETRANGE negative indexes");
 
@@ -395,4 +401,88 @@ async fn check_bitmaps(p: &mut Probe<'_>) {
         &[Some(0)],
         "BITFIELD_RO after rejected write",
     );
+}
+
+async fn check_conditional_strings(p: &mut Probe<'_>) {
+    let key = "semantics:strings:delete";
+    if p.supports("DELEX") {
+        p.status(&["SET", key, "equal"], "OK").await;
+        p.integer(&["DELEX", key, "IFEQ", "other"], 0).await;
+        p.bulk(&["GET", key], "equal").await;
+        p.integer(&["DELEX", key, "IFEQ", "equal"], 1).await;
+        p.null(&["GET", key]).await;
+    }
+    if p.supports("DELIFEQ") {
+        p.status(&["SET", key, "equal"], "OK").await;
+        p.integer(&["DELIFEQ", key, "other"], 0).await;
+        p.bulk(&["GET", key], "equal").await;
+        p.integer(&["DELIFEQ", key, "equal"], 1).await;
+        p.null(&["GET", key]).await;
+    }
+    if p.supports("DIGEST") {
+        p.null(&["DIGEST", key]).await;
+        p.status(&["SET", key, "payload"], "OK").await;
+        p.bulk(&["DIGEST", key], "32fe61f05b2d8d7b").await;
+        if p.supports("DELEX") {
+            p.integer(&["DELEX", key, "IFDEQ", "0000000000000000"], 0)
+                .await;
+            p.bulk(&["GET", key], "payload").await;
+            p.integer(&["DELEX", key, "IFDEQ", "32fe61f05b2d8d7b"], 1)
+                .await;
+            p.null(&["GET", key]).await;
+        }
+    }
+    if p.supports("MSETEX") {
+        check_msetex(p).await;
+    }
+}
+
+async fn check_msetex(p: &mut Probe<'_>) {
+    let (first, second, missing) = (
+        "semantics:strings:msetex:first",
+        "semantics:strings:msetex:second",
+        "semantics:strings:msetex:missing",
+    );
+    p.integer(
+        &[
+            "MSETEX", "2", first, "one", second, "two", "NX", "PX", "600000",
+        ],
+        1,
+    )
+    .await;
+    p.integer(
+        &["MSETEX", "2", first, "changed", missing, "added", "NX"],
+        0,
+    )
+    .await;
+    let reply = p.run(&["MGET", first, second, missing]).await;
+    mget(reply.value(), &[Some(b"one"), Some(b"two"), None]);
+    let expiry = integer_reply(p.run(&["PEXPIRETIME", first]).await.value(), "PEXPIRETIME");
+    assert!(expiry > 0);
+    p.integer(
+        &[
+            "MSETEX", "2", first, "new-one", second, "new-two", "XX", "KEEPTTL",
+        ],
+        1,
+    )
+    .await;
+    let reply = p.run(&["MGET", first, second]).await;
+    mget(reply.value(), &[Some(b"new-one"), Some(b"new-two")]);
+    p.integer(&["PEXPIRETIME", first], expiry).await;
+    p.integer(&["PEXPIRETIME", second], expiry).await;
+}
+
+async fn check_bounded_increment(p: &mut Probe<'_>) {
+    let key = "semantics:strings:bounded-increment";
+    p.status(&["SET", key, "5"], "OK").await;
+    let reply = p.run(&["INCREX", key, "BYINT", "3", "UBOUND", "6"]).await;
+    integers(reply.value(), &[Some(5), Some(0)], "INCREX beyond bound");
+    p.bulk(&["GET", key], "5").await;
+    let reply = p
+        .run(&["INCREX", key, "BYINT", "3", "UBOUND", "6", "SATURATE"])
+        .await;
+    integers(reply.value(), &[Some(6), Some(1)], "INCREX saturated");
+    p.array(&["INCREX", key, "BYFLOAT", "0.25"], &["6.25", "0.25"])
+        .await;
+    p.bulk(&["GET", key], "6.25").await;
 }

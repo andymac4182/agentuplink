@@ -22,7 +22,9 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
 use tokio::time::{sleep, timeout};
-use tunnel_catalog::{CallerKind, CallerPrincipal, OidcVerifier, OwnerToken, VerifiedCallerContext as VerifiedCaller};
+use tunnel_catalog::{
+    CallerKind, CallerPrincipal, OidcVerifier, OwnerToken, VerifiedCallerContext as VerifiedCaller,
+};
 use tunnel_cluster::envelope::{
     ConsumerStreamsRequest, Destination, ForwardedCallerContext, InternalRequest, InternalRoute,
     RequestEnvelope,

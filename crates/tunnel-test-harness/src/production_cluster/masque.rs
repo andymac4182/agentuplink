@@ -232,7 +232,6 @@ async fn connect_device(
         tunnel_exit_node::connect(ConnectOptions {
             config: profile.config.clone(),
             cancellation: CancellationToken::new(),
-            gateway_credential_provider: None,
         }),
     )
     .await

@@ -74,7 +74,9 @@ use crate::runtime::StreamTerminalCause;
 use tunnel_http_bridge::{CarrierEvent, CarrierReader as _, CarrierWriter as _};
 
 use tokio::sync::OwnedSemaphorePermit;
-use tunnel_catalog::{CallerAuthError, CallerRequestContext, CallerRoute, VerifiedCallerContext as VerifiedCaller};
+use tunnel_catalog::{
+    CallerAuthError, CallerRequestContext, CallerRoute, VerifiedCallerContext as VerifiedCaller,
+};
 
 use super::{
     CallerRequestExtensions, HttpState, NotEntered, caller_credentials, caller_request_extensions,

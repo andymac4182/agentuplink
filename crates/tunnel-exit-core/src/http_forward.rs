@@ -7,6 +7,9 @@
 //! in `tunnel-exit-node` and plug into these interfaces without widening the
 //! core runtime's dependency graph.
 
+mod observe;
+pub use observe::{HttpExchangeSummary, HttpObservation, HttpObserver};
+
 use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
@@ -277,6 +280,11 @@ pub trait StreamExporter: Send + Sync + std::fmt::Debug {
 /// when the session ends, keeping one deterministic teardown owner for child
 /// processes and sessions even when read-only diagnostics handles survive.
 pub trait ServiceRegistry: Send + Sync + std::fmt::Debug {
+    /// Optional host instrumentation. Independent of diagnostics retention.
+    fn http_observer(&self) -> Option<&HttpObserver> {
+        None
+    }
+
     /// Look up an `http-forward/1` export registered for `service_id`.
     fn http_export(&self, service_id: &str) -> Option<HttpExport>;
 
@@ -324,6 +332,7 @@ pub trait ServiceRegistry: Send + Sync + std::fmt::Debug {
 /// drops it when the session ends.
 #[derive(Debug, Default)]
 pub struct ServiceHandlers {
+    observer: Option<HttpObserver>,
     http: BTreeMap<String, HttpExport>,
     streams: BTreeMap<String, Arc<dyn StreamExporter>>,
     diagnostics: DeviceHttpDiagnostics,
@@ -333,6 +342,13 @@ impl ServiceHandlers {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Observe every HTTP exchange through this registry.
+    #[must_use]
+    pub fn with_http_observer(mut self, observer: HttpObserver) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Register an `http-forward/1` handler for `service_id`.
@@ -367,6 +383,10 @@ impl ServiceHandlers {
 }
 
 impl ServiceRegistry for ServiceHandlers {
+    fn http_observer(&self) -> Option<&HttpObserver> {
+        self.observer.as_ref()
+    }
+
     fn http_export(&self, service_id: &str) -> Option<HttpExport> {
         self.http.get(service_id).cloned()
     }
@@ -590,6 +610,7 @@ async fn actor_reply<S: ActorSink, T>(sink: &S, receiver: &mut oneshot::Receiver
 
 /// Writes the bridge's response direction to the connector actor.
 pub(crate) struct DeviceWriter<S> {
+    pub(crate) observation: Option<Arc<observe::Exchange>>,
     pub(crate) sink: S,
     pub(crate) stream_id: u64,
 }
@@ -602,6 +623,8 @@ impl<S: ActorSink> DeviceWriter<S> {
     ) -> impl Future<Output = Result<(), CarrierClosed>> + Send + use<S> {
         let sink = self.sink.clone();
         let stream_id = self.stream_id;
+        let observation = self.observation.clone();
+        let bytes = data.len();
         async move {
             let (reply, mut receiver) = oneshot::channel();
             if !sink
@@ -616,7 +639,12 @@ impl<S: ActorSink> DeviceWriter<S> {
                 return Err(CarrierClosed);
             }
             match actor_reply(&sink, &mut receiver).await {
-                Some(true) => Ok(()),
+                Some(true) => {
+                    if let Some(observation) = observation {
+                        observation.response(bytes);
+                    }
+                    Ok(())
+                }
                 _ => Err(CarrierClosed),
             }
         }
@@ -682,6 +710,7 @@ impl<S: ActorSink> CarrierWriter for DeviceWriter<S> {
 /// Reads the bridge's request direction from the connector actor.
 /// Cancel-safe: an outstanding read survives a dropped `next` future.
 pub(crate) struct DeviceReader<S> {
+    pub(crate) observation: Option<Arc<observe::Exchange>>,
     pub(crate) sink: S,
     pub(crate) stream_id: u64,
     pub(crate) signal: ResetSignal,
@@ -719,6 +748,11 @@ impl<S: ActorSink> CarrierReader for DeviceReader<S> {
                     .await
                     .unwrap_or(DeviceRead::Closed);
                 self.pending = None;
+                if let Some(observation) = &self.observation
+                    && let DeviceRead::Data(data) | DeviceRead::Last(data) = &read
+                {
+                    observation.request(data.len());
+                }
                 match read {
                     DeviceRead::Data(data) if data.is_empty() => {}
                     DeviceRead::Data(data) => return CarrierEvent::Data(Bytes::from(data)),
@@ -821,6 +855,7 @@ mod stranded_reply_tests {
     #[tokio::test]
     async fn a_stranded_write_behind_an_exited_actor_reports_carrier_closed() {
         let mut writer = DeviceWriter {
+            observation: None,
             sink: StrandingSink::new(),
             stream_id: 1,
         };
@@ -835,6 +870,7 @@ mod stranded_reply_tests {
     #[tokio::test]
     async fn a_stranded_finish_behind_an_exited_actor_reports_carrier_closed() {
         let mut writer = DeviceWriter {
+            observation: None,
             sink: StrandingSink::new(),
             stream_id: 1,
         };
@@ -847,6 +883,7 @@ mod stranded_reply_tests {
     #[tokio::test]
     async fn a_stranded_reset_behind_an_exited_actor_returns() {
         let mut writer = DeviceWriter {
+            observation: None,
             sink: StrandingSink::new(),
             stream_id: 1,
         };
@@ -863,6 +900,7 @@ mod stranded_reply_tests {
     async fn a_stranded_read_behind_an_exited_actor_reports_closed() {
         let (_notifier, signal) = reset_signal_pair();
         let mut reader = DeviceReader {
+            observation: None,
             sink: StrandingSink::new(),
             stream_id: 1,
             signal,

@@ -69,3 +69,52 @@ The gateway must enforce its own credential requirement. See the
 
 No alternate header is configured by default, so existing deployments keep
 their current ticket format and request headers.
+
+## Embed a client in a Rust application
+
+For interactive user sign-in see [OAuth device authorization](device-authorization.md).
+
+Use [`ClientExtensions`](../crates/tunnel-exit-node/src/extensions.rs) with
+`tunnel_exit_node::connect_with_extensions` for a single session or
+`tunnel_exit_node::supervisor::run_with_extensions` for managed reconnects.
+The supervisor owns session setup, backoff, cancellation and shutdown.
+The transport owns device proof, attachment tickets, rotation and replay.
+The application supplies its profile, trust configuration and local services.
+
+For a gateway that requires only viewer mTLS, omit the credential callback.
+This example also supplies a host HTTP service and a separate gateway field.
+
+```rust,ignore
+use std::sync::Arc;
+use tunnel_exit_node::{ClientExtensions, ViewerTlsIdentity, supervisor};
+
+let extensions = ClientExtensions::default()
+    .with_viewer_identity(ViewerTlsIdentity::new(viewer_tls))
+    .with_gateway_credential_callback(Arc::new(move |_url, role| {
+        credential_cache.current(role)
+            .map(|value| ("x-example-gateway".to_owned(), value))
+    }))
+    .with_http_export("reports", move || reports.new_http_export())?;
+
+supervisor::run_with_extensions(options, extensions, &mut stop, &mut observer).await?;
+```
+
+Here `viewer_tls` is an `Arc<rustls::ClientConfig>` with server verification
+and client authentication configured by the host. Use the WebSocket key-proof
+profile and omit both viewer paths. The independent device credentials can also
+be pinned in memory with `PinnedCredentials::from_pem`. The supervisor keeps
+the viewer configuration across retries. Credential callbacks run for each
+matching handshake, including replacement data sockets. A callback returning
+`None` omits its field. A gateway that requires this field must refuse its
+absence. Refresh credentials outside the synchronous callback.
+
+The profile must declare `reports` as an HTTP forward service with no built-in
+handler. The factory returns a fresh `Some(HttpExport)` for each connection
+attempt. Returning `None` fails setup. An undeclared service, a second factory
+for the same service or an attempt to replace a built-in handler is rejected.
+Leave an ordinary proxy in the profile to use it unchanged.
+
+See the [loopback HTTP test](../crates/tunnel-test-harness/tests/embedded_http_mount.rs)
+for both profile and in-memory connections, and the
+[supervisor test](../crates/tunnel-test-harness/tests/e1_supervisor_library.rs)
+for credential refresh after a disconnect.

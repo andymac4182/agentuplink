@@ -163,10 +163,12 @@ compatibility = ["mesh-redis"]
 fixtures = ["mesh-test-support"]
 protocol-patches = ["h3", "h3-quinn", "quinn-proto"]
 
-registry-libraries = ["mesh-cache", "ninep-wire"]
+registry-libraries = ["mesh-cache", "mesh-coordination", "mesh-http", "ninep-wire", "redis-transport"]
 
 [workspace.metadata.mesh-libraries.package-names]
 mesh-cache = "meshmallow-cache"
+mesh-coordination = "meshmallow-coordination"
+mesh-http = "meshmallow-http"
 
 [workspace.package]
 version = "0.1.0"

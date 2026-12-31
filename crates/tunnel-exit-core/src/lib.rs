@@ -92,11 +92,12 @@ pub use gateway_credential::{
     GatewayHandshakeRequest, GatewaySocketRole,
 };
 pub use http_forward::{
-    DefaultStatusProjection, DeviceHttpDiagnostics, DeviceHttpExchangeRecord, HttpBody, HttpExport,
-    HttpHandler, HttpHandlerError, HttpHandlerFuture, MAX_DEVICE_HTTP_RECORDS,
-    NoopStatusProjection, PreparedStreamExchange, ServiceHandlers, ServiceRegistry,
-    StatusProjection, StreamAuthorityHandle, StreamBodyZstd, StreamExchangeReport,
-    StreamExchangeRunner, StreamExchangeStats, StreamExportCounters, StreamExporter,
+    DefaultStatusProjection, DeviceHttpDiagnostics, DeviceHttpExchangeRecord, HttpBody,
+    HttpExchangeSummary, HttpExport, HttpHandler, HttpHandlerError, HttpHandlerFuture,
+    HttpObservation, HttpObserver, MAX_DEVICE_HTTP_RECORDS, NoopStatusProjection,
+    PreparedStreamExchange, ServiceHandlers, ServiceRegistry, StatusProjection,
+    StreamAuthorityHandle, StreamBodyZstd, StreamExchangeReport, StreamExchangeRunner,
+    StreamExchangeStats, StreamExportCounters, StreamExporter,
 };
 pub use m2_runtime::HttpPoolScope;
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
@@ -1200,9 +1201,7 @@ async fn open_socket_noting_refusal(
             .or_else(|| upgrade_refusal(error).map(Into::into));
     }
     let (socket, response) = outcome.map_err(|error| match tls_refusal(&error) {
-        None if gateway_credential_sent
-            && gateway_credential_denied(&error) =>
-        {
+        None if gateway_credential_sent && gateway_credential_denied(&error) => {
             CoreError::GatewayCredentialDenied
         }
         None if connection_limit_retry_after_ms(&error).is_some() => CoreError::ConnectionLimit {
@@ -3791,16 +3790,18 @@ mod ticket_header_tests {
             assert_eq!(credential.value, "short-lived");
         }
         let other = url::Url::parse("wss://other.example.invalid/v1/tunnel/data").expect("other");
-        assert!(transport
-            .gateway_credential(
-                &other,
-                DATA_SUBPROTOCOL,
-                tokio::time::Instant::now() + Duration::from_secs(1),
-                &cancellation,
-            )
-            .await
-            .expect("out-of-scope origin is ignored")
-            .is_none());
+        assert!(
+            transport
+                .gateway_credential(
+                    &other,
+                    DATA_SUBPROTOCOL,
+                    tokio::time::Instant::now() + Duration::from_secs(1),
+                    &cancellation,
+                )
+                .await
+                .expect("out-of-scope origin is ignored")
+                .is_none()
+        );
         assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

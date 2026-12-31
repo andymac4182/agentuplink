@@ -509,8 +509,7 @@ impl DeviceTransport {
         deadline: Instant,
         cancellation: &CancellationToken,
     ) -> Result<Option<GatewayHandshakeCredential>, ClientError> {
-        if self.gateway_credential_provider.is_some()
-            && self.gateway_credential_callback.is_some()
+        if self.gateway_credential_provider.is_some() && self.gateway_credential_callback.is_some()
         {
             return Err(ClientError::Invalid(
                 "configure one gateway credential source: callback or provider",
@@ -523,8 +522,8 @@ impl DeviceTransport {
                 "viewer TLS identity target is outside its configured origin",
             ));
         }
-        let enforce_scope = self.gateway_credential_provider.is_some()
-            || self.client_auth_origin.is_some();
+        let enforce_scope =
+            self.gateway_credential_provider.is_some() || self.client_auth_origin.is_some();
         let request = if enforce_scope {
             self.gateway_credential_scope
                 .as_ref()
