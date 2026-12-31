@@ -18,8 +18,45 @@ strict all-target Clippy passed for the relay engine and exit node at
 it after the actor checks the carrier and rotation fence. This shrank the
 rebased queue entry from 120 to 48 bytes. The locked library suites at
 `ee56700f2` passed 2,820 tests across exit core, exit node, protocol and relay
-engine, with one ignored. A release comparison against the core port's
-parent and further live acceptance are pending.
+engine, with one ignored. The [matched release comparison](#matched-release-comparison)
+covers the core port and compact queue fix.
+
+## Matched release comparison
+
+The baseline was `c6d4cfada`, the core port's parent. The candidate was
+`ee56700f2`, which adds the core port and compact queue fix to that
+baseline. Both used the same macOS host, release options, loopback Redis
+and synthetic echo fixture. Three alternating pairs yielded 72 checked
+outcomes and 2,648,482 verified replies. The one-minute load averages at
+sample time ranged from 4.43 to 9.80.
+
+The timed runs used 64 independent streams. Each 64 KiB run lasted 15
+seconds and each 1 KiB run lasted eight seconds after warm-up. The table
+shows medians of the three matched pairs.
+
+| Payload | Replies/s | p50 ms | p99 ms |
+| --- | ---: | ---: | ---: |
+| 64 KiB | 637 → 5,795 | 99.85 → 10.20 | 116.35 → 23.52 |
+| 1 KiB | 40,859 → 40,576 | 1.37 → 1.36 | 5.15 → 5.12 |
+
+The 64 KiB fixed-work runs exchanged 8,192 verified replies per build
+per trial. Peak RSS and physical footprint came from the runs without
+heap snapshots. Separate matched runs measured live heap. Retained
+growth is live heap after drain minus live heap after opening streams,
+calculated per trial before taking the median.
+
+| Combined relay and exit | Baseline MiB | Candidate MiB | Baseline / candidate |
+| --- | ---: | ---: | ---: |
+| Peak RSS | 120.72 | 54.23 | 2.23× |
+| Peak physical footprint | 93.72 | 24.17 | 3.88× |
+| Drained live heap | 26.39 | 4.06 | 6.51× |
+| Retained growth | 22.414 | 0.716 | 31.28× |
+
+With a 4 MiB queue, the baseline closed without a status in all six
+trials at 32 and 64 streams. The candidate completed all six. At the
+deliberately undersized 256 KiB queue, the candidate returned
+`1013 RESOURCE_EXHAUSTED` in all three trials before dispatch. All
+[72 outcomes](echo-published-samples.csv) are included.
 
 ## Flow control and refusal
 
@@ -136,11 +173,7 @@ At 17,000 bytes the same 59 records fit, and the fixture measured 52
 resident frames at peak with zero dispatches after revocation. The
 separate 64-stream fixture used 15,800-byte records and verified 64
 enqueues, 53 resident frames and 13 control enqueues during the blackhole.
-Both cases passed individually and in the full M7 invocation. That
-invocation stopped at its final diagnostic correlation bundle when the
-queue fixture's child received an HTTP 503 during consumer admission.
-An isolated rerun of the bundle passed all ten cases. The reason for the
-initial refusal remains unconfirmed.
+Both fixtures passed individually and in the [full M7 rerun](#local-acceptance-on-the-measured-implementation).
 
 ## Concurrent throughput and latency
 
