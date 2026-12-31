@@ -2653,6 +2653,27 @@ mbx reserve --cpus 2 -- python3 -IB scripts/record-cost-probes/compare-existing-
 python3 -IB scripts/record-cost-probes/summarize.py "$record_results"
 ```
 
+#### Comparing AES-256-GCM implementations at the same suite
+
+The [backend attribution patch](experiments/tls-record-backend.patch)
+uses the two existing rustls backends for TLS 1.3 record protection.
+Apply it after the [record tooling patch](experiments/tls-record-probes.patch)
+on `dffe5fabe`. Both arms negotiate `TLS13_AES_256_GCM_SHA384`, use
+the same AWS-LC handshake, trust and HKDF implementation, and use
+the same published key-use limit. Only the existing TLS record AEAD
+implementation varies. The patch is scoped to the test example, with
+ring enabled only for dev targets.
+
+Build `record_cost_receive_modes` through MBX in the isolated worktree
+and run the [paired backend driver](experiments/compare-tls-record-backends.py)
+under a two-CPU MBX reservation. The driver first verifies payloads
+when only the client or only the server changes record backend. Then
+it measures four alternating pairs per workload with both endpoints
+on each backend. The same in-memory fixture verifies every payload.
+This is an implementation-cost screen. An authenticated relay and exit
+comparison, plus the repository's normal checks, would be required
+before retaining any provider change.
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)
