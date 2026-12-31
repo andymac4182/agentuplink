@@ -135,7 +135,7 @@ HISTORY_BLOBS_FLOOR = 1500
 # `[patch.crates-io]` in Cargo.toml redirects these crates
 # to `vendor/`, so their provenance is a vendored directory rather than a
 # registry checksum and has to be checked by hand.
-VENDORED = ("eventsource-stream", "h3", "h3-quinn", "quinn-proto", "redis", "tungstenite")
+VENDORED = ("eventsource-stream", "h3", "h3-quinn", "quinn-proto", "redis", "rustls", "tungstenite")
 VENDORED_PATHS = {"tungstenite": "", "eventsource-stream": ""}
 
 # Size cap for a single blob, and exceeding it is a **FAIL**, not a skip.
@@ -962,7 +962,7 @@ def check_deps() -> Result:
         ok = False
 
     # The patched crates must be *in* the checked graph. If `[patch.crates-io]`
-    # ever drops them, the licence policy would stop covering the three crates
+    # ever drops them, the licence policy would stop covering the crates
     # whose provenance is least like a registry crate's.
     listed = {name for name, _ in accepted}
     for crate in VENDORED:
