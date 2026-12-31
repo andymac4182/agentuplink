@@ -112,6 +112,15 @@ Stack          9  6  4  2  0  0  0  4
         with self.assertRaises(OSError):
             profile.counters(lib, 123)
 
+    def test_counter_preflight_rejects_a_stuck_instruction_counter(self):
+        sample = (0, 1, 1, 1, 1)
+        with (patch.object(profile, "libproc"), patch.object(profile, "counters",
+                                                           return_value=sample) as counter):
+            with self.assertRaisesRegex(RuntimeError, "retired instructions did not advance"):
+                asyncio.run(profile.check_counters())
+        self.assertEqual(counter.call_count, 2)
+        self.assertEqual(counter.call_args_list[0].args[1], counter.call_args_list[1].args[1])
+
     def test_delta_across_wrap(self):
         before = (58, 2**32 - 2, 1, 42, 2**32 - 1)
         after = (81, 2, 3, 49, 4)

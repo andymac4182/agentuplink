@@ -84,6 +84,39 @@ def libproc():
     return lib
 
 
+async def check_counters():
+    # Keep a child alive and idle on each side of a short CPU-only workload.
+    # Sampling a child exercises the same libproc calls as sampling a server.
+    lib = libproc()
+    workload = (
+        "import sys; print('ready', flush=True); sys.stdin.readline(); "
+        "sum(range(1_000_000)); print('done', flush=True); sys.stdin.readline()"
+    )
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, "-IB", "-c", workload,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+    )
+    try:
+        async with asyncio.timeout(5):
+            if await process.stdout.readline() != b"ready\n":
+                raise RuntimeError("counter probe did not start")
+            before = counters(lib, process.pid)
+            process.stdin.write(b"go\n")
+            await process.stdin.drain()
+            if await process.stdout.readline() != b"done\n":
+                raise RuntimeError("counter probe did not finish its workload")
+            return delta(before, counters(lib, process.pid))
+    finally:
+        if process.returncode is None:
+            process.stdin.close()
+        try:
+            await asyncio.wait_for(process.wait(), timeout=1)
+        except TimeoutError:
+            if process.returncode is None:
+                process.kill()
+            await process.wait()
+
+
 async def run(stack, args, *, measure_counters=True):
     lib = libproc() if measure_counters else None
     processes = {"relay": stack.relay, "exit": stack.devices["a"]["proc"]}
@@ -158,7 +191,9 @@ async def run(stack, args, *, measure_counters=True):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bin_dir", type=Path)
+    parser.add_argument("bin_dir", nargs="?", type=Path)
+    parser.add_argument("--check-counters", action="store_true",
+                        help="verify retired instructions on a short child process and exit")
     parser.add_argument("--streams", type=echo.positive_int, default=8)
     parser.add_argument("--rounds", type=echo.positive_int, default=512)
     parser.add_argument("--size", type=int, default=1024)
@@ -173,12 +208,25 @@ def main():
     mode.add_argument("--after-close", action="store_true",
                       help="also measure retained memory after all consumer streams close")
     args = parser.parse_args()
+    if sys.platform != "darwin":
+        parser.error("requires macOS")
+    if args.check_counters:
+        if args.bin_dir is not None:
+            parser.error("--check-counters does not take a binary directory")
+        try:
+            result = asyncio.run(check_counters())
+        except (OSError, RuntimeError, TimeoutError) as error:
+            parser.exit(1, f"macOS process counter preflight failed: {error}\n")
+        print(json.dumps(result, sort_keys=True))
+        return
+    if args.bin_dir is None:
+        parser.error("a binary directory is required")
     if args.stack_details and args.timing_only:
         parser.error("--stack-details requires a memory sample")
     if args.skip_ready_memory and not args.stack_details:
         parser.error("--skip-ready-memory requires --stack-details")
-    if sys.platform != "darwin" or not 12 <= args.size <= 65536:
-        parser.error("requires macOS and 12..65536 bytes per request")
+    if not 12 <= args.size <= 65536:
+        parser.error("requires 12..65536 bytes per request")
     os.umask(0o077)
     # Keep stdout to one machine-readable result after successful teardown.
     with contextlib.redirect_stdout(sys.stderr):

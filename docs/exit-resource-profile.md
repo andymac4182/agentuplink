@@ -3673,6 +3673,19 @@ with the standard paired runner. The experiment is unbuilt and unmeasured.
 
 ### Checking the fivefold goal
 
+Before building or reserving a runner for the full comparison, verify
+that its process-level retired-instruction count advances for a separate
+child process. This preflight uses the same libproc reads as the workload
+profiler. It takes no socket or heap measurements.
+
+```sh
+python3 -IB scripts/auth_resource_profile.py --check-counters
+```
+
+The preflight passed on the physical arm64 Mac after the hosted control
+sample failure. Keep the runtime checks for non-advancing counters in
+both server processes during the actual run.
+
 Use the same MCP fixture executable in both release binary directories.
 The directories each contain `tunnel-relay`, `tunnel-exit-node` and
 `tunnel-mcp-fixture`. The runner alternates build and workload order,
