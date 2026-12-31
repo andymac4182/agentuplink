@@ -2585,7 +2585,9 @@ configuration compilation error addressed in `7652b7417`. On
 `dfcb42dcb`, workspace formatting and the locked harness check passed.
 The release build on that revision produced the exit binary, then
 stopped below 1 GiB free before the relay binary linked. The guarded release retry completed in 15 minutes and 5 seconds.
-Full workspace and M7 checks remain pending.
+Strict workspace Clippy and the full locked workspace suite passed on
+`dfcb42dcb`. The suite ran with debug symbols disabled and reported
+7,259 passes and 478 ignored. The live M7 acceptance run remains open.
 
 ### Matched Mac release at dfcb42dcb
 
