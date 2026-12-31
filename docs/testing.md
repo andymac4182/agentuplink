@@ -773,6 +773,13 @@ arm64 servers. The probe checks arrays on Redis 8.10.3, vector sets on
 Redis 8.4.0 and 8.10.3, and path hashes on Valkey 9.2.2. It checks both
 shared and leased connections for every available family.
 
+[Keyspace and collection cases](evidence/mesh/resp2-semantics-87a8501bc.json)
+at `87a8501bc` passed all 190 Linux arm64 tests and five fixture cleanup checks.
+Both connections verified scoped `KEYS`, `DBSIZE`, `RANDOMKEY`, `TOUCH` and
+binary `DUMP`/`RESTORE`, including the duplicate-target error and replacement.
+All five servers exercised `ZRANDMEMBER`. Redis 8.10.3 also exercised
+`SDIFFCARD` and `SUNIONCARD`, including a limit and an answered type error.
+
 The real server supplies the top-level and nested `COMMAND` inventory.
 The routing test classifies each entry alone and in a pipeline. For
 every shared and leased entry the [framing fixture](../crates/redis-transport/tests/support/resp2_inventory.rs)
