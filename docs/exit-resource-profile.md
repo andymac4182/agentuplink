@@ -2798,6 +2798,37 @@ median, with a reduction in all four pairs. Both cases touched 240 KiB
 of stack on both builds. Throughput fell by about 0.6% on each workload
 and p99 rose slightly. The candidate was discarded.
 
+### Compact Redis storage at a3d01b6fc
+
+The [16 matched release runs](redis-compact-resource-a3d01b6fc.csv)
+compare two builds of `a3d01b6fc`. The stock build uses registry Redis
+1.8.6. The experimental build uses the two changes in the
+[compact Redis patch](evidence/redis-1.8.6-compact.patch) via a temporary
+Cargo path override and matching lockfile entry. The exit and MCP
+fixture executables matched by SHA-256. Only the relay executable varied.
+Both builds used the same Redis TLS fixture, one worker per server,
+four alternating pairs per workload and 512 rounds per stream.
+All 393,216 authenticated exchanges passed.
+
+The run used arm64 macOS 27.0, Redis 8.10.3, fixture OpenSSL 3.6.4,
+and Python 3.13 with OpenSSL 3.5.8 and websockets 16.1.1. The two-CPU
+mbx reservation covered the comparison from 11:53:56 to 11:58:02 UTC
+on 2026-12-31. One-minute host load was 3.36 at the start and 4.41 at
+the end. Memory sums both processes within each sample.
+
+| Workload | Instructions/exchange | Switches/exchange | Ready heap KiB | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 680,630 → 677,646 | 0.943 → 0.933 | 2,078 → 1,630 | 2,854 → 2,428 | 240 → 240 | 13,833 → 14,222 | 1.92 → 2.22 |
+| 64 × 1 KiB | 176,349 → 177,961 | 1.078 → 1.204 | 2,078 → 1,630 | 3,453 → 3,022 | 240 → 240 | 26,031 → 24,009 | 2.16 → 2.42 |
+
+The compact build saved 448 KiB at ready and 426–430 KiB with streams
+open in the medians, with lower heap in every pair. At 1 KiB it used
+0.9% more instructions and 11.7% more switches at the median, and
+throughput fell 7.8%. Stack was flat on both workloads. This screen
+compares against the contemporary stock build. The combined patch
+remains experimental pending a comparison that isolates removing the
+unused single-dial resumption store from changing the codec buffers.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
