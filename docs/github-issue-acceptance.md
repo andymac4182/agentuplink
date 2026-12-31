@@ -293,9 +293,14 @@ receipts below and the
   one call across three rotations with one invocation. The [hosted Linux
   run at `5bd57d27`](https://github.com/andymac4182/agentuplink/actions/runs/52535635731/job/162540969865)
   passed the real-path harness, process-residue tests, pinned TypeScript
-  and Python SDKs, and the conformance gate. Server-initiated request
-  correlation and the additional profile cases listed by the harness
-  still need evidence.
+  and Python SDKs, and the conformance gate. The [staged local run](evidence/mesh/m3-mcp-b6967e341.json) at
+  `b6967e341` checked all 40 cloud-client cases across both transports and
+  profiles. One live HTTP backend returned twelve overlapping echoes and
+  two progress streams to the correct sessions while request IDs and
+  tokens overlapped. It refused seven cross-tenant probes and kept one
+  invocation through each of two unknown outcomes. The registered
+  whole-suite rerun and hosted checks at the integrated revision remain
+  separate.
 
 - [#4](https://github.com/andymac4182/agentuplink/issues/4) passed the actual
   four-framework rotation at `28e191d9`, including eight held exchanges.

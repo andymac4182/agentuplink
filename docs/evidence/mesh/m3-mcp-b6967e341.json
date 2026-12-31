@@ -1,0 +1,51 @@
+{
+  "source_revision": "b6967e341d4b8d9c5b70108b438c5e9636748235",
+  "platform": "macOS arm64",
+  "rust": "1.100.1",
+  "observed_verified_at": "2026-12-31T14:49:42+10:00",
+  "relay_count": 3,
+  "owner": "relay-a",
+  "ingress": "relay-c",
+  "peer_carrier": "HTTP/3",
+  "cloud": {
+    "profiles": [
+      "stdio-2025",
+      "stdio-2026",
+      "http-2025",
+      "http-2026"
+    ],
+    "cases": [
+      "cancellation",
+      "crash",
+      "discovery",
+      "mrtr",
+      "notifications",
+      "resources-prompts-subscriptions",
+      "rotation-discovery",
+      "rotation-invocation",
+      "server-requests",
+      "streaming"
+    ],
+    "passed": 40,
+    "rotations": 20,
+    "stable_sessions": true,
+    "ingress_exchanges": 227,
+    "owner_exchanges": 227,
+    "leftover_processes": 0
+  },
+  "isolation": {
+    "principals": 2,
+    "denied_cross_tenant": 7,
+    "stdio_answers": 24,
+    "shared_http_answers": 14,
+    "shared_http_same_live_backend": true,
+    "misrouted": 0,
+    "unknown_outcomes": 2,
+    "executions_before_and_after_each_unknown": [
+      1,
+      1
+    ],
+    "held_rotations": 3,
+    "children_after_stop": 0
+  }
+}
