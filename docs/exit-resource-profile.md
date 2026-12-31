@@ -2756,10 +2756,11 @@ WebSocket path. Fewer fragments may come with more flushes, which
 both workload measurements must check.
 
 The patch applies to `4f96e8f75` and passes formatting and source diff
-checks. The focused writer tests cover the prefetched frame's order
-and charge, and the oversized first frame. Running those tests,
-the matched release comparison, and the transport and rotation gates
-remains pending.
+checks. All six locked `tunnel-relay-engine` batch tests passed on the
+arm64 Mac. The focused tests cover the prefetched frame's order and
+charge, oversized first frames, cancellation and rotation barriers.
+The matched release comparison and the live transport and rotation
+gates remain pending.
 
 The [in-memory emission example](experiments/websocket-tls-emission.patch)
 exercises the actual vendored relay WebSocket codec through rustls
