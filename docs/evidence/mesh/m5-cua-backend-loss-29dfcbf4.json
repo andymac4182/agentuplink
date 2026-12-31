@@ -1,0 +1,25 @@
+{
+  "backend_process_loss": {
+    "backend_replaced": true,
+    "click_delta": 1,
+    "code": "unknown_transport_lost",
+    "fresh_capture": true,
+    "fresh_lease_released": true,
+    "ok": true,
+    "outcome": "unknown",
+    "retryable": false,
+    "same_device_process": true
+  },
+  "completed_at": "2026-12-31T23:07:27Z",
+  "guest_cleanup_observed": true,
+  "guest_exit_and_deadman_revision": "55c2d04aada3a4e12c85e9932c9302073e492d31",
+  "host_relay_revision": "15c9b7351c28937e94cab27220efe12725cb49a8",
+  "host_runner_revision": "29dfcbf499018497e4c13a5598d189860559a8c7",
+  "raw_evidence_sha256": {
+    "suite_log": "7d16662b24369cc6f9737410a032b553af70dd90129d3cbc7c39b9e08eb4e6fd",
+    "verdict_json": "11a0d53b9f0b50976091ae8777e7a4b27307f48a8f157b163cc421ed7cbc3d99"
+  },
+  "schema_version": 1,
+  "started_at": "2026-12-31T23:06:22Z",
+  "suite_exit_status": 0
+}

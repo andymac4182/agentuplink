@@ -218,6 +218,13 @@ generation changes, the old lease is gone, and a fresh capture and lease
 work. The guest click counter must advance once. The fault verdict is
 written to `process-loss/validation.json`.
 
+The live run used runner `29dfcbf4`, relay `15c9b735`,
+and guest binaries `55c2d04a`. The caller
+received `unknown_transport_lost` with `retryable=false`. The replacement
+backend served a fresh capture under a fresh lease on the same connector
+process. The fixture recorded one click and the guest was removed.
+[Live backend-loss receipt](../evidence/mesh/m5-cua-backend-loss-29dfcbf4.json).
+
 The consumer acquires a lease and captures the fixture through the relay.
 A file scoped to this run asks the guest wrapper to stop its own child.
 The check requires a matching exit record, a new backend generation on
