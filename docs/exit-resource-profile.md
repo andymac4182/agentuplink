@@ -2727,6 +2727,28 @@ p99 rose from 1.93 to 1.98 ms and from 1.90 to 2.06 ms respectively.
 The 51 standalone codec tests passed, including exact masked wire
 format and partial writes. Keep the first variant out of the product.
 
+#### CPU samples on the published build
+
+Run the `dfcb42dcb` relay and exit with the two target workloads at
+4,096 rounds and one worker per server. At the first counter read,
+start `sample PID 5 2 -file OUTPUT` for each server. The instrumented
+fixtures verified 393,216 exchanges. The build host was active during
+the run. These elapsed-time leaf samples include blocked calls and
+serve to locate paths for separate controlled comparisons.
+
+| Workload | Server | kevent | writev | recvfrom | memmove |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 64 × 1 KiB | Relay | 893 | 266 | 215 | 17 |
+| 64 × 1 KiB | Exit | 1,376 | 39 | 44 | 14 |
+| 32 × 16 KiB | Relay | 535 | 341 | 234 | 119 |
+| 32 × 16 KiB | Exit | 1,055 | 161 | 72 | 84 |
+
+The 1 KiB relay writes split between 155 samples on the public
+consumer TLS path and 111 on the device TLS path. Most relay
+`recvfrom` samples were under the consumer TLS deframer. The 16 KiB
+run also sampled the AWS-LC GCM data path frequently. The table
+reports observed stack leaves, including time spent waiting within I/O.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
