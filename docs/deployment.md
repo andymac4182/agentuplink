@@ -166,7 +166,7 @@ There are three AWS paths. Use the third for production.
 | --- | --- |
 | `deploy/aws/http-proxy.yaml` | One-instance HTTP demo. A host outage is a full outage. |
 | `deploy/aws/t3-connect.yaml` | T3 Connect behind CloudFront on one instance. |
-| `deploy/aws/cluster.yaml` | Three relays in three zones, one authority, one Redis. |
+| `deploy/aws/cluster.yaml` | Three relays in three zones with distributed membership and a shared catalog. |
 
 ### AWS: the existing demo
 
@@ -195,46 +195,34 @@ script for its release step and says what it adds and costs.
 ### The cluster and why it has this shape
 
 `cluster.yaml` creates three relay instances, one per zone, behind an
-internet-facing Network Load Balancer. It also creates one membership
-authority, one Redis, a private DNS zone, and one state volume per host.
-Each host's role can read only its own parameters under
-`/agentuplink/<stack>/<node>/` in Systems Manager. No key, token or Redis
-credential is in the template.
+internet-facing Network Load Balancer. Each relay publishes its own
+[Redis membership lease](cluster.md#redis-membership). Private HTTP/2
+uses mutual TLS over TCP between relay security group members. The load
+balancer passes consumer and device TLS through to the relays.
 
-- **Fixed EC2 hosts, not containers or an auto-scaling group.** The set of
-  relays is an inventory the authority signs ([cluster.md](cluster.md)).
-  Each relay needs a stable peer address, a stable identity and a state
-  file that must survive restarts. Fixed instances with their own network
-  interface and volume meet that directly.
-- **Layer-4 load balancer.** The relay ends consumer TLS and device mutual
-  TLS itself, so a load balancer that ends TLS would break both.
-- **One Redis you run, with TLS and an append-only file on its own
-  volume.** This is the profile the cluster tests use. It is a single point
-  of failure for new sessions; recovery is restart and the documented
-  cluster recovery (DEP-08).
-- **Deploys stop every relay, they are not rolling.** Relays of one cluster
-  must run one version against one Redis namespace
-  ([operator.md](operator.md), "Upgrade"). So a deploy drains the load
-  balancer, stops all three relays, switches every host and starts them
-  together. Clients are disconnected for that window and reconnect by
-  themselves (DEP-02).
+**Registry writes grant peer admission.** Limit write access to trusted
+operators and relays. Use TLS and isolate the catalog partition. The
+operator-signed profile remains available outside this AWS template for
+environments that cannot trust registry writers.
 
-Alternatives, for a decision:
+Choose the catalog explicitly. `ManagedValkey` expects an existing
+cluster-mode-enabled TLS replication group and provisions only the
+three relay hosts. The [capacity results](shard-capacity.md#eight-vcpu-control-and-monthly-cost)
+use c7g.xlarge relays and two cache.m7g.large shards with one replica
+each. `SelfHostedRedis` also provisions a single Redis host with its
+own disk. This fallback has no automatic promotion.
 
-| Alternative | Why it was not the default |
-| --- | --- |
-| ECS or EKS | Needs stable per-relay identity, address and state on top of the scheduler. More moving parts for a fixed set of three. |
-| ElastiCache for Valkey, single node | Documented as a possible Redis profile but never tested here. It removes the Redis host you patch. A managed failover still means cluster recovery. |
-| Rolling deploys | Need version negotiation between relays, which does not exist yet. |
-| Two relays | Loses a zone of margin; three matches the approved inventory example. |
-
-Rough cost in us-east-1 at on-demand prices, before data transfer: three
-`c7g.large` relays about $160 a month, one `m7g.large` Redis about $60, one
-`t4g.small` authority about $12, the load balancer about $16 plus usage,
-and volumes under $10. That is roughly $260 a month. The private subnets
-need an outbound HTTPS route, usually a NAT gateway you may already pay for
-(about $33 a month each, plus traffic). Check these against current AWS
-pricing before approving.
+**Migrating a signed deployment.** Use a separate stack and private zone.
+Do not apply the new template directly over a live stack. Removing the
+old host, changing the listener and switching catalog modes can interrupt
+service or detach the old catalog. Use a maintenance window. Drain both
+target groups, stop all old relays and writers, fence the previous
+membership service and preserve backups. Follow the
+[catalog migration and recovery steps](redis-cluster.md) before changing
+the catalog layout or incarnation. Never mix membership modes or let two
+stacks write the same live partition. Verify recovery, every peer route
+and both target groups before switching DNS. A binary rollback cannot
+undo a catalog migration or restore the previous trust model.
 
 ### AWS: first deployment
 
@@ -245,7 +233,7 @@ the commit (the release workflow publishes one for each commit on `main`).
 1. Create the hosts. This is the step that starts costing money.
 
    ```bash
-   aws cloudformation deploy --stack-name agentuplink-prod --template-file deploy/aws/cluster.yaml --capabilities CAPABILITY_IAM --parameter-overrides VpcId=vpc-... LoadBalancerSubnetA=subnet-... LoadBalancerSubnetB=subnet-... LoadBalancerSubnetC=subnet-... HostSubnetA=subnet-... HostSubnetB=subnet-... HostSubnetC=subnet-...
+   aws cloudformation deploy --stack-name agentuplink-prod --template-file deploy/aws/cluster.yaml --capabilities CAPABILITY_IAM --parameter-overrides CatalogMode=ManagedValkey VpcId=vpc-... LoadBalancerSubnetA=subnet-... LoadBalancerSubnetB=subnet-... LoadBalancerSubnetC=subnet-... HostSubnetA=subnet-... HostSubnetB=subnet-... HostSubnetC=subnet-...
    ```
 
 2. Prepare the hosts and put the release on them. Nothing is started.
@@ -254,25 +242,30 @@ the commit (the release workflow publishes one for each commit on `main`).
    deploy/aws/cluster.py setup --stack agentuplink-prod --yes
    ```
 
-   On each relay and the authority this creates the `agentuplink` account,
+   On each relay this creates the `agentuplink` account,
    formats the state volume only if it is empty and mounts it at
    `/var/lib/agentuplink`, writes and enables the service unit, and installs
    the verified release under `/opt/agentuplink/releases/<commit>/`.
 
-3. Set up Redis on the Redis host with TLS, a password and an append-only
-   file on its data volume, as [redis-tls.md](redis-tls.md) and
-   [cluster.md](cluster.md) describe. This step has no script yet (DEP-09).
+3. For managed Valkey, allow TCP 6379 from the stack's
+   `RelaySecurityGroupId` on the cache security group. Configure
+   [TLS, ACLs and the host allowlist](redis-cluster.md). For self-hosted
+   Redis configure [TLS and persistence](redis-tls.md) on the Redis host.
 
-4. Write each host's configuration and credentials under
-   `/etc/agentuplink/`: `relay.toml` from `examples/m7-cluster-relay.toml`
-   on each relay and `authority.toml` from `examples/authority/` on the
-   authority, with certificates that name the hosts in the private zone
-   (`relay-a`, `relay-b`, `relay-c`, `authority`, `redis`). Keep
-   `membership_version_state_path` under `/var/lib/agentuplink/`. Put
-   secrets in the host's own Parameter Store path, never in the stack.
-   Then, once per relay, run `tunnel-relay initialize` and the catalog
-   activation and provisioning of [operator.md](operator.md) section 3 with
-   `/opt/agentuplink/current/tunnel-relay`. This step is manual (DEP-09).
+4. Copy [the relay profile](../deploy/aws/cluster-relay.toml) to
+   `/etc/agentuplink/relay.toml` on each relay. Set `node_id` to
+   `relay-a`, `relay-b` or `relay-c` and `cluster.redis_membership.advertise`
+   to its corresponding `RelayAPeerEndpoint`, `RelayBPeerEndpoint` or
+   `RelayCPeerEndpoint`. Match the peer port in the bind and endpoint
+   policy. Provide the same deployment, incarnation, namespace, partition
+   and TLS configuration endpoint on all three hosts. Install the
+   `rediss://` URL in the referenced file and restrict credentials to the
+   service account. Replace all example hosts, issuer and certificate
+   paths. For self-hosted Redis omit the entire `[redis_cluster]` table.
+   Keep metrics on loopback port 9090. Do not add checkpoint, signer,
+   peer certificate or membership version files. Provision catalog
+   access and the [recovery fence](recovery-cli.md) separately. Cluster
+   catalog mode does not support the optional `[public]` address store.
 
 5. Check, then start the cluster.
 
@@ -286,8 +279,7 @@ the commit (the release workflow publishes one for each commit on `main`).
 
    `preflight` names the host and the fix for each problem: a host Systems
    Manager cannot reach, a missing unit, a configuration the relay refuses,
-   a missing or expired certificate, a missing membership state file, a
-   commit with no release, or a release that fails its digest or build
+   a missing or expired certificate, a commit with no release, or a release that fails its digest or build
    attestation.
 
 ### AWS: every later deploy
@@ -302,10 +294,16 @@ deploy/aws/cluster.py status --stack agentuplink-prod
 
 `deploy` verifies the release by digest and build attestation, installs it
 beside the running one on every host, and checks the installed relay
-reports the commit before anything stops. It then takes the relays out of
-the load balancer, waits for the drain, stops the relays and the authority,
+reports the commit and accepts the service configuration as the service
+account. It compares the stack endpoints and catalog identities before
+draining. The target release must support distributed membership. The
+deployer removes the relays from the load balancer, waits for the drain,
+stops the three relays,
 switches each host's `current` link, starts them, waits for each relay to
-answer ready with the deployed commit, and registers them again. `status`
+answer ready with the deployed commit and two reachable peers, and
+registers them again. Both target groups must report all three healthy.
+A failed registration triggers withdrawal from both target groups. Verify
+withdrawal manually if the deployer cannot confirm it. `status`
 exits 1 when the relays run different releases or differ from
 `origin/main`.
 

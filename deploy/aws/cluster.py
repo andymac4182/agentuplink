@@ -3,8 +3,8 @@
 """Deploy one pushed commit to the AWS relay cluster, and say what it runs.
 
 The cluster is the stack of deploy/aws/cluster.yaml: three relays behind a
-Network Load Balancer, one membership authority, one Redis. This tool installs
-a published release on the relays and the authority and proves each relay
+Network Load Balancer, relay-managed Redis membership. This tool installs
+a published release on the relays and proves each relay
 then reports that release's commit.
 
   deploy/aws/cluster.py setup     --stack NAME --yes   once, on new hosts
@@ -52,7 +52,6 @@ OUTPUT_OF = {
     "relay-a": "RelayAInstanceId",
     "relay-b": "RelayBInstanceId",
     "relay-c": "RelayCInstanceId",
-    "authority": "AuthorityInstanceId",
 }
 TARGET_GROUPS = ("ConsumerTargetGroupArn", "DeviceTargetGroupArn")
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -211,12 +210,18 @@ class Cluster:
                 "wait for the stack operation to finish, or repair the stack, before deploying",
             )
         self.outputs = {item["OutputKey"]: item["OutputValue"] for item in stack.get("Outputs", [])}
-        missing = [key for key in (*OUTPUT_OF.values(), *TARGET_GROUPS) if key not in self.outputs]
+        missing = [key for key in (*OUTPUT_OF.values(), *TARGET_GROUPS, "RelayAPeerEndpoint", "RelayBPeerEndpoint", "RelayCPeerEndpoint") if key not in self.outputs]
         if missing:
             raise Problem(
                 f"stack {self.stack} lacks outputs {missing}",
                 "it was not created from deploy/aws/cluster.yaml; check --stack",
             )
+        if self.outputs.get("MembershipMode") != "redis-http2" or "AuthorityInstanceId" in self.outputs:
+            raise Problem("stack does not use distributed membership", "migrate the entire shard before deploying")
+        if self.outputs.get("CatalogMode") not in ("ManagedValkey", "SelfHostedRedis"):
+            raise Problem("unknown catalog mode", "check the cluster template outputs")
+        if len({self.instance(n) for n in RELAYS}) != 3 or len({self.outputs[g] for g in TARGET_GROUPS}) != 2:
+            raise Problem("duplicate deployment targets", "check the cluster template outputs")
         say("ok", f"stack {self.stack} is {status}")
 
     def instance(self, node: str) -> str:
@@ -240,11 +245,11 @@ class Cluster:
                 "the instance must be running with an outbound HTTPS route (NAT) and its "
                 "instance profile; see the instance's state in the EC2 console",
             )
-        say("ok", "Systems Manager reaches relay-a, relay-b, relay-c and the authority")
+        say("ok", "Systems Manager reaches relay-a, relay-b, relay-c")
 
     def on_host(self, node: str, *command: str) -> str:
         """Run cluster-node.sh on one host and return what it printed."""
-        role = "authority" if node == "authority" else "relay"
+        role = "relay"
         script = base64.b64encode((HERE / "cluster-node.sh").read_bytes()).decode()
         line = " ".join(["sh", "/opt/agentuplink/cluster-node.sh", command[0], role, *command[1:]])
         sent = self.aws(
@@ -294,10 +299,14 @@ class Cluster:
             health = self.aws(
                 "elbv2", "describe-target-health", "--target-group-arn", self.outputs[group]
             )
+            seen = set()
             for item in health.get("TargetHealthDescriptions", []):
                 node = by_instance.get(item["Target"]["Id"])
                 if node:
+                    seen.add(node)
                     states[node].add(item["TargetHealth"]["State"])
+            for node in set(RELAYS) - seen:
+                states[node].add("absent")
         return states
 
     def change_targets(self, action: str) -> None:
@@ -310,7 +319,7 @@ class Cluster:
         for _ in range(attempts):
             states = self.target_states()
             if all(
-                (found == {wanted}) if wanted == "healthy" else ("draining" not in found and "healthy" not in found)
+                (found == {wanted}) if wanted == "healthy" else found <= {"absent", "unused"}
                 for found in states.values()
             ):
                 return
@@ -345,7 +354,7 @@ class Cluster:
         self.check_managed()
         if not confirmed:
             print(
-                f"\nsetup would, on relay-a, relay-b, relay-c and the authority: create the account\n"
+                f"\nsetup would, on relay-a, relay-b, relay-c: create the account\n"
                 f"agentuplink, format (only if empty) and mount the state volume at /var/lib/agentuplink,\n"
                 f"write and enable the service unit without starting it, and install release {self.tag}.\n"
                 f"It writes no configuration and no credential. Nothing was changed: pass --yes to run it."
@@ -365,12 +374,12 @@ class Cluster:
     def plan(self) -> None:
         print(f"""
 plan: put {self.commit} ({self.tag}) on stack {self.stack}
-  1. install the release beside the running one on relay-a, relay-b, relay-c and the authority
-     (each host downloads the archive and checks SHA-256 {self.digest[:16]}...; nothing restarts)
+  1. install the release beside the running one on relay-a, relay-b, relay-c
+     (each host checks SHA-256 {self.digest[:16]}..., credentials and distributed membership before drain)
   2. deregister the three relays from the load balancer and wait for its 60 s drain,
      so no new connection reaches a relay that is about to stop
-  3. stop the three relays (SIGTERM: each drains and releases its devices), then the authority
-  4. switch every host to the new release; start the authority, then the three relays together
+  3. stop the three relays (SIGTERM: each drains and releases its devices)
+  4. switch every host to the new release; start all relays before checking peer routes
   5. require each relay to be ready and to report commit {self.commit[:12]} at /version
   6. register the relays again and wait until the load balancer finds all three healthy
   From step 2 to step 6 the service is down: devices and consumers are disconnected and
@@ -379,10 +388,21 @@ plan: put {self.commit} ({self.tag}) on stack {self.stack}
   to go back afterwards: deploy/aws/cluster.py rollback --stack {self.stack} --commit <the commit `status` shows as previous> --yes""")
 
     def deploy(self) -> None:
-        nodes = ["authority", *RELAYS]
+        nodes = list(RELAYS)
         say("step", "1. install")
         for node in nodes:
             say("ok", f"{node}: {self.on_host(node, 'install', self.tag, self.commit, self.digest).splitlines()[-1]}")
+        identities = set()
+        for node in nodes:
+            endpoint = self.outputs[f"Relay{node[-1].upper()}PeerEndpoint"]
+            if not re.fullmatch(r"[0-9.]+:[0-9]+", endpoint):
+                raise Problem("invalid private peer endpoint", "check the stack outputs")
+            identity = self.on_host(node, "validate", self.commit, node, endpoint, self.outputs["CatalogMode"]).strip()
+            if not re.fullmatch(r"[0-9a-f]{64}", identity):
+                raise Problem("missing catalog identity", "check the relay configuration")
+            identities.add(identity)
+        if len(identities) != 1:
+            raise Problem("inconsistent catalog identity", "match namespace, partition, deployment ID and incarnation")
         self.switch(nodes)
 
     def switch(self, nodes: list[str]) -> None:
@@ -392,23 +412,37 @@ plan: put {self.commit} ({self.tag}) on stack {self.stack}
         say("ok", "the load balancer sends the relays no new connections")
         try:
             say("step", "3. stop")
-            for node in (*RELAYS, "authority"):
+            for node in RELAYS:
                 say("ok", f"{node}: {self.on_host(node, 'stop').splitlines()[-1]}")
             say("step", "4. switch and start")
             for node in nodes:
                 say("ok", f"{node}: {self.on_host(node, 'activate', self.commit).splitlines()[-1]}")
             for node in nodes:
                 say("ok", f"{node}: {self.on_host(node, 'start', self.commit).splitlines()[-1]}")
+            for node in nodes:
+                say("ok", f"{node}: {self.on_host(node, 'verify', self.commit).splitlines()[-1]}")
         except Problem as problem:
             raise Problem(
-                problem.what + "\nThe relays are out of the load balancer and at least one is stopped: "
+                problem.what + "\nThe relay rollout failed outside the load balancer: "
                 "the service is down until this is resolved.",
                 problem.fix + f"\n        Then either run this command again, or go back: "
                 f"deploy/aws/cluster.py rollback --stack {self.stack} --commit <previous> --yes",
             ) from problem
         say("step", "5. register")
-        self.change_targets("register-targets")
-        self.wait_targets("healthy", 60, "the relays did not all become healthy in the load balancer")
+        try:
+            self.change_targets("register-targets")
+            self.wait_targets("healthy", 60, "the relays did not all become healthy in the load balancer")
+        except Problem as failure:
+            # The first registration may have succeeded even when the second failed.
+            try:
+                self.change_targets("deregister-targets")
+                self.wait_targets("unused", 40, "could not confirm withdrawal")
+            except Problem as cleanup:
+                raise Problem(
+                    f"{failure.what}. Withdrawal unconfirmed: {cleanup.what}",
+                    "inspect both target groups immediately and isolate the shard",
+                ) from cleanup
+            raise Problem(f"{failure.what}. Relays withdrawn from both target groups", failure.fix) from failure
         say("ok", f"all three relays run {self.commit} and are healthy in the load balancer")
 
     def status(self) -> int:

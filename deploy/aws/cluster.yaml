@@ -1,16 +1,16 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Three Agent Uplink relays in three zones behind a Network Load Balancer, with one membership authority and one Redis authority. Hosts only; software and credentials are installed afterwards over Systems Manager.
+Description: Three Agent Uplink relays in three zones behind a Network Load Balancer, with relay-managed membership and a shared catalog. Hosts only; software and credentials are installed afterwards over Systems Manager.
 Metadata:
   com.aws.cloudformation.Context:
     ref:
       - at: docs/deployment.md
         has: The order of a first deployment, the stop-and-switch deploy, rollback, what this stack costs and what is not verified.
       - at: docs/cluster.md
-        has: Why the set of relays is fixed, why there is one Redis primary, and what the private HTTP/3 mesh carries.
+        has: Why the set of relays is fixed, why there is one optional Redis primary, and what the private HTTP/2 mesh carries.
     must:
       - Never put a private key, token, payload or Redis credential in this stack. Secrets live in Systems Manager Parameter Store under /agentuplink/<stack>/<node>/ and each host reads only its own.
       - Keep the load balancer at layer 4. The relay ends consumer TLS and device mutual TLS itself; a listener that ends TLS breaks both.
-      - Three relays is the approved set, not a minimum for scaling. Adding a relay is an inventory revision signed by the authority, then a stack change.
+      - Three relays is the approved set, not a minimum for scaling. Adding a relay requires a stack and deployment policy change.
 
 Parameters:
   VpcId:
@@ -26,7 +26,7 @@ Parameters:
     Description: Public subnet in the third zone, for the load balancer.
   HostSubnetA:
     Type: AWS::EC2::Subnet::Id
-    Description: Private subnet in the first zone with an outbound HTTPS route (NAT). Holds relay-a, the authority and Redis.
+    Description: Private subnet in the first zone with an outbound HTTPS route (NAT). Holds relay-a and optional Redis.
   HostSubnetB:
     Type: AWS::EC2::Subnet::Id
     Description: Private subnet in the second zone with an outbound HTTPS route. Holds relay-b.
@@ -47,13 +47,13 @@ Parameters:
     Type: String
     Default: agentuplink.internal
     AllowedPattern: '([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}'
-    Description: Private DNS zone for relay-a, relay-b, relay-c, authority and redis. The peer, authority and Redis certificates name these hosts.
+    Description: Private DNS zone for relay-a, relay-b, relay-c and optional redis. Peers advertise private IPs.
   PeerPort:
     Type: Number
     Default: 7443
     MinValue: 1024
     MaxValue: 65535
-    Description: UDP port of the private relay-to-relay HTTP/3 listener (cluster.peer_bind). The authority's endpoint policy must allow the same port.
+    Description: TCP port of the private relay-to-relay HTTP/2 listener (cluster.peer_bind). Each relay endpoint policy must allow the same port.
   ReadinessProtocol:
     Type: String
     Default: HTTPS
@@ -61,13 +61,13 @@ Parameters:
     Description: HTTPS takes a relay out of rotation when /readyz stops answering 200. Use TCP only if the load balancer cannot complete a TLS 1.3 handshake with your consumer certificate; a relay that is up but not ready then keeps receiving new connections.
   RelayInstanceType:
     Type: String
-    Default: c7g.large
+    Default: c7g.xlarge
     AllowedPattern: '[a-z0-9]+g[a-z0-9]*\.[a-z0-9]+'
     Description: Arm (Graviton) type for each relay. The release archive installed is aarch64.
-  AuthorityInstanceType:
+  CatalogMode:
     Type: String
-    Default: t4g.small
-    AllowedPattern: '[a-z0-9]+g[a-z0-9]*\.[a-z0-9]+'
+    AllowedValues: [ManagedValkey, SelfHostedRedis]
+    Description: Select ManagedValkey for an existing TLS cluster or SelfHostedRedis to provision a Redis host.
   RedisInstanceType:
     Type: String
     Default: m7g.large
@@ -83,6 +83,7 @@ Parameters:
     Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id
 
 Conditions:
+  UseRedisHost: !Equals [!Ref CatalogMode, SelfHostedRedis]
   ReadinessOverHttps: !Equals [!Ref ReadinessProtocol, HTTPS]
 
 Resources:
@@ -91,7 +92,7 @@ Resources:
     Type: AWS::IAM::Role
     Metadata:
       com.aws.cloudformation.Context:
-        why: Systems Manager manages the host, and the host reads the parameters under its own name. No relay can read another relay's peer key, the authority's signing key or the Redis server key.
+        why: Systems Manager manages the host, and the host reads the parameters under its own name. No relay can read another relay's peer key, the Redis server key.
     Properties:
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -109,7 +110,7 @@ Resources:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
-                Action: [ssm:GetParameter, ssm:GetParameters, ssm:GetParametersByPath]
+                Action: ['ssm:GetParameter', 'ssm:GetParameters', 'ssm:GetParametersByPath']
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/agentuplink/${AWS::StackName}/relay-a/*'
   RelayBRole:
     Type: AWS::IAM::Role
@@ -130,7 +131,7 @@ Resources:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
-                Action: [ssm:GetParameter, ssm:GetParameters, ssm:GetParametersByPath]
+                Action: ['ssm:GetParameter', 'ssm:GetParameters', 'ssm:GetParametersByPath']
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/agentuplink/${AWS::StackName}/relay-b/*'
   RelayCRole:
     Type: AWS::IAM::Role
@@ -151,30 +152,10 @@ Resources:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
-                Action: [ssm:GetParameter, ssm:GetParameters, ssm:GetParametersByPath]
+                Action: ['ssm:GetParameter', 'ssm:GetParameters', 'ssm:GetParametersByPath']
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/agentuplink/${AWS::StackName}/relay-c/*'
-  AuthorityRole:
-    Type: AWS::IAM::Role
-    Properties:
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: ec2.amazonaws.com
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
-        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy'
-      Policies:
-        - PolicyName: OwnParameters
-          PolicyDocument:
-            Version: '2012-10-17'
-            Statement:
-              - Effect: Allow
-                Action: [ssm:GetParameter, ssm:GetParameters, ssm:GetParametersByPath]
-                Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/agentuplink/${AWS::StackName}/authority/*'
   RedisRole:
+    Condition: UseRedisHost
     Type: AWS::IAM::Role
     Properties:
       AssumeRolePolicyDocument:
@@ -193,7 +174,7 @@ Resources:
             Version: '2012-10-17'
             Statement:
               - Effect: Allow
-                Action: [ssm:GetParameter, ssm:GetParameters, ssm:GetParametersByPath]
+                Action: ['ssm:GetParameter', 'ssm:GetParameters', 'ssm:GetParametersByPath']
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/agentuplink/${AWS::StackName}/redis/*'
   RelayAProfile:
     Type: AWS::IAM::InstanceProfile
@@ -207,11 +188,8 @@ Resources:
     Type: AWS::IAM::InstanceProfile
     Properties:
       Roles: [!Ref RelayCRole]
-  AuthorityProfile:
-    Type: AWS::IAM::InstanceProfile
-    Properties:
-      Roles: [!Ref AuthorityRole]
   RedisProfile:
+    Condition: UseRedisHost
     Type: AWS::IAM::InstanceProfile
     Properties:
       Roles: [!Ref RedisRole]
@@ -256,29 +234,19 @@ Resources:
     Type: AWS::EC2::SecurityGroupIngress
     Metadata:
       com.aws.cloudformation.Context:
-        why: Relay-to-relay traffic is HTTP/3 over QUIC with mutual TLS and has no TCP fallback. Without this rule a device owned by one relay cannot be reached through another.
+        why: Relay-to-relay traffic is HTTP/2 over TCP with mutual TLS. Without this rule a device owned by one relay cannot be reached through another.
     Properties:
       GroupId: !GetAtt RelaySecurityGroup.GroupId
-      Description: Private HTTP/3 between relays
-      IpProtocol: udp
+      Description: Private HTTP/2 between relays
+      IpProtocol: tcp
       FromPort: !Ref PeerPort
       ToPort: !Ref PeerPort
       SourceSecurityGroupId: !GetAtt RelaySecurityGroup.GroupId
-  AuthoritySecurityGroup:
-    Type: AWS::EC2::SecurityGroup
-    Properties:
-      GroupDescription: Agent Uplink membership authority
-      VpcId: !Ref VpcId
-      SecurityGroupIngress:
-        - Description: Checkpoint requests from relays, mutual TLS
-          IpProtocol: tcp
-          FromPort: 8444
-          ToPort: 8444
-          SourceSecurityGroupId: !GetAtt RelaySecurityGroup.GroupId
   RedisSecurityGroup:
+    Condition: UseRedisHost
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Agent Uplink Redis authority
+      GroupDescription: Agent Uplink Redis catalog
       VpcId: !Ref VpcId
       SecurityGroupIngress:
         - Description: TLS Redis from relays
@@ -286,18 +254,13 @@ Resources:
           FromPort: 6379
           ToPort: 6379
           SourceSecurityGroupId: !GetAtt RelaySecurityGroup.GroupId
-        - Description: TLS Redis from the membership authority
-          IpProtocol: tcp
-          FromPort: 6379
-          ToPort: 6379
-          SourceSecurityGroupId: !GetAtt AuthoritySecurityGroup.GroupId
 
   # ---- Stable addresses: an interface outlives the instance it is attached to ----
   RelayAInterface:
     Type: AWS::EC2::NetworkInterface
     Metadata:
       com.aws.cloudformation.Context:
-        why: The signed membership inventory names each relay's peer endpoint. Replacing an instance must not change it, or the replacement is refused until the inventory is revised.
+        why: The advertised Redis lease endpoint must remain stable across instance replacement.
     Properties:
       SubnetId: !Ref HostSubnetA
       GroupSet: [!GetAtt RelaySecurityGroup.GroupId]
@@ -314,13 +277,8 @@ Resources:
       SubnetId: !Ref HostSubnetC
       GroupSet: [!GetAtt RelaySecurityGroup.GroupId]
       Description: !Sub '${AWS::StackName} relay-c'
-  AuthorityInterface:
-    Type: AWS::EC2::NetworkInterface
-    Properties:
-      SubnetId: !Ref HostSubnetA
-      GroupSet: [!GetAtt AuthoritySecurityGroup.GroupId]
-      Description: !Sub '${AWS::StackName} authority'
   RedisInterface:
+    Condition: UseRedisHost
     Type: AWS::EC2::NetworkInterface
     Properties:
       SubnetId: !Ref HostSubnetA
@@ -351,14 +309,13 @@ Resources:
           Type: A
           TTL: '60'
           ResourceRecords: [!GetAtt RelayCInterface.PrimaryPrivateIpAddress]
-        - Name: !Sub 'authority.${PrivateZoneName}'
-          Type: A
-          TTL: '60'
-          ResourceRecords: [!GetAtt AuthorityInterface.PrimaryPrivateIpAddress]
-        - Name: !Sub 'redis.${PrivateZoneName}'
-          Type: A
-          TTL: '60'
-          ResourceRecords: [!GetAtt RedisInterface.PrimaryPrivateIpAddress]
+        - !If
+          - UseRedisHost
+          - Name: !Sub 'redis.${PrivateZoneName}'
+            Type: A
+            TTL: '60'
+            ResourceRecords: [!GetAtt RedisInterface.PrimaryPrivateIpAddress]
+          - !Ref AWS::NoValue
 
   # ---- Hosts ----
   RelayA:
@@ -442,39 +399,12 @@ Resources:
           Value: !Sub '${AWS::StackName}-relay-c'
         - Key: AgentUplinkNode
           Value: relay-c
-  Authority:
-    Type: AWS::EC2::Instance
-    Metadata:
-      com.aws.cloudformation.Context:
-        why: The membership authority signs the list of relays and answers each relay's checkpoint request at start. It is a single process with durable state; relays already serving keep serving for the life of their last checkpoint if it is down.
-    Properties:
-      ImageId: !Ref ImageId
-      InstanceType: !Ref AuthorityInstanceType
-      IamInstanceProfile: !Ref AuthorityProfile
-      MetadataOptions:
-        HttpEndpoint: enabled
-        HttpTokens: required
-        HttpPutResponseHopLimit: 1
-      BlockDeviceMappings:
-        - DeviceName: /dev/sda1
-          Ebs:
-            VolumeSize: 16
-            VolumeType: gp3
-            Encrypted: true
-            DeleteOnTermination: true
-      NetworkInterfaces:
-        - NetworkInterfaceId: !Ref AuthorityInterface
-          DeviceIndex: '0'
-      Tags:
-        - Key: Name
-          Value: !Sub '${AWS::StackName}-authority'
-        - Key: AgentUplinkNode
-          Value: authority
   Redis:
+    Condition: UseRedisHost
     Type: AWS::EC2::Instance
     Metadata:
       com.aws.cloudformation.Context:
-        why: One Redis primary is the only shared authority, with no automatic promotion. It runs on a host of its own so that its durability settings (appendfsync always, no eviction) and its restarts are the operator's. A single-node managed Valkey is the documented alternative (docs/redis-tls.md); its failovers and node replacements are cluster recoveries all the same.
+        why: SelfHostedRedis uses one primary with appendfsync always and no eviction. ManagedValkey uses an existing cluster and creates no Redis host.
         must:
           - Never add a replica that can be promoted. A restart, restore or replacement of this host is a cluster recovery under a new incarnation (docs/recovery-cli.md), not a failover.
     Properties:
@@ -541,19 +471,8 @@ Resources:
       Tags:
         - Key: Name
           Value: !Sub '${AWS::StackName}-relay-c-state'
-  AuthorityState:
-    Type: AWS::EC2::Volume
-    DeletionPolicy: Snapshot
-    UpdateReplacePolicy: Snapshot
-    Properties:
-      AvailabilityZone: !GetAtt Authority.AvailabilityZone
-      Size: 4
-      VolumeType: gp3
-      Encrypted: true
-      Tags:
-        - Key: Name
-          Value: !Sub '${AWS::StackName}-authority-state'
   RedisData:
+    Condition: UseRedisHost
     Type: AWS::EC2::Volume
     DeletionPolicy: Snapshot
     UpdateReplacePolicy: Snapshot
@@ -586,13 +505,8 @@ Resources:
       InstanceId: !Ref RelayC
       VolumeId: !Ref RelayCState
       Device: /dev/sdf
-  AuthorityStateAttachment:
-    Type: AWS::EC2::VolumeAttachment
-    Properties:
-      InstanceId: !Ref Authority
-      VolumeId: !Ref AuthorityState
-      Device: /dev/sdf
   RedisDataAttachment:
+    Condition: UseRedisHost
     Type: AWS::EC2::VolumeAttachment
     Properties:
       InstanceId: !Ref Redis
@@ -692,6 +606,12 @@ Resources:
           TargetGroupArn: !Ref DeviceTargets
 
 Outputs:
+  MembershipMode:
+    Value: redis-http2
+  CatalogMode:
+    Value: !Ref CatalogMode
+  RelaySecurityGroupId:
+    Value: !GetAtt RelaySecurityGroup.GroupId
   LoadBalancerDnsName:
     Description: Point the public relay host name at this with a CNAME or alias record.
     Value: !GetAtt LoadBalancer.DNSName
@@ -705,19 +625,18 @@ Outputs:
     Value: !Ref RelayB
   RelayCInstanceId:
     Value: !Ref RelayC
-  AuthorityInstanceId:
-    Value: !Ref Authority
   RedisInstanceId:
+    Condition: UseRedisHost
     Value: !Ref Redis
   RelayAPeerEndpoint:
-    Description: relay-a's peer_endpoint for the membership inventory.
+    Description: Set cluster.redis_membership.advertise to this endpoint.
     Value: !Sub '${RelayAInterface.PrimaryPrivateIpAddress}:${PeerPort}'
   RelayBPeerEndpoint:
     Value: !Sub '${RelayBInterface.PrimaryPrivateIpAddress}:${PeerPort}'
   RelayCPeerEndpoint:
     Value: !Sub '${RelayCInterface.PrimaryPrivateIpAddress}:${PeerPort}'
   PrivateZoneName:
-    Description: relay-a, relay-b, relay-c, authority and redis resolve under this name inside the VPC.
+    Description: relay-a, relay-b, relay-c and optional redis resolve under this name inside the VPC.
     Value: !Ref PrivateZoneName
   ParameterPrefix:
     Description: Each host reads its secrets from <prefix>/<node>/.

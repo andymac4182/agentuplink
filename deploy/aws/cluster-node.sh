@@ -6,12 +6,14 @@
 #   cluster-node.sh setup ROLE       once per host: account, state volume, unit
 #   cluster-node.sh preflight ROLE
 #   cluster-node.sh install ROLE TAG SOURCE_SHA ARCHIVE_SHA256
+#   cluster-node.sh validate ROLE SOURCE_SHA NODE ENDPOINT CATALOG_MODE
+#   cluster-node.sh verify ROLE SOURCE_SHA
 #   cluster-node.sh activate ROLE SOURCE_SHA
 #   cluster-node.sh stop ROLE
 #   cluster-node.sh start ROLE SOURCE_SHA
 #   cluster-node.sh status ROLE
 #
-# ROLE is relay or authority. Layout on the host:
+# ROLE is relay. Layout on the host:
 #   /opt/agentuplink/releases/<sha>/   one directory per installed release
 #   /opt/agentuplink/current           symlink to the release that runs
 #   /opt/agentuplink/previous          symlink to the release it replaced
@@ -42,8 +44,7 @@ command=${1:-}
 role=${2:-}
 case "$role" in
   relay) binary=tunnel-relay unit=agentuplink-relay.service ;;
-  authority) binary=tunnel-authority unit=agentuplink-authority.service ;;
-  *) fail "role must be relay or authority, got '${role}'" "run this through deploy/aws/cluster.py" ;;
+  *) fail "role must be relay, got '${role}'" "run this through deploy/aws/cluster.py" ;;
 esac
 
 is_commit() {
@@ -53,8 +54,7 @@ is_commit() {
   [ "${#1}" = 40 ]
 }
 
-# The commit a relay binary says it was built from. tunnel-authority does not
-# report one; for it the release manifest that install verified is the record.
+# Check the relay build against the verified release manifest.
 reported_commit() {
   "$1" --version 2>/dev/null | sed -n 's/^tunnel-relay [^ ]* commit=\([^ ]*\)$/\1/p'
 }
@@ -104,7 +104,7 @@ case "$command" in
     fi
     chown "$account:$account" "$state_dir"
     chmod 700 "$state_dir"
-    if [ "$role" = relay ]; then config=relay.toml; else config=authority.toml; fi
+    config=relay.toml
     cat >"$unit_dir/$unit.new" <<UNIT
 # Written by deploy/aws/cluster-node.sh setup. It runs whichever release
 # $root/current points at; deploy/aws/cluster.py switches that link.
@@ -113,8 +113,7 @@ Description=Agent Uplink $role ($binary serve)
 Documentation=https://github.com/$repository/blob/main/docs/deployment.md
 Wants=network-online.target
 After=network-online.target
-# A cluster relay exits 1 until the authority has published it, and systemd
-# starts it again: allow a few minutes of that before the unit stays failed.
+# Allow retries while the registry becomes reachable.
 StartLimitIntervalSec=600
 StartLimitBurst=20
 
@@ -152,28 +151,22 @@ UNIT
     [ "$(uname -m)" = aarch64 ] || fail "this host is $(uname -m), not aarch64" "the cluster template uses Arm instances; the release archive installed is aarch64"
     systemctl cat "$unit" >/dev/null 2>&1 \
       || fail "the service $unit is not installed" "finish the first-time host setup (docs/deployment.md, \"AWS: first deployment\")"
-    if [ "$role" = relay ]; then
-      config=$etc/relay.toml
-      [ -s "$config" ] || fail "$config is missing" "write the relay's configuration (docs/deployment.md, \"AWS: first deployment\")"
-      if [ -x "$root/current/tunnel-relay" ]; then
-        "$root/current/tunnel-relay" check-serve-config --config "$config" >/dev/null 2>"$root/.check.err" \
-          || fail "the relay refuses its configuration: $(tail -n 1 "$root/.check.err")" "correct $config; \`tunnel-relay check-serve-config --config $config\` names the field"
-      fi
-      # Every certificate the relay serves, by the keys that name them.
-      for key in device_tls_cert_chain consumer_tls_cert_chain peer_tls_cert_chain; do
-        path=$(sed -n "s/^$key *= *\"\\(.*\\)\"/\\1/p" "$config" | head -n 1)
-        [ -n "$path" ] || continue
-        [ -s "$path" ] || fail "$key names $path, which is missing or empty" "install the certificate chain at that path"
-        openssl x509 -in "$path" -noout -checkend 0 >/dev/null 2>&1 \
-          || fail "the certificate at $path ($key) has expired" "issue a new certificate and install it before deploying (docs/deployment.md, \"Certificates\")"
-        openssl x509 -in "$path" -noout -checkend 259200 >/dev/null 2>&1 \
-          || printf 'warning: the certificate at %s (%s) expires within 3 days\n' "$path" "$key"
-      done
-      state=$(sed -n 's/^membership_version_state_path *= *"\(.*\)"/\1/p' "$config" | head -n 1)
-      if [ -n "$state" ] && [ ! -s "$state" ]; then
-        fail "the membership state file $state is missing" "this relay was never initialized, or lost its state volume: run \`tunnel-relay initialize --config $config\` once (docs/operator.md section 3.3); never copy the file from another relay"
-      fi
+    config=$etc/relay.toml
+    [ -s "$config" ] || fail "$config is missing" "write the relay's configuration (docs/deployment.md, \"AWS: first deployment\")"
+    if [ -x "$root/current/tunnel-relay" ]; then
+      "$root/current/tunnel-relay" check-serve-config --config "$config" >/dev/null 2>"$root/.check.err" \
+        || fail "the relay refuses its configuration: $(tail -n 1 "$root/.check.err")" "correct $config; \`tunnel-relay check-serve-config --config $config\` names the field"
     fi
+    # Every certificate the relay serves, by the keys that name them.
+    for key in device_tls_cert_chain consumer_tls_cert_chain; do
+      path=$(sed -n "s/^$key *= *\"\\(.*\\)\"/\\1/p" "$config" | head -n 1)
+      [ -n "$path" ] || continue
+      [ -s "$path" ] || fail "$key names $path, which is missing or empty" "install the certificate chain at that path"
+      openssl x509 -in "$path" -noout -checkend 0 >/dev/null 2>&1 \
+        || fail "the certificate at $path ($key) has expired" "issue a new certificate and install it before deploying (docs/deployment.md, \"Certificates\")"
+      openssl x509 -in "$path" -noout -checkend 259200 >/dev/null 2>&1 \
+        || printf 'warning: the certificate at %s (%s) expires within 3 days\n' "$path" "$key"
+    done
     printf 'ok %s preflight: unit installed, running release %s\n' "$role" "$(current_commit)"
     ;;
 
@@ -211,7 +204,7 @@ with tarfile.open(staging + "/archive", "r:gz") as archive:
     expected = dict(version=tag, sourceSha=sha, target=target, ciRun=tag.split(".")[-2], channel="development")
     if manifest != expected:
         sys.exit("release manifest mismatch")
-    for name in ("tunnel-relay", "tunnel-authority", "tunnel-exit-node"):
+    for name in ("tunnel-relay", "tunnel-exit-node"):
         item = archive.getmember("bin/" + name)
         if not item.isfile() or not 0 < item.size <= 256 * 1024 * 1024:
             sys.exit("invalid release member " + name)
@@ -227,6 +220,44 @@ PY
     mv "$staging" "$root/releases/$sha"
     trap - EXIT
     printf 'ok installed %s (%s) at %s; nothing is running it yet\n' "$sha" "$tag" "$root/releases/$sha"
+    ;;
+
+  validate)
+    sha=${3:-}
+    is_commit "$sha" || fail "invalid release" "run this through deploy/aws/cluster.py"
+    candidate=$root/releases/$sha/tunnel-relay
+    [ "$(reported_commit "$candidate")" = "$sha" ] || fail "unexpected relay build" "verify the installed release"
+    runuser -u "$account" -- "$candidate" check-serve-config --config "$etc/relay.toml" >/dev/null 2>&1 \
+      || fail "candidate refused relay.toml" "check the distributed membership configuration with the candidate before draining"
+    runuser -u "$account" -- "$candidate" check-credentials --config "$etc/relay.toml" >/dev/null 2>&1 \
+      || fail "candidate refused serving credentials" "run check-credentials as agentuplink and replace incompatible keys before deploying"
+    runuser -u "$account" -- python3 -I - "$etc/relay.toml" "$4" "$5" "$6" <<'PYCONFIG' || fail "invalid distributed membership profile" "check node_id, advertised stack endpoint, TCP peer port, metrics_bind and catalog mode"
+import hashlib, json, sys, tomllib
+from pathlib import Path
+from urllib.parse import urlsplit
+path, node, endpoint, mode = sys.argv[1:]
+with open(path, "rb") as source:
+    cfg = tomllib.load(source)
+cluster = cfg["cluster"]
+port = endpoint.rsplit(":", 1)[1]
+url = cfg.get("redis_url") or Path(cfg["redis_url_path"]).read_text().strip()
+server = urlsplit(url)
+if not (
+    server.scheme == "rediss" and server.hostname
+    and cfg.get("consumer_bind") == "0.0.0.0:8443"
+    and cfg.get("device_bind") == "0.0.0.0:9443"
+    and cfg["node_id"] == node
+    and cfg.get("metrics_bind") == "127.0.0.1:9090"
+    and cluster["redis_membership"]["advertise"] == endpoint
+    and cluster.get("peer_transport") == "http2"
+    and cluster["peer_bind"] in (endpoint, "0.0.0.0:" + port)
+    and ("redis_cluster" in cfg) == (mode == "ManagedValkey")
+):
+    sys.exit(1)
+identity = [server.hostname, server.port or 6379, server.path, cfg["redis_namespace"], cfg["deployment_incarnation"], cluster["deployment_id"],
+            cfg.get("redis_cluster", {}).get("partition")]
+print(hashlib.sha256(json.dumps(identity).encode()).hexdigest())
+PYCONFIG
     ;;
 
   activate)
@@ -257,25 +288,30 @@ PY
     [ "$(current_commit)" = "$sha" ] || fail "the active release is $(current_commit), not $sha" "run the activate step first"
     systemctl reset-failed "$unit" 2>/dev/null || true
     systemctl start "$unit" || fail "$unit did not start" "read \`journalctl -u $unit -n 50\`: the first line names the commit, the last says what refused"
-    if [ "$role" = relay ]; then
-      port=$(sed -n 's/^consumer_bind *= *".*:\([0-9]*\)"/\1/p' "$etc/relay.toml" | head -n 1)
-      attempt=0
-      # A cluster relay exits if the authority has not published it yet and
-      # systemd starts it again 10 s later, so allow several rounds.
-      until [ "$(curl -q -ks --max-time 3 -o /dev/null -w '%{http_code}' "https://127.0.0.1:${port:-8443}/readyz")" = 200 ]; do
-        attempt=$((attempt + 1))
-        if [ "$attempt" -ge 60 ]; then
-          journalctl -u "$unit" -n 15 --no-pager >&2 || true
-          fail "the relay is not ready 120 s after it was started" "the log lines above say why; a relay waiting for cluster membership needs the authority running and this relay in its inventory"
-        fi
-        sleep 2
-      done
-      running=$(curl -q -ks --max-time 3 "https://127.0.0.1:${port:-8443}/version" | sed -n 's/.*"commit":"\([^"]*\)".*/\1/p')
-      [ "$running" = "$sha" ] || fail "the relay that answers on this host reports commit '${running:-nothing}', not $sha" "another process holds the port, or the unit does not run $root/current/$binary: check \`systemctl cat $unit\`"
-    else
+    printf 'ok %s started\n' "$unit"
+    ;;
+
+  verify)
+    sha=${3:-}
+    is_commit "$sha" || fail "invalid release" "run this through deploy/aws/cluster.py"
+    attempt=0
+    # Do not publish a singleton that happens to report local readiness.
+    peers_ready() {
+      curl -q -fsS --max-time 3 http://127.0.0.1:9090/metrics | awk '
+        $1 == "tunnel_relay_peer_routes_required" && $2 == 2 {required++}
+        $1 == "tunnel_relay_peer_routes_reachable" && $2 == 2 {reachable++}
+        END {exit !(required == 1 && reachable == 1)}'
+    }
+    until [ "$(curl -q -ks --max-time 3 -o /dev/null -w '%{http_code}' "https://127.0.0.1:8443/readyz")" = 200 ] && peers_ready; do
+      attempt=$((attempt + 1))
+      if [ "$attempt" -ge 60 ]; then
+        journalctl -u "$unit" -n 15 --no-pager >&2 || true
+        fail "the relay is not ready 120 s after it was started" "check both peer routes, registry permissions and the private TCP port"
+      fi
       sleep 2
-      systemctl is-active --quiet "$unit" || fail "$unit exited after starting" "read \`journalctl -u $unit -n 50\`"
-    fi
+    done
+    running=$(curl -q -ks --max-time 3 "https://127.0.0.1:8443/version" | sed -n 's/.*"commit":"\([^"]*\)".*/\1/p')
+    [ "$running" = "$sha" ] || fail "the relay that answers on this host reports commit '${running:-nothing}', not $sha" "another process holds the port, or the unit does not run $root/current/$binary: check \`systemctl cat $unit\`"
     printf 'ok %s runs %s and is ready\n' "$unit" "$sha"
     ;;
 
@@ -287,6 +323,6 @@ PY
     ;;
 
   *)
-    fail "unknown command '${command}'" "use setup, preflight, install, activate, stop, start or status"
+    fail "unknown command '${command}'" "use setup, preflight, install, validate, activate, stop, start, verify or status"
     ;;
 esac

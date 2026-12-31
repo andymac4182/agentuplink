@@ -623,6 +623,7 @@ jobs:
       # creates six separate nodes on ephemeral loopback ports.
       - name: Verify catalog partitions, slot movement and primary failover
         run: |
+          target/debug/tunnel-relay check-serve-config --config deploy/aws/cluster-relay.toml
           python3 -B scripts/test_verify_redis_cluster.py
           python3 -B scripts/verify-redis-cluster.py
 

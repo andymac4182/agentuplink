@@ -22,7 +22,7 @@ import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-NODES = ("relay-a", "relay-b", "relay-c", "authority")
+NODES = ("relay-a", "relay-b", "relay-c")
 RUN = "51000000001"
 
 # `aws`: answers from $FAKE/state.json, appends each call to $FAKE/calls, and
@@ -44,7 +44,12 @@ if (service, action) == ("sts", "get-caller-identity"):
 elif (service, action) == ("cloudformation", "describe-stacks"):
     if value("--stack-name") != "prod":
         sys.exit("Stack with id %s does not exist" % value("--stack-name"))
-    outputs = {n.title().replace("-", "") + "InstanceId": "i-" + n for n in ("relay-a", "relay-b", "relay-c", "authority")}
+    outputs = {n.title().replace("-", "") + "InstanceId": "i-" + n for n in ("relay-a", "relay-b", "relay-c")}
+    outputs.update(MembershipMode="redis-http2", CatalogMode="ManagedValkey")
+    for i, letter in enumerate("ABC", 1):
+        outputs[f"Relay{letter}PeerEndpoint"] = f"10.0.0.{i}:7443"
+    if state.get("legacy"):
+        outputs["AuthorityInstanceId"] = "i-legacy"
     outputs.update(ConsumerTargetGroupArn="tg-consumer", DeviceTargetGroupArn="tg-device", InstanceId="i-relay-a")
     print(json.dumps({"Stacks": [{"StackStatus": state["stack_status"],
           "Outputs": [{"OutputKey": k, "OutputValue": v} for k, v in outputs.items()]}]}))
@@ -69,6 +74,8 @@ elif (service, action) == ("ssm", "send-command"):
 elif (service, action) == ("ssm", "get-command-invocation"):
     print(open(f"{fake}/{value('--command-id')}.json").read())
 elif (service, action) == ("elbv2", "describe-target-health"):
+    if state.get("missing_device") and value("--target-group-arn") == "tg-device":
+        state["targets"].pop("relay-b", None)
     print(json.dumps({"TargetHealthDescriptions": [
         {"Target": {"Id": "i-" + n}, "TargetHealth": {"State": s}} for n, s in state["targets"].items()]}))
 elif service == "elbv2" and action in ("deregister-targets", "register-targets"):
@@ -114,6 +121,7 @@ esac
 read -r digest path
 [ "$(python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$path")" = "$digest" ]
 ''',
+    "runuser": "#!/bin/sh\nshift 3\nexec \"$@\"\n",
     "id": "#!/bin/sh\necho 0\n",
     "uname": "#!/bin/sh\necho aarch64\n",
     "curl": r'''#!/bin/sh
@@ -128,6 +136,9 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "$url" in
+  */metrics)
+    echo 'tunnel_relay_peer_routes_required 2'
+    if [ ! -e "$NODE_DIR/isolated" ]; then echo 'tunnel_relay_peer_routes_reachable 2'; fi ;;
   */readyz) [ -e "$NODE_DIR/running" ] && [ ! -e "$NODE_DIR/never-ready" ] && printf 200 || printf 000 ;;
   */version) "$AGENTUPLINK_ROOT/current/tunnel-relay" --json ;;
   *releases/download/*) cp "$FAKE/releases/$(basename "$(dirname "$url")")/$(basename "$url")" "$out" ;;
@@ -195,12 +206,15 @@ class ClusterTest(unittest.TestCase):
             (host / "units").mkdir()
             (host / "disks").write_text("nvme1n1 disk\n")
             chain = host / "etc" / "chain.pem"
-            state = host / "etc" / "membership-version-state.json"
-            state.write_text("{}")
             (host / "etc" / "relay.toml").write_text(
                 'consumer_bind = "0.0.0.0:8443"\n'
                 f'consumer_tls_cert_chain = "{chain}"\n'
-                f'membership_version_state_path = "{state}"\n'
+                'device_bind = "0.0.0.0:9443"\nredis_url = "rediss://cache.internal:6379/0"\n'
+                f'node_id = "{node}"\n'
+                'metrics_bind = "127.0.0.1:9090"\nredis_namespace = "test"\ndeployment_incarnation = "deployment"\n'
+                '[cluster]\ndeployment_id = "test"\npeer_transport = "http2"\npeer_bind = "0.0.0.0:7443"\n'
+                f'[cluster.redis_membership]\nadvertise = "10.0.0.{NODES.index(node)+1}:7443"\n'
+                '[redis_cluster]\npartition = "example"\n'
             )
         self.certificate(days=30)
         self.state(
@@ -260,7 +274,7 @@ class ClusterTest(unittest.TestCase):
             "#!/bin/sh\n"
             f'case "$1" in --version) echo "tunnel-relay 0.1.0 commit={reported or commit}" ;;\n'
             f'  --json) printf \'{{"name":"tunnel-relay","version":"0.1.0","commit":"{reported or commit}"}}\' ;;\n'
-            "  check-serve-config) exit 0 ;; esac\n"
+            "  check-serve-config) exit 0 ;; check-credentials) test ! -e \"$NODE_DIR/bad-key\" ;; esac\n"
         ).encode()
         manifest = json.dumps(
             dict(version=tag, sourceSha=manifest_sha or commit, target="aarch64-unknown-linux-gnu",
@@ -269,7 +283,7 @@ class ClusterTest(unittest.TestCase):
         name = f"agentuplink-{tag}-aarch64-unknown-linux-gnu.tar.gz"
         with tarfile.open(directory / name, "w:gz") as archive:
             for member, data in (("release.json", manifest), ("bin/tunnel-relay", relay),
-                                 ("bin/tunnel-authority", b"#!/bin/sh\n"), ("bin/tunnel-exit-node", b"#!/bin/sh\n")):
+                                 ("bin/tunnel-exit-node", b"#!/bin/sh\n")):
                 info = tarfile.TarInfo(member)
                 info.size, info.mode = len(data), 0o755
                 archive.addfile(info, io.BytesIO(data))
@@ -326,6 +340,9 @@ class ClusterTest(unittest.TestCase):
         changes = self.calls("elbv2 deregister", "elbv2 register", "ssm send-command")
         first_stop = next(i for i, line in enumerate(changes) if "agentuplink stop" in line)
         last_start = max(i for i, line in enumerate(changes) if "agentuplink start" in line)
+        first_verify = next(i for i, line in enumerate(changes) if "agentuplink verify" in line)
+        self.assertLess(last_start, first_verify)
+        self.assertFalse(any("i-authority" in line for line in changes))
         self.assertLess(changes.index(next(l for l in changes if "deregister" in l)), first_stop)
         self.assertGreater(changes.index(next(l for l in changes if l.startswith("elbv2 register"))), last_start)
         status, out = self.cluster("status")
@@ -402,7 +419,7 @@ class ClusterTest(unittest.TestCase):
             self.assertEqual(self.running(node), self.new)
             self.assertFalse((host / "running").exists(), "setup must not start a service")
             self.assertEqual((host / "log").read_text(), "mkfs\n")
-            binary = "tunnel-authority" if node == "authority" else "tunnel-relay"
+            binary = "tunnel-relay"
             unit = next((host / "units").iterdir()).read_text()
             self.assertIn(f"ExecStart={host}/opt/current/{binary} serve --config {host}/etc/", unit)
             self.assertIn(f"ReadWritePaths={host}/state", unit)
@@ -484,12 +501,47 @@ class ClusterTest(unittest.TestCase):
         out = self.assert_refused("relay-b: `preflight` failed", "issue a new certificate and install it before deploying")
         self.assertIn("(consumer_tls_cert_chain) has expired", out)
 
-    def test_a_host_never_set_up_or_never_initialized_is_named(self) -> None:
+    def test_unprepared_host_and_wrong_endpoint_are_named(self) -> None:
         (self.fake / "relay-c" / "unit-installed").unlink()
         self.assert_refused("the service agentuplink-relay.service is not installed", "first-time host setup")
         (self.fake / "relay-c" / "unit-installed").touch()
-        (self.fake / "relay-c" / "etc" / "membership-version-state.json").unlink()
-        self.assert_refused("membership state file", "tunnel-relay initialize")
+        config = self.fake / "relay-c" / "etc" / "relay.toml"
+        config.write_text(config.read_text().replace("10.0.0.3", "10.0.0.1"))
+        status, out = self.deploy()
+        self.assertEqual(status, 1, out)
+        self.assertIn("invalid distributed membership profile", out)
+        self.assertFalse(self.calls("elbv2 deregister"))
+
+    def test_candidate_rejects_credentials_before_drain(self):
+        (self.fake / "relay-c" / "bad-key").touch()
+        self.assert_refused("candidate refused serving credentials", "run check-credentials")
+
+    def test_split_catalog_prevents_drain(self):
+        config = self.fake / "relay-b" / "etc" / "relay.toml"
+        config.write_text(config.read_text().replace("example", "other"))
+        status, out = self.deploy()
+        self.assertEqual(status, 1, out)
+        self.assertIn("inconsistent catalog identity", out)
+        self.assertFalse(self.calls("elbv2 deregister"))
+
+    def test_legacy_stack_refused(self):
+        self.state(legacy=True)
+        self.assert_refused("stack does not use distributed membership", "migrate the entire shard")
+
+    def test_incomplete_target_health_fails(self):
+        self.state(missing_device=True)
+        status, out = self.deploy()
+        self.assertEqual(status, 1, out)
+        self.assertIn("relay-b: absent/healthy", out)
+        self.assertIn("withdrawn from both target groups", out)
+        self.assertEqual(len(self.calls("elbv2 deregister")), 4)
+
+    def test_missing_peer_prevents_registration(self):
+        (self.fake / "relay-b" / "isolated").touch()
+        status, out = self.deploy()
+        self.assertEqual(status, 1, out)
+        self.assertIn("check both peer routes", out)
+        self.assertFalse(self.calls("elbv2 register"))
 
     def test_a_release_whose_relay_reports_another_commit_is_not_installed(self) -> None:
         self.publish(self.new, reported=self.old)
@@ -561,7 +613,7 @@ class ClusterTest(unittest.TestCase):
             (["install", "relay", f"v0.1.0-main.{RUN}.{self.new[:12]}", self.new, "0" * 64], "SHA-256 differs"),
             (["activate", "relay", self.new], "is not installed on this host"),
             (["start", "relay", self.new], "the active release is none"),
-            (["preflight", "database"], "role must be relay or authority"),
+            (["preflight", "database"], "role must be relay"),
             (["reboot", "relay"], "unknown command"),
         ):
             status, out = self.node(*arguments)

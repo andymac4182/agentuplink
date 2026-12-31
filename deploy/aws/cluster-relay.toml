@@ -1,0 +1,46 @@
+# Synthetic relay-a profile. Replace the endpoint, identity, hosts and paths
+# with this stack's outputs and provisioned credentials before deployment.
+consumer_bind = "0.0.0.0:8443"
+device_bind = "0.0.0.0:9443"
+metrics_bind = "127.0.0.1:9090"
+idle_data_park_seconds = 90
+oidc_issuer = "https://issuer.example.test/"
+oidc_audience = ["agent-tunnel"]
+oidc_jwks_path = "/etc/agentuplink/oidc-jwks.json"
+device_tls_cert_chain = "/etc/agentuplink/device-chain.pem"
+device_tls_private_key = "/etc/agentuplink/device-key.pem"
+device_tls_client_ca = "/etc/agentuplink/device-ca.pem"
+consumer_tls_cert_chain = "/etc/agentuplink/consumer-chain.pem"
+consumer_tls_private_key = "/etc/agentuplink/consumer-key.pem"
+
+node_id = "relay-a"
+deployment_incarnation = "example-incarnation-1"
+redis_url_path = "/etc/agentuplink/redis.url"
+redis_namespace = "example-shard"
+
+[redis_cluster]
+partition = "east"
+allowed_hosts = [
+  "config.example.test",
+  "primary-a.example.test", "replica-a.example.test",
+  "primary-b.example.test", "replica-b.example.test",
+]
+
+[cluster]
+deployment_id = "example-deployment"
+peer_bind = "0.0.0.0:7443"
+peer_transport = "http2"
+membership_record_lifetime_seconds = 30
+membership_refresh_seconds = 10
+membership_reconcile_seconds = 3
+
+[cluster.endpoint_policy]
+allowed_ports = [7443]
+require_private_ip = true
+
+[cluster.redis_membership]
+advertise = "10.0.1.10:7443"
+
+[recovery]
+fence_path = "/var/lib/agentuplink/recovery-approval-fence.json"
+trusted_keys_path = "/etc/agentuplink/recovery-approval-keys.json"

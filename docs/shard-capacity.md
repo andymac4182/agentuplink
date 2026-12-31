@@ -17,8 +17,8 @@ and the remaining qualification steps below.
 1. Configure the [cluster profile](redis-cluster.md) with the configuration
    endpoint. Verify TLS, ACLs, advertised hosts and command support on the
    managed service. Exercise membership publication and relay discovery.
-   Verify the public address store with cluster mode before deploying
-   a profile that needs both.
+   The optional `[public]` address store is incompatible with cluster
+   mode. Keep it disabled on this profile.
 2. Record partition-to-primary placement and observe load per primary.
    Each catalog partition occupies one hash slot. Adding shards alone
    does not distribute a single partition. Check promotion and slot
@@ -231,8 +231,8 @@ See [EC2 pricing](https://aws.amazon.com/ec2/pricing/on-demand/) and
 [ElastiCache pricing](https://aws.amazon.com/elasticache/pricing/).
 Production still needs a release-matched test, three load and idle
 cycles, promotion and slot movement, and validation of public routing.
-The fixture disabled the authority service. The standard AWS template
-still provisions a host for it.
+The fixture disabled the authority service. The updated [AWS template](../deploy/aws/cluster.yaml)
+omits that host. Its deployment path still needs live qualification.
 
 [Per-second results and resource samples](shard-valkey-eight-20261231.json)
 

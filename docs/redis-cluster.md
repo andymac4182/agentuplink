@@ -4,7 +4,7 @@ The relay keeps the standalone Redis profile as its default. Add
 `[redis_cluster]` only when the operator has provisioned one fixed catalog
 realm in Redis Cluster or cluster-mode-enabled Valkey. Redis Cluster is a
 catalog sharding choice. Relay owner routing, tenant authorization and the
-signed peer-membership authority still apply. A caller cannot select
+configured [peer membership policy](cluster.md#redis-membership) still apply. A caller cannot select
 a partition or a Redis node.
 
 ```toml
