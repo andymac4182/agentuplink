@@ -202,6 +202,13 @@ rotation, through the non-owner relay. Both commands record
 `tunnel-cancel/validation.json` and include its verdict in the run result.
 Use a separate guest run for lost-answer, revocation, or M5-C23 recovery.
 
+The live cluster run reached generation 2 on the same owner session with
+runner `7419ee38`, relay harness `15c9b7351` and guest binaries `55c2d04aa`.
+The HTTP/2 caller received no reply after aborting. The guest recorded
+one dispatch and one click, with no duplicate observed over 11 seconds.
+Fresh capture, lease release and guest cleanup passed.
+[Live cancellation receipt](../evidence/mesh/m5-cua-cancellation-7419ee38.json).
+
 For backend process loss, set `M5_CUA_PROCESS_LOSS=1` on
 `scripts/m5-cua-demo.sh`. After the ordinary exchange, the guest adapter
 confirms one synthetic click and signals the supervisor while holding the
