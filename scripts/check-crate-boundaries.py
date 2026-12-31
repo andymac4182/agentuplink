@@ -403,6 +403,7 @@ FIXTURES = (
         {"tunnel-relay": names("tunnel-fs-ninep", "tunnel-masque", *PATCHES)},
         {"tunnel-relay": names("tunnel-fs-provider", "tunnel-fs-host", "tunnel-device-key")},
         patches=PATCHES | WEBSOCKET_PATCH,
+        features={"tunnel-relay": ("http3",)},
     ),
     Fixture(
         "m0-24-caller-consumer",
@@ -468,6 +469,7 @@ FIXTURES = (
         # still bundles its public listener alongside the HTTP/3 peer driver.
         forbidden_direct={"tunnel-cluster-runtime": names("axum")},
         patches=PATCHES | WEBSOCKET_PATCH,
+        features={"tunnel-cluster-runtime": ("http3",)},
     ),
     Fixture(
         "m0-25-relay-engine-consumer",
@@ -506,6 +508,7 @@ FIXTURES = (
             ),
         },
         patches=PATCHES | WEBSOCKET_PATCH,
+        features={"tunnel-relay-engine": ("http3",)},
     ),
     *MESH_TRANSPORT_BASELINE_FIXTURES,
     Fixture(

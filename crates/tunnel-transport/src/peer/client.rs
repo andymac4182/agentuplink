@@ -8,33 +8,38 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "http3")]
 use bytes::Bytes;
 use http::Request;
+#[cfg(feature = "http3")]
+use tokio::time::timeout_at;
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     task::JoinHandle,
-    time::{Instant, timeout_at},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
 use mesh_transport::admission::{AdmissionBudget, AdmissionReservation, AdmissionResource};
+#[cfg(feature = "http3")]
 use mesh_transport::http3::{SettingsError, wait_for_peer_settings_until};
 use mesh_transport::pool::{self, IdleEviction, LinkUsage, Pool};
 
 use super::{
-    ClientConnection, ClientConnectionEvent, ClientConnectionEvents, ConnectionTasks,
-    PeerAdmission, PeerAdmissionDirectory, PeerClientStream, PeerConnectionHandle, PeerDestination,
+    ClientConnection, ClientConnectionEvents, ConnectionTasks, PeerAdmission,
+    PeerAdmissionDirectory, PeerClientStream, PeerConnectionHandle, PeerDestination, PeerEndpoint,
     PeerLink, PeerPinSnapshot, PeerPolicyId, PeerPool, PeerPoolConnectionStats, PeerPoolStats,
     PeerRequestPolicy, PeerTransportError, PeerTransportLimits, RequestSender, SharedPeerPins,
-    VerifyPinSnapshot, choice, configure_quic_connection, map_probe_error, observe_h2_goaway,
-    planned_drain_result, publish_client_connection_event, remote_goaway_observed,
-    spawn_pin_watcher, tcp, with_checkout_deadline,
+    VerifyPinSnapshot, choice, map_probe_error, observe_h2_goaway, spawn_pin_watcher, tcp,
+    with_checkout_deadline,
 };
-use crate::{
-    peer_probe::{ApprovedPeerPins, PeerProbeError, verified_peer_identity},
-    peer_silence::LastLook,
-    tls::TlsIdentity,
-};
+#[cfg(feature = "http3")]
+use super::{ClientConnectionEvent, publish_client_connection_event, remote_goaway_observed};
+#[cfg(feature = "http3")]
+use super::{configure_quic_connection, planned_drain_result};
+#[cfg(feature = "http3")]
+use crate::peer_probe::{PeerProbeError, verified_peer_identity};
+use crate::{peer_probe::ApprovedPeerPins, peer_silence::LastLook, tls::TlsIdentity};
 
 /// An authenticated connection that is not in the pool yet.
 pub(super) struct Dialed {
@@ -44,6 +49,7 @@ pub(super) struct Dialed {
     pub(super) driver_task: JoinHandle<Result<(), PeerTransportError>>,
 }
 
+#[cfg(feature = "http3")]
 fn map_settings_error(error: SettingsError) -> PeerTransportError {
     match error {
         SettingsError::Timeout => PeerTransportError::Timeout,
@@ -55,7 +61,7 @@ fn map_settings_error(error: SettingsError) -> PeerTransportError {
 /// in-flight dial per destination.
 #[derive(Clone)]
 pub struct PeerClient {
-    pub(super) endpoint: quinn::Endpoint,
+    pub(super) endpoint: PeerEndpoint,
     pub(super) pin_provider: SharedPeerPins,
     pub(super) limits: PeerTransportLimits,
     pub(super) connections: Arc<Semaphore>,
@@ -73,6 +79,7 @@ pub struct PeerClient {
 impl PeerClient {
     /// Construct a client from a Quinn endpoint configured with the mandatory
     /// TLS 1.3 peer client configuration.
+    #[cfg(feature = "http3")]
     pub fn new(
         endpoint: quinn::Endpoint,
         approved_pins: ApprovedPeerPins,
@@ -85,10 +92,56 @@ impl PeerClient {
     /// Construct a client backed by a caller-updated dynamic peer pin
     /// snapshot.  The initial snapshot may be empty, which fails closed until
     /// the caller publishes approved keys.
+    #[cfg(feature = "http3")]
     pub fn new_with_pin_provider(
         endpoint: quinn::Endpoint,
         pin_provider: SharedPeerPins,
         limits: PeerTransportLimits,
+    ) -> Result<Self, PeerTransportError> {
+        Self::new_with_endpoint(
+            PeerEndpoint::Quic(endpoint),
+            pin_provider,
+            limits,
+            Arc::new([choice::Dialer::Quic]),
+        )
+    }
+
+    /// Construct a TCP-only peer client without a Quinn endpoint.
+    ///
+    /// Call [`Self::with_carriers`] with the relay's TLS client configuration
+    /// before opening a request. The builder may select HTTP/1 or HTTP/2 and
+    /// rejects HTTP/3 unless this client was constructed with a Quinn endpoint.
+    pub fn new_http2(
+        approved_pins: ApprovedPeerPins,
+        limits: PeerTransportLimits,
+        source_ip: Option<std::net::IpAddr>,
+    ) -> Result<Self, PeerTransportError> {
+        let pin_provider = SharedPeerPins::new(approved_pins)?;
+        Self::new_http2_with_pin_provider(pin_provider, limits, source_ip)
+    }
+
+    /// Construct a TCP-only peer client with caller-updated peer pins.
+    ///
+    /// Call [`Self::with_carriers`] with the relay's TLS client configuration
+    /// before opening a request.
+    pub fn new_http2_with_pin_provider(
+        pin_provider: SharedPeerPins,
+        limits: PeerTransportLimits,
+        source_ip: Option<std::net::IpAddr>,
+    ) -> Result<Self, PeerTransportError> {
+        Self::new_with_endpoint(
+            PeerEndpoint::TcpOnly { source_ip },
+            pin_provider,
+            limits,
+            Arc::from([]),
+        )
+    }
+
+    fn new_with_endpoint(
+        endpoint: PeerEndpoint,
+        pin_provider: SharedPeerPins,
+        limits: PeerTransportLimits,
+        dialers: Arc<[choice::Dialer]>,
     ) -> Result<Self, PeerTransportError> {
         limits.validate()?;
         let admission = Arc::new(limits.default_admission_directory()?);
@@ -102,7 +155,7 @@ impl PeerClient {
             cancel: CancellationToken::new(),
             limits,
             local_identity: None,
-            dialers: Arc::new([choice::Dialer::Quic]),
+            dialers,
         })
     }
 
@@ -272,6 +325,9 @@ impl PeerClient {
     ) -> Result<PeerConnectionHandle, PeerTransportError> {
         if self.cancel.is_cancelled() {
             return Err(PeerTransportError::Cancelled);
+        }
+        if self.dialers.is_empty() {
+            return Err(PeerTransportError::CarriersNotConfigured);
         }
         let current_pins = self.pin_provider.snapshot();
         if current_pins.is_empty() {
@@ -499,6 +555,7 @@ impl PeerClient {
                 self.dial_tcp(dialer, destination, deadline, &cancel, &last_look, &phase)
                     .await?
             }
+            #[cfg(feature = "http3")]
             choice::Dialer::Quic => {
                 self.dial_quic(destination, deadline, &cancel, &phase, usage.streams())
                     .await?
@@ -584,6 +641,7 @@ impl PeerClient {
     }
 
     /// Connect over QUIC and start HTTP/3.
+    #[cfg(feature = "http3")]
     pub(super) async fn dial_quic(
         &self,
         destination: &PeerDestination,
@@ -592,8 +650,10 @@ impl PeerClient {
         phase: &Arc<ClientConnectionEvents>,
         stream_permits: &Arc<Semaphore>,
     ) -> Result<Dialed, PeerTransportError> {
-        let connecting = self
-            .endpoint
+        let PeerEndpoint::Quic(endpoint) = &self.endpoint else {
+            return Err(PeerTransportError::Http3Unavailable);
+        };
+        let connecting = endpoint
             .connect(destination.address, &destination.server_name)
             .map_err(|error| PeerTransportError::Quic(error.to_string()))?;
         let connection = with_checkout_deadline(&self.cancel, deadline, connecting)
@@ -619,7 +679,7 @@ impl PeerClient {
                 connection.close(quinn::VarInt::from_u32(0), b"");
                 tracing::warn!(
                     "closed unapproved peer before HTTP/3: spki={pin} local_port={} peer_port={}",
-                    self.endpoint.local_addr().map_or(0, |addr| addr.port()),
+                    endpoint.local_addr().map_or(0, |addr| addr.port()),
                     destination.address.port(),
                 );
             }

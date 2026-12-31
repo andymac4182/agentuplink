@@ -10,6 +10,7 @@ mod addresses;
 mod beside;
 #[path = "public/cloudfront.rs"]
 mod cloudfront;
+#[cfg(feature = "http3")]
 #[path = "public/cluster.rs"]
 mod cluster;
 #[path = "public/config.rs"]

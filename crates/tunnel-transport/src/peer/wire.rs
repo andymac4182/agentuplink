@@ -19,11 +19,15 @@ use std::sync::Arc;
 use bytes::Bytes;
 use http::Response;
 use mesh_http::{Body, BodyBudget, LimitExceeded, ReceivedChunk};
-use mesh_transport::{h3_body, http2 as shared_h2};
+#[cfg(feature = "http3")]
+use mesh_transport::h3_body;
+use mesh_transport::http2 as shared_h2;
 use tokio::time::{Instant, error::Elapsed, timeout_at};
 
+use super::PeerTransportError;
+#[cfg(feature = "http3")]
 use super::{
-    ClientRecvStream, ClientSendStream, PeerTransportError, ServerRecvStream, ServerSendStream,
+    ClientRecvStream, ClientSendStream, ServerRecvStream, ServerSendStream,
     classify_client_stream_error,
 };
 
@@ -82,6 +86,7 @@ pub(super) fn map_shared_h2_error(error: shared_h2::Error) -> PeerTransportError
     }
 }
 
+#[cfg(feature = "http3")]
 fn client_body_error(error: h3_body::Error) -> PeerTransportError {
     match error {
         h3_body::Error::Timeout => PeerTransportError::Timeout,
@@ -91,6 +96,7 @@ fn client_body_error(error: h3_body::Error) -> PeerTransportError {
     }
 }
 
+#[cfg(feature = "http3")]
 fn server_body_error(error: h3_body::Error) -> PeerTransportError {
     match error {
         h3_body::Error::Timeout => PeerTransportError::Timeout,
@@ -105,27 +111,32 @@ fn server_body_error(error: h3_body::Error) -> PeerTransportError {
 /// whoever writes gives up, or is stopped with its connection, the other relay
 /// would take the part it got for the whole. HTTP/2 resets the stream then,
 /// and so does this.
+#[cfg(feature = "http3")]
 pub(super) struct H3Tx<S: H3Send> {
     stream: S,
     ended: bool,
 }
 
+#[cfg(feature = "http3")]
 pub(super) trait H3Send {
     fn reset(&mut self, code: h3::error::Code);
 }
 
+#[cfg(feature = "http3")]
 impl H3Send for ClientSendStream {
     fn reset(&mut self, code: h3::error::Code) {
         self.stop_stream(code);
     }
 }
 
+#[cfg(feature = "http3")]
 impl H3Send for ServerSendStream {
     fn reset(&mut self, code: h3::error::Code) {
         self.stop_stream(code);
     }
 }
 
+#[cfg(feature = "http3")]
 impl<S: H3Send> H3Tx<S> {
     pub(super) const fn new(stream: S) -> Self {
         Self {
@@ -140,6 +151,7 @@ impl<S: H3Send> H3Tx<S> {
     }
 }
 
+#[cfg(feature = "http3")]
 impl<S: H3Send> Drop for H3Tx<S> {
     fn drop(&mut self) {
         if !self.ended {
@@ -152,6 +164,7 @@ impl<S: H3Send> Drop for H3Tx<S> {
 // allocation to every request.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum ClientTx {
+    #[cfg(feature = "http3")]
     H3(H3Tx<ClientSendStream>),
     H2(shared_h2::ClientSend),
 }
@@ -187,6 +200,7 @@ impl BodySender for ClientTx {
         chunk: Bytes,
     ) -> Result<(), PeerTransportError> {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(tx) => h3_body::client::send_chunk_until_with_reset(
                 &mut tx.stream,
                 budget,
@@ -207,6 +221,7 @@ impl BodySender for ClientTx {
 impl ClientTx {
     pub(super) async fn finish(&mut self) -> Result<(), PeerTransportError> {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(tx) => {
                 let finished = tx.stream.finish().await;
                 tx.ended |= finished.is_ok();
@@ -218,6 +233,7 @@ impl ClientTx {
 
     pub(super) fn cancel(&mut self) {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(tx) => tx.stop(h3::error::Code::H3_REQUEST_CANCELLED),
             Self::H2(stream) => stream.cancel(),
         }
@@ -225,6 +241,7 @@ impl ClientTx {
 }
 
 pub(super) enum ClientRx {
+    #[cfg(feature = "http3")]
     H3(ClientRecvStream),
     H2(Option<shared_h2::ClientRecv>),
 }
@@ -232,6 +249,7 @@ pub(super) enum ClientRx {
 impl ClientRx {
     pub(super) async fn recv_response(&mut self) -> Result<Response<()>, PeerTransportError> {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(stream) => stream
                 .recv_response()
                 .await
@@ -247,6 +265,7 @@ impl ClientRx {
         deadline: Instant,
     ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(stream) => h3_body::client::recv_owned_chunk_until(stream, budget, deadline)
                 .await
                 .map_err(client_body_error),
@@ -266,6 +285,7 @@ impl ClientRx {
 
     pub(super) fn cancel(&mut self) {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(stream) => stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED),
             Self::H2(response) => *response = None,
         }
@@ -275,10 +295,12 @@ impl ClientRx {
 // As for `ClientTx`.
 #[allow(clippy::large_enum_variant)]
 pub(super) enum ServerTx {
+    #[cfg(feature = "http3")]
     H3(H3Tx<ServerSendStream>),
     H2(shared_h2::ServerSend),
 }
 
+#[cfg(feature = "http3")]
 fn server_error(error: impl std::fmt::Display) -> PeerTransportError {
     PeerTransportError::H3(error.to_string())
 }
@@ -299,6 +321,7 @@ impl BodySender for ServerTx {
         chunk: Bytes,
     ) -> Result<(), PeerTransportError> {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(tx) => h3_body::server::send_chunk_until_with_reset(
                 &mut tx.stream,
                 budget,
@@ -323,6 +346,7 @@ impl ServerTx {
         response: Response<()>,
     ) -> Result<(), PeerTransportError> {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(tx) => {
                 let sent = tx.stream.send_response(response).await;
                 sent.map_err(server_error)
@@ -337,6 +361,7 @@ impl ServerTx {
 
     pub(super) async fn finish(&mut self) -> Result<(), PeerTransportError> {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(tx) => {
                 let finished = tx.stream.finish().await;
                 tx.ended |= finished.is_ok();
@@ -355,6 +380,7 @@ impl ServerTx {
 
     pub(super) fn cancel(&mut self) {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(tx) => tx.stop(h3::error::Code::H3_REQUEST_CANCELLED),
             Self::H2(body) => body.cancel(),
         }
@@ -362,6 +388,7 @@ impl ServerTx {
 }
 
 pub(super) enum ServerRx {
+    #[cfg(feature = "http3")]
     H3(ServerRecvStream),
     /// `None` once this side stopped reading.
     H2(Option<shared_h2::ServerRecv>),
@@ -374,6 +401,7 @@ impl ServerRx {
         deadline: Instant,
     ) -> Result<Option<ReceivedChunk>, PeerTransportError> {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(stream) => h3_body::server::recv_owned_chunk_until(stream, budget, deadline)
                 .await
                 .map_err(server_body_error),
@@ -394,6 +422,7 @@ impl ServerRx {
 
     pub(super) fn cancel(&mut self) {
         match self {
+            #[cfg(feature = "http3")]
             Self::H3(stream) => stream.stop_sending(h3::error::Code::H3_REQUEST_CANCELLED),
             Self::H2(body) => *body = None,
         }

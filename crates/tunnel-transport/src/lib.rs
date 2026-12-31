@@ -28,6 +28,8 @@ pub use fairness::{
     MIN_TURNOVER_MAX_AGE, PRESSURE_WINDOW, listener_fairness,
 };
 pub use mesh_http::Body as PeerSendBody;
+#[cfg(feature = "http3")]
+pub use peer::serve_peer;
 pub use peer::{
     DEFAULT_PEER_BODY_CHUNK_BYTES, DEFAULT_PEER_CONNECTION_BODY_BYTES, DEFAULT_PEER_CONNECTIONS,
     DEFAULT_PEER_DESTINATIONS, DEFAULT_PEER_HANDSHAKE_TIMEOUT, DEFAULT_PEER_HEADER_BYTES,
@@ -41,13 +43,15 @@ pub use peer::{
     PeerRequestPolicy, PeerServer, PeerServerConnectionStats, PeerServerDiagnostics,
     PeerServerRecv, PeerServerSend, PeerServerStats, PeerServerStream, PeerTcpListener,
     PeerTransportError, PeerTransportLimits, PeerTransportOpenStage, SharedPeerPins,
-    UnknownPeerCarrier, serve_peer,
+    UnknownPeerCarrier,
 };
 pub use peer_identity::{PeerIdentityError, RotatingPeerIdentity, StagedPeerIdentity};
 pub use peer_probe::{
-    ApprovedPeerPins, PeerProbeError, PeerProbeLimits, PeerProbeResponse, peer_probe,
-    serve_peer_probe,
+    ApprovedPeerPins, DEFAULT_PEER_PROBE_BODY_BYTES, DEFAULT_PEER_PROBE_CONNECTIONS,
+    DEFAULT_PEER_PROBE_TIMEOUT, PeerProbeError, PeerProbeLimits, PeerProbeResponse,
 };
+#[cfg(feature = "http3")]
+pub use peer_probe::{peer_probe, serve_peer_probe};
 pub use peer_silence::PeerSilence;
 pub use peer_trust::{
     ApprovedPeerCertificate, MAX_APPROVED_PEER_CERTIFICATE_BYTES, MAX_APPROVED_PEER_CERTIFICATES,
@@ -76,10 +80,13 @@ pub use tls::{
     leaf_identity_from_der, load_client_config_from_pem, load_client_config_from_pem_with_alpn,
     load_consumer_server_config_from_pem, load_direct_device_client_config_from_pem_with_alpn,
     load_direct_device_server_config_from_pem, load_direct_device_server_config_from_pem_with_alpn,
+    load_server_auth_client_config_from_pem_with_alpn, load_server_config_from_pem,
+    load_server_config_from_pem_with_alpn, process_provider_is_aws_lc_rs, require_client_ca,
+    require_root_certificates, sign_key_proof, spki_sha256_from_der,
+    verify_device_certificate_chain_pem, verify_ml_dsa_65_device_certificate_chain_pem,
+};
+#[cfg(feature = "http3")]
+pub use tls::{
     load_peer_client_config_from_pem, load_peer_server_config_from_pem, load_quinn_client_config,
-    load_quinn_server_config, load_server_auth_client_config_from_pem_with_alpn,
-    load_server_config_from_pem, load_server_config_from_pem_with_alpn,
-    process_provider_is_aws_lc_rs, require_client_ca, require_root_certificates, sign_key_proof,
-    spki_sha256_from_der, verify_device_certificate_chain_pem,
-    verify_ml_dsa_65_device_certificate_chain_pem,
+    load_quinn_server_config,
 };

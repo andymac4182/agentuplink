@@ -1253,6 +1253,12 @@ impl ServeConfig {
                 "device_masque requires the relay's own mTLS device listener",
             ));
         }
+        #[cfg(not(feature = "http3"))]
+        if self.device_masque_congestion != MasqueCongestion::Cubic {
+            return Err(ConfigError::Invalid(
+                "device_masque_congestion requires the http3 build feature",
+            ));
+        }
         if !self.device_masque && self.device_masque_congestion != MasqueCongestion::Cubic {
             return Err(ConfigError::Invalid(
                 "device_masque_congestion requires device_masque = true",
@@ -1728,6 +1734,7 @@ impl ServeConfig {
     /// From the listener's own key, which its successor has too, and what
     /// tells relays apart that share that key.  A key that cannot be read
     /// fails the start where it is needed.
+    #[cfg(feature = "http3")]
     fn device_masque_restart(&self) -> Option<tunnel_masque::RestartSecret> {
         let key = self
             .device_masque
@@ -1756,6 +1763,7 @@ impl ServeConfig {
             device_masque: self.device_masque,
             device_masque_congestion: self.device_masque_congestion,
             device_follow_network: self.device_follow_network,
+            #[cfg(feature = "http3")]
             device_masque_restart: self.device_masque_restart(),
             // M6-C193: only consumer HTTP connections turn over; device
             // control and data sockets never do.
@@ -2671,17 +2679,43 @@ consumer_tls_private_key = "consumer-key.pem"
                 .to_string()
                 .contains("device_masque_congestion")
         );
-        let bbr = ServeConfig::parse(&format!("device_masque = true\n{bbr}")).unwrap();
+        let bbr = ServeConfig::parse(&format!("device_masque = true\n{bbr}"));
+        #[cfg(feature = "http3")]
         assert_eq!(
-            bbr.listener_options().unwrap().device_masque_congestion,
+            bbr.unwrap()
+                .listener_options()
+                .unwrap()
+                .device_masque_congestion,
             MasqueCongestion::Bbr
         );
+        #[cfg(not(feature = "http3"))]
+        assert!(bbr.unwrap_err().to_string().contains("http3 build feature"));
         let embedded = embedded_toml("relay_hostnames = [\"relay.example.test\"]");
         let rejected =
             ServeConfig::parse(&format!("device_masque = true\n{embedded}")).unwrap_err();
         assert!(rejected.to_string().contains("device_masque"));
     }
 
+    #[cfg(not(feature = "http3"))]
+    #[test]
+    fn embedded_peers_default_to_http2_and_refuse_http3() {
+        let config = embedded_toml("relay_hostnames = [\"relay.example.test\"]");
+        let cluster = ServeConfig::parse(&config)
+            .unwrap()
+            .cluster
+            .expect("the table");
+        assert_eq!(cluster.peer_transport, [PeerCarrier::Http2]);
+        assert_eq!(cluster.accepted_peer_transports(), [PeerCarrier::Http2]);
+
+        for field in ["peer_transport", "peer_accept"] {
+            let config =
+                config.replacen("[cluster]", &format!("[cluster]\n{field} = \"http3\""), 1);
+            let error = ServeConfig::parse(&config).unwrap_err();
+            assert!(error.to_string().contains("http3 build feature"));
+        }
+    }
+
+    #[cfg(feature = "http3")]
     #[test]
     fn relays_use_http3_between_them_unless_configured() {
         let cluster = |settings: &str| {

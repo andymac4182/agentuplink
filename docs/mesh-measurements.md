@@ -252,7 +252,7 @@ Use separate target directories for the two builds.
 
 ```sh
 CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
-  cargo +1.100.1 build --locked -p tunnel-transport --example mesh_bench
+  cargo +1.100.1 build --locked -p tunnel-transport --features http3 --example mesh_bench
 printf '%s/mesh_bench\n' "$(cd "${CARGO_TARGET_DIR:-target}/debug/examples" && pwd)"
 ```
 

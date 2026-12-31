@@ -14,6 +14,7 @@ mod config;
 mod connection;
 mod drain;
 mod drain_state;
+mod endpoint;
 mod pool;
 mod refusal;
 mod server;
@@ -21,10 +22,10 @@ mod streams;
 mod tcp;
 mod wire;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3"))]
 #[path = "peer_resolver_lifecycle_tests.rs"]
 mod resolver_lifecycle_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "http3"))]
 mod tests;
 
 pub use client::PeerClient;
@@ -44,7 +45,9 @@ pub use connection::{
 pub use drain::{PeerServerConnectionStats, PeerServerDiagnostics, PeerServerStats};
 pub use mesh_transport::pins::MAX_DYNAMIC_PEER_PINS;
 pub use pool::MAX_ROTATION_DRAINING_CONNECTIONS;
-pub use server::{PeerServer, serve_peer};
+pub use server::PeerServer;
+#[cfg(feature = "http3")]
+pub use server::serve_peer;
 pub use streams::{
     PeerClientRecv, PeerClientSend, PeerClientStream, PeerServerRecv, PeerServerSend,
     PeerServerStream,
@@ -54,18 +57,22 @@ pub use tcp::{PeerCarrier, PeerTcpListener, UnknownPeerCarrier};
 use tokio::time::Instant;
 
 use client::Dialed;
+#[cfg(feature = "http3")]
+use config::configure_quic_connection;
 use config::{
-    CAPACITY_RELEASE_GRACE, VerifyPinSnapshot, configure_quic_connection, map_probe_error,
-    stream_budgets, with_checkout_deadline,
+    CAPACITY_RELEASE_GRACE, VerifyPinSnapshot, map_probe_error, stream_budgets,
+    with_checkout_deadline,
 };
 #[cfg(test)]
 use config::{DEFAULT_PEER_DRAIN_TIMEOUT, DEFAULT_PEER_IDLE_TIMEOUT};
 use connection::{
-    ClientConnection, ClientConnectionEvent, ClientConnectionEvents, ConnectionTasks,
-    FORCED_JOIN_GRACE, PeerLink, RequestSender, drain_peer_tasks, drain_peer_tasks_with_grace,
+    ClientConnection, ClientConnectionEvents, ConnectionTasks, FORCED_JOIN_GRACE, PeerLink,
+    RequestSender, drain_peer_tasks, drain_peer_tasks_with_grace,
     drain_peer_tasks_without_recording_task_errors, join_handle_until, join_handle_until_bounded,
-    observe_h2_goaway, publish_client_connection_event, remote_goaway_observed, spawn_pin_watcher,
+    observe_h2_goaway, spawn_pin_watcher,
 };
+#[cfg(feature = "http3")]
+use connection::{ClientConnectionEvent, publish_client_connection_event, remote_goaway_observed};
 #[cfg(test)]
 use connection::{ClientConnectionPhase, LocalCloseCause, after_stream_wait};
 use drain::{
@@ -77,10 +84,12 @@ use drain_state::{DrainEvent, DrainOutcome, PeerConnectionDrain, PlannedDrainSte
 use drain_state::{
     DrainReport, IllegalDrainEvent, IllegalPlannedDrainEvent, PlannedDrainEvent, PlannedDrainPhase,
 };
+use endpoint::PeerEndpoint;
 use pool::{PeerAdmission, PeerKey, PeerPolicyId, PeerPool, PeerRoute};
 #[cfg(test)]
 use server::handle_incoming_stream;
 use server::{Places, request_outcome};
+#[cfg(feature = "http3")]
 use streams::{
     ClientRecvStream, ClientSendStream, ClientSender, ServerRecvStream, ServerSendStream,
     classify_client_stream_error, planned_drain_result,

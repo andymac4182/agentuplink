@@ -285,7 +285,7 @@ carries every packet: it adds the delay, drops packets at random in both
 directions, limits the speed and drops what does not fit the queue.
 
 ```sh
-cargo build --release --locked -p tunnel-transport --example mesh_bench
+cargo build --release --locked -p tunnel-transport --features http3 --example mesh_bench
 sudo python3 scripts/mesh-bench.py --link 80:0.1 --rate 400 --buffer-ms 50 \
   --variant "http3:http3 udp-buffer=4194304" --variant "http2-bbr:http2 cc=bbr" \
   --phase "call,rate=300,dur=4,warm=1000" --rounds 3 --out results.jsonl
@@ -316,7 +316,7 @@ with `endpoint` set to the server address and `certs` the private
 fixture directory:
 
 ```sh
-cargo build --locked -p tunnel-transport --example mesh_bench
+cargo build --locked -p tunnel-transport --features http3 --example mesh_bench
 target/debug/examples/mesh_bench gen "$certs" 2
 target/debug/examples/mesh_bench server --mode h3 --listen "$endpoint" --certs "$certs" --node 1
 ```
@@ -367,7 +367,7 @@ Run one phase per invocation; the randomized variant order gives repeated
 matched rounds on the same direct virtual link:
 
 ```sh
-cargo build --release --locked -p tunnel-transport --example mesh_bench
+cargo build --release --locked -p tunnel-transport --features http3 --example mesh_bench
 export MESH_BENCH="${CARGO_TARGET_DIR:-$PWD/target}/release/examples/mesh_bench"
 results=$(mktemp -d)
 mkdir -p "$results/work"
@@ -466,7 +466,7 @@ checkout, setting `PREVIOUS_BINARY` to the earlier executable and
 
 ```sh
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
-cargo +1.100.1 build --locked -p tunnel-transport --example mesh_bench
+cargo +1.100.1 build --locked -p tunnel-transport --features http3 --example mesh_bench
 bench="$CARGO_TARGET_DIR/debug/examples/mesh_bench"
 out="$(mktemp -d)"
 python3.14 -I -B scripts/mesh-loopback.py --binary "$bench" \
@@ -504,7 +504,7 @@ to the output file, so start a fresh directory per run. The simulator sets
 round-trip delay in milliseconds and independent packet loss in percent.
 
 ```sh
-cargo build --release --locked -p tunnel-transport --example mesh_bench
+cargo build --release --locked -p tunnel-transport --features http3 --example mesh_bench
 export MESH_BENCH="${CARGO_TARGET_DIR:-$PWD/target}/release/examples/mesh_bench"
 results=$(mktemp -d)
 for wait in 1 0

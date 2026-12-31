@@ -5,16 +5,27 @@
 //! can authenticate both relay certificates and exchange one bounded body in
 //! each direction.
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::time::Duration;
+#[cfg(feature = "http3")]
+use std::{net::SocketAddr, sync::Arc};
 
-use bytes::{Buf, Bytes};
-use http::{Request, Response, StatusCode};
+#[cfg(feature = "http3")]
+use bytes::Buf;
+use bytes::Bytes;
+use http::StatusCode;
+#[cfg(feature = "http3")]
+use http::{Request, Response};
+#[cfg(feature = "http3")]
 use rustls::pki_types::CertificateDer;
 use thiserror::Error;
+#[cfg(feature = "http3")]
 use tokio::{task::JoinSet, time::timeout};
+#[cfg(feature = "http3")]
 use tokio_util::sync::CancellationToken;
 
-use crate::tls::{CertificateRole, SpkiSha256, TlsIdentity, TlsIdentityError, parse_leaf_identity};
+#[cfg(feature = "http3")]
+use crate::tls::{CertificateRole, parse_leaf_identity};
+use crate::tls::{SpkiSha256, TlsIdentity, TlsIdentityError};
 
 /// The default maximum request or response body accepted by the probe.
 pub const DEFAULT_PEER_PROBE_BODY_BYTES: usize = 64 * 1024;
@@ -173,6 +184,7 @@ pub enum PeerProbeError {
 /// [`crate::load_peer_server_config_from_pem`].  Every connection requires a
 /// verified peer certificate, the `peer` URI SAN role, and a matching
 /// [`ApprovedPeerPins`] entry before H3 request handling begins.
+#[cfg(feature = "http3")]
 pub async fn serve_peer_probe(
     endpoint: quinn::Endpoint,
     approved_pins: ApprovedPeerPins,
@@ -236,6 +248,7 @@ pub async fn serve_peer_probe(
     Ok(())
 }
 
+#[cfg(feature = "http3")]
 async fn serve_incoming_connection(
     connection: quinn::Connection,
     approved_pins: &ApprovedPeerPins,
@@ -265,6 +278,7 @@ async fn serve_incoming_connection(
     }
 }
 
+#[cfg(feature = "http3")]
 async fn handle_request(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     limits: &PeerProbeLimits,
@@ -293,6 +307,7 @@ async fn handle_request(
     Ok(())
 }
 
+#[cfg(feature = "http3")]
 async fn receive_body<S>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
     maximum: usize,
@@ -320,6 +335,7 @@ where
 /// The endpoint must use [`crate::load_peer_client_config_from_pem`].  The
 /// client performs an explicit SPKI pin check in addition to normal rustls
 /// CA/name/usage validation and never calls Quinn's 0-RTT APIs.
+#[cfg(feature = "http3")]
 pub async fn peer_probe(
     endpoint: &quinn::Endpoint,
     address: SocketAddr,
@@ -395,6 +411,7 @@ pub async fn peer_probe(
     .map_err(|_| PeerProbeError::Timeout)?
 }
 
+#[cfg(feature = "http3")]
 async fn receive_client_body<S>(
     stream: &mut h3::client::RequestStream<S, Bytes>,
     maximum: usize,
@@ -417,6 +434,7 @@ where
     Ok(Bytes::from(body.into_vec()))
 }
 
+#[cfg(feature = "http3")]
 pub(crate) fn verified_peer_identity(
     connection: &quinn::Connection,
 ) -> Result<TlsIdentity, PeerProbeError> {
@@ -429,6 +447,7 @@ pub(crate) fn verified_peer_identity(
     parse_leaf_identity(&certificates).map_err(PeerProbeError::Identity)
 }
 
+#[cfg(feature = "http3")]
 pub(crate) fn verify_peer(
     identity: &TlsIdentity,
     approved_pins: &ApprovedPeerPins,

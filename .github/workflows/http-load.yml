@@ -214,7 +214,7 @@ jobs:
           set -euo pipefail
           features=()
           if [[ $SUITE == transports ]]; then
-            features=(--features tunnel-exit-node/masque)
+            features=(--features tunnel-relay/http3,tunnel-exit-node/masque)
           fi
           cargo build --locked --release --bins -p tunnel-relay -p tunnel-exit-node "${features[@]}"
       - name: Compare WebSocket and both direct MASQUE carriers

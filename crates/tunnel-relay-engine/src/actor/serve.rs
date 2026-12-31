@@ -944,6 +944,7 @@ impl Drop for RunningRelay {
 pub struct PeerListenerConfig {
     /// Accepts HTTP/3. An endpoint without a server configuration accepts
     /// none, for a relay that takes only TCP carriers.
+    #[cfg(feature = "http3")]
     pub endpoint: quinn::Endpoint,
     /// Accepts HTTP/2 and HTTP/1.1, when this relay takes either.
     pub tcp: Option<PeerTcpListener>,
@@ -969,6 +970,7 @@ pub struct ListenerSocketOptions {
     /// Let an HTTP/3 device connection move to another address.
     pub device_follow_network: bool,
     /// Lets devices over HTTP/3 hear at once that this relay has restarted.
+    #[cfg(feature = "http3")]
     pub device_masque_restart: Option<tunnel_masque::RestartSecret>,
     /// Require a pinned CloudFront TLS peer and authenticate the viewer
     /// certificate on every device WebSocket request.
@@ -1179,6 +1181,14 @@ impl Relay {
         options
             .validate()
             .map_err(|error| RelayError::Config(error.to_string()))?;
+        #[cfg(not(feature = "http3"))]
+        if listener_options.device_masque_congestion
+            != tunnel_protocol::congestion::MasqueCongestion::Cubic
+        {
+            return Err(RelayError::Config(
+                "device_masque_congestion requires the http3 build feature".into(),
+            ));
+        }
         if let Some(exports) = &listener_options.http_forward {
             if exports.is_empty() {
                 return Err(RelayError::Config(
@@ -1335,6 +1345,7 @@ impl Relay {
         };
         // Bind the device UDP port before starting any public or private
         // listener task. The boot-fence startup path owns failure cleanup.
+        #[cfg(feature = "http3")]
         let masque_server = match &listeners {
             PublicListeners::Sockets { device_tls, .. } if listener_options.device_masque => Some(
                 tunnel_masque::Server::bind_after_restart(
@@ -1375,6 +1386,7 @@ impl Relay {
                     options.public_edge.clone(),
                 );
                 let (policy, handler) = peer_runtime.server_components(owner_callback);
+                #[cfg(feature = "http3")]
                 let server = PeerServer::new_with_pin_provider(
                     peer.endpoint,
                     peer.pins,
@@ -1382,15 +1394,27 @@ impl Relay {
                     policy,
                     handler,
                 )
-                .map_err(|error| {
-                    cancel.cancel();
-                    RelayError::Transport(error.to_string())
-                })?
-                .with_admission_directory(peer_runtime.admission_directory());
-                let server = match peer.tcp {
+                .map(|server| match peer.tcp {
                     Some(listener) => server.with_tcp(listener),
                     None => server,
-                };
+                });
+                #[cfg(not(feature = "http3"))]
+                let server = PeerServer::new_http2_with_pin_provider(
+                    peer.tcp.ok_or_else(|| {
+                        cancel.cancel();
+                        RelayError::Config("peer TCP listener required without http3".into())
+                    })?,
+                    peer.pins,
+                    peer.limits,
+                    policy,
+                    handler,
+                );
+                let server = server
+                    .map_err(|error| {
+                        cancel.cancel();
+                        RelayError::Transport(error.to_string())
+                    })?
+                    .with_admission_directory(peer_runtime.admission_directory());
                 let peer_diagnostics = server.diagnostics();
                 // E1-33: a departure marker this node's previous boot left is
                 // deleted before the peer listener accepts, so no peer can
@@ -1585,6 +1609,7 @@ impl Relay {
                         )
                         .await
                     });
+                #[cfg(feature = "http3")]
                 let stop_masque = stop_devices.clone();
                 let device_task =
                     spawn_transport_listener(cancel.clone(), handle.fault.clone(), async move {
@@ -1618,7 +1643,7 @@ impl Relay {
                                 )
                                 .await;
                         }
-                        let h2 = masque_server.as_ref().map(|_| {
+                        let h2 = listener_options.device_masque.then(|| {
                             let handler = masque_handler.clone();
                             let serve: tunnel_transport::DeviceH2 =
                                 Arc::new(move |io, identity, place| {
@@ -1643,6 +1668,7 @@ impl Relay {
                             device_socket_options,
                             h2,
                         );
+                        #[cfg(feature = "http3")]
                         if let Some(server) = masque_server {
                             let udp = async move {
                                 server
@@ -1653,10 +1679,9 @@ impl Relay {
                                     })
                             };
                             tokio::try_join!(tcp, udp)?;
-                            Ok(())
-                        } else {
-                            tcp.await
+                            return Ok(());
                         }
+                        tcp.await
                     });
                 (consumer_task, device_task, None)
             }

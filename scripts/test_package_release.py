@@ -44,6 +44,8 @@ class PackagingTests(unittest.TestCase):
     def test_arm_linux_relay_uses_the_qualified_allocator_only_on_that_target(self):
         for target in BUILT_TARGETS:
             expected = ["tunnel-exit-node/masque"]
+            if "tunnel-relay" in binaries_for(target):
+                expected.append("tunnel-relay/http3")
             if target == "aarch64-unknown-linux-gnu":
                 self.assertIn("tunnel-relay", binaries_for(target))
                 expected.append("tunnel-relay/alloc-jemalloc")
@@ -51,7 +53,7 @@ class PackagingTests(unittest.TestCase):
 
     def test_allocator_follows_release_metadata(self):
         target = next(t for t in TARGETS if "tunnel-relay" in binaries_for(t))
-        base = "tunnel-exit-node/masque"
+        base = "tunnel-exit-node/masque,tunnel-relay/http3"
         self.assertEqual(package_release.release_features(target, self.root), base)
         with (self.root / "Cargo.toml").open("a") as manifest:
             manifest.write(f'jemalloc-targets = ["{target}"]\n')

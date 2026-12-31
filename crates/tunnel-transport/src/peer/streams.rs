@@ -8,6 +8,7 @@ use mesh_http::{Body, ReceivedChunk};
 use mesh_transport::flow::StreamLease;
 use mesh_transport::isolation::IsolationPermit;
 use tokio::time::{Instant, timeout};
+#[cfg(feature = "http3")]
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -16,10 +17,15 @@ use super::{
     wire::{BodySender, ClientRx, ClientTx, ServerRx, ServerTx},
 };
 
+#[cfg(feature = "http3")]
 pub(super) type ClientSender = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+#[cfg(feature = "http3")]
 pub(super) type ClientSendStream = h3::client::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+#[cfg(feature = "http3")]
 pub(super) type ClientRecvStream = h3::client::RequestStream<h3_quinn::RecvStream, Bytes>;
+#[cfg(feature = "http3")]
 pub(super) type ServerSendStream = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+#[cfg(feature = "http3")]
 pub(super) type ServerRecvStream = h3::server::RequestStream<h3_quinn::RecvStream, Bytes>;
 
 /// Classify how a connection ended while its client driver was in a planned
@@ -36,6 +42,7 @@ pub(super) type ServerRecvStream = h3::server::RequestStream<h3_quinn::RecvStrea
 /// before it polled the idle one, so the race has to be settled here (task
 /// row M7-C105).  Without a local cancellation the peer's close is classified
 /// by [`planned_idle_result`].
+#[cfg(feature = "http3")]
 pub(super) fn planned_drain_result(
     connection_result: h3::error::ConnectionError,
     cancel: &CancellationToken,
@@ -46,6 +53,7 @@ pub(super) fn planned_drain_result(
     planned_idle_result(connection_result)
 }
 
+#[cfg(feature = "http3")]
 pub(super) fn planned_idle_result(
     connection_result: h3::error::ConnectionError,
 ) -> Result<(), PeerTransportError> {
@@ -69,6 +77,7 @@ pub(super) fn planned_idle_result(
 /// (`not_dispatched`).  An already admitted stream that the owner reset for any
 /// other reason keeps its generic HTTP/3 classification, preserving the
 /// `unknown`-certainty contract for work that may have been dispatched.
+#[cfg(feature = "http3")]
 pub(super) fn classify_client_stream_error(error: h3::error::StreamError) -> PeerTransportError {
     match &error {
         // Downstream transport-only builds see a non-exhaustive variant.

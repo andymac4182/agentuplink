@@ -63,6 +63,14 @@ it at the load balancer and check the negotiated group on both sockets,
 including after rotation. Protect the separate hop to Node as well. See the
 [connection inventory](aws-pqc-compatibility.md#other-connections-to-account-for).
 
+## Embedding the Rust relay
+
+The `agentuplink-relay` registry package defaults to HTTP/2 for private peer
+traffic. Embedded device connections can use WebSockets. Set both `cluster.peer_transport` and
+`cluster.peer_accept` to include HTTP/2 on the peers this relay talks to.
+Source builds can opt into HTTP/3 with the `tunnel-relay/http3` feature and
+the workspace's vendor patches.
+
 ## Relay configuration
 
 An embedded relay reads the same `ServeConfig` file as `tunnel-relay serve`, with an `[embedded]` table and without listener TLS material:

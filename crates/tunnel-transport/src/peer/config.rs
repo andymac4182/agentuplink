@@ -33,9 +33,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use super::{PeerCarrier, PeerServerStream};
+use crate::peer_silence::PeerSilence;
 use crate::{
     peer_probe::{ApprovedPeerPins, PeerProbeError},
-    peer_silence::PeerSilence,
     tls::TlsIdentity,
 };
 
@@ -60,6 +60,7 @@ pub const DEFAULT_PREFERRED_CARRIER_RETRY: Duration = Duration::from_secs(30);
 /// The default number of simultaneously admitted peer connections.
 pub const DEFAULT_PEER_CONNECTIONS: usize = 16;
 /// The round trip a QUIC connection assumes until it has measured one.
+#[cfg(feature = "http3")]
 pub(super) const PEER_INITIAL_RTT: Duration = Duration::from_millis(100);
 
 /// The default number of distinct destinations retained by a client pool.
@@ -391,6 +392,7 @@ impl PeerTransportLimits {
     /// its endpoint. QUIC idle timeout and stream ceilings are negotiated
     /// during the handshake and cannot be added after a connection is
     /// established.
+    #[cfg(feature = "http3")]
     pub fn apply_to_server_config(
         &self,
         config: &mut quinn::ServerConfig,
@@ -401,6 +403,7 @@ impl PeerTransportLimits {
 
     /// Apply this peer policy to a QUIC client configuration before it is
     /// installed on an endpoint.
+    #[cfg(feature = "http3")]
     pub fn apply_to_client_config(
         &self,
         config: &mut quinn::ClientConfig,
@@ -430,6 +433,7 @@ impl PeerTransportLimits {
         )
     }
 
+    #[cfg(feature = "http3")]
     pub(super) fn windows(&self) -> mesh_transport::flow::PeerWindows {
         mesh_transport::flow::PeerWindows {
             stream_bytes: self.max_stream_body_bytes,
@@ -501,6 +505,7 @@ impl PeerTransportLimits {
         AdmissionBudgetDirectory::new(limits, limits, self.max_connections)
     }
 
+    #[cfg(feature = "http3")]
     pub(super) fn quic_transport_config(
         &self,
     ) -> Result<Arc<quinn::TransportConfig>, PeerTransportError> {
@@ -892,6 +897,13 @@ pub enum PeerTransportError {
     /// One or more limits were zero, inconsistent, or otherwise unusable.
     #[error("peer transport limits are invalid")]
     InvalidLimits,
+    /// The caller must configure one or more TCP carriers before opening a
+    /// request on an HTTP/2-only client.
+    #[error("peer client carriers have not been configured")]
+    CarriersNotConfigured,
+    /// HTTP/3 was requested from a build or supervisor without a QUIC endpoint.
+    #[error("HTTP/3 is unavailable for this peer transport configuration")]
+    Http3Unavailable,
     /// A connection, destination pool, or configured shared admission budget is full or expired.
     #[error("peer transport capacity is exhausted")]
     Capacity,
@@ -1031,6 +1043,7 @@ where
     Ok(within_deadline(cancel, deadline, future).await?)
 }
 
+#[cfg(feature = "http3")]
 pub(super) fn configure_quic_connection(
     connection: &quinn::Connection,
     limits: &PeerTransportLimits,

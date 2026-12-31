@@ -15,6 +15,30 @@ on:
           - meshmallow-transport
           - ninep-wire
           - redis-transport
+          - agentuplink-acp
+          - agentuplink-authority-core
+          - agentuplink-catalog
+          - agentuplink-cluster
+          - agentuplink-cluster-runtime
+          - agentuplink-connect
+          - agentuplink-connector
+          - agentuplink-core
+          - agentuplink-cua
+          - agentuplink-fs-core
+          - agentuplink-fs-ninep
+          - agentuplink-http-bridge
+          - agentuplink-http-forward
+          - agentuplink-identity
+          - agentuplink-masque
+          - agentuplink-mcp
+          - agentuplink-protocol
+          - agentuplink-public
+          - agentuplink-relay
+          - agentuplink-relay-engine
+          - agentuplink-rush
+          - agentuplink-t3-connect
+          - agentuplink-tcp-start
+          - agentuplink-transport
       mode:
         description: Validate, verify Trusted Publishing login, or upload
         required: true
@@ -30,27 +54,55 @@ permissions:
 
 jobs:
   verify:
-    if: github.repository == 'andymac4182/agentuplink' && github.ref == 'refs/heads/main'
+    if: github.repository == 'andymac4182/agentuplink' && (github.ref == 'refs/heads/main' || inputs.mode == 'validate')
     runs-on: ubuntu-latest
     env:
       CRATE: ${{ inputs.package }}
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Prepare the crate manifest
         run: |
-          rustup toolchain install 1.95.0 --profile minimal
+          toolchain=1.95.0
+          if [[ "$CRATE" == agentuplink-* ]]; then toolchain=1.100.1; fi
+          rustup toolchain install "$toolchain" --profile minimal
+
           manifest="$GITHUB_WORKSPACE/Cargo.toml"
-          if [[ "$CRATE" == meshmallow-transport ]]; then
-            stage="$RUNNER_TEMP/meshmallow-transport"
-            python3 scripts/stage-meshmallow-transport.py "$stage"
+          case "$CRATE" in
+            meshmallow-transport)
+              stage="$RUNNER_TEMP/meshmallow-transport"
+              python3 scripts/stage-meshmallow-transport.py "$stage"
+              ;;
+            agentuplink-*)
+              stage="$RUNNER_TEMP/agentuplink-registry"
+              python3 scripts/stage-agentuplink-relay.py "$stage"
+              ;;
+          esac
+          if [[ -n "${stage:-}" ]]; then
             manifest="$stage/Cargo.toml"
-            cargo +1.95.0 metadata --manifest-path "$manifest" --format-version 1 >/dev/null
+            cargo +"$toolchain" metadata --manifest-path "$manifest" --format-version 1 >/dev/null
           fi
-          printf 'RELEASE_MANIFEST=%s\n' "$manifest" >> "$GITHUB_ENV"
+          printf 'RELEASE_MANIFEST=%s\nRELEASE_TOOLCHAIN=%s\n' "$manifest" "$toolchain" >> "$GITHUB_ENV"
       - name: Validate selected crate
         run: |
+          if [[ "$CRATE" == agentuplink-* ]]; then
+            cargo +"$RELEASE_TOOLCHAIN" check --locked --manifest-path "$RELEASE_MANIFEST" -p agentuplink-relay
+            cargo +"$RELEASE_TOOLCHAIN" check --locked --manifest-path "$RELEASE_MANIFEST" -p agentuplink-relay --no-default-features
+            cargo +"$RELEASE_TOOLCHAIN" tree --locked --manifest-path "$RELEASE_MANIFEST" -p agentuplink-relay -e normal,build > "$RUNNER_TEMP/agentuplink-registry-tree.txt"
+            if grep -E '(^|[[:space:]])(h3(-quinn)?|quinn(-proto)?) v' "$RUNNER_TEMP/agentuplink-registry-tree.txt"; then
+              echo "Unexpected HTTP/3 dependency in the Agent Uplink registry graph"
+              exit 1
+            fi
+            if grep -E '(^|[[:space:]])agent-client-protocol-http v' "$RUNNER_TEMP/agentuplink-registry-tree.txt"; then
+              echo "The ACP transport witness must stay out of the Agent Uplink runtime graph"
+              exit 1
+            fi
+            cargo +"$RELEASE_TOOLCHAIN" package --locked --manifest-path "$RELEASE_MANIFEST" --workspace
+            exit 0
+          fi
           case "$CRATE" in
             meshmallow-cache|meshmallow-cache-distributed|meshmallow-coordination|meshmallow-http|meshmallow-transport|ninep-wire|redis-transport) ;;
             *) exit 1 ;;
@@ -60,7 +112,7 @@ jobs:
           cargo +1.95.0 package --locked --manifest-path "$RELEASE_MANIFEST" --package "$CRATE"
 
   publish:
-    if: inputs.mode == 'authenticate' || inputs.mode == 'publish'
+    if: github.ref == 'refs/heads/main' && (inputs.mode == 'authenticate' || inputs.mode == 'publish')
     needs: verify
     runs-on: ubuntu-latest
     environment: crates-io
@@ -72,21 +124,34 @@ jobs:
       id-token: write
     env:
       CRATE: ${{ inputs.package }}
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
       - name: Prepare the crate manifest
         run: |
-          rustup toolchain install 1.95.0 --profile minimal
+          toolchain=1.95.0
+          if [[ "$CRATE" == agentuplink-* ]]; then toolchain=1.100.1; fi
+          rustup toolchain install "$toolchain" --profile minimal
+
           manifest="$GITHUB_WORKSPACE/Cargo.toml"
-          if [[ "$CRATE" == meshmallow-transport ]]; then
-            stage="$RUNNER_TEMP/meshmallow-transport"
-            python3 scripts/stage-meshmallow-transport.py "$stage"
+          case "$CRATE" in
+            meshmallow-transport)
+              stage="$RUNNER_TEMP/meshmallow-transport"
+              python3 scripts/stage-meshmallow-transport.py "$stage"
+              ;;
+            agentuplink-*)
+              stage="$RUNNER_TEMP/agentuplink-registry"
+              python3 scripts/stage-agentuplink-relay.py "$stage"
+              ;;
+          esac
+          if [[ -n "${stage:-}" ]]; then
             manifest="$stage/Cargo.toml"
-            cargo +1.95.0 metadata --manifest-path "$manifest" --format-version 1 >/dev/null
+            cargo +"$toolchain" metadata --manifest-path "$manifest" --format-version 1 >/dev/null
           fi
-          printf 'RELEASE_MANIFEST=%s\n' "$manifest" >> "$GITHUB_ENV"
+          printf 'RELEASE_MANIFEST=%s\nRELEASE_TOOLCHAIN=%s\n' "$manifest" "$toolchain" >> "$GITHUB_ENV"
       - name: Exchange GitHub identity for a temporary crates.io token
         id: crates-io
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
@@ -94,4 +159,4 @@ jobs:
         if: inputs.mode == 'publish'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
-        run: cargo +1.95.0 publish --locked --manifest-path "$RELEASE_MANIFEST" --package "$CRATE" --registry crates-io
+        run: cargo +"$RELEASE_TOOLCHAIN" publish --locked --manifest-path "$RELEASE_MANIFEST" --package "$CRATE" --registry crates-io

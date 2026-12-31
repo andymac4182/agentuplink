@@ -8,19 +8,62 @@ license = "MIT"
 publish = false
 
 [features]
+default = []
+# HTTP/3 is available to embedders that opt in. The default peer transport is
+# the existing HTTP/1 and HTTP/2 TCP path, with no h3 dependencies in its
+# normal dependency graph.
+http3 = ["dep:h3", "dep:h3-quinn", "dep:quinn", "mesh-transport/http3"]
 # DEP-25. Off unless the embedding application requests it.
 tls-refusal-diagnostics = []
 # Release the connection's private Axum routes at the device H2 handoff.
 h2-release-router = []
-peer-compat-fixture = ["dep:serde_json", "dep:sha2"]
+peer-compat-fixture = ["http3", "dep:serde_json", "dep:sha2"]
 
 [[example]]
 name = "peer_compat_fixture"
 required-features = ["peer-compat-fixture"]
 
+[[example]]
+name = "mesh_bench"
+path = "examples/mesh_bench/main.rs"
+required-features = ["http3"]
+
+[[test]]
+name = "peer_http2_only"
+path = "tests/peer_http2_only.rs"
+
+[[test]]
+name = "e1_peer_liveness"
+required-features = ["http3"]
+
+[[test]]
+name = "m7_peer_goaway"
+required-features = ["http3"]
+
+[[test]]
+name = "m8_peer_identity_rotation"
+required-features = ["http3"]
+
+[[test]]
+name = "peer_admission"
+path = "tests/peer_admission/main.rs"
+required-features = ["http3"]
+
+[[test]]
+name = "peer_carriers"
+required-features = ["http3"]
+
+[[test]]
+name = "peer_pool_checkout"
+required-features = ["http3"]
+
+[[test]]
+name = "peer_stalls"
+required-features = ["http3"]
+
 [dependencies]
 arc-swap = "1.9"
-mesh-transport = { path = "../mesh-transport", version = "0.2.0", default-features = false, features = ["http2", "http3", "pinned-origin"] }
+mesh-transport = { path = "../mesh-transport", version = "0.2.0", default-features = false, features = ["http2", "pinned-origin"] }
 mesh-http = { package = "meshmallow-http", path = "../mesh-http" }
 tunnel-identity = { path = "../tunnel-identity", features = ["peer-support"] }
 tunnel-rush = { path = "../tunnel-rush" }
@@ -29,12 +72,12 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "http
 bytes = "1.12.2"
 futures-util = { version = "0.3.34", features = ["sink"] }
 h2 = "0.4.21"
-h3 = "0.0.9"
-h3-quinn = "0.0.12"
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 http = "1.6.0"
 hyper = { version = "1.13.1", features = ["http1", "http2", "server"] }
 hyper-util = { version = "0.1.22", features = ["server-auto", "service", "tokio"] }
-quinn.workspace = true
+quinn = { workspace = true, optional = true }
 rustls.workspace = true
 serde_json = { version = "1.0.157", optional = true }
 sha2 = { version = "0.11.3", optional = true }

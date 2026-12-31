@@ -16,6 +16,8 @@
 //! parked for the 60-second idle allowance of each chunk and the pump never
 //! joined inside the case budget.
 
+#![cfg(feature = "http3")]
+
 use std::{
     collections::{BTreeMap, HashMap},
     future::pending,

@@ -2246,14 +2246,23 @@ pub(in crate::http) fn unready_peer(
     use crate::peer_runtime::{PeerRuntime, PeerRuntimeError};
     use crate::routing::{OwnerRouter, RelayIdentity};
 
-    let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .expect("peer client endpoint");
-    let client = tunnel_transport::PeerClient::new_with_pin_provider(
-        endpoint,
+    #[cfg(feature = "http3")]
+    let client = {
+        let endpoint = quinn::Endpoint::client(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .expect("peer client endpoint");
+        tunnel_transport::PeerClient::new_with_pin_provider(
+            endpoint,
+            tunnel_transport::SharedPeerPins::empty(),
+            tunnel_transport::PeerTransportLimits::default(),
+        )
+    };
+    #[cfg(not(feature = "http3"))]
+    let client = tunnel_transport::PeerClient::new_http2_with_pin_provider(
         tunnel_transport::SharedPeerPins::empty(),
         tunnel_transport::PeerTransportLimits::default(),
-    )
-    .expect("peer client");
+        None,
+    );
+    let client = client.expect("peer client");
     let catalog: Arc<dyn Catalog> = catalog;
     let identity = RelayIdentity::new("e1-62-deployment", "unready-relay", "unready-boot")
         .expect("relay identity");

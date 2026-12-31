@@ -27,16 +27,19 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "http3")]
+use super::{ClientSender, classify_client_stream_error, wire::H3Tx};
 use super::{
-    ClientSender, DrainOutcome, PeerCarrier, PeerClientStream, PeerDestination, PeerOpenProgress,
+    DrainOutcome, PeerCarrier, PeerClientStream, PeerDestination, PeerOpenProgress,
     PeerRequestPolicy, PeerTransportError, PeerTransportLimits, PeerTransportOpenStage,
-    SharedPeerPins, VerifyPinSnapshot, classify_client_stream_error, map_probe_error,
-    stream_budgets, tcp,
-    wire::{self, ClientRx, ClientTx, H3Tx},
+    SharedPeerPins, VerifyPinSnapshot, map_probe_error, stream_budgets, tcp,
+    wire::{self, ClientRx, ClientTx},
     with_checkout_deadline,
 };
+#[cfg(feature = "http3")]
+use crate::peer_silence;
 use crate::{
-    peer_silence::{self, LastLook, PeerSilence},
+    peer_silence::{LastLook, PeerSilence},
     tls::TlsIdentity,
 };
 
@@ -44,21 +47,38 @@ use crate::{
 /// it has ended.
 #[derive(Clone)]
 pub(super) enum PeerLink {
+    #[cfg(feature = "http3")]
     Quic(quinn::Connection),
     Tcp(tcp::TcpLink),
+}
+
+#[derive(Default)]
+pub(super) struct PeerLinkFrameStats {
+    pub(super) frame_tx_max_streams_bidi: u64,
+    pub(super) frame_rx_max_streams_bidi: u64,
+    pub(super) frame_tx_streams_blocked_bidi: u64,
+    pub(super) frame_rx_streams_blocked_bidi: u64,
+    pub(super) frame_tx_reset_stream: u64,
+    pub(super) frame_rx_reset_stream: u64,
+    pub(super) frame_tx_stop_sending: u64,
+    pub(super) frame_rx_stop_sending: u64,
 }
 
 impl PeerLink {
     /// Close the connection. Only QUIC can tell the peer why.
     pub(super) fn close(&self, code: u32, reason: &[u8]) {
         match self {
+            #[cfg(feature = "http3")]
             Self::Quic(connection) => connection.close(quinn::VarInt::from_u32(code), reason),
             Self::Tcp(link) => link.close(),
         }
+        #[cfg(not(feature = "http3"))]
+        let _ = (code, reason);
     }
 
     pub(super) fn is_closed(&self) -> bool {
         match self {
+            #[cfg(feature = "http3")]
             Self::Quic(connection) => connection.close_reason().is_some(),
             Self::Tcp(link) => link.is_closed(),
         }
@@ -67,6 +87,7 @@ impl PeerLink {
     /// The transport itself has ended. A caller also observes local cancellation.
     pub(super) async fn closed(&self) {
         match self {
+            #[cfg(feature = "http3")]
             Self::Quic(connection) => {
                 connection.closed().await;
             }
@@ -75,7 +96,7 @@ impl PeerLink {
     }
 
     /// The QUIC connection itself, for tests that speak QUIC directly.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "http3"))]
     pub(super) fn quic(&self) -> &quinn::Connection {
         match self {
             Self::Quic(connection) => connection,
@@ -84,11 +105,22 @@ impl PeerLink {
     }
 
     /// QUIC's own frame counters; a TCP carrier has none.
-    pub(super) fn stats(&self) -> Option<quinn::ConnectionStats> {
-        match self {
-            Self::Quic(connection) => Some(connection.stats()),
-            Self::Tcp(_) => None,
+    pub(super) fn stats(&self) -> PeerLinkFrameStats {
+        #[cfg(feature = "http3")]
+        if let Self::Quic(connection) = self {
+            let stats = connection.stats();
+            return PeerLinkFrameStats {
+                frame_tx_max_streams_bidi: stats.frame_tx.max_streams_bidi,
+                frame_rx_max_streams_bidi: stats.frame_rx.max_streams_bidi,
+                frame_tx_streams_blocked_bidi: stats.frame_tx.streams_blocked_bidi,
+                frame_rx_streams_blocked_bidi: stats.frame_rx.streams_blocked_bidi,
+                frame_tx_reset_stream: stats.frame_tx.reset_stream,
+                frame_rx_reset_stream: stats.frame_rx.reset_stream,
+                frame_tx_stop_sending: stats.frame_tx.stop_sending,
+                frame_rx_stop_sending: stats.frame_rx.stop_sending,
+            };
         }
+        PeerLinkFrameStats::default()
     }
 }
 
@@ -104,6 +136,8 @@ pub(super) fn spawn_pin_watcher(
     silence: Option<PeerSilence>,
     last_look: LastLook,
 ) -> JoinHandle<()> {
+    #[cfg(not(feature = "http3"))]
+    let _ = (silence, last_look);
     let pin = identity.spki_sha256();
     let mut updates = pins.subscribe();
     let connection = connection.clone();
@@ -120,6 +154,7 @@ pub(super) fn spawn_pin_watcher(
         tokio::pin!(unused);
         let gone = async {
             match &connection {
+                #[cfg(feature = "http3")]
                 PeerLink::Quic(connection) => {
                     peer_silence::until_gone(connection, silence, &last_look).await;
                 }
@@ -214,6 +249,7 @@ pub(super) struct ConnectionIsolation {
 
 /// How a client connection opens a request stream.
 pub(super) enum RequestSender {
+    #[cfg(feature = "http3")]
     Http3 {
         /// The connection's HTTP/3 request sender as it was built.  It is
         /// never used in place: every open dispatches on its own clone,
@@ -244,6 +280,7 @@ impl RequestSender {
         request: Request<()>,
     ) -> Result<(ClientTx, ClientRx), PeerTransportError> {
         match self {
+            #[cfg(feature = "http3")]
             Self::Http3 { built, dispatched } => {
                 let (mut sender, first_dispatch) = match dispatched.get() {
                     Some(sender) => (sender.clone(), false),
@@ -619,7 +656,10 @@ impl ClientConnection {
         &self,
         result: Result<T, PeerTransportError>,
     ) -> Result<T, PeerTransportError> {
+        #[cfg(feature = "http3")]
         let over_quic = matches!(self.connection, PeerLink::Quic(_));
+        #[cfg(not(feature = "http3"))]
+        let over_quic = false;
         let result = match result {
             Err(PeerTransportError::Capacity) if over_quic && self.phase().remote_goaway() => {
                 Err(PeerTransportError::GoAway)
@@ -651,6 +691,7 @@ impl ClientConnection {
     /// How often something has arrived, as [`LastLook`] counts it.
     pub(super) fn received(&self) -> u64 {
         match &self.connection {
+            #[cfg(feature = "http3")]
             PeerLink::Quic(connection) => connection.stats().udp_rx.datagrams,
             PeerLink::Tcp(link) => link.received(),
         }
@@ -677,6 +718,7 @@ impl ClientConnection {
     /// lasts.  An HTTP/3 connection ends by itself then ([`Self::phase`]).
     pub(super) fn peer_closes_over_tcp(&self) -> bool {
         match &self.sender {
+            #[cfg(feature = "http3")]
             RequestSender::Http3 { .. } => false,
             RequestSender::Http2 { sender } => {
                 self.phase().remote_goaway() || h2_open_error(sender)
@@ -705,6 +747,7 @@ impl ClientConnection {
                 observe_h2_goaway(sender, &self.phase);
                 Some(waiting)
             }
+            #[cfg(feature = "http3")]
             RequestSender::Http3 { .. } => None,
         };
         tokio::select! {
@@ -784,8 +827,10 @@ impl ClientConnection {
     fn locally_retired<T>(&self) -> Result<Option<T>, PeerTransportError> {
         // Without a waiting open the h2 driver may have processed GOAWAY
         // without publishing it to the connection phase.
-        if let RequestSender::Http2 { sender } = &self.sender {
-            observe_h2_goaway(sender, &self.phase);
+        match &self.sender {
+            RequestSender::Http2 { sender } => observe_h2_goaway(sender, &self.phase),
+            #[cfg(feature = "http3")]
+            RequestSender::Http3 { .. } => {}
         }
         if self.phase().remote_goaway() {
             Err(PeerTransportError::GoAway)

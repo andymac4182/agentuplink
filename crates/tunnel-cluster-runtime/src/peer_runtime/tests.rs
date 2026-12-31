@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(feature = "http3")]
 #[path = "shared_forwarding_tests.rs"]
 mod shared_forwarding_tests;
 use tunnel_cluster::peer_frame::{

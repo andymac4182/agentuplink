@@ -32,6 +32,7 @@ tracing = "0.1.45"
 tunnel-transport = { path = "../tunnel-transport" }
 
 [features]
+http3 = ["tunnel-relay/http3"]
 # Benchmark entry point only (`bench/README.md`); never enabled in a shipped
 # addon.
 bench = ["axum/ws", "dep:serde", "tokio/time"]

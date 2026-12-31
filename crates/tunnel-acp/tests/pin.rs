@@ -91,18 +91,15 @@ fn the_manifest_requires_the_exact_versions_with_no_default_features() {
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml"))
             .expect("this crate's manifest is readable");
     let document: toml::Value = toml::from_str(&manifest).expect("the manifest is TOML");
-    let dependencies = document
-        .get("dependencies")
-        .and_then(toml::Value::as_table)
-        .expect("the manifest has dependencies");
-
-    for (name, version) in [
-        (pin::CORE_CRATE, pin::CORE_VERSION),
-        (pin::HTTP_CRATE, pin::HTTP_VERSION),
+    assert!(document["dependencies"].get(pin::HTTP_CRATE).is_none());
+    for (section, name, version) in [
+        ("dependencies", pin::CORE_CRATE, pin::CORE_VERSION),
+        ("dev-dependencies", pin::HTTP_CRATE, pin::HTTP_VERSION),
     ] {
-        let entry = dependencies
-            .get(name)
-            .unwrap_or_else(|| panic!("{name} is a dependency of this crate"));
+        let entry = document
+            .get(section)
+            .and_then(|table| table.get(name))
+            .unwrap_or_else(|| panic!("{name} belongs in {section}"));
         assert_eq!(
             entry.get("version").and_then(toml::Value::as_str),
             Some(format!("={version}").as_str()),

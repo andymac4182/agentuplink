@@ -8,29 +8,40 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-compact-quic-events = ["quinn-proto/compact-quic-events"]
+default = ["http3"]
+http3 = [
+    "dep:aws-lc-rs",
+    "dep:h3",
+    "dep:h3-quinn",
+    "dep:quinn",
+    "dep:quinn-proto",
+    "dep:tokio-util",
+    "dep:tunnel-rush",
+    "tunnel-protocol/network",
+]
+compact-quic-events = ["http3", "quinn-proto/compact-quic-events"]
 
 [dependencies]
-aws-lc-rs = "1.20.0"
+aws-lc-rs = { version = "1.20.0", optional = true }
 bytes = "1.12.2"
 futures-util = { version = "0.3.34", features = ["sink", "std"] }
-h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
-h3-quinn = "0.0.12"
+h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"], optional = true }
+h3-quinn = { version = "0.0.12", optional = true }
 http = "1.6.0"
 h2 = "0.4.21"
 tokio-rustls.workspace = true
-quinn.workspace = true
+quinn = { workspace = true, optional = true }
 # The generator of connection IDs that a restarted listener knows again, and
 # two types of the `crypto::Session` trait that quinn does not re-export.
-quinn-proto = { version = "0.11", default-features = false }
+quinn-proto = { version = "0.11", default-features = false, optional = true }
 rustls.workspace = true
 socket2 = { version = "0.6.7", features = ["all"] }
 thiserror = "2.0.27"
 tokio = { version = "1.55.1", features = ["macros", "net", "rt", "sync", "time"] }
-tokio-util = { version = "0.7.20", features = ["rt"] }
+tokio-util = { version = "0.7.20", features = ["rt"], optional = true }
 tunnel-identity = { path = "../tunnel-identity" }
-tunnel-rush = { path = "../tunnel-rush" }
-tunnel-protocol = { path = "../tunnel-protocol", features = ["network"] }
+tunnel-rush = { path = "../tunnel-rush", optional = true }
+tunnel-protocol = { path = "../tunnel-protocol" }
 tunnel-tcp-start = { path = "../tunnel-tcp-start" }
 
 [dev-dependencies]

@@ -6,30 +6,43 @@
 //! application order and apply transport flow control even for large DATA records.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "http3")]
 mod client;
 mod codec;
-#[cfg(test)]
+#[cfg(all(test, feature = "http3"))]
 mod h3_frames_tests;
 mod handshake;
+#[cfg(feature = "http3")]
 mod quic_io;
 mod server;
 mod socket;
 mod target;
 mod tcp;
+#[cfg(feature = "http3")]
 mod tls;
+#[cfg(feature = "http3")]
 mod udp;
+#[cfg(feature = "http3")]
 pub use udp::grow_udp_buffers;
 
+#[cfg(feature = "http3")]
 pub use quic_io::quic_runtime;
 
+#[cfg(feature = "http3")]
 pub use client::{connect, connect_with_profile};
-pub use server::{Handler, Incoming, Place, Server};
+#[cfg(feature = "http3")]
+pub use server::Server;
+pub use server::{Handler, Incoming, Place};
 pub use socket::Socket;
 pub use tcp::{H2Profile, connect_h2, connect_h2_with_profile, serve_h2};
+#[cfg(feature = "http3")]
 pub use udp::RestartSecret;
 
 use bytes::Bytes;
-use std::{sync::Arc, time::Duration};
+#[cfg(feature = "http3")]
+use std::sync::Arc;
+use std::time::Duration;
+#[cfg(feature = "http3")]
 use tunnel_protocol::congestion::MasqueCongestion;
 
 /// A device keeps independent connections for control and data.
@@ -105,6 +118,7 @@ impl WindowProfile {
     // advertises the maximum role-specific stream ceiling, while aggregate
     // connection credit stays at `initial_connection_window` until the CONNECT
     // response has been acknowledged.
+    #[cfg(feature = "http3")]
     fn quic_stream_window(self) -> u32 {
         match self {
             Self::Standard => 256 * 1024,
@@ -112,6 +126,7 @@ impl WindowProfile {
         }
     }
 
+    #[cfg(feature = "http3")]
     fn initial_connection_window(self) -> u32 {
         match self {
             Self::Standard => 512 * 1024,
@@ -206,6 +221,7 @@ fn target(port: u16) -> String {
 
 /// How one HTTP/3 endpoint sends and receives. A plain [`WindowProfile`]
 /// keeps the default congestion controller.
+#[cfg(feature = "http3")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct QuicProfile {
     pub windows: WindowProfile,
@@ -215,6 +231,7 @@ pub struct QuicProfile {
     pub follow_network: bool,
 }
 
+#[cfg(feature = "http3")]
 impl From<WindowProfile> for QuicProfile {
     fn from(windows: WindowProfile) -> Self {
         Self {
@@ -225,9 +242,11 @@ impl From<WindowProfile> for QuicProfile {
     }
 }
 
+#[cfg(feature = "http3")]
 const KEEP_ALIVE: Duration =
     Duration::from_millis(tunnel_protocol::DEVICE_CONTROL_PING_INTERVAL.as_secs() * 1_100);
 
+#[cfg(feature = "http3")]
 fn quic_config(quic: QuicProfile) -> Arc<quinn::TransportConfig> {
     let profile = quic.windows;
     let mut config = quinn::TransportConfig::default();
@@ -256,6 +275,7 @@ fn quic_config(quic: QuicProfile) -> Arc<quinn::TransportConfig> {
     Arc::new(config)
 }
 
+#[cfg(feature = "http3")]
 pub(crate) fn apply_quic_window(
     connection: &quinn::Connection,
     profile: WindowProfile,
@@ -284,6 +304,7 @@ fn is_capsule(headers: &http::HeaderMap) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "http3")]
     pub(super) fn layout<T>() {
         let name = std::any::type_name::<T>();
         let size = std::mem::size_of::<T>();
@@ -292,6 +313,7 @@ mod tests {
     }
 
     // Infer the concrete return type without constructing a socket or polling a future.
+    #[cfg(feature = "http3")]
     pub(super) fn output_layout<A, T>(_: impl FnOnce(A) -> T) {
         layout::<T>();
     }
@@ -325,6 +347,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "http3")]
     fn large_quic_setup_caps_aggregate_credit_before_admission() {
         assert_eq!(WindowProfile::Large.initial_connection_window(), 256 * 1024);
         assert_eq!(WindowProfile::Large.quic_stream_window(), 32 * 1024 * 1024);

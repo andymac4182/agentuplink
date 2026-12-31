@@ -458,5 +458,5 @@ jobs:
           done
       - name: Check optional direct mTLS transport profiles offline
         run: |
-          cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins --features tunnel-exit-node/masque
+          cargo build --locked -p tunnel-relay -p tunnel-exit-node --bins --features tunnel-relay/http3,tunnel-exit-node/masque
           node site/test-service-profiles.cjs --masque

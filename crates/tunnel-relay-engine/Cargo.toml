@@ -19,7 +19,7 @@ http-body = "1.1.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
-quinn.workspace = true
+quinn = { workspace = true, optional = true }
 rustls.workspace = true
 serde.workspace = true
 serde_json = "1.0.157"
@@ -43,19 +43,20 @@ tunnel-fs-core = { path = "../tunnel-fs-core" }
 tunnel-fs-ninep = { path = "../tunnel-fs-ninep" }
 tunnel-http-bridge = { path = "../tunnel-http-bridge" }
 tunnel-http-forward = { path = "../tunnel-http-forward", features = ["serde"] }
-tunnel-masque = { path = "../tunnel-masque" }
+tunnel-masque = { path = "../tunnel-masque", default-features = false }
 tunnel-mcp = { path = "../tunnel-mcp" }
 tunnel-protocol = { path = "../tunnel-protocol" }
 tunnel-tcp-start = { path = "../tunnel-tcp-start" }
-tunnel-transport = { path = "../tunnel-transport" }
+tunnel-transport = { path = "../tunnel-transport", default-features = false }
 
 # `tunnel-relay` has a feature of the same name for each of these but the last,
 # and turns this one on with it. All are off by default.
 [features]
+http3 = ["dep:quinn", "tunnel-cluster-runtime/http3", "tunnel-masque/http3", "tunnel-transport/http3"]
 # DEP-25. Fixed TLS negotiation diagnostics on the public listeners.
 tls-refusal-diagnostics = ["tunnel-transport/tls-refusal-diagnostics"]
 # The vendored Quinn is shared by MASQUE and private HTTP/3 in this build.
-compact-quic-events = ["tunnel-masque/compact-quic-events"]
+compact-quic-events = ["http3", "tunnel-masque/compact-quic-events"]
 # Keep one-use data tickets on the owner. Redis still decides admission.
 relay-local-tickets = []
 rolling-update = ["tunnel-cluster-runtime/rolling-update"]

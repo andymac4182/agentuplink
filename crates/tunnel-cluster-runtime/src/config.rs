@@ -62,8 +62,12 @@ fn default_cluster_clock_skew_seconds() -> u64 {
     MAX_CLUSTER_CLOCK_SKEW_SECONDS
 }
 
-fn http3_alone() -> Vec<PeerCarrier> {
-    vec![PeerCarrier::Http3]
+fn default_peer_transports() -> Vec<PeerCarrier> {
+    #[cfg(feature = "http3")]
+    let carrier = PeerCarrier::Http3;
+    #[cfg(not(feature = "http3"))]
+    let carrier = PeerCarrier::Http2;
+    vec![carrier]
 }
 
 /// One name or a list of them.
@@ -294,7 +298,10 @@ pub struct ClusterConfig {
     pub peer_rekey_overlap_seconds: Option<u64>,
 
     /// What this relay reaches the other relays over (`docs/relay-mesh-http.md`).
-    #[serde(default = "http3_alone", deserialize_with = "peer_carriers")]
+    #[serde(
+        default = "default_peer_transports",
+        deserialize_with = "peer_carriers"
+    )]
     pub peer_transport: Vec<PeerCarrier>,
     /// What this relay accepts from the others. Absent, what `peer_transport`
     /// names.
@@ -326,6 +333,18 @@ impl ClusterConfig {
         }
         if !each_once(self.accepted_peer_transports()) {
             return Err("cluster.peer_accept must name at least one transport, and none twice");
+        }
+        #[cfg(not(feature = "http3"))]
+        if self.peer_transport.contains(&PeerCarrier::Http3)
+            || self
+                .accepted_peer_transports()
+                .contains(&PeerCarrier::Http3)
+        {
+            return Err("HTTP/3 peer transport requires the http3 build feature");
+        }
+        #[cfg(not(feature = "http3"))]
+        if self.peer_congestion != MasqueCongestion::Cubic {
+            return Err("cluster.peer_congestion requires the http3 build feature");
         }
         if let Some(redis) = &self.redis_membership {
             self.validate_redis_membership(redis)?;

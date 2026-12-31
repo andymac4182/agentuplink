@@ -26,8 +26,8 @@
 
 use agent_client_protocol::schema::ProtocolVersion;
 
-// Keep the exact wire-contract dependency in Cargo.lock. Its public client
-// and server features are intentionally off in this I/O-free profile crate.
+// Compile the exact transport witness only for the wire-contract tests.
+#[cfg(test)]
 use agent_client_protocol_http as _;
 
 /// The pinned core SDK crate.

@@ -1680,7 +1680,7 @@ pub use self::peer_ingress::{
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "http3"))]
 mod peer_cleanup_tests;
 
 #[cfg(test)]

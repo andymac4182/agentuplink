@@ -29,10 +29,9 @@ use tunnel_identity::peer::{self, PeerCredential};
 pub use tunnel_identity::peer::{PeerIdentityError, StagedPeerIdentity};
 
 use crate::peer_trust::PeerTrust;
-use crate::tls::{
-    SanName, SpkiSha256, TlsConfigError, TlsIdentity, load_quinn_client_config,
-    load_quinn_server_config,
-};
+use crate::tls::{SanName, SpkiSha256, TlsConfigError, TlsIdentity};
+#[cfg(feature = "http3")]
+use crate::tls::{load_quinn_client_config, load_quinn_server_config};
 
 struct IdentitySlot {
     credential: PeerCredential,
@@ -192,6 +191,7 @@ impl RotatingPeerIdentity {
 
     /// Build the private HTTP/3 server configuration resolving through this
     /// slot, with mandatory peer client authentication and ALPN `h3`.
+    #[cfg(feature = "http3")]
     pub fn quinn_server_config(
         self: &Arc<Self>,
         peer_ca_pem: &[u8],
@@ -202,6 +202,7 @@ impl RotatingPeerIdentity {
 
     /// Build the private HTTP/3 client configuration resolving its client
     /// certificate through this slot, with server trust and ALPN `h3`.
+    #[cfg(feature = "http3")]
     pub fn quinn_client_config(
         self: &Arc<Self>,
         server_ca_pem: &[u8],

@@ -10,6 +10,8 @@
 //! A third POST from a different authenticated sibling identity then remains
 //! usable on the same destination while the affected identity is cancelled.
 
+#![cfg(feature = "http3")]
+
 use std::{
     collections::{BTreeMap, HashMap},
     future::pending,
