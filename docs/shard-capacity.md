@@ -1,10 +1,33 @@
 # Check one healthy shard
 
-The release target is **three distinct physical relay hosts sharing one Redis**.
+The release target is **three distinct physical relay hosts sharing one authoritative Redis deployment**.
 Every host must hold at least **20,000 live exit sessions** and complete at least
 **1,000 verified HTTP calls in every common full second**. That requires 60,000
 sessions and 3,000 verified calls per second across the [shard](shards.md).
 No faster host, later second or [single-relay trial](relay-capacity.md) can cover a miss.
+
+## Production ElastiCache qualification
+
+Production requires **Amazon ElastiCache with cluster mode enabled**.
+The December AWS trials used self-managed Redis on EC2. They establish
+a relay baseline only. Replace the Redis EC2 line in cost estimates with
+the selected engine, node types, shard count, replicas and applicable
+transfer charges. Record those choices with the release and test results.
+
+1. Configure the [cluster profile](redis-cluster.md) with the configuration
+   endpoint. Verify TLS, ACLs, advertised hosts and command support on the
+   managed service. Exercise membership publication and relay discovery.
+   Resolve the current incompatibility between the public address store
+   and cluster mode before deploying a profile that needs both.
+2. Record partition-to-primary placement and observe load per primary.
+   Each catalog partition occupies one hash slot. Adding shards alone
+   does not distribute a single partition. Check promotion and slot
+   movement separately, including owner fencing, revocation, spent tickets
+   and recovery when the primary identity changes.
+3. Repeat the three synchronized load and idle cycles on the selected
+   topology with the qualified relay size first. Record cold latency,
+   per-second throughput, parked sockets and memory. Compare smaller
+   relay sizes against this managed baseline under the same workload.
 
 ## Published ARM64 release with 90-second parking
 
