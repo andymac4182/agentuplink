@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::{
     Extension, Json, Router,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{any, get},
 };
@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::{HttpState, Request, forward::HttpProxyMount};
 
-/// One opt-in HTTP mount that always addresses the configured device and
+/// One opt-in HTTP mount that always addresses the configured device or group and
 /// service. Requests may choose an origin-form path and query, but cannot
 /// select another destination.
 #[derive(Clone)]
@@ -26,6 +26,85 @@ pub struct EmbeddedHttpMount {
 }
 
 impl EmbeddedHttpMount {
+    /// Check the same forbidden selectors, credential combinations and
+    /// upgrade headers as the mount itself. Use this *before* a host filter
+    /// removes headers. The route always repeats this check on dispatch.
+    ///
+    /// # Errors
+    /// Rejects ambiguous authorization and workload or routing overrides.
+    pub fn validate_headers(headers: &HeaderMap) -> Result<(), StatusCode> {
+        if has_duplicate_authorization(headers)
+            || has_workload_credentials(headers)
+            || has_target_override(headers)
+            || requests_upgrade(headers)
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        Ok(())
+    }
+
+    /// Require a single Host field for an HTTPS virtual host (a DNS name
+    /// without a port). An explicit default port is permitted. Any separate
+    /// request authority must agree exactly, ignoring ASCII case. This
+    /// validates routing only. It does not authenticate the proxy or caller.
+    ///
+    /// # Errors
+    /// Missing, duplicate, malformed or misdirected authorities are refused.
+    pub fn require_https_host(parts: &Parts, expected: &str) -> Result<(), StatusCode> {
+        let mut values = parts.headers.get_all(header::HOST).iter();
+        let host = values
+            .next()
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if values.next().is_some()
+            || expected.is_empty()
+            || !expected
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+            || !host
+                .strip_suffix(":443")
+                .unwrap_or(host)
+                .eq_ignore_ascii_case(expected)
+            || parts
+                .uri
+                .authority()
+                .is_some_and(|a| !a.as_str().eq_ignore_ascii_case(host))
+            || parts
+                .uri
+                .scheme()
+                .is_some_and(|scheme| scheme != &http::uri::Scheme::HTTPS)
+        {
+            return Err(StatusCode::MISDIRECTED_REQUEST);
+        }
+        Ok(())
+    }
+
+    /// After verifying the caller into a typed context, consume all headers
+    /// except Host, Accept, Content-Type and Content-Length. Opt in only for
+    /// hosts whose application protocol uses precisely this restricted set.
+    /// This also drops the original Authorization and any trace context.
+    ///
+    /// # Errors
+    /// Rejects repeated fields in the retained set and forbidden input. On
+    /// failure the original headers are unchanged.
+    pub fn retain_authenticated_content_headers(headers: &mut HeaderMap) -> Result<(), StatusCode> {
+        Self::validate_headers(headers)?;
+        const KEEP: [header::HeaderName; 4] = [
+            header::HOST,
+            header::ACCEPT,
+            header::CONTENT_TYPE,
+            header::CONTENT_LENGTH,
+        ];
+        if KEEP
+            .iter()
+            .any(|key| headers.get_all(key).iter().nth(1).is_some())
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        headers.retain(|name, _| KEEP.contains(name));
+        Ok(())
+    }
+
     /// Configure a literal path prefix, fixed device and service, and the
     /// verifier used for requests at this mount.
     ///
@@ -219,17 +298,11 @@ pub(crate) fn add_routes(
 }
 
 async fn embedded_http_route(State(state): State<MountState>, mut request: Request) -> Response {
-    if request.method() == http::Method::CONNECT || requests_upgrade(request.headers()) {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    if has_duplicate_authorization(request.headers())
-        || has_workload_credentials(request.headers())
+    if request.method() == http::Method::CONNECT
+        || EmbeddedHttpMount::validate_headers(request.headers()).is_err()
         || (request.version() != http::Version::HTTP_2
             && (request.uri().scheme().is_some() || request.uri().authority().is_some()))
     {
-        return StatusCode::BAD_REQUEST.into_response();
-    }
-    if has_target_override(request.headers()) {
         return StatusCode::BAD_REQUEST.into_response();
     }
 
@@ -300,6 +373,7 @@ fn has_target_override(headers: &HeaderMap) -> bool {
         tunnel_http_forward::proxy::SERVICE_ID,
         "x-destination-host",
         "x-destination-scheme",
+        "x-destination-port",
         "x-client-id",
         "x-client-group-id",
     ]
@@ -312,12 +386,13 @@ fn requests_upgrade(headers: &HeaderMap) -> bool {
         || headers
             .keys()
             .any(|name| name.as_str().starts_with("sec-websocket-"))
-        || headers
-            .get_all(header::CONNECTION)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(','))
-            .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+        || headers.get_all(header::CONNECTION).iter().any(|value| {
+            value.to_str().map_or(true, |tokens| {
+                tokens
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+            })
+        })
 }
 
 async fn protected_resource_metadata(
@@ -494,6 +569,64 @@ mod tests {
             "Bearer second".parse().expect("header"),
         );
         assert!(has_duplicate_authorization(&headers));
+    }
+
+    #[test]
+    fn strict_host_checks_single_authority_and_default_tls_port() {
+        let (mut parts, ()) = http::Request::builder()
+            .uri("https://relay.test:443/path")
+            .header("host", "RELAY.TEST:443")
+            .body(())
+            .unwrap()
+            .into_parts();
+        EmbeddedHttpMount::require_https_host(&parts, "relay.test").unwrap();
+        for uri in ["https://other.test/path", "http://relay.test:443/path"] {
+            parts.uri = uri.parse().unwrap();
+            assert!(EmbeddedHttpMount::require_https_host(&parts, "relay.test").is_err());
+        }
+        parts.uri = "/path".parse().unwrap();
+        parts.headers.append("host", "relay.test".parse().unwrap());
+        assert!(EmbeddedHttpMount::require_https_host(&parts, "relay.test").is_err());
+    }
+
+    #[test]
+    fn authenticated_content_filter_refuses_ambiguity_before_discarding_credentials() {
+        let mut headers = HeaderMap::new();
+        for (name, value) in [
+            ("host", "relay.test"),
+            ("authorization", "Bearer probe"),
+            ("traceparent", "untrusted"),
+            ("x-custom", "private"),
+            ("accept", "text/plain"),
+            ("content-type", "text/plain"),
+            ("content-length", "3"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        for name in [
+            "accept",
+            "authorization",
+            "content-length",
+            "x-destination-port",
+            "upgrade",
+            "cookie",
+        ] {
+            let mut copy = headers.clone();
+            copy.append(name, "1".parse().unwrap());
+            assert!(EmbeddedHttpMount::retain_authenticated_content_headers(&mut copy).is_err());
+            assert!(copy.contains_key("x-custom"));
+        }
+        let mut invalid = headers.clone();
+        invalid.insert(
+            header::CONNECTION,
+            http::HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert!(EmbeddedHttpMount::validate_headers(&invalid).is_err());
+        EmbeddedHttpMount::retain_authenticated_content_headers(&mut headers).unwrap();
+        assert_eq!(headers.len(), 4);
+        for name in ["host", "content-type", "content-length", "accept"] {
+            assert!(headers.contains_key(name));
+        }
     }
 
     #[test]
