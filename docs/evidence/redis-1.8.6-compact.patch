@@ -1,0 +1,25 @@
+--- a/src/aio/tokio.rs
++++ b/src/aio/tokio.rs
+@@ -142,7 +142,9 @@
+         tls_params: &Option<TlsConnParams>,
+         tcp_settings: &crate::io::tcp::TcpSettings,
+     ) -> RedisResult<Self> {
+-        let config = create_rustls_config(insecure, tls_params.clone())?;
++        let mut config = create_rustls_config(insecure, tls_params.clone())?;
++        // This configuration belongs to a single dial.
++        config.resumption = rustls::client::Resumption::disabled();
+         let tls_connector = TlsConnector::from(Arc::new(config));
+ 
+         Ok(tls_connector
+--- a/src/aio/multiplexed_connection.rs
++++ b/src/aio/multiplexed_connection.rs
+@@ -776,6 +776,9 @@
+         C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
+     {
+         let mut codec = ValueCodec::default().framed(stream);
++        // Preserve tokio-util's write backpressure boundary. Only change storage.
++        *codec.read_buffer_mut() = bytes::BytesMut::with_capacity(1024);
++        *codec.write_buffer_mut() = bytes::BytesMut::with_capacity(1024);
+         if let Some(boundary) = config.write_backpressure_boundary {
+             codec.set_backpressure_boundary(boundary);
+         }

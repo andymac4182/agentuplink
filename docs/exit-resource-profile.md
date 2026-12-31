@@ -1045,7 +1045,7 @@ do not justify increasing scratch size. Discarded the variant.
 
 ### Redis client storage
 
-The redis-rs patch (`vendor/redis/UPSTREAM_PATCH.md`) keeps the
+The [experimental redis-rs patch](evidence/redis-1.8.6-compact.patch) keeps the
 existing number of independently verified connections. A fresh
 rustls client configuration is created for every Tokio TLS dial, so
 another dial cannot reuse its cached tickets. Disable that cache for
@@ -1088,7 +1088,11 @@ loopback Redis as the authenticated profile. Build the client (`crates/tunnel-ca
 twice. For stock, in a disposable source copy remove only the
 `redis` patch entry under `[patch.crates-io]` and restore the
 redis 1.8.6 registry source and checksum in Cargo.lock from the
-pre-patch lockfile. For compact, use the checked-in patch and lockfile.
+pre-patch lockfile. For compact, apply the experimental patch to the Redis 1.8.6 crates.io
+archive (SHA-256 `6643a5433313aed133ba2ef16d3511b4c28b6f2ba10441cd3099d3ff014d29d1`).
+In the disposable source copy, point Cargo's Redis patch to that extracted
+crate. The matching lockfile changes only the Redis entry to path provenance,
+removing its registry source and checksum. Use the mbx Cargo shim on macOS.
 Keep the two executables separately. The original measurements linked
 the release Redis, rustls and Tokio libraries from the server builds
 with rustc -O. A standalone Cargo build can resolve different features.
