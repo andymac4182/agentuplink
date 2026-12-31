@@ -420,8 +420,8 @@ mod unix_tests {
         let _ = peer.await;
     }
 
-    #[test]
-    fn binding_requires_private_owned_directory_and_removes_its_socket() {
+    #[tokio::test]
+    async fn binding_requires_private_owned_directory_and_removes_its_socket() {
         let directory = TempDir::new();
         let path = directory.socket("status.sock");
         let status = StatusIpc::bind(&path).expect("bind status socket");
@@ -432,8 +432,8 @@ mod unix_tests {
         assert!(!path.exists());
     }
 
-    #[test]
-    fn binding_refuses_a_group_writable_directory() {
+    #[tokio::test]
+    async fn binding_refuses_a_group_writable_directory() {
         let directory = TempDir::new();
         fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o770))
             .expect("make directory group writable");
@@ -443,8 +443,8 @@ mod unix_tests {
         ));
     }
 
-    #[test]
-    fn post_bind_metadata_failure_cleans_only_the_verified_socket() {
+    #[tokio::test]
+    async fn post_bind_metadata_failure_cleans_only_the_verified_socket() {
         let directory = TempDir::new();
         let path = directory.socket("status.sock");
         let listener = UnixListener::bind(&path).expect("bind test socket");
@@ -470,8 +470,8 @@ mod unix_tests {
         drop(listener);
     }
 
-    #[test]
-    fn replacement_socket_survives_post_bind_validation_and_drop() {
+    #[tokio::test]
+    async fn replacement_socket_survives_post_bind_validation_and_drop() {
         let directory = TempDir::new();
         let path = directory.socket("status.sock");
         let status = StatusIpc::bind(&path).expect("bind original status socket");
