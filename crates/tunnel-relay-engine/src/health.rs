@@ -41,11 +41,14 @@ pub struct ReadinessChecks {
     /// The node's boot fence (M6-C40): not ready while another process of
     /// this node holds it.
     pub(crate) node_fence: Option<Arc<crate::node_fence::NodeFence>>,
+    /// Shared by readiness handles and every copy of the embedded router.
+    pub(crate) drain: Option<Arc<crate::actor::DrainState>>,
 }
 
 impl ReadinessChecks {
     pub(crate) fn is_ready(&self) -> bool {
-        self.authority.as_ref().is_none_or(|state| state.is_ready())
+        self.drain.as_ref().is_none_or(|state| !state.requested())
+            && self.authority.as_ref().is_none_or(|state| state.is_ready())
             && self.clock.as_ref().is_none_or(|state| state.is_ready())
             && self
                 .node_fence

@@ -1005,6 +1005,7 @@ pub(super) fn admitted_control_actor(
         maintenance_tick_pending: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         lifecycle: super::ActorLifecycle::Running,
         leaving: None,
+        drain: Arc::default(),
         freeze_hold: super::freeze_hold::FreezeHold::default(),
         deadline_wakes: super::deadline_wake::DeadlineWakes::default(),
         scheduled_rotation_refill: super::fleet_rotation::ScheduledRotationRefill::default(),

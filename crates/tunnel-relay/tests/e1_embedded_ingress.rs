@@ -497,6 +497,145 @@ async fn the_readiness_handle_answers_what_readyz_answers() {
     assert!(readiness.is_ready());
 }
 
+/// The host keeps one listener open for callers, health and device routes.
+/// Routers and readiness handles cloned before draining must see the change.
+#[tokio::test]
+async fn an_embedded_drain_closes_device_admission_and_lets_the_exit_go() {
+    let fixture = start(Some(PREFIX), 8).await;
+    let ingress = ingress(&fixture);
+    let router = ingress.router();
+    let readiness = fixture.running.readiness();
+    let status = async |path: &str| {
+        router
+            .clone()
+            .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    };
+    for invalid in [Duration::ZERO, Duration::from_secs(31)] {
+        assert!(fixture.running.drain_exits(invalid).await.is_err());
+        assert!(readiness.is_ready());
+        assert!(fixture.running.drain_progress().is_none());
+    }
+
+    let (io, _control_served) = hand_in(&ingress);
+    let mut control = upgrade(io, "/tunnel/v1/tunnel/control").await.unwrap();
+    let welcome = prove_and_register(&mut control, &fixture.device).await;
+    let (io, _data_served) = hand_in(&ingress);
+    let mut request = format!("ws://{HOSTNAME}/tunnel/v1/tunnel/data")
+        .into_client_request()
+        .unwrap();
+    request.headers_mut().insert(
+        "sec-websocket-protocol",
+        HeaderValue::from_static(DATA_KEY_PROOF_SUBPROTOCOL),
+    );
+    request.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {}", welcome.attachment_ticket)).unwrap(),
+    );
+    let (mut data, _) = timeout(BUDGET, client_async(request, io))
+        .await
+        .unwrap()
+        .unwrap();
+    prove(
+        &mut data,
+        &fixture.device,
+        DeviceProofRole::Data,
+        Some(&welcome.attachment_ticket),
+    )
+    .await;
+    let Message::Text(ready) = next(&mut control).await else {
+        panic!("DATA_READY expected");
+    };
+    assert!(matches!(
+        decode_control(ready.as_bytes()),
+        Ok(ControlMessage::DataReady(_))
+    ));
+
+    let window = Duration::from_secs(2);
+    let mut drain = Box::pin(fixture.running.drain_exits(window));
+    tokio::select! {
+        biased;
+        result = &mut drain => panic!("exit still connected: {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    assert!(!readiness.is_ready(), "first poll withdraws readiness");
+    assert_eq!(
+        status("/tunnel/readyz").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(status("/tunnel/livez").await, StatusCode::OK);
+    assert!(fixture.running.drain_exits(window).await.is_err());
+    for path in ["/tunnel/v1/tunnel/control", "/tunnel/v1/tunnel/data"] {
+        let (io, _served) = hand_in(&ingress);
+        assert_eq!(refused_status(upgrade(io, path).await.unwrap_err()), 503);
+    }
+
+    let report = timeout(BUDGET, drain).await.unwrap().unwrap();
+    assert!(report.all_gone && report.elapsed < window);
+    assert_eq!((report.idle, report.cut), (1, 0));
+    let progress = fixture.running.drain_progress().unwrap();
+    assert_eq!((progress.initial, progress.remaining), (1, 0));
+    assert_eq!((progress.idle, progress.cut), (1, 0));
+    let Message::Text(text) = next(&mut control).await else {
+        panic!("LET_GO expected");
+    };
+    assert!(
+        matches!(decode_control(text.as_bytes()), Ok(ControlMessage::Rejected(message)) if message.code == "LET_GO")
+    );
+    assert!(
+        fixture
+            .running
+            .snapshot()
+            .await
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+    assert_eq!(status("/tunnel/livez").await, StatusCode::OK);
+    assert_eq!(
+        status("/tunnel/readyz").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    timeout(BUDGET, fixture.running.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!readiness.is_ready());
+}
+
+#[tokio::test]
+async fn abandoning_an_embedded_drain_does_not_reopen_admission() {
+    let fixture = start(None, 8).await;
+    let ingress = ingress(&fixture);
+    {
+        let mut drain = Box::pin(fixture.running.drain_exits(Duration::from_secs(1)));
+        tokio::select! {
+            biased;
+            result = &mut drain => panic!("actor should not have run yet: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+    }
+    assert!(!fixture.running.readiness().is_ready());
+    assert!(
+        fixture
+            .running
+            .drain_exits(Duration::from_secs(1))
+            .await
+            .is_err()
+    );
+    let (io, _served) = hand_in(&ingress);
+    assert_eq!(
+        refused_status(upgrade(io, "/v1/tunnel/control").await.unwrap_err()),
+        503
+    );
+    timeout(BUDGET, fixture.running.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+}
+
 /// A relay serving `http-forward` exports, with one service of `profile`, a
 /// grant for it and a consumer token the relay accepts.
 struct ForwardFixture {

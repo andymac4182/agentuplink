@@ -90,8 +90,8 @@ pub mod composition {
 
 pub use actor::{
     EmbeddedIngress, EmbeddedOptions, EmbeddedRequest, EmbeddedServeError,
-    EmbeddedViewerCertificateError, ListenerSocketOptions, OwnershipSurrenderCheck,
-    PeerListenerConfig, Relay, RelayError, RelayHandle, RunningRelay,
+    EmbeddedViewerCertificateError, ExitDrainProgress, ExitDrainReport, ListenerSocketOptions,
+    OwnershipSurrenderCheck, PeerListenerConfig, Relay, RelayError, RelayHandle, RunningRelay,
 };
 pub use cloudfront::CloudFrontOptions;
 pub use config::{

@@ -277,6 +277,7 @@ async fn m6c67_readyz_follows_a_lost_and_a_stalled_authority_and_recovers() {
     let app: axum::Router = crate::health::router(
         None,
         crate::health::ReadinessChecks {
+            drain: None,
             authority: Some(authority),
             clock: None,
             node_fence: None,

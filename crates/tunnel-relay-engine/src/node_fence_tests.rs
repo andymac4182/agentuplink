@@ -499,6 +499,7 @@ async fn m6c40_a_restarted_node_takes_its_device_at_once_and_the_earlier_process
     // The earlier boot has not looked yet: it is still ready and still
     // holds its session.
     let checks = |process: &Process| crate::health::ReadinessChecks {
+        drain: None,
         authority: None,
         clock: None,
         node_fence: Some(Arc::clone(&process.fence)),

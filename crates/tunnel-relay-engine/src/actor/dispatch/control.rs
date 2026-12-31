@@ -191,6 +191,7 @@ impl RelayActor {
             options.cluster.is_some() && !self.local_tickets && !skip_initial_ticket;
         let cancel = self.options.shutdown.clone();
         let node_fence = Arc::clone(&self.node_fence);
+        let drain = Arc::clone(&self.drain);
         // Parked before the task exists, so a task aborted mid-claim with the
         // actor leaves its armed guard where the actor's end finds it (task
         // row M6-C178).
@@ -233,7 +234,7 @@ impl RelayActor {
                 if response.is_closed() {
                     return Err(DEVICE_LEFT.into());
                 }
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || drain.requested() {
                     return Err(RelayError::Shutdown.into());
                 }
                 owner_cleanup.arm_request(owner_request.clone());
@@ -388,6 +389,7 @@ impl RelayActor {
             options.cluster.is_some() && !self.local_tickets && !skip_initial_ticket;
         let cancel = self.options.shutdown.clone();
         let node_fence = Arc::clone(&self.node_fence);
+        let drain = Arc::clone(&self.drain);
         // Parked before the task exists, so a task aborted mid-claim with the
         // actor leaves its armed guard where the actor's end finds it (task
         // row M6-C178).
@@ -417,7 +419,7 @@ impl RelayActor {
                 if response.is_closed() {
                     return Err(DEVICE_LEFT.into());
                 }
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || drain.requested() {
                     return Err(RelayError::Shutdown.into());
                 }
                 owner_cleanup.arm_request(owner_request.clone());

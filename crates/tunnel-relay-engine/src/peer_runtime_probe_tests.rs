@@ -913,6 +913,7 @@ async fn a_relay_tells_its_peers_how_many_exits_it_holds() {
     let clock = Arc::new(ClockOffsetHealth::new());
     let fence = NodeFence::new("test", DESTINATION_NODE, DESTINATION_BOOT);
     let checks = crate::health::ReadinessChecks {
+        drain: None,
         authority: None,
         clock: Some(Arc::clone(&clock)),
         node_fence: Some(Arc::clone(&fence)),

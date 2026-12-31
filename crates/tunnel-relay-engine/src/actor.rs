@@ -120,7 +120,8 @@ mod pause;
 mod renewal_repeat;
 use freeze_hold::sleep_until_hold_deadline;
 pub(crate) use freeze_hold::{ROTATION_FREEZE_ECHO_CODE, ROTATION_FREEZE_RETRY_AFTER_MS};
-pub use leaving::ExitsLetGo;
+pub(crate) use leaving::DrainState;
+pub use leaving::{ExitDrainProgress, ExitDrainReport, ExitsLetGo};
 
 #[path = "actor_connector_rejected.rs"]
 mod connector_rejected;
@@ -658,6 +659,8 @@ struct RelayActor {
     lifecycle: ActorLifecycle,
     /// Set once this relay lets its exits go before a planned stop.
     leaving: Option<leaving::Leaving>,
+    /// The admission fence is visible before the queued drain command.
+    drain: Arc<DrainState>,
     /// New OPENs held across a data-rotation freeze (task row M3-15).
     freeze_hold: freeze_hold::FreezeHold,
     /// Rotation attempt deadlines polled when they pass, not at the next

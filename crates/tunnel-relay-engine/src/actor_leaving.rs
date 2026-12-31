@@ -27,6 +27,79 @@ const STEP: Duration = Duration::from_millis(100);
 const PAUSE: Duration = Duration::from_millis(crate::peer_runtime::OWNER_NOT_READY_RETRY_AFTER_MS);
 const RESUME: Duration = Duration::from_millis(500);
 
+/// A coherent, payload-free observation from the actor's most recent drain
+/// step. An exit that disconnected independently can disappear from
+/// `remaining` without incrementing either release counter.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ExitDrainProgress {
+    /// Registered sessions when the actor began the drain.
+    pub initial: usize,
+    /// Registered sessions still held by this relay.
+    pub remaining: usize,
+    /// Exits released with no open work.
+    pub idle: usize,
+    /// Exits released with unfinished work in the last quarter.
+    pub cut: usize,
+}
+
+/// What the relay observed before its leave deadline. A complete exit drain
+/// is only the first part of an ordered stop. Ownership cleanup and departure
+/// publication run in [`RunningRelay::shutdown`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExitDrainReport {
+    /// All exits and tracked peer response writers finished before the cutoff.
+    pub all_gone: bool,
+    /// Exits released with no open work, as of the most recent actor step.
+    pub idle: usize,
+    /// Exits released with unfinished work, as of the most recent actor step.
+    pub cut: usize,
+    /// Time spent waiting, including queueing and peer responses.
+    pub elapsed: Duration,
+    /// Outstanding peer writers, when response tracking is enabled.
+    pub peer_responses_pending: Option<usize>,
+    /// Peer writer failures during this drain, when tracking is enabled.
+    pub peer_writer_failures: Option<u64>,
+}
+
+/// Admission closes before the command can wait for mailbox capacity. The
+/// actor is the sole publisher of progress, including after the host times out.
+pub(crate) struct DrainState {
+    requested: AtomicBool,
+    progress: watch::Sender<Option<ExitDrainProgress>>,
+}
+
+impl Default for DrainState {
+    fn default() -> Self {
+        Self {
+            requested: AtomicBool::new(false),
+            progress: watch::channel(None).0,
+        }
+    }
+}
+
+impl DrainState {
+    pub(super) fn start(&self) -> bool {
+        !self.requested.swap(true, Ordering::AcqRel)
+    }
+
+    pub(crate) fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    pub(super) fn progress(&self) -> Option<ExitDrainProgress> {
+        *self.progress.borrow()
+    }
+
+    fn publish(&self, leaving: &Leaving, remaining: usize) {
+        self.progress.send_replace(Some(ExitDrainProgress {
+            initial: leaving.all,
+            remaining,
+            idle: leaving.idle,
+            cut: leaving.cut,
+        }));
+    }
+}
+
 /// The reason in the last message to an exit whose relay stops.
 pub(super) const RELAY_STOPS: &str = "SHUTDOWN";
 /// The same to one that is let go before that. As the relay spreads these, an
@@ -149,12 +222,14 @@ impl RelayActor {
         let since = (self.sessions.iter())
             .map(|(scope, session)| (scope.clone(), session.next_stream_id))
             .collect();
-        self.leaving = Some(Leaving::new(began, window, since, done));
+        let leaving = Leaving::new(began, window, since, done);
+        self.drain.publish(&leaving, self.sessions.len());
+        self.leaving = Some(leaving);
     }
 
     /// Whether an exit may no longer join this relay.
     pub(super) fn is_leaving(&self) -> bool {
-        self.leaving.is_some()
+        self.leaving.is_some() || self.drain.requested()
     }
 
     /// Whether `reason` lets what is queued for the exit out before its end.
@@ -293,6 +368,7 @@ impl RelayActor {
         if let Some(leaving) = self.leaving.as_mut() {
             leaving.idle += idle;
             leaving.cut += cut;
+            self.drain.publish(leaving, self.sessions.len());
             if let Some((scope, _)) = &leaving.preparing
                 && !self.sessions.contains_key(scope)
             {
@@ -595,6 +671,9 @@ mod tests {
             assert!(actor.sessions.is_empty());
             let went = gone.try_recv().expect("the relay is empty");
             assert_eq!((went.idle, went.cut), if busy { (0, 1) } else { (1, 0) });
+            let last = actor.drain.progress().expect("final progress");
+            assert_eq!((last.initial, last.remaining), (1, 0));
+            assert_eq!((last.idle, last.cut), (went.idle, went.cut));
 
             let Ok(ControlOutbound::Text(mut text)) = control.rx.try_recv() else {
                 panic!("the exit is told");

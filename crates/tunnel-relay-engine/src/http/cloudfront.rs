@@ -54,7 +54,8 @@ impl crate::EmbeddedIngress {
         use crate::actor::EmbeddedViewerCertificateError as Error;
         match headers.get_all(CLIENT_CERT).iter().count() {
             0 => Err(Error::MissingLeaf),
-            1 => certificate_chain(headers).map_err(|()| Error::MalformedField),
+            1 => certificate_chain(headers, ViewerCertificateFormat::CloudFront)
+                .map_err(|()| Error::MalformedField),
             _ => Err(Error::DuplicateLeaf),
         }
     }

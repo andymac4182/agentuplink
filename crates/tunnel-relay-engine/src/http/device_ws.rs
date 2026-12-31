@@ -554,6 +554,11 @@ pub(super) async fn cluster_readiness_gate(
     request: Request,
     next: Next,
 ) -> Response {
+    // An embedded relay has no device listener of its own to close. This
+    // also catches new upgrades on connections accepted before the drain.
+    if state.handle.drain.requested() {
+        return cluster_unready_error();
+    }
     match cluster_unready_response(&state) {
         None => next.run(request).await,
         Some(response) => response,

@@ -110,16 +110,6 @@ pub(super) fn record_first_error(slot: &mut Option<RelayError>, error: RelayErro
     }
 }
 
-/// How long the private peer listener may outlive the relay's shared
-/// shutdown token when nothing stops it sooner (task row E1-39): the bound
-/// of an ordered stop that began with the cancellation, which awaits the
-/// actor for `RUNNING_RELAY_SHUTDOWN_TIMEOUT` and then publishes within one
-/// beacon operation deadline.
-pub(super) const PEER_LISTENER_STOP_GRACE: Duration = Duration::from_secs(
-    RUNNING_RELAY_SHUTDOWN_TIMEOUT.as_secs()
-        + crate::relay_beacon::RELAY_BEACON_OPERATION_DEADLINE.as_secs(),
-);
-
 /// Tie the private peer listener's stop to the relay's shared shutdown
 /// token without making it a child of that token (task row E1-39).
 ///
@@ -584,6 +574,13 @@ pub(super) struct BeyondFenceObservation {
 }
 
 impl RunningRelay {
+    /// Allow this much time for the actor, the optional boot fence release
+    /// and departure publication in [`Self::shutdown`]. Reserve the leave
+    /// window, host work and scheduling overhead separately.
+    pub const SHUTDOWN_BUDGET: Duration = RUNNING_RELAY_SHUTDOWN_TIMEOUT
+        .saturating_add(crate::node_fence::NODE_FENCE_OPERATION_DEADLINE)
+        .saturating_add(crate::relay_beacon::RELAY_BEACON_OPERATION_DEADLINE);
+
     /// Resolve when this instance begins stopping, including a listener
     /// failure. Supervisors can observe several instances without gaining
     /// cancellation authority. Call [`Self::shutdown`] to join and drain.
@@ -706,27 +703,79 @@ impl RunningRelay {
     /// still served, though `/readyz` already answers not ready so a balancer
     /// sends new ones elsewhere.
     pub async fn let_exits_go(&self, window: Duration) {
+        let _ = self.start_exit_drain(window).await;
+    }
+
+    /// The last complete actor observation, without queueing an actor command
+    /// or consulting the catalog. Returns `None` until the actor sees the
+    /// request. Zero remaining exits can still leave peer responses in flight.
+    #[must_use]
+    pub fn drain_progress(&self) -> Option<ExitDrainProgress> {
+        self.handle.drain.progress()
+    }
+
+    /// Withdraw readiness, close device admission and stagger exit release.
+    ///
+    /// The first poll closes admission, including on previously cloned
+    /// embedded routers. Existing sessions, callers and peer listeners stay
+    /// live during the leave window. Set a nonzero `cluster.leave_seconds`
+    /// before startup to track forwarded peer responses during this window.
+    /// Use [`Self::drain_progress`] while waiting.
+    ///
+    /// The window includes actor queueing and peer writers. A missed
+    /// deadline yields `all_gone = false`. A started drain is irreversible,
+    /// even if the future is dropped. Always follow it with [`Self::shutdown`]
+    /// to finish fenced cleanup. Start a fresh relay to resume serving.
+    ///
+    /// # Errors
+    /// A zero window or one longer than 30 seconds is invalid. Another
+    /// request cannot restart a drain or extend its deadline.
+    pub async fn drain_exits(&self, window: Duration) -> Result<ExitDrainReport, RelayError> {
+        let max = Duration::from_secs(tunnel_cluster_runtime::config::MAX_LEAVE_SECONDS);
+        if window.is_zero() || window > max {
+            return Err(RelayError::Config(
+                "exit drain window must be positive and at most 30 seconds".into(),
+            ));
+        }
+        self.start_exit_drain(window).await
+    }
+
+    async fn start_exit_drain(&self, window: Duration) -> Result<ExitDrainReport, RelayError> {
+        let began = tokio::time::Instant::now();
+        if !self.handle.drain.start() {
+            return Err(RelayError::Conflict("exit drain already started"));
+        }
         let peers = self.handle.http_hop_aggregates();
         let before = peers.response_failures();
         if let Some(peer_runtime) = &self.peer_runtime {
             peer_runtime.begin_leaving();
         }
         self.stop_devices.cancel();
-        let went = self.handle.let_exits_go(window).await;
+        let went = self.handle.let_exits_go_since(began, window).await;
         let pending = peers.responses().map(|responses| responses.len());
         let failed = peers
             .response_failures()
             .zip(before)
             .map(|(after, before)| after.saturating_sub(before));
+        let progress = self.drain_progress().unwrap_or_default();
+        let report = ExitDrainReport {
+            all_gone: went.is_some(),
+            idle: progress.idle,
+            cut: progress.cut,
+            elapsed: began.elapsed(),
+            peer_responses_pending: pending,
+            peer_writer_failures: failed,
+        };
         tracing::info!(
             peer_responses_pending = pending,
             peer_writer_failures = failed,
-            idle = went.map(|went| went.idle),
-            cut = went.map(|went| went.cut),
-            all_gone = went.is_some(),
+            idle = report.idle,
+            cut = report.cut,
+            all_gone = report.all_gone,
             phase = "exits_let_go",
             "relay let its exits go before it stops"
         );
+        Ok(report)
     }
 
     /// Stop in order.
@@ -745,11 +794,11 @@ impl RunningRelay {
     /// 4. Only then is the peer listener stopped.  The first probe a peer
     ///    finds unanswered therefore finds the marker beside it.
     ///
-    /// The whole call keeps its bound: the actor is awaited until
-    /// `RUNNING_RELAY_SHUTDOWN_TIMEOUT`, the publication adds at most one
-    /// beacon operation deadline, and every join after it is cut off at the
-    /// first deadline.
+    /// [`Self::SHUTDOWN_BUDGET`] includes the actor deadline and one
+    /// operation each for the optional node fence release and departure
+    /// publication. Later joins still use the original actor deadline.
     pub async fn shutdown(mut self) -> Result<(), RelayError> {
+        self.handle.drain.start();
         if let Some(peer_runtime) = &self.peer_runtime {
             peer_runtime.begin_ordered_stop();
         }
@@ -870,6 +919,7 @@ impl RunningRelay {
 
 impl Drop for RunningRelay {
     fn drop(&mut self) {
+        self.handle.drain.start();
         if let Some(peer_runtime) = &self.peer_runtime {
             peer_runtime.set_peer_listener_state(PeerListenerState::Draining);
         }
@@ -1401,7 +1451,7 @@ impl Relay {
                         stop_peer_listener_with_relay(
                             peer_shared_cancel.clone(),
                             peer_stop_for_task.clone(),
-                            PEER_LISTENER_STOP_GRACE,
+                            RunningRelay::SHUTDOWN_BUDGET,
                             move || stopping_state.begin_ordered_stop(),
                         ),
                     );
@@ -1448,6 +1498,7 @@ impl Relay {
         let node_fence = handle.node_fence();
         node_fence.spawn_checks(catalog.clone(), cancel.child_token());
         let readiness = crate::health::ReadinessChecks {
+            drain: Some(handle.drain.clone()),
             authority,
             clock,
             node_fence: Some(node_fence),

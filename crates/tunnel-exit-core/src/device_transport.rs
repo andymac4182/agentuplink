@@ -57,8 +57,8 @@ use crate::{
         validated_attachment_ticket_header,
     },
     gateway_credential::{
-        GatewayCredential, GatewayCredentialError, GatewayCredentialProvider,
-        GatewayHandshakeRequest, GatewaySocketRole,
+        GatewayCredentialError, GatewayCredentialProvider, GatewayHandshakeRequest,
+        GatewaySocketRole,
     },
     sanitize_error,
 };

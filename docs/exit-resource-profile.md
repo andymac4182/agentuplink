@@ -2442,8 +2442,14 @@ a fresh authenticated echo, and stopped cleanly on SIGTERM. A
 second start against a disposable listener that withheld its TLS
 handshake exited 130 with the expected `CANCELLED` diagnostic on
 SIGTERM. The control passed both lifecycle scenarios as well.
-Formatting passed on the candidate snapshot. Strict workspace
-Clippy, the workspace test suite and Redis acceptance gates remain
+Formatting passed on the candidate snapshot. Strict locked workspace
+Clippy also passed on the profiling checkout after applying the
+measured exit source. The integration based on `759d456ec` passed
+formatting, strict exit-package Clippy, and 322 focused library,
+CLI, reconnect and signal tests, with one ignored. A certificate
+validity-window case failed once after its fixture was already valid.
+Both the isolated retry and the full reconnect rerun passed.
+Workspace tests and Redis acceptance on the integrated code remain
 pending.
 
 ### TLS records with caller-owned buffers
