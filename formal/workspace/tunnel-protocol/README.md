@@ -1,7 +1,11 @@
 # `tunnel-protocol` formal coverage
 
-This suite includes the exact dependency-free data-frame codec from
-`crates/tunnel-protocol/src/frame.rs`. It checks:
+This suite includes the production data-frame codec from
+`crates/tunnel-protocol/src/frame.rs`. The standalone driver uses a
+vector alias and panicking stubs for the two buffer operations used only
+by `decode_owned`. The harnesses exercise borrowed decoding. Owned
+WebSocket allocation reuse and shared-buffer fallback remain covered by
+the crate tests. The proofs check:
 
 - DATA header decoding for arbitrary epoch, generation, stream ID, sequence
   and ACK values. The harness assembles a valid 64-byte network-order header

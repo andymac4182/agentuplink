@@ -12,6 +12,26 @@
 use std::prelude::rust_2024::*;
 extern crate core;
 
+// The standalone driver has no external bytes crate. Only decode_owned
+// needs these operations. Fail if a proof ever crosses that boundary.
+extern crate self as bytes;
+pub type Bytes = Vec<u8>;
+
+pub trait Buf: Sized {
+    fn try_into_mut(self) -> Result<Self, Self>;
+    fn advance(&mut self, count: usize);
+}
+
+impl Buf for Bytes {
+    fn try_into_mut(self) -> Result<Self, Self> {
+        unimplemented!("owned frame conversion is outside the borrowed codec proofs")
+    }
+
+    fn advance(&mut self, _: usize) {
+        unimplemented!("owned buffer advance is outside the borrowed codec proofs")
+    }
+}
+
 #[path = "../../../crates/tunnel-protocol/src/frame.rs"]
 mod frame;
 
