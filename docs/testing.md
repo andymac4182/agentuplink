@@ -725,6 +725,16 @@ For an absent ID beyond both groups' delivery cursors, `XDELEX ACKED`
 returned 2 on both Redis versions and −1 on Valkey. These cases are
 capability-gated on Redis 7.2.17 and Valkey 8.1.13.
 
+[Strings and keyspace cases](evidence/mesh/resp2-semantics-ca147ecf1.json)
+at `ca147ecf1` passed on both lanes across the five servers. These Redis 7+
+cases cover binary keys and values, conditional writes, integer and bit-field
+overflow, bit offsets, expiry against the server clock, copy and rename,
+filtered scans, sorting and object metadata. Scans consume complete pages
+until the zero cursor and allow duplicate entries. A rejected operation
+must return the expected server code at the reply stage with an answered
+outcome. Follow-up reads check that a rejected write left the data intact.
+Each server passed all 38 tests and the fixture cleanup check.
+
 The real server supplies the top-level and nested `COMMAND` inventory.
 The routing test classifies each entry alone and in a pipeline. For
 every shared and leased entry the [framing fixture](../crates/redis-transport/tests/support/resp2_inventory.rs)
