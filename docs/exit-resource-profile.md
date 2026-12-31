@@ -1427,9 +1427,13 @@ The [hosted macOS comparison](https://github.com/andymac4182/agentuplink/actions
 builds control `dac6de249` and the patched relay on the same runner.
 It shares one exit and fixture binary between arms, records their
 hashes, and runs four alternating pairs on both workloads. This
-isolates the consumer change against its parent source. A retained
-candidate still requires the clean `1b1c6975b` comparison and the
-applicable correctness gates.
+isolates the consumer change against its parent source. An
+[earlier release screen](#direct-local-consumer-write-selection)
+at `dfcb42dcb` measured higher whole open heap and p99 with the
+same local write change. The new run retests those measurements on
+the release that includes the Redis resumption storage change.
+A retained candidate still requires the clean `1b1c6975b`
+comparison and the applicable correctness gates.
 
 #### Verification of local consumer tasks
 
@@ -1951,8 +1955,13 @@ decoded ACK candidates and ACKs actually superseded. It tries
 adjacent cumulative ACKs in the same stream, epoch, generation and
 queue budget. Other frames and rotation barriers preserve FIFO order.
 The byte bound counts discarded ACKs so a producer cannot extend the
-lookahead by refilling the queue. The 12 focused batch tests passed a
-previous build of the coalescing change, before the counters were added.
+lookahead by refilling the queue. The instrumented build at
+`146843b7a` passed all 12 focused batch tests on arm64 macOS. The
+three-ACK fixture observed one batch with an ACK head and a nonempty
+queue, two prefetched ACK candidates and two superseded ACKs. It also
+verified that the remaining frame stayed charged until the write
+was dropped. These counters establish which frames the probe
+discarded. Measure kernel switches separately.
 
 Apply the diagnostic patch to `146843b7a` and build only the relay
 through MBX. Use the pinned exit and MCP fixture from the same release.
@@ -1964,7 +1973,7 @@ relay closes. Divide superseded ACKs by verified exchanges, and compare
 ACK-headed nonempty batches with total batches. The counters include
 socket startup and teardown, so these are occupancy samples. Use
 separate uninstrumented runs for timing if enough ACKs are superseded
-to justify them. The instrumented build and live samples are pending.
+to justify them. The release build and live samples are pending.
 
 ### Live allocation sites after stream accounting
 
