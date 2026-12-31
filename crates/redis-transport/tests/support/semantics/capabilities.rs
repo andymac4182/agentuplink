@@ -18,6 +18,8 @@ impl std::fmt::Display for Version {
 // A vertical bar denotes a subcommand advertised in COMMAND INFO.
 // ZRANGE's BYSCORE and BYLEX are options added in 6.2, not subcommands.
 const FEATURES: &[(&str, Version)] = &[
+    ("BLMOVEM", Version(8, 10, 0)),
+    ("LMOVEM", Version(8, 10, 0)),
     ("HEXPIRE", Version(7, 4, 0)),
     ("HEXPIREAT", Version(7, 4, 0)),
     ("HEXPIRETIME", Version(7, 4, 0)),

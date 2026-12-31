@@ -50,6 +50,19 @@ pub(super) async fn check(p: &mut Probe<'_>) {
 }
 
 async fn check_list(p: &mut Probe<'_>) {
+    if p.supports("LMOVEM") {
+        let (from, to) = ("lists:move-many:from", "lists:move-many:to");
+        p.integer(&["RPUSH", from, "a", "b", "c"], 3).await;
+        p.integer(&["RPUSH", to, "existing"], 1).await;
+        p.array(
+            &["LMOVEM", from, to, "LEFT", "RIGHT", "COUNT", "2", "OBO"],
+            &["a", "b"],
+        )
+        .await;
+        p.array(&["LRANGE", from, "0", "-1"], &["c"]).await;
+        p.array(&["LRANGE", to, "0", "-1"], &["existing", "a", "b"])
+            .await;
+    }
     p.integer(&["RPUSH", LIST, "one", "two", "three"], 3).await;
     p.integer(&["LPUSH", LIST, "front"], 4).await;
     p.integer(&["LLEN", LIST], 4).await;

@@ -67,7 +67,7 @@ fn entries(value: Value<'_>, expected: &[(&str, &[&str])]) {
     }
 }
 
-fn stream(value: Value<'_>, key: &str, expected: &[(&str, &[&str])]) {
+pub(super) fn stream(value: Value<'_>, key: &str, expected: &[(&str, &[&str])]) {
     let streams = array(value);
     assert_eq!(streams.len(), 1);
     let parts = array(streams[0]);
@@ -85,7 +85,7 @@ fn pending_record(value: Value<'_>, id: &str, consumer: &str) {
     assert!(integer(parts[3]) >= 1);
 }
 
-fn pending_summary(
+pub(super) fn pending_summary(
     value: Value<'_>,
     count: i64,
     minimum: Option<&str>,

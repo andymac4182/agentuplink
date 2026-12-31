@@ -7,7 +7,9 @@ mod capabilities;
 mod collections;
 mod hash_expiry;
 mod keyspace;
+mod leased;
 mod ranked;
+mod scripting;
 mod streams;
 mod strings;
 
@@ -40,12 +42,16 @@ async fn run(mut client: Client<'_>, lane: &str) {
     ranked::check(probe).await;
     collections::check(probe).await;
     hash_expiry::check(probe).await;
-    // BIT ranges, expiry conditions and SORT_RO require Redis 7.
+    // Read-only script variants, functions and blocking multi-pop require Redis 7.
     if probe.capabilities.version >= Version(7, 0, 0) {
         strings::check(probe).await;
         keyspace::check(probe).await;
+        scripting::check(probe).await;
+        if matches!(probe.client, Client::Leased(_)) {
+            leased::check(probe).await;
+        }
     } else {
-        println!("Skipping Redis 7 strings and keyspace cases on {lane} lane");
+        println!("Skipping Redis 7 strings, keyspace, scripts and blocking cases on {lane} lane");
     }
 }
 
@@ -95,8 +101,12 @@ struct Probe<'a> {
 
 impl Client<'_> {
     async fn run(&mut self, words: &[&str]) -> Reply {
+        self.run_placed(words, Place::Shared).await
+    }
+
+    async fn run_placed(&mut self, words: &[&str], expected: Place) -> Reply {
         let (command, arguments) = words.split_first().expect("command name");
-        self.execute(command, arguments)
+        self.execute(command, arguments, expected)
             .await
             .unwrap_or_else(|error| {
                 panic!(
@@ -108,12 +118,17 @@ impl Client<'_> {
             })
     }
 
-    async fn execute(&mut self, command: &str, arguments: &[&str]) -> Result<Reply, Error> {
+    async fn execute(
+        &mut self,
+        command: &str,
+        arguments: &[&str],
+        expected: Place,
+    ) -> Result<Reply, Error> {
         let request = Request::new(command).args(arguments.iter().copied());
         assert_eq!(
             request.place(),
-            Place::Shared,
-            "semantic command {command} unexpectedly requires a leased or exclusive path"
+            expected,
+            "semantic command {command} requires the wrong connection type"
         );
         let deadline = Instant::now() + std::time::Duration::from_secs(5);
         match self {
@@ -135,7 +150,7 @@ impl Probe<'_> {
     async fn server_error(&mut self, words: &[&str], expected: &str) {
         let error = self
             .client
-            .execute(words[0], &words[1..])
+            .execute(words[0], &words[1..], Place::Shared)
             .await
             .expect_err("server rejection");
         assert_eq!(
@@ -195,17 +210,18 @@ impl Probe<'_> {
 
     async fn array(&mut self, words: &[&str], expected: &[&str]) {
         let reply = self.run(words).await;
-        let Value::Array(values) = reply.value() else {
-            panic!("{} should return a RESP2 array", words[0]);
-        };
-        let values = values.collect::<Vec<_>>();
-        assert_eq!(values.len(), expected.len(), "{} array length", words[0]);
-        for (value, expected) in values.into_iter().zip(expected) {
-            assert!(
-                matches!(value, Value::Bulk(bytes) if bytes == expected.as_bytes()),
-                "{} array value shape or contents",
-                words[0]
-            );
-        }
+        bulks(reply.value(), words[0], expected);
+    }
+}
+
+fn bulks(value: Value<'_>, command: &str, expected: &[&str]) {
+    let values = array(value, command);
+    assert_eq!(values.len(), expected.len(), "{command} array length");
+    for (value, expected) in values.into_iter().zip(expected) {
+        assert_eq!(
+            bulk(value, command),
+            expected.as_bytes(),
+            "{command} array value"
+        );
     }
 }
