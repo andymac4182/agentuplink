@@ -151,11 +151,26 @@ async fn leaving_never_pauses_before_an_idle_place_is_due_or_with_no_drain() {
         let _older = attach_http(&mut fixture);
         let _newer = attach_http_stream(&mut fixture, NEWER, HTTP_FORWARD_STREAM_OPERATION);
         if leaving {
+            // A different, already idle exit takes the first slot. The
+            // overlapping calls on this exit must not be paused yet.
+            let key = SessionKey::new(SessionIdentity {
+                tenant_id: Uuid::from_u128(1),
+                device_id: Uuid::from_u128(2),
+                session_id: "quiet".to_owned(),
+                epoch: 1,
+            });
+            let identity = crate::actor::stream_identity_tests::ec061_identity(&key, Utc::now());
+            let (mut other, _control) = admitted_control_actor(identity, key.clone());
+            let session = other.sessions.remove(&key.scope()).expect("idle exit");
+            fixture.actor.sessions.insert(key.scope(), session);
             fixture.actor.begin_leaving(
                 Clock::now(),
                 StdDuration::from_secs(20),
                 oneshot::channel().0,
             );
+            fixture.actor.let_exits_go(Clock::now()).await;
+            assert!(!fixture.actor.sessions.contains_key(&key.scope()));
+            assert_eq!(fixture.actor.sessions.len(), 1);
         }
         finish(&mut fixture, STREAM_ID).await;
         assert!(matches!(

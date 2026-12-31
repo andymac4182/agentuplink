@@ -1134,3 +1134,4 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-31T19:52:54+10:00 — Additional local verification for EC-029 and EC-032 on the `dfcb42dcb` runtime. The lifecycle fixture held the identified device data route until the stalled stream's owner queue or replay storage was observable, then released it. Both live runs confirmed the typed physical writer timeout, sibling progress, bounded cleanup and two device sockets.
 
 - 2027-01-01T07:50:45+10:00 — [M6-C243-INT and M6-C677](tasks.md) verification in progress. The restored three-relay fixture now staggers its periodic writers. The local drill passed through both refreshes with the original deadlines and no canary retries. Hosted M7 remains required.
+- 2027-01-01T07:57:19+10:00 — EC-025, [M7-C266](tasks.md). A lone idle exit waited nearly half the drain interval. Local actor tests now cover immediate release, staggered siblings and the unchanged busy deadline. Full gate pending.

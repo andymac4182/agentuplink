@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2027-01-01T04:26:24+10:00
+Last updated: 2027-01-01T07:57:19+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -7420,3 +7420,4 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2027-01-01T07:45:22+10:00 | PERF-RESOURCE-01 | M7 restart and signed recovery rerun (open) | The 1.5 KiB override passed the Redis restart gate that stalled before Docker recovery and the signed C243 recovery across three relays. The rest of the rerun is in progress. |
 | 2027-01-01T07:47:44+10:00 | M3-56 | Owner phase log audit | The 20 checksum-verified registered logs at `6f894b999` contain 220 carrier resets and no actor write refusals. None of those events fell within the 40 early-response case intervals. The earlier reset source remains unresolved. [Phase counts](evidence/mesh/m3-owner-phase-audit-6f894b999.json). |
 | 2027-01-01T07:50:45+10:00 | M6-C243-INT, M6-C677 | Recovery fixture contention mitigation (Codex, verification open) | Initialize relay state before starting periodic writers. Keep the original cluster startup unspaced and stagger the restored relays over the two-second reconciliation cycle. Preserve every live canary, both refreshes and the one-second persistence watchdog. Added eight allowlisted progress markers after approval replay refusal. Formatting, ten wrapper tests and a fresh local three-relay older-backup drill passed. Repeat locally and run hosted M7. The [earlier hosted failure](https://github.com/andymac4182/agentuplink/actions/runs/53002299222/job/164111244497) did not identify the failing operation. See [M7 history](m7-edge-cases.md). |
+| 2027-01-01T07:57:19+10:00 | M7-C266 | Earlier idle handoff, focused verification | Codex reproduced the first idle slot rounding down on small fleets. The first idle exit can go immediately and the remaining releases keep the original midpoint. All 25 focused leaving checks passed, including mixed busy and idle streams, pacing and peer writer deadlines. The full rolling gate is still open. |

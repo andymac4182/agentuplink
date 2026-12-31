@@ -915,7 +915,7 @@ A departed boot never writes its beacon again: the process stops refreshing befo
 
 **Letting the exits go first (M7-C266, off by default).** Set `cluster.leave_seconds` between 1 and 30 to allow exits to move before step 1 below. The default of zero closes every exit together. During the extra window, `/readyz` reports unready and the relay stops accepting new device connections. Existing callers and peer probes can still be served. A registration whose ownership claim finishes after draining begins releases its exact owner token without installing a session or issuing a welcome. The relay sends `LET_GO` in the existing session rejection. An exit built with `tunnel-exit-node/rolling-update` shortens its next reconnect delay (M7-C268). Other exits use their ordinary backoff.
 
-- **First half:** the exits that have nothing open go, spread evenly, so the other relays are not asked for all of them at once.
+- **First half:** the first idle exit can go immediately, even on a relay with one exit. The remaining idle exits leave gradually through the midpoint. A busy exit keeps its original grace period.
 - **Third quarter:** an exit goes as soon as nothing is open on it.
 - **Last quarter:** the others go too, spread evenly. What is still open on them is cut, as it is without this setting. An exit on which only something from before the stop is open, a WebSocket as a rule, goes before one with a newer call.
 

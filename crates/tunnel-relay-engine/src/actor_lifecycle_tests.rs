@@ -660,9 +660,9 @@ async fn leaving_peer_writers_share_the_actor_deadline() {
         Arc::new(catalog.clone()),
         Duration::from_secs(30),
     );
-    // A single idle exit leaves near the midpoint of the window. Starting
+    // The second idle exit leaves near the midpoint of the window. Starting
     // a fresh timeout for its writer would therefore take almost 3 seconds.
-    let (_, _, _registrations) = register_live_sessions(&handle, &catalog, 1).await;
+    let (_, _, _registrations) = register_live_sessions(&handle, &catalog, 2).await;
     let peers = handle.http_hop_aggregates();
     assert!(peers.responses().is_none(), "disabled by default");
     peers.track_responses();
@@ -676,6 +676,8 @@ async fn leaving_peer_writers_share_the_actor_deadline() {
         () = tokio::time::sleep(Duration::from_millis(500)) => {}
     }
     assert!(!writers.is_closed(), "the actor is still pacing departure");
+    let progress = handle.drain.progress().expect("drain started");
+    assert_eq!((progress.idle, progress.remaining), (1, 1));
     tokio::select! {
         result = &mut drain => panic!("the writer is still stalled: {result:?}"),
         () = tokio::time::sleep(Duration::from_millis(750)) => {}
@@ -697,7 +699,7 @@ async fn leaving_peer_writers_and_exits_share_the_command_queue_wait() {
         Arc::new(catalog.clone()),
         Duration::from_secs(30),
     );
-    let (_, _, _registrations) = register_live_sessions(&handle, &catalog, 1).await;
+    let (_, _, _registrations) = register_live_sessions(&handle, &catalog, 2).await;
     let peers = handle.http_hop_aggregates();
     peers.track_responses();
     let writers = peers.responses().expect("enabled");
@@ -722,11 +724,11 @@ async fn leaving_peer_writers_and_exits_share_the_command_queue_wait() {
     }
     assert!(
         writers.is_closed(),
-        "idle exit due at the original midpoint"
+        "second idle exit due at the original midpoint"
     );
     drop(pending);
     let went = drain.await.expect("exit and writer finished on time");
-    assert_eq!((went.idle, went.cut), (1, 0));
+    assert_eq!((went.idle, went.cut), (2, 0));
     handle.shutdown().await.expect("stop after drain");
 }
 

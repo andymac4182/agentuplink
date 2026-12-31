@@ -4,8 +4,8 @@
 //! open through them. With `cluster.leave_seconds` it first has that long to
 //! let them go one by one, each at a moment when nothing is open on it:
 //!
-//! 1. In the first half the exits that have nothing open go, spread evenly, so
-//!    the relays that take them are not asked for all of them at once.
+//! 1. The first idle exit can go immediately. The rest go evenly over the
+//!    first half so the relays that take them are not asked for all at once.
 //! 2. In the third quarter an exit goes as soon as nothing is open on it.
 //! 3. In the last quarter the others go too, spread evenly, and what is still
 //!    open on them is cut. Those go first that have only something open from
@@ -196,11 +196,13 @@ impl Leaving {
     fn idle_room(&self, now: tokio::time::Instant, left: usize) -> usize {
         let passed = now.saturating_duration_since(self.began);
         let half = self.window / 2;
-        if passed >= half {
+        if passed >= half || self.all == 0 {
             left
         } else {
-            // One step ahead, so the first go at once.
-            share(self.all, passed + STEP, half).saturating_sub(self.idle)
+            // A fractional first step rounds down to zero on small fleets.
+            // Count one slot up front and pace the rest to the same midpoint.
+            let due = 1 + share(self.all - 1, passed + STEP, half);
+            due.saturating_sub(self.idle)
         }
     }
 
@@ -430,6 +432,20 @@ mod tests {
         let scope = |n| DeviceScope::new(Uuid::nil(), Uuid::from_u128(n as u128));
         let since = (0..all).map(|n| (scope(n), 1)).collect();
         (Leaving::new(now, window, since, oneshot::channel().0), now)
+    }
+
+    /// The first slot is immediate, without bringing the other two along.
+    #[test]
+    fn a_small_fleet_starts_immediately_and_stays_staggered() {
+        let (mut leaving, began) = leaving(20, 3);
+        let mut left = 3;
+        for (ms, expected) in [(0, 1), (100, 0), (4_900, 1), (5_000, 0), (9_900, 1)] {
+            let (idle, cut) = leaving.room(began + Duration::from_millis(ms), left);
+            assert_eq!((idle, cut), (expected, 0), "at {ms} ms");
+            leaving.idle += idle;
+            left -= idle;
+        }
+        assert_eq!(left, 0);
     }
 
     /// 20,000 quiet exits go evenly over half the time, never many at once.
@@ -681,6 +697,7 @@ mod tests {
             actor.begin_leaving(began, Duration::from_secs(20), done);
 
             actor.let_exits_go(began).await;
+            assert_eq!(actor.sessions.is_empty(), !busy, "first drain step");
             actor.let_exits_go(began + Duration::from_secs(14)).await;
             assert_eq!(actor.sessions.is_empty(), !busy);
             actor.let_exits_go(began + Duration::from_secs(20)).await;
