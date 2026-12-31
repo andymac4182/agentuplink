@@ -233,7 +233,7 @@ def run(args) -> int:
     out = Path(args.out)
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
 
-    args.consumer_host = "127.0.0.1"
+    args.consumer_host = getattr(args, "consumer_host", "127.0.0.1")
     with open(args.token_file, encoding="utf-8") as token_file:
         args.token = token_file.read().strip()
     consumer = DEMO.Consumer(args)
@@ -346,6 +346,7 @@ def parser():
     root = argparse.ArgumentParser(description=__doc__)
     sub = root.add_subparsers(dest="action", required=True)
     run_parser = sub.add_parser("run")
+    run_parser.add_argument("--consumer-host", choices=DEMO.CONSUMER_HOSTS, default="127.0.0.1")
     run_parser.add_argument("--consumer-port", type=int, required=True)
     run_parser.add_argument("--device", required=True)
     run_parser.add_argument("--service", required=True)

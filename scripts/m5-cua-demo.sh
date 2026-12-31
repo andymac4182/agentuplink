@@ -29,6 +29,7 @@
 #   M5_CUA_CLUSTER_MODE=1  route two runs through relay-b to the relay-a owner
 #   M5_CUA_CLUSTER_LEASE_REVOCATION=1  opt into the no-input M5-C05 subcase
 #   M5_CUA_CLUSTER_LOST_ANSWER=1  drop one successful answer in the fresh guest
+#   M5_CUA_CANCEL_AFTER_DISPATCH=1  abort a caller after one confirmed guest click
 #   KEEP_VM=1          do not delete the clone (for debugging only)
 #
 # Prerequisite: OpenSSL >= 3.5 with ML-DSA-65 support. The direct device
@@ -63,6 +64,7 @@ DEMO_TEXT="agentuplink-demo"
 CLUSTER_MODE="${M5_CUA_CLUSTER_MODE:-0}"
 CLUSTER_LEASE_REVOCATION="${M5_CUA_CLUSTER_LEASE_REVOCATION:-0}"
 CLUSTER_LOST_ANSWER="${M5_CUA_CLUSTER_LOST_ANSWER:-0}"
+CANCEL_AFTER_DISPATCH="${M5_CUA_CANCEL_AFTER_DISPATCH:-0}"
 HARNESS_BIN="${M5_CUA_CLUSTER_HARNESS_BIN:-${ROOT}/target/debug/tunnel-test-harness}"
 if [ "${CLUSTER_MODE}" = 1 ]; then RELAY_HOST="localhost"; fi
 
@@ -92,6 +94,16 @@ case "${CLUSTER_LOST_ANSWER}" in
     M5_CUA_RESIDUE_PROBE=0
     ;;
   *) die "M5_CUA_CLUSTER_LOST_ANSWER must be 0 or 1" ;;
+esac
+case "${CANCEL_AFTER_DISPATCH}" in
+  0) ;;
+  1)
+    [ "${CLUSTER_LOST_ANSWER}${CLUSTER_LEASE_REVOCATION}${M5_C23_RECOVERY}" = 000 ] ||
+      die "cancellation requires a separate run from lost-answer, revocation and M5-C23"
+    [ "${KEEP_VM:-0}" = 0 ] || die "cancellation requires a disposable guest"
+    M5_CUA_RESIDUE_PROBE=0
+    ;;
+  *) die "M5_CUA_CANCEL_AFTER_DISPATCH must be 0 or 1" ;;
 esac
 if [ "${CLUSTER_MODE}" = 1 ]; then M5_CUA_CONTROLLERS=1; fi
 if [ "${CLUSTER_LEASE_REVOCATION}" = 1 ]; then
@@ -335,7 +347,11 @@ log "installing the device binaries and the backend wrapper in the guest"
 COPYFILE_DISABLE=1 tar -C "${GUEST_BIN_DIR}" -cf - tunnel-exit-node tunnel-deadman \
   | gexec_in sudo bash -c 'mkdir -p /opt/agentuplink/bin && tar -C /opt/agentuplink/bin -xf - && chmod 0755 /opt/agentuplink/bin/*'
 gexec_in sudo install -m 0755 /dev/stdin /opt/cua-fixture/cua-backend-supervised.sh <"${ROOT}/tests/cua-fixture/cua-backend-supervised.sh"
-if [ "${CLUSTER_LOST_ANSWER}" = 1 ]; then
+if [ "${CANCEL_AFTER_DISPATCH}" = 1 ]; then
+  gexec_in sudo install -m 0755 /dev/stdin /opt/cua-fixture/cua-cancel-supervised.sh \
+    <"${ROOT}/tests/cua-fixture/cua-cancel-supervised.sh"
+fi
+if [ "${CLUSTER_LOST_ANSWER}" = 1 ] || [ "${CANCEL_AFTER_DISPATCH}" = 1 ]; then
   gexec_in sudo install -m 0755 /dev/stdin /opt/cua-fixture/cua-lost-answer.py <"${ROOT}/tests/cua-fixture/cua-lost-answer.py"
 fi
 # The relay's name, pinned in the disposable clone only.
@@ -372,6 +388,10 @@ end = text.index("\n\n", start)
 backend_args = ', "native", "--m5-c23-test-nonce", "${NONCE}"' if "${M5_C23_RECOVERY}" == "1" else ""
 if "${CLUSTER_LOST_ANSWER}" == "1":
     backend_args = ', "native", "--m5-lost-answer-nonce", "${NONCE}"'
+backend_command = "/opt/cua-fixture/cua-backend-supervised.sh"
+if "${CANCEL_AFTER_DISPATCH}" == "1":
+    backend_command = "/opt/cua-fixture/cua-cancel-supervised.sh"
+    backend_args = ', "${NONCE}", "/opt/cua-fixture/cua-lost-answer.py"'
 export = '''[exports."${SERVICE}"]
 type = "http-forward"
 
@@ -382,7 +402,7 @@ point_height = 800
 operations = ["describe", "capture", "screen_info", "cursor_position", "click", "double_click", "move", "drag", "scroll", "type_text", "press_key", "hotkey"]
 
 [exports."${SERVICE}".cua.backend]
-command = "/opt/cua-fixture/cua-backend-supervised.sh"
+command = "''' + backend_command + '''"
 args = ["/home/cua/cua-export/backend.address"''' + backend_args + ''']
 workspace = "/home/cua/cua-export"
 address_file = "/home/cua/cua-export/backend.address"
@@ -522,6 +542,16 @@ done
 gexec sudo -u cua grep -q '"ready"' "${GD}/connect.log" || die "device not ready: $(gexec sudo -u cua tail -5 "${GD}/connect.log")"
 log "device session ready"
 
+run_m5_cancellation() {
+  local token_file="$1" consumer_host="$2" ca_file="$3"
+  python3 -I -B "${ROOT}/scripts/m5-cua-tunnel-cancel.py" run \
+    --consumer-host "${consumer_host}" --consumer-port "${CONSUMER_PORT}" \
+    --device "${DEVICE}" --service "${SERVICE}" --ca "${S}/${ca_file}" \
+    --token-file "${token_file}" --state "${OUT}/fixture-state-after.json" \
+    --out "${OUT}/tunnel-cancel" --nonce "${NONCE}" --tart "${TART}" --vm "${VM}" \
+    --address-file /home/cua/cua-export/backend.address
+}
+
 # ---- the consumer (host) ---------------------------------------------------------
 if [ "${CLUSTER_MODE}" = 1 ]; then
   gexec cat /tmp/cua-fixture/state.json >"${S}/state.json"
@@ -561,6 +591,10 @@ if [ "${CLUSTER_MODE}" = 1 ]; then
   consumer_exit="${consumer_exit_second}"
   gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-after.json"
   final_args=()
+  if [ "${CANCEL_AFTER_DISPATCH}" = 1 ]; then
+    [ "${consumer_exit_second}" -eq 0 ] || die "second consumer failed before cancellation test"
+    run_m5_cancellation "${PRIMARY_TOKEN_FILE}" localhost server-ca.pem
+  fi
   if [ "${CLUSTER_LOST_ANSWER}" = 1 ]; then
     [ "${consumer_exit_second}" -eq 0 ] || die "second consumer failed before lost-answer test"
     run_m5_lost_answer
@@ -610,6 +644,10 @@ else
   fi
   sleep 1
   gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-after.json"
+  if [ "${CANCEL_AFTER_DISPATCH}" = 1 ]; then
+    [ "${consumer_exit}" -eq 0 ] || die "normal consumer failed before cancellation test"
+    run_m5_cancellation "${S}/token" 127.0.0.1 consumer-ca.pem
+  fi
 fi
 gexec sudo -u cua cat "${GD}/connect.log" | grep -v '^\s*$' >"${OUT}/connect.log" || true
 if [ "${CLUSTER_MODE}" = 1 ]; then
@@ -659,7 +697,7 @@ print(json.dumps({"button1_down": bool(mask & X.Button1Mask), "shift_mask": bool
 fi
 
 # ---- the verdict, from the application's own state file --------------------------
-python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" "${M5_CUA_CONTROLLERS:-0}" "${CLUSTER_MODE}" "${consumer_exit_first:-${consumer_exit}}" "${CLUSTER_LEASE_REVOCATION}" "${CLUSTER_LOST_ANSWER}" <<'EOF'
+python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" "${M5_CUA_CONTROLLERS:-0}" "${CLUSTER_MODE}" "${consumer_exit_first:-${consumer_exit}}" "${CLUSTER_LEASE_REVOCATION}" "${CLUSTER_LOST_ANSWER}" "${CANCEL_AFTER_DISPATCH}" <<'EOF'
 import hashlib, json, sys
 out, text, consumer_exit = sys.argv[1], sys.argv[2], int(sys.argv[3])
 cluster_mode = sys.argv[6] == "1"
@@ -765,6 +803,10 @@ if cluster_mode:
         verdict["lease_revocation"] = lease_revocation
         verdict["revocation_subcase_used_no_desktop_actions"] = fixture_unchanged
         verdict["ok"] = verdict["ok"] and lease_revocation.get("ok") is True and fixture_unchanged
+if sys.argv[10] == "1":
+    cancellation = json.load(open(f"{out}/tunnel-cancel/validation.json"))
+    verdict["tunnel_cancellation"] = cancellation
+    verdict["ok"] = verdict["ok"] and cancellation.get("ok") is True
 json.dump(verdict, open(f"{out}/verdict.json", "w"), indent=2, sort_keys=True)
 states_to_redact = [first_state, after] if cluster_mode else [after]
 if cluster_mode and lease_revocation_mode:

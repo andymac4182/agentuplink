@@ -195,6 +195,13 @@ check. The default stays off. The same switch works with the separate
 [reuse runner](../../scripts/m5-cua-demo-reuse.sh) under its existing
 approval and isolation requirements. Use a new evidence directory per run.
 
+For a fresh synthetic guest, set `M5_CUA_CANCEL_AFTER_DISPATCH=1` on
+`scripts/m5-cua-demo.sh` or `scripts/m5-cua-cluster.sh`. The cluster
+entry point runs cancellation after the ordinary exchanges and committed
+rotation, through the non-owner relay. Both commands record
+`tunnel-cancel/validation.json` and include its verdict in the run result.
+Use a separate guest run for lost-answer, revocation, or M5-C23 recovery.
+
 The consumer acquires a lease and captures the fixture through the relay.
 A file scoped to this run asks the guest wrapper to stop its own child.
 The check requires a matching exit record, a new backend generation on
