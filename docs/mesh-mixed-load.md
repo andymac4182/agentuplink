@@ -33,9 +33,25 @@ relative to its paired shared-pool run.
 | HTTP/2 | 86.25–88.13% | 99.29–100.72% |
 | HTTP/3 | 86.27–88.76% | 99.29–101.35% |
 
-Matching offered concurrency removed the systematic loss in the
-paused bulk-only profile. Isolation stays opt-in. The other throughput
-misses require separate controls before changing admission behavior.
+The [follow-up controls](evidence/mesh-mixed/same-binary-2c4eee0a9.remaining-controls.json)
+used the same binary and MBX reservation for bulk uploads, bulk downloads,
+and paused mixed downloads. Four pairs per carrier and workload added 48
+validated windows. The three profiles with remaining misses all cleared the
+original 95% throughput ratio when both sides offered seven bulk workers.
+
+| Carrier and workload | Eight-worker holdout | Seven-worker control |
+| --- | ---: | ---: |
+| HTTP/2 bulk upload | 90.31–93.76% | 98.97–102.30% |
+| HTTP/2 bulk download | 91.66–95.10% | 98.48–102.36% |
+| HTTP/3 paused mixed download | 94.28–94.95% | 100.00–100.00% |
+
+In the paused HTTP/3 mixed profile, seven offered bulk workers left a slot
+available to the single RPC worker even with the shared pool. The large RPC
+p99 benefit measured with eight offered bulk workers shrank to a difference
+between −9.60% and +1.96% in the seven-worker pairs. Together, the controls
+show how the reserved slot changes bulk capacity and RPC contention under
+the original offered load. The eight-worker qualification still misses
+19 bulk floors under its frozen policy. Isolation remains opt-in.
 
 ## Eight-stream holdout
 
