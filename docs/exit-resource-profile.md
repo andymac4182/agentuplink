@@ -2679,6 +2679,24 @@ in all three phases. The relay had 160 KiB on its main thread and
 stack screen. Its focused CLI and startup tests passed 16 cases
 and the four longer shutdown cases were ignored.
 
+#### Direct local consumer write selection
+
+On `dfcb42dcb`, the experiment polls closure, deadline and actor write
+directly in the local consumer handler with the existing biased order.
+The forwarded path still handles peer reads through its shared helper.
+Only the relay binary varies in the [16 release samples](published-local-write-selection-samples.csv).
+Four alternating pairs per workload verified 393,216 exchanges with
+one worker per server and the same exit and fixture binaries.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 664,656 → 665,057 | 0.723 → 0.734 | 2,858 → 2,870 | 240 → 240 | 1.85 → 1.92 |
+| 64 × 1 KiB | 177,929 → 176,704 | 0.968 → 0.977 | 3,450 → 3,454 | 240 → 240 | 2.07 → 2.17 |
+
+Instruction counts fell in three of four 1 KiB pairs, with a 0.7%
+median reduction. Switches and p99 rose on both workloads. The
+candidate was discarded after the paired measurements.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
