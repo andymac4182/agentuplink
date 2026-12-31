@@ -716,6 +716,146 @@ async fn a_session_header_that_disagrees_with_the_body_is_refused_with_400() {
     export.shutdown();
 }
 
+/// The pinned HTTP server accepts `Acp-Session-Id` as the session source when
+/// a session-scoped request omits `params.sessionId`. The export must put that
+/// selected ID into the stdio message too; otherwise the child can route the
+/// prompt to its default session while the HTTP bridge believes it selected a
+/// different one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_header_supplies_a_missing_body_session_id_before_dispatch() {
+    let workspace = workspace();
+    let export = acp_export(workspace.path());
+    let profile = Arc::new(export.profile_policies().expect("profile"));
+    let connection = initialize(&export, &profile).await;
+    let stream = send(&export, &profile, get_connection(&connection)).await;
+    let first = open_session(&export, &profile, &connection, workspace.path(), stream).await;
+    let second = second_session(&export, &profile, &connection, workspace.path()).await;
+
+    let first_response = send(&export, &profile, get_session(&connection, &first.id)).await;
+    assert_eq!(first_response.status(), StatusCode::OK);
+    let first_stream = HeldStream::hold(first_response);
+    let second_response = send(&export, &profile, get_session(&connection, &second)).await;
+    assert_eq!(second_response.status(), StatusCode::OK);
+    let second_stream = HeldStream::hold(second_response);
+
+    let request = post()
+        .header(headers::ACP_CONNECTION_ID, &connection)
+        .header(headers::ACP_SESSION_ID, &second)
+        .body(json_body(&json!({
+            "jsonrpc": "2.0",
+            "id": "prompt-session-2",
+            "method": "session/prompt",
+            "params": {"prompt": [{"type": "text", "text": "ok"}]},
+        })))
+        .expect("request");
+    assert_eq!(
+        send(&export, &profile, request).await.status(),
+        StatusCode::ACCEPTED
+    );
+
+    let update = within(async {
+        loop {
+            assert!(
+                !first_stream.seen().iter().any(|payload| {
+                    serde_json::from_slice::<Value>(payload)
+                        .is_ok_and(|value| value["method"] == "session/update")
+                }),
+                "a header-only prompt must not reach the agent as its default session"
+            );
+            if let Some(update) = second_stream.seen().into_iter().find_map(|payload| {
+                let value: Value = serde_json::from_slice(&payload).ok()?;
+                (value["method"] == "session/update").then_some(value)
+            }) {
+                break update;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert_eq!(
+        update.pointer("/params/sessionId").and_then(Value::as_str),
+        Some(second.as_str())
+    );
+    assert!(
+        !first_stream.seen().iter().any(|payload| {
+            serde_json::from_slice::<Value>(payload)
+                .is_ok_and(|value| value["method"] == "session/update")
+        }),
+        "the selected session's update must not route to the agent's default session"
+    );
+    assert_eq!(
+        within(second_stream.wait_for_pointer("/result/stopReason")).await,
+        "end_turn"
+    );
+    export.shutdown();
+}
+
+/// A syntactically matching header/body pair must not let a caller select a
+/// session that belongs to a different connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_cannot_be_selected_through_another_connection() {
+    let workspace = workspace();
+    let export = acp_export(workspace.path());
+    let profile = Arc::new(export.profile_policies().expect("profile"));
+
+    let first_connection = initialize(&export, &profile).await;
+    let first_stream = send(&export, &profile, get_connection(&first_connection)).await;
+    let first = open_session(
+        &export,
+        &profile,
+        &first_connection,
+        workspace.path(),
+        first_stream,
+    )
+    .await;
+    let foreign_session =
+        second_session(&export, &profile, &first_connection, workspace.path()).await;
+
+    let second_connection = initialize(&export, &profile).await;
+    let second_stream = send(&export, &profile, get_connection(&second_connection)).await;
+    let _second = open_session(
+        &export,
+        &profile,
+        &second_connection,
+        workspace.path(),
+        second_stream,
+    )
+    .await;
+
+    let unknown_session_get = get()
+        .header(headers::ACP_CONNECTION_ID, &second_connection)
+        .header(headers::ACP_SESSION_ID, &foreign_session)
+        .body(empty())
+        .expect("request");
+    assert_eq!(
+        send(&export, &profile, unknown_session_get).await.status(),
+        StatusCode::NOT_FOUND,
+        "a session from the first connection is not present in the second"
+    );
+
+    let before = export.diagnostics().prompts_accepted;
+    let foreign_session_post = post()
+        .header(headers::ACP_CONNECTION_ID, &second_connection)
+        .header(headers::ACP_SESSION_ID, &foreign_session)
+        .body(json_body(&json!({
+            "jsonrpc": "2.0",
+            "id": "prompt-foreign-session",
+            "method": "session/prompt",
+            "params": {
+                "sessionId": foreign_session,
+                "prompt": [{"type": "text", "text": "ok"}],
+            },
+        })))
+        .expect("request");
+    assert_eq!(
+        send(&export, &profile, foreign_session_post).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(export.diagnostics().prompts_accepted, before);
+
+    export.shutdown();
+}
+
 /// `docs/acp.md`: `cwd` "must match the service's allowed workspace; the host
 /// cannot select arbitrary paths", and consumer-supplied `mcpServers` are
 /// rejected while nonempty.
@@ -1456,15 +1596,54 @@ async fn an_answer_after_session_cancel_is_taken_once_and_changes_nothing() {
     })
     .await;
 
+    // A pending callback ID belongs to this connection. The same response
+    // through another connection must not consume it or reach the agent.
+    let other_connection = initialize(&export, &profile).await;
+    let other_stream = send(&export, &profile, get_connection(&other_connection)).await;
+    let _other_held = HeldStream::hold(other_stream);
+    let wrong_connection_answer = post()
+        .header(headers::ACP_CONNECTION_ID, &other_connection)
+        .body(json_body(&json!({
+            "jsonrpc": "2.0",
+            "id": asked.clone(),
+            "result": {
+                "outcome": {
+                    "outcome": "selected",
+                    "optionId": tunnel_acp_fixture::PERMIT_OPTION,
+                },
+            },
+        })))
+        .expect("request");
+    assert_eq!(
+        send(&export, &profile, wrong_connection_answer)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+
     let cancelled = say(json!({
         "jsonrpc": "2.0",
         "method": "session/cancel",
-        "params": {"sessionId": session.id},
+        "params": {},
     }));
     assert_eq!(cancelled.await, StatusCode::ACCEPTED);
-    let answer = |id: Value| {
-        let outcome = json!({"outcome": "selected", "optionId": tunnel_acp_fixture::PERMIT_OPTION});
-        say(json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": outcome}}))
+    // The pinned HTTP client sends a response-only POST without a session
+    // header because the JSON-RPC response has no params.sessionId. The
+    // connection and pending callback ID still scope it unambiguously.
+    let answer = async |id: Value| {
+        let outcome = json!({
+            "outcome": "selected",
+            "optionId": tunnel_acp_fixture::PERMIT_OPTION,
+        });
+        let request = post()
+            .header(headers::ACP_CONNECTION_ID, &connection)
+            .body(json_body(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"outcome": outcome},
+            })))
+            .expect("request");
+        send(&export, &profile, request).await.status()
     };
     assert_eq!(answer(json!("never-asked")).await, StatusCode::NOT_FOUND);
     assert_eq!(answer(asked.clone()).await, StatusCode::ACCEPTED);

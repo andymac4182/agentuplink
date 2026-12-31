@@ -539,7 +539,7 @@ fn initialize_opens_a_connection_and_every_other_post_names_one() {
 }
 
 #[test]
-fn a_session_scoped_post_needs_both_headers_and_a_body_that_agrees() {
+fn a_session_scoped_post_needs_both_headers_and_rejects_body_disagreement() {
     let prompt = br#"{"jsonrpc":"2.0","id":"prompt-1","method":"session/prompt","params":{"sessionId":"session-demo","prompt":[]}}"#;
     let both = headers(&[
         ("content-type", "application/json"),
@@ -547,6 +547,12 @@ fn a_session_scoped_post_needs_both_headers_and_a_body_that_agrees() {
         ("acp-session-id", "session-demo"),
     ]);
     assert!(validate_post(&both, prompt).is_ok());
+
+    // The pinned HTTP server accepts the header as the session source when
+    // params omit sessionId. The export injects it before forwarding to stdio.
+    let header_only =
+        br#"{"jsonrpc":"2.0","id":"prompt-1","method":"session/prompt","params":{"prompt":[]}}"#;
+    assert!(validate_post(&both, header_only).is_ok());
 
     let error = validate_post(&json_post_on("connection-demo"), prompt).unwrap_err();
     assert_eq!(error.rule, AcpRule::SessionHeaderRequired);
@@ -562,10 +568,29 @@ fn a_session_scoped_post_needs_both_headers_and_a_body_that_agrees() {
         (AcpRule::SessionHeaderMismatch, 400, codes::HEADER_MISMATCH)
     );
 
+    for body_session in ["null", "7", "{}", "[]"] {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":"prompt-1","method":"session/prompt","params":{{"sessionId":{body_session},"prompt":[]}}}}"#
+        );
+        let error = validate_post(&both, body.as_bytes()).unwrap_err();
+        assert_eq!(
+            error.rule,
+            AcpRule::SessionHeaderMismatch,
+            "a present non-string sessionId cannot be overridden by the header: {body_session}"
+        );
+    }
+
     // `session/new` is connection-scoped: it has no session to name yet.
     let session_new =
         br#"{"jsonrpc":"2.0","id":"new-1","method":"session/new","params":{"cwd":"/workspace/demo","mcpServers":[]}}"#;
     assert!(validate_post(&json_post_on("connection-demo"), session_new).is_ok());
+}
+
+#[test]
+fn a_duplicate_body_session_id_is_rejected_before_routing() {
+    let body = br#"{"jsonrpc":"2.0","id":"prompt-1","method":"session/prompt","params":{"sessionId":"session-demo","sessionId":"session-other","prompt":[]}}"#;
+    let error = parse_message(body).unwrap_err();
+    assert_eq!(error.rule, AcpRule::NotStrictJson);
 }
 
 #[test]

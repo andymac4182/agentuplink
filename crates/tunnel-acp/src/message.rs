@@ -512,8 +512,14 @@ pub fn check_identity_headers(
         )
         .with_id(id));
     }
-    if let (Some(session), Some(body)) = (session, message.session_id())
-        && session != body
+    let body_session = message
+        .value
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("sessionId"));
+    if let Some(session) = session
+        && let Some(body_session) = body_session
+        && body_session.as_str() != Some(session)
     {
         return Err(AcpRejection::new(
             AcpRule::SessionHeaderMismatch,

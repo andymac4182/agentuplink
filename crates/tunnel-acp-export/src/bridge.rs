@@ -1217,6 +1217,15 @@ impl AcpExport {
             .get("params")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        let params = match (
+            message.method.as_deref(),
+            header(headers, tunnel_acp::headers::ACP_SESSION_ID),
+        ) {
+            (Some("session/prompt" | "session/cancel"), Some(session)) => {
+                params_with_session_header(params, session)
+            }
+            _ => params,
+        };
         match message.kind {
             MessageKind::Response => self.answer_permission(connection, &message).await,
             MessageKind::Notification | MessageKind::Request => {
@@ -2000,6 +2009,19 @@ fn header(headers: &http::HeaderMap, name: &str) -> Option<String> {
 /// and it is deliberately not a claim of principal binding.
 fn principal_binding(headers: &http::HeaderMap) -> Option<String> {
     header(headers, tunnel_acp::headers::TUNNEL_PRINCIPAL_BINDING)
+}
+
+/// The pinned ACP HTTP server treats `Acp-Session-Id` as the source of a
+/// session-scoped method's `params.sessionId` when the body omits it. The
+/// bridge validates any body value against that header first, then carries the
+/// selected session into the stdio message so the agent sees the same route.
+fn params_with_session_header(mut params: Value, session: &str) -> Value {
+    if let Some(object) = params.as_object_mut() {
+        object
+            .entry("sessionId".to_owned())
+            .or_insert_with(|| Value::String(session.to_owned()));
+    }
+    params
 }
 
 fn request_id(value: &Value) -> Option<RequestId> {
