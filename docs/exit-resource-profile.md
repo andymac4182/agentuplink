@@ -2761,6 +2761,36 @@ and charge, and the oversized first frame. Running those tests,
 the matched release comparison, and the transport and rotation gates
 remains pending.
 
+The [in-memory emission example](experiments/websocket-tls-emission.patch)
+exercises the actual vendored relay WebSocket codec through rustls
+and counts every encrypted TLS record. It negotiates the production
+AES-256-GCM suite with a synthetic verified identity and verifies
+each received WebSocket payload and its order. This is a synchronous
+in-memory fixture with no socket or timing sample.
+
+| 1,092-byte frames | Flushes, payload → wire | TLS records, payload → wire |
+| ---: | ---: | ---: |
+| 5 | 1 → 1 | 1 → 1 |
+| 14 | 1 → 1 | 1 → 1 |
+| 15 | 1 → 2 | 2 → 2 |
+| 16 | 1 → 2 | 3 → 2 |
+| 30 | 2 → 3 | 4 → 3 |
+| 32 | 2 → 3 | 6 → 3 |
+| 64 | 4 → 5 | 12 → 5 |
+
+The [32 emission samples](websocket-tls-emission-samples.csv) show
+the largest reductions for ready bursts of 32 and 64 small frames.
+The 16,452-byte frames still each use two records under either
+rule. The earlier real-socket 64-stream flush probe had a median of
+1.2% of batches at or above 16 KiB by its payload counter.
+It did not count WebSocket headers, so it cannot identify all
+batches close enough to overflow. The mixed change in record and
+flush counts still needs the paired authenticated measurement.
+
+Apply the emission patch to `d6aa76c04` in an isolated worktree.
+Run `cargo run --locked -p tunnel-rush --example websocket_tls_emission`
+through MBX. All 32 cases verified all payloads on the arm64 Mac.
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)

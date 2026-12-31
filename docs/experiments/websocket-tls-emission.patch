@@ -1,0 +1,209 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 4dba7fc1e..ff8175d0b 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -4924,7 +4924,10 @@ name = "tunnel-rush"
+ version = "0.1.0"
+ dependencies = [
+  "meshmallow-cache",
++ "rcgen",
++ "rustls",
+  "tokio",
++ "tungstenite 0.29.0",
+ ]
+ 
+ [[package]]
+diff --git a/crates/tunnel-rush/Cargo.toml b/crates/tunnel-rush/Cargo.toml
+index 696a65f3d..6ba37323a 100644
+--- a/crates/tunnel-rush/Cargo.toml
++++ b/crates/tunnel-rush/Cargo.toml
+@@ -12,6 +12,9 @@ mesh-cache = { package = "meshmallow-cache", path = "../mesh-cache", default-fea
+ tokio = { version = "1.55.1", features = ["sync", "time"] }
+ 
+ [dev-dependencies]
++rcgen.workspace = true
++rustls.workspace = true
++tungstenite = { version = "0.29.0", default-features = false }
+ tokio = { version = "1.55.1", features = ["macros", "rt", "test-util"] }
+ 
+ [lints]
+diff --git a/crates/tunnel-rush/examples/websocket_tls_emission.rs b/crates/tunnel-rush/examples/websocket_tls_emission.rs
+new file mode 100644
+index 000000000..78b531749
+--- /dev/null
++++ b/crates/tunnel-rush/examples/websocket_tls_emission.rs
+@@ -0,0 +1,174 @@
++//! Measure TLS application record emission from the relay's WebSocket codec.
++use std::{
++    io::{self, Cursor, Read, Write},
++    sync::Arc,
++};
++
++use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
++use tungstenite::{Message, WebSocket, protocol::Role, protocol::WebSocketConfig};
++
++const BUDGET: usize = 16 * 1024;
++
++fn endpoints() -> (ClientConnection, ServerConnection) {
++    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
++    let certificate = rcgen::CertificateParams::new(vec!["localhost".into()])
++        .unwrap()
++        .self_signed(&key)
++        .unwrap();
++    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
++    let mut server = ServerConfig::builder_with_provider(provider.clone())
++        .with_protocol_versions(&[&rustls::version::TLS13])
++        .unwrap()
++        .with_no_client_auth()
++        .with_single_cert(
++            vec![certificate.der().clone()],
++            rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
++        )
++        .unwrap();
++    server.send_tls13_tickets = 0;
++    let mut roots = RootCertStore::empty();
++    roots.add(certificate.der().clone()).unwrap();
++    let client = ClientConfig::builder_with_provider(provider)
++        .with_protocol_versions(&[&rustls::version::TLS13])
++        .unwrap()
++        .with_root_certificates(roots)
++        .with_no_client_auth();
++
++    let mut client =
++        ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap()).unwrap();
++    let mut server = ServerConnection::new(Arc::new(server)).unwrap();
++    let mut wire = Vec::new();
++    for _ in 0..16 {
++        wire.clear();
++        client.write_tls(&mut wire).unwrap();
++        if !wire.is_empty() {
++            server.read_tls(&mut wire.as_slice()).unwrap();
++            server.process_new_packets().unwrap();
++        }
++        wire.clear();
++        server.write_tls(&mut wire).unwrap();
++        if !wire.is_empty() {
++            client.read_tls(&mut wire.as_slice()).unwrap();
++            client.process_new_packets().unwrap();
++        }
++        if !client.is_handshaking() && !server.is_handshaking() {
++            assert_eq!(
++                client.negotiated_cipher_suite().unwrap().suite(),
++                rustls::CipherSuite::TLS13_AES_256_GCM_SHA384,
++            );
++            return (client, server);
++        }
++    }
++    panic!("TLS fixture did not finish its handshake");
++}
++
++struct TlsWriter {
++    server: ServerConnection,
++    wire: Vec<u8>,
++}
++
++impl Read for TlsWriter {
++    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
++        Err(io::ErrorKind::WouldBlock.into())
++    }
++}
++
++impl Write for TlsWriter {
++    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
++        let written = self.server.writer().write(bytes)?;
++        self.flush()?;
++        Ok(written)
++    }
++
++    fn flush(&mut self) -> io::Result<()> {
++        while self.server.wants_write() {
++            self.server.write_tls(&mut self.wire)?;
++        }
++        Ok(())
++    }
++}
++
++fn records(mut wire: &[u8]) -> usize {
++    let mut count = 0;
++    while !wire.is_empty() {
++        assert_eq!(wire[0], 23);
++        let size = usize::from(u16::from_be_bytes([wire[3], wire[4]]));
++        wire = &wire[5 + size..];
++        count += 1;
++    }
++    count
++}
++
++fn sample(frames: usize, payload: usize, fit: bool) -> (usize, usize, usize) {
++    let (mut client, server) = endpoints();
++    let writer = TlsWriter {
++        server,
++        wire: Vec::new(),
++    };
++    let config = WebSocketConfig::default()
++        .write_buffer_size(BUDGET)
++        .max_write_buffer_size(2 * 64 * 1024);
++    let mut send = WebSocket::from_raw_socket(writer, Role::Server, Some(config));
++    let wire_len = payload
++        + if payload <= 125 {
++            2
++        } else if payload <= 65535 {
++            4
++        } else {
++            10
++        };
++    let mut batch = 0;
++    let mut flushes = 0;
++    for index in 0..frames {
++        if batch != 0 && fit && batch + wire_len > BUDGET {
++            send.flush().unwrap();
++            flushes += 1;
++            batch = 0;
++        }
++        send.write(Message::Binary(vec![index as u8; payload].into()))
++            .unwrap();
++        batch += if fit { wire_len } else { payload };
++        if batch >= BUDGET {
++            send.flush().unwrap();
++            flushes += 1;
++            batch = 0;
++        }
++    }
++    if batch != 0 {
++        send.flush().unwrap();
++        flushes += 1;
++    }
++    let wire = &send.get_ref().wire;
++    let mut encrypted = wire.as_slice();
++    let mut plaintext = Vec::new();
++    while !encrypted.is_empty() {
++        assert_ne!(client.read_tls(&mut encrypted).unwrap(), 0);
++        let readable = client
++            .process_new_packets()
++            .unwrap()
++            .plaintext_bytes_to_read();
++        let start = plaintext.len();
++        plaintext.resize(start + readable, 0);
++        client.reader().read_exact(&mut plaintext[start..]).unwrap();
++    }
++    let mut receive = WebSocket::from_raw_socket(Cursor::new(plaintext), Role::Client, None);
++    for index in 0..frames {
++        assert_eq!(
++            receive.read().unwrap(),
++            Message::Binary(vec![index as u8; payload].into())
++        );
++    }
++    (flushes, records(wire), wire.len())
++}
++
++fn main() {
++    println!("payload_bytes,frames,batch_rule,flushes,tls_records,encrypted_bytes");
++    for payload in [1092, 16452] {
++        for frames in [1, 5, 14, 15, 16, 30, 32, 64] {
++            for (name, fit) in [("payload-only", false), ("wire-bytes", true)] {
++                let (flushes, records, encrypted) = sample(frames, payload, fit);
++                println!("{payload},{frames},{name},{flushes},{records},{encrypted}");
++            }
++        }
++    }
++}
