@@ -9,12 +9,40 @@ build_gate_harness() {
   gate_harness=$(python3 -I -B "$(dirname -- "$0")/build-test-harness.py" --workspace)
 }
 
-ensure_gate_harness() {
-  # A managed target may be reclaimed between gates. Resolve it before
-  # dispatch only. Never repeat a gate that has already started.
+require_gate_binaries() {
   if [ ! -f "$gate_harness" ] || [ ! -x "$gate_harness" ]; then
-    build_gate_harness
+    printf '%s is missing or not executable\n' "${gate_harness:-tunnel-test-harness}"
+    return 1
   fi
+  gate_binary_dir=${gate_harness%/*}
+  case "$gate_harness" in
+    *.exe) gate_binary_suffix=.exe ;;
+    *) gate_binary_suffix= ;;
+  esac
+  # Real-process gates discover these binaries beside the harness. An
+  # executable harness by itself does not prove Cargo's outputs still exist.
+  for gate_binary in tunnel-exit-node tunnel-deadman tunnel-mcp-fixture tunnel-acp-fixture; do
+    gate_required="$gate_binary_dir/$gate_binary$gate_binary_suffix"
+    if [ ! -f "$gate_required" ] || [ ! -x "$gate_required" ]; then
+      printf '%s is missing or not executable\n' "$gate_required"
+      return 1
+    fi
+  done
+}
+
+ensure_gate_harness() {
+  # Resolve reclaimed artifacts before dispatch only. Never repeat a gate
+  # that has already started.
+  if gate_missing=$(require_gate_binaries); then
+    return 0
+  fi
+  printf '%s: refreshing workspace binaries: %s\n' "$gate_script" "$gate_missing" >&2
+  build_gate_harness
+  if gate_missing=$(require_gate_binaries); then
+    return 0
+  fi
+  printf '%s: %s after the workspace build\n' "$gate_script" "$gate_missing" >&2
+  return 1
 }
 
 gate() {

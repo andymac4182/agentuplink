@@ -1116,3 +1116,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2026-12-31T09:16:44+10:00 — At `7e4023484`, both live authority fault cases and the [three-relay recovery drill](tasks.md#redis-cluster-catalog-partitions) passed in the full M7 invocation. The recovery case took 111.97 seconds and preserved the revocations, refused approval replay and removed its disposable Redis containers.
 
 - 2026-12-31T10:00:26+10:00 — [E1-33-INT and M7-HARNESS-INT](tasks.md#deployment-identity-extensions) first verified locally at `7e4023484`. All 92 M7 steps passed, including both held cuts and recovery from reclamation of the managed harness before step 65. This run predates the mounted HTTP change.
+
+- 2026-12-31T13:19:35+10:00 — Reopened [M7-HARNESS-INT](tasks.md#deployment-identity-extensions) after M7 step 47 at `43838a432` could launch the harness but not its reclaimed exit executable. The run passed steps 1–46, including the Redis recovery drill at 111.87 seconds. [IDP-412](tasks.md#deployment-identity-extensions) live mount tests passed separately. The remaining acceptance cases are pending.

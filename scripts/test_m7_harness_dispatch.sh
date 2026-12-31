@@ -19,6 +19,7 @@ run_case() {
   name=$1
   fail_gate=${2:-}
   evict_after=${3:-}
+  evict_binary=${4:-tunnel-test-harness}
   root="$tmp/$name"
   stubbin="$root/bin"
   target="$root/custom-target"
@@ -62,10 +63,16 @@ if [ "${M7_FAIL_GATE:-}" = "${1:-}" ]; then
   exit 37
 fi
 if [ -n "${M7_EVICT_AFTER:-}" ] && [ "$M7_EVICT_AFTER" = "$1" ]; then
-  # Only the synthetic executable from this case can be removed.
+  # Only executables in this case's synthetic target can be removed.
   test "$0" = "$CARGO_TARGET_DIR/target-triple/debug/tunnel-test-harness"
-  rm -f "$0"
+  case "$M7_EVICT_BINARY" in tunnel-test-harness|tunnel-exit-node) ;; *) exit 89 ;; esac
+  rm -f "${0%/*}/$M7_EVICT_BINARY"
 fi
+case "${1:-}" in
+  verify-m7-production)
+    test -x "${0%/*}/tunnel-exit-node"
+    ;;
+esac
 if [ "${M7_MISSING_PASS_LINE:-}" != "${1:-}" ]; then
   case "${1:-}" in
     verify-m2|verify-m2-default) printf '%s\n' 'M2 continuous traffic passed: synthetic' ;;
@@ -74,6 +81,10 @@ if [ "${M7_MISSING_PASS_LINE:-}" != "${1:-}" ]; then
 fi
 HARNESS
     chmod +x "$artifact"
+    for sibling in tunnel-exit-node tunnel-deadman tunnel-mcp-fixture tunnel-acp-fixture; do
+      printf '#!/bin/sh\nexit 0\n' > "${artifact%/*}/$sibling"
+      chmod +x "${artifact%/*}/$sibling"
+    done
     if [ "$emit_artifact" -eq 1 ] && [ "${M7_NO_ARTIFACT:-0}" -eq 0 ]; then
       printf '{"reason":"compiler-artifact","target":{"name":"tunnel-test-harness","kind":["bin"]},"profile":{"test":false},"executable":"%s"}\n' "$artifact"
     fi
@@ -114,6 +125,7 @@ STUB
       M7_DISPATCH_MARKER="marker-$name" \
       M7_FAIL_GATE="$fail_gate" \
       M7_EVICT_AFTER="$evict_after" \
+      M7_EVICT_BINARY="$evict_binary" \
       M7_TARGET_SUBDIR=target-triple \
       PATH="$stubbin:$PATH" \
       sh "$script" >"$root/stdout.log" 2>"$root/stderr.log"
@@ -176,6 +188,7 @@ PY
 
 run_case success
 run_case reclaimed '' verify-e1-33-held-cut-embedded
+run_case reclaimed-sibling '' verify-m7-cluster tunnel-exit-node
 run_case failure verify-m7-production
 
 run_workspace_case() {
