@@ -227,3 +227,22 @@ primary failover. Both N-API addons built and loaded under Node 24 while
 ignoring a planted alternate binary path. These results describe the
 local run while the [hosted macOS acceptance jobs](https://github.com/andymac4182/agentuplink/actions/runs/52994400209)
 wait for runners.
+
+## Hosted qualification after the direct admission fix
+
+The [CI run at `8a1a69bea`](https://github.com/andymac4182/agentuplink/actions/runs/53014487947)
+passed all 24 jobs. The revised direct admission test passed in all three
+locked all-target workspace jobs. Each count includes only the workspace
+test step.
+
+| Hosted workspace job | Passed | Ignored | Harnesses |
+| --- | ---: | ---: | ---: |
+| [Linux](https://github.com/andymac4182/agentuplink/actions/runs/53014487947/job/164152179244) | 7,338 | 487 | 273 |
+| [macOS](https://github.com/andymac4182/agentuplink/actions/runs/53014487947/job/164152179065) | 7,327 | 479 | 273 |
+| [Windows](https://github.com/andymac4182/agentuplink/actions/runs/53014487947/job/164152179185) | 4,008 | 218 | 245 |
+
+The [M7 Linux harness](https://github.com/andymac4182/agentuplink/actions/runs/53014487947/job/164152179345)
+and the three macOS integration jobs also passed. The macOS jobs covered
+[real sockets and Redis](https://github.com/andymac4182/agentuplink/actions/runs/53014487947/job/164152179447),
+[both N-API addons](https://github.com/andymac4182/agentuplink/actions/runs/53014487947/job/164152179518),
+and [packaged and unpackaged Electron](https://github.com/andymac4182/agentuplink/actions/runs/53014487947/job/164152179512).
