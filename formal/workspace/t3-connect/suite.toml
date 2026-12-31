@@ -6,8 +6,13 @@ theorems = [
     "EndpointOwnership.assigned_device_is_exact",
     "EndpointOwnership.pending_or_released_never_reused",
     "EndpointOwnership.legacy_device_requires_managed_link",
+    "MachineJoin.different_machine_keeps_its_join",
+    "MachineJoin.rejoin_requires_exact_generation",
+    "MachineJoin.legacy_is_never_a_wildcard",
+    "MachineJoin.tagged_link_cannot_remove_legacy",
 ]
 
 [harnesses]
 pending_eviction_counts_the_incoming_request = 4
 endpoint_reuse_requires_a_managed_link_and_device_ownership = 5
+a_machine_join_is_never_removed_by_an_older_generation = 6

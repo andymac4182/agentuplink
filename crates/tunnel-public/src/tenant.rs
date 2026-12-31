@@ -5,7 +5,7 @@ use std::{collections::HashMap, net::IpAddr, sync::Arc};
 use http::HeaderMap;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use tunnel_catalog::{AddressAccess, AddressAddition, PublicAddress};
+use tunnel_catalog::{AddressAccess, AddressAddition, PublicAddress, RedisCatalog};
 use tunnel_connector::{ConnectorToken, LoopbackOrigin};
 use uuid::Uuid;
 
@@ -98,6 +98,40 @@ pub struct Wanted<'a> {
     pub device: Option<Uuid>,
 }
 
+impl Wanted<'_> {
+    /// Insert only if the name is free. A caller that already chose the
+    /// exact device to retire must never displace an intervening address,
+    /// even if its relay is using a different key generation.
+    ///
+    /// # Errors
+    /// Redis or an invalid address.
+    pub async fn insert(
+        &self,
+        catalog: &RedisCatalog,
+        tenant: Uuid,
+        generation: u32,
+        most: u32,
+    ) -> Result<Reserved, AccessError> {
+        let origin = self.origin.socket_addr();
+        let address = PublicAddress {
+            tenant_id: tenant,
+            device_id: self.device.unwrap_or_else(Uuid::new_v4),
+            name: self.name.to_owned(),
+            account: self.account.to_owned(),
+            origin_host: origin.ip().to_string(),
+            origin_port: origin.port(),
+            access: self.access,
+            hold: self.hold.to_owned(),
+            generation,
+        };
+        Ok(match catalog.add_public_address(&address, most).await? {
+            AddressAddition::Added => Reserved::Address(address),
+            AddressAddition::Limit => Reserved::Limit,
+            AddressAddition::NameTaken(_) => Reserved::Taken,
+        })
+    }
+}
+
 pub enum Reserved {
     Address(PublicAddress),
     /// The name belongs to another account or device.
@@ -173,8 +207,6 @@ impl Tenant {
     pub async fn reserve(&self, wanted: &Wanted<'_>) -> Result<Reserved, AccessError> {
         let catalog = self.tunnels.catalog();
         let generation = self.settings.key_generation;
-        let host = wanted.origin.socket_addr().ip().to_string();
-        let port = wanted.origin.socket_addr().port();
         for _ in 0..RESERVE_ATTEMPTS {
             let found = catalog.public_address_named(self.id, wanted.name).await?;
             if let Some(mut found) = found {
@@ -193,22 +225,10 @@ impl Tenant {
                 }
                 return Ok(Reserved::Address(found));
             }
-            let address = PublicAddress {
-                tenant_id: self.id,
-                device_id: wanted.device.unwrap_or_else(Uuid::new_v4),
-                name: wanted.name.to_owned(),
-                account: wanted.account.to_owned(),
-                origin_host: host.clone(),
-                origin_port: port,
-                access: wanted.access,
-                hold: wanted.hold.to_owned(),
-                generation,
-            };
             let most = self.settings.max_tunnels_per_user;
-            match catalog.add_public_address(&address, most).await? {
-                AddressAddition::Added => return Ok(Reserved::Address(address)),
-                AddressAddition::Limit => return Ok(Reserved::Limit),
-                AddressAddition::NameTaken(_) => {}
+            match wanted.insert(catalog, self.id, generation, most).await? {
+                Reserved::Taken => continue,
+                other => return Ok(other),
             }
         }
         Err(AccessError::Store)

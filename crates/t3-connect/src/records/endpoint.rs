@@ -111,7 +111,18 @@ impl Endpoint {
         if matches!(self.device.value, Some(Device::Preparing(_))) {
             let mut batch = Batch::default();
             batch.unchanged(&self.device_key, &self.device);
-            batch.delete(&self.device_key);
+            if self
+                .link
+                .as_ref()
+                .and_then(|link| link.endpoint_key.as_ref())
+                == Some(&self.name)
+            {
+                // Absence on a managed link means a pre-upgrade device can
+                // be reused. A failed allocation must not restore that right.
+                batch.set_owned(&self.device_key, encode(&Device::Released)?);
+            } else {
+                batch.delete(&self.device_key);
+            }
             store.commit(batch).await?;
         }
         Ok(())

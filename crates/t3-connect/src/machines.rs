@@ -25,9 +25,9 @@ use tunnel_public::{
 use crate::{
     api::{Client, Failure, bearer, finish_machines},
     app::App,
-    contract::{activity::is_working, claims::SCOPE_CONNECT, error::ApiError, time::iso},
+    contract::{activity::is_working, claims::SCOPE_CONNECT, error::ApiError},
     link,
-    records::{EnvironmentIdentity, EnvironmentOwner},
+    records::{EnvironmentIdentity, EnvironmentOwner, Removal, RunsOn},
 };
 
 /// As much as the manager takes.
@@ -48,16 +48,6 @@ struct Shown {
 
 /// As much as Anthropic takes in one request.
 const MAX_AI_BODY: usize = 32 * 1024 * 1024;
-
-/// The machine that an environment runs on, by the environment's identity.
-#[derive(Deserialize, Serialize)]
-struct RunsOn {
-    machine: String,
-}
-
-impl Record for RunsOn {
-    const KIND: &'static str = "runs-on-machine";
-}
 
 /// The environment that showed a machine's pass first, by the machine.
 #[derive(Deserialize, Eq, PartialEq, Serialize)]
@@ -105,6 +95,10 @@ fn refusal(status: StatusCode, error: &str, message: &str) -> Response {
 
 async fn nothing() -> Response {
     refusal(StatusCode::NOT_FOUND, "not_found", "There is nothing here.")
+}
+
+pub(crate) fn enabled(app: &App) -> bool {
+    manager(app).is_some()
 }
 
 fn manager(app: &App) -> Option<&Machines> {
@@ -251,9 +245,7 @@ pub(crate) async fn join(
     if !is_first && app.store.read::<Joined>(&pass.machine).await? != Some(joined) {
         return Ok(false);
     }
-    let runs_on = RunsOn {
-        machine: pass.machine.clone(),
-    };
+    let runs_on = RunsOn::join(pass.machine.clone());
     app.store.save(&digest, &runs_on, None).await?;
     // So that an app can open the machine from its list.
     let what = json!({ "environmentId": identity.environment_id });
@@ -267,7 +259,7 @@ pub(crate) async fn join(
 }
 
 /// The machine that an environment runs on, if it is one of the manager's.
-pub(crate) async fn runs_on(app: &App, identity: EnvironmentIdentity<'_>) -> Option<String> {
+async fn runs_on(app: &App, identity: EnvironmentIdentity<'_>) -> Option<String> {
     manager(app)?;
     let found = app.store.read::<RunsOn>(&identity.digest()).await;
     found
@@ -313,19 +305,13 @@ async fn ended(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, Fai
             "This is not the machine manager.",
         ));
     };
-    let account = app.store.account(&said.account).await;
-    let account = account.map_err(ApiError::from)?;
-    if let Some(environment) = account.environments.get(&said.environment) {
-        let identity = EnvironmentIdentity {
-            environment_id: &said.environment,
-            public_key: &environment.public_key,
-        };
-        // Someone may have linked another host under this id since.
-        if runs_on(&app, identity).await == Some(said.machine) {
-            let linked_at = iso(environment.linked_at);
-            link::unlink(&app, &said.account, &said.environment, Some(&linked_at)).await?;
-        }
-    }
+    link::unlink(
+        &app,
+        &said.account,
+        &said.environment,
+        Removal::Machine(&said.machine),
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -455,12 +441,4 @@ fn goes_to_ai(name: &str) -> bool {
 fn ai_refusal(status: StatusCode, kind: &str, message: &str) -> Response {
     let body = json!({ "type": "error", "error": { "type": kind, "message": message } });
     (status, Json(body)).into_response()
-}
-
-/// An environment is linked to nobody any more.
-pub(crate) async fn unlinked(app: &App, identity: EnvironmentIdentity<'_>) -> Result<(), ApiError> {
-    if manager(app).is_some() {
-        app.store.forget::<RunsOn>(&identity.digest()).await?;
-    }
-    Ok(())
 }

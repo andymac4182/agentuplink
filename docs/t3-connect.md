@@ -241,17 +241,16 @@ first.
   compare-and-set. A client may send the row's `linkedAt` as a conditional
   generation fence. A stale value answers
   `{ "ok": false }` and cannot remove a newer Redis link. A stale preflight
-  returns before endpoint cleanup. A conditional unlink captures the current
-  `PublicAddress`, removes the account link with the Redis CAS, then ends that
-  captured device ID. Device cleanup runs only after a successful CAS.
-  The catalog can reuse the same device ID when a fresh link reserves an
-  existing address by name. A relink between the successful CAS and device
-  cleanup can therefore inherit the captured ID and be ended.
-  `machines::unlinked` deletes `RunsOn` by identity, which can clear the
-  record of a concurrent machine join. Renewal reserves or ends its endpoint
-  before the account CAS, so a losing renewal can already have changed
-  endpoint state. Endpoint and machine cleanup still need generation fencing
-  across the Redis catalog and account records.
+  returns before endpoint cleanup. Both forms of unlink capture the catalog
+  device before comparing the account and device assignment in Redis. Only
+  a successful removal can end that device. A relink gets a new device ID
+  even if the previous device still holds the same public name.
+- **Cloud machines.** Every join gets a fresh identifier, including a second
+  join of the same machine. The account records it when linking and retains
+  it through renewal. The unlink transaction removes a machine association
+  only if the machine and join identifier still match. A manager notification
+  for a superseded association cannot remove the link. Two records from
+  before the upgrade can match each other when neither has an identifier.
 - **Release and recovery.** A host that stops releases its tunnel, which
   revokes its device and frees its name. When it comes back it proves its key and gets
   the same name with a new token.
@@ -279,7 +278,21 @@ forwarding headers as local, and the edge always sets them.
 
 ### Redis and keys
 
-The environment's record names its address and keeps no copy of it. T3 Connect
+The environment's record names its address. The catalog owns the route.
+T3 Connect keeps the assigned device ID beside the account. An existing
+managed link with no assignment can adopt its pre-upgrade device. A released
+or provisional assignment cannot. A new reservation first claims its own
+ID, then inserts the address only if the name is free. Publishing the ID and
+link is one conditional Redis write. A renewal moves an existing origin or
+disables an existing address only after that write succeeds.
+
+The catalog and account are separate writes. A lost reply can leave a
+provisional device or an already published assignment. Only a definite
+comparison failure allows rollback of the caller's fresh device. A later
+request can replace an abandoned reservation. Cleanup always addresses
+the captured device ID, so a delayed operation cannot end its successor.
+
+T3 Connect
 adds two uses of the tenant's derived keys: the mint key signs what a host or
 client checks, and the sign-in key signs access and ID tokens. The contract lets
 a server publish manifests that move hosts to a new mint key. This one publishes
@@ -320,10 +333,17 @@ one that signs what no browser would:
 ```sh
 export TUNNEL_CATALOG_REDIS_URL=redis://127.0.0.1:6379/
 cargo test --locked -p tunnel-public -p t3-connect --test redis_store -- --ignored
+cargo test --locked -p t3-connect --lib -- --ignored
 cargo test --locked -p tunnel-relay --test public -- --ignored
 T3_CONNECT_TEST_CLOUDFRONT=1 cargo test --locked -p tunnel-relay --test public -- --ignored
 T3_CONNECT_TEST_BYTE_STREAMS=1 cargo test --locked -p tunnel-relay --test public -- --ignored
 ```
+
+The Redis library tests hold a device ID or a pending batch across another
+operation. They exercise delayed teardown, a renewal losing its comparison,
+key rotation, abandoned reservations, legacy records and a second machine
+join. The [Lean and Kani checks](../formal/workspace/t3-connect/README.md)
+cover the ownership predicates.
 
 `T3_CONNECT_TEST_CLOUDFRONT=1` puts the relay behind a local stand-in for
 CloudFront. `T3_CONNECT_TEST_BYTE_STREAMS=1` disables the HTTP proxy for

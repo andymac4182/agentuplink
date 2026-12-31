@@ -54,7 +54,15 @@ impl AddressChange {
             hold: "",
             device: Some(device),
         };
-        match app.reserve(&wanted).await? {
+        match wanted
+            .insert(
+                app.tunnels.catalog(),
+                app.id,
+                app.settings.key_generation,
+                app.settings.max_tunnels_per_user,
+            )
+            .await?
+        {
             Reserved::Address(address) => {
                 endpoint.assign(batch, Some(device))?;
                 Ok(Self::Create(address))

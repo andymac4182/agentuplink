@@ -6,6 +6,7 @@ use crate::contract::{
 };
 use chrono::{DateTime, Duration, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use super::{ATTEMPTS, Batch, Loaded, Records, StoreError, digest, encode};
 
@@ -18,6 +19,9 @@ pub struct Account {
     // unlink so a same-tick relink cannot be mistaken for the removed link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linked_through: Option<DateTime<Utc>>,
+    // Private to the account document. Older links have no join generation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    machine_joins: BTreeMap<String, Uuid>,
 }
 
 /// One active link.  An unlinked environment has no record.
@@ -39,8 +43,6 @@ pub struct Environment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine: Option<String>,
 }
-
-impl Environment {}
 
 /// An environment as its key proves it.  Anyone can claim an id, so an id
 /// alone identifies nothing.
@@ -123,6 +125,27 @@ pub enum UnlinkOutcome {
     Stale,
 }
 
+/// A manager notification must also match the current machine association.
+#[derive(Clone, Copy)]
+pub(crate) enum Removal<'a> {
+    User(Option<&'a str>),
+    Machine(&'a str),
+}
+
+impl Removal<'_> {
+    pub fn conditional(self) -> bool {
+        !matches!(self, Self::User(None))
+    }
+
+    pub fn matches(self, link: &Environment) -> bool {
+        match self {
+            Self::User(None) => true,
+            Self::User(Some(expected)) => iso(link.linked_at) == expected,
+            Self::Machine(id) => link.machine.as_deref() == Some(id),
+        }
+    }
+}
+
 impl Records {
     pub(super) fn account_key(&self, user_id: &str) -> String {
         self.key("account", &[user_id])
@@ -191,7 +214,7 @@ impl Records {
     /// Link an environment, replace its credential, and take it away from
     /// any other account that holds the same identity.
     pub async fn link(&self, change: &LinkChange<'_>) -> Result<LinkOutcome, StoreError> {
-        self.link_in(change, None).await
+        self.link_in(change, None, None).await
     }
 
     /// An endpoint plan is tied to its original account and device. Unlike a
@@ -200,6 +223,7 @@ impl Records {
         &self,
         change: &LinkChange<'_>,
         mut endpoint: Option<Batch>,
+        machine_generation: Option<Uuid>,
     ) -> Result<LinkOutcome, StoreError> {
         let identity_digest = change.identity.digest();
         let owner_key = self.owner_key(&identity_digest);
@@ -254,6 +278,7 @@ impl Records {
                     && let Some(lost) = other.environments.remove(change.identity.environment_id)
                 {
                     hold_webhooks |= lost.hold_webhooks;
+                    other.machine_joins.remove(change.identity.environment_id);
                     other.linked_through = other.linked_through.max(Some(lost.linked_at));
                     self.forget_endpoint(&mut batch, lost.endpoint_key.as_deref());
                     batch.set_owned(&other_key, encode(&other)?);
@@ -273,7 +298,7 @@ impl Records {
                 })?;
                 batch.set_owned(&self.endpoint_key(endpoint_key), owner);
             }
-            let linked_at = match existing {
+            let linked_at = match existing.as_ref() {
                 Some(link) => link.linked_at,
                 None => {
                     let previous = account
@@ -294,6 +319,20 @@ impl Records {
                 }
             };
             account.linked_through = account.linked_through.max(Some(linked_at));
+            let machine = match change.mode {
+                // A renewal belongs to the original join. A second machine
+                // may have joined and still be waiting for its own link.
+                LinkMode::Renew { .. } => existing.and_then(|link| link.machine),
+                LinkMode::Ordinary => {
+                    account.machine_joins.remove(change.identity.environment_id);
+                    if let Some(generation) = machine_generation {
+                        account
+                            .machine_joins
+                            .insert(change.identity.environment_id.to_owned(), generation);
+                    }
+                    change.machine.clone()
+                }
+            };
             let environment = Environment {
                 public_key: change.identity.public_key.to_owned(),
                 label: change.label.to_owned(),
@@ -304,7 +343,7 @@ impl Records {
                 linked_at,
                 updated_at: change.now,
                 endpoint_key: change.endpoint_key.map(str::to_owned),
-                machine: change.machine.clone(),
+                machine,
             };
             account.environments.insert(
                 change.identity.environment_id.to_owned(),
@@ -347,7 +386,7 @@ impl Records {
         environment_id: &str,
         linked_at: Option<&str>,
     ) -> Result<UnlinkOutcome, StoreError> {
-        self.unlink_in(user_id, environment_id, linked_at, None)
+        self.unlink_in(user_id, environment_id, Removal::User(linked_at), None)
             .await
     }
 
@@ -355,7 +394,7 @@ impl Records {
         &self,
         user_id: &str,
         environment_id: &str,
-        linked_at: Option<&str>,
+        removal: Removal<'_>,
         mut endpoint: Option<Batch>,
     ) -> Result<UnlinkOutcome, StoreError> {
         let account_key = self.account_key(user_id);
@@ -364,21 +403,23 @@ impl Records {
             let loaded = self.load_account(user_id).await?;
             let mut account = loaded.value.unwrap_or_default();
             let Some(link) = account.environments.remove(environment_id) else {
-                return Ok(if linked_at.is_some() {
+                return Ok(if removal.conditional() {
                     UnlinkOutcome::Stale
                 } else {
                     UnlinkOutcome::NotLinked
                 });
             };
-            if linked_at.is_some_and(|expected| iso(link.linked_at) != expected) {
+            if !removal.matches(&link) {
                 return Ok(UnlinkOutcome::Stale);
             }
+            let generation = account.machine_joins.remove(environment_id);
             account.linked_through = account.linked_through.max(Some(link.linked_at));
             let identity = EnvironmentIdentity {
                 environment_id,
                 public_key: &link.public_key,
             };
-            let owner_key = self.owner_key(&identity.digest());
+            let digest = identity.digest();
+            let owner_key = self.owner_key(&digest);
             let owner = self
                 .load::<EnvironmentOwner>(&owner_key, "environment")
                 .await?;
@@ -388,7 +429,17 @@ impl Records {
             batch.set_owned(&account_key, encode(&account)?);
             if owner.value.is_some_and(|owner| owner.user_id == user_id) {
                 batch.delete(&owner_key);
-                batch.delete(&self.activity_key(&identity.digest()));
+                batch.delete(&self.activity_key(&digest));
+                if let Some(machine) = &link.machine
+                    && !self
+                        .forget_machine(&digest, machine, generation, &mut batch)
+                        .await?
+                    && matches!(removal, Removal::Machine(_))
+                {
+                    return Ok(UnlinkOutcome::Stale);
+                }
+            } else if matches!(removal, Removal::Machine(_)) {
+                return Ok(UnlinkOutcome::Stale);
             }
             self.forget_endpoint(&mut batch, link.endpoint_key.as_deref());
             if self.commit(batch).await? {

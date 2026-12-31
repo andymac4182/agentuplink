@@ -14,10 +14,14 @@ use crate::{
 };
 use chrono::Utc;
 use tunnel_catalog::{
-    AddressAccess, AddressAddition, Catalog, CatalogFixture, PublicAddress, RedisCatalog,
-    TenantRecord,
+    AddressAccess, Catalog, CatalogFixture, PublicAddress, RedisCatalog, TenantRecord,
 };
-use tunnel_public::{Store, StoreTls, tunnels};
+use tunnel_connector::LoopbackOrigin;
+use tunnel_public::{
+    Store, StoreTls,
+    tenant::{Reserved, Wanted},
+    tunnels,
+};
 
 const USER: &str = "ann";
 const NAME: &str = "0123456789abcdef";
@@ -76,21 +80,23 @@ impl Fixture {
             .unwrap()
     }
 
-    async fn reserve(&self, id: Uuid, port: u16) {
-        let address = PublicAddress {
-            tenant_id: self.tenant,
-            device_id: id,
-            name: NAME.into(),
-            account: USER.into(),
-            origin_host: "127.0.0.1".into(),
-            origin_port: port,
+    async fn insert(&self, id: Uuid, port: u16, generation: u32) -> Reserved {
+        Wanted {
+            name: NAME,
+            account: USER,
+            origin: LoopbackOrigin::new("127.0.0.1", port).unwrap(),
             access: AddressAccess::Service,
-            hold: String::new(),
-            generation: 1,
-        };
-        assert_eq!(
-            self.catalog.add_public_address(&address, 1).await.unwrap(),
-            AddressAddition::Added
+            hold: "",
+            device: Some(id),
+        }
+        .insert(&self.catalog, self.tenant, generation, 1)
+        .await
+        .unwrap()
+    }
+
+    async fn reserve(&self, id: Uuid, port: u16) {
+        assert!(
+            matches!(self.insert(id, port, 1).await, Reserved::Address(address) if address.device_id == id)
         );
     }
 
@@ -126,6 +132,7 @@ impl Fixture {
                     mode,
                 },
                 batch,
+                None,
             )
             .await
     }
@@ -167,7 +174,12 @@ impl Fixture {
         let at = iso(endpoint.link.unwrap().linked_at);
         assert!(matches!(
             self.store
-                .unlink_in(USER, HOST.environment_id, Some(&at), Some(batch))
+                .unlink_in(
+                    USER,
+                    HOST.environment_id,
+                    crate::records::Removal::User(Some(&at)),
+                    Some(batch)
+                )
                 .await
                 .unwrap(),
             UnlinkOutcome::Unlinked(_)
@@ -276,6 +288,27 @@ async fn an_abandoned_reservation_can_be_replaced_but_never_published_or_cancell
 
 #[tokio::test]
 #[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn cancelled_recovery_does_not_restore_legacy_device_reuse() {
+    let f = Fixture::new().await;
+    let (old, _) = f.create(3031).await;
+    let mut recovery = f.observe().await;
+    // The requested key generation no longer accepts the old device.
+    let Allocation::Fresh { device, retire } = recovery
+        .allocate(&f.store, &Batch::default(), f.address().await, 2)
+        .await
+        .unwrap()
+    else {
+        panic!("new generation needs a new device")
+    };
+    assert_eq!(retire, Some(old));
+    recovery.cancel(&f.store).await.unwrap();
+    let after = f.observe().await;
+    assert!(!after.owns(old));
+    assert!(!after.owns(device));
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
 async fn legacy_address_is_reused_until_release_then_recovery_chooses_a_distinct_device() {
     let f = Fixture::new().await;
     let legacy = Uuid::new_v4();
@@ -320,4 +353,44 @@ async fn legacy_address_is_reused_until_release_then_recovery_chooses_a_distinct
     assert!(!live.owns(legacy));
     assert_eq!(live.link.unwrap().linked_at, first_generation);
     assert_eq!(f.address().await.unwrap().device_id, device);
+}
+
+#[tokio::test]
+#[ignore = "requires TUNNEL_CATALOG_REDIS_URL Redis primary fixture"]
+async fn displaced_creator_cannot_evict_a_newer_key_generation() {
+    let f = Fixture::new().await;
+    let mut stale = f.observe().await;
+    let Allocation::Fresh { device, .. } = stale
+        .allocate(&f.store, &Batch::default(), None, 1)
+        .await
+        .unwrap()
+    else {
+        panic!("initial claim")
+    };
+    let mut live = f.observe().await;
+    let mut batch = Batch::default();
+    let Allocation::Fresh { device: winner, .. } =
+        live.allocate(&f.store, &batch, None, 2).await.unwrap()
+    else {
+        panic!("second claim")
+    };
+    assert!(matches!(
+        f.insert(winner, 3100, 2).await,
+        Reserved::Address(_)
+    ));
+    live.assign(&mut batch, Some(winner)).unwrap();
+    assert!(matches!(
+        f.publish(Some(batch), LinkMode::Ordinary, true)
+            .await
+            .unwrap(),
+        LinkOutcome::Linked { .. }
+    ));
+    assert!(matches!(f.insert(device, 3099, 1).await, Reserved::Taken));
+    stale.cancel(&f.store).await.unwrap();
+    let after = f.address().await.unwrap();
+    assert_eq!(
+        (after.device_id, after.origin_port, after.generation),
+        (winner, 3100, 2)
+    );
+    assert!(f.observe().await.owns(winner));
 }

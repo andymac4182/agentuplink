@@ -13,7 +13,6 @@ use crate::contract::{
         TUNNEL_RECOVERY_TYP, decode_unverified, verify,
     },
     sha256,
-    time::iso,
     wire::{
         EndpointRuntime, LinkCapabilities, LinkResponse, ManagedEndpoint, Origin, ProviderKind,
         TunnelRecoveryResponse,
@@ -31,7 +30,7 @@ use crate::{
     machines,
     records::{
         Credential, Endpoint, EnvironmentIdentity, EnvironmentOwner, LinkChange, LinkMode,
-        LinkOutcome, UnlinkOutcome,
+        LinkOutcome, Removal, UnlinkOutcome,
     },
     tokens,
 };
@@ -192,6 +191,13 @@ pub(crate) async fn link(
         proof.endpoint.clone()
     };
     let (credential, stored) = new_credential(&identity)?;
+    let machine = if !renew_only && machines::enabled(app) {
+        app.store
+            .watch_machine(&identity.digest(), &mut batch)
+            .await?
+    } else {
+        None
+    };
     let plan = match AddressChange::plan(app, user_id, &mut observed, origin, &mut batch).await {
         Err(ApiError::Store)
             if renew_only
@@ -211,12 +217,13 @@ pub(crate) async fn link(
                 capabilities: wanted,
                 endpoint: &endpoint,
                 endpoint_key: origin.map(|_| observed.name.as_str()),
-                machine: machines::runs_on(app, identity).await,
+                machine: machine.as_ref().map(|join| join.machine.clone()),
                 credential: stored,
                 now,
                 mode,
             },
             Some(batch),
+            machine.and_then(|join| join.generation),
         )
         .await;
     let environment = match outcome {
@@ -277,14 +284,14 @@ pub(crate) async fn unlink(
     app: &App,
     user_id: &str,
     environment_id: &str,
-    linked_at: Option<&str>,
+    removal: Removal<'_>,
 ) -> Result<bool, ApiError> {
     let observed = app.observe(user_id, environment_id).await?;
-    if let Some(expected) = linked_at
+    if removal.conditional()
         && !observed
             .link
             .as_ref()
-            .is_some_and(|link| iso(link.linked_at) == expected)
+            .is_some_and(|link| removal.matches(link))
     {
         return Ok(false);
     }
@@ -303,23 +310,18 @@ pub(crate) async fn unlink(
     }
     match app
         .store
-        .unlink_in(user_id, environment_id, linked_at, Some(batch))
+        .unlink_in(user_id, environment_id, removal, Some(batch))
         .await
     {
-        Ok(UnlinkOutcome::Unlinked(environment)) => {
+        Ok(UnlinkOutcome::Unlinked(_)) => {
             if let Some(address) = address {
                 app.end(address.device_id).await?;
             }
-            let identity = EnvironmentIdentity {
-                environment_id,
-                public_key: &environment.public_key,
-            };
-            machines::unlinked(app, identity).await?;
             Ok(true)
         }
         Ok(UnlinkOutcome::NotLinked | UnlinkOutcome::Stale) => Ok(false),
         Err(StoreError::Contended)
-            if linked_at.is_some()
+            if removal.conditional()
                 && !same_generation(app, user_id, environment_id, &observed).await? =>
         {
             Ok(false)

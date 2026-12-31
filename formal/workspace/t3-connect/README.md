@@ -11,6 +11,15 @@ a device even when the catalog still holds the old address.
 The proofs cover the reuse decision. Redis tests exercise the document
 comparisons, migration of legacy records and delayed catalog cleanup.
 
+## Machine joins
+
+The unlink transaction deletes a machine association only when its machine
+and join generation match the account. Lean checks both directions of
+legacy compatibility and the exact-generation rule. Kani exercises the
+production predicate with optional 128-bit generations and an arbitrary
+machine comparison. The Redis tests check that the batch rejects a join
+which changes after the comparison.
+
 ## Host request retention
 
 Lean specifies which pending network supplies the eviction candidate when

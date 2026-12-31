@@ -654,8 +654,13 @@ async fn unlink_environment(
     Path(environment_id): Path<String>,
     Query(query): Query<UnlinkQuery>,
 ) -> ApiResult<Value> {
-    let unlinked =
-        link::unlink(&app, &user_id, &environment_id, query.linked_at.as_deref()).await?;
+    let unlinked = link::unlink(
+        &app,
+        &user_id,
+        &environment_id,
+        crate::records::Removal::User(query.linked_at.as_deref()),
+    )
+    .await?;
     Ok(Json(json!({ "ok": unlinked })))
 }
 

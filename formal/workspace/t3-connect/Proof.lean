@@ -50,3 +50,26 @@ theorem legacy_device_requires_managed_link (managed : Bool) (found : Nat) :
   simp [reuse]
 
 end EndpointOwnership
+
+namespace MachineJoin
+
+def remove (same : Bool) (linked current : Option Nat) : Bool :=
+  same && linked == current
+
+theorem different_machine_keeps_its_join (linked current : Option Nat) :
+    remove false linked current = false := by
+  simp [remove]
+
+theorem rejoin_requires_exact_generation (linked current : Nat) :
+    remove true (some linked) (some current) = true ↔ linked = current := by
+  simp [remove]
+
+theorem legacy_is_never_a_wildcard (current : Option Nat) :
+    remove true none current = true ↔ current = none := by
+  cases current <;> simp [remove]
+
+theorem tagged_link_cannot_remove_legacy (linked : Nat) :
+    remove true (some linked) none = false := by
+  simp [remove]
+
+end MachineJoin
