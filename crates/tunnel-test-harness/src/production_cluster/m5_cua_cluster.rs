@@ -28,6 +28,7 @@ use tunnel_relay::{HttpForwardExports, HttpForwardServeConfig, RelaySnapshot};
 use uuid::Uuid;
 
 mod lost_answer;
+mod owner_loss;
 
 const RUN_TIMEOUT: Duration = Duration::from_secs(600);
 const CERTIFICATE_WAIT: Duration = Duration::from_secs(240);
@@ -53,6 +54,7 @@ struct FixturePaths {
     lease_revocation_request_path: Option<PathBuf>,
     lease_revocation_signal_path: Option<PathBuf>,
     lost_answer_paths: Option<lost_answer::Paths>,
+    owner_loss_paths: Option<owner_loss::Paths>,
     stop_path: PathBuf,
     device_ca_path: PathBuf,
     device_cert_path: PathBuf,
@@ -121,6 +123,20 @@ impl FixturePaths {
                 ));
             }
         };
+        let owner_loss_enabled = match std::env::var("M5_CUA_CLUSTER_OWNER_LOSS").as_deref() {
+            Ok("1") => true,
+            Ok("0") | Err(std::env::VarError::NotPresent) => false,
+            _ => {
+                return Err(HarnessError::InvalidInput(
+                    "M5_CUA_CLUSTER_OWNER_LOSS must be 0 or 1".into(),
+                ));
+            }
+        };
+        if owner_loss_enabled && (lease_revocation_enabled || lost_answer_enabled) {
+            return Err(HarnessError::InvalidInput(
+                "M5 CUA owner loss requires its own cluster run".into(),
+            ));
+        }
         if lease_revocation_enabled && lost_answer_enabled {
             return Err(HarnessError::InvalidInput(
                 "M5_CUA_CLUSTER_LOST_ANSWER cannot be combined with M5_CUA_CLUSTER_LEASE_REVOCATION"
@@ -151,6 +167,7 @@ impl FixturePaths {
                 .map(PathBuf::from),
             lost_answer_paths: lost_answer_enabled
                 .then(|| lost_answer::Paths::in_output_dir(&output_dir)),
+            owner_loss_paths: owner_loss_enabled.then(|| owner_loss::Paths::new(&output_dir)),
             stop_path: PathBuf::from(get("M5_CUA_CLUSTER_STOP_PATH")?),
             device_ca_path: PathBuf::from(get("M5_CUA_CLUSTER_DEVICE_CA_PATH")?),
             device_cert_path: PathBuf::from(get("M5_CUA_CLUSTER_DEVICE_CERT_PATH")?),
@@ -171,6 +188,14 @@ impl FixturePaths {
         paths.extend(self.lease_revocation_signal_path.iter());
         if let Some(lost_answer_paths) = &self.lost_answer_paths {
             paths.extend(lost_answer_paths.coordination_paths());
+        }
+        if let Some(owner_loss_paths) = &self.owner_loss_paths {
+            paths.extend([
+                &owner_loss_paths.before,
+                &owner_loss_paths.ready,
+                &owner_loss_paths.request,
+                &owner_loss_paths.stopped,
+            ]);
         }
         for path in paths {
             if path.exists() {
@@ -532,6 +557,7 @@ async fn run_live_cluster(
     let mut rotation_proof: Option<RotationProof> = None;
     let mut lease_revocation_signal: Option<Value> = None;
     let mut lost_answer = lost_answer::Protocol::default();
+    let mut owner_loss_baseline = None;
     let mut pre_rotation_request_ids = BTreeSet::new();
     let mut last_progress = None;
     loop {
@@ -551,7 +577,13 @@ async fn run_live_cluster(
             .map(|paths_for_run| paths_for_run.requested(&paths.run_id))
             .transpose()?
             .flatten();
-        if checkpoint.is_some() && rotation_proof.is_none() {
+        let owner_loss_requested = paths
+            .owner_loss_paths
+            .as_ref()
+            .map(|files| lost_answer::marker(&files.request, &paths.run_id))
+            .transpose()?
+            .unwrap_or(false);
+        if (checkpoint.is_some() || owner_loss_requested) && rotation_proof.is_none() {
             return Err(HarnessError::Process(
                 "M5 checkpoint preceded the committed rotation".into(),
             ));
@@ -685,9 +717,42 @@ async fn run_live_cluster(
                 files.acknowledge(ready, &paths.run_id)?;
             }
         }
+        if let Some(files) = &paths.owner_loss_paths {
+            if owner_loss_baseline.is_none()
+                && rotation_proof.is_some()
+                && lost_answer::marker(&files.before, &paths.run_id)?
+                && let Some(baseline) = owner_loss::baseline(&ingress_snapshot, &owner_snapshot)?
+            {
+                write_json_new(&files.ready, &json!({ "run_id": paths.run_id }))?;
+                owner_loss_baseline = Some(baseline);
+            }
+            if owner_loss_requested {
+                let baseline = owner_loss_baseline.as_ref().ok_or_else(|| {
+                    HarnessError::Process("M5 owner-loss request preceded the baseline".into())
+                })?;
+                if let Some(request_id) =
+                    owner_loss::held_request(&ingress_snapshot, &owner_snapshot)?
+                {
+                    return owner_loss::stop_and_observe(
+                        cluster,
+                        paths,
+                        files,
+                        owner.token,
+                        request_id,
+                        baseline,
+                    )
+                    .await;
+                }
+            }
+        }
         sleep(Duration::from_millis(100)).await;
     }
 
+    if paths.owner_loss_paths.is_some() {
+        return Err(HarnessError::Process(
+            "M5 cluster stopped before witnessing owner loss".into(),
+        ));
+    }
     let Some(rotation_proof) = rotation_proof else {
         return Err(HarnessError::Process(if owner_identity.is_some() {
             "M5 fixture stopped without forwarded requests and a committed rotation".into()

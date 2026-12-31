@@ -70,7 +70,7 @@ impl Paths {
     }
 }
 
-fn marker(path: &Path, nonce: &str) -> Result<bool> {
+pub(super) fn marker(path: &Path, nonce: &str) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(HarnessError::Io(error)),

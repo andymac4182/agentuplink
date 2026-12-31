@@ -67,6 +67,7 @@ CLUSTER_LEASE_REVOCATION="${M5_CUA_CLUSTER_LEASE_REVOCATION:-0}"
 CLUSTER_LOST_ANSWER="${M5_CUA_CLUSTER_LOST_ANSWER:-0}"
 CANCEL_AFTER_DISPATCH="${M5_CUA_CANCEL_AFTER_DISPATCH:-0}"
 PROCESS_LOSS="${M5_CUA_PROCESS_LOSS:-0}"
+OWNER_LOSS="${M5_CUA_CLUSTER_OWNER_LOSS:-0}"
 HARNESS_BIN="${M5_CUA_CLUSTER_HARNESS_BIN:-${ROOT}/target/debug/tunnel-test-harness}"
 if [ "${CLUSTER_MODE}" = 1 ]; then RELAY_HOST="localhost"; fi
 
@@ -116,6 +117,19 @@ case "${PROCESS_LOSS}" in
     M5_CUA_RESIDUE_PROBE=0
     ;;
   *) die "M5_CUA_PROCESS_LOSS must be 0 or 1" ;;
+esac
+case "${OWNER_LOSS}" in
+  0) ;;
+  1)
+    [ "${CLUSTER_MODE}${CLUSTER_LOST_ANSWER}${CLUSTER_LEASE_REVOCATION}${CANCEL_AFTER_DISPATCH}${PROCESS_LOSS}${M5_C23_RECOVERY}" = 100000 ] ||
+      die "relay owner loss requires a separate three-relay guest run"
+    [ "${KEEP_VM:-0}" = 0 ] || die "relay owner loss requires a disposable guest"
+    export M5_CUA_CLUSTER_OWNER_LOSS=1
+    M5_CUA_RESIDUE_PROBE=0
+    # shellcheck source=scripts/m5-cua-cluster-owner-loss.sh
+    source "${ROOT}/scripts/m5-cua-cluster-owner-loss.sh"
+    ;;
+  *) die "M5_CUA_CLUSTER_OWNER_LOSS must be 0 or 1" ;;
 esac
 if [ "${CLUSTER_MODE}" = 1 ]; then M5_CUA_CONTROLLERS=1; fi
 if [ "${CLUSTER_LEASE_REVOCATION}" = 1 ]; then
@@ -359,11 +373,12 @@ log "installing the device binaries and the backend wrapper in the guest"
 COPYFILE_DISABLE=1 tar -C "${GUEST_BIN_DIR}" -cf - tunnel-exit-node tunnel-deadman \
   | gexec_in sudo bash -c 'mkdir -p /opt/agentuplink/bin && tar -C /opt/agentuplink/bin -xf - && chmod 0755 /opt/agentuplink/bin/*'
 gexec_in sudo install -m 0755 /dev/stdin /opt/cua-fixture/cua-backend-supervised.sh <"${ROOT}/tests/cua-fixture/cua-backend-supervised.sh"
-if [ "${CANCEL_AFTER_DISPATCH}" = 1 ]; then
+if [ "${CANCEL_AFTER_DISPATCH}" = 1 ] || [ "${OWNER_LOSS}" = 1 ]; then
   gexec_in sudo install -m 0755 /dev/stdin /opt/cua-fixture/cua-cancel-supervised.sh \
     <"${ROOT}/tests/cua-fixture/cua-cancel-supervised.sh"
 fi
-if [ "${CLUSTER_LOST_ANSWER}" = 1 ] || [ "${CANCEL_AFTER_DISPATCH}" = 1 ] || [ "${PROCESS_LOSS}" = 1 ]; then
+if [ "${CLUSTER_LOST_ANSWER}" = 1 ] || [ "${CANCEL_AFTER_DISPATCH}" = 1 ] ||
+   [ "${PROCESS_LOSS}" = 1 ] || [ "${OWNER_LOSS}" = 1 ]; then
   gexec_in sudo install -m 0755 /dev/stdin /opt/cua-fixture/cua-lost-answer.py <"${ROOT}/tests/cua-fixture/cua-lost-answer.py"
 fi
 # The relay's name, pinned in the disposable clone only.
@@ -403,7 +418,7 @@ if "${CLUSTER_LOST_ANSWER}" == "1":
 if "${PROCESS_LOSS}" == "1":
     backend_args = ', "native", "--m5-process-loss-nonce", "${NONCE}"'
 backend_command = "/opt/cua-fixture/cua-backend-supervised.sh"
-if "${CANCEL_AFTER_DISPATCH}" == "1":
+if "${CANCEL_AFTER_DISPATCH}" == "1" or "${OWNER_LOSS}" == "1":
     backend_command = "/opt/cua-fixture/cua-cancel-supervised.sh"
     backend_args = ', "${NONCE}", "/opt/cua-fixture/cua-lost-answer.py"'
 export = '''[exports."${SERVICE}"]
@@ -526,35 +541,41 @@ for port in "${CONSUMER_PORT}" "${DEVICE_PORT}"; do
   [ "${owners}" = "${RELAY_PID} " ] || die "port ${port} listeners are '${owners}', expected only the relay ${RELAY_PID}"
 done
 log "relay process ${RELAY_PID} owns consumer 127.0.0.1:${CONSUMER_PORT} and device 127.0.0.1:${DEVICE_PORT}"
-ssh -i "${SSH_STATE}/id_ed25519" -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${S}/known_hosts" \
-    -o HostKeyAlgorithms=ssh-ed25519 -o IdentitiesOnly=yes -o LogLevel=ERROR \
-    -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -N \
-    -R "127.0.0.1:${GUEST_PORT}:127.0.0.1:${DEVICE_PORT}" "admin@${GUEST_IP}" &
-SSH_PID=$!
-CLEANUP+=("kill ${SSH_PID} 2>/dev/null")
-# The guest-side ownership gate: the forwarded port's only listener is sshd.
-owner=""
-for _ in $(seq 1 40); do
-  kill -0 "${SSH_PID}" 2>/dev/null || die "ssh reverse forward exited"
-  owner="$(gexec sudo ss -Hltnp "sport = :${GUEST_PORT}" 2>/dev/null | grep -o 'users:(("[a-z-]*"' | sort -u | tr '\n' ' ' || true)"
-  [ -n "${owner}" ] && break
-  sleep 0.5
-done
-case "${owner}" in 'users:(("sshd" '|'users:(("sshd-session" ') ;; *) false;; esac || die "guest port ${GUEST_PORT} listeners are '${owner}', expected only sshd"
-log "guest 127.0.0.1:${GUEST_PORT} forwards to the relay's device listener over SSH"
+start_device_forward() {
+  ssh -i "${SSH_STATE}/id_ed25519" -o StrictHostKeyChecking=yes -o UserKnownHostsFile="${S}/known_hosts" \
+      -o HostKeyAlgorithms=ssh-ed25519 -o IdentitiesOnly=yes -o LogLevel=ERROR \
+      -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -N \
+      -R "127.0.0.1:${GUEST_PORT}:127.0.0.1:${DEVICE_PORT}" "admin@${GUEST_IP}" &
+  SSH_PID=$!
+  CLEANUP+=("kill ${SSH_PID} 2>/dev/null")
+  # The guest-side ownership gate: the forwarded port's only listener is sshd.
+  owner=""
+  for _ in $(seq 1 40); do
+    kill -0 "${SSH_PID}" 2>/dev/null || die "ssh reverse forward exited"
+    owner="$(gexec sudo ss -Hltnp "sport = :${GUEST_PORT}" 2>/dev/null | grep -o 'users:(("[a-z-]*"' | sort -u | tr '\n' ' ' || true)"
+    [ -n "${owner}" ] && break
+    sleep 0.5
+  done
+  case "${owner}" in 'users:(("sshd" '|'users:(("sshd-session" ') ;; *) false;; esac || die "guest port ${GUEST_PORT} listeners are '${owner}', expected only sshd"
+  log "guest 127.0.0.1:${GUEST_PORT} forwards to the relay's device listener over SSH"
+}
+start_device_forward
 
 # ---- connect the device (guest), opted in to Lane B ----------------------------
 # Forward only the documented boolean switch into the guest command.
 exchange_log=0
 if [ "${AGENT_TUNNEL_HTTP_EXCHANGE_LOG:-0}" = 1 ]; then exchange_log=1; fi
-gexec sudo -u cua bash -c "setsid bash -c 'echo \$\$ >${GD}/client.pid.tmp; mv ${GD}/client.pid.tmp ${GD}/client.pid; exec env AGENT_TUNNEL_HTTP_EXCHANGE_LOG=${exchange_log} AGENT_TUNNEL_CUA_LANE_B=1 TUNNEL_DEADMAN_BIN=/opt/agentuplink/bin/tunnel-deadman /opt/agentuplink/bin/tunnel-exit-node connect --config ${GD}/client.toml --json' >${GD}/connect.log 2>&1 </dev/null &"
+start_guest_connector() {
+  gexec sudo -u cua bash -c "setsid bash -c 'echo \$\$ >${GD}/client.pid.tmp; mv ${GD}/client.pid.tmp ${GD}/client.pid; exec env AGENT_TUNNEL_HTTP_EXCHANGE_LOG=${exchange_log} AGENT_TUNNEL_CUA_LANE_B=1 TUNNEL_DEADMAN_BIN=/opt/agentuplink/bin/tunnel-deadman /opt/agentuplink/bin/tunnel-exit-node connect --config ${GD}/client.toml --json' >${GD}/connect.log 2>&1 </dev/null &"
+  for _ in $(seq 1 100); do
+    gexec sudo -u cua grep -q '"ready"' "${GD}/connect.log" 2>/dev/null && break
+    sleep 0.3
+  done
+  gexec sudo -u cua grep -q '"ready"' "${GD}/connect.log" || die "device not ready: $(gexec sudo -u cua tail -5 "${GD}/connect.log")"
+  log "device session ready"
+}
 CLEANUP+=("${TART} exec ${VM} sudo pkill -u cua -f 'tunnel-exit-node connect' 2>/dev/null")
-for _ in $(seq 1 100); do
-  gexec sudo -u cua grep -q '"ready"' "${GD}/connect.log" 2>/dev/null && break
-  sleep 0.3
-done
-gexec sudo -u cua grep -q '"ready"' "${GD}/connect.log" || die "device not ready: $(gexec sudo -u cua tail -5 "${GD}/connect.log")"
-log "device session ready"
+start_guest_connector
 
 run_m5_cancellation() {
   local token_file="$1" consumer_host="$2" ca_file="$3"
@@ -634,13 +655,19 @@ if [ "${CLUSTER_MODE}" = 1 ]; then
       >"${CLUSTER_LEASE_REVOCATION_VALIDATION_PATH}"
     gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-after-revocation.json"
   fi
+  if [ "${OWNER_LOSS}" = 1 ]; then
+    [ "${consumer_exit_second}" -eq 0 ] || die "second consumer failed before owner loss"
+    run_m5_owner_loss
+  fi
   : >"${CLUSTER_STOP_PATH}"
   if wait "${CLUSTER_PID}"; then cluster_exit=0; else cluster_exit=$?; fi
   CLUSTER_PID=""
   [ "${cluster_exit}" -eq 0 ] || die "M5 cluster fixture failed: $(tail -8 "${WORK}/cluster.log")"
-  python3 "${ROOT}/scripts/m5-cua-cluster.py" validate-final "${CLUSTER_FINAL_PATH}" \
-    --rotation-proof "${CLUSTER_ROTATION_PATH}" --run-id "${NONCE}" \
-    --run-start-ms "${RUN_STARTED_MS}" ${final_args[@]+"${final_args[@]}"} >"${OUT}/cluster-final-validation.json"
+  if [ "${OWNER_LOSS}" = 0 ]; then
+    python3 "${ROOT}/scripts/m5-cua-cluster.py" validate-final "${CLUSTER_FINAL_PATH}" \
+      --rotation-proof "${CLUSTER_ROTATION_PATH}" --run-id "${NONCE}" \
+      --run-start-ms "${RUN_STARTED_MS}" ${final_args[@]+"${final_args[@]}"} >"${OUT}/cluster-final-validation.json"
+  fi
   if [ "${CLUSTER_LOST_ANSWER}" = 1 ]; then
     verify_m5_lost_answer
   fi
@@ -719,7 +746,7 @@ print(json.dumps({"button1_down": bool(mask & X.Button1Mask), "shift_mask": bool
 fi
 
 # ---- the verdict, from the application's own state file --------------------------
-python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" "${M5_CUA_CONTROLLERS:-0}" "${CLUSTER_MODE}" "${consumer_exit_first:-${consumer_exit}}" "${CLUSTER_LEASE_REVOCATION}" "${CLUSTER_LOST_ANSWER}" "${CANCEL_AFTER_DISPATCH}" "${PROCESS_LOSS}" <<'EOF'
+python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" "${M5_CUA_CONTROLLERS:-0}" "${CLUSTER_MODE}" "${consumer_exit_first:-${consumer_exit}}" "${CLUSTER_LEASE_REVOCATION}" "${CLUSTER_LOST_ANSWER}" "${CANCEL_AFTER_DISPATCH}" "${PROCESS_LOSS}" "${OWNER_LOSS}" <<'EOF'
 import hashlib, json, sys
 out, text, consumer_exit = sys.argv[1], sys.argv[2], int(sys.argv[3])
 cluster_mode = sys.argv[6] == "1"
@@ -808,7 +835,11 @@ if c23_path:
         c23 = json.load(recovery_file)
     verdict["m5_c23_recovery"] = c23
     verdict["ok"] = verdict["ok"] and c23.get("ok") is True
-if cluster_mode:
+if cluster_mode and sys.argv[12] == "1":
+    owner_loss = json.load(open(f"{out}/owner-loss/validation.json"))
+    verdict["owner_loss"] = owner_loss
+    verdict["ok"] = verdict["ok"] and owner_loss.get("ok") is True
+if cluster_mode and sys.argv[12] == "0":
     proof = json.load(open(f"{out}/cluster-final-validation.json"))
     verdict["cluster_proof"] = proof
     verdict["ok"] = verdict["ok"] and proof.get("ok") is True
