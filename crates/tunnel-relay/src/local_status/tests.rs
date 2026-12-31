@@ -8,7 +8,7 @@ use chrono::Utc;
 #[cfg(unix)]
 use std::time::Duration;
 use tunnel_relay::{
-    MembershipReadiness, MembershipSnapshot, RelayStatusSessionSnapshot,
+    MembershipReadiness, MembershipSnapshot, RelayStatusSessionSnapshot, RelayStatusSnapshot,
     RelayStatusStreamCursorSnapshot, membership_runtime::RedactedMembershipSnapshot,
 };
 
