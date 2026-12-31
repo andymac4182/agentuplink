@@ -180,12 +180,17 @@ state safety before any real consumer rollback.
 
 ## Remaining acceptance
 
-The independent `tunnel-transport` fixtures built at local pins `1f3eb1715`
-and `15c9b7351` passed all 31 cases with seed 741. The affected peer took
-78 ms to roll back and serve the probe. The healthy peer stayed on the
-candidate and returned the exact 96 KiB payload before, during and after the
-affected peer's move. The original fixture handled one held mutation and both
-successors reported zero dispatches of it. External rehearsal requires a
+The [published-revision rehearsal](evidence/mesh/peer-rollback-6e924c2c2-15c9b7351.json)
+used `6e924c2c2` as the predecessor and `15c9b7351` as the candidate. Both
+are reachable on the main branch. The independently built `tunnel-transport`
+fixtures passed all 31 cases with seed 741. The affected peer took 75 ms
+to roll back and serve the probe. The healthy peer stayed on the candidate
+and returned the exact 96 KiB payload before, during and after the move.
+The original fixture handled one held mutation. Both successors reported
+zero dispatches of it. All five cleanup checks passed. An earlier trial
+using the pre-rebase local baseline `1f3eb1715` took 78 ms.
+
+External rehearsal requires a
 supported release and its independently built #362 fixture pair. Before
 closing #382, the release owner still needs to:
 

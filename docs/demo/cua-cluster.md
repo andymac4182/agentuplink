@@ -142,7 +142,11 @@ The additional payload-free artifacts are:
   remain equal to the state after the second normal exchange.
 
 The disposable Linux guest passed this drill with the relay and harness at
-`15c9b7351` and the guest executable at `55c2d04aa`. Redis confirmed the
+`15c9b7351` and the guest executable built at local revision `55c2d04aa`. The
+published supervisor change is `59554c7f6`. It has the same exit-node and
+CUA crate sources, workspace manifest and lockfile. Other peer transport
+sources changed during integration. The guest result remains tied to the
+original binary. Redis confirmed the
 same owner through generation 2. Relay B and relay A matched 16 completed requests before
 rotation and 23 after rotation. The former holder received HTTP 404. The
 second principal acquired and released a fresh lease on the same target in

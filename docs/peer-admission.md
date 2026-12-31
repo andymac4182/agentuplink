@@ -209,7 +209,9 @@ this shortcut. A lost response after owner dispatch still leaves the
 application outcome ambiguous.
 
 The [carrier tests](../crates/tunnel-transport/tests/peer_admission/main.rs)
-at `4ea7dca73` passed ten consecutive runs of all five cases over live
+ran on the local revision `4ea7dca73`. The published revision `de6b48ffc`
+has identical transport and cluster-runtime sources, workspace manifest
+and lockfile. All five cases passed ten consecutive runs over live
 HTTP/2 and HTTP/3. They check saturation, deadline rollback, retirement,
 ordinary and classified traffic sharing one directory, and first-head
 refusals. The two regressions first failed on the old behavior. The

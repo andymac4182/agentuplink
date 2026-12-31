@@ -1,0 +1,134 @@
+{
+  "adapter": "tunnel-transport",
+  "artifacts": {
+    "baseline_peer": {
+      "revision": "6e924c2c2454971d661a41523db13256e3e7bc81",
+      "sha256": "bdabf7f39ef51c10bdc52e9e7459a18aaed47e4b5b1f0ea66d0b7f911d84f09c"
+    },
+    "candidate_peer": {
+      "revision": "15c9b7351c28937e94cab27220efe12725cb49a8",
+      "sha256": "d50a387191492d58aa0b542926f6fe012ee411bb20e218711d66233b8e229d41"
+    },
+    "compatibility_report": {
+      "sha256": "bd70c5b5f9b72a645009991a9e3c03a02effa99f47241f96f3dc29bfb2fa63a1"
+    },
+    "compatibility_runner": {
+      "sha256": "e56603869f4684e4e86c6b9c42216b08eea57f69f8d7787e8c1fbfc435d176eb"
+    },
+    "rehearsal_driver": {
+      "sha256": "194d5e429b841080d405fec9022d03c3848eccfd6227437aa48c66f57c923be1"
+    }
+  },
+  "cleanup": {
+    "checks": {
+      "fixture_processes_reaped": true,
+      "fixture_stops_completed": true,
+      "loopback_ports_reusable": true,
+      "pki_and_payload_removed": true,
+      "temporary_directory_removed": true
+    },
+    "scratch_removed": true,
+    "teardown_completed": true
+  },
+  "consumers": {
+    "affected": {
+      "executable_sha256_sequence": [
+        "bdabf7f39ef51c10bdc52e9e7459a18aaed47e4b5b1f0ea66d0b7f911d84f09c",
+        "d50a387191492d58aa0b542926f6fe012ee411bb20e218711d66233b8e229d41",
+        "bdabf7f39ef51c10bdc52e9e7459a18aaed47e4b5b1f0ea66d0b7f911d84f09c"
+      ],
+      "final_revision": "6e924c2c2454971d661a41523db13256e3e7bc81",
+      "id": "affected",
+      "revision_sequence": [
+        "6e924c2c2454971d661a41523db13256e3e7bc81",
+        "15c9b7351c28937e94cab27220efe12725cb49a8",
+        "6e924c2c2454971d661a41523db13256e3e7bc81"
+      ]
+    },
+    "healthy": {
+      "executable_sha256_sequence": [
+        "d50a387191492d58aa0b542926f6fe012ee411bb20e218711d66233b8e229d41",
+        "d50a387191492d58aa0b542926f6fe012ee411bb20e218711d66233b8e229d41",
+        "d50a387191492d58aa0b542926f6fe012ee411bb20e218711d66233b8e229d41"
+      ],
+      "final_revision": "15c9b7351c28937e94cab27220efe12725cb49a8",
+      "id": "healthy",
+      "revision_sequence": [
+        "15c9b7351c28937e94cab27220efe12725cb49a8",
+        "15c9b7351c28937e94cab27220efe12725cb49a8",
+        "15c9b7351c28937e94cab27220efe12725cb49a8"
+      ]
+    }
+  },
+  "elapsed_recovery_ms": 75,
+  "evidence_class": "development-only",
+  "failure_count": 0,
+  "features": [
+    "peer-compat-fixture"
+  ],
+  "kind": "local-peer-rehearsal-summary",
+  "observed_mutations": {
+    "admitted-mutation-drains-during-one-peer-replacement": 1,
+    "baseline-mutation-count-after-rollback-is-zero": 0,
+    "candidate-mutation-count-after-replacement-is-zero": 0
+  },
+  "payload": {
+    "bytes": 98304,
+    "sha256": "bee8e86085e43bf354a3cf9f54dd14a2b1c66da835b94a8ce9f1ed2d57d21a46"
+  },
+  "probes": {
+    "affected_candidate": {
+      "body_len": 98304,
+      "body_sha256": "bee8e86085e43bf354a3cf9f54dd14a2b1c66da835b94a8ce9f1ed2d57d21a46",
+      "carrier": "http2-plain",
+      "elapsed_ms": 56,
+      "exact": true
+    },
+    "affected_drain": {
+      "body_len": 98304,
+      "body_sha256": "bee8e86085e43bf354a3cf9f54dd14a2b1c66da835b94a8ce9f1ed2d57d21a46",
+      "carrier": "http2-plain",
+      "elapsed_ms": 807,
+      "exact": true
+    },
+    "affected_rollback": {
+      "body_len": 98304,
+      "body_sha256": "bee8e86085e43bf354a3cf9f54dd14a2b1c66da835b94a8ce9f1ed2d57d21a46",
+      "carrier": "http2-plain",
+      "elapsed_ms": 56,
+      "exact": true
+    },
+    "healthy_after": {
+      "body_len": 98304,
+      "body_sha256": "bee8e86085e43bf354a3cf9f54dd14a2b1c66da835b94a8ce9f1ed2d57d21a46",
+      "carrier": "http2-plain",
+      "elapsed_ms": 31,
+      "exact": true
+    },
+    "healthy_before": {
+      "body_len": 98304,
+      "body_sha256": "bee8e86085e43bf354a3cf9f54dd14a2b1c66da835b94a8ce9f1ed2d57d21a46",
+      "carrier": "http2-plain",
+      "elapsed_ms": 56,
+      "exact": true
+    },
+    "healthy_during": {
+      "body_len": 98304,
+      "body_sha256": "bee8e86085e43bf354a3cf9f54dd14a2b1c66da835b94a8ce9f1ed2d57d21a46",
+      "carrier": "http2-plain",
+      "elapsed_ms": 30,
+      "exact": true
+    }
+  },
+  "release_qualified": false,
+  "scope": {
+    "authority_and_redis_touched": false,
+    "consumer_pins_changed": false,
+    "fixture": "#362 independently prebuilt authenticated loopback peer fixture",
+    "real_consumer_or_application_state_recovery_proven": false
+  },
+  "seed": 741,
+  "success_count": 31,
+  "toolchain": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "verdict": "passed"
+}
