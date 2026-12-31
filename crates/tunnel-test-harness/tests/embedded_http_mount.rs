@@ -44,7 +44,8 @@ use tunnel_catalog::{
 };
 use tunnel_exit_node::oauth::AccessTokenProvider;
 use tunnel_exit_node::{
-    ClientExtensions, ConnectConfig, ConnectOptions, GatewayHandshakeRole, ViewerTlsIdentity,
+    ClientExtensions, ConnectConfig, ConnectOptions, GatewayHandshakeRole, HttpExchangeSummary,
+    HttpHandlerFuture, HttpObservation, ViewerTlsIdentity,
 };
 use tunnel_relay::{
     DeviceKeyProofConfig, EmbeddedHttpMount, EmbeddedIngress, EmbeddedOptions,
@@ -215,6 +216,24 @@ async fn fixed_mount_uses_viewer_mtls_custom_bearer_and_real_exit_proxy() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn in_memory_client_extensions_use_the_same_exit_and_relay() {
     exercise_mount(true).await;
+}
+
+struct ObservedExchange {
+    operation: Option<Uuid>,
+    instrumented: AtomicBool,
+    finished: tokio::sync::mpsc::Sender<(Option<Uuid>, HttpExchangeSummary)>,
+}
+
+impl HttpObservation for ObservedExchange {
+    fn instrument(&self, handler: HttpHandlerFuture) -> HttpHandlerFuture {
+        assert!(!self.instrumented.swap(true, Ordering::SeqCst));
+        handler
+    }
+
+    fn finish(&self, summary: HttpExchangeSummary) {
+        assert!(self.instrumented.load(Ordering::SeqCst));
+        self.finished.try_send((self.operation, summary)).unwrap();
+    }
 }
 
 async fn exercise_mount(programmatic: bool) {
@@ -526,6 +545,7 @@ upstream = "http://{}"
     )
     .expect("viewer mTLS client config");
     let mut config = ConnectConfig::parse(&config_text).expect("validated exit profile");
+    let (finished, mut observations) = tokio::sync::mpsc::channel(4);
     let mut exit = timeout(CONNECT_TIMEOUT, async {
         if !programmatic {
             return tunnel_exit_node::connect(ConnectOptions::new(config)).await;
@@ -533,6 +553,13 @@ upstream = "http://{}"
         let viewer_identity = ViewerTlsIdentity::new(client_tls.clone());
         let extensions = ClientExtensions::default()
             .with_viewer_identity(viewer_identity)
+            .with_http_observer(move |operation| {
+                Box::new(ObservedExchange {
+                    operation,
+                    instrumented: AtomicBool::new(false),
+                    finished: finished.clone(),
+                })
+            })
             .with_gateway_credential_callback(Arc::new(|_, role| {
                 let value = match role {
                     GatewayHandshakeRole::Control => "control-fixture",
@@ -830,7 +857,26 @@ upstream = "http://{}"
     if let Some(session) = session {
         oauth::invalid_grant(&resource, session).await;
     }
+    if programmatic {
+        let mut operations = BTreeSet::new();
+        let mut statuses = BTreeSet::new();
+        for _ in 0..2 {
+            let (operation, summary) = timeout(CONNECT_TIMEOUT, observations.recv())
+                .await
+                .expect("bounded observation")
+                .expect("exchange observed");
+            assert!(operations.insert(operation.expect("relay operation UUID")));
+            statuses.insert(summary.status.expect("local HTTP status"));
+            assert!(summary.request_bytes > 0);
+            assert!(summary.response_bytes > 0);
+            assert_eq!(summary.error, None);
+            assert!(!summary.cancelled);
+            assert_eq!(summary.execution, Some("dispatched"));
+        }
+        assert_eq!(statuses, BTreeSet::from([200, 201]));
+    }
     exit.shutdown().await.expect("stop real exit client");
+    assert!(observations.try_recv().is_err());
     connection_task.abort();
     host_cancel.cancel();
     host_task.await.expect("mTLS host task joins");

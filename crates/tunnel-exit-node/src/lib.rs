@@ -53,7 +53,10 @@ pub use http_proxy::HttpProxyConfig;
 use std::{error::Error, fmt, sync::atomic::AtomicBool, time::Duration};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-pub use tunnel_exit_core::{GatewayCredentialCallback, GatewayHandshakeRole, ViewerTlsIdentity};
+pub use tunnel_exit_core::{
+    GatewayCredentialCallback, GatewayHandshakeRole, HttpExchangeSummary, HttpHandlerFuture,
+    HttpObservation, HttpObserver, ViewerTlsIdentity,
+};
 
 pub use config::{
     CUA_OPT_IN_ENV, CUA_PROFILE_ID, ConnectionConfig, ConnectionTransport, CredentialConfig,

@@ -37,6 +37,7 @@ use crate::{
 pub struct ClientExtensions {
     pub(crate) gateway: Option<GatewayCredentialCallback>,
     pub(crate) viewer: Option<ViewerTlsIdentity>,
+    http_observer: Option<crate::HttpObserver>,
     exports: BTreeMap<String, Arc<dyn Fn() -> Option<HttpExport> + Send + Sync>>,
 }
 
@@ -45,6 +46,7 @@ impl fmt::Debug for ClientExtensions {
         f.debug_struct("ClientExtensions")
             .field("gateway", &self.gateway.is_some())
             .field("viewer", &self.viewer.is_some())
+            .field("http_observer", &self.http_observer.is_some())
             .field("export_count", &self.exports.len())
             .finish()
     }
@@ -65,6 +67,19 @@ impl ClientExtensions {
     #[must_use]
     pub fn with_gateway_credential_callback(mut self, callback: GatewayCredentialCallback) -> Self {
         self.gateway = Some(callback);
+        self
+    }
+
+    /// Observe HTTP exchanges across reconnects, including built-in handlers.
+    /// The optional operation UUID links relay and exit traces. Never accept
+    /// public request headers as an authenticated parent or label metrics with
+    /// identifiers. Return promptly from the factory and completion callbacks.
+    #[must_use]
+    pub fn with_http_observer(
+        mut self,
+        start: impl Fn(Option<uuid::Uuid>) -> Box<dyn crate::HttpObservation> + Send + Sync + 'static,
+    ) -> Self {
+        self.http_observer = Some(crate::HttpObserver::new(start));
         self
     }
 
@@ -127,6 +142,9 @@ impl ClientExtensions {
     }
 
     pub(crate) fn handlers(&self, mut handlers: HttpHandlers) -> Result<HttpHandlers, ClientError> {
+        if let Some(observer) = &self.http_observer {
+            handlers = handlers.with_http_observer(observer.clone());
+        }
         for (id, make) in &self.exports {
             if handlers.contains(id) {
                 return Err(ClientError::Invalid("duplicate host HTTP handler"));

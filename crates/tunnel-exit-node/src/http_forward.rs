@@ -82,6 +82,7 @@ impl McpExportDiagnostics {
 /// which are cheap read-only handles and carry no teardown.
 #[derive(Debug, Default)]
 pub struct HttpHandlers {
+    observer: Option<crate::HttpObserver>,
     exports: BTreeMap<String, HttpExport>,
     /// Of the proxy exports, together: a device has one limit.
     connections: crate::connect::Places,
@@ -143,6 +144,15 @@ impl HttpHandlers {
             return export.end_principal_sessions(binding);
         }
         0
+    }
+
+    /// Attach the same observation hook available through
+    /// [`crate::ClientExtensions::with_http_observer`] when using
+    /// [`crate::connect_with_http_handlers`] directly.
+    #[must_use]
+    pub fn with_http_observer(mut self, observer: crate::HttpObserver) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Register the handler for the export whose catalog service identifier
@@ -338,6 +348,10 @@ impl HttpHandlers {
 }
 
 impl tunnel_exit_core::ServiceRegistry for HttpHandlers {
+    fn http_observer(&self) -> Option<&crate::HttpObserver> {
+        self.observer.as_ref()
+    }
+
     fn http_export(&self, service_id: &str) -> Option<HttpExport> {
         self.exports.get(service_id).cloned()
     }
@@ -379,6 +393,10 @@ impl SessionServiceRegistry {
 }
 
 impl tunnel_exit_core::ServiceRegistry for SessionServiceRegistry {
+    fn http_observer(&self) -> Option<&crate::HttpObserver> {
+        self.http.observer.as_ref()
+    }
+
     fn http_export(&self, service_id: &str) -> Option<HttpExport> {
         self.http.export(service_id).cloned()
     }

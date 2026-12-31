@@ -249,7 +249,13 @@ impl M2Actor {
         // the first DATA or FIN can wake it in the same actor turn.
         // serve_due_readers still checks the grant and accounts for credit.
         let (first_read, pending) = oneshot::channel();
+        let completion = self
+            .service_registry
+            .http_observer()
+            .map(|observer| observer.start(&open.operation_id));
+        let observation = completion.as_ref().map(|guard| guard.exchange.clone());
         let reader = DeviceReader {
+            observation: observation.clone(),
             sink: sink.clone(),
             stream_id,
             signal,
@@ -257,6 +263,7 @@ impl M2Actor {
             fin: false,
         };
         let writer = DeviceWriter {
+            observation: observation.clone(),
             sink: sink.clone(),
             stream_id,
         };
@@ -310,12 +317,18 @@ impl M2Actor {
                     }
                 },
                 move |request| async move {
-                    // The grant can lapse between the claim and this task's
-                    // first poll. That call already counts as dispatched.
-                    if let Some(grant) = live_grant {
-                        check_reserved_dispatch(grant, &request).await?;
+                    let call = async move {
+                        // Check *inside* the host's instrumentation. Even a
+                        // delayed first poll must revalidate before dispatch.
+                        if let Some(grant) = live_grant {
+                            check_reserved_dispatch(grant, &request).await?;
+                        }
+                        handler.call(request).await
+                    };
+                    match observation {
+                        Some(exchange) => exchange.instrument(Box::pin(call)).await,
+                        None => call.await,
                     }
-                    handler.call(request).await
                 },
             );
             let (report, _, _) = tokio::join!(
@@ -323,6 +336,9 @@ impl M2Actor {
                 pump_outbound(response_rx, writer),
                 pump_inbound(reader, request_tx),
             );
+            if let Some(completion) = completion {
+                completion.finish(report);
+            }
             // HTTP retirement follows the ordered terminals. The actor
             // needs a clean completion only for an exchange observer.
             if !record_exchange && report.error.is_none() && report.body_zstd.is_none() {
@@ -371,6 +387,7 @@ impl M2Actor {
         let (response_tx, response_rx, _response_handoff) = channel(HANDOFF_CAPACITY);
         let sink = self.http_requests.clone();
         let reader = DeviceReader {
+            observation: None,
             sink: sink.clone(),
             stream_id,
             signal,
@@ -378,6 +395,7 @@ impl M2Actor {
             fin: false,
         };
         let writer = DeviceWriter {
+            observation: None,
             sink: sink.clone(),
             stream_id,
         };

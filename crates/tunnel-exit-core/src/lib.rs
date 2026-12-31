@@ -86,11 +86,12 @@ pub use device_transport::{
     ViewerTlsIdentity,
 };
 pub use http_forward::{
-    DefaultStatusProjection, DeviceHttpDiagnostics, DeviceHttpExchangeRecord, HttpBody, HttpExport,
-    HttpHandler, HttpHandlerError, HttpHandlerFuture, MAX_DEVICE_HTTP_RECORDS,
-    NoopStatusProjection, PreparedStreamExchange, ServiceHandlers, ServiceRegistry,
-    StatusProjection, StreamAuthorityHandle, StreamBodyZstd, StreamExchangeReport,
-    StreamExchangeRunner, StreamExchangeStats, StreamExportCounters, StreamExporter,
+    DefaultStatusProjection, DeviceHttpDiagnostics, DeviceHttpExchangeRecord, HttpBody,
+    HttpExchangeSummary, HttpExport, HttpHandler, HttpHandlerError, HttpHandlerFuture,
+    HttpObservation, HttpObserver, MAX_DEVICE_HTTP_RECORDS, NoopStatusProjection,
+    PreparedStreamExchange, ServiceHandlers, ServiceRegistry, StatusProjection,
+    StreamAuthorityHandle, StreamBodyZstd, StreamExchangeReport, StreamExchangeRunner,
+    StreamExchangeStats, StreamExportCounters, StreamExporter,
 };
 pub use m2_runtime::HttpPoolScope;
 pub use tokio_util::sync::CancellationToken as ConnectCancellation;
