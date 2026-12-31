@@ -26,6 +26,10 @@
 //!   sessions while keeping the two IDs distinct within each session. Each
 //!   response is checked against its originating synthetic label. 2026
 //!   verifies the profile rejects both requests before they reach the client;
+//! * `resources-prompts-subscriptions`: list and read text and binary
+//!   resources, render a prompt and observe a subscribed resource update;
+//! * `mrtr`: 2026 fulfills a synthetic input request and retries the tool
+//!   through the relay; 2025 rejects the 2026-only intermediate result;
 //! * `cancellation`: a running call cancelled by the client; the server
 //!   observes the cancellation, no result is delivered, the stdio child's
 //!   process group (with a synthetic descendant) is killed;
@@ -45,6 +49,7 @@
 //!
 //! All payloads, credentials and processes are synthetic.
 
+pub(super) mod mrtr;
 pub(super) mod wire;
 mod surface;
 pub use surface::McpSurfaceEvidence;
@@ -96,7 +101,7 @@ pub const PROFILE_2025: &str = "mcp-2025-11-25";
 pub const KIND_STDIO: &str = "stdio";
 pub const KIND_HTTP: &str = "streamable-http";
 /// The cases every combination runs, in order.
-pub const MCP_CASES: [&str; 9] = [
+pub const MCP_CASES: [&str; 10] = [
     "discovery",
     "notifications",
     "server-requests",
@@ -106,6 +111,7 @@ pub const MCP_CASES: [&str; 9] = [
     "rotation-discovery",
     "rotation-invocation",
     "streaming",
+    "mrtr",
 ];
 /// Progress notifications in the `notifications` case.
 pub const PROGRESS_STEPS: u64 = 6;
@@ -136,7 +142,7 @@ const MEMBERSHIP_RECORD_LIFETIME: Duration = Duration::from_secs(60);
 const PROCESS_EXIT_BOUND: Duration = Duration::from_secs(15);
 /// What this gate does not exercise; recorded in the evidence and docs.
 pub const NOT_COVERED: &[&str] = &[
-    "2026-07-28 MRTR input requests (M3-13)",
+    "MRTR elicitation and roots/list input variants (M3-13)",
     "Last-Event-ID resume across the cluster: by decision the stdio export offers none, and the Streamable HTTP export forwards the header to its backend; both are pinned by tunnel-mcp-fixture tests, not by this gate (M3-10)",
     "process-group kill for a Streamable HTTP backend, which the device does not own",
     "session isolation, concurrent correlation, lost acknowledgements and revocation: covered by verify-m3-mcp-isolation (M3-04), not by this gate",
@@ -288,6 +294,23 @@ pub struct StreamingEvidence {
     pub wire: WireCounts,
 }
 
+/// The 2026 input-required round trip and the 2025 profile refusal.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct MrtrEvidence {
+    /// The fixture runs once for the initial request and once for the retry
+    /// on 2026; the legacy profile must stop after its initial request.
+    pub tool_invocations: u64,
+    /// The fixture emits this completion only after validating the matching
+    /// `inputResponses` entry and the exact echoed `requestState`.
+    pub follow_up_result_exact: bool,
+    /// Whether the client handler received the request under its exact
+    /// synthetic `inputRequests` key.
+    pub input_request_handler_id_exact: bool,
+    /// Whether the 2025 profile refused the 2026-only intermediate result.
+    pub legacy_profile_refused: bool,
+    pub wire: WireCounts,
+}
+
 /// One (export kind, profile) combination.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct McpComboEvidence {
@@ -307,6 +330,7 @@ pub struct McpComboEvidence {
     pub notifications: NotificationEvidence,
     pub server_requests: ServerRequestEvidence,
     pub surface: McpSurfaceEvidence,
+    pub mrtr: MrtrEvidence,
     pub cancellation: CancellationEvidence,
     pub crash: CrashEvidence,
     pub rotation_discovery: HeldRotationEvidence,
@@ -366,6 +390,7 @@ impl McpComboEvidence {
             ("rotation-discovery", &self.rotation_discovery.wire),
             ("rotation-invocation", &self.rotation_invocation.wire),
             ("streaming", &self.streaming.wire),
+            ("mrtr", &self.mrtr.wire),
         ]);
         wires
     }
@@ -704,6 +729,30 @@ pub fn validate_mcp_cloud_client_evidence(evidence: &McpCloudClientEvidence) -> 
                 surface_posts == expected_surface_posts + surface.wire.not_dispatched_retries,
             ),
         ]);
+        let mrtr = &combo.mrtr;
+        if current {
+            checks.extend([(
+                format!("{name} MRTR: one input request and one correlated follow-up"),
+                mrtr.tool_invocations == 2
+                    && mrtr.follow_up_result_exact
+                    && mrtr.input_request_handler_id_exact
+                    && !mrtr.legacy_profile_refused
+                    && mrtr.wire.post("tools/call:mrtr") == 2
+                    && mrtr.wire.result("tools/call:mrtr") == 2
+                    && mrtr.wire.error("tools/call:mrtr") == 0,
+            )]);
+        } else {
+            checks.extend([(
+                format!("{name} MRTR: 2025 profile rejects the intermediate result"),
+                mrtr.tool_invocations == 1
+                    && mrtr.legacy_profile_refused
+                    && !mrtr.follow_up_result_exact
+                    && !mrtr.input_request_handler_id_exact
+                    && mrtr.wire.post("tools/call:mrtr") == 1
+                    && mrtr.wire.result("tools/call:mrtr") == 0
+                    && mrtr.wire.error("tools/call:mrtr") == 1,
+            )]);
+        }
         let c = &combo.cancellation;
         checks.extend([
             (
@@ -1748,6 +1797,7 @@ impl Gate<'_> {
                 "stream",
                 "gate",
                 "big",
+                "mrtr",
             ]
             .iter()
             .all(|name| names.contains(*name));
@@ -2674,6 +2724,11 @@ async fn run(
                         last_combo(&mut evidence)?.streaming = case.clone();
                         case
                     }),
+                    "mrtr" => format!("{:?}", {
+                        let case = mrtr::run(&gate, combo).await?;
+                        last_combo(&mut evidence)?.mrtr = case.clone();
+                        case
+                    }),
                     _ => String::new(),
                 };
                 evidence.max_membership_age_at_case_end_ms = evidence
@@ -2847,6 +2902,17 @@ mod tests {
         } else {
             "initialize"
         };
+        let mut mrtr_wire = WireCounts::default();
+        mrtr_wire
+            .posts
+            .insert("tools/call:mrtr".to_owned(), if current { 2 } else { 1 });
+        if current {
+            mrtr_wire
+                .results
+                .insert("tools/call:mrtr".to_owned(), 2);
+        } else {
+            mrtr_wire.errors.insert("tools/call:mrtr".to_owned(), 1);
+        }
         McpComboEvidence {
             kind: kind.to_owned(),
             profile: profile.to_owned(),
@@ -3044,6 +3110,13 @@ mod tests {
                 ingress_error: None,
                 wire: counts(&[("tools/call:stream", 1)], &[("tools/call:stream", 1)]),
             },
+            mrtr: MrtrEvidence {
+                tool_invocations: if current { 2 } else { 1 },
+                follow_up_result_exact: current,
+                input_request_handler_id_exact: current,
+                legacy_profile_refused: !current,
+                wire: mrtr_wire,
+            },
         }
     }
 
@@ -3217,6 +3290,15 @@ mod tests {
                 e.combos[2].discovery.tools_list_dispatches = 0
             }),
             ("tools", |e| e.combos[2].discovery.tools_complete = false),
+            ("MRTR follow-up missing", |e| {
+                e.combos[0].mrtr.tool_invocations = 1;
+            }),
+            ("MRTR input not correlated", |e| {
+                e.combos[2].mrtr.follow_up_result_exact = false;
+            }),
+            ("2025 MRTR not refused", |e| {
+                e.combos[1].mrtr.legacy_profile_refused = false;
+            }),
             ("echo args", |e| {
                 e.combos[3].discovery.echo_arguments_exact = false
             }),

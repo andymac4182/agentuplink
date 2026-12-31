@@ -69,6 +69,8 @@ use rmcp::{ErrorData, RoleServer, ServerHandler};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
+pub mod mrtr;
+
 mod detach_route;
 mod receipt;
 pub use detach_route::DetachRoute;
@@ -903,6 +905,11 @@ fn tools() -> Vec<Tool> {
             schema(serde_json::json!({"uri": {"type": "string"}})),
         ),
         Tool::new(
+            mrtr::TOOL_NAME,
+            "Request synthetic input, then complete on a stateless follow-up call",
+            schema(serde_json::json!({"label": {"type": "string"}})),
+        ),
+        Tool::new(
             "detach",
             "Start a descendant that leaves this server's process group",
             schema(serde_json::json!({
@@ -1291,6 +1298,7 @@ impl ServerHandler for FixtureServer {
                 ))])
                 .into())
             }
+            mrtr::TOOL_NAME => mrtr::handle(&request),
             _ => Err(ErrorData::invalid_params("unknown tool", None)),
         }
     }
