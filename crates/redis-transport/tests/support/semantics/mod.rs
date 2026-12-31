@@ -47,6 +47,11 @@ async fn run(mut client: Client<'_>, lane: &str) {
     streams::check(probe).await;
     ranked::check(probe).await;
     collections::check(probe).await;
+    for command in ["ZRANDMEMBER", "SDIFFCARD", "SUNIONCARD"] {
+        if probe.supports(command) {
+            println!("RESP2 {command} passed on {lane} lane");
+        }
+    }
     hash_expiry::check(probe).await;
     if probe.capabilities.supports_all(capabilities::ARRAYS) {
         arrays::check(probe).await;
@@ -64,6 +69,7 @@ async fn run(mut client: Client<'_>, lane: &str) {
     if probe.capabilities.version >= Version(7, 0, 0) {
         strings::check(probe).await;
         keyspace::check(probe).await;
+        println!("RESP2 keyspace and binary DUMP/RESTORE passed on {lane} lane");
         scripting::check(probe).await;
         if matches!(probe.client, Client::Leased(_)) {
             leased::check(probe).await;
@@ -129,6 +135,15 @@ impl Client<'_> {
         expected: Place,
     ) -> Result<Reply, Error> {
         let request = Request::new(command).args(arguments.iter().copied());
+        self.execute_request(command, request, expected).await
+    }
+
+    async fn execute_request(
+        &mut self,
+        command: &str,
+        request: Request,
+        expected: Place,
+    ) -> Result<Reply, Error> {
         assert_eq!(
             request.place(),
             expected,
