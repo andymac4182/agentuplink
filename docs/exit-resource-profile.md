@@ -1,0 +1,2542 @@
+# Exit resource measurements
+
+PERF-RESOURCE-01 tracks a 5–10× reduction in retired instructions, kernel
+context switches, live heap and touched stack. Compare the same input,
+concurrency, successful work and build settings. Report the four counters
+separately. A reduction in receive calls, future size, RSS or reserved address
+space does not establish the corresponding context switch or stack result.
+
+The [raw samples](exit-resource-samples.csv) keep memory snapshots separate
+from timed repetitions. Blank fields mean the counter was outside that
+run. The direct variant removes the handoff task. The initial pooled streaming
+variant also reuses empty buffers.
+
+The [paired sampler](../scripts/exit_resource_profile.py) takes two builds
+of the **same** example. Copy the example source into the baseline build
+if that revision predates the probe. Use a separate release build for each
+library revision with identical feature selection. It checks successful
+exit before reporting per-run counters and the ratio of medians. For the
+response probe it pairs `short` with the `paused` memory case. The capsule
+probe reports stack span separately from the process memory snapshot.
+
+```sh
+python3 -IB scripts/exit_resource_profile.py --probe response /path/to/old/response_cost /path/to/new/response_cost --pairs 6
+python3 -IB scripts/exit_resource_profile.py --probe capsule /path/to/old/capsule_cost /path/to/new/capsule_cost --pairs 6
+```
+
+## CONNECT response reader
+
+Local macOS arm64, Rust 1.100.1, working tree based on `1b1c6975`, shared
+10-core host with concurrent builds. An optimized harness alternated the
+original byte reader and the new reader in the same executable for five
+pairs. A current-thread Tokio loop wrote each synthetic HTTP/1.1 200 head
+plus one TLS sentinel to a loopback TCP socket, read the status and checked
+the sentinel before the next write. Both paths included the same request
+buffer. The loop reused the socket to isolate response handling. Counts
+include startup and the writer, without connection setup per head, TLS,
+authentication or forwarding.
+
+| Work per process | Median counter from macOS time -l | Before | After | Before / after |
+| --- | --- | ---: | ---: | ---: |
+| 4,096 × 64 B | Retired instructions | 1,506,897,618 | 297,772,989 | 5.06× |
+| 4,096 × 64 B | Involuntary switches | 7,221 | 5,953 | 1.21× |
+| 128 × 4 KiB | Retired instructions | 2,621,159,233 | 47,837,565 | 54.79× |
+| 128 × 4 KiB | Involuntary switches | 9,597 | 202 | 47.51× |
+
+Median voluntary switches were zero throughout. Involuntary switches for
+short heads ranged from 6,171–7,385 before and 4,886–6,194 after. The
+overlap and host load make a small scheduler gain uncertain.
+
+A separate snapshot held 128 responses one byte short of a 4 KiB head,
+then supplied the last byte and required every reader to finish. macOS
+`heap -s` reported 748,592 → 249,968 live bytes (2.99×) for the whole
+process. The 128 additional 4 KiB allocations disappeared. The single
+thread's dirty plus swapped stack in `vmmap -summary` was 32 KiB in both
+runs. This measures touched pages at suspension, not exact maximum call
+depth. Repeated small reads can still cost more when the peer fragments
+every byte. The reader keeps the complete first line until CR for status
+validation and bounds total input at 8 KiB.
+
+## Response body adapter
+
+Use the same response_cost example (`crates/tunnel-exit-core/examples/response_cost.rs`)
+with the original and changed libraries. Compile in release mode with the lockfile.
+
+```sh
+cargo build --release --locked -p tunnel-exit-core --example response_cost
+/usr/bin/time -l "$CARGO_TARGET_DIR/release/examples/response_cost" ready
+/usr/bin/time -l "$CARGO_TARGET_DIR/release/examples/response_cost" tcp
+"$CARGO_TARGET_DIR/release/examples/response_cost" idle
+```
+
+Set `CARGO_TARGET_DIR` to the worktree's target directory first. For `idle`
+and `hold`, let the workers settle and run `heap -s PID` and
+`vmmap -summary PID` in another terminal before pressing Enter. Compare
+the all-zones live allocation total and the sum of dirty and swapped
+stack pages. The two workers and the main thread count in both snapshots.
+
+The initial local comparison compiled the example logic with the relevant
+reader and adapter source in an isolated release harness. The reader and
+writer share a process. The benchmark checks the byte count through EOF.
+It omits TLS, relay authorization, replay and network latency.
+
+| Case | Counter | Original | Direct polling | Direct polling with shared empty buffers |
+| --- | --- | ---: | ---: | ---: |
+| 1,024 paused bodies | Live heap (bytes) | 2,743,680 | 137,664 | 137,952 |
+| 1,024 polled idle duplex readers | Live heap (bytes) | 36,609,152 | 34,052,544 | 498,400 |
+| Both snapshots | Touched stack (KiB) | 64 | 64 | 64 |
+| 64 MiB loopback TCP | Instructions | 172,515,661 | 157,825,738 | 162,032,700 |
+| 64 MiB loopback TCP | Involuntary switches | 702 | 635 | 631.5 |
+| 64 MiB loopback TCP | Median transfer time (ms) | 41.71 | 59.28 | 45.90 |
+
+Each TCP column has six runs in rotating order. The new path ranged from
+32.98 to 250.52 ms. The original ranged from 34.68 to 91.90 ms. These
+shared-host results do not demonstrate a throughput gain. The adapter
+alone with 65,536 ready 1 KiB frames, consumed from a worker in five
+alternating pairs, used 189,554,502 → 23,299,632 instructions and 812 → 34
+involuntary switches. The ready case never invokes the socket reader.
+The median voluntary switch count was zero for both transfer cases.
+
+The original adapter spawned a task and sent each frame through a bounded
+queue. The new one polls only on downstream demand. In this first comparison a successful read
+transfers the entire allocation to the frame. A read without data leaves
+at most one empty 32 KiB allocation per polling thread. No reader holds
+the thread-local slot while calling the underlying stream.
+
+For a longer TCP run, set `COUNT` to 524,288 on both sides. Six runs per
+variant at 512 MiB yielded median transfer times of 617.84, 615.88 and
+505.82 ms respectively. Original to final throughput was 829 → 1,012 MiB/s.
+Instructions fell from 1,233,797,785 to 1,073,947,104 and involuntary
+switches from 6,164 to 4,910.5. These changes are well short of 5×.
+
+During a separate 16 GiB transfer, two-second macOS `sample` captures
+showed both variants most often in condition-variable waits, `kevent`,
+`sendto` and `recvfrom`. These are wall-time stack samples. They include
+the writer and idle threads and do not attribute retired instructions.
+
+## Isolated TCP receiver and paused connections
+
+The follow-up used the same isolated release build strategy with two Tokio
+workers per process. Run `response_cost receive` under `/usr/bin/time -l`.
+Pass its printed loopback port to `response_cost send PORT` in another
+process, also under `/usr/bin/time -l`. Keep the original sender binary
+for every variant. Each process pair transfers 64 MiB in 32 KiB writes
+over one connection. The receiver checks total length through EOF. Time
+starts after accept. Process counters include startup. The sender has its
+own rows in the CSV. Ten repetitions reversed variant order each round.
+
+For `response_cost paused`, sample memory as for `idle`. One snapshot holds
+1,024 independent duplex readers, peers and their first 1 KiB frames.
+The example checks all frame contents on release. The compact variant
+copies reads up to 4 KiB into right-sized allocations so a stalled frame
+doesn't pin 32 KiB. Larger reads still transfer the allocation.
+
+| Median or snapshot | Original (orig) | Direct + shared scratch (pool) | Short frames copied (compact) |
+| --- | ---: | ---: | ---: |
+| Receiver instructions | 77,827,910 | 57,112,090 | 56,952,754 |
+| Receiver switches | 897 | 407.5 | 398 |
+| Transfer ms | 23.35 | 18.79 | 20.79 |
+| Throughput MiB/s | 2,741 | 3,406 | 3,079 |
+| Paused heap bytes | 71,335,280 | 35,109,744 | 2,603,888 |
+| Paused stack KiB dirty + swapped | 64 | 64 | 64 |
+
+The heap gain was 27.4× overall and 13.5× over pooling alone. The compact
+variant took longer than pooling alone in this run. TCP instructions and
+switches improved 1.37× and 2.25× against the original. Neither the
+timing nor switch counts isolate the effect of the copy on short reads.
+
+### Recycling short frames
+
+The final variant keeps one extra 4 KiB buffer per polling thread. Each
+short frame owns a disjoint slice. When space runs out, BytesMut can
+reclaim the consumed prefix only if no frame still references it.
+Otherwise a new bounded allocation replaces the scratch. The earlier
+compact variant allocated separately for every short read.
+
+Run `response_cost short` under the same timer. An always-ready AsyncRead
+returns 65,536 individual 1 KiB reads on a worker thread. It exercises
+the reader and the adapter without the kernel's TCP work. The first six
+runs per variant (`short`) tested the separate allocation. The follow-up
+(`short_repeat`) rotated the order of all three variants over six rounds.
+The TCP and paused cases were repeated as above in the same follow-up.
+
+| Follow-up | Original | Separate copies | Recycled (final) |
+| --- | ---: | ---: | ---: |
+| Short read instructions | 309,338,878 | 84,550,194 | 57,691,875 |
+| Short read switches | 3,848.5 | 28 | 19 |
+| Short read ms | 22.67 | 5.21 | 3.40 |
+| TCP receiver instructions | 87,354,887 | 80,027,229 | 72,366,227 |
+| TCP receiver switches | 1,284 | 931.5 | 722.5 |
+| TCP transfer ms | 25.46 | 26.96 | 22.91 |
+| Paused heap bytes | 71,335,280 | 2,603,888 | 2,616,240 |
+| Paused stack KiB dirty + swapped | 64 | 64 | 64 |
+
+Against the original, the ready short-read workload used 5.36× fewer
+instructions and 203× fewer switches. Paused heap fell 27.3×. TCP
+throughput rose from 2,514 to 2,793 MiB/s, while instructions and switches
+improved only 1.21× and 1.78×. The two TCP series show substantial host
+variation. Cross-series timing comparisons are unreliable.
+
+## CONNECT-TCP capsule decoding
+
+Build the capsule example (`crates/tunnel-connector/examples/capsule_cost.rs`)
+with both implementations and identical flags. For the local comparison,
+the optimized probe included the production capsule source directly and
+linked the same release dependencies. Repeat in alternating order.
+
+```sh
+cargo build --release --locked -p tunnel-connector --example capsule_cost
+/usr/bin/time -l "$CARGO_TARGET_DIR/release/examples/capsule_cost"
+"$CARGO_TARGET_DIR/release/examples/capsule_cost" paused
+```
+
+The probe reads 65,536 DATA capsules of 1 KiB each from an in-memory source
+into a reusable 16 KiB destination. It checks each length and the last
+payload. Six pairs gave median retired instructions of 175,728,078 →
+57,098,517 (3.08×) and total switches of 72 → 55 (1.31×). The scheduler
+counts varied widely on this shared host. There is no socket or TLS in
+this probe.
+
+The span between live stack locals in main and the inner read callback
+was 16,985 → 1,249 bytes (13.6×) across all pairs. The output capacity
+passes through black_box so the optimizer must retain the small-read
+fallback. The span depends on compiler frame layout and excludes deeper
+calls. In a separate paused snapshot after one read per 1,024 decoders
+sharing a synthetic source slice, live heap fell from 1,545,232 to 185,360
+bytes (8.34×). Whole-process touched stack was 32 KiB on both sides.
+
+The decoder uses the caller's unfilled space for large reads. When the
+data fills the remainder of the input, it moves only the payload over
+the header. Coalesced capsules, fragmented headers and datagrams still
+use the incremental parser. Destinations below 512 bytes use a bounded
+512-byte staging buffer and may need more underlying reads than before.
+
+## Local commands
+
+Use two release binaries built with matching dependencies and flags. Run
+[the macOS sampler](../scripts/exit_resource_profile.py) from the repository.
+
+```sh
+python3 -IB scripts/exit_resource_profile.py /path/to/before /path/to/after --pairs 7 --snapshots 3
+```
+
+It compares standard output and requires successful exit on version, help
+and a local check of the M1 example. Timed processes run to completion.
+Separate processes wait on a full output pipe during memory sampling,
+then finish and undergo the same output comparison. Stack figures count
+dirty and swapped pages across the whole process at the output boundary.
+Page rounding, runtime startup and dynamic loading matter for these short
+commands.
+
+Both entry points linked the same release dependencies on macOS arm64.
+The original entry point was recompiled from the saved source with the
+candidate's Rust compiler arguments and dependencies because the shared
+protocol sources changed mid-build. Both builds reported a failed optional
+debug-symbol stripping step. All seven timing pairs and three snapshot
+pairs per command produced identical standard output.
+
+| Command | Metric | Original median | New median | Before / after |
+| --- | --- | ---: | ---: | ---: |
+| version | instructions retired | 41,735,686 | 39,121,246 | 1.07× |
+| version | switches | 62 | 22 | 2.82× |
+| version | heap bytes | 214,528 | 84,816 | 2.53× |
+| version | stack KiB dirty + swapped | 272.0 | 64.0 | 4.25× |
+| help | instructions retired | 42,755,230 | 40,493,002 | 1.06× |
+| help | switches | 79 | 36 | 2.19× |
+| help | heap bytes | 222,720 | 93,008 | 2.39× |
+| help | stack KiB dirty + swapped | 272.0 | 64.0 | 4.25× |
+| config | instructions retired | 42,278,291 | 40,937,385 | 1.03× |
+| config | switches | 48 | 17 | 2.82× |
+| config | heap bytes | 215,392 | 85,680 | 2.51× |
+| config | stack KiB dirty + swapped | 288.0 | 64.0 | 4.50× |
+
+The synchronous commands no longer create worker threads or construct
+unrelated async command futures. The process still pays for executable
+startup, framework loading and the configured crypto provider. The
+whole-process measurements remain below 5× on all four metrics.
+
+## Authenticated traffic and validation
+
+On 30 December 2026 the local Redis-backed M1 check passed with 5 clients,
+22 echoes and 2 proxy connections. M2 passed the accelerated three rotations
+(1,048 records), the fault sequence and three actual 300-second rotations
+(109,242 records, equal sent and received counts). These gates used the
+shared working tree while other changes were in progress. They are local
+acceptance evidence, not an isolated performance comparison or hosted CI.
+
+During the default gate, 809 process observations over 817.8 seconds
+averaged 324.1 million retired instructions and 2,437 context switches
+per second. Median RSS was 33,947,648 bytes. The process included both
+ends of the debug harness and used 11–12 threads. The external Redis
+process was excluded. Sampling started after startup and ended before
+shutdown. The rates use deltas of Darwin's `ri_instructions` and
+`pti_csw` counters divided by monotonic elapsed time. They cannot be
+compared to the release component measurements above.
+
+For a scheduling sensitivity check, run the same debug harness with an
+isolated test Redis and `TOKIO_WORKER_THREADS=10` or `1`. Three alternating
+pairs of `verify-m2` all passed. Median switches per record went from
+24.90 to 14.31 with one worker, but median instructions per record rose
+from 4.74 million to 5.00 million. Median records per run were 1,172 and
+1,197 respectively. The timing includes harness setup and teardown.
+This experiment did not justify a global worker-count change.
+
+### Follow-up on the shared checkout
+
+After the short-frame and capsule changes, the disposable Redis M1 run
+passed (5 clients, 22 echoes, 2 proxy connections). The accelerated
+M2 run passed 3 rotations with 951 records and the fault run passed all
+7 injections. The first default-interval attempt ended when the consumer
+stream closed at record 41,184. Its second heap snapshot completed in the
+same second as the failure. External counters showed three consecutive
+intervals of roughly one second with no instruction or switch progress
+just before exit. A profiler pause is plausible. Causality is unproven.
+
+That failed debug run had 2,501,088 and 2,527,072 live heap bytes, with
+3,408 and 4,368 KiB of dirty plus swapped stack respectively. These
+observations include the harness, the proxy and both endpoints. The
+main thread alone touched 1,440 KiB in a separate early observation.
+Disassembly of this unoptimized build shows large stack probes in the
+harness (360 KiB in the M2 run future, 244 KiB in run_scenario) and
+144 KiB in the exit's run_m2_session future. Stack probe sizes cannot
+be added to infer a process peak or extrapolated to a release build.
+
+Keep live memory inspection separate from acceptance. The paired script
+now requests macOS forked snapshots for the paused probes. One smoke
+pair reproduced the 71,335,280 and 2,616,240 byte totals and 64 KiB
+stack on both sides.
+
+Running the same debug binary directly with `verify-m2-default` against
+fresh disposable Redis, without attaching inspection tools, passed all
+three real 300-second rotations. The relay emitted and received 115,012
+records with zero replayed frames. The process reported two records during
+freeze and one during the held freeze. This result confirms the
+uninstrumented behavior on that local binary. It does not resolve the
+profiled failure or establish a performance ratio for authenticated M2.
+
+Local verification used Rust 1.100.1. Formatting and strict workspace
+Clippy passed. One workspace attempt caught a relay command-size
+assertion updated concurrently from 160 to 152 bytes. Another timed out
+on the Redis lane recovery ping. Both variants of that test passed in
+isolation. The subsequent `cargo test --workspace --locked --no-fail-fast`
+passed with 6,601 passed and 416 ignored, including the corrected relay
+size check and the Redis tests. Ignored tests and hosted CI remain
+outside this evidence.
+
+**Remaining gap.** The 5× target for a 64 KiB stack snapshot would be
+12.8 KiB, below one 16 KiB page on this host. The 32 KiB capsule
+snapshot has the same constraint. Keep whole-process results distinct
+from changes to stack depth. The next section measures both servers under authenticated
+release traffic.
+
+## Authenticated release comparison
+
+The [macOS probe](../scripts/auth_resource_profile.py) uses the local
+[echo fixture](echo-performance.md). It starts fresh relay and exit
+processes, disposable loopback Redis, a TLS forwarder and synthetic
+credentials. Use Python 3.11+ linked to OpenSSL 3.5+, the OpenSSL CLI,
+Redis and websockets 15+. The local run used Python 3.13.15, websockets
+16.1.1, macOS arm64 and the pinned Rust 1.100.1 on a shared 10-core host.
+
+```sh
+cargo build --release --locked -p tunnel-relay -p tunnel-exit-node -p tunnel-mcp-fixture
+python3 -IB scripts/auth_resource_profile.py "$CARGO_TARGET_DIR/release" --streams 32 --size 16384 --rounds 256
+python3 -IB scripts/auth_resource_profile.py "$CARGO_TARGET_DIR/release" --streams 8 --size 1024 --rounds 2048 --timing-only
+```
+
+Run with `TOKIO_WORKER_THREADS` unset and with it set to `1` for both
+servers. Keep the default 4 MiB queue. The [30 raw runs](auth-resource-samples.csv)
+include three repetitions per setting, reversing order for the second
+round and rotating it for the third. All responses had to match the
+canary, stream, sequence and payload. Each round waits for one complete
+reply on every stream. The probe checks for one session, two sockets,
+the expected stream count and empty queue and replay counters before and
+after the timed work and after closing.
+
+The probe warms up for eight rounds. It differences Darwin
+`ri_instructions` and `pti_csw` over just the measured rounds, excluding
+startup, warm-up, client, Redis and forwarder. The memory run separately
+samples live malloc bytes and dirty plus swapped stack pages via forked
+snapshots after replies drain with all streams open. These snapshots
+measure retained memory. They can miss transient peaks. The timing-only
+run omits memory sampling. For each run, sum the two servers before
+computing the median. Latencies measure individual exchanges in the
+Python client. Throughput includes the barrier between rounds.
+
+- **Head** used the clean `1b1c6975` sources.
+- **Control** used the local Rust source and manifest changes captured on
+  30 December 2026, including concurrent protocol, transport, allocation
+  and echo changes and the earlier exit optimizations. Both source sets
+  used their own locked manifests. Optional debug stripping failed on
+  both because rust-objcopy could not load libLLVM.
+- **Candidate** used the same control snapshot with only the two CLI
+  entry points changed. Large command futures are constructed in a
+  separate stack frame released before polling. The exit CLI uses the
+  calling thread when explicitly configured with `TOKIO_WORKER_THREADS=1`,
+  matching the relay. Automatic worker selection is unchanged.
+
+### 32 streams, 16 KiB each, 8,192 verified exchanges
+
+| Build | Workers | Instructions/exchange | Switches/exchange | Heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Head | auto | 859,432 | 5.315 | 6,333 | 2,048 | 2,305 | 2.51 | 77.97 |
+| Control | auto | 773,040 | 4.933 | 3,410 | 1,696 | 11,992 | 1.39 | 3.04 |
+| Candidate | auto | 765,532 | 4.749 | 3,399 | 1,552 | 11,279 | 1.35 | 5.16 |
+| Control | 1 | 711,188 | 1.673 | 3,168 | 560 | 12,025 | 1.37 | 2.81 |
+| Candidate | 1 | 704,065 | 1.137 | 3,182 | 352 | 12,299 | 1.33 | 2.92 |
+
+With one worker on both sides, the CLI changes alone reduced stack use
+1.59× and context switches 1.47×. Each server touched 176 KiB in the
+candidate. Heap rose by 14 KiB and instructions fell about 1%. At automatic
+sizing the candidate had lower throughput and higher p99 than the control.
+The control p99 ranged from 2.97 to 18.82 ms. The candidate ranged from
+3.52 to 8.37 ms. These local timings do not establish a stable latency
+improvement. Head to single-worker candidate reduces stack 5.82×, but
+includes changing worker count and the other work in the checkout.
+
+### 8 streams, 1 KiB each, 16,384 verified exchanges
+
+| Build | Workers | Instructions/exchange | Switches/exchange | Exchanges/s | p50 ms | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Head | auto | 371,829 | 5.781 | 10,154 | 0.315 | 0.896 |
+| Control | auto | 323,109 | 5.443 | 12,890 | 0.312 | 1.053 |
+| Candidate | auto | 334,996 | 5.769 | 15,109 | 0.286 | 0.636 |
+| Control | 1 | 267,555 | 2.953 | 15,125 | 0.262 | 0.778 |
+| Candidate | 1 | 264,238 | 2.680 | 15,887 | 0.246 | 0.970 |
+
+The one-worker candidate increased p99 for small exchanges against the
+same-worker control. Automatic sizing increased instructions and switches
+for this case. Neither workload establishes a 5× reduction across all
+four counters. Future trials should isolate per-record relay work and
+per-stream retained allocations. In the 32-stream single-worker candidate,
+the relay accounted for about 447,455 instructions per exchange and
+2,327 KiB live heap, compared with 256,116 and 854 KiB at the exit.
+
+### Release sampling and verification
+
+A separate four-second macOS `sample` of the one-worker candidate relay
+during a 32-stream, 16 KiB run found 1,755 samples in condition-variable
+waits, 562 in kevent, 378 in writev, 202 in recvfrom and 142 in memmove.
+The driver verified 24,640 exchanges over the entire run. These are
+wall-time samples across threads, including idle threads. They guide
+investigation of I/O and copies and cannot attribute instruction counts.
+
+Formatting, strict workspace Clippy and both Python counter tests passed.
+With `TOKIO_WORKER_THREADS=1`, Cargo ran 50 exit CLI and 16 reconnect
+tests successfully. The new regression exercises small and large
+commands across a yield. Disk space fell below 750 MiB during the full
+workspace build, so the run stopped before all tests could start. The
+subsequent binary-only build also needed recompilation and was stopped.
+Running the completed workspace test executables directly with one
+worker passed 20 relay CLI, 50 exit CLI, 7 signal shutdown and 16
+reconnect tests. These overlap the focused Cargo runs.
+
+After freeing build space, the first full run hit a prompt-credit
+regression during concurrent edits. The retry also exposed a stale
+reference to the removed recovery snapshot map. Recovery now uses
+the already validated roster positions to apply acknowledgements only
+after every stream passes validation. All 5,142 workspace library tests
+passed, including prompt credit and the invalid-later-stream recovery
+regression. The next full workspace run passed 6,617 tests with 416
+ignored. These counts overlap. The checkout changed during validation,
+so these are local runs and do not certify a single published revision.
+
+Local Redis acceptance passed M1, three accelerated M2 rotations
+(1,212 records), seven injected faults and three 300-second rotations
+(114,999 records emitted and received, zero replay). After the full
+workspace test, strict Clippy flagged fixed-width iteration in the new
+resume encoder. Switched to eight-byte array chunks, preserving the
+five-byte terminal suffix. Final formatting, strict workspace Clippy,
+237 protocol library tests and three Python probe tests passed.
+
+### Retained heap and kernel calls
+
+For a second snapshot, pass `--after-close` to the authenticated probe.
+It waits 650 ms after closing consumers and requires zero streams,
+one session, two device sockets and no queue or replay debt before and
+after sampling. The difference includes teardown and allocator effects.
+It is not a peak measurement. The timing interval now records Unix
+and Mach system calls independently of context switches. The original
+30 runs predate these additional counters.
+
+A diagnostic run used the unoptimized workspace binaries with debug
+information disabled, one worker, 32 streams, 16 KiB bodies, 32 timed
+rounds and a separate disposable Redis. Repeat with the debug binary
+directory and `--redis-transport` set to each value below. Each row is
+one successful run on a shared host. The last two add `--device-quiet-tls`.
+An initial quiet run failed the pre-timing settled check and was excluded.
+The probe now reports the individual gauges on failure. All five runs
+recorded zero Mach calls in the timed window.
+
+| Redis lanes on redis-transport | Quiet device TLS | Open heap KiB | Closed heap KiB | Unix calls/exchange | Instructions/exchange | Switches/exchange |
+|---|---|---:|---:|---:|---:|---:|
+| off | no | 3,107 | 2,434 | 11.91 | 3,590,797 | 2.43 |
+| maintenance | no | 3,000 | 2,329 | 12.25 | 3,600,109 | 1.44 |
+| authorization | no | 2,848 | 2,083 | 12.33 | 3,602,760 | 1.14 |
+| authorization | yes | 2,775 | 2,075 | 12.21 | 4,308,362 | 0.60 |
+| authorization | yes | 2,793 | 2,061 | 12.21 | 4,313,704 | 0.89 |
+
+About 78% of the default heap remained after consumer closure. A separate
+eight-stream allocation trace with `MallocStackLoggingNoCompact` and
+`malloc_history -allBySize -forkCorpse` showed Redis connection setup
+allocating TLS client caches and framed read/write buffers, and 32 KiB
+for the Tokio event array in each process. Allocation stacks locate
+candidates but do not establish how much remains live. Switching Redis
+lanes alone was insufficient. The quiet device option also cost more
+instructions here. No Redis or TLS defaults changed. Keep these debug
+diagnostics separate from the release comparisons above.
+
+### I/O and TLS record experiments
+
+On 2026-12-30 the control used a frozen copy of the working tree based
+on `1b1c6975`, including uncommitted changes since the earlier release
+comparison. All three builds used Rust 1.100.1, the same lockfile,
+release settings, a 4 MiB queue, one worker per server and the same
+authenticated fixture on a shared arm64 Mac. The [60 runs](io-resource-samples.csv)
+include the following temporary variants. Neither change was retained.
+
+- **control** kept Tokio's 1,024-event batch and 4 KiB exit reads.
+- **io** added `.max_io_events_per_tick(128)` to the current-thread
+  runtime builders in the relay and exit CLIs. The multi-worker builders
+  were unchanged.
+- **read** added a 16 KiB WebSocket read size for the exit's data
+  subprotocol to **io**, keeping 4 KiB for control.
+
+With 32 streams, 16 KiB bodies and 256 rounds, use `--after-close`.
+These are medians of three runs, rotating build order. Memory columns
+sum both processes before taking the median. Instructions, switches
+and Unix calls are per verified exchange.
+
+| Build | Instructions | Switches | Unix calls | Open heap KiB | Closed heap KiB | Touched stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| control | 715,679 | 1.191 | 14.52 | 3,161 | 2,396 | 352 | 10,808 | 1.45 | 2.87 |
+| io | 708,595 | 1.341 | 14.23 | 3,097 | 2,340 | 352 | 9,788 | 1.72 | 2.61 |
+| read | 715,756 | 1.505 | 14.25 | 3,133 | 2,370 | 352 | 7,762 | 2.17 | 4.06 |
+
+The event array saved about 65 KiB with streams open. Four longer
+8-stream, 1 KiB runs of 8,192 rounds each measured 16,518 versus 15,175
+exchanges/s and 0.621 versus 0.800 ms p99 for control versus io.
+At 64 streams with 16 KiB bodies and 128 rounds, four runs measured
+8,651 versus 11,851 exchanges/s and 13.11 versus 6.10 ms p99.
+These are timing-only runs. The host was busy, variance was large
+and the direction depended on concurrency. Retain the current defaults.
+The 160-stream attempts on both builds received HTTP 429 at admission
+and are excluded. The default device cap stays at 64. A separate check
+on the experimental runtime queued one datagram on each of 193 loopback
+sockets before awaiting reads in reverse order. All arrived within the
+five-second deadline. This tests readiness across polls only.
+
+#### How much work scales with bytes?
+
+The rows tagged `curve` in the same CSV use the control only. Keep 32
+streams and 128 rounds for every body size and use `--timing-only`.
+Compare the medians with a separate in-memory record probe (`crates/tunnel-transport/examples/record_cost.rs`)
+using the workspace's consumer server configuration, an ephemeral
+certificate and rustls TLS 1.3 with AWS-LC. The probe sends three bodies
+between two in-memory endpoints per iteration. That gives three TLS
+writes and three corresponding reads at the application level, covering
+the aggregate plaintext volume processed by the relay and exit. It
+checks the sequence, direction and bytes of every transfer. Handshake
+and 16 warm-up iterations finish before the parent starts measuring.
+
+```sh
+cargo build --release --locked -p tunnel-transport --example record_cost
+python3 -IB scripts/record_cost.py "$CARGO_TARGET_DIR/release/examples/record_cost"
+for bytes in 12 1024 4096 16384 32768 65536; do
+  TOKIO_WORKER_THREADS=1 python3 -IB scripts/auth_resource_profile.py \
+    "$CARGO_TARGET_DIR/release" --streams 32 --size "$bytes" --rounds 128 --timing-only
+done
+```
+
+Build the server binaries as above. Repeat the network loop in reverse
+order, then in order 4096, 16384, 12, 32768, 1024, 65536. The record
+probe runs three repetitions itself. [Raw record samples](tls-record-samples.csv)
+include the negotiated suite. Each cell below is retired instructions
+per iteration, with 4,096 verified iterations per sample.
+
+| Body bytes | Authenticated exchange | In-memory TLS comparison | 5× budget from exchange |
+|---:|---:|---:|---:|
+| 12 | 183,120 | 14,397 | 36,624 |
+| 1,024 | 203,020 | 34,737 | 40,604 |
+| 4,096 | 292,929 | 102,193 | 58,586 |
+| 16,384 | 709,242 | 384,607 | 141,848 |
+| 32,768 | 1,178,180 | 730,697 | 235,636 |
+| 65,536 | 2,204,488 | 1,422,922 | 440,898 |
+
+This comparison includes vector I/O, rustls buffering and byte checks.
+It omits the consumer process, WebSocket and tunnel framing, canary,
+acknowledgements, real sockets and runtime scheduling. It uses a single
+connection and record boundaries can differ. The ratio cannot attribute
+an exact share of production instructions to TLS or establish a lower
+bound. At 16 KiB the comparison alone uses 2.71 times the 5× budget.
+Prioritize reducing repeated copies and record processing on bulk data
+alongside dispatch and wakeups on small messages. Preserve the existing
+authentication, encryption, replay and flow control contracts.
+
+Formatting, strict workspace Clippy and the three counter tests passed
+for this experiment. The debug probe verified 64 iterations each at
+12 and 65,536 bytes and rejected 65,537 bytes. A fresh workspace test
+build stopped at 859 MiB free during compilation. The earlier full
+pass predates this probe. No production runtime tuning from these
+experiments was applied.
+
+### Credit-blocked output selection
+
+The exit now counts consecutive DATA entries for the first stream in
+its pending output queue. Credit and replay room are per stream. When
+the first DATA cannot leave, one check covers that whole prefix and
+the first blocked ID needs no tree allocation. The search still examines
+other streams and all terminals. FIN stays behind its DATA. RESET can
+still cancel unsent bytes once peer credit runs out. No payload, permit
+or ACK moves during selection.
+
+The count is a conservative hint. Enqueuing a different stream or a
+terminal ends the run. A failed reservation restores the original
+position, as does an unsent suffix. Removing the head can expose a new
+run. The queue recomputes the count when the previous run ends.
+`blocked_run_preserves_order_across_refusal_partial_credit_and_a_new_head`
+checks the emitted frames, the retained charge, sibling eligibility and
+both terminal kinds across these transitions.
+
+#### Reproduce the scheduler measurement
+
+Use two release test binaries from the same snapshot with the same
+`credit_blocked_output_cost` test. The baseline uses the old linear
+`next_pending_output` loop with a temporary `BTreeSet` and the original
+deque. The candidate includes the queue changes in `m2_runtime/mod.rs`,
+`data_io.rs` and `streams.rs`. Only the candidate needs the regression
+that refers to the new count. The measured snapshot was the local
+checkout based on `1b1c6975` on 2026-12-30. For each build use the
+executable path printed by Cargo. Preserve the first executable before
+rebuilding in the same target directory.
+
+```sh
+cargo test --release --locked -p tunnel-exit-core --lib --no-run
+python3 -IB scripts/output_queue_profile.py "$BASELINE_BINARY" "$CANDIDATE_BINARY"
+```
+
+The [sampler](../scripts/output_queue_profile.py) runs five pairs in
+alternating order on macOS. Each process runs a single Tokio test.
+It exhausts the first stream's send credit with an actual frame and
+then seeds 127 deferred 1 KiB DATA entries. The first phase calls the
+writer progress function 100,000 times, asserting that it stays idle
+without draining or increasing the backlog. The second phase appends a
+ready 1 KiB sibling, selects it 100,000 times without consuming it, then
+checks that only its expected frame leaves. The timed phases include
+their pipe barriers and assertions. The first three pairs also measure
+retained memory after the first phase, outside both timing intervals.
+Normal test runs perform the checks once without the profiling barriers.
+
+| Median of five runs | Baseline | Candidate | Reduction |
+|---|---:|---:|---:|
+| Instructions per idle check | 4,501.8 | 371.4 | 12.12× |
+| Instructions per sibling selection | 4,414.6 | 268.0 | 16.48× |
+| Time for 100,000 idle checks | 22.09 ms | 1.78 ms | 12.42× |
+| Time for 100,000 sibling selections | 21.76 ms | 1.26 ms | 17.32× |
+
+The [paired samples](blocked-output-samples.csv) recorded one median
+context switch per 100,000 checks in both phases on both builds. The
+whole test processes each retained 286,608 heap bytes and 80 KiB of
+dirty plus swapped stack. Snapshots cannot measure short-lived
+allocations during the scan. The instruction result applies to the
+blocked backlog only. It does not establish a 5× reduction in any
+whole-server metric or in a queue of interleaved streams.
+
+#### Verification and rotation storage
+
+A concurrent change to share commit proofs exposed a large variant in
+the protocol handover enum. The scheduled attempt now stores its phase
+inline and allocates the pair of side fences only when quiescing. It
+releases the pair when both proofs have moved to the commit. The
+candidate readiness, per-direction fence checks and commit decision
+remain unchanged. The blocked-queue benchmark predates this separate
+storage change.
+
+Local release tests passed 604 exit-core cases. A subsequent debug run
+passed 604 exit-core, 248 protocol and 1,565 relay-engine tests. The
+counts overlap. Formatting and strict workspace Clippy passed. M1,
+three accelerated rotations with 1,248 records and seven injected faults
+passed against disposable Redis. The default M2 run passed three
+300-second rotations with 114,799 records emitted and received and
+zero replay. These runs cover their respective builds. Other edits to
+rotation and the session loop continued while the gates ran.
+
+The full workspace build first encountered a concurrent API change and
+then stopped under disk pressure. The latest workspace-wide library
+retry stopped during compilation with 863 MiB free. This leaves the
+complete workspace rerun outstanding. The local toolchain also reported
+that rust-objcopy failed to strip some binaries. The executables still
+ran. No hosted CI result was collected.
+
+### Local echo stream storage
+
+The local upgrade now shares the registration before creating the
+callback. The read loop borrows the WebSocket and cleanup guard. The
+relay pins one mailbox write and passes a reference through pacing.
+The local loop drops that future before sending the response. Admission
+is still claimed inside the callback after checking peer readiness.
+Both ingress paths keep the same timeout, cancellation and flight limits.
+
+The control was a 30 December working snapshot over `1b1c6975`.
+The candidate changed only `actor/handle.rs` and `http/consumer.rs`
+in tunnel-relay-engine as described above. Build each source set with
+the pinned toolchain and save the three executables in separate
+directories. On macOS with Python 3.13 and websockets 16.1.1, run
+the following for each size in order, switching which build goes first
+in the second of three pairs. Use a fresh fixture per invocation.
+
+```sh
+cargo build --release --locked -p tunnel-relay -p tunnel-exit-node -p tunnel-mcp-fixture
+TOKIO_WORKER_THREADS=1 python3 -IB scripts/auth_resource_profile.py "$bin_dir" \
+  --streams 64 --size 1024 --rounds 256 --after-close
+TOKIO_WORKER_THREADS=1 python3 -IB scripts/auth_resource_profile.py "$bin_dir" \
+  --streams 32 --size 16384 --rounds 256 --after-close
+```
+
+[All twelve runs](stream-resource-samples.csv) verified 147,456 exchanges.
+Each column is the median of three runs. Sum relay and exit counters
+within each run before normalizing. Stack measures dirty plus swapped
+stack pages. Open and closed heap are live snapshots after traffic
+settles and after the consumers disconnect, respectively.
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Closed heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 × 1,024 | Control | 205,676 | 1.058 | 4,071 | 2,378 | 368 | 15,677 | 2.243 | 2.868 |
+| 64 × 1,024 | Candidate | 193,406 | 0.997 | 3,873 | 2,383 | 352 | 19,119 | 1.661 | 2.692 |
+| 32 × 16,384 | Control | 712,164 | 1.148 | 3,137 | 2,381 | 368 | 9,704 | 1.716 | 2.858 |
+| 32 × 16,384 | Candidate | 714,500 | 1.094 | 3,050 | 2,385 | 352 | 9,777 | 1.718 | 2.605 |
+
+A separate release allocation trace used eight streams, 1,024 bytes,
+16 rounds and one worker. Enable `MallocStackLoggingNoCompact=1` for
+the fixture and run `malloc_history "$relay_pid" -q -allBySize -forkCorpse`
+while the streams are open. The eight Tokio task allocations for
+`echo_stream_with_place` fell from 48,128 to 23,552 bytes in total,
+saving 3,072 bytes per stream. Closed heap changed by less than 6 KiB.
+The 64-stream candidate had one run with almost no open heap saving.
+Bulk throughput ranged from 6,054 to 14,486 exchanges/s on the shared
+host and median instructions increased 0.33%. Timing and switches
+remain noisy. None of the four whole-server metrics reached 5×.
+
+Formatting, strict workspace Clippy and all 1,567 relay-engine library
+tests passed locally, including the burst timeout and cancellation
+test. Redis acceptance passed M1, three accelerated rotations with
+1,213 records, seven injected faults and three 300-second rotations
+with 119,555 records sent and received. Both continuous runs reported
+zero replay. Concurrent changes triggered rebuilds between gates.
+These checks cover the local builds used for each gate. The separate
+workspace test retry stopped during compilation with 737 MiB free.
+No workspace test result was available from that retry.
+
+### Redis lane queue storage
+
+A trace of the local relay showed eleven Redis batch queues. Tokio
+reserves a block of message slots even for a quiet lane. Each slot
+now holds a pointer. The producer allocates the request only after
+reserving capacity. A lone request stays in that allocation while its
+reply is pending. Additional commands share one Redis pipeline. An
+explicit caller pipeline still runs alone. The 256-entry queue,
+64-command limit, deadline checks, ticket claims, silence handling
+and two outstanding batches are unchanged. The cost is an allocation
+per queued request and potentially higher heap when all slots are full.
+
+Using the same eight-stream allocation trace as above, count the initial
+Tokio channel and block allocations under `redis::batch` for `Waiting`
+(control) and `Box<Pending>` (candidate). The block went from 4,640
+to 288 bytes and the channel stayed at 640. Combined initial queue
+storage fell **5.69×**, from 58,080 to 10,208 bytes across eleven lanes.
+This excludes queued work, driver tasks, Redis buffers and TLS.
+
+Repeat the [local stream procedure](#local-echo-stream-storage) with
+the same release options, three pairs, one worker per process, a 4 MiB
+queue and the default Redis client. This control captured the working
+sources over `1b1c6975` at 04:58 on 30 December 2026 AEST. For this
+comparison only `crates/tunnel-catalog/src/redis/batch.rs` differed,
+with the control file from `1b1c6975`. Other working tree changes make
+earlier tables unsuitable as direct controls.
+
+[All twelve server samples](redis-batch-resource-samples.csv) verified
+147,456 timed authenticated exchanges. The medians use the same units
+and aggregation as the local stream comparison.
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Closed heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 × 1,024 | Control | 186,354 | 1.465 | 3,783 | 2,374 | 352 | 22,132 | 1.642 | 3.472 |
+| 64 × 1,024 | Candidate | 181,257 | 1.085 | 3,706 | 2,295 | 352 | 24,221 | 1.527 | 2.397 |
+| 32 × 16,384 | Control | 683,606 | 1.255 | 3,006 | 2,389 | 352 | 13,355 | 1.193 | 2.684 |
+| 32 × 16,384 | Candidate | 683,818 | 0.906 | 2,925 | 2,308 | 352 | 14,470 | 1.067 | 2.354 |
+
+Most of the heap difference persisted after closure. Admission happens
+before timing and steady traffic need not query the catalog per echo.
+Scheduling and load varied on the shared host. These switch and latency
+differences cannot be attributed reliably to the queue change.
+
+#### Direct Redis lane measurements
+
+[Lane samples](redis-lane-resource-samples.csv) use the catalog tests'
+duplex Redis fixture and paused Tokio time. This includes the test
+process, mock server, its history of batch lengths and the runtime's
+timer work. Compare only within a concurrency level. After 64 warm-up
+batches each process verifies 32,768 timed ECHO replies. The script
+samples process counters across the timed interval and live memory
+before teardown. Three sets of three pairs each used control first,
+candidate first, then control first. Medians of the nine runs per
+build and concurrency level follow.
+
+| Concurrent | Build | Instructions/command | Switches/command | Heap KiB | Stack KiB | Commands/s |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | Control | 75,674 | 3.072 | 693.25 | 96 | 18,650 |
+| 1 | Candidate | 74,366 | 3.106 | 683.67 | 96 | 16,183 |
+| 4 | Control | 27,118 | 0.752 | 309.39 | 96 | 86,330 |
+| 4 | Candidate | 27,018 | 0.751 | 299.81 | 96 | 88,668 |
+
+The single-command path used fewer instructions in seven pairs and
+was slower in five. Median paired throughput fell 5.3%. The first
+three pairs ran much faster than the six repeats, where medians were
+13,851 and 13,852 commands/s. At four concurrent commands, median
+paired throughput rose 0.9%. Neither case establishes a consistent
+speedup. Both saved 9,808 live bytes. Stack stayed flat. Whole-server
+targets remain open.
+
+To repeat on macOS, in each disposable source copy insert the contents
+of the Rust probe (`scripts/redis_lane_profile.rs`) just inside the
+closing brace of the `tests` module in `batch.rs`. Build with
+`cargo test --release --locked --lib -p tunnel-catalog --no-run`.
+Save each test executable before rebuilding. Run the command below
+three times with the two saved paths in order. The driver starts
+each test with its own input and output pipes and checks teardown.
+
+```sh
+python3 -IB scripts/redis_lane_profile.py "$control_test" "$candidate_test"
+```
+
+#### Redis queue verification
+
+Formatting and strict workspace Clippy passed locally. The release
+catalog library passed 190 tests with five ignored. The five suites
+`redis_lane_reconnect`, `redis_authority_lost_reply`,
+`redis_connection_stage`, `redis_catalog` and `redis_maintenance_queue`
+passed 42 tests with `--include-ignored --test-threads=2` against
+disposable loopback Redis. A concurrent catalog refactor left the
+fleet fixture using a removed namespace field. It now uses the same
+accessor as the rest of the catalog.
+
+After disk pressure stopped the initial acceptance build, a separate
+`cargo build --locked --release --workspace --bins` succeeded. With
+`TEST_REDIS_URL` set to a new disposable primary, the release
+`tunnel-test-harness` passed `verify`, `verify-m2` (1,356 records),
+`verify-m2-faults` (seven faults) and `verify-m2-default` (128,200
+records over three 300-second rotations). Both traffic runs received
+every record with zero replay. The default run logged four proxy
+connection resets. The summary and exit status passed. No cause was
+established for the resets. Other edits continued in the checkout.
+The full workspace test rerun remains outstanding due to disk limits.
+
+### Stack use by thread and phase
+
+Use the optional breakdown to distinguish stack pages already touched
+by startup from changes after serving consumers. Repeat for both builds
+with the same flags. The extra pre-client snapshot can change how long
+idle worker threads remain alive. Keep these runs separate from earlier
+timings.
+
+```sh
+TOKIO_WORKER_THREADS=1 python3 -IB scripts/auth_resource_profile.py "$bin_dir" \
+  --streams 32 --size 16384 --rounds 256 --stack-details --after-close
+python3 -IB scripts/test_auth_resource_profile.py
+```
+
+For each server, `before_open` samples the ready fixture with no
+benchmark clients. The main entry samples open streams after traffic
+settles. `after_close` requires zero streams again. The profiler checks
+for one device session, two device sockets and zero queued or replay
+bytes. No memory probes run inside the timed exchange interval.
+
+Each `stack_kib_by_thread` entry sums dirty and swapped pages for a
+vmmap thread index within one snapshot. Indices can change across
+snapshots. Regions without a thread label appear under `unattributed`.
+The profiler reads the VM page size from the same report, excludes
+guards and rejects any mismatch with the overall stack page count.
+This reports pages touched and still dirty or swapped at sampling
+time. It cannot identify the deepest call chain, capture departed
+threads or measure exact live bytes in a frame.
+
+On arm64 macOS with 16 KiB pages, a release Rust process waiting for
+stdin reported 32 KiB. A second process parked two additional threads
+at a barrier, keeping 128 KiB and 256 KiB local arrays live across
+the wait via `std::hint::black_box`. The three thread regions measured
+32, 144 and 272 KiB. The previous summary method independently reported
+448 KiB. Both probes agreed on two runs and five Python tests passed.
+These are calibration runs. Neither establishes a server improvement.
+
+### Handshake and session stack use
+
+After disk space became available, both builds used the same working
+tree snapshot based on `1b1c6975` from 30 December 2026 at 07:36 AEST.
+It includes concurrent edits and predates moving StreamQueue to
+tunnel-protocol. The control already included the CLI changes above.
+The candidate builds the relay startup and exit connection futures in
+separate functions and pins each on the heap. It also pins the exit
+upgrade inside the original absolute deadline and pins the session
+before spawning it. Cancellation still polls the same connection
+attempt during bounded unwind. These changes add temporary allocations
+that a ready-state heap snapshot can miss.
+
+Build both releases as in the authenticated comparison. Run the
+following for each build, alternating which build runs first by pair.
+Keep one worker per server and the default queue size.
+
+```sh
+for workload in '64 1024' '32 16384'; do
+  set -- $workload
+  TOKIO_WORKER_THREADS=1 python3 -IB scripts/auth_resource_profile.py "$build" \
+    --streams "$1" --size "$2" --rounds 256 --stack-details --after-close
+done
+```
+
+[Raw samples](handshake-resource-samples.csv) record separate relay and
+exit measurements before opening streams, after exchanging verified
+messages and after closing the streams. Each aggregate is the median
+of per-run totals across both servers. The shared host was heavily
+loaded. Two initial attempts at the third pair failed before measurement
+during a heap probe and client connection setup. The local probe timeout
+was extended from 30 to 120 seconds for retries.
+
+Three pairs per workload completed, reversing build order in pair 2.
+Each 32-stream run checked 8,192 exchanges of 16 KiB and each
+64-stream run checked 16,384 exchanges of 1 KiB.
+
+| Streams | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 | Control | 714,304 | 2.818 | 2,957 | 352 | 1,403 | 3.52 | 158.59 |
+| 32 | Candidate | 698,959 | 2.224 | 2,951 | 336 | 4,521 | 2.95 | 21.07 |
+| 64 | Control | 198,245 | 1.820 | 3,722 | 352 | 3,512 | 3.31 | 152.35 |
+| 64 | Candidate | 201,588 | 1.350 | 3,704 | 336 | 1,472 | 6.41 | 203.33 |
+
+The relay stayed at 176 KiB and the exit dropped from 176 to 160 KiB
+in every phase of every pair. This saves one 16 KiB page, or 4.5% of
+the combined touched stack. Ready heap fell by about 22 KiB in both
+workloads. After close, median heap fell from 2,336 to 2,332 KiB at
+32 streams and from 2,373 to 2,304 KiB at 64 streams.
+
+At 64 streams instructions increased in all three pairs, and switches
+increased in two pairs despite the lower overall median. Throughput
+ranged from 1,287 to 13,596 exchanges/s for that candidate alone.
+Startup is outside the timed interval. These runs do not establish
+a steady-state CPU, scheduling or latency gain. At 32 streams the
+candidate's ready heap alone (1,994 KiB) exceeds the entire 591 KiB
+open-heap budget for a 5× reduction against this control. Shrinking
+only per-stream storage cannot meet that target. The relay accounts
+for over 70% of open heap in all six candidate runs.
+
+### Renewal queue storage
+
+A separate ready-state relay trace using `MallocStackLoggingNoCompact`
+and `malloc_history -forkCorpse -allBySize` showed a 10,528-byte Tokio
+block for renewal requests and a 10,496-byte gather allocation. The
+trace also identified per-connection redis-rs TLS caches and framed
+buffers. The latter are outside this change.
+
+Each renewal used to inline twelve strings in each queue slot. Keep
+them together in a box allocated after the semaphore grants admission.
+Start gathering with an empty vector. Pass a single holder's batch
+directly to dispatch, moving its common arguments once. Mixed holders
+still split by full identity. The queue and permit limit remain 256,
+each group still admits at most 32, and the original gathering window,
+lease checks, Redis script and ambiguous write handling are unchanged.
+
+For the isolated arm64 macOS measurement, compile the request types and
+`gather` from both versions of `tunnel-catalog/src/redis/renewals.rs`
+with `rustc -O --edition=2024` against the same locked release Tokio.
+Use a oneshot carrying `Result<bool, ()>` since no reply is sent.
+Keep the sender for each 256-entry channel, pin an async block that
+owns the receiver and awaits gather, and poll it once with
+`Waker::noop()`. Require Pending. Hold all pairs across a stdin wait
+and sample with `memory_counters` from the exit probe. Repeat three
+times, reversing order on the second pair.
+
+With zero queues both programs used 20,336 live bytes. With 128 idle
+queues they used 3,282,992 and 366,640 bytes respectively on every
+run. After subtracting the empty process this is 25,489.5 versus
+2,705.5 bytes per queue, a 9.42× reduction including the harness's
+storage. Request size fell from 328 to 48 bytes. Touched stack was
+32 KiB throughout. This measures a queue component in isolation.
+The authenticated handshake comparison predates this change.
+
+A second probe held 32 queues. After the first poll, enqueue the
+specified number of requests per queue with empty strings, one owned
+permit per request, and retain the reply receivers without polling
+the gather task again. These are whole-probe live bytes, including the
+receiver vectors. All three repetitions agreed and stack remained
+32 KiB. Each admitted request incurs an extra allocation. The benefit
+shrinks as the queue fills. This probe excludes dispatch and Redis I/O.
+
+| Queued per channel | Original bytes | Compact bytes | Reduction factor |
+|---:|---:|---:|---:|
+| 0 | 836,912 | 107,824 | 7.76× |
+| 1 | 842,032 | 123,184 | 6.84× |
+| 32 | 912,688 | 511,280 | 1.79× |
+| 256 | 4,181,296 | 3,722,544 | 1.12× |
+
+#### Local acceptance after renewal changes
+
+The locked debug workspace binaries passed M1 on disposable loopback
+Redis (five clients, 22 echoes, four authorization rejections and
+17 ms revocation). The accelerated M2 run completed three rotations
+with 679 records. The fault sequence injected seven faults, recovered
+four sessions and ended three. The default run completed three real
+300-second rotations with 80,405 records. Both traffic runs had matching
+relay sent and received counts and zero replayed frames. The combined
+accelerated and fault log included four proxy connection resets and
+the default log included three. Neither run had a memory profiler
+attached. These checks cover the shared checkout at build time.
+
+### CPU sampling after the handshake comparison
+
+Use the one-worker handshake candidate with 32 streams, `--timing-only`
+and the usual eight warm-up rounds. At the first counter read, launch
+`sample "$pid" 6 2 -file "$output"` for each server. The 1 KiB run
+completed 1,536 rounds and the 16 KiB run completed 3,072 rounds.
+An earlier 3,072-round small run lost a consumer and was excluded.
+Sampling covers the first six seconds only. It can distort scheduling.
+These are selected leaf counts from the call trees, including blocked
+threads. They do not measure instructions or numbers of system calls.
+
+| Body | Process | kevent | writev | recvfrom | memmove |
+|---|---|---:|---:|---:|---:|
+| 1 KiB | Relay | 1,659 | 93 | 92 | 6 |
+| 1 KiB | Exit | 1,991 | 38 | 15 | 1 |
+| 16 KiB | Relay | 1,085 | 237 | 176 | 75 |
+| 16 KiB | Exit | 1,605 | 105 | 64 | 47 |
+
+At 16 KiB, 17 relay memory move samples appeared under WebSocket input
+and 17 under frame formatting. Eight exit memory moves appeared under
+echo parsing. The two vendored WebSocket frame files matched the
+candidate at the time of inspection. The application framing code
+has since changed. Rebaseline before attributing performance to those
+changes. Small-message samples provide little evidence that optimizing
+copies alone will solve the small-message CPU gap.
+
+### WebSocket scratch size experiment
+
+The immediate unmasked write path requires the full wire frame to fit
+in the read scratch buffer. The 16 KiB response plus length, synthetic
+canary and WebSocket header exceeds the 16 KiB setting. Test whether
+allowing a little extra room pays for itself. Starting from the
+handshake candidate, change only `CONSUMER_WS_READ_BYTES` in
+`crates/tunnel-relay-engine/src/http.rs` from `16 * 1024` to
+`16 * 1024 + 256`. The exit binaries compared byte for byte equal.
+Repeat the handshake protocol, running the 32-stream group first and
+reversing build order in the second of three pairs. The
+[12 samples](ws-room-resource-samples.csv) use `candidate` for the
+unchanged handshake build and `headroom` for the temporary variant.
+
+| Streams | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 | Candidate | 709,861 | 2.051 | 2,933 | 336 | 3,432 | 3.69 | 35.81 |
+| 32 | Headroom | 703,468 | 1.881 | 2,920 | 336 | 3,462 | 3.47 | 25.16 |
+| 64 | Candidate | 173,714 | 1.035 | 3,692 | 336 | 7,017 | 3.27 | 36.73 |
+| 64 | Headroom | 170,351 | 1.047 | 3,696 | 336 | 7,791 | 3.42 | 18.03 |
+
+One of the three pairs at each size used more instructions with the
+larger buffer. The small exchange used more switches in two pairs.
+Bulk Unix calls per exchange fell by 1.15 and 0.92 in the first two
+pairs and rose by 0.68 in the third. The small, inconsistent differences
+do not justify increasing scratch size. Discarded the variant.
+
+### Redis client storage
+
+The redis-rs patch (`vendor/redis/UPSTREAM_PATCH.md`) keeps the
+existing number of independently verified connections. A fresh
+rustls client configuration is created for every Tokio TLS dial, so
+another dial cannot reuse its cached tickets. Disable that cache for
+this one-shot configuration. Start the multiplexed client's empty
+read and write buffers at 1 KiB each. They can still grow. Initial
+allocation size and the Tokio codec's backpressure threshold are
+independent here. The code retains both the default threshold and any
+explicit application override. No change to the Redis transport setting,
+authority, verification or lane admission was required.
+
+#### Authenticated comparison
+
+Repeat the WebSocket experiment's build and run order, keeping the
+original 16 KiB WebSocket setting for both. In the [12 release runs](redis-memory-resource-samples.csv)
+`candidate` means the handshake build with registry redis 1.8.6,
+and `lean` means the same source with only the Redis patch. Both
+used the same exit binary. These runs predate the later shared checkout
+edits, including the renewal queue change. The two changes' savings
+cannot be added without another measurement.
+
+| Streams × bytes | Redis | Instructions/exchange | Switches/exchange | Ready heap KiB | Open heap KiB | Closed heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 × 16,384 | Stock | 717,554 | 2.727 | 1,995 | 2,925 | 2,314 | 336 | 3,041 | 4.02 | 29.91 |
+| 32 × 16,384 | Compact | 720,672 | 2.628 | 1,542 | 2,514 | 1,878 | 336 | 2,760 | 4.47 | 47.32 |
+| 64 × 1,024 | Stock | 183,592 | 1.378 | 1,990 | 3,684 | 2,289 | 336 | 4,360 | 5.09 | 37.87 |
+| 64 × 1,024 | Compact | 175,368 | 1.304 | 1,541 | 3,255 | 1,860 | 336 | 7,217 | 3.12 | 22.36 |
+
+All six pairs saved heap at every sampled phase. Ready savings ranged
+from 443 to 457 KiB, open savings from 241 to 451 KiB. Open-heap ratios
+of medians were 1.16× and 1.13×. Stack was unchanged. The 32-stream
+median throughput fell 9.2% and p99 rose 58%. At 64 streams two of
+three pairs used more instructions despite the lower median. The
+busy shared host and calls outside the timing interval limit attribution.
+The retained change targets memory. There is no reliable speedup here.
+
+#### Direct Redis TLS comparison
+
+Use the same toolchain, Python environment, OpenSSL and disposable
+loopback Redis as the authenticated profile. Build the client (`crates/tunnel-catalog/examples/redis_io_profile.rs`)
+twice. For stock, in a disposable source copy remove only the
+`redis` patch entry under `[patch.crates-io]` and restore the
+redis 1.8.6 registry source and checksum in Cargo.lock from the
+pre-patch lockfile. For compact, use the checked-in patch and lockfile.
+Keep the two executables separately. The original measurements linked
+the release Redis, rustls and Tokio libraries from the server builds
+with rustc -O. A standalone Cargo build can resolve different features.
+
+```sh
+cargo build --release --locked -p tunnel-catalog --example redis_io_profile
+python3 -IB scripts/redis_io_profile.py "$stock" "$compact"
+```
+
+The [direct samples](redis-direct-resource-samples.csv) include
+86,016 checked replies after 64 warm-up batches per process. Each
+client uses one multiplexed connection via the same TLS forwarder.
+The fixture checks the complete ordered bytes of every response.
+Counters cover the client alone, including reply checks and latency
+collection. Memory is sampled at the end with the connection open.
+Three pairs per setting use stock first, compact first, stock first.
+Latency is per batch, throughput per command.
+
+| Commands × bytes per batch | Redis | Instructions/command | Switches/command | Heap KiB | Stack KiB | Commands/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 × 64 | Stock | 115,814 | 3.728 | 434.4 | 112 | 1,074 | 0.44 | 9.72 |
+| 1 × 64 | Compact | 116,175 | 3.714 | 391.4 | 112 | 997 | 0.47 | 9.93 |
+| 4 × 1,024 | Stock | 42,708 | 1.114 | 411.5 | 112 | 2,316 | 1.01 | 12.02 |
+| 4 × 1,024 | Compact | 42,093 | 0.977 | 373.5 | 112 | 2,263 | 0.79 | 14.55 |
+| 4 × 16,384 | Stock | 207,357 | 1.739 | 614.5 | 112 | 1,618 | 1.53 | 19.32 |
+| 4 × 16,384 | Compact | 209,385 | 1.897 | 585.5 | 112 | 2,576 | 1.13 | 11.36 |
+
+The saving fell from 43 to 29 KiB as the buffers grew. Median
+single-command throughput fell 7.2%. Large pipelines completed faster
+at the median but used more instructions and switches. These short
+local observations leave sustained fleet throughput unverified.
+
+The [repeat with the final probe](redis-direct-resource-repeat.csv)
+verified a further 86,016 responses while other builds were active.
+Median paired savings were 44,016, 38,896 and 29,680 bytes respectively
+in both series. One large-pipeline pair in the repeat saved 30,320 bytes. Median throughput changed direction in all three groups.
+Do not extrapolate either timing series to production.
+
+#### Verification of the Redis patch
+
+The release experiment used a private copy of the published archive
+with the two runtime changes. For the workspace checks the same changes
+were placed under `vendor/redis` with the non-runtime omissions documented
+in its patch notes. Validation used the 13:12 AEST checkout snapshot
+with the cleanup test correction, the Redis patch and its profiling
+example added for the workspace checks. Cargo metadata resolved offline
+with the lockfile. The five-crate provenance check and its 15 negative
+controls passed. The repository scanner reported no matches in the
+new vendored source.
+
+The five catalog test targets redis_authority_lost_reply, redis_catalog,
+redis_connection_stage, redis_lane_reconnect and redis_maintenance_queue
+passed 42 tests with the ignored integration cases enabled against a
+disposable local Redis. M1 passed five clients and 22 echoes. M2 passed
+three accelerated rotations with 816 records and three default
+300-second rotations with 91,364 records. Both runs had matching sent
+and received totals and zero replayed frames. Seven injected faults
+recovered four sessions and ended three. Five proxy resets appeared in
+the combined accelerated and fault log and two in the default log.
+
+Formatting, strict workspace Clippy and the locked workspace test suite
+passed on the snapshot (6,689 passed and 417 ignored). Two later
+exit-core files changed the unary echo buffer path and added its test.
+All 611 exit-core library tests and formatting passed after those files
+were refreshed. The earlier full suite and rotations exclude that last
+change. Locked offline Cargo metadata and the offline dependency and
+licence checks passed in the working tree. No advisory or hosted CI
+check is claimed.
+
+### WebSocket upgrade stack use
+
+These two comparisons extend the compact Redis release experiment on
+the same fixed source snapshot. Both use its `lean` binaries for control.
+Use the same one-worker authenticated commands with eight warmup rounds,
+256 timed rounds, `--stack-details --after-close` and three pairs per
+size. Run the control first except in pair two. Run 32 streams before
+64 in each [combined pair](startup-frame-resource-samples.csv), then
+reverse the workload order in the [exit-only pairs](exit-stream-resource-samples.csv).
+The exit-only comparison retried the first 32-stream candidate after
+disk exhaustion. Only complete runs count. Each series verified 147,456
+exchanges. Memory columns sum both servers in KiB. Stack counts dirty
+plus swapped pages. Entries are medians of totals per run.
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap | Stack | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 × 16,384 | lean | 714,860 | 2.387 | 2,492 | 336 | 2,454 | 4.24 | 49.70 |
+| 32 × 16,384 | slim | 711,552 | 2.177 | 2,469 | 320 | 3,661 | 3.59 | 39.03 |
+| 64 × 1,024 | lean | 175,369 | 1.253 | 3,252 | 336 | 8,623 | 2.92 | 23.66 |
+| 64 × 1,024 | slim | 187,444 | 1.637 | 3,238 | 320 | 6,308 | 3.36 | 37.54 |
+| 32 × 16,384 | lean | 701,459 | 2.048 | 2,491 | 336 | 2,072 | 4.65 | 57.66 |
+| 32 × 16,384 | exitpin | 704,160 | 2.507 | 2,491 | 320 | 2,703 | 4.61 | 34.34 |
+| 64 × 1,024 | lean | 179,275 | 1.284 | 3,268 | 336 | 7,795 | 2.30 | 39.41 |
+| 64 × 1,024 | exitpin | 179,113 | 1.542 | 3,268 | 320 | 5,847 | 3.84 | 30.32 |
+
+The exit passes a boxed TLS stream into the WebSocket upgrade. The
+combined prototype also boxed the relay listener future before spawning
+and separated non-serving CLI futures from the server. The exit-only
+run used the identical control relay. In every pair and phase the exit
+went from 160 to 144 KiB and the relay stayed at 176 KiB. Ready heap
+fell by about 4 KiB with only the exit change. Median switches increased
+20–22% in the exit-only comparisons. The host was shared and even the
+control throughput varied widely.
+
+To locate the frames, start each release fixture separately with
+`MallocStackLoggingNoCompact=1` on the two servers. At readiness collect
+`malloc_history PID -forkCorpse -allBySize`. Match stack symbols to
+`nm -n` and inspect arm64 stack-pointer decrements in the prologues.
+Summing identified frames of at least 1,024 bytes along each allocation
+trace gave largest estimates of 83,392 to 44,784 bytes for the exit and
+95,168 to 77,872 for the relay in the combined prototype. Such estimates
+miss small frames, unsymbolized calls and paths without allocations.
+Only the measured 16 KiB page saving counts toward the stack goal.
+
+#### Longer exit-only comparison
+
+The [repeat](exit-stream-resource-repeat.csv) used the same binaries,
+512 rounds, `--timing-only` and six pairs per workload, with 64 streams
+first and the candidate first in even pairs. The free-space monitor
+interrupted the fifth 64-stream candidate, which was rerun. The 24
+completed runs verified another 589,824 exchanges.
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|
+| 32 × 16,384 | lean | 726,902 | 2.808 | 2,390 | 4.88 | 46.56 |
+| 32 × 16,384 | exitpin | 715,799 | 2.310 | 2,090 | 5.06 | 52.25 |
+| 64 × 1,024 | lean | 188,799 | 1.561 | 4,055 | 4.30 | 68.48 |
+| 64 × 1,024 | exitpin | 183,116 | 1.406 | 4,446 | 4.37 | 55.34 |
+
+At 32 streams the candidate used more switches in four of six pairs
+despite the lower median. Median throughput dropped 12.5% here and
+rose 9.6% at 64 streams. The repeat reversed both earlier throughput
+directions. Retain only the exit change for the reproducible stack
+reduction (1.05× combined). No reliable scheduling or speed gain is
+established. The tested source for correctness also preserves the
+MASQUE error mapping in the raw WebSocket test helper and moves
+generic bounds into a where clause. Those edits postdate the release
+samples. Both exit-core library suites passed on the refreshed snapshot
+(611 default and 617 with MASQUE).
+
+#### Verification of the exit stream change
+
+The fixed validation snapshot with the unary echo updates and the two
+exit stream files passed formatting, strict workspace Clippy and locked
+workspace tests (6,690 passed, 417 ignored). The two changed files
+matched the shared checkout at verification. The five catalog targets
+passed all 42 tests with ignored cases enabled on local Redis. M1 passed
+five clients, 22 echoes and four authorization rejections. Three
+accelerated rotations delivered all 948 records. Seven faults recovered
+four sessions and ended three. Three 300-second rotations delivered all
+91,826 records. Both traffic runs reported zero replayed frames. The
+proxy logged two resets across the accelerated and fault tests and
+four during default rotations. These are local snapshot results.
+
+### Relay TLS handoff experiment
+
+[Six more pairs](relay-handoff-resource-samples.csv) repeated the
+combined prototype protocol above with `slim` as control and the
+identical exit binary. Build all three release packages together to
+keep feature unification constant. In `httpbox` pin the macOS loopback
+accept future and box the accepted TLS stream at each of the three
+calls to `serve_authenticated_io` in `serve_connection`. The HTTP/2
+device callback still receives the original concrete stream. These
+runs verified 147,456 exchanges.
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 × 16,384 | slim | 706,091 | 2.038 | 2,470 | 320 | 2,963 | 3.86 | 27.36 |
+| 32 × 16,384 | httpbox | 701,680 | 2.234 | 2,471 | 320 | 2,553 | 4.14 | 33.06 |
+| 64 × 1,024 | slim | 176,819 | 1.108 | 3,229 | 320 | 14,766 | 2.00 | 6.23 |
+| 64 × 1,024 | httpbox | 181,474 | 1.413 | 3,244 | 320 | 4,806 | 3.17 | 94.32 |
+
+The largest estimated relay allocation path fell from 77,872 to 73,104
+bytes and moved to actor startup. No run saved a stack page at any
+phase. Open heap and median switches increased at both sizes. The
+large timing swings warrant caution on this shared host. Discarded
+the experiment without changing the working transport.
+
+### Cumulative authenticated comparison
+
+[Matched runs](cumulative-resource-samples.csv) compare a fresh archive
+of `1b1c6975b` (`base`) with the local exit-stream validation snapshot
+(`joint`, including concurrent changes). This measures the cumulative
+difference between the two source trees. It cannot isolate individual
+patches. Build both with the same three-package release command and
+their respective lockfiles. Use the current profiler for both with
+`TOKIO_WORKER_THREADS=1`, default queue, default Redis transport and
+ordinary device TLS. With that setting the baseline exit uses a separate
+worker and the candidate uses the calling thread. The CPU counters
+include all threads of each server. The per-thread stack numbers include
+unattributed stack regions. Process stacks reserved but untouched are
+excluded.
+
+Run 32 × 16,384 then 64 × 1,024 with eight warmups, `--rounds 256
+--stack-details --after-close` and reverse the build order in pair two
+of three. The local profiler allowed 120 seconds for each external
+memory command. The disk guard interrupted the second 64-stream
+candidate and it was rerun. All 147,456 counted exchanges were verified.
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 × 16,384 | base | 765,637 | 2.133 | 5,929 | 544 | 2,136 | 4.87 | 64.63 |
+| 32 × 16,384 | joint | 716,978 | 2.525 | 2,358 | 320 | 2,799 | 4.28 | 25.06 |
+| 64 × 1,024 | base | 215,617 | 1.447 | 6,003 | 544 | 9,897 | 2.43 | 23.75 |
+| 64 × 1,024 | joint | 173,845 | 0.972 | 3,036 | 320 | 8,732 | 2.94 | 16.11 |
+
+Recompute ratios of medians, pair counts and median relay shares
+with the command below. It checks the declared workload matrix and
+uses the sum of the servers within each sample. Instructions and
+switches are per exchange. The memory values are simultaneous-workload
+snapshots of each process, taken sequentially after traffic drains.
+
+```sh
+python3 -IB scripts/compare_auth_resources.py docs/cumulative-resource-samples.csv base joint \
+  --pairs 3 --workers 1 --case 32 16384 256 --case 64 1024 256
+```
+
+At 32 and 64 streams respectively the reductions were 1.07× and 1.24×
+for instructions, 0.84× and 1.49× for switches, 2.51× and 1.98× for
+live heap, and 1.70× for touched stack. The 32-stream median switch
+count worsened despite improvement in two of three pairs. Instructions,
+heap and stack improved in all six pairs. The relay accounted for
+65–69% of instructions, 55–64% of switches, 69–72% of heap and
+55% of stack on the candidate. Both processes need further work.
+The 5× open heap budgets are 1,186 and 1,201 KiB. Even before opening
+consumers the candidate used about 1,500 KiB. The 5× stack budget
+is 108.8 KiB combined. The exit alone used 144 KiB.
+
+#### Cumulative timing repeat and allocation traces
+
+The [timing repeat](cumulative-resource-repeat.csv) verified 589,824
+more exchanges. Run 64 streams first and reverse build order in even
+pairs, with six pairs, 512 rounds and `--timing-only`.
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|
+| 32 × 16,384 | base | 763,293 | 1.943 | 2,022 | 6.47 | 76.57 |
+| 32 × 16,384 | joint | 707,004 | 2.077 | 3,197 | 4.40 | 35.67 |
+| 64 × 1,024 | base | 214,739 | 1.259 | 7,757 | 3.29 | 25.34 |
+| 64 × 1,024 | joint | 176,805 | 1.043 | 5,047 | 4.44 | 42.23 |
+
+Instructions fell in all twelve pairs. Switches increased in four
+of six large-message pairs and one small-message pair. At 64 streams
+the median throughput dropped by 35% while individual pairs split
+three each way. On this busy host the timings do not isolate a cause.
+
+For attribution only, start `joint` with `MallocStackLogging=1` on
+the two servers. Take `malloc_history PID -forkCorpse -allBySize`
+at readiness and after 12 rounds with streams still open. The relay
+showed 64 allocations of 3,072 bytes in the upgraded local stream task
+at 64 streams, halving to 32 allocations at 32. Rustls deframer read
+allocations grew by about 325 and 170 KiB respectively. Each process
+showed another 992 bytes per stream at `DirectionState::accept_contiguous`.
+These are allocation site estimates under instrumentation. All ratios
+above use separate uninstrumented server runs with the standard
+counter and memory probes.
+
+### Local consumer WebSocket task
+
+The compiler's type layout for the relay engine showed a 2,080-byte
+upgrade callback future containing a 1,232-byte stream handler. The
+handler held two 48-byte message slots across the write. The callback
+stored both the captured permits and an 88-byte tuple of moved permits.
+The local write also used the forwarded-stream wait helper with a
+permanently pending peer event. It now selects closure, expiry and
+the write directly in the same priority order. Match the read result
+directly and keep the permits captured until the task ends. Forwarded
+writes still service their peer event.
+
+[Six pairs](consumer-task-resource-samples.csv) repeated the cumulative
+memory protocol, this time using `joint` versus `localtask`. Both used
+the exact same exit and fixture binaries and the same validated source
+snapshot for the relay except for the local handler. A separate rebuild
+of the exit differed in binary contents and was excluded in favor of
+the common exit. Optional debug stripping again failed on the local
+toolchain. All 147,456 exchanges passed.
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 × 16,384 | joint | 701,460 | 1.536 | 2,357 | 320 | 8,627 | 1.86 | 4.06 |
+| 32 × 16,384 | localtask | 701,316 | 1.437 | 2,340 | 320 | 9,352 | 1.60 | 8.16 |
+| 64 × 1,024 | joint | 186,649 | 1.503 | 3,048 | 320 | 9,072 | 3.00 | 20.54 |
+| 64 × 1,024 | localtask | 176,835 | 1.274 | 3,000 | 320 | 15,064 | 2.06 | 5.08 |
+
+All six pairs saved open heap and switches. One pair increased
+instructions and the 32-stream median p99 doubled. Timing remains
+variable on the shared host. Repeating the allocation trace at 64
+streams showed the upgraded task allocation drop from 196,608 to
+163,840 bytes in total, saving 512 bytes per stream. The isolated
+gain is 1.20× on that allocation and only 1.01–1.02× on whole open
+heap. The two series used different runs of `joint`. Do not multiply
+their ratios.
+
+#### Verification of local consumer tasks
+
+The first two new tests waited for a DATA frame when the fixture
+deliberately withheld authorization. Both timed out. The corrected
+tests observe five bytes queued and zero emitted sequence before
+triggering stream closure or advancing the authorization deadline.
+Each checks the recorded cause and ordering before unregister. Both
+passed independently and in the full rerun. Formatting, strict Clippy
+and locked workspace tests passed on the validation snapshot (6,692
+passed, 417 ignored). The handler and test file matched the working
+tree. Nine Python profiler tests passed.
+
+All 42 local Redis catalog tests passed. M1 verified five clients,
+22 echoes and four rejections. Three accelerated rotations delivered
+1,019 records and three 300-second rotations delivered 108,777. Both
+had matching totals and zero replayed frames. Seven faults recovered
+four sessions and ended three. Proxy resets numbered four across the
+accelerated and fault tests and five during the default test. Only test
+code changed after these network runs.
+
+### Supervisor configuration lifetime
+
+The ready exit's allocation trace showed two copies of the export
+map, each with a 12,288-byte allocation. The supervisor now borrows
+the configuration it already owns and has pinned. It also passes a
+borrow to the handshake on every attempt. Handler construction,
+validation, credential pinning, per-session cancellation and the public
+owned options API are unchanged. The second removed clone was transient.
+
+[Six matched pairs](config-borrow-resource-samples.csv) repeated the
+cumulative protocol with `localtask` as control and `configref` as
+candidate. The two builds used identical relay and fixture executables.
+All 147,456 exchanges passed. In all six pairs exit heap at readiness
+fell from 476,912 to 464,016 bytes. The total ready heap fell from
+about 1,500 to 1,488 KiB. The savings were smaller than the run-to-run
+variation in open heap for the smaller messages.
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 × 16,384 | localtask | 710,519 | 2.021 | 2,342 | 320 | 8,451 | 1.58 | 9.13 |
+| 32 × 16,384 | configref | 700,643 | 1.092 | 2,312 | 320 | 12,369 | 1.24 | 3.14 |
+| 64 × 1,024 | localtask | 190,232 | 1.340 | 2,988 | 320 | 18,688 | 1.78 | 4.76 |
+| 64 × 1,024 | configref | 187,441 | 1.332 | 2,989 | 320 | 21,107 | 1.68 | 4.13 |
+
+The clones occurred before timed traffic. Attribute only the consistent
+ready heap saving to this change. Large differences in switch counts
+and timings on this shared host need separate confirmation.
+
+#### Stack before serving traffic
+
+[Command snapshots](command-stack-resource-samples.csv) used the
+`measured` and `snapshot` functions of `scripts/exit_resource_profile.py`
+with `--version` and per-thread memory counters. Run both servers'
+commands separately under `TOKIO_WORKER_THREADS=1`, three pairs with
+reversed order in the middle pair. Compare each blocked command's
+output with the same binary's normal output. The baseline relay and
+exit touched 80 and 128 KiB. The updated executables each touched
+64 KiB, entirely on their main threads, in all three repetitions.
+The combined 128 KiB exceeds the authenticated 5× target of 108.8 KiB
+even before accounting for live sessions. With 16 KiB pages the live
+target allows at most six touched pages across both servers. This
+command measurement includes stdout formatting and differs from the
+server startup path. It is not a lower bound on achievable stack use.
+
+#### Combined release versus clean baseline
+
+[Four alternating pairs per workload](combined-config-resource-samples.csv)
+compare clean `1b1c6975b` with the combined changes through `configref`.
+Use fresh authenticated TLS/Redis fixtures, the default 4 MiB queues,
+one session on two sockets and eight warm-up rounds. Set
+`TOKIO_WORKER_THREADS=1` for both builds. The baseline exit still uses
+a separate worker. Run 32 streams then 64 per pair, candidate first
+on even pairs. Two interrupted baseline samples at 32 streams were
+restarted after the disk guard stopped them. All 393,216 timed
+exchanges in the completed samples returned the expected replies
+and the backlog drained.
+
+```sh
+# For each build directory in the order above
+TOKIO_WORKER_THREADS=1 python3 scripts/auth_resource_profile.py "$build" \
+  --streams "$streams" --size "$size" --rounds 512 --stack-details --after-close
+python3 -IB scripts/compare_auth_resources.py docs/combined-config-resource-samples.csv \
+  base configref --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512
+```
+
+Medians sum relay and exit per sample before comparing builds. Heap
+is live at the open snapshot and stack counts touched pages. Neither
+is a reservation or a peak over all possible requests.
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 × 16,384 | base | 793,808 | 1.908 | 5,888 | 544 | 2,260 | 1.96 | 82.40 |
+| 32 × 16,384 | configref | 692,539 | 1.180 | 2,323 | 320 | 12,072 | 1.30 | 3.20 |
+| 64 × 1,024 | base | 217,220 | 1.183 | 5,998 | 544 | 23,540 | 1.52 | 2.38 |
+| 64 × 1,024 | configref | 183,037 | 1.008 | 2,976 | 320 | 25,174 | 1.48 | 2.38 |
+
+All four counters fell in all eight pairs. The reductions in table
+order were 1.15×, 1.62×, 2.53× and 1.70× for 32 streams and 1.19×,
+1.17×, 2.02× and 1.70× for 64. The 5.34× throughput gain for large
+messages is specific to this series on a shared host. It does not
+count towards the four targets. To meet 5× the corresponding limits
+are about 158,762 instructions, 0.382 switches and 1,178 KiB open heap
+for large messages, 43,444 instructions, 0.237 switches and 1,200 KiB
+for small messages, and 108.8 KiB of stack in both cases.
+
+The isolated configref snapshot passed formatting, strict workspace
+Clippy, 42 Redis integration tests and M1 (five clients, 22 echoes,
+four authorization rejections, 2 ms revocation). Accelerated M2
+completed three rotations and 1,208 records. Seven injected faults
+produced four recoveries and three ended sessions. Three 300-second
+rotations delivered 110,729 records. Both rotation runs had matching
+counts and zero replay. The harness logged one accelerated and four
+default proxy resets. The disk guard interrupted two workspace test
+attempts before completion.
+The subsequent full workspace retry on that snapshot passed with
+6,692 tests and 417 ignored. The live exit supervisor and library
+sources still matched the snapshot at the end of the run.
+
+### Compact receive history
+
+Each receive direction keeps the last 128 frame fingerprints. For
+fixed-length DATA with a constant low ACK offset from the sequence,
+the ring now stores 16 bytes per slot instead of 24. It retains all
+128 payload hashes. The upper ACK table and duplicate conflict checks
+are unchanged. The first different length, low offset or frame kind
+expands the ring once to explicit entries. At most 127 previous
+entries are reconstructed. During conversion both allocations can
+coexist briefly, up to 2,048 + 3,072 bytes of element storage. Mixed
+traffic and closed streams should not be assumed to save memory.
+
+[Four alternating pairs](history-resource-samples.csv) repeat the
+combined release procedure with the control rebuilt from the same
+snapshot as the prototype, differing only in
+`crates/tunnel-protocol/src/sequence.rs`. Both builds use the pinned
+toolchain through mbx and `cargo build --release --locked -p tunnel-relay
+-p tunnel-exit-node -p tunnel-mcp-fixture`. Use `mbx reserve --cpus 2 --`
+to run the profiling loop. Reproduce the summary with
+
+```sh
+python3 -IB scripts/compare_auth_resources.py docs/history-resource-samples.csv \
+  mbxref history --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512
+```
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 × 16,384 | mbxref | 709,832 | 1.788 | 2,350 | 320 | 6,136 | 2.14 | 10.65 |
+| 32 × 16,384 | history | 703,674 | 1.543 | 2,264 | 320 | 8,810 | 1.76 | 8.21 |
+| 64 × 1,024 | mbxref | 183,087 | 1.395 | 2,996 | 320 | 12,890 | 2.28 | 10.28 |
+| 64 × 1,024 | history | 182,653 | 1.330 | 2,868 | 320 | 15,926 | 2.11 | 7.05 |
+
+Open heap fell in every pair over 393,216 verified exchanges. The
+expected element saving is 1 KiB per full regular receive ring, or
+64 and 128 KiB for one receive direction at each endpoint per stream.
+The larger measured difference at 32 streams also includes other
+live allocations. Instructions differed by under 1% and stack was
+unchanged. Other compiler processes were active and observed one-minute
+load averages ranged from 24 to 72. Treat timings and switches as
+descriptive only. Do not compound these ratios with earlier series.
+The protocol library passed 263 tests, including checks against
+explicit entries through wrap, cloning, ACK rollover and expansion.
+
+The isolated history snapshot passed formatting, strict workspace
+Clippy and the locked workspace suite (6,694 passed, 417 ignored).
+It also passed 42 Redis tests and M1 with five clients, 22 echoes,
+four authorization rejections and 2 ms revocation. Three accelerated
+rotations delivered 1,179 records. Seven injected faults produced
+four recovered and three ended sessions. Three 300-second rotations
+delivered 101,601 records and logged three proxy resets. Both rotation
+runs had equal emitted and received counts and zero replayed frames.
+The protocol sequence and two exit configuration source files in the
+working tree matched this snapshot after the tests. These results
+cover the local snapshot only.
+
+#### Combined comparison through compact history
+
+[Direct samples](combined-history-resource-samples.csv) compare the
+prebuilt clean `1b1c6975b` release with the tested history release.
+The clean binary predates adoption of the existing target by mbx.
+Both builds use the pinned compiler and locked release profile. Repeat
+the four alternating pairs above under `mbx reserve --cpus 2 --`.
+No active rustc processes were seen at the start. The two workloads
+verified 393,216 timed exchanges in total.
+
+```sh
+python3 -IB scripts/compare_auth_resources.py docs/combined-history-resource-samples.csv \
+  base history --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512
+```
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 × 16,384 | base | 802,755 | 2.056 | 5,887 | 544 | 2,261 | 2.014 | 81.191 |
+| 32 × 16,384 | history | 698,643 | 0.849 | 2,257 | 320 | 14,443 | 1.109 | 2.092 |
+| 64 × 1,024 | base | 217,849 | 1.138 | 5,992 | 544 | 24,685 | 1.451 | 2.375 |
+| 64 × 1,024 | history | 189,591 | 1.269 | 2,856 | 320 | 25,568 | 1.452 | 2.382 |
+
+Instructions, open heap and stack fell in all eight pairs. The 32-stream
+workload improved 1.15×, 2.42×, 2.61× and 1.70× on the four respective
+metrics. Its 6.39× throughput improvement is separate. At 64 streams
+instructions improved 1.15×, heap 2.10× and stack 1.70×. Switches
+**increased** in three of four pairs, about 11.5% by median.
+Relay switches rose from 0.547 to 0.739 while exit switches fell from
+0.592 to 0.528. Per-process medians need not sum to the combined median.
+
+[Eight more alternating pairs](history-switch-repeat.csv) used
+`--streams 64 --size 1024 --rounds 1024 --timing-only` with the same
+worker count and releases. All 1,048,576 exchanges were verified.
+Instructions fell from 216,205 to 184,520 and combined switches from
+1.050 to 0.919 in the medians. Both fell in all eight pairs. Relay
+switches still rose in seven pairs (median 0.492 to 0.559), while
+exit switches fell in eight (0.559 to 0.365). Throughput rose from
+26,266 to 28,479 exchanges/s, p50 fell from 1.385 to 1.300 ms and p99
+rose from 2.056 to 2.107 ms. Both round count and memory sampling
+changed, so this repeat cannot establish the cause of the difference.
+
+All four targets remain open. For 64 streams a 5× result requires
+about 43,570 instructions and 0.228 switches per exchange, 1,198 KiB
+open heap and 108.8 KiB stack. The relay alone exceeds each budget.
+The next switch investigation should separate relay reads, writes
+and task wakeups at fixed round count, varying only memory sampling.
+
+### Separating relay, exit and sampling effects
+
+[Eight complete blocks](auth-resource-matrix.csv) cross the clean
+`1b1c6975b` and compact history releases independently for each server.
+The third factor switches just the pre-client heap and stack probe on or
+off. The two surrounding gauge checks and 450 ms wait remain in both
+cases. Time spent running the probe itself is extra startup time. Both
+cases still measure open and post-close memory outside timed traffic.
+Every combination occupies each position once. Consecutive block pairs
+reverse order. Keep the baseline MCP fixture fixed and start a fresh
+Redis, TLS endpoints and clients for every trial. Other builds were
+active on this shared Mac.
+
+```sh
+# Python with the echo workload dependencies on macOS
+mbx reserve --cpus 2 -- python3 -IB scripts/auth_resource_matrix.py \
+  "$base" "$history" --rounds 512 --blocks 8 > matrix.csv
+python3 -IB -m unittest discover -s scripts -p 'test_*auth_resource*.py'
+```
+
+The driver checks each run for one worker, 64 streams, 1,024 bytes
+per request, default transports, matching stack totals and 32,768
+completed exchanges. The standard fixture checks every reply, session
+and socket counts and empty replay and queue gauges. The 64 runs
+verified 2,097,152 timed exchanges. Flags in the CSV are 0 for the
+baseline or absent probe and 1 for the candidate or present probe.
+
+| Relay | Exit | Ready probe | Instructions/exchange | Switches/exchange | Open heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| base | base | off | 222,204 | 1.469 | 5,999 | 544 | 17,698 | 1.88 | 4.79 |
+| base | base | on | 220,767 | 1.473 | 6,004 | 544 | 16,202 | 1.90 | 6.12 |
+| base | history | off | 206,086 | 1.242 | 4,935 | 384 | 18,692 | 1.79 | 4.47 |
+| base | history | on | 205,827 | 1.228 | 4,937 | 384 | 18,418 | 1.86 | 5.10 |
+| history | base | off | 198,918 | 1.615 | 3,937 | 480 | 17,590 | 1.85 | 5.22 |
+| history | base | on | 195,488 | 1.586 | 3,931 | 480 | 16,301 | 1.92 | 6.00 |
+| history | history | off | 185,422 | 1.342 | 2,865 | 320 | 19,527 | 1.75 | 4.19 |
+| history | history | on | 183,890 | 1.316 | 2,867 | 320 | 17,868 | 1.87 | 5.01 |
+
+For each factor, hold the other two and the block fixed. Take the
+median of the 32 individual differences (1 minus 0), summing servers
+before normalization. These are paired differences, so they need not
+equal differences between the table medians.
+
+- Enabling the ready probe changed switches by −0.010 per exchange,
+  with 17 decreases. Relay switches fell in 16 comparisons. The probe
+  alone does not explain the earlier increase.
+- Updating the exit reduced combined switches by 0.256 per exchange
+  (30 decreases) and exit switches by 0.219 (32 decreases).
+  Open heap fell by 1,067 KiB and stack by 160 KiB.
+- Updating the relay saved 22,719 instructions per exchange, 2,069 KiB
+  live heap and 64 KiB stack. All three fell in every comparison. But
+  combined switches rose by 0.115 per exchange and the relay made
+  0.265 more Unix calls per exchange, with more calls in 30 comparisons.
+  These process counters do not identify the calls or distinguish
+  voluntary and involuntary switches. Check the relay I/O scheduling
+  policy separately before attributing the change to a particular edit.
+
+#### How often the relay polls for I/O
+
+[First screen](relay-poll-resource-samples.csv) uses a temporary relay
+build with a configurable event interval on the current-thread path.
+In the isolated history snapshot replace the single-worker return in
+`crates/tunnel-relay/src/threads.rs` with this probe, leaving the other
+runtime builder untouched.
+
+```rust
+let mut builder = Builder::new_current_thread();
+if let Ok(interval) = env::var("PROFILE_EVENT_INTERVAL") {
+    builder.event_interval(interval.parse().unwrap());
+}
+return builder.enable_all().build();
+```
+
+Use the same locked release build command as for compact history,
+keeping that exit and fixture unchanged. Run the same relay binary
+under `mbx reserve --cpus 2 --` for all settings, including the pinned
+Tokio 1.55.1 current-thread default of 61. In four blocks set
+`PROFILE_EVENT_INTERVAL` in order (61, 15, 255, 127), (127, 255, 15, 61),
+(15, 127, 61, 255), (255, 61, 127, 15). In each block run all settings
+with 64 streams first, then 32. Use `TOKIO_WORKER_THREADS=1` and
+`scripts/auth_resource_profile.py` with `--timing-only`, 1,024 rounds
+at 1 KiB and 512 rounds at 16 KiB. This verified 1,310,720 exchanges.
+
+| Streams | Polls | Instructions/exchange | Switches/exchange | Unix calls/exchange | Exchanges/s | p50 ms | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 61 | 183,507 | 1.335 | 5.014 | 17,375 | 1.88 | 4.46 |
+| 64 | 15 | 185,561 | 1.340 | 5.189 | 19,608 | 1.78 | 4.31 |
+| 64 | 127 | 183,515 | 1.301 | 5.161 | 20,871 | 1.73 | 3.39 |
+| 64 | 255 | 183,355 | 1.322 | 5.096 | 20,535 | 1.76 | 3.13 |
+| 32 | 61 | 702,195 | 1.399 | 14.203 | 9,505 | 1.48 | 6.10 |
+| 32 | 15 | 702,310 | 1.064 | 14.418 | 11,529 | 1.39 | 2.96 |
+| 32 | 127 | 701,475 | 0.971 | 14.343 | 12,505 | 1.30 | 2.92 |
+| 32 | 255 | 700,670 | 1.200 | 14.145 | 9,742 | 1.48 | 4.30 |
+
+At 127, total switches fell versus 61 in all four large-message
+comparisons and three of four small-message comparisons. Neither
+instruction counts nor Unix calls showed a comparable reduction.
+The variable exists only in the experimental binary.
+
+[Repeat with eight pairs](relay-poll-resource-repeat.csv) alternated
+61 and 127, with 127 first on even pairs. Use the same binary and
+timing-only method. Start with 32 × 16,384 and 64 × 1,024 at 1,024
+rounds each, followed by 1 × 1,024 at 4,096 rounds. Move the first
+workload to the end after each pair. A separate integration suite
+was active on the host. All 1,638,400 timed exchanges were checked.
+
+| Streams | Polls | Instructions/exchange | Switches/exchange | Unix calls/exchange | Exchanges/s | p50 ms | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 64 | 61 | 182,865 | 1.287 | 5.046 | 19,277 | 1.770 | 3.906 |
+| 64 | 127 | 181,728 | 1.326 | 4.967 | 18,309 | 1.817 | 5.033 |
+| 32 | 61 | 700,192 | 1.387 | 13.942 | 10,366 | 1.566 | 3.898 |
+| 32 | 127 | 700,660 | 1.572 | 13.803 | 9,379 | 1.578 | 5.571 |
+| 1 | 61 | 464,535 | 9.188 | 17.094 | 3,722 | 0.169 | 0.533 |
+| 1 | 127 | 469,906 | 9.306 | 17.034 | 2,747 | 0.268 | 1.007 |
+
+The switch gain did not repeat. At 127, 64-stream throughput fell
+and p99 rose in all eight pairs despite fewer Unix calls in seven.
+Large-message switches fell in just two of eight pairs. Keep the
+existing Tokio default. The experiment was removed from the isolated
+source. No change to production scheduling was made.
+
+#### Small-message stack samples after compact history
+
+Repeat the earlier CPU sampling method, using the clean and compact
+history binaries with 64 streams, 1,024 bytes, 4,096 rounds and
+`--timing-only`. At the first counter read start
+`sample PID 6 2 -file OUTPUT` for each process. Both runs lasted over
+12 seconds and verified a combined 524,288 timed exchanges. Selected
+leaf counts from the first six seconds, including blocked threads,
+are below. Scheduling differs across runs, so these are for locating
+hot functions and cannot measure syscall or instruction reductions.
+
+| Build | Server | kevent | writev | recvfrom | memmove | LiveStreams::totals |
+|---|---|---:|---:|---:|---:|---:|
+| base | relay | 1,031 | 264 | 146 | 26 | — |
+| history | relay | 982 | 258 | 233 | 24 | — |
+| base | exit | 1,372 | 48 | 33 | 20 | 15 |
+| history | exit | 1,605 | 58 | 33 | 11 | 7 |
+
+The exit repeatedly asks for aggregate capacity and status in
+`m2_runtime/data_io.rs` and `session_loop.rs`. Each query reads up
+to four recently modified streams from the map, even if the actor
+has only changed one since the last query.
+
+### Exit stream accounting
+
+`LiveStreams` now keeps the last inserted or mutably borrowed stream
+out of the settled totals. Asking for another mutable stream ends the
+previous borrow, so it is safe to add the previous stream back then.
+Queries only look up that one stream. The old four-ID vector and one
+extra map lookup on a change of stream are gone. Debug builds still
+check every answer against a complete recount. The isolated exit-core
+library suite passed 612 tests, including an absent lookup followed by
+replacement and removal.
+
+[First comparison](stream-totals-resource-samples.csv) uses the compact
+history relay and MCP fixture throughout. Change only the exit binary.
+Use the same locked release build, the standard one-worker
+`--timing-only` protocol and the eight-pair workload rotation from the
+polling repeat, with the old exit first in odd pairs.
+[Second comparison](stream-totals-resource-repeat.csv) starts with the
+new exit, rotates workloads starting with one stream then 64 then 32,
+uses six pairs, and increases the single-stream run to 16,384 rounds.
+Together they verified 3,014,656 timed exchanges.
+
+| Series | Streams | Exit | Exit instructions/exchange | Combined instructions/exchange | Combined switches/exchange | Exchanges/s | p50 ms | p99 ms |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| First | 64 | history | 60,173 | 183,615 | 1.368 | 16,641 | 1.92 | 5.72 |
+| First | 64 | one-stream | 57,581 | 180,112 | 1.355 | 20,030 | 1.75 | 3.48 |
+| First | 32 | history | 250,092 | 699,304 | 1.326 | 10,775 | 1.42 | 4.32 |
+| First | 32 | one-stream | 245,858 | 694,388 | 1.193 | 10,877 | 1.33 | 4.66 |
+| First | 1 | history | 208,964 | 462,542 | 9.066 | 4,016 | 0.16 | 0.46 |
+| First | 1 | one-stream | 211,049 | 465,951 | 9.419 | 3,529 | 0.18 | 0.60 |
+| Repeat | 64 | history | 60,639 | 185,836 | 1.408 | 19,989 | 1.77 | 3.88 |
+| Repeat | 64 | one-stream | 55,376 | 180,427 | 1.389 | 17,999 | 1.82 | 5.53 |
+| Repeat | 32 | history | 248,340 | 702,869 | 1.631 | 9,945 | 1.57 | 4.50 |
+| Repeat | 32 | one-stream | 244,347 | 699,480 | 1.639 | 9,190 | 1.60 | 5.01 |
+| Repeat | 1 | history | 212,323 | 469,836 | 9.445 | 3,086 | 0.18 | 0.86 |
+| Repeat | 1 | one-stream | 211,718 | 468,661 | 9.407 | 3,333 | 0.18 | 0.73 |
+
+Exit instructions fell in 27 of 28 concurrent pairs and combined
+instructions in 25. The first single-stream slowdown did not repeat.
+The 64-stream repeat lost about 10% median throughput after the first
+series gained about 20%. These shared-host timings do not establish a
+latency, throughput or switch improvement. Retain the change for lower
+instruction counts on concurrent traffic.
+
+The isolated snapshot with the accounting change passed formatting,
+strict workspace Clippy and all 6,695 non-ignored workspace tests
+(417 ignored). The 42 Redis tests also passed. M1 exercised five
+clients, 22 echoes, four authorization rejections and 2 ms revocation.
+Accelerated M2 delivered 1,240 records. Seven faults produced four
+recoveries and three ended sessions. The three 300-second rotations
+delivered 113,626 records. Both rotation tests had matching counts
+and zero replayed frames. The harness logged one accelerated and four
+default proxy resets. The working copies of the three stream accounting
+and test files, the protocol sequence file and the exit library and
+supervisor matched the snapshot after verification.
+
+#### Direct comparison through exit stream accounting
+
+[Four alternating pairs per workload](combined-totals-resource-samples.csv)
+repeat the combined compact history procedure with the clean
+`1b1c6975b` release and `totals` (history relay, updated exit). This
+series verified 393,216 timed exchanges. Compare the matched samples
+with
+
+```sh
+python3 -IB scripts/compare_auth_resources.py docs/combined-totals-resource-samples.csv \
+  base totals --pairs 4 --workers 1 --case 32 16384 512 --case 64 1024 512
+```
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Stack KiB | Exchanges/s | p50 ms | p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 32 × 16,384 | base | 787,687 | 2.034 | 5,888 | 544 | 2,261 | 1.909 | 81.460 |
+| 32 × 16,384 | totals | 674,304 | 0.872 | 2,258 | 320 | 14,660 | 1.087 | 1.908 |
+| 64 × 1,024 | base | 214,330 | 1.145 | 5,992 | 544 | 24,496 | 1.471 | 2.323 |
+| 64 × 1,024 | totals | 178,927 | 1.206 | 2,861 | 320 | 24,114 | 1.529 | 2.546 |
+
+Instructions, open heap and stack fell in all eight pairs. Reductions
+were 1.17×, 2.61× and 1.70× for 32 streams and 1.20×, 2.09× and
+1.70× for 64. Switches fell 2.33× at 32 streams but **increased by
+5.3%** at 64, with every small-message pair worse. Relay switches per
+small exchange rose from 0.552 to 0.709 while exit switches fell from
+0.593 to 0.497. Large-message throughput rose 6.48×, but small-message
+throughput fell 1.6%. The four resource targets remain open.
+Prioritize measuring how many frames each carrier write handles and
+how often a relay read waits for more bytes. The interval experiment
+did not establish a safe tuning shortcut.
+
+### Carrier flushes and pending reads
+
+The [54 timing runs](carrier-batch-resource-samples.csv) checked
+1,548,288 exchanges with the totals exit and a temporary instrumented
+copy of its relay. Each run used a fresh authenticated fixture, one
+worker, eight warm-up rounds and `--timing-only`. Rotate the workloads
+left by one each block, starting with 64 × 1 KiB × 1,024 rounds,
+32 × 16 KiB × 512 and 1 × 1 KiB × 4,096. The six blocks use all six
+permutations of the three modes. See the position column for order.
+
+To repeat the probe, count frames fed and successful flushes in the
+WebSocket branch of `write_batch` with relaxed atomics, along with
+singleton and below-16-KiB batches. Count ready and pending polls in
+`DeviceSocket::poll_next` and the consumer stream's socket read.
+Count `ready_frame` lookahead separately as a subset of device polls.
+Expose the counters as temporary metric gauges. Subtract the readings
+at the two settled stream checks around traffic, including the final
+settling delay. Require exactly one ready consumer read per checked
+exchange. A pending poll can resume without a kernel switch. A flush
+can write multiple records or share a system call.
+
+On the first empty queue read below the byte threshold, **now** flushes
+immediately. **single** yields once if only one frame has been fed.
+**empty** yields once regardless of frame count. After a yield retry
+the queue, counting additional frames in that batch as extra. Keep
+all existing charge, barrier and close checks. Use the same instrumented
+release for all modes. Values below are medians except the last column,
+which sums counts across the six runs of each mode.
+
+| Streams | Mode | Frames/flush | Device pending/exchange | Switches/exchange | Exchanges/s | p50 ms | p99 ms | Extra frames / yields |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 64 | now | 5.50 | 1.06 | 1.212 | 16,295 | 1.91 | 7.06 | — |
+| 64 | single | 5.14 | 1.11 | 1.320 | 20,394 | 1.68 | 3.90 | 0 / 42,806 |
+| 64 | empty | 5.08 | 0.95 | 1.242 | 16,358 | 1.91 | 7.51 | 5 / 152,781 |
+| 32 | now | 1.96 | 1.86 | 1.716 | 6,284 | 2.13 | 12.10 | — |
+| 32 | single | 1.98 | 1.81 | 1.495 | 7,299 | 1.87 | 11.07 | 271 / 2,593 |
+| 32 | empty | 2.04 | 1.70 | 1.729 | 7,469 | 2.13 | 9.26 | 4,335 / 14,478 |
+| 1 | now | 1.01 | 5.68 | 8.930 | 4,390 | 0.14 | 0.52 | — |
+| 1 | single | 1.01 | 5.68 | 11.978 | 2,056 | 0.32 | 1.92 | 0 / 48,762 |
+| 1 | empty | 1.01 | 5.68 | 11.561 | 2,630 | 0.23 | 1.10 | 0 / 49,152 |
+
+At 64 streams each mode sent 792,576 frames for 393,216 exchanges.
+At 32 streams each sent 221,184 for 98,304. These totals fit one DATA,
+one ACK and one credit update per 64 KiB of delivered bytes, counting
+DATA and ACK per exchange. The probe did not distinguish frame kinds.
+The consumer read returned pending almost exactly once per exchange.
+Neither yield reliably improved both workloads and both hurt lone
+streams. Keep immediate flushes. No counters or yields were retained
+in the servers.
+
+### Live allocation sites after stream accounting
+
+Repeat the totals comparison once for each workload with 512 rounds.
+For attribution only set `MallocStackLogging=1` on both servers and
+run `malloc_history PID -forkCorpse -noContent -ignoreThreads -callTree`
+immediately before each ready and open memory snapshot. Inspect leaf
+allocations with the listed callers, grouping split stacks at the same
+site. Exclude VM regions and avoid adding inclusive parent sizes.
+The two runs verified 49,152 exchanges. Selected approximate open
+sizes in KiB follow.
+
+| Site | 32 × 16 KiB | 64 × 1 KiB |
+|---|---:|---:|
+| Relay rustls deframer, one read buffer per consumer | 160 | 320 |
+| Relay receive history | 80 | 160 |
+| Exit receive history | 80 | 160 |
+| Exit live stream inserts | 32 | 64 |
+| Exit open responses | 20 | 40 |
+| Tokio event arrays, both processes | 96 | 96 |
+
+Each history allocation occupied about 2.5 KiB including allocator
+rounding. Some allocations lacked stacks. Logging also changed the
+observed heap totals. Use only the separate uninstrumented comparisons
+for progress against the four targets.
+
+### Size-optimized release and touched stack
+
+The [size optimization comparison](opts-resource-samples.csv) used
+four alternating pairs per workload, one worker per server and 512
+rounds. The control used the stream accounting release binaries. The
+experimental build optimized the four relay and exit crates for size.
+Both builds verified 393,216 exchanges in total.
+
+All 16 runs reported 176 KiB of touched stack on the relay and 144 KiB
+on the exit. Both values were already present before the consumer
+streams opened and stayed flat after they closed. The relay's main
+thread alone accounted for 160 KiB. Size optimization gained zero
+pages against the combined 108.8 KiB target. Median instructions rose
+0.35% on the 32-stream case and 0.55% on the 64-stream case, with
+instructions falling in one of four pairs in each case. Switches fell
+in only two of four pairs per case. The release profile was kept.
+
+### Relay and exit worker crossover
+
+Use the stream accounting release throughout. For each server, wrap
+its executable with a shell script that sets `TOKIO_WORKER_THREADS`
+and then `exec`s the real binary with the original arguments. Leave
+the MCP fixture and profiling client unchanged. A value of 1 selects
+Tokio's current-thread runtime in both servers. A value of 2 selects
+the multi-thread runtime with two workers.
+
+Run 64 × 1,024 and 32 × 16,384 with 512 rounds, alternating which
+workload goes first. Use `--stack-details --after-close` and the
+standard fixture and drain checks. The four block orders are
+`11 21 22 12`, `21 12 11 22`, `12 22 21 11` and `22 11 12 21`.
+The first digit in each setting is the relay's worker count.
+
+The [32 trials](worker-resource-samples.csv) verified 786,432 exchanges.
+These medians sum the two servers in each run before aggregation.
+Other builds were active on the Mac during part of the crossover.
+
+| Streams | Relay workers | Exit workers | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 1 | 1 | 695,988 | 1.274 | 2,267 | 320 |
+| 32 | 2 | 1 | 718,104 | 2.698 | 2,287 | 592 |
+| 32 | 1 | 2 | 715,222 | 2.865 | 2,279 | 384 |
+| 32 | 2 | 2 | 740,202 | 3.888 | 2,296 | 656 |
+| 64 | 1 | 1 | 175,575 | 1.427 | 2,872 | 320 |
+| 64 | 2 | 1 | 198,569 | 1.776 | 2,890 | 592 |
+| 64 | 1 | 2 | 183,326 | 1.849 | 2,876 | 384 |
+| 64 | 2 | 2 | 212,369 | 2.453 | 2,894 | 656 |
+
+Against one worker on each server, increasing either setting or both
+increased switches in all 24 comparisons within a workload and block.
+Instructions increased in 23 of 24. Two relay workers added 272 KiB of
+touched stack, and two exit workers added 64 KiB. The original switch
+regression was measured with one worker on both builds, so this
+crossover does not account for it. Keep the one-worker baseline for
+the fivefold check. Keep the CLI defaults.
+
+### Relay startup before device connection
+
+Start three fresh fixtures per release with one worker configured on
+both sides. On the relay, take the first heap and stack snapshot after
+the listening marker and a metrics scrape reporting zero device
+sessions and sockets. Start the device only after that snapshot.
+After the first authenticated canary succeeds and its stream closes,
+check for two device sockets, no consumer streams and empty queues
+and replay buffers. Then sample the relay and exit.
+
+| Build | Relay listening stack KiB | Relay with device stack KiB | Exit ready stack KiB | Relay listening heap KiB | Combined ready heap KiB |
+|---|---:|---:|---:|---:|---:|
+| Clean 1b1c6975b | 176 | 224 | 304 | 1,404 | 2,026 |
+| Stream accounting release | 128 | 176 | 144 | 898 | 1,488 |
+
+Every stack snapshot agreed within its build and phase. Both relays
+touched another 48 KiB on the main thread between the listening and
+device-ready snapshots. The observations bracket the device handshake
+and first canary, so they leave the split between those operations
+unresolved. The updated relay by itself already exceeds the 108.8 KiB
+combined stack target at the listening marker. Combined ready heap also
+exceeds both live-heap budgets before benchmark streams open. Consumer
+stream allocation changes alone cannot close either gap.
+
+#### Split startup at the first Redis TLS handshake
+
+Use a fresh disposable fixture for each repetition. After
+provisioning, stop only the fixture's Redis TLS forwarder with
+`SIGSTOP`. Start the relay without waiting for listener readiness
+and require an established TCP connection from the relay to the
+forwarder's port. Sample dirty and swapped stack pages with
+`vmmap -wide -pages -forkCorpse PID` while the forwarder cannot
+complete the handshake. Resume it with `SIGCONT` even on error.
+Repeat the sample at the listening marker and after the first
+authenticated canary and stream drain. Use one configured worker
+per server and three fresh fixtures per build. This is a stack
+attribution probe separate from timing.
+
+| Relay release | Redis TLS pending | Listening, no device | Authenticated readiness |
+|---|---:|---:|---:|
+| Clean 1b1c6975b | 144 KiB | 176 KiB | 224 KiB |
+| Stream accounting release | 96 KiB | 128 KiB | 176 KiB |
+
+All three repeats agreed within each build and phase. From the
+blocked handshake to listening, each build touched another two
+16 KiB pages. From listening to authenticated readiness, each
+touched another three. The first snapshot includes setup before
+the Redis connection, along with outbound TLS initialization.
+It does not isolate which call first touched those pages.
+
+#### Split startup before configuration parsing
+
+After provisioning the disposable fixture, temporarily replace
+its relay configuration with a private FIFO. Start the relay
+and wait until a nonblocking open of the FIFO for writing
+succeeds. Hold the writer open without sending bytes, then take
+the first `vmmap` snapshot. Send the original configuration,
+close the writer and restore the original file. Snapshot again
+at the listening marker and after the authenticated canary drains.
+Use three fresh fixtures per release with one configured worker.
+
+| Relay release | Waiting on configuration read | Listening, no device | Authenticated readiness |
+|---|---:|---:|---:|
+| Clean 1b1c6975b | 96 KiB | 176 KiB | 224 KiB |
+| Stream accounting release | 64 KiB | 128 KiB | 176 KiB |
+
+The three repetitions for each release agreed at every stage.
+In the separate Redis probe the updated relay touched 96 KiB
+before its first handshake could finish. Together these probes
+place four touched pages on the main thread before configuration
+parsing and another two by the pending Redis handshake.
+
+### Live allocations during relay startup
+
+Repeat the stream accounting release's listening and authenticated
+readiness snapshots with allocator stack logging enabled. Capture
+`malloc_history -forkCorpse -noContent -ignoreThreads -callTree` at
+each point. Inspect individual allocation leaves and their callers.
+The traces identify a 32 KiB Tokio event allocation in each process,
+a 32 KiB tracing registry allocation and a 20 KiB main future allocation
+in the listening relay, and Redis TLS read buffers of 24 and 32 KiB.
+The dependency's process-wide entropy initialization accounted for a
+144 KiB allocation in each process. The allocator did not report stacks
+for all blocks. These instrumented traces are for attribution.
+
+Four alternating pairs used the same release with the relay's
+`RUST_LOG` set to `warn` or `off`, one worker per server, and no
+allocator stack logging. Only the relay's filter was varied. The
+listening heap difference ranged from −128 to +64 bytes and the
+authenticated ready heap difference ranged from −64 to +128 bytes
+for `off` relative to `warn`. Touched stack was identical at each
+phase in all pairs. Filtering events alone leaves the startup memory
+cost essentially unchanged.
+
+### Separating the relay's serving command
+
+Two locked release builds used the same isolated source snapshot
+and one worker per server. The experimental relay selected
+`serve --config PATH` before constructing the future for administrative
+commands. Both builds kept the same exit and MCP fixture binaries.
+The two relays returned identical exit statuses, stdout and stderr
+for nine CLI cases covering help placement, missing configuration,
+an unknown command and version output.
+
+The [12 runs](relay-startup-resource-samples.csv) verified 294,912
+exchanges. Use three alternating pairs per workload, 512 rounds and
+the usual ready, open and closed snapshots. Also take a relay snapshot
+after the listening marker and before the device starts. The estimated
+`main_task` machine-code frame shrank from 17,424 to 10,992 bytes.
+Listening heap fell by 7.9–8.1 KiB in all six pairs. At the listening
+snapshot the relay still touched 128 KiB of stack. At readiness,
+under load and after close it still touched 176 KiB.
+
+| Workload | Combined instructions/exchange | Combined switches/exchange | Combined open heap | Combined touched stack |
+|---|---:|---:|---:|---:|
+| 32 streams, 16 KiB | 695,067 → 700,102 | 1.122 → 1.926 | 2,263 → 2,254 KiB | 320 → 320 KiB |
+| 64 streams, 1 KiB | 184,441 → 186,351 | 1.432 → 1.615 | 2,867 → 2,847 KiB | 320 → 320 KiB |
+
+Instructions and switches increased in five of six pairs. Other
+builds were active during part of the comparison, and the trials do
+not isolate the cause of the switch difference. The relay command
+split was discarded. There is no change to the fivefold baseline.
+
+### Bounded client windows
+
+Use the stream accounting release and one worker on each server.
+[The probe](../scripts/auth_resource_window.py) runs group sizes 1,
+2, 4 and 8 with separate send and receive tasks on each stream.
+Each group drains before the next begins. A streaming receiver
+checks complete records and rejects extra, missing or reordered
+bytes. The 32 timing trials verified 786,432 exchanges. The
+[samples](auth-window-resource-samples.csv) exclude warm-up and
+memory probes from timing. To repeat, set `TOKIO_WORKER_THREADS=1`
+and run the probe with the binary directory and each pair number
+from 1 through 4.
+
+| Streams × bytes | Client window | Instructions/exchange | Switches/exchange | Unix calls/exchange |
+|---|---:|---:|---:|---:|
+| 32 × 16,384 | 1 | 732,264 | 1.986 | 17.824 |
+| 32 × 16,384 | 2 | 650,921 | 0.748 | 12.041 |
+| 32 × 16,384 | 4 | 633,046 | 0.701 | 10.423 |
+| 32 × 16,384 | 8 | 627,349 | 0.865 | 9.664 |
+| 64 × 1,024 | 1 | 217,102 | 1.911 | 7.186 |
+| 64 × 1,024 | 2 | 174,561 | 1.016 | 4.957 |
+| 64 × 1,024 | 4 | 161,617 | 0.708 | 4.443 |
+| 64 × 1,024 | 8 | 155,236 | 0.667 | 4.132 |
+
+A wider client window reduced switches up to 2.84× at 32 streams
+and 2.86× at 64. Instructions fell up to 1.17× and 1.40×
+respectively. This is sensitivity to offered load on the same binaries.
+The one-outstanding-request benchmark below remains the acceptance
+workload. The probe does not measure heap or stack.
+
+### Measuring idle exit replay
+
+The relay's settled queue and replay counters do not cover the exit's
+replay store. [The idle replay probe](../scripts/auth_resource_idle_replay.py)
+queries the exit supervisor separately
+with `tunnel-exit-node status --config PATH --json` and extract
+`result.session.replay_frames`, `replay_bytes` and `queue_bytes`.
+On a fresh fixture for each workload, sample readiness, open the
+authenticated streams and verify one reply per stream. Sample after
+450 ms, again after a further two seconds of client inactivity, and
+again after verifying another reply per stream. Close all consumers
+and confirm the fixture drains. Keep these status queries out of
+performance trials because they wake the exit.
+
+The stream accounting release reported zero queued bytes and zero
+exit replay at all five points on both workloads. The isolated ACK
+candidate will be compared against a fresh control using the same
+probe. It can retain the last reply until a subsequent frame
+acknowledges it, so open heap alone cannot distinguish that cost
+from changes to buffering or allocation overhead.
+
+The prototype is a performance experiment. Before retaining any form
+of ACK deferral, verify that an idle stream releases replay without
+another request and that a pending cumulative ACK can still be sent
+at a rotation or recovery boundary. A guard on new deferrals during
+rotation does not discharge an ACK withheld before rotation began.
+
+The first prototype required the rotation runtime to be absent.
+Steady M2 sessions retain it even with no active rotation attempt.
+Both builds reported zero exit replay at all five checkpoints,
+including after two seconds idle. Those 393,216 verified exchanges
+are excluded from the ACK optimization comparison because the new
+path was not exercised. The corrected guard checks the active phase
+and excludes pending recovery, active recovery and rotation attempts.
+Measure idle replay before timing to establish that the path is live.
+
+The [corrected prototype's exit counters](ack-idle-replay-samples.csv)
+showed 525,088 replay bytes at 32 streams and 67,136 at 64 after
+the first responses settled. The same counts persisted through
+two seconds of client inactivity and after the next completed
+request on every stream. Both runs returned to zero after close.
+The matched control reported zero at those checkpoints. The
+standalone ACK replacement must address this idle cost before
+it can be retained.
+
+Four alternating pairs per workload verified 393,216 responses on
+the [corrected build](ack-piggyback-resource-samples.csv). Only the
+relay changed. The exit, fixture, one-worker settings, payload sizes,
+warm-up and 512 timed rounds were identical. Use `--stack-details
+--after-close` for the measurements.
+
+| Streams × bytes | Build | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+|---|---|---:|---:|---:|---:|
+| 32 × 16,384 | Control | 681,512 | 0.885 | 2,260 | 320 |
+| 32 × 16,384 | Piggyback | 670,758 | 0.788 | 2,896 | 320 |
+| 64 × 1,024 | Control | 178,304 | 1.243 | 2,865 | 320 |
+| 64 × 1,024 | Piggyback | 170,598 | 1.149 | 2,932 | 320 |
+
+Instructions fell in all eight pairs. Switches fell in all four
+large-message pairs and two of four small-message pairs. Median
+open heap rose 28.1% and 2.4% respectively, and stack stayed flat.
+The prototype was discarded. A bounded retry schedule could reduce
+idle retention, but these results only establish the tradeoff with
+indefinite deferral between records.
+
+### CPU sampling after the ACK comparison
+
+Sample the matched control in two fresh authenticated fixtures. Start
+`sample PID 4 2 -file OUTPUT` for both servers at the first counter
+read after eight warm-up rounds. Use 4,096 rounds for 64 streams
+with 1 KiB and 3,072 for 32 streams with 16 KiB. Both streams of
+samples finished within their workload's timed interval. The runs
+verified 360,448 exchanges. Sampling can affect scheduling, so
+use these runs for call-path attribution.
+
+| Workload | Process | Event wait | Write leaves | Read leaves | Copy leaves |
+|---|---|---:|---:|---:|---:|
+| 32 × 16,384 | Relay | 354 | 281 | 180 | 138 |
+| 32 × 16,384 | Exit | 828 | 133 | 70 | 42 |
+| 64 × 1,024 | Relay | 501 | 257 | 205 | 22 |
+| 64 × 1,024 | Exit | 1,054 | 56 | 33 | 8 |
+
+The collapsed stack summary omits leaves with fewer than five
+samples. The full large-message relay tree attributes 21 copy leaves
+to WebSocket frame formatting and eight to appending inbound bytes.
+The large-message exit recorded three copy leaves directly under
+echo record parsing. Sample counts identify paths worth testing.
+They cannot estimate retired instructions saved by removing a copy.
+
+To locate stack work in the same runs, join symbols from the sampled
+call trees to fixed arm64 frame estimates from the exact executables.
+The largest matched frames on the actor paths were 6,608 bytes in
+the relay command dispatcher and 8,080 in the exit session loop.
+The largest observed partial chains summed to 14,336 and 19,504
+bytes respectively. The latter included 1,456 bytes in status
+publication and 2,768 in the status watch update. The scan omits
+small and dynamically allocated frames. These sums describe observed
+hot-path frames and cannot explain the startup page counts by
+themselves.
+
+### Exit echo response allocation
+
+The isolated exit variant writes the header, canary and body directly
+into a new allocation when the received record lacks spare capacity.
+The control may first move the input during reallocation and then
+shift the body. Both reuse the allocation when there is enough space.
+The variant passed 56 focused parser and stream tests, including
+the case where a maximum canary needs a new allocation.
+
+Four alternating pairs per workload verified 393,216 responses.
+The relay and fixture stayed fixed. The [raw trials](exit-copy-resource-samples.csv)
+use one worker, 512 rounds and `--stack-details --after-close`.
+
+| Workload | Combined instructions/exchange | Combined switches/exchange | Combined open heap KiB | Combined stack KiB |
+|---|---:|---:|---:|---:|
+| 32 × 16 KiB | 681,123 → 680,833 | 0.842 → 0.880 | 2,253 → 2,258 | 320 → 320 |
+| 64 × 1 KiB | 180,509 → 178,749 | 1.153 → 1.075 | 2,857 → 2,852 | 320 → 320 |
+
+Exit instructions fell in two of four large-message pairs and three
+of four small-message pairs. Combined switches increased in three
+large-message pairs. The direct allocation variant was discarded.
+
+### Consumer TLS buffer experiment
+
+The existing device-side unbuffered adapter uses the same rustls
+TLS state machine and releases its I/O buffers when they empty.
+An isolated consumer-side experiment selects that adapter at
+`serve_with_http2_window`. It keeps the consumer's TLS configuration,
+HTTP/2 receive window and router. It changes only the relay binary.
+Measure both heap and touched stack because the adapter can read
+into stack scratch instead of holding a heap buffer per socket.
+
+After timing, use separate allocation-instrumented fixtures to
+count retained rustls deframer blocks. Capture the relay's live
+allocation tree at readiness and after 32 verified exchanges on
+each of 64 open 1 KiB streams. Attribute the change within a
+build to the open-stream phase before comparing the two builds.
+Exclude these traces from the resource timing results.
+
+The [16 matched runs](consumer-buffer-resource-samples.csv) verified
+393,216 authenticated exchanges with one worker per server. The
+variant reduced median open heap by 130 KiB at 32 streams and by
+254 KiB at 64. Touched stack rose from 320 to 336 KiB on both
+workloads. At 32 streams, instructions fell 4.4% and switches fell
+4.6%. At 64 streams, instructions rose 0.3% and switches rose 6.6%.
+
+Separate allocation traces verified another 4,096 exchanges. At
+64 streams, buffered rustls deframer allocations grew by 264 KiB
+between readiness and open streams. With the unbuffered consumer
+adapter they fell by 4 KiB over the same phase. This attributes
+most of the observed heap reduction to deframer storage. The
+allocation tracing runs are excluded from the performance comparison.
+
+The adapter can deliver a complete authenticated record that
+precedes a malformed record in the same socket read. The buffered
+adapter can report the error before delivering that prefix. Verify
+consumer authorization, terminal/error behavior and HTTP/2 alongside
+the echo workload before retaining any consumer-side change.
+
+The original consumer variant remains experimental. The follow-up
+keeps one read scratch buffer per worker and borrows it only for
+a synchronous poll. Nested reads get a separate buffer.
+
+The [16 worker-local scratch trials](consumer-scratch-resource-samples.csv)
+verified 393,216 exchanges. The matched control uses the buffered
+consumer adapter. Median combined measurements follow.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+|---|---:|---:|---:|---:|
+| 32 × 16 KiB | 680,101 → 650,195 | 0.888 → 0.916 | 2,256 → 2,154 | 320 → 320 |
+| 64 × 1 KiB | 179,313 → 179,659 | 1.192 → 1.335 | 2,855 → 2,626 | 320 → 320 |
+
+The worker-local buffer removed the extra stack page and every pair
+still saved heap. Relay Unix calls fell in all four large-message pairs
+with a 40.9% median reduction, but combined switches rose at both
+median workloads. At 64 streams, switches rose in three of four pairs.
+The worker-local variant stays out of production pending a way to
+preserve its heap savings without increasing switches.
+
+### Shared exit writer and replay storage
+
+The rebased prototype gives the exit carrier queue and sequence
+replay an immutable handle to the same encoded streaming-echo DATA
+allocation. Unary echo keeps its existing payload reuse.
+It keeps both existing admission charges. Recovery writes a fresh
+carrier epoch and generation over the retained logical frame.
+The receive-side owned payload API stays in place.
+
+Sharing the allocation changes what can happen downstream. The
+vendored WebSocket encoder can reuse a unique large payload
+allocation as its output buffer. Once replay holds a second
+reference, that fast path cannot reuse the writer's allocation.
+The WebSocket encoder can still copy the payload into its own
+buffer. A shared pointer at queue admission establishes the local
+ownership change. Use the matched end-to-end comparison to determine
+whether it removes net work on the actual transport.
+
+The corrected isolated candidate passed 612 exit-core and 271
+protocol tests. The passing tests include shared storage surviving
+writer release or replay pruning, replacement-carrier header
+rewriting, and the existing unary payload reuse check. These are
+focused library results.
+
+The [16 matched trials](shared-replay-resource-samples.csv) verified
+393,216 exchanges with only the exit binary varied. They used one
+worker per server and 512 rounds with ready, open and closed snapshots.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+|---|---:|---:|---:|---:|
+| 32 × 16 KiB | 691,586 → 691,766 | 0.898 → 0.945 | 2,251 → 2,263 | 320 → 320 |
+| 64 × 1 KiB | 183,980 → 180,562 | 1.226 → 1.121 | 2,857 → 2,867 | 320 → 320 |
+
+The shared allocation improved the small-message median instructions
+and switches. Open heap rose for both workloads and switches rose
+for large messages. The prototype was discarded.
+
+### Startup runtime handoff
+
+The isolated handoff candidate starts each CLI's existing runtime
+on a one-shot thread and joins it before the long-lived loop runs
+on the main thread. The relay returns the prepared listeners and
+signal streams. The exit returns the same pinned supervisor future
+after its first authenticated ready event. Neither changes the
+configured Tokio worker count or allocates a second runtime.
+
+The bootstrap thread requests a 2 MiB stack reservation. The
+measurements below count touched pages. The candidate matched the
+control's stdout, stderr and exit status in 14 help and error cases.
+
+The [16 paired release runs](startup-handoff-resource-samples.csv)
+verified 393,216 authenticated exchanges. Use one configured worker
+per server, four alternating pairs per workload, 512 rounds, and
+`--stack-details --after-close`. Compare the pre-handoff control
+with the two startup threads enabled together.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+|---|---:|---:|---:|---:|
+| 32 × 16 KiB | 682,415 → 681,661 | 1.010 → 1.077 | 2,263 → 2,242 | 320 → 288 |
+| 64 × 1 KiB | 181,216 → 181,499 | 1.345 → 1.279 | 2,855 → 2,833 | 320 → 288 |
+
+The [six startup phase trials](startup-handoff-stack-phases.jsonl)
+used separate fixtures with configuration FIFOs. Take the pending
+snapshot after opening the writer and before sending any config bytes.
+Restore the configuration and measure again after the authenticated
+canary and drain check. Every repetition agreed with its build and phase.
+
+| Server | Control config pending | Handoff config pending | Control authenticated ready | Handoff authenticated ready |
+|---|---:|---:|---:|---:|
+| Relay | 64 KiB | 112 KiB | 176 KiB | 224 KiB |
+| Exit | 64 KiB | 96 KiB | 144 KiB | 64 KiB |
+
+At the FIFO the main thread still held 64 KiB in each candidate
+process. The helper added 48 KiB in the relay and 32 KiB in the exit.
+The helper thread disappeared by authenticated readiness. The exit's
+remaining stack fell by 80 KiB. The relay's main-thread snapshot rose
+by 48 KiB, and combined switches rose at 32 streams. These snapshots
+do not capture transient peaks. The first variant stays out of the
+servers.
+
+#### Build the relay's serving future on the bootstrap thread
+
+The next variant constructs the pinned serving future on the helper
+thread and transfers its handle to the main thread. The stop receiver
+uses its existing static error message across the transfer. In the
+[six phase trials](startup-boxed-stack-phases.jsonl) the relay touched
+112 KiB with the configuration FIFO pending and returned to 176 KiB
+at readiness. The exit matched the first candidate in both phases.
+All 14 CLI comparisons matched again.
+
+The [16 paired trials](startup-boxed-resource-samples.csv) used the
+same method and verified another 393,216 authenticated exchanges.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+|---|---:|---:|---:|---:|
+| 32 × 16 KiB | 683,204 → 679,101 | 1.036 → 0.934 | 2,266 → 2,249 | 320 → 240 |
+| 64 × 1 KiB | 181,732 → 182,829 | 1.317 → 1.390 | 2,857 → 2,847 | 320 → 240 |
+
+Combined steady stack fell by 25% in every pair. The relay contributed
+none of the stack saving and had higher sampled startup stack than the
+control. Small-message switches increased by 5.5%. An exit-only
+comparison holds the relay binary fixed. Startup interruption,
+shutdown, and reconnect checks are still required before retaining
+a handoff.
+
+#### Exit handoff with the control relay
+
+The [exit-only comparison](startup-exit-resource-samples.csv) held the
+relay and fixture binaries fixed and repeated the same four alternating
+pairs per workload. All 393,216 exchanges passed. The
+[three phase pairs](startup-exit-stack-phases.jsonl) agreed with the
+exit part of the first comparison, including 32 KiB of additional
+touched stack on the pending configuration read and 80 KiB less after
+readiness.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+|---|---:|---:|---:|---:|
+| 32 × 16 KiB | 678,545 → 682,336 | 0.900 → 0.929 | 2,258 → 2,253 | 320 → 240 |
+| 64 × 1 KiB | 179,556 → 181,003 | 1.354 → 1.349 | 2,858 → 2,857 | 320 → 240 |
+
+Exit stack fell by 80 KiB in every pair. Instructions rose 0.6–0.8%
+and large-message switches rose 3.2%.
+
+#### Exit handoff after the standard parser
+
+The retained candidate uses the standard CLI parser once and moves
+the parsed connect command to the helper. The experiment uses the
+same control relay and four paired runs of each workload. The
+[16 trials](startup-exit-command-resource-samples.csv) verified
+393,216 authenticated exchanges.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+|---|---:|---:|---:|---:|
+| 32 × 16 KiB | 695,725 → 695,886 | 1.172 → 1.086 | 2,264 → 2,259 | 320 → 240 |
+| 64 × 1 KiB | 184,316 → 182,319 | 1.536 → 1.517 | 2,859 → 2,862 | 320 → 240 |
+
+Stack fell by 80 KiB in every pair. Median switches fell 7.3% and 1.3%.
+Median large-message instructions rose 0.02% and small-message heap
+rose 0.08%. Three repeats of the configuration FIFO and readiness
+probes matched the previous exit-only phase values. The helper added
+32 KiB during the sampled startup phase and had joined at readiness.
+
+The locked release build and all 14 CLI output comparisons passed.
+On the same binaries, one- and two-worker fixtures each reconnected
+through a relay restart without replacing the exit process, delivered
+a fresh authenticated echo, and stopped cleanly on SIGTERM. A
+second start against a disposable listener that withheld its TLS
+handshake exited 130 with the expected `CANCELLED` diagnostic on
+SIGTERM. The control passed both lifecycle scenarios as well.
+Formatting passed on the candidate snapshot. Strict workspace
+Clippy, the workspace test suite and Redis acceptance gates remain
+pending.
+
+### TLS records with caller-owned buffers
+
+The isolated record probe compared the existing rustls buffered API
+with its public unbuffered API in the same release executable. Both
+modes used the same certificate validation, TLS 1.3 configuration,
+AWS-LC provider, ALPN and negotiated AES-256-GCM suite. Each iteration
+sent three bodies, checked the sequence, direction and complete
+payload, and copied plaintext into the same size reply buffer.
+
+To repeat, adapt the in-memory record probe to create
+`UnbufferedClientConnection` and `UnbufferedServerConnection` with the
+same configs. Give each direction a reusable 128 KiB ciphertext slice.
+Drive the documented connection states through the handshake first.
+Use `WriteTraffic::encrypt` to write to the receiving endpoint's
+slice and `ReadTraffic::next_record` to copy each decrypted chunk to
+the reply. Advance the input by the reported discard counts. Require
+complete input and output at each transfer. Keep the existing warm-up
+and counter barriers in both modes.
+
+The [48 timed samples](tls-record-buffer-samples.csv) verified
+196,608 exchanges in memory. Each pair used 4,096 iterations in each
+mode for all six sizes, alternating which mode ran first. Sizes ran
+in ascending, descending, ascending rotated left by two, and ascending
+rotated left by four order. A separate 512-iteration smoke trial at
+every size is excluded. Medians are retired instructions per verified
+iteration.
+
+| Payload bytes | Buffered | Caller-owned buffer | Reduction |
+|---:|---:|---:|---:|
+| 12 | 14,399 | 13,387 | 7.0% |
+| 1,024 | 34,938 | 33,413 | 4.4% |
+| 4,096 | 102,272 | 94,012 | 8.1% |
+| 16,384 | 384,668 | 336,496 | 12.5% |
+| 32,768 | 730,924 | 670,975 | 8.2% |
+| 65,536 | 1,423,182 | 1,340,063 | 5.8% |
+
+Instructions fell in all 24 paired comparisons. The 16 KiB median
+still exceeds twice the end-to-end fivefold budget of approximately
+153,328 instructions per exchange in the fresh clean-baseline series.
+This probe omits sockets,
+WebSocket framing, replay, and scheduling. It measures the two
+record APIs under the same in-memory workload. No server uses the
+experimental path.
+
+In separate attribution runs each mode verified 200,000 iterations at
+16 KiB. A three-second `sample PID 3 2` taken inside each timed interval
+recorded 1,089 buffered and 1,155 caller-owned samples on the main thread.
+The combined AWS-LC AES-GCM seal and open leaves accounted for 510 and 790
+samples, respectively. The `memmove` leaf accounted for 328 and 192.
+The counters above establish the instruction reduction. These elapsed-time
+samples identify remaining work in record processing and copying.
+
+### Retained startup change versus clean baseline
+
+The [16 fresh paired samples](combined-startup-resource-samples.csv)
+compare the clean `1b1c6975b` release with the measured snapshot
+through the exit startup handoff. Use four alternating pairs per
+workload, 512 rounds, one configured worker per server, and the
+existing TLS/Redis echo fixtures. All 393,216 exchanges passed.
+The Mac also ran other Cargo builds. The comparison reserved two
+CPUs through mbx, with one-minute host load at 22.99 before the
+reservation and 15.78 after it. Switch counts reflect these conditions.
+
+Medians below sum the two servers within each trial. Ratios divide the
+clean median by the candidate median.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB |
+|---|---:|---:|---:|---:|
+| 32 × 16 KiB | 766,641 → 692,511 (1.11×) | 1.978 → 1.783 (1.11×) | 5,905 → 2,267 (2.61×) | 544 → 240 (2.27×) |
+| 64 × 1 KiB | 224,462 → 175,867 (1.28×) | 1.764 → 1.388 (1.27×) | 6,001 → 2,868 (2.09×) | 544 → 240 (2.27×) |
+
+All four metrics fell in every pair at 64 streams. Large-message
+switches fell in three of four pairs, and the other large-message
+metrics fell in all four. The stack target requires another 54.7%
+reduction from 240 KiB. Instructions and switches need roughly
+74–78% further reductions in this series. The open heap gap ranges
+from 47.9% to 58.2%.
+
+### Checking the fivefold goal
+
+Run the comparison with an explicit target to report the limit and
+further reduction needed from the current candidate in each row.
+
+```sh
+python3 -IB scripts/compare_auth_resources.py \
+  docs/combined-startup-resource-samples.csv base startup --pairs 4 --workers 1 \
+  --case 32 16384 512 --case 64 1024 512 --require-ratio 5
+```
+
+This command exits 1 on the recorded comparison. All eight ratios
+remain below 5×. The comparison uses the unrounded ratio of medians
+of combined server totals. The lower-pairs column reports
+consistency separately. Without `--require-ratio` a valid comparison
+remains informational. Throughput does not count toward this check.

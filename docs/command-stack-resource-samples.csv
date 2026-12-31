@@ -1,0 +1,13 @@
+build,server,pair,instructions,switches,heap_bytes,stack_kib,main_stack_kib
+base,tunnel-relay,1,54123875,145,197904,80.0,80.0
+base,tunnel-exit-node,1,64768578,105,174272,128.0,112.0
+configref,tunnel-relay,1,51580092,95,189728,64.0,64.0
+configref,tunnel-exit-node,1,44897731,46,85040,64.0,64.0
+configref,tunnel-relay,2,37489806,9,189728,64.0,64.0
+configref,tunnel-exit-node,2,39273208,17,85040,64.0,64.0
+base,tunnel-relay,2,51299071,95,197904,80.0,80.0
+base,tunnel-exit-node,2,48820821,68,174272,128.0,112.0
+base,tunnel-relay,3,36068543,8,197904,80.0,80.0
+base,tunnel-exit-node,3,40370090,15,174272,128.0,112.0
+configref,tunnel-relay,3,51098976,89,189728,64.0,64.0
+configref,tunnel-exit-node,3,45072802,45,85040,64.0,64.0
