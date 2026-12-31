@@ -135,14 +135,19 @@ connection semaphore still covers clones. Give separate logical relays
 distinct stable peer IDs even if they share a TLS name. Keep one ID for
 alternate routes to the same relay.
 
-Each physical handshake needs a reservation. When an earlier carrier takes
-the last available peer or global connection slot, it gets at most its
-one-second head start and an equal share of the remaining setup time among
-the carriers still to try. Its reservation returns before the next attempt
-can take that slot. The last carrier keeps the remaining deadline. With
-spare connection capacity the ordinary staggered race still runs. This
-choice is made during setup, before dispatch. Losing a reply after dispatch
-does not authorize replay on another carrier.
+Each physical handshake needs a reservation. The
+[shared scheduler](../crates/mesh-transport/src/carrier.rs) divides the
+remaining setup time by the number of candidates still to start, including
+the current one. Each gets at most a one-second head start. For two carriers
+and a 250 ms budget, the second can start after at most 125 ms, or immediately
+if the first fails. With room for both reservations, the first handshake
+can keep running. When it takes the last peer or global slot, it yields that
+slot at the end of its share. All attempts use the original absolute deadline.
+Retry backoff for a previously failed carrier stays unchanged.
+
+A connection race only selects a route before dispatch. A lost response
+after dispatch leaves the application outcome uncertain and never triggers
+a retry on another carrier.
 
 When a new dial finds the local pool full, the relay's 250 ms slot-release
 grace period runs alongside shared admission, within the caller's deadline.
@@ -218,6 +223,14 @@ refusals. The two regressions first failed on the old behavior. The
 [formal suite](../formal/workspace/tunnel-transport/README.md) covers
 the one-stream evidence rule. Queue scheduling and live carrier behavior
 are exercised by the Rust tests.
+
+The [write-order regression](../crates/tunnel-transport/tests/peer_admission/refusal.rs)
+at `2150b19f9` runs on every carrier. A write that races ahead of reading
+the refusal may see a generic reset or a native capacity signal. The reader
+must still observe the typed refusal. On a second request the reader goes
+first, so its writer must preserve that refusal. A successful sibling head
+followed by a reset and a locally cancelled write both keep their original
+errors. This test and the planned-stop test passed 20 paired runs.
 
 The [benchmark](../crates/tunnel-transport/examples/mesh_bench/peer_measure.rs)
 has an opt-in `--peer-measure 1` client mode. Both sides retain one warmed

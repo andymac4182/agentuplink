@@ -509,13 +509,21 @@ loss of the response after the synthetic owner receives the request.
 The final case checks ambiguous completion and a single owner delivery.
 All three passed in the 230-test cluster-runtime run.
 
-**Remaining #371 checks.** Keep startup-owned mTLS identities, membership
-and pin snapshots, limits, GOAWAY, liveness and wire envelopes intact.
-Run public ingress through a real remote owner. Exercise rotation and
-withdrawal under load, cancellation with charge return, peer blackholes,
-fallback before dispatch and no replay after possible dispatch. Run
-#358, #360 and #362 and the complete [M7 matrix](m7-edge-cases.md).
-The synthetic owner cannot establish these properties by itself.
+At `51717ccdb` a fourth forwarding test reached an approved HTTP/2
+listener while the HTTP/3 handshake was silent. It passed 20 repeats under
+the original 250 ms deadline. The lost-response test now also proves that a
+sibling uses the returned slot, gets its exact response, and accounts for
+the only additional owner delivery. Separate [live membership tests](../crates/tunnel-test-harness/tests/m7_live_membership.rs)
+rotated and withdrew an active signed identity. The [blackhole tests](../crates/tunnel-relay/tests/m7_peer_blackhole_send_deadline.rs)
+verified bounded send cancellation, no replay and a healthy sibling. The
+earlier public-ingress check at `15c9b7351` cancelled 140 exchanges and
+observed one exact sibling response and an empty OPEN journal.
+
+**Remaining #371 checks.** Run public ingress, #358, #360 and #362 and
+the full [M7 matrix](m7-edge-cases.md) on the joined build. Retain current
+membership authority, pin snapshots, limits, GOAWAY behavior, liveness
+rules and wire envelopes. The focused peer tests provide no comparative
+performance evidence.
 
 Matched comparison requirement: compare current `origin/main` with the composed candidate on the same dedicated VM and topology, changing only the adapter boundary. Hold relay binaries/configuration, private identity and pin snapshots, payload sizes, concurrency, request count, run duration, fault/rotation schedule, and resource caps constant. Pair and interleave baseline/candidate runs; retain byte-exact response checks and per-owner dispatch/replay counters. Report throughput, p50/p95/p99 end-to-end latency, CPU/RSS, and connection/stream high-water for each matching case. A loopback pass or unmatched benchmark cannot satisfy these integration gates.
 
@@ -533,6 +541,9 @@ Matched comparison requirement: compare current `origin/main` with the composed 
 
 - 2026-12-31T04:19:19+10:00 records the shared SETTINGS and guarded DATA writers and the
   three M7-I30 forwarding witnesses. The existing M7 completion dates stand.
+
+- 2026-12-31T13:13:39+10:00 records the fourth forwarding case, real signed withdrawal and
+  blackhole checks for M7-I30. The matrix completion dates are unchanged.
 
 ### M7-C27
 
