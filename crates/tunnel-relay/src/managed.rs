@@ -26,6 +26,8 @@ use crate::{
 
 mod observe;
 mod relay;
+mod routing;
+use routing::{Grace, Withdrawal};
 mod server;
 #[cfg(test)]
 mod tests;
@@ -84,6 +86,7 @@ pub struct Limits {
 pub struct ServeOptions {
     limits: Limits,
     activation: Option<ActivationWait>,
+    grace: Option<Grace>,
 }
 
 impl From<Limits> for ServeOptions {
@@ -91,6 +94,7 @@ impl From<Limits> for ServeOptions {
         Self {
             limits,
             activation: None,
+            grace: None,
         }
     }
 }
@@ -128,6 +132,7 @@ impl Limits {
         }
         Ok(ServeOptions {
             limits: self,
+            grace: None,
             activation: Some(ActivationWait {
                 timeout: wait,
                 permits: Arc::new(tokio::sync::Semaphore::new(capacity)),
@@ -232,12 +237,17 @@ where
     Fut: Future<Output = Result<Generation, E>>,
     E: From<&'static str>,
 {
-    let ServeOptions { limits, activation } = limits.into();
+    let ServeOptions {
+        limits,
+        activation,
+        grace,
+    } = limits.into();
     if !limits.valid() {
         return Err("invalid managed relay limits".into());
     }
     let lifecycle = Lifecycle {
         activation,
+        grace,
         states,
         phase,
         limits,
@@ -272,9 +282,11 @@ where
 #[derive(Clone)]
 struct Gate {
     phase: Phase,
-    current: Arc<dyn Fn() -> bool + Send + Sync>,
+    current: Admission,
     first: Option<(ActivationWait, AwaitActivation)>,
 }
+
+type Admission = Arc<dyn Fn(&Method, &str) -> bool + Send + Sync>;
 
 type AwaitActivation =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
@@ -300,7 +312,7 @@ impl Gate {
         if path == "/livez" && matches!(*method, Method::GET | Method::HEAD) {
             return true;
         }
-        (self.current)()
+        (self.current)(method, path)
             && match self.phase {
                 Phase::Warmup => method == Method::GET && path == "/readyz",
                 Phase::Active(_) => true,
@@ -333,6 +345,7 @@ trait Engine {
 
 struct Lifecycle<T, O> {
     activation: Option<ActivationWait>,
+    grace: Option<Grace>,
     states: watch::Receiver<T>,
     phase: fn(&T) -> Phase,
     limits: Limits,
@@ -345,7 +358,12 @@ impl<T: Send + Sync + 'static, O: Observer> Lifecycle<T, O> {
         (self.phase)(&self.states.borrow())
     }
 
-    fn gate(&self, phase: Phase, closed: &CancellationToken) -> Gate {
+    fn gate(
+        &self,
+        phase: Phase,
+        closed: &CancellationToken,
+        withdrawal: Option<Withdrawal>,
+    ) -> Gate {
         let states = self.states.clone();
         let map = self.phase;
         let stop = self.stop.clone();
@@ -359,11 +377,15 @@ impl<T: Send + Sync + 'static, O: Observer> Lifecycle<T, O> {
                 None
             },
             phase,
-            current: Arc::new(move || {
-                !stop.is_cancelled()
-                    && !closed.is_cancelled()
-                    && states.has_changed().is_ok()
-                    && map(&states.borrow()) == phase
+            current: Arc::new(move |method, path| {
+                if stop.is_cancelled() || closed.is_cancelled() || states.has_changed().is_err() {
+                    return false;
+                }
+                let now = map(&states.borrow());
+                if let Some(grace) = &withdrawal {
+                    return grace.admit(phase, now, method, path);
+                }
+                now == phase
             }),
         }
     }
@@ -465,13 +487,23 @@ impl<T: Send + Sync + 'static, O: Observer> Lifecycle<T, O> {
                     // Warmup and active sockets receive distinct gates even
                     // when they share a single verified generation.
                     let mut prior = None;
+                    let withdrawal = self.grace.map(Withdrawal::new);
                     loop {
                         let phase = (self.phase)(&updates.borrow_and_update());
-                        if phase.epoch() != Some(epoch) || updates.has_changed().is_err() {
+                        if updates.has_changed().is_err() {
+                            return;
+                        }
+                        if phase.epoch() != Some(epoch) {
+                            if phase == Phase::Inactive && prior == Some(Phase::Active(epoch))
+                                && let Some(grace) = &withdrawal
+                            {
+                                // The outer select still observes a stop or engine failure.
+                                grace.wait(&mut updates, self.phase).await;
+                            }
                             return;
                         }
                         if prior != Some(phase) {
-                            let route = generation.route(self.gate(phase, &closed));
+                            let route = generation.route(self.gate(phase, &closed, withdrawal.clone()));
                             drop(publish.send_replace(Some(Published { route, lease: lease.clone() })));
                             if matches!(phase, Phase::Active(_)) {
                                 self.observer.event(Event::Active(began.elapsed()));

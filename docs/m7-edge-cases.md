@@ -1138,3 +1138,5 @@ re-verification event times must match the row's `Completed at` timestamp.
 - 2027-01-01T08:03:51+10:00 — EC-025, [M7-C278](tasks.md). A live lease in a different directory no longer blocks sibling selection. The external checkout exercise held that lease until the verified sibling answered. No changes to direct owner resolution. Full gate pending.
 
 - 2027-01-01T09:11:31+10:00 — [M6-C243-INT](tasks.md) fixture re-verification. Three fresh local recovery drills passed. [Hosted Linux at 1280e3ffe](https://github.com/andymac4182/agentuplink/actions/runs/53043954435/job/164249908076) passed C243 and the complete M7 harness. The production persistence deadline remains unchanged.
+
+- 2027-01-01T09:30:00+10:00 — EC-025, [embedded hosts](tasks.md). A request could arrive after withdrawal but before the load balancer finished routing. Added an optional bounded allowance for selected HTTP routes before exit drain. Local paused-clock tests cover the deadline, device exclusion and rollback. Hosted verification remains open.

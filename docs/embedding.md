@@ -458,6 +458,20 @@ queue or a timeout refuses the request. No warmup wait applies on rollback.
 
 ## Planned exit handoff
 
+Some load balancers can still route application requests briefly after
+withdrawal. On a managed relay, opt in with
+`ServeOptions::from(limits).with_routing_grace(Duration::from_secs(1), |method, path| matches!(*method, http::Method::GET | http::Method::POST) && path.starts_with("/invoke/"))?`.
+The same method works on options returned by `with_activation_wait`.
+Select only fixed application mounts and allow time for this interval in
+addition to the leave window. Default withdrawal is immediate.
+
+During this grace period the previously active generation refuses readiness
+and new device connections. Matching requests still use normal authorization
+and request limits. The first observation of Inactive starts a single deadline
+of at most three seconds. At expiry, the ordinary exit drain starts. A stop,
+termination, rollback or loss of control ends the allowance early. This
+cannot mask arbitrary routing delays. It never resubmits an operation.
+
 Retain the running relay and its listener while draining. Call
 `RunningRelay::drain_exits(window)` once with a positive window of at most
 30 seconds. The first poll withdraws readiness and closes device admission

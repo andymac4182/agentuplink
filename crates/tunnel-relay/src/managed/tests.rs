@@ -99,9 +99,19 @@ async fn scenario(
     startup: Startup,
     test: impl AsyncFnOnce(&mut Scenario),
 ) -> Result<(), &'static str> {
+    scenario_with_grace(initial, startup, None, test).await
+}
+
+async fn scenario_with_grace(
+    initial: Phase,
+    startup: Startup,
+    grace: Option<Grace>,
+    test: impl AsyncFnOnce(&mut Scenario),
+) -> Result<(), &'static str> {
     timeout(Duration::from_secs(3), async {
         let (source, states) = watch::channel(initial);
         let lifecycle = Lifecycle {
+            grace,
             activation: None,
             states,
             phase: |phase| *phase,
@@ -270,6 +280,7 @@ async fn failed_shutdown_fences_rollback_and_defers_terminal_error_until_stop() 
 async fn closed_source_fails_closed_and_only_after_retirement() {
     let (source, states) = watch::channel(Phase::Active(0));
     let lifecycle = Lifecycle {
+        grace: None,
         activation: None,
         states,
         phase: |p| *p,
@@ -426,6 +437,7 @@ async fn only_selected_requests_can_wait_for_first_activation() {
     ] {
         let (source, states) = watch::channel(Phase::Warmup);
         let lifecycle = Lifecycle {
+            grace: None,
             states,
             phase: |p| *p,
             activation: build(1, 12).unwrap().activation,
@@ -434,7 +446,7 @@ async fn only_selected_requests_can_wait_for_first_activation() {
             stop: CancellationToken::new(),
         };
         let closed = CancellationToken::new();
-        let gate = lifecycle.gate(Phase::Warmup, &closed);
+        let gate = lifecycle.gate(Phase::Warmup, &closed, None);
         assert!(gate.admit(&Method::GET, "/readyz").await);
         assert!(!gate.admit(&Method::GET, "/v1/tunnel/data").await);
         assert!(!gate.admit(&Method::GET, "/other").await);
@@ -455,6 +467,7 @@ async fn first_activation_wait_is_bounded_and_cancelled_on_control_loss() {
     for action in 0..4 {
         let (source, states) = watch::channel(Phase::Warmup);
         let lifecycle = Lifecycle {
+            grace: None,
             states,
             phase: |p| *p,
             activation: LIMITS
@@ -466,7 +479,7 @@ async fn first_activation_wait_is_bounded_and_cancelled_on_control_loss() {
             stop: CancellationToken::new(),
         };
         let closed = CancellationToken::new();
-        let gate = lifecycle.gate(Phase::Warmup, &closed);
+        let gate = lifecycle.gate(Phase::Warmup, &closed, None);
         let queued = gate.admit(&Method::POST, "/invoke");
         tokio::pin!(queued);
         let start = Instant::now();
@@ -482,5 +495,73 @@ async fn first_activation_wait_is_bounded_and_cancelled_on_control_loss() {
             start.elapsed(),
             Duration::from_secs(if action == 3 { 2 } else { 1 })
         );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_routed_requests_use_the_original_generation_with_one_bounded_deadline() {
+    let policy = |duration| {
+        ServeOptions::from(LIMITS).with_routing_grace(duration, |method, path| {
+            matches!(*method, Method::GET | Method::POST) && path == "/invoke"
+        })
+    };
+    assert!(policy(Duration::ZERO).is_err());
+    assert!(policy(Duration::from_secs(4)).is_err());
+    let grace = policy(Duration::from_secs(1)).unwrap().grace;
+    scenario_with_grace(Phase::Active(0), Startup::Normal, grace, async |s| {
+        let gate = s.route(1).await;
+        s.set(Phase::Inactive);
+        assert!(!gate.admit(&Method::GET, "/readyz").await);
+        assert!(!gate.admit(&Method::GET, "/v1/tunnel/control").await);
+        assert!(!gate.admit(&Method::GET, "/v1/tunnel/data").await);
+        assert!(!gate.admit(&Method::DELETE, "/invoke").await);
+        assert!(!gate.admit(&Method::GET, "/other").await);
+        tokio::time::sleep(Duration::from_millis(290)).await;
+        let late = s.route(1).await;
+        assert!(late.admit(&Method::GET, "/invoke").await);
+        s.set(Phase::Inactive);
+        assert!(gate.admit(&Method::POST, "/invoke").await);
+        tokio::time::sleep(Duration::from_millis(710)).await;
+        assert!(!late.admit(&Method::GET, "/invoke").await);
+        s.retirement(1).await.send(true).unwrap();
+        s.stop.cancel();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn routing_grace_is_cancelled_by_rollback_termination_and_signal() {
+    for next in [Some(Phase::Active(1)), Some(Phase::Terminating), None] {
+        let grace = ServeOptions::from(LIMITS)
+            .with_routing_grace(Duration::from_secs(2), |_, _| true)
+            .unwrap()
+            .grace;
+        scenario_with_grace(Phase::Active(0), Startup::Normal, grace, async |s| {
+            let old = s.route(1).await;
+            s.set(Phase::Inactive);
+            tokio::task::yield_now().await;
+            assert!(old.admit(&Method::GET, "/invoke").await);
+            assert!(!old.admit(&Method::GET, "/readyz").await);
+            assert!(!old.admit(&Method::GET, "/v1/tunnel/control").await);
+            let start = Instant::now();
+            match next {
+                Some(phase) => s.set(phase),
+                None => s.stop.cancel(),
+            }
+            assert!(!old.admit(&Method::GET, "/invoke").await);
+            s.retirement(1).await.send(true).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(1));
+            if next == Some(Phase::Active(1)) {
+                let new = s.route(2).await;
+                assert!(new.admit(&Method::GET, "/invoke").await);
+                assert!(!old.admit(&Method::GET, "/invoke").await);
+                s.stop.cancel();
+                s.retirement(2).await.send(true).unwrap();
+            }
+            s.stop.cancel();
+        })
+        .await
+        .unwrap();
     }
 }
