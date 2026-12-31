@@ -1,0 +1,132 @@
+{
+  "source_revision": "9b47a7c9bbc4de90e3bbad5d08adb775c30d9d04",
+  "rust": "1.100.1",
+  "linux_arch": "aarch64",
+  "lockfile_sha256": "4c909ade0ce400a6a25847016974335c34aa127192390e97e3332936137e7fac",
+  "test_binary_sha256": "4627dd6ad781b00562b159085c5289c3ea867976dad75a9d5c453d9fe62772e3",
+  "completed_at": "2026-12-31T14:01:22+10:00",
+  "scope": "Both RESP2 connection types exercised conditional strings, bounded increments, stream metadata, producer deduplication, and pending-entry release when supported.",
+  "linux": [
+    {
+      "server": "Redis 7.2.17",
+      "server_image_sha256": "6a8e28edea75d4d5e9c98447447cc6c69f5ddb451f79177b10d76e877a6bdee5",
+      "passed": 38,
+      "failed": 0,
+      "fixture_cleanup": true,
+      "semantic_lanes": [
+        "shared",
+        "leased"
+      ],
+      "version_specific_families_on_both_lanes": [],
+      "keyspace_and_ranked_commands_on_both_lanes": [
+        "ZRANDMEMBER",
+        "keyspace and binary DUMP/RESTORE"
+      ],
+      "string_and_stream_commands_on_both_lanes": [
+        "SUBSTR and XSETID"
+      ]
+    },
+    {
+      "server": "Redis 8.4.0",
+      "server_image_sha256": "6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798",
+      "passed": 38,
+      "failed": 0,
+      "fixture_cleanup": true,
+      "semantic_lanes": [
+        "shared",
+        "leased"
+      ],
+      "xdelex_acked_missing_beyond_cursor": 2,
+      "version_specific_families_on_both_lanes": [
+        "vector sets"
+      ],
+      "keyspace_and_ranked_commands_on_both_lanes": [
+        "ZRANDMEMBER",
+        "keyspace and binary DUMP/RESTORE"
+      ],
+      "string_and_stream_commands_on_both_lanes": [
+        "SUBSTR and XSETID",
+        "DELEX",
+        "DIGEST",
+        "MSETEX"
+      ]
+    },
+    {
+      "server": "Redis 8.10.3",
+      "server_image_sha256": "c68595dba5e802f8fbbbf5c4e96188c614be2773f0edb70df140e34fad84f5ff",
+      "passed": 38,
+      "failed": 0,
+      "fixture_cleanup": true,
+      "semantic_lanes": [
+        "shared",
+        "leased"
+      ],
+      "xdelex_acked_missing_beyond_cursor": 2,
+      "version_specific_families_on_both_lanes": [
+        "arrays",
+        "vector sets"
+      ],
+      "keyspace_and_ranked_commands_on_both_lanes": [
+        "ZRANDMEMBER",
+        "keyspace and binary DUMP/RESTORE",
+        "SDIFFCARD",
+        "SUNIONCARD"
+      ],
+      "string_and_stream_commands_on_both_lanes": [
+        "SUBSTR and XSETID",
+        "DELEX",
+        "DIGEST",
+        "MSETEX",
+        "INCREX",
+        "XCFGSET",
+        "XIDMPRECORD",
+        "XNACK"
+      ]
+    },
+    {
+      "server": "Valkey 8.1.13",
+      "server_image_sha256": "77155c89fcd7fd7a2c129f308630ca0807dc152b913897c7b03e5cfc29197dc0",
+      "passed": 38,
+      "failed": 0,
+      "fixture_cleanup": true,
+      "semantic_lanes": [
+        "shared",
+        "leased"
+      ],
+      "version_specific_families_on_both_lanes": [],
+      "keyspace_and_ranked_commands_on_both_lanes": [
+        "ZRANDMEMBER",
+        "keyspace and binary DUMP/RESTORE"
+      ],
+      "string_and_stream_commands_on_both_lanes": [
+        "SUBSTR and XSETID"
+      ]
+    },
+    {
+      "server": "Valkey 9.2.2",
+      "server_image_sha256": "4f4df4329a2987d49cc51196136f523cbba2f8bd331cca23a7d85ca058e2d28d",
+      "passed": 38,
+      "failed": 0,
+      "fixture_cleanup": true,
+      "semantic_lanes": [
+        "shared",
+        "leased"
+      ],
+      "xdelex_acked_missing_beyond_cursor": -1,
+      "version_specific_families_on_both_lanes": [
+        "path hashes"
+      ],
+      "keyspace_and_ranked_commands_on_both_lanes": [
+        "ZRANDMEMBER",
+        "keyspace and binary DUMP/RESTORE"
+      ],
+      "string_and_stream_commands_on_both_lanes": [
+        "SUBSTR and XSETID",
+        "DELEX",
+        "DELIFEQ",
+        "INCREX",
+        "MSETEX"
+      ]
+    }
+  ]
+}
