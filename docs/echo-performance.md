@@ -13,8 +13,13 @@ changes are on main in `21bbf2e86`. The figures below describe the measured
 working tree before the port. The port passed 263 protocol tests and strict
 workspace Clippy at `7acdc356e`. After incorporating the relay status socket,
 strict all-target Clippy passed for the relay engine and exit node at
-`1949fe7b1`. The final rebase kept the patch identical. A release comparison
-against the published commit's parent and further live acceptance are pending.
+`1949fe7b1`. The final rebase kept the patch identical. Follow-up
+`56a94252c` keeps the owned wire buffer in the exit event queue and decodes
+it after the actor checks the carrier and rotation fence. This shrank the
+rebased queue entry from 120 to 48 bytes. The locked library suites at
+`ee56700f2` passed 2,820 tests across exit core, exit node, protocol and relay
+engine, with one ignored. A release comparison against the core port's
+parent and further live acceptance are pending.
 
 ## Flow control and refusal
 

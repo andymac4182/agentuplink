@@ -1,6 +1,6 @@
 # Milestone task tracker
 
-Last updated: 2026-12-31T15:41:38+10:00
+Last updated: 2026-12-31T15:46:14+10:00
 
 This tracker follows the roadmap. It records implementation work, discovered defects, owners, exact acceptance scope, and the evidence needed to close each gate.
 
@@ -1882,7 +1882,7 @@ DEP-01 to DEP-14 and DEP-20 are what is still missing or waiting; DEP-15 to DEP-
 
 | ID | Task | Status | Owner | Acceptance scope and evidence | Completed at |
 | --- | --- | --- | --- | --- | --- |
-| PERF-ECHO-01 | Return echo credit promptly, pace large records and report proven pre-dispatch exhaustion. | implemented awaiting verification | Codex | Published the three fixes in `21bbf2e86`. The [local release comparison](echo-performance.md) measures the original working tree, including queue pressure, latency and memory. Repeat the paired release and live gates on the published inputs. | — |
+| PERF-ECHO-01 | Return echo credit promptly, pace large records and report proven pre-dispatch exhaustion. | implemented awaiting verification | Codex | Published the three fixes in `21bbf2e86` and the compact exit queue follow-up in `56a94252c`. The focused locked library run at `ee56700f2` passed 2,820 tests. The [local release comparison](echo-performance.md) covers the original working tree. Repeat the paired release and live gates on the published inputs. | — |
 | PERF-ALLOC-01 | Reduce temporary allocations in forwarding, framing, control, Redis and transport. | in progress | Codex | The common control encoder and the relay, exit, framing, and transport changes are published. [Component and end-to-end measurements](echo-performance.md) cover the original working tree. The catalog port and matched published-revision measurements remain open. | — |
 | DIST-01 | Add a local versioned API documentation staging entry point for shared mesh releases ([#379](https://github.com/andymac4182/agentuplink/issues/379)). | in progress | Codex | [Local documentation at 855c7bd2b](mesh-api-docs.md#candidate-documentation-at-855c7bd2b) passed two identical stages, six Rust 1.95 doctests, the selector and 537 external link checks across 694 API pages. Keep the candidate unpublished until the release gates pass. Retain previous supported pages at publication. | — |
 | DIST-02 | Add a Git-based shared mesh candidate release dry run with commit-bound prerequisite evidence ([#381](https://github.com/andymac4182/agentuplink/issues/381)). | partially verified local | Codex | [Complete inputs for a failed candidate](mesh-candidate-release.md#failed-performance-check-at-855c7bd2b). The dry run accepted #373 and rejected #374 at `855c7bd2b` before producing a bundle. A passing candidate, supported predecessor, interrupted retry, immutable publication and clean consumer remain open. | — |
