@@ -3350,6 +3350,31 @@ The runner records the selected transport in the CSV and verifies it
 through the fixture. The existing [transport qualification](redis-transport-switch.md#the-judge)
 still applies to any proposed change to the production default.
 
+#### Untimed Redis lane heap snapshot
+
+The [two snapshots](redis-lane-heap-snapshot.jsonl) reused pinned
+`146843b7a` binaries and ran one fixture per setting on an arm64 Mac.
+The ready snapshot has an authenticated device and no consumers.
+The open snapshot follows one verified 1 KiB echo on each of 64
+consumer streams, with the streams still open. In both phases the
+runner checked the session, socket, stream and empty queue gauges
+before and after measuring live heap. Another acceptance suite ran
+on the host, and the probe did not time the exchanges.
+
+| Redis transport | Ready heap KiB | Open heap KiB |
+| --- | ---: | ---: |
+| `off` | 1,763.4 | 2,888.8 |
+| `authorization` | 1,631.1 | 2,892.8 |
+
+The alternate transport used 132.3 KiB less ready heap in these
+two fixtures. Open heap was 4.0 KiB higher in its fixture. This
+single pair shows where to look for savings. The paired release
+screen is still needed to establish a repeatable open-heap effect.
+
+```sh
+python3 -IB docs/experiments/redis-lane-heap-snapshot.py scripts PINNED_BINARIES
+```
+
 The earlier resumption-only allocation trace attributed 49,152 bytes
 to the Mio event collection in each process. The
 [current-thread I/O event experiment](experiments/current-thread-io-events.patch)

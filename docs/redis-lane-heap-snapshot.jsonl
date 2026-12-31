@@ -1,0 +1,2 @@
+{"redis_transport": "off", "streams": 64, "payload_bytes": 1024, "verified": 64, "ready": {"relay_heap_bytes": 1296784, "exit_heap_bytes": 508944}, "open": {"relay_heap_bytes": 2258352, "exit_heap_bytes": 699760}}
+{"redis_transport": "authorization", "streams": 64, "payload_bytes": 1024, "verified": 64, "ready": {"relay_heap_bytes": 1161296, "exit_heap_bytes": 508944}, "open": {"relay_heap_bytes": 2268080, "exit_heap_bytes": 694128}}
