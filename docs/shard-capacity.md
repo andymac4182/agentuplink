@@ -8,7 +8,7 @@ No faster host, later second or [single-relay trial](relay-capacity.md) can cove
 
 ## Production ElastiCache qualification
 
-Production requires **Amazon ElastiCache with cluster mode enabled**.
+Production requires **Amazon ElastiCache for Valkey with cluster mode enabled**.
 The December AWS trials used self-managed Redis on EC2. They establish
 a relay baseline only. Replace the Redis EC2 line in cost estimates with
 the selected engine, node types, shard count, replicas and applicable
@@ -28,6 +28,27 @@ transfer charges. Record those choices with the release and test results.
    topology with the qualified relay size first. Record cold latency,
    per-second throughput, parked sockets and memory. Compare smaller
    relay sizes against this managed baseline under the same workload.
+
+### Relay size and throughput sweep
+
+Include c7g.large, c7g.xlarge and the c7g.2xlarge control. Hold the cache,
+release, exit population, request sizes and generator configuration fixed
+when comparing relay sizes. Measure cold wake separately. For warm HTTP
+load, start at 1,250 requests/s on each of three relays and increase the
+offered rate until the first miss. Refine the interval and repeat the
+highest passing rate three times. Verify recovery at the original load.
+Report the lowest full second and highest full second separately from the
+highest repeatable rate. If workers saturate or no higher rate fails,
+report only a lower bound. Retest smaller cache nodes separately.
+
+Run `python3 scripts/aws_relay_rates.py TRIAL --rate 1250` against the
+private AWS trial directory. The checker joins per-relay calls, exit
+observations and 4 Hz samples for a common 60-second window. Each relay
+must meet the 1,000/s launch floor without failed calls, lost exits or a
+restart. For sizing, also require at least 99% of the offer on average and
+90% in every second. These are screening thresholds. Review latency,
+caller scheduling delay, drain, CPU, network allowances, cache credits,
+evictions and failover independently before recommending a size.
 
 ## Published ARM64 release with 90-second parking
 
