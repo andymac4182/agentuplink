@@ -69,7 +69,8 @@ use crate::{
     },
     runtime::{
         self, CarrierContext, OwnerUnregisterEvent, OwnerUnregisterKind, RelayRotationSnapshot,
-        RelaySessionSnapshot, RelaySnapshot, RelayStreamSnapshot, RotationDeadlineEvent,
+        RelaySessionSnapshot, RelaySnapshot, RelayStatusSessionSnapshot, RelayStatusSnapshot,
+        RelayStatusStreamCursorSnapshot, RelayStreamSnapshot, RotationDeadlineEvent,
         RuntimeProfile, SessionTerminalEvent, StreamTerminalCause, StreamTerminalEvent,
         StreamTerminalReceiptEvent,
     },
@@ -1365,6 +1366,9 @@ impl RelayActor {
             }
             Command::Snapshot { response } => {
                 let _ = response.send(self.snapshot());
+            }
+            Command::RelayStatusSnapshot { response } => {
+                let _ = response.send(self.relay_status_snapshot());
             }
             Command::SurrenderOwnership { check, response } => {
                 // Re-check here, not only in the watcher: a re-sign may have

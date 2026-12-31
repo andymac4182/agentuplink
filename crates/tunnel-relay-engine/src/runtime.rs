@@ -18,6 +18,52 @@ use crate::{
     peer_transport_diagnostics::PeerTransportDiagnosticSnapshot, wire,
 };
 
+/// Maximum relay sessions included in one opt-in local operator snapshot.
+pub const MAX_RELAY_STATUS_SESSIONS: usize = 16;
+/// Maximum stream cursor rows included for each operator status session.
+pub const MAX_RELAY_STATUS_STREAM_CURSORS_PER_SESSION: usize = 16;
+
+/// Bounded actor-owned projection used by the relay's local status socket.
+/// Unlike [`RelaySnapshot`], it never copies full diagnostic histories or
+/// traverses every session and stream.
+#[derive(Clone, Debug, Default)]
+pub struct RelayStatusSnapshot {
+    pub monotonic_now_ms: u64,
+    pub sessions_total: usize,
+    pub sessions: Vec<RelayStatusSessionSnapshot>,
+}
+
+/// One bounded session row for [`RelayStatusSnapshot`].
+#[derive(Clone, Debug, Default)]
+pub struct RelayStatusSessionSnapshot {
+    pub tenant_id: String,
+    pub device_id: String,
+    pub session_id: String,
+    pub epoch: u64,
+    pub phase: &'static str,
+    pub owner_lease_deadline_ms: Option<u64>,
+    pub owner_write_unknown: Option<&'static str>,
+    pub queue_bytes: usize,
+    pub queue_messages: usize,
+    pub queue_bytes_limit: usize,
+    pub control_queue_depth: usize,
+    pub control_queue_capacity: usize,
+    pub data_queue_depth: Option<usize>,
+    pub data_queue_capacity: Option<usize>,
+    pub streams_total: usize,
+    pub stream_cursors: Vec<RelayStatusStreamCursorSnapshot>,
+}
+
+/// The four useful sequence cursors for one retained stream.
+#[derive(Clone, Debug, Default)]
+pub struct RelayStatusStreamCursorSnapshot {
+    pub stream_id: u64,
+    pub relay_to_connector_emitted: u64,
+    pub relay_to_connector_acked: u64,
+    pub connector_to_relay_received: u64,
+    pub connector_to_relay_delivered: u64,
+}
+
 /// Negotiated runtime profile for one connector session.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

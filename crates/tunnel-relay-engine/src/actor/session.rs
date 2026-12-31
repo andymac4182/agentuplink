@@ -2934,6 +2934,9 @@ pub(super) enum Command {
     Snapshot {
         response: oneshot::Sender<RelaySnapshot>,
     },
+    RelayStatusSnapshot {
+        response: oneshot::Sender<RelayStatusSnapshot>,
+    },
     /// Re-check the surrender condition and, if it still holds, close every
     /// device session this relay owns with the cause's typed reason and
     /// release each owner lease through the fenced cleanup path (M7-C181,
@@ -3007,6 +3010,7 @@ impl Command {
             }
             // The read of held devices maintains each of them itself.
             Self::Snapshot { .. }
+            | Self::RelayStatusSnapshot { .. }
             | Self::HeldDevicesRead { .. }
             | Self::DeviceChanges { .. }
             | Self::MetricsSnapshot { .. }

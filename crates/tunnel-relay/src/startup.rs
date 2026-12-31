@@ -111,6 +111,9 @@ pub struct ClusterRelay {
     /// The live peer-key rotation; the executable stages a successor through
     /// it on `SIGHUP`.
     pub rekey: Arc<PeerRekey>,
+    /// The runtime whose immutable, redacted snapshot backs the optional
+    /// same-user operator status socket.
+    membership_runtime: Arc<MembershipRuntime>,
     membership_handle: crate::MembershipRuntimeHandle,
     shutdown: CancellationToken,
     /// How long the exits get to move before a stop.
@@ -126,6 +129,14 @@ pub struct ClusterRelay {
 }
 
 impl ClusterRelay {
+    /// Read the current signed-membership status from the runtime's
+    /// immutable snapshot. Used only by the opt-in local operator status
+    /// projection; it does not reconcile or renew membership.
+    #[must_use]
+    pub fn membership_snapshot(&self) -> crate::MembershipSnapshot {
+        self.membership_runtime.snapshot()
+    }
+
     /// The relay's shutdown token.  It is cancelled by [`Self::shutdown`] and
     /// by any relay task that fails.
     #[must_use]
@@ -162,6 +173,7 @@ impl ClusterRelay {
             surrender_task,
             rekey_task,
             rekey: _,
+            membership_runtime: _,
             membership_handle,
             shutdown,
             leave: _,
@@ -986,6 +998,7 @@ async fn start_cluster_inner(
         surrender_task,
         rekey_task,
         rekey,
+        membership_runtime: Arc::clone(&membership),
         membership_handle,
         shutdown,
         leave: Duration::from_secs(cluster.leave_seconds),

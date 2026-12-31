@@ -1305,6 +1305,90 @@ impl RelayActor {
         }
     }
 
+    /// Build the bounded status view for the local operator socket. The
+    /// actor copies only the first bounded set of sessions and stream cursors;
+    /// it does not walk or clone the full diagnostic snapshot.
+    pub(super) fn relay_status_snapshot(&self) -> RelayStatusSnapshot {
+        let sessions_total = self.sessions.len();
+        let mut sessions = Vec::with_capacity(runtime::MAX_RELAY_STATUS_SESSIONS);
+        for session in self
+            .sessions
+            .values()
+            .take(runtime::MAX_RELAY_STATUS_SESSIONS)
+        {
+            let rotation = session
+                .rotation
+                .as_ref()
+                .map(|rotation| rotation.state.status());
+            let phase = rotation
+                .as_ref()
+                .map(|status| runtime::phase_name(status.phase))
+                .unwrap_or("active");
+            let streams_total = session.pending.len().saturating_add(session.streams.len());
+            let cursor_limit = runtime::MAX_RELAY_STATUS_STREAM_CURSORS_PER_SESSION;
+            let mut stream_cursors = Vec::with_capacity(streams_total.min(cursor_limit));
+            for (stream_id, pending) in session.pending.iter().take(cursor_limit) {
+                stream_cursors.push(RelayStatusStreamCursorSnapshot {
+                    stream_id: *stream_id,
+                    relay_to_connector_emitted: pending.relay_last_emitted(),
+                    relay_to_connector_acked: pending.forget.peer_acked,
+                    connector_to_relay_received: pending.response_sequence,
+                    connector_to_relay_delivered: pending.response_sequence,
+                });
+            }
+            let active_limit = cursor_limit.saturating_sub(stream_cursors.len());
+            for (stream_id, stream) in session.streams.iter().take(active_limit) {
+                let sequence = stream.sequence.snapshot();
+                let relay = sequence.direction(Direction::RelayToConnector);
+                let connector = sequence.direction(Direction::ConnectorToRelay);
+                stream_cursors.push(RelayStatusStreamCursorSnapshot {
+                    stream_id: *stream_id,
+                    relay_to_connector_emitted: relay.last_emitted,
+                    relay_to_connector_acked: relay.peer_acked,
+                    connector_to_relay_received: connector.recv_contiguous,
+                    connector_to_relay_delivered: connector.delivered_contiguous,
+                });
+            }
+            stream_cursors.sort_by_key(|cursor| cursor.stream_id);
+            let control_queue = control_occupancy(&session.control_tx);
+            let data_queue = session.data_tx().map(data_occupancy);
+            sessions.push(RelayStatusSessionSnapshot {
+                tenant_id: session.identity.tenant_id.to_string(),
+                device_id: session.identity.device_id.to_string(),
+                session_id: session.key.session_id.clone(),
+                epoch: session.key.epoch,
+                phase,
+                owner_lease_deadline_ms: if session.lease_maintenance.is_outcome_unknown() {
+                    None
+                } else {
+                    session
+                        .last_lease_renewal
+                        .checked_add(self.options.owner_lease)
+                        .map(runtime::monotonic_millis_at)
+                },
+                owner_write_unknown: session
+                    .lease_maintenance
+                    .unknown()
+                    .map(UnknownOwnerWrite::cause_str),
+                queue_bytes: session.queue_budget.used(),
+                queue_messages: session.pending.len().saturating_add(session.streams.len()),
+                queue_bytes_limit: session.queue_budget.limit(),
+                control_queue_depth: control_queue.depth,
+                control_queue_capacity: control_queue.capacity,
+                data_queue_depth: data_queue.map(|queue| queue.depth),
+                data_queue_capacity: data_queue.map(|queue| queue.capacity),
+                streams_total,
+                stream_cursors,
+            });
+        }
+        sessions.sort_by(|left, right| left.device_id.cmp(&right.device_id));
+        RelayStatusSnapshot {
+            monotonic_now_ms: monotonic_millis(),
+            sessions_total,
+            sessions,
+        }
+    }
+
     /// Another connection for a device whose session still stands. Ask that
     /// session whether anyone is still there.
     pub(super) fn refuse_live_device(&mut self, scope: &DeviceScope, spki: &str) {

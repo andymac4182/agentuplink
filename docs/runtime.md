@@ -562,6 +562,56 @@ reports the checkpoint and trust deadlines and each accepted record's
 `valid_until`. Check the device certificate separately with local
 `tunnel-exit-node status`. None of these inspections renews a lease.
 
+### Relay-local status (Unix, opt-in)
+
+An operator can enable a read-only status socket on a serving relay:
+
+```sh
+tunnel-relay serve --config /etc/agentuplink/relay.toml \
+  --status-socket "$XDG_RUNTIME_DIR/agentuplink-status.sock"
+tunnel-relay status --socket "$XDG_RUNTIME_DIR/agentuplink-status.sock"
+```
+
+The default `serve --config PATH` opens no status socket. The selected parent
+directory must belong to the relay's effective UID and must not be writable by
+group or other users. The socket is mode `0600`; both server and client check
+the socket owner and kernel-reported peer UID. Run `status` as that effective
+UID. The endpoint is Unix-only, has
+no network route, accepts one request at a time, applies a two-second request
+deadline, permits at most one snapshot per second, and caps its JSON response
+at 64 KiB. Stop and shutdown drop the status request and remove only the
+socket inode this process created. An existing socket path is refused,
+including one left by an unclean stop; verify the old relay is gone before
+removing a stale path.
+
+The version-1 JSON projects an actor-owned bounded relay status snapshot and
+the existing membership snapshot. Top-level fields are `schema_version`,
+`sessions_total`, `sessions_truncated`, `sessions`, and optional `membership`.
+Each of up to 16 sessions has `tenant_id`, `device_id`, `session_id`, `epoch`,
+closed-label `phase`, `owner_lease_status`, optional
+`owner_lease_remaining_ms`, optional `owner_write_unknown`, queue byte/message
+counts and limits, control/data queue depth and capacity, and
+`stream_cursors_total`, `stream_cursors_truncated`, and up to 16
+`stream_cursors`. A cursor has `stream_id` plus emitted, acknowledged,
+received, and delivered sequence values for the two directions. The actor
+creates this view with fixed session and cursor caps; it does not copy the
+full diagnostic snapshot. `owner_lease_status` is `known` only when the
+snapshot has a lease cutoff; remaining milliseconds are relative to that
+snapshot's local monotonic sample. An uncertain renewal reports `unknown`, no
+remaining-time value, and a closed `owner_write_unknown` cause until an
+authoritative read confirms ownership.
+
+The optional `membership` object has `readiness`, `generation`,
+`checkpoint_version`, checkpoint and trust expiry timestamps,
+`active_peer_count`, `memberships_total`, `memberships_truncated`, and up to 32
+membership records. A record has `node_id`, `record_version`, and signed
+`expires_at`. A missing data queue and unknown owner expiry serialize as JSON
+`null`. The output exposes no user selector, connection IDs, operation IDs,
+key IDs, SPKI digests, endpoints, paths, credentials, payloads or tokens. The
+response is an operator snapshot; it samples relay and membership state
+sequentially, does not renew a lease, and does not establish dispatch
+authority.
+
 
 Each transition emits a structured event with stable event name, reason code, previous/next state, duration/deadline, and applicable IDs: trace/request, tenant, device, credential fingerprint, relay, cluster incarnation, owner epoch, socket generation, stream, and operation. Store opaque identifiers under log-access policy; never add high-cardinality IDs as metric labels. Validate incoming trace context and generate trusted internal IDs when absent or malformed.
 
@@ -606,7 +656,7 @@ The codes above are proposed public vocabulary, to freeze with the error-schema 
 
 Initial runbooks should answer a bounded set of questions:
 
-1. **A CLI cannot connect:** use local `doctor` to verify configuration and credentials, then `doctor --network` to distinguish DNS, server trust, device mTLS, and application admission. Never replace verification with a permissive TLS option during diagnosis.
+1. **A CLI cannot connect:** use local `doctor` to verify configuration and credentials. `tunnel-exit-node doctor --network` is rejected because that probe is not implemented. An operator with access to the relay's opt-in Unix socket can inspect relay session and membership state with `tunnel-relay status --socket PATH`; use the synthetic acceptance fixture or an approved network probe to check DNS, server trust, device mTLS, and application admission. Never replace verification with a permissive TLS option during diagnosis.
 2. **Control is up but data is absent:** inspect the selected owner, credential ID, ticket result, connection ID, and candidate deadline. Check both direct and forwarded attachment admission without printing a ticket.
 3. **Rotation is draining:** inspect old-generation final sequence versus contiguous ACK for each pending stream direction, queued bytes, and remaining overlap time. Preserve the fixed deadline; a stuck adapter cannot keep the old socket alive forever.
 4. **Only cross-node requests fail:** check peer UDP reachability and ALPN, then mutual certificate identity, signed key membership freshness, owner fencing, and bounded forwarding capacity in that order.

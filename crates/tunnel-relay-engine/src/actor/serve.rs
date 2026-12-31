@@ -672,6 +672,12 @@ impl RunningRelay {
         self.handle.snapshot().await
     }
 
+    /// A bounded, payload-free status snapshot for an opt-in local operator
+    /// endpoint. This does not expose the broader in-process diagnostics.
+    pub async fn relay_status_snapshot(&self) -> Result<RelayStatusSnapshot, RelayError> {
+        self.handle.relay_status_snapshot().await
+    }
+
     /// Return bounded target-side diagnostics for the authenticated peer
     /// listener, when this relay was started with a peer listener.
     pub fn peer_server_diagnostics(&self) -> Option<Arc<PeerServerDiagnostics>> {

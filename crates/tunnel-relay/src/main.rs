@@ -21,6 +21,7 @@ mod demo_catalog;
 mod demo_certificate;
 #[cfg(unix)]
 mod demo_enrollment;
+mod local_status;
 mod redis_partitions;
 
 use axum::{
@@ -385,7 +386,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
         [command, flag, path]
             if command == OsStr::new("serve") && flag == OsStr::new("--config") =>
         {
-            serve(Path::new(path)).await?;
+            serve(Path::new(path), None).await?;
+        }
+        [command, config_flag, config_path, socket_flag, socket_path]
+            if command == OsStr::new("serve")
+                && config_flag == OsStr::new("--config")
+                && socket_flag == OsStr::new("--status-socket") =>
+        {
+            serve(Path::new(config_path), Some(Path::new(socket_path))).await?;
+        }
+        [command, flag, path]
+            if command == OsStr::new("status") && flag == OsStr::new("--socket") =>
+        {
+            let status = local_status::query(Path::new(path)).await?;
+            println!("{}", serde_json::to_string(&status)?);
         }
         [command, flag, path]
             if command == OsStr::new("initialize") && flag == OsStr::new("--config") =>
@@ -524,7 +538,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         }
         _ => {
             return Err(
-                "usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
+                "usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | status --socket PATH | serve --config PATH [--status-socket PATH] | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]".into(),
             );
         }
     }
@@ -1044,14 +1058,19 @@ async fn recover(args: &[OsString]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
+async fn serve(path: &Path, status_socket: Option<&Path>) -> Result<(), Box<dyn Error>> {
+    let mut stop = StopSignals::install()?;
+    // Bind the opt-in local endpoint before startup opens public listeners.
+    // An invalid path therefore fails before the relay can begin serving.
+    let mut status = status_socket
+        .map(local_status::StatusIpc::bind)
+        .transpose()?;
     // Armed first: a stop request during startup (reading files, the Redis
     // connection, the membership bootstrap, binding) abandons startup with a
     // diagnostic instead of taking the default action. Startup work is
     // dropped, not drained -- nothing is serving yet -- and blocking work
     // already handed to the runtime (the membership state store) still
     // completes, because dropping the runtime waits for blocking tasks.
-    let mut stop = StopSignals::install()?;
     let serving = tokio::select! {
         started = startup_task(path) => started?,
         signal = stop.recv() => {
@@ -1066,10 +1085,16 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
             #[cfg(feature = "public")]
             public,
         } => {
-            let signal = if let Some(proxy_ingress) = &mut proxy_ingress {
+            let signal = loop {
                 tokio::select! {
-                    signal = stop.recv() => signal?,
-                    result = &mut proxy_ingress.task => {
+                    signal = stop.recv() => break signal?,
+                    result = async {
+                        match &mut proxy_ingress {
+                            Some(ingress) => (&mut ingress.task).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        drop(status);
                         if let Some(continuity) = continuity {
                             continuity.stop();
                         }
@@ -1081,10 +1106,13 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
                         };
                         return Err(format!("proxy-terminated origin listener stopped: {error}").into());
                     }
+                    () = serve_status_or_idle(
+                        &mut status,
+                        local_status::SnapshotSource::Single(&running),
+                    ) => {}
                 }
-            } else {
-                stop.recv().await?
             };
+            drop(status);
             eprintln!("tunnel-relay stopping: signal={}", signal.name());
             if let Some(continuity) = continuity {
                 continuity.stop();
@@ -1106,7 +1134,17 @@ async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
             eprintln!("tunnel-relay stopped: signal={}", signal.name());
             Ok(())
         }
-        Serving::Cluster(cluster) => cluster.run_until_stopped(&mut stop).await,
+        Serving::Cluster(cluster) => cluster.run_until_stopped(&mut stop, status).await,
+    }
+}
+
+async fn serve_status_or_idle(
+    status: &mut Option<local_status::StatusIpc>,
+    source: local_status::SnapshotSource<'_>,
+) {
+    match status {
+        Some(status) => status.serve_next(source).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2085,7 +2123,11 @@ struct ClusterServing {
 }
 
 impl ClusterServing {
-    async fn run_until_stopped(self, stop: &mut StopSignals) -> Result<(), Box<dyn Error>> {
+    async fn run_until_stopped(
+        self,
+        stop: &mut StopSignals,
+        mut status: Option<local_status::StatusIpc>,
+    ) -> Result<(), Box<dyn Error>> {
         let Self {
             mut relay,
             mut rekey_trigger,
@@ -2100,8 +2142,13 @@ impl ClusterServing {
                 requested = stop.recv() => break Some(requested),
                 () = shutdown.cancelled() => break None,
                 () = rekey_trigger.recv() => rekey_trigger.stage().await,
+                () = serve_status_or_idle(
+                    &mut status,
+                    local_status::SnapshotSource::Cluster(&relay),
+                ) => {},
             }
         };
+        drop(status);
         let first = match &requested {
             Some(Ok(signal)) => {
                 eprintln!("tunnel-relay stopping: signal={}", signal.name());
@@ -2134,12 +2181,13 @@ impl ClusterServing {
 }
 
 /// Every subcommand `run` dispatches, for the subcommand `--help` arm.
-const RELAY_SUBCOMMANDS: [&str; 23] = [
+const RELAY_SUBCOMMANDS: [&str; 24] = [
     "public",
     "demo-enrollment",
     "check-serve-config",
     "check-credentials",
     "serve",
+    "status",
     "initialize",
     "activate-first-incarnation",
     "rebind-redis-run",
@@ -2163,7 +2211,7 @@ const RELAY_SUBCOMMANDS: [&str; 23] = [
 fn print_help() {
     println!(
         "tunnel-relay — authenticated multi-user Agent Tunnel relay\n\n\
-         Usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | serve --config PATH | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
+         Usage: tunnel-relay [--help | --version | check-serve-config --config PATH | check-credentials --config PATH | initialize --config PATH | recovery-initialize --config PATH | recovery-observe --config PATH [--fleet] [--unpublished-group-index] | recover --config PATH [--fleet] [--unpublished-group-index] --approval PATH --expected-nonce NONCE --acknowledgement-id ID --old-primary-fenced --old-relays-fenced | activate-first-incarnation --config PATH | rebind-redis-run --config PATH --redis-restarted-in-place | rebuild-exit-node-group-index --config PATH --writers-stopped | recheck-devices --config PATH | provision-catalog --config PATH --records PATH [--dry-run] | add-user|add-device|add-credential|add-service|set-grant --config PATH --records PATH [--dry-run] | set-body-zstd --config PATH --tenant UUID --device UUID --service UUID --state on|off [--dry-run] | revoke-grant|revoke-device|revoke-credential --config PATH --tenant UUID ... [--dry-run] | status --socket PATH | serve --config PATH [--status-socket PATH] | demo-enrollment --settings PATH | public init|check|add|update|suspend|resume|remove|list|addresses|remove-address|invite|people|remove-person|remove-passkey|device-tokens|devices|remove-device --config PATH ...]\n\n\
          --version                 Print the version and the source commit this binary was built from.\n\
          demo-enrollment --settings PATH\n\
                                   Handle one HTTP demo approval over the private service socket.\n\
@@ -2217,6 +2265,9 @@ fn print_help() {
          serve --config PATH      Start consumer HTTPS and device mTLS WSS listeners.\n\
                                   Repeat --config for up to 16 Redis Cluster partitions.\n\
                                   check-serve-config accepts the same group of files.\n\
+         serve --config PATH --status-socket PATH\n\
+                                  Opt in to redacted local status over an owner-only Unix socket.\n\
+         status --socket PATH     Read the serving relay's bounded JSON status.\n\
          public COMMAND           Public addresses for the tenants of [public]\n\
                                   (docs/public-services.md):\n\
            init --config PATH     Create its keys and, for a relay that serves\n\

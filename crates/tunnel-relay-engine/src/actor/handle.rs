@@ -1429,6 +1429,17 @@ impl RelayHandle {
         self.reply(receiver).await.ok_or(RelayError::Shutdown)
     }
 
+    /// A bounded, payload-free status snapshot for an opt-in local operator
+    /// endpoint. This caps both actor traversal and the returned row counts.
+    pub async fn relay_status_snapshot(&self) -> Result<RelayStatusSnapshot, RelayError> {
+        let (response, receiver) = oneshot::channel();
+        self.tx
+            .send(Command::RelayStatusSnapshot { response })
+            .await
+            .map_err(|_| RelayError::Shutdown)?;
+        self.reply(receiver).await.ok_or(RelayError::Shutdown)
+    }
+
     pub(crate) async fn metrics_snapshot(
         &self,
     ) -> Result<crate::metrics::ActorMetrics, RelayError> {
