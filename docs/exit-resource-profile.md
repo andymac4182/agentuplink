@@ -3142,6 +3142,32 @@ while p99 rose from 2.20 to 2.62 ms.
 The published release met zero of eight fivefold checks. The checker
 uses the unrounded ratio of medians of the combined relay and exit totals.
 
+### Relay and exit budgets
+
+Use the [clean-baseline comparison](published-146843b7a-resource-samples.csv)
+to derive each combined limit from the clean median, then report the
+published relay and exit medians separately. The gate still sums both
+processes within each run before taking its median.
+
+| Workload | Metric | Combined 5× limit | Published relay | Published exit |
+| --- | --- | ---: | ---: | ---: |
+| 32 × 16 KiB | Instructions/exchange | 156,511 | 434,097 | 241,786 |
+| 32 × 16 KiB | Switches/exchange | 0.374 | 0.316 | 0.570 |
+| 32 × 16 KiB | Open heap KiB | 1,177.5 | 1,828.2 | 709.2 |
+| 32 × 16 KiB | Touched stack KiB | 108.8 | 176.0 | 64.0 |
+| 64 × 1 KiB | Instructions/exchange | 42,850 | 116,051 | 60,651 |
+| 64 × 1 KiB | Switches/exchange | 0.229 | 0.581 | 0.410 |
+| 64 × 1 KiB | Open heap KiB | 1,198.4 | 2,326.6 | 816.0 |
+| 64 × 1 KiB | Touched stack KiB | 108.8 | 176.0 | 64.0 |
+
+On both workloads, each process alone exceeds the combined instruction
+budget. At 64 streams the same holds for switches. Changes confined to
+one process therefore cannot meet those targets if the other process
+retains its measured cost. For stack, the 108.8 KiB combined limit fits
+six 16 KiB pages. If the exit stays at 64 KiB, the relay can touch at
+most 32 KiB. This makes ordinary one-page stack savings insufficient
+on their own.
+
 ### The heap budget before consumer streams open
 
 The same [16 paired release samples](published-146843b7a-resource-samples.csv)
