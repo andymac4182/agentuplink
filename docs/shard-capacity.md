@@ -122,6 +122,39 @@ This failure alone cannot establish the cost of distributed membership.
 
 [Per-second results and resource samples](shard-valkey-free-20261231.json)
 
+### Rotation failure on two-vCPU relays
+
+With the same d3acb1d5b relay, distributed membership, three
+c7g.large hosts and four cache.m7g.large nodes, the 60,000-call
+wake completed with worst p99 160 ms. Each line below describes a
+common window across all three relays. The peak includes catch-up
+after stalls. The failure count includes warmup and drain.
+
+| Offer per relay | Seconds | Lowest second A / B / C | Highest second | Worst p99 | Failed calls |
+| --- | ---: | --- | ---: | ---: | ---: |
+| 1,250 | 60 | 1,195 / 1,148 / 1,168 | 1,262 | 25 ms | 0 |
+| 1,500 | 60 | 1,372 / 1,313 / 1,327 | 1,516 | 28 ms | 0 |
+| 1,375 | 60 | 1,123 / 1,077 / 1,266 | 1,576 | 3,783 ms | 397 |
+| 1,250 | 360 | 762 / 712 / 789 | 2,378 | 5,387 ms | 585 |
+
+The 1,500/s test cleared the launch floor but missed the 90% screen
+in the last second on B and C. During the 1,375/s run, additional
+sockets opened for rotation. The rotation hold reported 121 and 268
+`hold_full` refusals on A and B, matching the 389 HTTP 503s. Six
+504s and two timeouts remain separate. We excluded follow-up batches
+where callers missed their scheduled starts.
+
+The six-minute recovery test began with A largely parked and B and C
+warm. It returned 584 HTTP 503s and one 504. Session gauges dipped to
+19,998 on A and 19,999 on C. Average CPU was 1.31–1.46 cores, with
+peaks near both cores and RSS under 947 MiB. Worst p99 scheduling delay
+exceeded five seconds. No relay network allowance counters increased
+above zero. This is a failed end-to-end result even though every relay
+averaged more than 1,249 verified calls/s. It does not isolate a CPU
+limit or justify raising the bounded rotation queue.
+
+[Per-second results and resource samples](shard-valkey-solid-20261231.json)
+
 ## Published ARM64 release with 90-second parking
 
 For the lazy WebSocket profile merge the [capacity settings](../deploy/aws/relay-capacity.toml)
