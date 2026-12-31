@@ -133,9 +133,10 @@ async fn check_initial_credit(server_receives: bool, stalled: usize) -> TestResu
         destination,
         ..
     } = endpoints_with_client_limits(server_limits, Some(client_limits))?;
-    let connecting = client
-        .endpoint
-        .connect(destination.address, &destination.server_name)?;
+    let PeerEndpoint::Quic(endpoint) = &client.endpoint else {
+        return Err("expected a QUIC lifecycle fixture".into());
+    };
+    let connecting = endpoint.connect(destination.address, &destination.server_name)?;
     let incoming = server.accept().await.ok_or("no QUIC connection")?;
     let accepting = incoming.accept()?;
     let (dialed, accepted) = tokio::join!(connecting, accepting);

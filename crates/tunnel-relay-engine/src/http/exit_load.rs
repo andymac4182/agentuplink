@@ -375,7 +375,7 @@ impl CallWatch {
     }
 
     /// What the owner said last, while it counts.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "http3"))]
     pub(super) fn heard(&self) -> Option<Told> {
         let exit = &self.exit;
         let age = ExitLoad::since(&exit.told_at, exit.now())?;

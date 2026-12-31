@@ -476,6 +476,7 @@ mod tests {
 
     /// A pending decision can lose its route while the actor deals with
     /// another command. Recovery before dispatch cannot revive it (M7-C269).
+    #[cfg(feature = "http3")]
     #[tokio::test]
     async fn even_out_rechecks_a_queued_release_after_withdrawal() {
         use crate::even_out::{LOOK, RelayLoad};

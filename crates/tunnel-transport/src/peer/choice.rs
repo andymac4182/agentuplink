@@ -271,11 +271,16 @@ pub(super) struct Choices {
 
 impl Choices {
     pub(super) fn new(dialers: &[Dialer], limits: &PeerTransportLimits) -> Self {
+        Self::for_carriers(dialers.iter().map(Dialer::carrier).collect(), limits)
+    }
+
+    pub(super) fn for_carriers(carriers: Vec<PeerCarrier>, limits: &PeerTransportLimits) -> Self {
+        let count = carriers.len();
         Self {
-            carriers: dialers.iter().map(Dialer::carrier).collect(),
+            carriers,
             started_at: Instant::now(),
             selection: CarrierChoices::new(
-                dialers.len(),
+                count,
                 limits.max_destinations,
                 limits.preferred_carrier_retry,
             ),

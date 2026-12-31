@@ -80,6 +80,7 @@ impl GatedCatalog {
     }
 
     /// A catalog that cannot read any consumer.
+    #[cfg(feature = "http3")]
     pub(super) fn failing_consumers(inner: Arc<MemoryCatalog>) -> Self {
         Self {
             fails_consumers: true,
@@ -87,31 +88,37 @@ impl GatedCatalog {
         }
     }
 
+    #[cfg(feature = "http3")]
     pub(super) fn owner_reads(&self) -> usize {
         self.owner_reads.load(Ordering::Acquire)
     }
 
+    #[cfg(feature = "http3")]
     pub(super) fn grant_reads(&self) -> usize {
         self.grant_reads.load(Ordering::Acquire)
     }
 
     /// How often a caller was read with a whole group, and with one exit.
+    #[cfg(feature = "http3")]
     pub(super) fn common_reads(&self) -> (usize, usize) {
         let read = |count: &AtomicUsize| count.load(Ordering::Acquire);
         (read(&self.group_reads), read(&self.exit_reads))
     }
 
     /// From now on, one read answers for a caller and a whole group.
+    #[cfg(feature = "http3")]
     pub(super) fn read_groups_together(&self) {
         self.reads_groups.store(true, Ordering::Release);
     }
 
     /// From now on, a common read cannot read this exit.
+    #[cfg(feature = "http3")]
     pub(super) fn cannot_read(&self, exit: Uuid) {
         self.unreadable.send_replace(Some(exit));
     }
 
     /// From now on, reads of a consumer and of a grant take this long.
+    #[cfg(feature = "http3")]
     pub(super) fn delay(&self, time: Duration) {
         self.delay.send_replace(time);
     }

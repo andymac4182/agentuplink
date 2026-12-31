@@ -156,6 +156,7 @@ impl RelayHandle {
     }
 
     /// Advance only the age used to select idle exits for rebalancing.
+    #[cfg(feature = "http3")]
     pub(crate) async fn age_exit_for_test(&self, key: SessionKey) {
         self.mutate_for_test(move |actor| {
             let session = actor.session_mut(&key).expect("session");
@@ -192,6 +193,7 @@ impl RelayHandle {
 
     /// Queue one message for the session's data carrier, as the actor does,
     /// and wait for its place in the queue.
+    #[cfg(feature = "http3")]
     pub(crate) async fn queue_message_for_test(&self, key: SessionKey, bytes: Vec<u8>) {
         let (writer, budget) = self
             .mutate_for_test(move |actor| {
@@ -300,6 +302,7 @@ impl RelayHandle {
     /// Keep the actor from taking commands and fill its mailbox, so that the
     /// next one waits for room. Dropping the returned sender stops the relay
     /// as planned. Blocks a thread meanwhile.
+    #[cfg(feature = "http3")]
     pub(crate) async fn stop_behind_a_full_mailbox_for_test(&self) -> std::sync::mpsc::Sender<()> {
         let (release, held) = std::sync::mpsc::channel::<()>();
         let (entered, blocked) = oneshot::channel();

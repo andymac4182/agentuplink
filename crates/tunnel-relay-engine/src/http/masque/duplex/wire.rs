@@ -155,6 +155,7 @@ async fn h2_full_send_window_still_delivers_inbound_data() {
     .expect("H2 data stalled");
 }
 
+#[cfg(feature = "http3")]
 #[tokio::test]
 async fn h3_full_send_window_still_delivers_inbound_data() {
     timeout(Duration::from_secs(15), async {

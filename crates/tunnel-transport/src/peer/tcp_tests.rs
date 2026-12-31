@@ -2,8 +2,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::io::AsyncWriteExt as _;
 
-use super::super::{ApprovedPeerPins, PeerServerStream};
+use super::super::PeerServerStream;
 use super::*;
+use crate::peer_probe::ApprovedPeerPins;
 
 const REQUESTS: usize = 2_000;
 const AT_ONCE: usize = 64;
@@ -310,7 +311,7 @@ async fn preferred_pool_retirement_wakes_queued_open_as_pre_dispatch_goaway() {
         limits.pool(),
         Arc::new(Semaphore::new(limits.max_connections)),
         CancellationToken::new(),
-        choice::Choices::new(&[choice::Dialer::Quic], &limits),
+        choice::Choices::for_carriers(vec![PeerCarrier::Http2], &limits),
     )
     .unwrap();
     let key = PeerDestination::new("127.0.0.1:7".parse().unwrap(), "peer.test")
@@ -596,7 +597,7 @@ async fn pin_replacement_before_pool_admission_refuses_the_completed_dial() {
         limits.pool(),
         capacity.clone(),
         CancellationToken::new(),
-        choice::Choices::new(&[choice::Dialer::Quic], &limits),
+        choice::Choices::for_carriers(vec![PeerCarrier::Http2], &limits),
     )
     .unwrap();
     let (identity, pins) = peer();
@@ -718,7 +719,7 @@ async fn dial_pool_checks_silence_on_the_requested_link_after_primary_lookup() {
         limits.pool(),
         Arc::new(Semaphore::new(limits.max_connections)),
         CancellationToken::new(),
-        choice::Choices::new(&[choice::Dialer::Quic], &limits),
+        choice::Choices::for_carriers(vec![PeerCarrier::Http2], &limits),
     )
     .unwrap();
     let policy = PeerPolicyId::unique();

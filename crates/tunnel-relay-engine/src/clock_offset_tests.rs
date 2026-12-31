@@ -365,6 +365,7 @@ async fn the_readiness_handle_follows_readyz_through_a_clock_fault() {
 
 /// M7-C269. A clock or boot-fence interruption invalidates a queued
 /// release even with unchanged signed routes, proofs and counts.
+#[cfg(feature = "http3")]
 #[tokio::test]
 async fn even_out_follows_readyz_through_clock_and_fence_interruptions() {
     use crate::{
