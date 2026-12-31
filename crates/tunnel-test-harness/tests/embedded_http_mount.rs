@@ -372,11 +372,11 @@ async fn exercise_mount(programmatic: bool) {
             .expect("synthetic fixed origin server");
     });
 
-    let mount = EmbeddedHttpMount::new(
+    let mount = EmbeddedHttpMount::new_with_caller_auth(
         MOUNT_PATH,
         device_id,
         service_id,
-        Arc::clone(&caller_verifier),
+        Arc::new(tunnel_catalog::CallerAuth::oidc(Arc::clone(&caller_verifier)).unwrap()),
     )
     .expect("fixed mount config");
     let exports = HttpForwardServeConfig {
@@ -451,6 +451,9 @@ async fn exercise_mount(programmatic: bool) {
             if !identity.role().is_device() || identity.role().id() != expected_device_id {
                 return Err(StatusCode::FORBIDDEN);
             }
+            // The host completed viewer verification. Consume its authenticated
+            // hop marker before dispatch to the independent key-proof listener.
+            parts.extensions.remove::<VerifiedOrigin>();
             EmbeddedIngress::remove_rfc9440_viewer_certificate_headers(&mut parts.headers);
             Ok(())
         });

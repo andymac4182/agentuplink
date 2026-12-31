@@ -23,10 +23,10 @@ use tunnel_transport::{
 };
 
 use crate::{
-    MembershipReadiness, MembershipRuntime, MembershipRuntimeConfig, MembershipRuntimeError,
-    MembershipUnreadyReason, MembershipVersionStateIdentity, MembershipVersionStateStore,
-    PeerListenerConfig, PeerReadiness, PeerRouteTarget, PeerRuntime, RelayBeaconTiming,
-    RelayLiveness, RelayOptions, RunningRelay, ServeConfig,
+    HttpForwardExports, MembershipReadiness, MembershipRuntime, MembershipRuntimeConfig,
+    MembershipRuntimeError, MembershipUnreadyReason, MembershipVersionStateIdentity,
+    MembershipVersionStateStore, PeerListenerConfig, PeerReadiness, PeerRouteTarget, PeerRuntime,
+    RelayBeaconTiming, RelayLiveness, RelayOptions, RunningRelay, ServeConfig,
     device_credentials::DeviceCredentials,
     membership_runtime::PeerInvalidationCallback,
     peer_rekey::{PeerRekey, PeerRekeyConfig},
@@ -500,6 +500,91 @@ pub async fn start_embedded_with_credentials(
     Ok((relay, credentials))
 }
 
+/// Start an embedded cluster relay from caller-owned options, an already
+/// connected Redis catalog, and a validated HTTP export set.
+///
+/// `options.caller_auth` supplies the normal caller policy. Fixed proxy mounts
+/// may carry their own `CallerAuth` through
+/// [`crate::HttpProxyMount::with_caller_auth`]. The normal cluster bootstrap,
+/// membership verification, admission, readiness, peer runtime, and shutdown
+/// lifecycle are shared with [`start_embedded_with_credentials`]. The
+/// returned credential writer is bound to this catalog and device trust root
+/// for host-owned registration after startup.
+///
+/// `config.http_forward` must be unset so the host-provided export set cannot
+/// be silently replaced by a second configuration source.
+///
+/// # Errors
+/// Refuses configurations without `[embedded]` and `[cluster]`, an
+/// unprovisioned catalog, a conflicting `[http_forward]` table, or any
+/// membership and relay startup failure.
+pub async fn start_embedded_with_inputs(
+    config: &ServeConfig,
+    options: RelayOptions,
+    catalog: Arc<RedisCatalog>,
+    http_forward: HttpForwardExports,
+) -> Result<(ClusterRelay, Arc<DeviceCredentials>), StartupError> {
+    config.validate()?;
+    if config.embedded.is_none() {
+        return Err("an embedded start requires the [embedded] table".into());
+    }
+    if config.cluster.is_none() {
+        return Err("an embedded start requires the [cluster] table".into());
+    }
+    if config.http_forward.is_some() {
+        return Err("host-supplied HTTP exports cannot be combined with [http_forward]".into());
+    }
+    validate_embedded_http_exports(&http_forward)?;
+    if let Err(error) = catalog.ensure_provisioned().await {
+        let failure = CatalogConnectionFailure::classify(&error);
+        return Err(RedisConnectionError::CatalogConnectionFailed {
+            stage: match failure {
+                CatalogConnectionFailure::Unprovisioned => RedisConnectionStage::AuthorityIdentity,
+                _ => RedisConnectionStage::AuthorityConnection,
+            },
+            lane: None,
+            failure,
+        }
+        .into());
+    }
+    if let Some(which) = config.redis_transport {
+        eprintln!("{}", redis_transport::use_configured(&catalog, which).await);
+    }
+    let device_ca_pem = fs::read(&config.device_tls_client_ca)?;
+    let credentials_catalog = Arc::downgrade(&catalog);
+    let catalog_for_runtime: SharedCatalog = catalog.clone();
+    let mut relay = start_cluster_inner(
+        config,
+        options,
+        catalog_for_runtime,
+        ClusterListeners::Embedded {
+            device_ca_pem: device_ca_pem.clone(),
+        },
+        false,
+        Some(http_forward),
+    )
+    .await?;
+    let credentials = Arc::new(DeviceCredentials::new(
+        credentials_catalog,
+        device_ca_pem,
+        relay.shutdown_token(),
+    ));
+    relay.device_credentials = Some(Arc::clone(&credentials));
+    Ok((relay, credentials))
+}
+
+fn validate_embedded_http_exports(exports: &HttpForwardExports) -> Result<(), StartupError> {
+    let profiles = exports.profile_ids().collect::<Vec<_>>();
+    if profiles.as_slice() != [tunnel_http_forward::proxy::PROFILE_ID]
+        || !exports.has_fixed_mounts()
+    {
+        return Err(
+            "embedded host exports require fixed mounts and only the http-proxy-v1 profile".into(),
+        );
+    }
+    Ok(())
+}
+
 /// Start the M7 private peer path after constructing every trust input from
 /// operator-provisioned files and a fresh checkpoint authority response.
 ///
@@ -516,7 +601,7 @@ pub async fn start_cluster(
     catalog: SharedCatalog,
     listeners: ClusterListeners,
 ) -> Result<ClusterRelay, StartupError> {
-    start_cluster_inner(config, options, catalog, listeners, false).await
+    start_cluster_inner(config, options, catalog, listeners, false, None).await
 }
 
 impl crate::ServeFile {
@@ -538,6 +623,7 @@ impl crate::ServeFile {
             catalog,
             listeners,
             self.device_quiet_tls(),
+            None,
         )
         .await
     }
@@ -549,7 +635,11 @@ async fn start_cluster_inner(
     catalog: SharedCatalog,
     listeners: ClusterListeners,
     device_quiet_tls: bool,
+    http_forward: Option<HttpForwardExports>,
 ) -> Result<ClusterRelay, StartupError> {
+    if http_forward.is_some() && !matches!(&listeners, ClusterListeners::Embedded { .. }) {
+        return Err("host-supplied HTTP exports require an embedded relay".into());
+    }
     let cluster = config
         .cluster
         .as_ref()
@@ -786,12 +876,13 @@ async fn start_cluster_inner(
         }
         ClusterListeners::Embedded { device_ca_pem } => {
             config
-                .start_embedded_with_peer(
+                .start_embedded_with_peer_and_http_forward(
                     options,
                     catalog,
                     peer_listener,
                     Arc::clone(&peer_runtime),
                     &device_ca_pem,
+                    http_forward,
                 )
                 .await
         }
@@ -1277,8 +1368,9 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Weak;
+    use std::sync::{Arc, Weak};
 
+    use tunnel_catalog::{CallerAuth, CallerAuthLimits};
     use tunnel_cluster::membership::PrivateEndpointPolicy;
 
     use super::*;
@@ -1319,6 +1411,51 @@ mod tests {
             [TrustedPublisherKey::new("callback-publisher", [0x11; 32]).expect("publisher")],
         )
         .expect("synthetic runtime")
+    }
+
+    #[test]
+    fn embedded_host_exports_need_fixed_proxy_mounts() {
+        assert!(validate_embedded_http_exports(&HttpForwardExports::new()).is_err());
+
+        let proxy_export = || {
+            let policies = tunnel_http_forward::proxy::policies(
+                tunnel_http_forward::proxy::DEFAULT_REQUEST_BYTES,
+                tunnel_http_forward::proxy::DEFAULT_RESPONSE_BYTES,
+            )
+            .expect("bounded HTTP proxy profile");
+            crate::HttpForwardExport::new(
+                Arc::new(policies),
+                tunnel_http_bridge::BridgeConfig::default(),
+            )
+        };
+        let proxy = HttpForwardExports::new()
+            .with_profile(tunnel_http_forward::proxy::PROFILE_ID, proxy_export())
+            .expect("HTTP proxy profile");
+        assert!(validate_embedded_http_exports(&proxy).is_err());
+
+        let caller_auth = Arc::new(
+            CallerAuth::deny_by_default(
+                CallerAuthLimits::new(8, Duration::from_secs(1)).expect("bounded auth limits"),
+            )
+            .expect("caller policy"),
+        );
+        let mount = crate::HttpProxyMount::new(
+            "/internal/services/",
+            uuid::Uuid::from_u128(1),
+            uuid::Uuid::from_u128(2),
+        )
+        .expect("fixed path and target")
+        .with_caller_auth(caller_auth);
+        let fixed = proxy
+            .clone()
+            .with_proxy_mount(mount)
+            .expect("fixed proxy mount");
+        validate_embedded_http_exports(&fixed).expect("one fixed proxy route set");
+
+        let mixed = proxy
+            .with_profile("other-profile", proxy_export())
+            .expect("second profile is accepted by the general export builder");
+        assert!(validate_embedded_http_exports(&mixed).is_err());
     }
 
     /// M6-C276 (3): the pin callback is held by the runtime's owning task for

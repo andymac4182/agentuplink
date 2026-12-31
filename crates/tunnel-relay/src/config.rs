@@ -2053,6 +2053,26 @@ impl ServeConfig {
         peer_runtime: Arc<crate::PeerRuntime>,
         device_ca_pem: &[u8],
     ) -> Result<crate::RunningRelay, crate::RelayError> {
+        self.start_embedded_with_peer_and_http_forward(
+            options,
+            catalog,
+            peer,
+            peer_runtime,
+            device_ca_pem,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn start_embedded_with_peer_and_http_forward(
+        &self,
+        options: RelayOptions,
+        catalog: tunnel_catalog::SharedCatalog,
+        peer: crate::PeerListenerConfig,
+        peer_runtime: Arc<crate::PeerRuntime>,
+        device_ca_pem: &[u8],
+        http_forward: Option<crate::HttpForwardExports>,
+    ) -> Result<crate::RunningRelay, crate::RelayError> {
         let Some(embedded) = &self.embedded else {
             return Err(crate::RelayError::Config(
                 "an embedded start requires the [embedded] table".to_owned(),
@@ -2084,6 +2104,10 @@ impl ServeConfig {
         options.rotation = self.rotation.clone();
         options.device_follow_network = self.device_follow_network;
         options.cluster = self.cluster.clone();
+        let mut listener_options = listener_options;
+        if let Some(http_forward) = http_forward {
+            listener_options.http_forward = Some(http_forward);
+        }
         crate::Relay::start_embedded(
             options,
             catalog,

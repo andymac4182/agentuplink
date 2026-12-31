@@ -36,6 +36,24 @@ impl EmbeddedHttpMount {
         service_id: Uuid,
         oidc: Arc<OidcVerifier>,
     ) -> Result<Self, &'static str> {
+        let caller_auth =
+            Arc::new(CallerAuth::oidc(oidc).map_err(|_| "invalid mount caller policy")?);
+        Self::new_with_caller_auth(path, device_id, service_id, caller_auth)
+    }
+
+    /// Mount a fixed service with a host-supplied caller policy. The same
+    /// route validation, admission limits and catalog grants apply as in
+    /// [`Self::new`]. Configure the owner to accept the forwarded principal
+    /// when serving this mount across a peer cluster.
+    ///
+    /// # Errors
+    /// Refuses invalid literal paths and nil destination identifiers.
+    pub fn new_with_caller_auth(
+        path: impl Into<String>,
+        device_id: Uuid,
+        service_id: Uuid,
+        caller_auth: Arc<CallerAuth>,
+    ) -> Result<Self, &'static str> {
         let path = path.into();
         if !crate::embedded_rules::embedded_path_prefix_is_valid(&path) {
             return Err("embedded HTTP mount paths must be valid literal path prefixes");
@@ -43,8 +61,6 @@ impl EmbeddedHttpMount {
         if device_id.is_nil() || service_id.is_nil() {
             return Err("embedded HTTP mount identifiers must not be nil");
         }
-        let caller_auth =
-            Arc::new(CallerAuth::oidc(oidc).map_err(|_| "invalid mount caller policy")?);
         let mount =
             HttpProxyMount::from_embedded(&path, device_id, service_id, Arc::clone(&caller_auth));
         Ok(Self {
@@ -114,7 +130,7 @@ struct MountState {
 }
 
 /// Add the validated mount routes to the consumer router. Each mount receives
-/// a cloned relay state with its own OIDC verifier and resource path prefix.
+/// a cloned relay state with its own caller policy and resource path prefix.
 pub(crate) fn add_routes(
     mut router: Router<HttpState>,
     state: &HttpState,

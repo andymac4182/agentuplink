@@ -8,13 +8,40 @@
 use std::sync::Arc;
 
 use crate::{RelayExtension, RelayOptions};
-#[cfg(feature = "public")]
 use tunnel_relay_engine::MetricsText;
 
-/// Every start of this crate calls this, so an extension that a caller set
-/// before one of them is replaced.
+/// Every start of this crate calls this, preserving a host extension alongside
+/// the product's shared-user and metrics behaviour.
 pub(crate) fn attach(options: &mut RelayOptions) {
-    options.extension = Arc::new(ProductExtension);
+    options.extension = with_product(Arc::clone(&options.extension));
+}
+
+fn with_product(host: Arc<dyn RelayExtension>) -> Arc<dyn RelayExtension> {
+    Arc::new(CombinedExtension {
+        host,
+        product: Arc::new(ProductExtension),
+    })
+}
+
+struct CombinedExtension {
+    host: Arc<dyn RelayExtension>,
+    product: Arc<dyn RelayExtension>,
+}
+
+impl RelayExtension for CombinedExtension {
+    fn is_shared_user(&self, consumer: &tunnel_catalog::AuthenticatedConsumer) -> bool {
+        self.host.is_shared_user(consumer) || self.product.is_shared_user(consumer)
+    }
+
+    fn write_metrics(&self, out: &mut MetricsText) {
+        self.host.write_metrics(out);
+        self.product.write_metrics(out);
+    }
+
+    fn write_closing_metrics(&self, out: &mut MetricsText) {
+        self.host.write_closing_metrics(out);
+        self.product.write_closing_metrics(out);
+    }
 }
 
 struct ProductExtension;
@@ -196,5 +223,51 @@ mod tests {
                 "tunnel_relay_t3_connect_push_gateway_milliseconds_count 6",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod host_extension_tests {
+    use super::*;
+    use crate::MetricsText;
+
+    struct HostExtension;
+
+    impl RelayExtension for HostExtension {
+        fn is_shared_user(&self, _consumer: &tunnel_catalog::AuthenticatedConsumer) -> bool {
+            true
+        }
+
+        fn write_metrics(&self, out: &mut MetricsText) {
+            out.family("host_extension_total", "counter", "Host extension calls.");
+            out.sample("host_extension_total", &[], 1);
+        }
+
+        fn write_closing_metrics(&self, out: &mut MetricsText) {
+            out.family(
+                "host_extension_closing_total",
+                "counter",
+                "Host extension shutdown calls.",
+            );
+            out.sample("host_extension_closing_total", &[], 1);
+        }
+    }
+
+    #[test]
+    fn product_attachment_preserves_host_metrics() {
+        let extension = with_product(Arc::new(HostExtension));
+        let consumer = tunnel_catalog::AuthenticatedConsumer {
+            tenant_id: uuid::Uuid::from_u128(1),
+            principal_id: uuid::Uuid::from_u128(2),
+        };
+        assert!(extension.is_shared_user(&consumer));
+
+        let mut metrics = MetricsText::default();
+        extension.write_metrics(&mut metrics);
+        assert!(metrics.as_str().contains("host_extension_total 1"));
+
+        let mut closing = MetricsText::default();
+        extension.write_closing_metrics(&mut closing);
+        assert!(closing.as_str().contains("host_extension_closing_total 1"));
     }
 }

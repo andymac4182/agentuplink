@@ -300,6 +300,12 @@ impl HttpForwardExports {
         &self.embedded_http_mounts
     }
 
+    /// Whether this set contains any fixed-target HTTP mounts.
+    #[must_use]
+    pub fn has_fixed_mounts(&self) -> bool {
+        !self.embedded_http_mounts.is_empty() || !self.proxy_mounts.is_empty()
+    }
+
     /// The configured public origin, if any.
     #[must_use]
     pub fn public_url(&self) -> Option<&str> {
