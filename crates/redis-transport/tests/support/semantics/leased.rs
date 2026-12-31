@@ -13,23 +13,20 @@ async fn blocking(p: &mut Probe<'_>, words: &[&str]) -> Reply {
 
 async fn expired(p: &mut Probe<'_>, words: &[&str]) {
     let reply = blocking(p, words).await;
-    match words[0] {
-        "BRPOPLPUSH" | "BLMOVE" => assert!(
-            matches!(reply.value(), Value::Null),
-            "{} timeout should return a null bulk string",
-            words[0]
-        ),
-        command => assert!(
-            matches!(reply.value(), Value::NullArray),
-            "{command} timeout should return a null array"
-        ),
-    }
+    // Even BRPOPLPUSH and BLMOVE return *-1 on a blocking timeout.
+    // A missing GET on the same lease is a distinct $-1 reply.
+    assert!(
+        matches!(reply.value(), Value::NullArray),
+        "{} timeout should return a null array",
+        words[0]
+    );
 }
 
 pub(super) async fn check(p: &mut Probe<'_>) {
     blocking_lists(p).await;
     blocking_sorted_sets(p).await;
     blocking_streams(p).await;
+    p.null(&["GET", "leased:missing"]).await;
     // A refused request must leave this same lease aligned.
     let error = p
         .client

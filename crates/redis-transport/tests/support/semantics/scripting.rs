@@ -245,13 +245,14 @@ async fn check_function_list(p: &mut Probe<'_>) {
             named(&fields, b"description", "FUNCTION LIST"),
             Value::Null
         ));
-        let flags = named(&fields, b"flags", "FUNCTION LIST");
-        let expected: &[&str] = if name == b"semantics_read" {
-            &["no-writes"]
+        // FUNCTION LIST uses RESP2 status strings for flags, even though
+        // the function name and the map keys are bulk strings.
+        let flags = array(named(&fields, b"flags", "FUNCTION LIST"), "function flags");
+        if name == b"semantics_read" {
+            assert!(matches!(flags.as_slice(), [Value::Status(b"no-writes")]));
         } else {
-            &[]
-        };
-        super::bulks(flags, "function flags", expected);
+            assert!(flags.is_empty(), "unexpected flags on a writable function");
+        }
     }
     names.sort_unstable();
     assert_eq!(
@@ -265,16 +266,16 @@ async fn check_function_list(p: &mut Probe<'_>) {
 }
 
 fn named<'a>(fields: &[Value<'a>], name: &[u8], command: &str) -> Value<'a> {
-    assert_eq!(
-        fields.len() % 2,
-        0,
+    let (pairs, trailing) = fields.as_chunks::<2>();
+    assert!(
+        trailing.is_empty(),
         "{command} should encode RESP2 map pairs"
     );
     let mut found = None;
-    for pair in fields.chunks_exact(2) {
-        if matches!(pair[0], Value::Bulk(key) if key == name) {
+    for &[key, value] in pairs {
+        if matches!(key, Value::Bulk(key) if key == name) {
             assert!(found.is_none(), "{command} repeated map field");
-            found = Some(pair[1]);
+            found = Some(value);
         }
     }
     found.unwrap_or_else(|| panic!("{command} is missing a map field"))
