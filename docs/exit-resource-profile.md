@@ -3791,6 +3791,30 @@ screen is still needed to establish a repeatable open-heap effect.
 python3 -IB docs/experiments/redis-lane-heap-snapshot.py scripts PINNED_BINARIES
 ```
 
+#### Matched release comparison of Redis lane transports
+
+The [16 matched runs](published-redis-lane-resource-samples.csv)
+reused all three `146843b7a` release executables on physical arm64
+macOS 27.0. Only the selected Redis transport changed, from `off`
+to `authorization`. The fixture verified that the selected
+transport was active. There were four alternating pairs of 512
+rounds per workload, one worker per server, and 393,216 verified
+exchanges. The two-CPU reservation covered 19:10:04–19:13:48 UTC
+on 2026-12-31. The host's one-minute load averaged 1.69 before the
+run and 1.70 at the end.
+
+| Workload | Instructions/exchange | Switches/exchange | Ready heap KiB | Open heap KiB | Touched stack KiB | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 666,091 → 666,396 | 0.771 → 0.779 | 1,763.8 → 1,631.6 | 2,543.4 → 2,551.3 | 240 → 240 | 1.94 → 2.03 |
+| 64 × 1 KiB | 177,674 → 178,155 | 0.960 → 1.005 | 1,763.8 → 1,631.5 | 3,138.1 → 3,148.3 | 240 → 240 | 2.14 → 2.30 |
+
+The authorization transport saved about 132 KiB before clients
+connected in both workloads, consistent with the untimed snapshot.
+Once clients were open, median heap was about 8 and 10 KiB higher.
+Median throughput fell from 16,894 to 16,827 exchanges/s at 32 streams
+and from 28,854 to 28,198 at 64. This comparison provides no basis
+for changing the default Redis transport to improve open heap.
+
 #### Compact Redis batch queue slots
 
 The [isolated patch](experiments/redis-compact-batch-queue.patch)
