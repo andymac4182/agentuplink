@@ -28,14 +28,21 @@ struct RedisServer {
 
 impl RedisServer {
     async fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-        Self::start_on(addr).await
+        // The port can be reassigned between dropping the listener and
+        // Redis binding. Retry only setup, never a test command.
+        for _ in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            if let Some(server) = Self::try_start_on(addr).await {
+                return server;
+            }
+        }
+        panic!("could not start a dedicated redis-server after three attempts");
     }
 
-    async fn start_on(addr: SocketAddr) -> Self {
-        let mut child = Command::new("redis-server")
+    async fn try_start_on(addr: SocketAddr) -> Option<Self> {
+        let child = Command::new("redis-server")
             .args([
                 "--bind",
                 "127.0.0.1",
@@ -58,18 +65,29 @@ impl RedisServer {
             .spawn()
             .expect("redis-server must be installed");
 
-        for _ in 0..200 {
-            if TcpStream::connect(addr).await.is_ok() {
-                return Self { child, addr };
+        let mut server = Self { child, addr };
+        let expected = format!("process_id:{}", server.child.id());
+        let until = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < until {
+            if let Some(status) = server.child.try_wait().unwrap() {
+                eprintln!("disposable redis-server exited early on {addr}: {status}");
+                return None;
             }
-            if let Some(status) = child.try_wait().unwrap() {
-                panic!("disposable redis-server exited early: {status}");
+            if let Ok(stream) = TcpStream::connect(addr).await {
+                let probe = redis_transport::share_verified(stream, SharedConfig::default());
+                if let Ok(reply) = probe.run(Request::new("INFO").arg("server"), until).await
+                    && let Value::Bulk(info) = reply.value()
+                {
+                    return std::str::from_utf8(info)
+                        .unwrap()
+                        .lines()
+                        .any(|line| line == expected)
+                        .then_some(server);
+                }
             }
             sleep(Duration::from_millis(5)).await;
         }
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("disposable redis-server did not start on {addr}");
+        panic!("disposable redis-server did not become ready on {addr}");
     }
 }
 
@@ -78,6 +96,17 @@ impl Drop for RedisServer {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[tokio::test]
+#[ignore = "starts its own redis-server, which must be on PATH"]
+async fn startup_rejects_another_live_redis_on_the_selected_port() {
+    let first = RedisServer::start().await;
+    assert!(RedisServer::try_start_on(first.addr).await.is_none());
+    let stream = TcpStream::connect(first.addr).await.unwrap();
+    let shared = redis_transport::share_verified(stream, SharedConfig::default());
+    let reply = shared.run(Request::new("PING"), deadline()).await.unwrap();
+    assert!(matches!(reply.value(), Value::Status(b"PONG")));
 }
 
 #[derive(Clone)]
@@ -190,7 +219,9 @@ async fn issue_325_owner_reuses_and_recovers_after_real_redis_restart() {
     // Restart Redis on the same loopback port.
     drop(redis);
     sleep(Duration::from_millis(50)).await;
-    let _redis = RedisServer::start_on(addr).await;
+    let _redis = RedisServer::try_start_on(addr)
+        .await
+        .expect("restart the same endpoint");
 
     let mut recovered = false;
     let stop = Instant::now() + Duration::from_secs(5);
