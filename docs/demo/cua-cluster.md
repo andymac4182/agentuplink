@@ -171,3 +171,10 @@ one dropped answer and unchanged fixture text. The extra artifacts are
 `lost-answer/consumer.json`, `lost-answer/backend.json` and
 `lost-answer/validation.json`. The final cluster proof carries the
 correlated request ID and `verdict.json` includes the subcase result.
+
+The Linux arm64 guest run used host harness revision `6e0c3a7cd` and
+guest binaries from `55c2d04aa`. The owner reached generation 2 on the same
+session. The ingress and owner recorded the same click request, the guest
+recorded one successful dispatch and one dropped answer, and the consumer
+observed a non-retryable unknown outcome. A fresh capture and lease release
+succeeded. The runner removed the disposable guest on exit.
