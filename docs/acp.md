@@ -432,18 +432,6 @@ claim is still unclaimed.
   `scripts/guard_outcomes.py` allow list, so anything but `RED`, `REFUSED BY
   COMPILER` or `DOCUMENTED GREEN` fails closed.
 
-#### Current guard case registry (source counts only)
-
-The table below counts entries in the current `SUITES` registry in
-`scripts/acp-guard-deletion.py`. It is a source count, not a new guard run.
-The `17 of 17` result above remains tied to `1e9b746`; later registry entries
-do not inherit that result.
-
-| Suite | Registered cases |
-|---|---:|
-| `m8c3` | 19 |
-| `m8c3-relay` | 2 |
-
   **Two rules were exempted from that in the first draft, and both exemptions
   were wrong.** The 202 rule was called unmeasurable "because nothing here
   terminates on a status"; the mutation that matters is not `202 → 200` but a
@@ -1075,25 +1063,29 @@ connection and started a child.
   three sets. Nothing is broken: the rule is `the owner-to-device segment must
   have carried measured load`, which every one of those thirty-seven meets.
 
-  **The `180,510` reading is recurring, but it is not a stable second mode.**
-  It appeared once in the nine-run `e40a33a` series (the ninth run, already
-  recorded on M8-C20) and once in the fourteen-run `85941c9` series. It then
-  appeared once in eight runs at `135ef8c`, once in eleven at `1e9b746`, once
-  in fourteen at `343fd3fd`, and once in the forty-run merged-head re-test at
-  `b649fcca` and `0df4dc25`. The same series recorded `180,844` at `1e9b746`,
-  `180,527` at `343fd3fd` and again in the merged-head re-test, and `195,935`
-  once in that re-test. Those distinct values disprove the earlier description
-  of a bimodal result. No recorded mechanism explains the readings below
-  `195,933`. `owner_device_upload_attempts` was one in every run, so the
-  documented upload-retry path was not taken. Rotation-freeze refusals were
-  neither necessary nor sufficient: a deviant reading appeared with no
-  refusals, and an ordinary `195,933` reading appeared with two correlated
-  refusals and retries.
+  **The lower readings recur.** The nine-run `e40a33a` series and the
+  fourteen-run `85941c9` series each recorded `180,510` once. It also
+  appeared once in eight runs at `135ef8c`, once in eleven at `1e9b746`,
+  once in fourteen at `343fd3fd` and once across forty runs at `b649fcca`
+  and `0df4dc25`. Other runs recorded `180,844`, `180,527` and `195,935`.
+  The measurements give no basis for treating `195,933` as a constant or
+  describing only two outcomes. The recorded upload attempt count was one.
+  A lower reading occurred without a rotation refusal and a typical reading
+  occurred with two refusals and retries. The cause remains unresolved.
 
-  The load-bearing rule is the enforced threshold: the request direction of
-  the ingress-to-owner peer hop must exceed half of its 196,608-byte credit
-  window. Every recorded reading above clears that threshold. `195,933` is an
-  observation, not a fixed value or a construction guarantee.
+  The historical gate required more than half of its 196,608-byte credit
+  window. The [current validator](../crates/tunnel-test-harness/src/production_cluster/acp_cluster.rs)
+  requires at least 90% on the ingress-to-owner request direction. All
+  the listed request readings exceed that percentage. Those earlier runs
+  used a different receive window and cannot demonstrate the current
+  unread-response backlog or overlap checks.
+
+  The later eight-run series at `135ef8c` observed an owner-to-device
+  high-water range of 145,682–230,248 bytes, `from_device` of 180–384 bytes,
+  810–1,057 samples and a transfer duration of 155–169 ms. The eleven runs
+  at `1e9b746` observed 145,610–213,728 bytes, 180–556 bytes and 503–958
+  samples, respectively. The latter series saw `to_device` at 16,384 bytes
+  once and 308 bytes ten times. These ranges describe the recorded samples.
 
   **Read every interval on this page as the observed spread of one sample, not
   as a bound.** The m8c8 pass re-measured the whole group over fourteen fresh
@@ -1266,6 +1258,26 @@ repository's own synthetic fixture; no ACP **server** has been run.
 **The official client through a real relay.** [demo/acp.md](demo/acp.md) runs `acp-demo-client`, a binary built from the pinned `agent-client-protocol` / `agent-client-protocol-http` `=5.10.0` client, against shipped `tunnel-relay serve` and `tunnel-exit-node connect` processes. The relay is provisioned from `examples/m6-catalog-acp.toml`, and the device supervises `tunnel-acp-fixture agent`. One session covers `initialize`, `session/new`, a turn with five streamed updates, a permission callback answered by the client, and a turn cancelled with `session/cancel`. Every outcome is read from the message the client received. The cancellation is also read from the marker file the agent wrote. It is one relay, so the consumer enters at the owner. The non-owner path stays with `verify-m8-acp-real-path`. This is the first time the pinned client has run through a relay, not an in-process bridge. The client's own headers passed the ingress's header allowlist unchanged. The only agent is still the synthetic fixture.
 
 **A turn's result can no longer overtake its own updates (M8-C27).** The bridge used to send a prompt's result to the session stream from the task awaiting the prompt. The agent's updates went through the connection's dispatcher. The two raced, and a consumer could see `stopReason` before an update the agent wrote earlier. That breaks "accept remaining updates until that response" above. The result is now queued on the supervisor's transport channel, behind every message the agent wrote before it, and it gets the same stall and loss rules as they do. `a_turns_result_is_never_delivered_ahead_of_its_own_updates` makes the race deterministic by parking the dispatcher behind a full stream. It is red on every run without the fix. The same holds for a turn the export answers with an error (`a_turns_error_is_never_delivered_ahead_of_its_own_updates`), and the `m8c4` guard case for the fix is attributed to both tests. The row still awaits its 50-run rate check on the three-relay gate.
+
+## Current ACP guard registry
+
+`python3 -I -B scripts/m8_evidence_check.py --show-registry` reads the
+[guard suites](../scripts/acp-guard-deletion.py) without running them. The
+table shows the current case counts and crate sets. Each digest covers the
+sorted list of case names, so swapping one case for another changes the
+entry even if the number of cases stays the same. CI checks the table,
+the M8-02 source counts and the scope of the current cluster gate summary.
+A historical run of 17 cases supplies no result for cases added later.
+
+| Suite | Registered cases | Crates | Case names (SHA-256 prefix) |
+| --- | ---: | --- | --- |
+| `m8c1` | 47 | `tunnel-acp` | `c05b6102493b9de6` |
+| `m8c2` | 25 | `tunnel-acp`, `tunnel-child-process`, `tunnel-acp-export`, `tunnel-acp-fixture` | `650277421522da02` |
+| `m8c3` | 19 | `tunnel-acp-export`, `tunnel-acp-fixture` | `de32dc6e47000195` |
+| `m8c3-relay` | 2 | `tunnel-relay` | `1e38c4d2b1f9c3e9` |
+| `m8c4` | 16 | `tunnel-acp`, `tunnel-acp-export`, `tunnel-acp-fixture` | `aa28010c3f70602d` |
+| `m8c5` | 65 | `tunnel-test-harness` | `14c446743b7fe6e1` |
+| `m8c7` | 6 | `tunnel-deadman`, `tunnel-child-process`, `tunnel-acp-export`, `tunnel-acp-fixture` | `9766f07839fc1b52` |
 
 ## Research provenance
 

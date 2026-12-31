@@ -1,119 +1,94 @@
-"""Deterministic offline coverage for current M8 ACP evidence sources."""
+"""Read-only tests for the current ACP registration and evidence claims."""
 
 from __future__ import annotations
 
-import importlib.util
-import unittest
+from copy import deepcopy
 from pathlib import Path
+import sys
+import unittest
 
-SCRIPT = Path(__file__).with_name("m8_evidence_check.py")
-SPEC = importlib.util.spec_from_file_location("m8_evidence_check", SCRIPT)
-assert SPEC and SPEC.loader
-CHECK = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(CHECK)
-
-ROOT = SCRIPT.parents[1]
-
-REGISTRY = '''
-C3_CASES = [("first", [], False), ("second", [], False)]
-C3_RELAY_CASES = [("relay", [], False)]
-SUITES: list[Suite] = [
-    Suite("m8c3", [], [], C3_CASES),
-    Suite("m8c3-relay", [], [], C3_RELAY_CASES),
-]
-'''
-
-ACP = '''
-#### Current guard case registry (source counts only)
-
-| Suite | Registered cases |
-|---|---:|
-| `m8c3` | 2 |
-| `m8c3-relay` | 1 |
-'''
-
-TASKS = '''
-| M8-02 | [ ] Bridge. | planned | owner | M8-C17 | <!-- m8-guard-case-counts: m8c3=2,m8c3-relay=1 --> | — |
-| M8 / ACP | in progress | Historical paragraph retained: both forwarding segments saturated concurrently and peer-key rotation were once claimed. <br><br>**Roll-up after the latest pass.** M8-05 remains blocked on peer-key rotation and saturation. | — |
-'''
-
-HARNESS = '''
-gate "M8 ACP cluster: peer-path loss, owner-key withdrawal, request direction near credit" \\
-  cargo run --locked -p tunnel-test-harness -- verify-m8-acp-cluster
-gate "M8 relay peer-key rotation: serving relay re-keys on SIGHUP" \\
-  cargo test --locked -p tunnel-test-harness --test m8_relay_rekey_process -- --ignored
-'''
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import m8_evidence_check as check  # noqa: E402
 
 
 class GuardRegistryDrift(unittest.TestCase):
-    def test_current_case_lists_match_both_documented_counts(self):
-        self.assertEqual(
-            CHECK.registry_issues(REGISTRY, ACP, TASKS),
-            [],
-        )
+    @classmethod
+    def setUpClass(cls):
+        cls.suites = check.registry()
+        cls.acp = check.ACP.read_text(encoding="utf-8")
+        cls.tasks = check.TASKS.read_text(encoding="utf-8")
+        cls.harness = check.HARNESS.read_text(encoding="utf-8")
 
-    def test_a_guard_case_addition_makes_both_tables_red(self):
-        changed = REGISTRY.replace(
-            'C3_CASES = [("first", [], False), ("second", [], False)]',
-            'C3_CASES = [("first", [], False), ("second", [], False), ("third", [], False)]',
-        )
-        issues = CHECK.registry_issues(changed, ACP, TASKS)
-        self.assertEqual(len(issues), 2, issues)
-        self.assertTrue(all("m8c3" in issue and "registry has 3" in issue for issue in issues))
+    def test_live_sources_agree(self):
+        self.assertEqual(check.repository_issues(), [])
 
-    def test_a_non_literal_registry_fails_closed(self):
-        changed = REGISTRY.replace(
-            'C3_CASES = [("first", [], False), ("second", [], False)]',
-            "C3_CASES = build_cases([])",
-        )
-        issues = CHECK.registry_issues(changed, ACP, TASKS)
-        self.assertEqual(len(issues), 1)
-        self.assertIn("must be a literal list", issues[0])
+    def test_adding_or_retiring_a_case_invalidates_both_source_counts(self):
+        for add in (True, False):
+            with self.subTest(add=add):
+                suites = deepcopy(self.suites)
+                bridge = next(item for item in suites if item.name == "m8c3")
+                if add:
+                    bridge.cases.append(("synthetic check", [], False))
+                else:
+                    bridge.cases.pop()
+                issues = check.registry_issues(suites, self.acp, self.tasks)
+                self.assertEqual(len(issues), 2, issues)
+                self.assertIn("M8-02", issues[1])
 
+    def test_case_replacement_without_count_change_is_caught(self):
+        suites = deepcopy(self.suites)
+        suites[0].cases[0] = ("replacement case", [], False)
+        self.assertTrue(check.registry_issues(suites, self.acp, self.tasks))
 
-class WithdrawnClaimScope(unittest.TestCase):
-    def test_historical_phrases_and_the_separate_rekey_gate_are_allowed(self):
-        self.assertEqual(CHECK.withdrawn_claim_issues(TASKS, HARNESS), [])
+    def test_changing_the_crate_set_is_caught(self):
+        suites = deepcopy(self.suites)
+        suites[0].crates.append(Path("other-crate"))
+        self.assertTrue(check.registry_issues(suites, self.acp, self.tasks))
 
-    def test_current_summary_reintroducing_withdrawn_claims_is_red(self):
+    def test_a_stale_visible_count_is_caught(self):
+        stale = self.tasks.replace("`m8c3` has 19 registered cases", "`m8c3` has 17 registered cases")
+        self.assertNotEqual(stale, self.tasks)
+        self.assertTrue(check.registry_issues(self.suites, self.acp, stale))
+
+    def test_changed_history_does_not_modify_the_current_claim(self):
+        history = "| 2026-12-01 | M8-C18 | withdrawn | both forwarding segments saturated |"
+        separate = 'gate "relay peer-key rotation on SIGHUP" cargo test m8_relay_rekey_process'
+        self.assertFalse(check.withdrawn_claim_issues(
+            self.tasks + "\n" + history, self.harness + "\n" + separate,
+        ))
+
+    def test_withdrawn_claims_are_caught_in_summary_and_label(self):
         for phrase in (
             "both forwarding segments saturated concurrently",
-            "verify-m8-acp-cluster demonstrated peer-key rotation",
+            "saturation of **both hops**",
+            "both forwarding segments were saturated",
         ):
             with self.subTest(phrase=phrase):
-                changed = TASKS.replace(
-                    "M8-05 remains blocked on peer-key rotation and saturation.",
-                    f"M8-05 remains blocked on peer-key rotation and saturation. {phrase}.",
-                )
-                self.assertTrue(CHECK.withdrawn_claim_issues(changed, HARNESS))
+                tasks = self.tasks.replace("| M8 / ACP |", f"| M8 / ACP | {phrase}")
+                harness = self.harness.replace('gate "M8 ACP across', f'gate "{phrase} M8 ACP across')
+                self.assertEqual(len(check.withdrawn_claim_issues(tasks, harness)), 2)
 
-    def test_cluster_label_cannot_relabel_path_loss_or_claim_two_segment_saturation(self):
-        changed = HARNESS.replace(
-            "peer-path loss, owner-key withdrawal, request direction near credit",
-            "peer-key rotation and both forwarding segments saturated",
-        )
-        issues = CHECK.withdrawn_claim_issues(TASKS, changed)
-        self.assertEqual(len(issues), 2, issues)
-        self.assertTrue(any("display label" in issue for issue in issues))
+    def test_rekey_cannot_replace_path_loss_in_the_label(self):
+        changed = self.harness.replace("peer-path loss", "peer-key rotation")
+        self.assertTrue(check.withdrawn_claim_issues(self.tasks, changed))
 
-    def test_live_source_table_and_labels_are_scoped(self):
-        guard = (ROOT / "scripts" / "acp-guard-deletion.py").read_text(encoding="utf-8")
-        acp = (ROOT / "docs" / "acp.md").read_text(encoding="utf-8")
-        tasks = (ROOT / "docs" / "tasks.md").read_text(encoding="utf-8")
-        harness = (ROOT / "scripts" / "m8-harness-verify.sh").read_text(encoding="utf-8")
-        self.assertEqual(CHECK.registry_issues(guard, acp), [])
-        self.assertEqual(CHECK.withdrawn_claim_issues(tasks, harness), [])
+    def test_one_summary_and_one_cluster_label_are_required(self):
+        changed = self.tasks.replace("| M8 / ACP |", "| M8 / ACP | superseded<br><br>")
+        self.assertTrue(check.withdrawn_claim_issues(changed, self.harness))
+        for bad in ("", self.harness * 2):
+            with self.assertRaisesRegex(ValueError, "one verify"):
+                check.cluster_gate_label(bad)
 
-    def test_c23_document_records_both_early_180510_observations(self):
-        acp = (ROOT / "docs" / "acp.md").read_text(encoding="utf-8")
-        start = acp.index("**The `180,510` reading is recurring, but it is not a stable second mode.**")
-        end = acp.index("**Read every interval on this page as the observed spread", start)
-        section = acp[start:end]
-        self.assertIn("nine-run `e40a33a` series", section)
-        self.assertIn("fourteen-run `85941c9` series", section)
-        self.assertIn("`180,844`", section)
-        self.assertIn("`180,527`", section)
-        self.assertIn("exceed half of its 196,608-byte credit", section)
+    def test_measurements_preserve_both_early_observations_and_distinguish_thresholds(self):
+        start = self.acp.index("**The lower readings recur.**")
+        end = self.acp.index("**Read every interval", start)
+        section = " ".join(self.acp[start:end].split())
+        for item in (
+            "nine-run `e40a33a` series", "fourteen-run `85941c9` series",
+            "`180,510`", "`180,844`", "`180,527`", "`195,935`",
+            "historical gate required more than half", "requires at least 90%",
+        ):
+            self.assertIn(item, section)
 
 
 if __name__ == "__main__":

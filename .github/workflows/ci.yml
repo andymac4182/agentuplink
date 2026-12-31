@@ -247,7 +247,10 @@ jobs:
       # cargo-free.  Linux only: the anchors are matched byte-for-byte.
       - name: Check every guard-deletion anchor still resolves
         if: runner.os == 'Linux'
-        run: python3 scripts/test_guard_anchors.py
+        run: |
+          python3 scripts/test_guard_anchors.py
+          python3 -I -B scripts/m8_evidence_check.py
+          python3 -I -B scripts/test_m8_evidence_check.py
       - name: Check connection cost and per-second fleet accounting
         if: runner.os == 'Linux' || runner.os == 'macOS'
         run: |

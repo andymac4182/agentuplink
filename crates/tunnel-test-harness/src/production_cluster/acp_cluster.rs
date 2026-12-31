@@ -3,26 +3,11 @@
 //! **key** rotation, owner loss and one saturated direction of one hop (task
 //! rows M8-04 and M8-C16, M8 chunks 5 and 7).
 //!
-//! **This header says peer-path loss and one direction deliberately.**  Review
-//! withdrew both of the wider claims it used to make, and `NOT_COVERED` below
-//! has said so since — but this comment did not, and a module header is what a
-//! reader meets first.
-//!
-//! Chunk 7 closes the first of those two, and closes it narrower than its
-//! first draft said.  A peer-**key** rotation is now driven through the
-//! owner's membership record against a live ACP SSE stream on a non-owner
-//! ingress, and the **ingress's own attribution** of the teardown is
-//! established: the same sequence runs twice, once with an identical key list
-//! so only the record version moves, and the product's own
-//! `PeerInvalidationReason` separates them — `MembershipChanged` for the
-//! control arm, `MembershipRevoked` for the key arm.
-//!
-//! **What it is not.** The withdrawn key is the owner's own serving key and
-//! the incoming one is a phantom, so the key arm also takes the owner Unready
-//! and tears down from both ends at once.  Which end closed the socket first
-//! is not shown, both ends' reasons are recorded rather than inferred, and a
-//! genuine rotation needs a fixture relay that re-keys.  See
-//! [`Gate::case_key_rotation`], whose header is the long version.
+//! Peer-path loss, key withdrawal and a live serving-key switch use separate
+//! cases. The withdrawal case compares the ingress's invalidation reason
+//! with a same-key membership update. Its phantom successor also takes the
+//! owner Unready. The genuine re-key case keeps the owner Ready and proves a
+//! held turn survives the switch. Withdrawing the predecessor ends that turn.
 //!
 //! The saturation case samples the upload's peer hop independently of
 //! the owner's session. It requires one owner snapshot with both an upload
