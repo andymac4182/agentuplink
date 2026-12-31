@@ -715,6 +715,16 @@ metadata checks support them. Each server runs in a fresh fixture.
 passed the same 38 cases per server with list ordering, hash field/value
 pairs and set membership also checked on both lanes.
 
+[Multi-group stream deletion](evidence/mesh/resp2-semantics-f81963411.json)
+at `f81963411` passed the same 190 cases. Redis 8.4.0, Redis 8.10.3 and
+Valkey 9.2.2 also exercised `XDELEX` and `XACKDEL` under `KEEPREF`,
+`DELREF` and `ACKED`. Both consumer groups' pending lists, history and
+remaining stream entries were checked on each lane. With `KEEPREF`, a
+pending read returns the deleted ID with a RESP2 null array for its fields.
+For an absent ID beyond both groups' delivery cursors, `XDELEX ACKED`
+returned 2 on both Redis versions and −1 on Valkey. These cases are
+capability-gated on Redis 7.2.17 and Valkey 8.1.13.
+
 The real server supplies the top-level and nested `COMMAND` inventory.
 The routing test classifies each entry alone and in a pipeline. For
 every shared and leased entry the [framing fixture](../crates/redis-transport/tests/support/resp2_inventory.rs)

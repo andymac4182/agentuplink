@@ -1,0 +1,69 @@
+{
+  "source_revision": "f8196341160d1c17fb3ceec4621a8a9b3ff2f41d",
+  "rust": "1.100.1",
+  "linux_arch": "aarch64",
+  "lockfile_sha256": "6512c3488176bb08022c7c903923d3c96ec3c2e4118fe274e874b691775ad25b",
+  "test_binary_sha256": "e72d1f62986b17937cc74e2ec7783259d8f997551d251d5265cb1ed289134e7a",
+  "completed_at": "2026-12-31T11:03:23+10:00",
+  "scope": "Both lanes check fixed live command outcomes. Multi-group XDELEX and XACKDEL cover KEEPREF, DELREF and ACKED where advertised. The beyond-cursor status was independently checked with RESP2 on each of the three supporting servers.",
+  "linux": [
+    {
+      "server": "Redis 7.2.17",
+      "server_image_sha256": "6a8e28edea75d4d5e9c98447447cc6c69f5ddb451f79177b10d76e877a6bdee5",
+      "passed": 38,
+      "failed": 0,
+      "fixture_cleanup": true,
+      "semantic_lanes": [
+        "shared",
+        "leased"
+      ]
+    },
+    {
+      "server": "Redis 8.4.0",
+      "server_image_sha256": "6cbef353e480a8a6e7f10ec545f13d7d3fa85a212cdcc5ffaf5a1c818b9d3798",
+      "passed": 38,
+      "failed": 0,
+      "fixture_cleanup": true,
+      "semantic_lanes": [
+        "shared",
+        "leased"
+      ],
+      "xdelex_acked_missing_beyond_cursor": 2
+    },
+    {
+      "server": "Redis 8.10.3",
+      "server_image_sha256": "c68595dba5e802f8fbbbf5c4e96188c614be2773f0edb70df140e34fad84f5ff",
+      "passed": 38,
+      "failed": 0,
+      "fixture_cleanup": true,
+      "semantic_lanes": [
+        "shared",
+        "leased"
+      ],
+      "xdelex_acked_missing_beyond_cursor": 2
+    },
+    {
+      "server": "Valkey 8.1.13",
+      "server_image_sha256": "77155c89fcd7fd7a2c129f308630ca0807dc152b913897c7b03e5cfc29197dc0",
+      "passed": 38,
+      "failed": 0,
+      "fixture_cleanup": true,
+      "semantic_lanes": [
+        "shared",
+        "leased"
+      ]
+    },
+    {
+      "server": "Valkey 9.2.2",
+      "server_image_sha256": "4f4df4329a2987d49cc51196136f523cbba2f8bd331cca23a7d85ca058e2d28d",
+      "passed": 38,
+      "failed": 0,
+      "fixture_cleanup": true,
+      "semantic_lanes": [
+        "shared",
+        "leased"
+      ],
+      "xdelex_acked_missing_beyond_cursor": -1
+    }
+  ]
+}
