@@ -2545,6 +2545,38 @@ and restart after its graceful restart timed out. The pinned Redis
 image ran successfully after recovery. The M7 rerun and the matched
 clean-baseline comparison remain open.
 
+#### Matched 1.5 KiB release versus clean baseline
+
+The [16 release runs](tls-compact-clean-baseline-samples.csv) compare
+clean `1b1c6975b` with the 1.5 KiB rustls override on `64cbe0d48`
+in both server binaries. The [host and binary record](tls-compact-clean-baseline-host.txt)
+identifies the exact builds and fixture. The physical arm64 Mac used
+one worker per server and a two-CPU MBX reservation. Host load moved
+from 1.73 to 1.91. Four alternating pairs at each workload verified
+all 393,216 exchanges.
+
+| Workload | Metric | Clean baseline | Candidate | Reduction |
+| --- | --- | ---: | ---: | ---: |
+| 32 × 16 KiB | Retired instructions per exchange | 765,087 | 642,193 | 1.19× |
+| 32 × 16 KiB | Kernel switches per exchange | 1.516 | 0.751 | 2.02× |
+| 32 × 16 KiB | Live open heap KiB | 5,889 | 2,372 | 2.48× |
+| 32 × 16 KiB | Touched stack KiB | 544 | 240 | 2.27× |
+| 64 × 1 KiB | Retired instructions per exchange | 211,096 | 178,141 | 1.18× |
+| 64 × 1 KiB | Kernel switches per exchange | 1.055 | 0.944 | 1.12× |
+| 64 × 1 KiB | Live open heap KiB | 5,993 | 2,896 | 2.07× |
+| 64 × 1 KiB | Touched stack KiB | 544 | 240 | 2.27× |
+
+| Workload | Exchanges/s, clean → candidate | p99 ms, clean → candidate |
+| --- | ---: | ---: |
+| 32 × 16 KiB | 2,261 → 17,594 | 80.84 → 1.73 |
+| 64 × 1 KiB | 26,556 → 29,299 | 2.05 → 2.05 |
+
+All four paired candidate totals were lower for each metric at
+each workload. The existing checker exited 1 with `--require-ratio 5`.
+All eight comparisons still fall short of that threshold. The combined
+instruction count needs a further 76% reduction in both workloads.
+The candidate remains experimental while the M7 rerun proceeds.
+
 ### Shared exit writer and replay storage
 
 The rebased prototype gives the exit carrier queue and sequence

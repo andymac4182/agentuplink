@@ -1,0 +1,26 @@
+Thu Dec 31 21:22:46 UTC 2026
+arm64
+27.0
+ 7:22  up 57 days, 16:14, 1 user, load averages: 1.73 2.15 2.33
+OpenSSL 3.6.4 25 Aug 2026 (Library: OpenSSL 3.6.4 25 Aug 2026)
+Redis server v=8.10.3 sha=00000000:1 malloc=libc bits=64 build=8322dd68b29d6d09
+Thu Dec 31 21:26:59 UTC 2026
+ 7:26  up 57 days, 16:18, 1 user, load averages: 1.91 2.01 2.22
+
+Counter preflight
+{"instructions": 224006843, "mach_calls": 0, "switches": 1, "threads": 1, "unix_calls": 2}
+
+Clean source: 1b1c6975bbc033f16440bd6552bf8f170c7e2607
+Candidate source: 64cbe0d48082ba2e7666d1aeeb645517c68b6129
+
+Candidate dependency patch and lock hashes
+053fd7dbae478f25043d2edbbced2698363a7cc649425fb98eb4623f1ddc6d89  adaptive-deframer.patch
+fa0c857dcdb53ad52d32193bcf8bdacf9dcab034e91b0230a8e5c6699b9b5a36  Cargo.lock
+
+Binary hashes
+1bf35151c299b8f39f9734485a08a750b64aa283c725ec5674f1f5e44723dd81  base/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  base/tunnel-mcp-fixture
+0f4bb8a592b6d0c205f12dfb93ba822e8af0ec8d703f52810f0bf9bc5fc801e7  base/tunnel-relay
+8d503b22ca9aab4160157c8b1b777030a587493eb1115a1e13a2c8756e5f83b2  candidate/tunnel-exit-node
+fd4c3ee2704121ccb900972907389f2bf13e5680bec2f71733308e5a6421d81e  candidate/tunnel-mcp-fixture
+129af72c2aee1ecc79983037c467b97fad2d68a0c0a3d1cb94d52852230992f4  candidate/tunnel-relay
