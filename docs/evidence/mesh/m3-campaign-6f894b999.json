@@ -1,0 +1,29 @@
+{
+  "revision": "6f894b99935f5e3e343fbf9e62a991b4f9356465",
+  "rounds": [
+    {
+      "ended_at": "2026-12-31T15:08:09Z",
+      "exit_status": 0,
+      "log_sha256": "7a35b3fa3ffe897d97b94a72d1a2717bd64e2b72ff089c65011d9f996bb17222",
+      "mcp_cloud_rotations": 20,
+      "round": 1
+    },
+    {
+      "ended_at": "2026-12-31T16:43:05Z",
+      "exit_status": 0,
+      "log_sha256": "3a3a795cc32e5fb73d3492c6fab1d58039f7398857cbcb0fa6833fe6be9b2b87",
+      "mcp_cloud_rotations": 20,
+      "round": 2,
+      "started_at": "2026-12-31T16:26:40Z"
+    },
+    {
+      "ended_at": "2026-12-31T16:49:33Z",
+      "exit_status": 0,
+      "log_sha256": "debc69a547a0b8936c5a85843e5526eed94d432b88b8952bb13eeecea2ed5970",
+      "mcp_cloud_rotations": 20,
+      "round": 3,
+      "started_at": "2026-12-31T16:43:05Z"
+    }
+  ],
+  "schema_version": 1
+}
