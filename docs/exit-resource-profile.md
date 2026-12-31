@@ -2508,6 +2508,29 @@ samples, respectively. The `memmove` leaf accounted for 328 and 192.
 The counters above establish the instruction reduction. These elapsed-time
 samples identify remaining work in record processing and copying.
 
+#### Instruction count of the observed bulk TLS kernel
+
+The 16 KiB in-memory record sample reached the AWS-LC 0.48.0 arm64
+AES-256-GCM eight-block seal and open routines. The record probe and
+both pinned release binaries at `146843b7a` have the same bulk-loop
+instruction count. Run the commands below on each retained executable.
+
+```sh
+xcrun llvm-objdump \
+  --disassemble-symbols=_aws_lc_0_48_0_aesv8_gcm_8x_enc_256 /path/to/binary
+xcrun llvm-objdump \
+  --disassemble-symbols=_aws_lc_0_48_0_aesv8_gcm_8x_dec_256 /path/to/binary
+```
+
+Each loop has 340 instructions from the backward branch's target through
+the branch itself. Four 32-byte output stores advance the pointer
+128 bytes per iteration. At 126 bulk iterations for each of three seals
+and three opens in the echo, these loops account for an estimated
+257,040 instructions. That exceeds the 156,511-instruction target for
+the published 32-stream workload. The estimate describes the compiled
+kernel with that iteration count. It excludes setup, tails, framing and
+copies. The matched authenticated run measures the end-to-end result.
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)
