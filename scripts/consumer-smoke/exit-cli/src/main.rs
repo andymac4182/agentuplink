@@ -2,10 +2,7 @@ use std::error::Error;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tunnel_exit_node::{
     ClientExtensions, ConnectCancellation, ConnectConfig,
-    supervisor::{
-        self, Event, Observer, OfflineStop, Resilience, SupervisorIpcMode, SupervisorOptions,
-        TokenStop,
-    },
+    supervisor::{self, Event, Observer, SupervisorIpcMode, SupervisorOptions, TokenStop},
 };
 
 #[derive(Default)]
@@ -26,24 +23,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let config_path = std::env::args_os()
         .nth(1)
         .ok_or("usage: consumer-smoke-exit-cli <config.toml>")?;
-    let options = SupervisorOptions {
-        config: ConnectConfig::load(config_path)?,
-        reconnect: true,
-        cua_opt_in: false,
-        ipc: SupervisorIpcMode::Disabled,
-        offline_stop: OfflineStop::Ordered,
-        owner_busy_startup_grace: true,
-        resilience: Resilience::Published,
-        reconnect_now: Default::default(),
-    };
+    let options = SupervisorOptions::managed(
+        ConnectConfig::load(config_path)?,
+        SupervisorIpcMode::Disabled,
+    );
     let cancellation = ConnectCancellation::new();
-    let mut stop = TokenStop::new(cancellation.clone());
+    let stop = TokenStop::new(cancellation.clone());
     let mut sessions = Sessions::default();
     {
-        let run = supervisor::run_with_extensions(
+        let run = supervisor::run_managed(
             options,
             ClientExtensions::default(),
-            &mut stop,
+            stop,
+            std::time::Duration::from_secs(10),
             &mut sessions,
         );
         tokio::pin!(run);

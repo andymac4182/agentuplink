@@ -40,11 +40,13 @@ use crate::{
     supervisor_ipc::{SupervisorStatus, refreshed},
 };
 
+mod managed;
 mod observe;
 mod options;
 mod phase;
 mod signals;
 mod status;
+pub use managed::{ManagedError, run_managed};
 pub use signals::{BoundedStop, StopSignals};
 
 #[allow(unused_imports)]
