@@ -1,3 +1,5 @@
+mod deletion;
+
 use super::Probe;
 
 use redis_transport::Value;
@@ -448,4 +450,6 @@ pub(super) async fn check(p: &mut Probe<'_>) {
             .await;
         p.integer(&["DEL", ACKDEL_KEY], 1).await;
     }
+
+    deletion::check(p).await;
 }

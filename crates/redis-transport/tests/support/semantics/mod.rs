@@ -16,6 +16,7 @@ const COMMANDS: &[&str] = &[
     "XGROUP",
     "XAUTOCLAIM",
     "XACKDEL",
+    "XDELEX",
     "ZMSCORE",
     "ZRANGE",
     "ZRANGESTORE",
@@ -91,6 +92,12 @@ const CAPABILITIES: &[Capability] = &[
     Capability {
         name: "XACKDEL",
         command: "XACKDEL",
+        context: None,
+        minimum: Version(8, 2, 0),
+    },
+    Capability {
+        name: "XDELEX",
+        command: "XDELEX",
         context: None,
         minimum: Version(8, 2, 0),
     },
