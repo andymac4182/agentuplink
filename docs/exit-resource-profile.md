@@ -2766,6 +2766,24 @@ Small-message instructions and switches changed by less than 0.5%.
 Median p99 fell from 2.15 to 2.04 ms. The second variant was also
 discarded.
 
+#### Single-buffer socket writes
+
+The candidate dispatches an exactly one-element vectored write through
+the ordinary write path in the relay loopback and shared TCP startup
+wrappers. This changes both shipped binaries. Each keeps the existing
+pacing, accounting and error handling, including vectored dispatch for
+empty and multi-element lists. The focused package suites passed
+121 tests.
+
+The [16 paired release samples](published-single-buffer-write-samples.csv)
+verified 393,216 exchanges relative to `dfcb42dcb`. They used the same
+fixture executable, one worker per server and the standard four pairs
+per workload. Median instructions and switches changed by less than
+0.5% on both workloads. Open heap at 1 KiB fell by 6.5 KiB in the
+median, with a reduction in all four pairs. Both cases touched 240 KiB
+of stack on both builds. Throughput fell by about 0.6% on each workload
+and p99 rose slightly. The candidate was discarded.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
