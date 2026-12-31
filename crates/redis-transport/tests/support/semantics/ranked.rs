@@ -61,7 +61,7 @@ pub(super) async fn check(p: &mut Probe<'_>) {
         &["beta", "charlie"],
     )
     .await;
-    if p.supports("ZRANGE|BYSCORE") {
+    if p.supports("ZRANGE") {
         p.array(
             &[
                 "ZRANGE",
@@ -120,7 +120,7 @@ pub(super) async fn check(p: &mut Probe<'_>) {
         &["bravo", "charlie"],
     )
     .await;
-    if p.supports("ZRANGE|BYLEX") {
+    if p.supports("ZRANGE") {
         p.array(
             &["ZRANGE", "ranked:lex", "[bravo", "[charlie", "BYLEX"],
             &["bravo", "charlie"],

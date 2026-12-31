@@ -208,7 +208,7 @@ pub(super) async fn check(p: &mut Probe<'_>) {
             ("2-0", &["kind", "closed", "owner", "three"]),
         ],
     );
-    p.null(&["XREAD", "STREAMS", KEY, "2-0"]).await;
+    p.null_array(&["XREAD", "STREAMS", KEY, "2-0"]).await;
 
     if p.supports("XINFO|STREAM") {
         let info = p.run(&["XINFO", "STREAM", KEY]).await;
@@ -394,7 +394,7 @@ pub(super) async fn check(p: &mut Probe<'_>) {
         ],
     );
     p.integer(&["XACK", KEY, GROUP, "1-1", "2-0"], 2).await;
-    p.null(&["XREADGROUP", "GROUP", GROUP, "alice", "STREAMS", KEY, ">"])
+    p.null_array(&["XREADGROUP", "GROUP", GROUP, "alice", "STREAMS", KEY, ">"])
         .await;
     let summary = p.run(&["XPENDING", KEY, GROUP]).await;
     pending_summary(summary.value(), 0, None, None, &[]);

@@ -234,9 +234,7 @@ async fn expire(
     condition: &str,
 ) -> i64 {
     let amount = kind.argument(now, horizon_seconds).to_string();
-    let reply = p
-        .run_args(command, &[key, amount.as_str(), condition])
-        .await;
+    let reply = p.run(&[command, key, amount.as_str(), condition]).await;
     integer(reply.value(), command)
 }
 
@@ -343,14 +341,13 @@ async fn scan(
     for _ in 0..64 {
         let reply = match key {
             Some(key) => {
-                p.run_args(command, &[key, &cursor, "MATCH", pattern, "COUNT", "1"])
+                p.run(&[command, key, &cursor, "MATCH", pattern, "COUNT", "1"])
                     .await
             }
             None => {
-                p.run_args(
-                    command,
-                    &[&cursor, "MATCH", pattern, "COUNT", "16", "TYPE", "string"],
-                )
+                p.run(&[
+                    command, &cursor, "MATCH", pattern, "COUNT", "16", "TYPE", "string",
+                ])
                 .await
             }
         };
