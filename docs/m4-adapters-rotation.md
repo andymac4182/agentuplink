@@ -241,3 +241,18 @@ update changes documentation only. The Linux CI registration has not yet been
 verified on a hosted runner, and the final aggregate must run its own acceptance.
 M4-21's remaining boundaries, three-rotation framework compatibility, multi-user
 isolation and filesystem peer forwarding are not covered by this result.
+
+## Owner and peer ingress runs
+
+On 2027-01-01, both ingress modes passed on macOS with harness
+revision `c1bd7aec7`, a disposable Redis primary and Node 24.22.3.
+Each run reopened eight workload sessions, observed their host writes before
+the scheduled freeze, kept the same stream identities through rotation and
+recorded 20,480 written bytes across eight completed exchanges. All four
+frameworks reported non-retryable unknown outcomes when their grants were
+revoked. Each run recorded zero replayed frames and joined cleanup.
+
+| Ingress | Owner | Owner-side peer chunks | Rotation threshold (ms) | Resume (ms) |
+| --- | --- | ---: | ---: | ---: |
+| relay-a (owner) | relay-a | 0 | 300348 | 41 |
+| relay-b (peer) | relay-a | 20 | 300214 | 54 |
