@@ -285,15 +285,22 @@ where
 {
     ReaderBody {
         reader,
-        buffer: BytesMut::new(),
         ended: false,
     }
     .boxed_unsync()
 }
 
+const SHORT_CHUNK: usize = MAX_CHUNK / 8;
+// A pending read owns no bytes. Cache one read buffer and one short-frame
+// buffer per polling thread. Take the read buffer out before calling the
+// reader so nested polls have independent storage.
+thread_local! {
+    static SHORT_SCRATCH: std::cell::Cell<Option<BytesMut>> = const { std::cell::Cell::new(None) };
+    static READ_SCRATCH: std::cell::Cell<Option<BytesMut>> = const { std::cell::Cell::new(None) };
+}
+
 struct ReaderBody<R> {
     reader: R,
-    buffer: BytesMut,
     ended: bool,
 }
 
@@ -308,23 +315,35 @@ impl<R: AsyncRead + Unpin> Body for ReaderBody<R> {
         if self.ended {
             return Poll::Ready(None);
         }
-        let this = &mut *self;
-        this.buffer.reserve(MAX_CHUNK);
-        match ready!(tokio_util::io::poll_read_buf(
-            Pin::new(&mut this.reader),
-            cx,
-            &mut this.buffer
-        )) {
-            Ok(0) => {
-                this.ended = true;
-                Poll::Ready(None)
-            }
-            Ok(_) => Poll::Ready(Some(Ok(Frame::data(this.buffer.split().freeze())))),
-            Err(error) => {
-                this.ended = true;
-                Poll::Ready(Some(Err(error.into())))
-            }
+        let mut buffer = READ_SCRATCH
+            .take()
+            .unwrap_or_else(|| BytesMut::with_capacity(MAX_CHUNK));
+        let result = tokio_util::io::poll_read_buf(Pin::new(&mut self.reader), cx, &mut buffer);
+        if let Poll::Ready(Ok(1..)) = result {
+            // A slow consumer may keep a short frame alive indefinitely.
+            // Split off disjoint pieces of a smaller allocation. try_reclaim
+            // can reuse the consumed prefix only after all its frames drop.
+            let data = if buffer.len() <= SHORT_CHUNK {
+                let mut short = SHORT_SCRATCH.take().unwrap_or_default();
+                if !short.try_reclaim(buffer.len()) {
+                    short = BytesMut::with_capacity(SHORT_CHUNK);
+                }
+                short.extend_from_slice(&buffer);
+                let data = short.split().freeze();
+                SHORT_SCRATCH.set(Some(short));
+                buffer.clear();
+                READ_SCRATCH.set(Some(buffer));
+                data
+            } else {
+                buffer.freeze()
+            };
+            return Poll::Ready(Some(Ok(Frame::data(data))));
         }
+        debug_assert!(buffer.is_empty());
+        READ_SCRATCH.set(Some(buffer));
+        let end = ready!(result);
+        self.ended = true;
+        Poll::Ready(end.err().map(|error| Err(error.into())))
     }
 }
 
@@ -552,6 +571,64 @@ mod tests {
             assert_eq!(error.to_string(), "the reason");
             let error = stream.read_u8().await.expect_err("still refused");
             assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_readers_share_only_the_empty_buffer() {
+        use futures_util::FutureExt as _;
+
+        let (mut first, a) = tokio::io::duplex(16);
+        let (mut second, b) = tokio::io::duplex(16);
+        let (mut left, mut right) = (reader_body(a), reader_body(b));
+        assert!(left.frame().now_or_never().is_none());
+        let empty = READ_SCRATCH.take().unwrap();
+        let address = empty.as_ptr();
+        READ_SCRATCH.set(Some(empty));
+        assert!(right.frame().now_or_never().is_none());
+        let reused = READ_SCRATCH.take().unwrap();
+        assert_eq!(address, reused.as_ptr());
+        READ_SCRATCH.set(Some(reused));
+
+        second.write_all(b"two").await.unwrap();
+        let two = right.frame().await.unwrap().unwrap().into_data().unwrap();
+        let scratch = READ_SCRATCH.take().unwrap();
+        assert!(scratch.is_empty());
+        assert_eq!(address, scratch.as_ptr());
+        READ_SCRATCH.set(Some(scratch));
+        first.write_all(b"one").await.unwrap();
+        let one = left.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(one, &b"one"[..]);
+        assert_eq!(two, &b"two"[..]);
+    }
+
+    #[tokio::test]
+    async fn retained_frames_own_their_data_across_the_copy_boundary() {
+        let mut held = Vec::new();
+        for size in [MAX_CHUNK / 8, MAX_CHUNK / 8 + 1, MAX_CHUNK, 1] {
+            let mut body = reader_body(io::Cursor::new(vec![size as u8; size]));
+            let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            let scratch = READ_SCRATCH.take();
+            assert_eq!(scratch.is_some(), size <= MAX_CHUNK / 8);
+            READ_SCRATCH.set(scratch);
+            assert!(body.frame().await.is_none());
+            held.push((size, data));
+        }
+        for (size, data) in held {
+            assert_eq!(data.len(), size);
+            assert!(data.iter().all(|&byte| byte == size as u8));
+        }
+    }
+
+    #[tokio::test]
+    async fn short_frames_survive_refills_and_reader_drop() {
+        let mut held = Vec::new();
+        for index in 1..=17u8 {
+            let mut body = reader_body(io::Cursor::new(vec![index; 1024]));
+            held.push(body.frame().await.unwrap().unwrap().into_data().unwrap());
+        }
+        for (i, frame) in held.iter().enumerate() {
+            assert_eq!(frame.as_ref(), &[i as u8 + 1; 1024]);
         }
     }
 

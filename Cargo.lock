@@ -4512,6 +4512,7 @@ dependencies = [
  "serde",
  "serde_json",
  "socket2",
+ "sync_wrapper",
  "tempfile",
  "tokio",
  "tokio-rustls",
