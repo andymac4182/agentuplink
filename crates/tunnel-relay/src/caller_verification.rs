@@ -277,9 +277,11 @@ fn namespace(kind: Kind, mechanism: &str, issuer: &str) -> String {
 enum Refusal {
     InvalidInput,
     UntrustedProxy,
+    #[cfg(unix)]
     UntrustedVerifier,
     Capacity,
     Unavailable,
+    #[cfg(unix)]
     Rejected,
     InvalidReply,
     Identity,

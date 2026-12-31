@@ -171,13 +171,16 @@ impl CallerIdentityProvider for Verifier {
                         Refusal::Expired => CallerVerificationError::Expired,
                         Refusal::Scope => CallerVerificationError::InsufficientPermission,
                         Refusal::InvalidInput => CallerVerificationError::InvalidCredential,
-                        Refusal::UntrustedProxy | Refusal::Identity | Refusal::Rejected => {
+                        Refusal::UntrustedProxy | Refusal::Identity => {
                             CallerVerificationError::Rejected
                         }
-                        Refusal::UntrustedVerifier
-                        | Refusal::Capacity
-                        | Refusal::Unavailable
-                        | Refusal::InvalidReply => CallerVerificationError::Unavailable,
+                        #[cfg(unix)]
+                        Refusal::Rejected => CallerVerificationError::Rejected,
+                        #[cfg(unix)]
+                        Refusal::UntrustedVerifier => CallerVerificationError::Unavailable,
+                        Refusal::Capacity | Refusal::Unavailable | Refusal::InvalidReply => {
+                            CallerVerificationError::Unavailable
+                        }
                     }
                 })?;
             let actor_role = if verified.kind == Kind::Staff {
