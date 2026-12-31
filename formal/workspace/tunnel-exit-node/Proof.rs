@@ -1,6 +1,20 @@
 mod supervisor_ipc {
-    #[derive(Clone, Debug, PartialEq)]
-    pub struct SessionStatus(pub u8);
+    #[derive(Clone, Debug, Default, PartialEq)]
+    pub struct SessionStatus {
+        pub phase: u8,
+        pub session_id: u8,
+        pub owner_id: u8,
+        pub active_connection_id: u8,
+        pub candidate_connection_id: u8,
+        pub rotation_id: u8,
+        pub opaque: u8,
+    }
+
+    impl SessionStatus {
+        pub fn refresh(&mut self, current: &crate::ConnectionStatus) {
+            self.clone_from(current);
+        }
+    }
 
     pub struct SupervisorStatus {
         pub state: String,
@@ -16,6 +30,25 @@ mod phase;
 use phase::{SupervisorEvent, SupervisorPhase};
 use supervisor_ipc::SessionStatus;
 
+type ConnectionStatus = SessionStatus;
+
+fn refreshed<T: Clone + Default>(previous: &mut T, current: &T) -> T {
+    previous.clone_from(current);
+    std::mem::take(previous)
+}
+
+fn arbitrary_snapshot() -> SessionStatus {
+    SessionStatus {
+        phase: kani::any(),
+        session_id: kani::any(),
+        owner_id: kani::any(),
+        active_connection_id: kani::any(),
+        candidate_connection_id: kani::any(),
+        rotation_id: kani::any(),
+        opaque: kani::any(),
+    }
+}
+
 #[kani::proof]
 fn shutdown_preserves_attempt_and_clears_live_state() {
     let kind: u8 = kani::any();
@@ -23,7 +56,7 @@ fn shutdown_preserves_attempt_and_clears_live_state() {
     let attempt: u32 = kani::any();
     let retry = kani::any::<bool>().then_some(attempt);
     let delay_ms: u64 = kani::any();
-    let session = kani::any::<bool>().then(|| Box::new(SessionStatus(kani::any())));
+    let session = kani::any::<bool>().then(|| Box::new(arbitrary_snapshot()));
     let (before, expected_attempt) = match kind {
         0 => (SupervisorPhase::Starting, None),
         1 => (SupervisorPhase::Connecting { retry }, retry),
@@ -57,7 +90,7 @@ fn terminal_phase_rejects_all_events() {
     let event = match event_kind {
         0 => SupervisorEvent::ConnectStarted,
         1 => SupervisorEvent::SessionReady,
-        2 => SupervisorEvent::SessionSnapshot(Box::new(SessionStatus(kani::any()))),
+        2 => SupervisorEvent::SessionSnapshot(Box::new(arbitrary_snapshot())),
         3 => SupervisorEvent::SessionEnding,
         4 => SupervisorEvent::BackoffStarted {
             attempt: kani::any(),

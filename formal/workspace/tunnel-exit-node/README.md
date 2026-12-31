@@ -6,8 +6,9 @@ Kani compiles the production supervisor phase machine. The first
 harness checks shutdown from each live phase, including arbitrary
 retry and backoff values. The second checks refusal of every event
 after shutdown, including a repeated shutdown. The fixture represents
-the opaque session snapshot with an eight-bit identity and provides the
-projection fields used by the phase module.
+each refreshed snapshot field and the remaining opaque state with
+independent eight-bit values. It models refresh as a copy and does
+not verify allocation reuse or conversion from live connection data.
 
 Lean separately proves preservation of the attempt and removal of
 backoff and session fields when shutdown is accepted. It also proves
