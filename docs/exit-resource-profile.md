@@ -3243,9 +3243,27 @@ the candidate launcher sets `AGENTUPLINK_PROFILE_RELAY_BOOTSTRAP=1`
 to hand the one-worker runtime and its pinned serving future back
 to the process thread after listeners start. The job samples
 listening, verified device and public TLS, authenticated readiness,
-and open and drained streams at both workload sizes. The combined
-source passes formatting and patch checks. The hosted build and
-measurements are pending.
+and open and drained streams at both workload sizes. The build
+and measurements passed. The [eight phase samples](hosted-combined-relay-stack-phases.jsonl)
+verified 6,144 exchanges. The [host record](hosted-combined-relay-stack-host.txt)
+pins the binaries and the arm64 macOS 26.7.3 virtual runner.
+
+| Phase | TLS helper only KiB | TLS helper and handoff KiB |
+| --- | ---: | ---: |
+| Relay listening | 144 | 80 |
+| Relay, verified consumer TLS | 256 | 224 |
+| Relay, first HTTP response after verified device TLS | 144 | 128 |
+| Combined authenticated ready | 208 | 192 |
+| Combined streams open | 224 | 224 |
+| Combined streams drained | 224 | 224 |
+
+One candidate device TLS-only snapshot included an extra 112 KiB
+stack mapping that was absent by the first HTTP response. In all
+four candidate fixtures the relay's process-thread stack rose from
+64 KiB at listening to 112 KiB at authenticated readiness and
+144 KiB with streams open. The handoff reduces startup stack and
+does not add an open-stack saving to the TLS helper. The combined
+handoff remains experimental.
 
 #### Touched stack after a helper thread exits
 
