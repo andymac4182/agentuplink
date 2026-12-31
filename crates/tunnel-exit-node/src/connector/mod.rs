@@ -492,45 +492,51 @@ impl Connector {
             origin: origin.url(),
         });
 
-        let telling = self.tell_door(shared, through);
-        let mut telling = std::pin::pin!(telling);
+        let done = CancellationToken::new();
+        let telling = async {
+            let Some(sealed) = &shared.sealed else {
+                return done.cancelled().await;
+            };
+            sealed
+                .report_door(&done, async |door| {
+                    join::tell_door(&self.token, door, self.tls.clone(), through.clone())
+                        .await
+                        .is_ok()
+                })
+                .await;
+        };
+        tokio::pin!(telling);
         let mut readiness = connection.readiness();
-        loop {
+        let ended = loop {
             if let Readiness::Closed { reason } = &*readiness.borrow_and_update() {
                 // The one place this is known: the relay only sees the socket go.
-                return Err(Ended::Disconnected(
+                break Err(Ended::Disconnected(
                     Disconnect::SessionEnded,
                     format!("the session ended: {reason}"),
                     false,
                 ));
             }
             tokio::select! {
-                () = stop.cancelled() => {
-                    let _ = tokio::time::timeout(STOP_BUDGET, connection.stop()).await;
-                    return Ok(());
-                }
-                changed = readiness.changed() => if changed.is_err() { return Ok(()) },
-                () = &mut telling => {}
+                () = stop.cancelled() => break Ok(()),
+                changed = readiness.changed() => if changed.is_err() { break Ok(()) },
+                () = &mut telling => return Ok(()),
             }
-        }
-    }
-
-    /// Keep the relay told what to know this machine's tickets by, for as long
-    /// as it is polled.  Without that apps come in as ever, but for
-    /// when strangers have all places.
-    async fn tell_door(&self, shared: &Shared, through: Option<(String, u16)>) {
-        let Some(sealed) = &shared.sealed else {
-            return std::future::pending().await;
         };
-        let mut told = None;
-        loop {
-            let door = sealed.door_to_tell(told.as_ref()).await;
-            let telling = join::tell_door(&self.token, &door, self.tls.clone(), through.clone());
-            match telling.await {
-                Ok(()) => told = Some((door, Instant::now())),
-                Err(_) => tokio::time::sleep(sealed::TRY_AGAIN).await,
+
+        // Stop reporting on every session exit. A ticket-key operation that
+        // reached the blocking pool still owns the state directory. Give it
+        // the same bounded shutdown window as the connection, in parallel.
+        done.cancel();
+        let closing = async {
+            if stop.is_cancelled() {
+                let _ = connection.stop().await;
             }
-        }
+        };
+        let _ = tokio::time::timeout(STOP_BUDGET, async {
+            tokio::join!(telling, closing);
+        })
+        .await;
+        ended
     }
 
     fn config(

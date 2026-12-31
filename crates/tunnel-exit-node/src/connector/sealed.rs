@@ -13,7 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, ready},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -48,12 +48,7 @@ const BEGIN: Duration = Duration::from_secs(30);
 /// For a relay to take an answer that ends the stream.
 const LEAVE: Duration = Duration::from_secs(5);
 
-/// How soon the relay hears that a removed app's tickets are nobody's.
-const CHECK_DOOR: Duration = Duration::from_secs(5);
-/// It forgets what it does not hear again.
-const TELL_AGAIN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-/// After a relay that could not be told.
-pub(super) const TRY_AGAIN: Duration = Duration::from_secs(60);
+mod reporting;
 
 /// How a TLS connection begins.
 const TLS_HANDSHAKE: u8 = 0x16;
@@ -153,18 +148,13 @@ impl Sealed {
         Ok(())
     }
 
-    /// What the relay is to know this machine's tickets by, once that is
-    /// something else than what it was `told`, or once that is long ago.
-    pub(super) async fn door_to_tell(&self, told: Option<&(Door, Instant)>) -> Door {
-        loop {
-            let known = told.filter(|(_, at)| at.elapsed() < TELL_AGAIN);
-            if let Ok(door) = self.machine.door().await
-                && known.is_none_or(|(known, _)| *known != door)
-            {
-                return door;
-            }
-            tokio::time::sleep(CHECK_DOOR).await;
-        }
+    /// Report changes in which tickets the relay should accept.
+    pub(super) async fn report_door(
+        &self,
+        done: &CancellationToken,
+        tell: impl AsyncFn(&Door) -> bool,
+    ) {
+        reporting::run(done, async || self.machine.door().await, tell).await;
     }
 
     /// An address on this machine that takes sealed connections, for the HTTP
