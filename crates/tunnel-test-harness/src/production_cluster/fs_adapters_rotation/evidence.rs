@@ -139,9 +139,7 @@ pub fn validate_fs_adapters_rotation_evidence(e: &FsAdaptersRotationEvidence) ->
             "owner-local workload used the owner relay",
         )?,
         "peer" => require(
-            e.owner_node != e.ingress_node
-                && !e.ingress_owns_session
-                && e.peer_chunk_reads > 0,
+            e.owner_node != e.ingress_node && !e.ingress_owns_session && e.peer_chunk_reads > 0,
             "non-owner workload reached the positive owner peer route",
         )?,
         _ => return Err(fail("unknown selected ingress mode")),
@@ -602,12 +600,18 @@ mod tests {
             }),
             ("late host observation", |e| e.host_checked_at_ms = 300_000),
             ("no host effect", |e| e.host_before_freeze = false),
-            ("unknown ingress selector", |e| e.ingress_mode = "local".into()),
+            ("unknown ingress selector", |e| {
+                e.ingress_mode = "local".into()
+            }),
             ("peer route selected the owner", |e| {
                 e.ingress_node = e.owner_node.clone()
             }),
-            ("peer route did not reach the owner", |e| e.peer_chunk_reads = 0),
-            ("peer ingress owns the device session", |e| e.ingress_owns_session = true),
+            ("peer route did not reach the owner", |e| {
+                e.peer_chunk_reads = 0
+            }),
+            ("peer ingress owns the device session", |e| {
+                e.ingress_owns_session = true
+            }),
             ("stream identity changed after rotation", |e| {
                 e.stable_stream_identities = false
             }),

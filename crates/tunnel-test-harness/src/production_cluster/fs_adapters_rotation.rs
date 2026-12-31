@@ -452,7 +452,9 @@ async fn exercise(
         || catalog_owner.token.session_id != bracket.session.session_id
         || catalog_owner.token.epoch != bracket.session.epoch
     {
-        return Err(fail("catalog owner did not match the observed owner session"));
+        return Err(fail(
+            "catalog owner did not match the observed owner session",
+        ));
     }
     let owner_node = catalog_owner.token.node_id.clone();
     let ingress_node = match ingress_mode {
@@ -532,11 +534,15 @@ async fn exercise(
     );
     for adapter in ADAPTERS {
         let plan = private.join(format!("{adapter}.json"));
-        write_private(&plan, &serde_json::to_vec(&serde_json::json!({
-            "adapter": adapter, "token": token,
-            "endpoint": workload_endpoint,
-            "nonOwnerEndpoint": non_owner_endpoint,
-        })).map_err(HarnessError::Json)?)?;
+        write_private(
+            &plan,
+            &serde_json::to_vec(&serde_json::json!({
+                "adapter": adapter, "token": token,
+                "endpoint": workload_endpoint,
+                "nonOwnerEndpoint": non_owner_endpoint,
+            }))
+            .map_err(HarnessError::Json)?,
+        )?;
         let mut driver = Driver::start(adapter, &plan, &ca_path).await?;
         let ready = driver.event("ready", Instant::now() + WAIT).await;
         let _ = std::fs::remove_file(plan);
@@ -606,7 +612,9 @@ async fn exercise(
     if e.ingress_owns_session != (ingress_mode == IngressMode::Owner)
         || (ingress_mode == IngressMode::Peer && e.peer_chunk_reads == 0)
     {
-        return Err(fail("selected ingress did not match positive owner peer evidence"));
+        return Err(fail(
+            "selected ingress did not match positive owner peer evidence",
+        ));
     }
     // Verify each preparation independently before the five-minute wait.
     for role in ["probe", "read"] {
@@ -1439,7 +1447,10 @@ mod tests {
     #[test]
     fn fs_adapters_rotation_ingress_selector_is_explicit_and_closed() {
         assert_eq!(parse_ingress_mode(None).unwrap(), IngressMode::Owner);
-        assert_eq!(parse_ingress_mode(Some("owner")).unwrap(), IngressMode::Owner);
+        assert_eq!(
+            parse_ingress_mode(Some("owner")).unwrap(),
+            IngressMode::Owner
+        );
         assert_eq!(parse_ingress_mode(Some("peer")).unwrap(), IngressMode::Peer);
         for invalid in ["", "OWNER", "non-owner", "relay-b"] {
             assert!(
