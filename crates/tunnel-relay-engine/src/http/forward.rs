@@ -1063,6 +1063,7 @@ async fn forward_known_call(
     // The time to choose begins with the read of the caller, also when that
     // read brings no group. An exit from a kept list is chosen before it.
     let (mut prefetched, mut chosen) = (None, None);
+    let selection_started = tokio::time::Instant::now();
     let mut read_start = crate::routing::AuthorityReadStart::here();
     let verified_caller = caller.clone();
     let authentication = match (&proxy, pinned_target) {
@@ -1154,7 +1155,12 @@ async fn forward_known_call(
     let identity_us = proxy_stage_us(&mut stage_start);
     // Set for a call that waited. It ends once the owner answers the OPEN.
     let mut wait: Option<ExitWait> = None;
+    let mut discovered = false;
     let fixed_mount = matches!(&target, PublicForwardTarget::FixedHttpProxy { .. });
+    let owner_discovery = match &target {
+        PublicForwardTarget::FixedHttpProxy { mount, .. } => mount.owner_discovery,
+        _ => Duration::ZERO,
+    };
     let (device_id, service, proxy_path, group, ask) = match target {
         PublicForwardTarget::ServicePath { device, service } => {
             let Ok(id) = parse_uuid(&device) else {
@@ -1188,6 +1194,40 @@ async fn forward_known_call(
                             )
                             .await
                         }
+                    };
+                    let choice = match choice {
+                        Err(response)
+                            if !owner_discovery.is_zero()
+                                && response
+                                    .extensions()
+                                    .get::<super::exit_node_group::OwnerPending>()
+                                    .is_some() =>
+                        {
+                            let named = Named {
+                                group: group_id,
+                                service: target.service_id,
+                                ask,
+                            };
+                            match discover_owner(
+                                &state,
+                                permit,
+                                &validated.consumer,
+                                named,
+                                selection_started
+                                    + owner_discovery.min(state.limits.operation_timeout),
+                                response,
+                            )
+                            .await
+                            {
+                                Ok((resumed, choice)) => {
+                                    permit = resumed;
+                                    discovered = true;
+                                    Ok(choice)
+                                }
+                                Err(response) => return response,
+                            }
+                        }
+                        other => other,
                     };
                     let mut selection = match choice {
                         Ok(Choice::Selected(selection)) => selection,
@@ -1276,7 +1316,7 @@ async fn forward_known_call(
         }
         authorize_forward(&state, &target, read).await
     };
-    let grant = authorize(pinned, wait.is_some());
+    let grant = authorize(pinned, discovered || wait.is_some());
     let mut authorized =
         match open_retry::before_dispatch(open_retry::slot_deadline(wait.as_ref()), grant).await {
             Some(Ok(value)) => value,

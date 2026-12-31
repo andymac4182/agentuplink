@@ -726,6 +726,62 @@ pub(super) async fn wait_for_exit(
     resume_after_wait(state, selection, wait).await
 }
 
+/// Wait only on an authenticated initial group selection, never on a
+/// response from OPEN. No body, peer exchange or selected exit exists yet.
+pub(super) async fn discover_owner(
+    state: &HttpState,
+    permit: OwnedSemaphorePermit,
+    consumer: &tunnel_catalog::AuthenticatedConsumer,
+    named: Named,
+    deadline: tokio::time::Instant,
+    refusal: Response,
+) -> Result<(OwnedSemaphorePermit, Choice), Response> {
+    use super::super::exit_node_group::{OwnerPending, select_device};
+    let Some(peer) = state.peer.as_ref() else {
+        return Err(refusal);
+    };
+    let Some(_place) = peer.waiting_place_for_a_way() else {
+        return Err(refusal);
+    };
+    drop(permit);
+    let mut last = refusal;
+    let discover = async {
+        let mut delay = Duration::from_millis(100);
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+            let permit = open_retry::relay_permit(state).await;
+            if !peer.reports_ready() {
+                return Err(cluster_unready_error());
+            }
+            let choice = select_device(
+                state,
+                consumer,
+                named.group,
+                named.service,
+                named.ask,
+                None,
+                None,
+            )
+            .await;
+            match choice {
+                Ok(choice) if peer.reports_ready() => return Ok((permit, choice)),
+                Ok(_) => return Err(cluster_unready_error()),
+                Err(response) if response.extensions().get::<OwnerPending>().is_some() => {
+                    last = response
+                }
+                Err(response) => return Err(response),
+            }
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        () = peer.stops() => None,
+        found = open_retry::before_dispatch(Some(deadline), discover) => found,
+    };
+    result.unwrap_or(Err(last))
+}
+
 /// As [`wait_for_exit`] for the first free slot in a group. An exit that has
 /// since gone offline or lost its grant is passed over, as in a new selection.
 pub(super) async fn wait_for_group(

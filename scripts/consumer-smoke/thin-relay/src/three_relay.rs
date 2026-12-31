@@ -408,15 +408,6 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         &origin_config,
     )?;
 
-    let mut exit = start_exit(cli_path, &exit_config).await?;
-    wait_for_owner(&*catalog_queries, tenant_id, device_id, "relay-a").await?;
-    wait_for_owner(&*other_catalog, tenant_id, device_id, "relay-a").await?;
-    for relay in replacements {
-        relay.shutdown().await?;
-    }
-    assert!(other_catalog.live_peer_leases().await?.is_empty());
-    assert_eq!(catalog_queries.live_peer_leases().await?.len(), 3);
-
     let viewer_tls = tunnel_transport::load_client_config_from_pem_with_alpn(
         viewer.certificate.pem().as_bytes(),
         viewer.key.serialize_pem().as_bytes(),
@@ -458,6 +449,40 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     assert_eq!(origin_state.requests.load(Ordering::SeqCst), 0);
     let accepted_access = oauth.access_token(&resource, true).await?;
     assert_eq!(accepted_access.expose(), "opaque-fixture");
+
+    // The call must stay pending while there is no owner. No shim retry,
+    // no reconnect of the caller and no body forwarded until discovery.
+    let early = Uuid::new_v4();
+    let (mut exit, response) = {
+        let pending = request(
+            &mut sender,
+            Method::POST,
+            "/tunnel/group/write",
+            Some(accepted_access.expose()),
+            None,
+            early.as_bytes(),
+        );
+        tokio::pin!(pending);
+        assert!(
+            timeout(Duration::from_millis(500), &mut pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(origin_state.requests.load(Ordering::SeqCst), 0);
+        let (exit, response) = tokio::join!(start_exit(cli_path, &exit_config), pending);
+        (exit?, response)
+    };
+    assert_eq!(response.0, StatusCode::CREATED);
+    assert_eq!(response.1, early.as_bytes());
+    assert_eq!(origin_state.requests.load(Ordering::SeqCst), 1);
+    wait_for_owner(&*catalog_queries, tenant_id, device_id, "relay-a").await?;
+    wait_for_owner(&*other_catalog, tenant_id, device_id, "relay-a").await?;
+    for relay in replacements {
+        relay.shutdown().await?;
+    }
+    assert!(other_catalog.live_peer_leases().await?.is_empty());
+    assert_eq!(catalog_queries.live_peer_leases().await?.len(), 3);
+
     let (status, body) = request(
         &mut sender,
         Method::GET,
@@ -640,9 +665,37 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         .resolve_consumer(ISSUER, "granted-subject", None)
         .await?
         .ok_or("synthetic caller was not in the catalog")?;
-    catalog_queries
-        .revoke_grant(tenant_id, user_id, device_id, service_id, Utc::now())
-        .await?;
+    // Hold new connections until the revocation is visible. Keep the same CLI.
+    let hold = TcpListener::bind("127.0.0.1:0").await?;
+    target.send(hold.local_addr()?)?;
+    let report = relay_c.running.drain_exits(Duration::from_secs(2)).await?;
+    assert!(report.all_gone && report.cut == 0);
+    wait_for_no_owner(&*catalog_queries, tenant_id, device_id).await?;
+    {
+        let pending = request(
+            &mut sender,
+            Method::POST,
+            "/tunnel/group/write",
+            Some(accepted_access.expose()),
+            None,
+            b"revoked-during-wait",
+        );
+        tokio::pin!(pending);
+        assert!(
+            timeout(Duration::from_millis(400), &mut pending)
+                .await
+                .is_err()
+        );
+        catalog_queries
+            .revoke_grant(tenant_id, user_id, device_id, service_id, Utc::now())
+            .await?;
+        let (status, _) = timeout(Duration::from_secs(3), pending).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+    // Keep the original negative tests with a live, reachable device.
+    target.send(host_b_address)?;
+    drop(hold);
+    wait_for_owner(&*catalog_queries, tenant_id, device_id, "relay-b").await?;
     assert!(
         catalog_queries
             .authorize(&principal, device_id, service_id, Utc::now(), Utc::now())
@@ -670,7 +723,7 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    assert_eq!(origin_state.requests.load(Ordering::SeqCst), 6, "no replay");
+    assert_eq!(origin_state.requests.load(Ordering::SeqCst), 7, "no replay");
     assert!(
         !origin_state.leaked_credentials.load(Ordering::SeqCst),
         "caller credentials never reach the fixed origin"
@@ -761,7 +814,8 @@ async fn start_relay(
         group_id,
         service_id,
         Arc::clone(&caller_auth),
-    )?;
+    )?
+    .with_owner_discovery_wait(Duration::from_secs(10))?;
     let exports = HttpForwardServeConfig {
         profiles: vec!["http-proxy-v1".to_owned()],
         request_body_bytes: None,

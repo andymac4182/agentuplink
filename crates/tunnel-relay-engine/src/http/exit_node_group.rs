@@ -322,7 +322,10 @@ impl ScopedAdmission {
         due: bool,
     ) -> Result<Choice, Response> {
         if tiers[0].is_empty() {
-            return Err(failure_outcome("DEVICE_OFFLINE", "not_dispatched"));
+            return Err(pending_owner(failure_outcome(
+                "DEVICE_OFFLINE",
+                "not_dispatched",
+            )));
         }
         let (reply, answer) = oneshot::channel();
         self.requests()
@@ -391,6 +394,16 @@ fn is_member(device: &DeviceSummary, scope: Scope) -> bool {
         })
 }
 
+/// Private marker for pre-selection refusals only. Never infer this from a
+/// response code, a remote reply, or an error after reserving an exit.
+#[derive(Clone, Copy)]
+pub(super) struct OwnerPending;
+
+fn pending_owner(mut refusal: Response) -> Response {
+    refusal.extensions_mut().insert(OwnerPending);
+    refusal
+}
+
 fn unavailable() -> Response {
     failure_outcome("AUTHORIZATION_UNAVAILABLE", "not_dispatched")
 }
@@ -429,6 +442,12 @@ async fn availability(
         };
         match route {
             Err(error) if is_no_live_owner(&error) => return Ok(OFFLINE),
+            // The owner may still belong to a different peer directory. Do
+            // not use the binding or skip this member. A fresh selection must
+            // independently verify the whole group against current trust.
+            Err(error @ crate::peer_runtime::PeerRuntimeError::Membership(_)) => {
+                return Err(pending_owner(peer_failure_response(error)));
+            }
             Err(error) => return Err(peer_failure_response(error)),
             Ok(OwnerRoute::Remote {
                 peer: Some(binding),

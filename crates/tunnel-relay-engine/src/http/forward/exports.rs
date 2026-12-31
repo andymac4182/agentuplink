@@ -26,6 +26,7 @@ pub struct HttpProxyMount {
     device_id: Uuid,
     service_id: Uuid,
     caller_auth: Option<Arc<CallerAuth>>,
+    pub(crate) owner_discovery: Duration,
 }
 
 impl core::fmt::Debug for HttpProxyMount {
@@ -66,6 +67,7 @@ impl HttpProxyMount {
             device_id,
             service_id,
             caller_auth: None,
+            owner_discovery: Duration::ZERO,
         })
     }
 
@@ -82,6 +84,7 @@ impl HttpProxyMount {
             device_id,
             service_id,
             caller_auth: Some(caller_auth),
+            owner_discovery: Duration::ZERO,
         }
     }
 

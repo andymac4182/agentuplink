@@ -848,7 +848,7 @@ impl Retry {
 /// A relay-wide permit for a call that waited without one. Many may come at
 /// once, so they do not queue ahead of new calls, and leave the last quarter
 /// of the permits to those.
-async fn relay_permit(state: &HttpState) -> OwnedSemaphorePermit {
+pub(super) async fn relay_permit(state: &HttpState) -> OwnedSemaphorePermit {
     loop {
         if state.admission.available_permits() > state.limits.max_pending_operations / 4
             && let Ok(permit) = Arc::clone(&state.admission).try_acquire_owned()

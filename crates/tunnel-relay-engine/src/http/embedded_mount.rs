@@ -185,6 +185,30 @@ impl EmbeddedHttpMount {
         })
     }
 
+    /// Give an authenticated group call time to discover a trusted owner
+    /// during a handoff. Off by default. Only the initial read-only selection
+    /// may wait, before OPEN or any request body bytes. This never retries a
+    /// dispatch. A cluster uses its bounded pool of peer-route waiting places.
+    /// The relay's operation deadline may shorten this interval. The caller,
+    /// grant and route are checked again after waiting.
+    ///
+    /// # Errors
+    /// Requires a group mount and a positive duration of at most 15 seconds.
+    /// Without a cluster or a free waiting place the original refusal stands.
+    pub fn with_owner_discovery_wait(
+        mut self,
+        limit: std::time::Duration,
+    ) -> Result<Self, &'static str> {
+        if self.exit_node_group_id.is_none()
+            || limit.is_zero()
+            || limit > std::time::Duration::from_secs(15)
+        {
+            return Err("owner discovery requires a group and a wait in (0, 15s]");
+        }
+        self.mount.owner_discovery = limit;
+        Ok(self)
+    }
+
     /// The literal path prefix this mount handles.
     #[must_use]
     pub fn path(&self) -> &str {
@@ -514,7 +538,37 @@ mod tests {
         )
         .expect("valid group mount");
 
+        use std::time::Duration;
         assert_eq!(mount.path(), "/api/group");
+        assert!(mount.mount.owner_discovery.is_zero());
+        assert!(
+            mount
+                .clone()
+                .with_owner_discovery_wait(Duration::ZERO)
+                .is_err()
+        );
+        assert!(
+            mount
+                .clone()
+                .with_owner_discovery_wait(Duration::from_secs(16))
+                .is_err()
+        );
+        let direct = EmbeddedHttpMount::new_with_caller_auth(
+            "/other",
+            group_id,
+            service_id,
+            Arc::clone(&mount.caller_auth),
+        )
+        .unwrap();
+        assert!(
+            direct
+                .with_owner_discovery_wait(Duration::from_secs(1))
+                .is_err()
+        );
+        let mount = mount
+            .with_owner_discovery_wait(Duration::from_secs(15))
+            .unwrap();
+        assert_eq!(mount.mount.owner_discovery, Duration::from_secs(15));
         assert_eq!(mount.exit_node_group_id, Some(group_id));
         assert_eq!(mount.mount.service_id(), service_id);
         assert!(
