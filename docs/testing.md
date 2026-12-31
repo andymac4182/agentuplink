@@ -788,6 +788,16 @@ increments, stream metadata, idempotent append after producer registration,
 and release and reclaim of a pending entry. Every server also exercised
 `SUBSTR` on binary data and `XSETID` with stream metadata.
 
+##### RESP2 bitmap options
+
+On macOS at `94c671181`, Redis 8.10.3 passed all 38 live tests. The
+shared and leased clients each exercised the
+[Redis 8.2 bitmap operators](https://redis.io/docs/latest/commands/bitop/)
+`DIFF`, `DIFF1`, `ANDOR` and `ONE` with unequal source lengths and
+a missing source. Each lane checked the integer reply and stored binary
+result, plus the answered arity and wrong-type errors and the unchanged
+destination. All 175 library tests and strict crate Clippy also passed.
+
 The real server supplies the top-level and nested `COMMAND` inventory.
 The routing test classifies each entry alone and in a pipeline. For
 every shared and leased entry the [framing fixture](../crates/redis-transport/tests/support/resp2_inventory.rs)
