@@ -322,7 +322,7 @@ async fn physical_queue_occupancy_latches_actual_channel_depth() {
     let (data_tx, mut data_rx) = mpsc::channel(4);
     let (control_tx, mut control_rx) = mpsc::channel(4);
 
-    assert_eq!(data_occupancy(&data_tx).depth, 0);
+    assert_eq!(data_occupancy(&data_tx).in_use, 0);
     assert_eq!(data_occupancy(&data_tx).capacity, 4);
     assert_eq!(control_occupancy(&control_tx).capacity, 4);
 
@@ -332,7 +332,7 @@ async fn physical_queue_occupancy_latches_actual_channel_depth() {
     assert_eq!(
         data_occupancy(&data_tx),
         ChannelOccupancy {
-            depth: 4,
+            in_use: 4,
             capacity: 4
         },
         "four accepted items must make the bounded data channel physically full"
@@ -352,9 +352,9 @@ async fn physical_queue_occupancy_latches_actual_channel_depth() {
     assert_eq!(budget.pressure().data_refusals.load(Ordering::Acquire), 1);
 
     // Control keeps its own reserved slots while data is physically full.
-    assert_eq!(control_occupancy(&control_tx).depth, 0);
+    assert_eq!(control_occupancy(&control_tx).in_use, 0);
     assert!(queue_control(&control_tx, &budget, "rotate".to_owned()).is_ok());
-    assert_eq!(control_occupancy(&control_tx).depth, 1);
+    assert_eq!(control_occupancy(&control_tx).in_use, 1);
     assert_eq!(
         budget
             .pressure()
@@ -372,8 +372,8 @@ async fn physical_queue_occupancy_latches_actual_channel_depth() {
         drop(data_rx.recv().await.expect("queued data item"));
     }
     drop(control_rx.recv().await.expect("queued control item"));
-    assert_eq!(data_occupancy(&data_tx).depth, 0);
-    assert_eq!(control_occupancy(&control_tx).depth, 0);
+    assert_eq!(data_occupancy(&data_tx).in_use, 0);
+    assert_eq!(control_occupancy(&control_tx).in_use, 0);
     assert_eq!(
         budget
             .pressure()
@@ -413,7 +413,7 @@ async fn queue_byte_exhaustion_is_counted_per_channel() {
     );
     // The data channel still has 127 free slots, so this refusal is purely
     // a data-lane byte exhaustion; control keeps its reserved bytes.
-    assert!(data_occupancy(&data_tx).depth < data_occupancy(&data_tx).capacity);
+    assert!(data_occupancy(&data_tx).in_use < data_occupancy(&data_tx).capacity);
     assert!(queue_data(&data_tx, &budget, vec![0; 1]).is_err());
     assert_eq!(budget.pressure().data_refusals.load(Ordering::Acquire), 1);
     assert!(queue_control(&control_tx, &budget, "c".repeat(16)).is_ok());
@@ -496,8 +496,8 @@ async fn reserved_control_bytes_survive_data_byte_saturation() {
         }
         admitted += 1;
     }
-    assert!(data_occupancy(&data_tx).depth < SLOTS);
-    assert_eq!(control_occupancy(&control_tx).depth, 0);
+    assert!(data_occupancy(&data_tx).in_use < SLOTS);
+    assert_eq!(control_occupancy(&control_tx).in_use, 0);
     assert_eq!(budget.pressure().data_refusals.load(Ordering::Acquire), 0);
 
     // Every reserved control class must still enqueue while data bytes
@@ -586,10 +586,10 @@ async fn reserved_control_bytes_survive_data_byte_saturation() {
         refused.is_empty(),
         "control must enqueue while data bytes are saturated; refused={refused:?} admitted={admitted} used={} limit={LIMIT} control_slots_free={} control_refusals={}",
         budget.used(),
-        SLOTS - control_occupancy(&control_tx).depth,
+        SLOTS - control_occupancy(&control_tx).in_use,
         budget.pressure().control_refusals.load(Ordering::Acquire)
     );
-    assert_eq!(control_occupancy(&control_tx).depth, 4);
+    assert_eq!(control_occupancy(&control_tx).in_use, 4);
     assert_eq!(
         budget.pressure().control_refusals.load(Ordering::Acquire),
         0

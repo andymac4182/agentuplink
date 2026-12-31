@@ -25,7 +25,8 @@ pub const MAX_RELAY_STATUS_STREAM_CURSORS_PER_SESSION: usize = 16;
 
 /// Bounded actor-owned projection used by the relay's local status socket.
 /// Unlike [`RelaySnapshot`], it never copies full diagnostic histories or
-/// traverses every session and stream.
+/// materializes every session and stream. It scans keys for deterministic
+/// bounded selection, then copies only the selected rows.
 #[derive(Clone, Debug, Default)]
 pub struct RelayStatusSnapshot {
     pub monotonic_now_ms: u64,
@@ -43,13 +44,28 @@ pub struct RelayStatusSessionSnapshot {
     pub phase: &'static str,
     pub owner_lease_deadline_ms: Option<u64>,
     pub owner_write_unknown: Option<&'static str>,
-    pub queue_bytes: usize,
-    pub queue_messages: usize,
-    pub queue_bytes_limit: usize,
-    pub control_queue_depth: usize,
+    /// Bytes currently charged to this session's queue budget: retained
+    /// request/response payloads, waiting HTTP chunks, encoded outbound
+    /// control/data records, and borrowed replay copies. This is not only the
+    /// bytes presently sitting in a channel.
+    pub session_budget_bytes_in_use: usize,
+    /// Live unary echoes plus live M2 streams (`pending + streams`). Finished
+    /// unary tombstones awaiting owner `STREAM_FORGET` are not included.
+    pub retained_streams: usize,
+    /// Configured per-session byte budget (`limits.max_queue_bytes`).
+    pub session_budget_bytes_limit: usize,
+    /// Channel slots unavailable to new sends. This includes queued records
+    /// and any outstanding sender permits.
+    pub control_queue_in_use: usize,
     pub control_queue_capacity: usize,
-    pub data_queue_depth: Option<usize>,
-    pub data_queue_capacity: Option<usize>,
+    /// Active data channel slots unavailable to new sends, including held
+    /// sender permits. Absent when there is no active data carrier.
+    pub active_data_queue_in_use: Option<usize>,
+    pub active_data_queue_capacity: Option<usize>,
+    /// Candidate data channel slots unavailable to new sends, including held
+    /// sender permits. Absent when there is no attached rotation candidate.
+    pub candidate_data_queue_in_use: Option<usize>,
+    pub candidate_data_queue_capacity: Option<usize>,
     pub streams_total: usize,
     pub stream_cursors: Vec<RelayStatusStreamCursorSnapshot>,
 }

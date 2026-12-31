@@ -562,22 +562,22 @@ impl QueuePressure {
     }
 }
 
-/// Physical occupancy of one bounded outbound channel.
+/// In-use slots of one bounded outbound channel.
 ///
-/// `depth` is the number of items the channel is actually holding, derived
-/// from the live sender permits, and `capacity` is its configured bound.  A
-/// `depth` equal to `capacity` is physical saturation; the logical admission
-/// count cannot express that.
+/// `in_use` is the configured channel capacity minus the sender's currently
+/// available capacity: queued items plus slots reserved by outstanding sender
+/// permits. A value equal to the configured capacity is saturation; the
+/// logical stream count cannot express that.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ChannelOccupancy {
-    pub(crate) depth: usize,
+    pub(crate) in_use: usize,
     pub(crate) capacity: usize,
 }
 
 pub(super) fn control_occupancy(sender: &mpsc::Sender<ControlOutbound>) -> ChannelOccupancy {
     let capacity = sender.max_capacity();
     ChannelOccupancy {
-        depth: capacity.saturating_sub(sender.capacity()),
+        in_use: capacity.saturating_sub(sender.capacity()),
         capacity,
     }
 }
@@ -585,7 +585,7 @@ pub(super) fn control_occupancy(sender: &mpsc::Sender<ControlOutbound>) -> Chann
 pub(super) fn data_occupancy(sender: &mpsc::Sender<DataOutbound>) -> ChannelOccupancy {
     let capacity = sender.max_capacity();
     ChannelOccupancy {
-        depth: capacity.saturating_sub(sender.capacity()),
+        in_use: capacity.saturating_sub(sender.capacity()),
         capacity,
     }
 }

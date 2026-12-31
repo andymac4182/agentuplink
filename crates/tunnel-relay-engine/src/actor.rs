@@ -246,6 +246,7 @@ mod recovery;
 mod rotation;
 mod serve;
 mod session;
+mod status;
 mod supervisor;
 mod teardown;
 mod ticket_header;

@@ -720,7 +720,7 @@ impl RelayActor {
                             )));
                             pressure.record_data_enqueue(bytes);
                         }
-                        pressure.latch_data_depth(data_occupancy(data_tx).depth);
+                        pressure.latch_data_depth(data_occupancy(data_tx).in_use);
                     }
                     Err(_) => {
                         queue_budget.release(total_queued_bytes);

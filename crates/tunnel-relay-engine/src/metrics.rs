@@ -1399,7 +1399,7 @@ pub(crate) fn render(input: &MetricsInput<'_>) -> String {
     gauge(
         &mut out,
         "tunnel_relay_queue_bytes",
-        "Bytes queued on live sessions.",
+        "Bytes charged to live session queue budgets: retained payloads, waiting HTTP chunks, encoded control/data records, and borrowed replay copies.",
         sessions.queued,
     );
     gauge(

@@ -367,7 +367,7 @@ impl RelayActor {
         }
         budget
             .pressure()
-            .latch_control_depth(control_occupancy(&session.control_tx).depth);
+            .latch_control_depth(control_occupancy(&session.control_tx).in_use);
         if completes_rotation {
             session.rotations_completed = session.rotations_completed.saturating_add(1);
         }

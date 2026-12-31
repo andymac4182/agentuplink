@@ -291,7 +291,7 @@ impl RelayHandle {
             for frame in frames {
                 queue_data(tx, &session.queue_budget, frame).expect("room in the queue");
             }
-            data_occupancy(tx).depth
+            data_occupancy(tx).in_use
         })
         .await
     }

@@ -1006,7 +1006,7 @@ pub(super) fn enqueue_http_chunk(
     budget.pressure().record_data_enqueue(bytes);
     budget
         .pressure()
-        .latch_data_depth(data_occupancy(data_tx).depth);
+        .latch_data_depth(data_occupancy(data_tx).in_use);
     Ok(())
 }
 

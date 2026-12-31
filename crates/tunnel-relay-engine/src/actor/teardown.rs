@@ -1100,11 +1100,10 @@ impl RelayActor {
                 let status = status.as_ref()?;
                 Self::rotation_diagnostics_for(rotation, status, None)
             });
-            // Physical occupancy of the two bounded outbound channels, taken
-            // from the live senders.  `queue_messages` below remains the
-            // logical admission count; these are the actual item counts the
-            // channels hold, which is the only way to distinguish a saturated
-            // queue from a session that merely admitted many streams.
+            // In-use slots of the bounded outbound channels, taken from the
+            // live senders. Sender permits count as in use along with queued
+            // items. `queue_messages` below remains the logical admission
+            // count and is not channel occupancy.
             let control_queue = control_occupancy(&session.control_tx);
             let data_queue = session.data_tx().map(data_occupancy);
             let mut streams = Vec::with_capacity(session.pending.len() + session.streams.len());
@@ -1117,7 +1116,9 @@ impl RelayActor {
                     last_emitted_relay_to_connector: pending.relay_last_emitted(),
                     peer_acked_relay_to_connector: pending.forget.peer_acked,
                     recv_contiguous_connector_to_relay: pending.response_sequence,
-                    delivered_contiguous_connector_to_relay: pending.response_sequence,
+                    // Unary response DATA stays buffered until FIN, so the
+                    // consumer has received none of this direction yet.
+                    delivered_contiguous_connector_to_relay: 0,
                     replay_frames_relay_to_connector: 0,
                     replay_bytes_relay_to_connector: 0,
                     queue_bytes: pending
@@ -1209,14 +1210,14 @@ impl RelayActor {
                     .pressure()
                     .data_bytes_high_water
                     .load(Ordering::Acquire),
-                control_queue_depth: control_queue.depth,
+                control_queue_depth: control_queue.in_use,
                 control_queue_capacity: control_queue.capacity,
                 control_queue_depth_high_water: session
                     .queue_budget
                     .pressure()
                     .control_depth_high_water
                     .load(Ordering::Acquire),
-                data_queue_depth: data_queue.map(|queue| queue.depth),
+                data_queue_depth: data_queue.map(|queue| queue.in_use),
                 data_queue_capacity: data_queue.map(|queue| queue.capacity),
                 data_queue_depth_high_water: session
                     .queue_budget
@@ -1305,17 +1306,31 @@ impl RelayActor {
         }
     }
 
-    /// Build the bounded status view for the local operator socket. The
-    /// actor copies only the first bounded set of sessions and stream cursors;
-    /// it does not walk or clone the full diagnostic snapshot.
+    /// Build the bounded status view for the local operator socket. Stable
+    /// selection scans session and retained-stream keys, while storing only
+    /// the configured row caps and materializing cursor values for selected
+    /// rows. It does not clone the full diagnostic snapshot.
     pub(super) fn relay_status_snapshot(&self) -> RelayStatusSnapshot {
         let sessions_total = self.sessions.len();
-        let mut sessions = Vec::with_capacity(runtime::MAX_RELAY_STATUS_SESSIONS);
-        for session in self
-            .sessions
-            .values()
-            .take(runtime::MAX_RELAY_STATUS_SESSIONS)
-        {
+        let session_limit = runtime::MAX_RELAY_STATUS_SESSIONS;
+        let mut selected_sessions = Vec::with_capacity(sessions_total.min(session_limit));
+        for session in self.sessions.values() {
+            status::insert_bounded_sorted_by(
+                &mut selected_sessions,
+                session.as_ref(),
+                session_limit,
+                |left, right| {
+                    left.identity
+                        .device_id
+                        .cmp(&right.identity.device_id)
+                        .then_with(|| left.identity.tenant_id.cmp(&right.identity.tenant_id))
+                        .then_with(|| left.key.session_id.cmp(&right.key.session_id))
+                        .then_with(|| left.key.epoch.cmp(&right.key.epoch))
+                },
+            );
+        }
+        let mut sessions = Vec::with_capacity(selected_sessions.len());
+        for session in selected_sessions {
             let rotation = session
                 .rotation
                 .as_ref()
@@ -1326,32 +1341,56 @@ impl RelayActor {
                 .unwrap_or("active");
             let streams_total = session.pending.len().saturating_add(session.streams.len());
             let cursor_limit = runtime::MAX_RELAY_STATUS_STREAM_CURSORS_PER_SESSION;
-            let mut stream_cursors = Vec::with_capacity(streams_total.min(cursor_limit));
-            for (stream_id, pending) in session.pending.iter().take(cursor_limit) {
-                stream_cursors.push(RelayStatusStreamCursorSnapshot {
-                    stream_id: *stream_id,
-                    relay_to_connector_emitted: pending.relay_last_emitted(),
-                    relay_to_connector_acked: pending.forget.peer_acked,
-                    connector_to_relay_received: pending.response_sequence,
-                    connector_to_relay_delivered: pending.response_sequence,
-                });
+            let mut selected_cursor_keys = Vec::with_capacity(streams_total.min(cursor_limit));
+            for stream_id in session.pending.keys().copied() {
+                status::insert_bounded_sorted_by(
+                    &mut selected_cursor_keys,
+                    (stream_id, true),
+                    cursor_limit,
+                    status::cursor_selection_order,
+                );
             }
-            let active_limit = cursor_limit.saturating_sub(stream_cursors.len());
-            for (stream_id, stream) in session.streams.iter().take(active_limit) {
-                let sequence = stream.sequence.snapshot();
-                let relay = sequence.direction(Direction::RelayToConnector);
-                let connector = sequence.direction(Direction::ConnectorToRelay);
-                stream_cursors.push(RelayStatusStreamCursorSnapshot {
-                    stream_id: *stream_id,
-                    relay_to_connector_emitted: relay.last_emitted,
-                    relay_to_connector_acked: relay.peer_acked,
-                    connector_to_relay_received: connector.recv_contiguous,
-                    connector_to_relay_delivered: connector.delivered_contiguous,
-                });
+            for stream_id in session.streams.keys().copied() {
+                status::insert_bounded_sorted_by(
+                    &mut selected_cursor_keys,
+                    (stream_id, false),
+                    cursor_limit,
+                    status::cursor_selection_order,
+                );
             }
-            stream_cursors.sort_by_key(|cursor| cursor.stream_id);
+            let mut stream_cursors = Vec::with_capacity(selected_cursor_keys.len());
+            for (stream_id, is_pending_echo) in selected_cursor_keys {
+                if is_pending_echo {
+                    let pending = &session.pending[&stream_id];
+                    stream_cursors.push(status::pending_echo_cursor(
+                        stream_id,
+                        pending.relay_last_emitted(),
+                        pending.forget.peer_acked,
+                        pending.response_sequence,
+                    ));
+                } else {
+                    let stream = &session.streams[&stream_id];
+                    let sequence = stream.sequence.snapshot();
+                    let relay = sequence.direction(Direction::RelayToConnector);
+                    let connector = sequence.direction(Direction::ConnectorToRelay);
+                    stream_cursors.push(RelayStatusStreamCursorSnapshot {
+                        stream_id,
+                        relay_to_connector_emitted: relay.last_emitted,
+                        relay_to_connector_acked: relay.peer_acked,
+                        connector_to_relay_received: connector.recv_contiguous,
+                        connector_to_relay_delivered: connector.delivered_contiguous,
+                    });
+                }
+            }
             let control_queue = control_occupancy(&session.control_tx);
-            let data_queue = session.data_tx().map(data_occupancy);
+            let active_data_queue = status::data_channel_usage(session.data_tx());
+            let candidate_data_queue = status::data_channel_usage(
+                session
+                    .rotation
+                    .as_ref()
+                    .and_then(|rotation| rotation.candidate.as_ref())
+                    .map(|candidate| &candidate.tx),
+            );
             sessions.push(RelayStatusSessionSnapshot {
                 tenant_id: session.identity.tenant_id.to_string(),
                 device_id: session.identity.device_id.to_string(),
@@ -1370,18 +1409,19 @@ impl RelayActor {
                     .lease_maintenance
                     .unknown()
                     .map(UnknownOwnerWrite::cause_str),
-                queue_bytes: session.queue_budget.used(),
-                queue_messages: session.pending.len().saturating_add(session.streams.len()),
-                queue_bytes_limit: session.queue_budget.limit(),
-                control_queue_depth: control_queue.depth,
+                session_budget_bytes_in_use: session.queue_budget.used(),
+                retained_streams: streams_total,
+                session_budget_bytes_limit: session.queue_budget.limit(),
+                control_queue_in_use: control_queue.in_use,
                 control_queue_capacity: control_queue.capacity,
-                data_queue_depth: data_queue.map(|queue| queue.depth),
-                data_queue_capacity: data_queue.map(|queue| queue.capacity),
+                active_data_queue_in_use: active_data_queue.map(|queue| queue.in_use),
+                active_data_queue_capacity: active_data_queue.map(|queue| queue.capacity),
+                candidate_data_queue_in_use: candidate_data_queue.map(|queue| queue.in_use),
+                candidate_data_queue_capacity: candidate_data_queue.map(|queue| queue.capacity),
                 streams_total,
                 stream_cursors,
             });
         }
-        sessions.sort_by(|left, right| left.device_id.cmp(&right.device_id));
         RelayStatusSnapshot {
             monotonic_now_ms: monotonic_millis(),
             sessions_total,
@@ -1970,7 +2010,7 @@ impl ControlSlot<'_> {
         self.permit.send(ControlOutbound::Text(self.queued));
         let pressure = self.budget.pressure();
         pressure.record_control_enqueue();
-        pressure.latch_control_depth(control_occupancy(self.sender).depth);
+        pressure.latch_control_depth(control_occupancy(self.sender).in_use);
     }
 }
 
@@ -2107,7 +2147,7 @@ pub(super) fn queue_sequence_update(
     budget.pressure().record_data_enqueue(bytes);
     budget
         .pressure()
-        .latch_data_depth(data_occupancy(sender).depth);
+        .latch_data_depth(data_occupancy(sender).in_use);
     true
 }
 
@@ -2267,7 +2307,7 @@ pub(super) fn enqueue_charged_data(
     }
     let pressure = budget.pressure();
     pressure.record_data_enqueue(length);
-    pressure.latch_data_depth(data_occupancy(sender).depth);
+    pressure.latch_data_depth(data_occupancy(sender).in_use);
     Ok(())
 }
 
