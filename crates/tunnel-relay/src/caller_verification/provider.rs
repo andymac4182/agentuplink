@@ -154,10 +154,12 @@ impl CallerIdentityProvider for Verifier {
                 .ok_or(CallerVerificationError::InvalidCredential)?;
             let verified = self
                 .verify(
-                    route,
-                    context.operation,
-                    context.is_upgrade,
-                    context.original_path,
+                    VerificationTarget {
+                        route,
+                        operation: context.operation,
+                        is_upgrade: context.is_upgrade,
+                        original_path: context.original_path,
+                    },
                     credential,
                     request.credentials.user_context,
                     context.transport_identity.as_ref(),

@@ -135,7 +135,7 @@ The stock relay uses the listener's `http_forward` caller policy. Assign
 that route to a policy with `http:invoke`. For delegated traffic, use
 `kind = "delegated"` with a configured user issuer and send the service
 bearer plus `User-Context`. An external verifier can distinguish mounts
-using `original_path` before returning a decision.
+using `path` before returning a decision.
 Embedded Rust hosts can use `HttpProxyMount::with_caller_auth` for a
 distinct `CallerAuth` on each mount and register the mount through
 `HttpForwardExports::with_proxy_mount`. The catalog checks the effective

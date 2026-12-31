@@ -292,6 +292,13 @@ struct Verifier {
     slots: Semaphore,
 }
 
+struct VerificationTarget<'a> {
+    route: &'a str,
+    operation: &'a str,
+    is_upgrade: bool,
+    original_path: Option<&'a str>,
+}
+
 struct Verified {
     kind: Kind,
     mechanism: String,
@@ -311,14 +318,17 @@ impl Verifier {
 
     async fn verify(
         &self,
-        route: &str,
-        operation: &str,
-        is_upgrade: bool,
-        path: Option<&str>,
+        target: VerificationTarget<'_>,
         credential: &str,
         user_context: Option<&str>,
         transport: Option<&VerifiedTransportIdentity>,
     ) -> Result<Verified, Refusal> {
+        let VerificationTarget {
+            route,
+            operation,
+            is_upgrade,
+            original_path,
+        } = target;
         let config = &self.config;
         let policy = config
             .policy
@@ -355,7 +365,7 @@ impl Verifier {
             route,
             operation,
             is_upgrade,
-            path,
+            path: original_path,
             mode: config.mode,
             kind: policy.kind,
             mechanism: &policy.mechanism,
