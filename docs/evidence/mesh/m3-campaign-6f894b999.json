@@ -79,6 +79,46 @@
       "mcp_cloud_rotations": 20,
       "round": 10,
       "started_at": "2026-12-31T17:29:13Z"
+    },
+    {
+      "ended_at": "2026-12-31T17:42:11Z",
+      "exit_status": 0,
+      "log_sha256": "793a50155689b89265404c0ad8aafaaaa68b2541acc358c997f552e8e8f944cd",
+      "mcp_cloud_rotations": 20,
+      "round": 11,
+      "started_at": "2026-12-31T17:35:43Z"
+    },
+    {
+      "ended_at": "2026-12-31T17:48:40Z",
+      "exit_status": 0,
+      "log_sha256": "6e15ac91c821e54d0ca19bd1706165cd58adbcb6cc5987b5e68251397549896b",
+      "mcp_cloud_rotations": 20,
+      "round": 12,
+      "started_at": "2026-12-31T17:42:11Z"
+    },
+    {
+      "ended_at": "2026-12-31T17:55:09Z",
+      "exit_status": 0,
+      "log_sha256": "a25a4518d445699d1fcb7cb0b726034839fc5087cb2c5ab31ab3b5c5c365b6fd",
+      "mcp_cloud_rotations": 20,
+      "round": 13,
+      "started_at": "2026-12-31T17:48:40Z"
+    },
+    {
+      "ended_at": "2026-12-31T18:01:37Z",
+      "exit_status": 0,
+      "log_sha256": "5997c3cfaa8c5299b6e7d61dbbd6468bcfcc2003e6c4c3dd9c6005348e2f3008",
+      "mcp_cloud_rotations": 20,
+      "round": 14,
+      "started_at": "2026-12-31T17:55:09Z"
+    },
+    {
+      "ended_at": "2026-12-31T18:11:02Z",
+      "exit_status": 0,
+      "log_sha256": "74de4ad86495d8a9e7c01ad0fe62b97f6b01bf87768efc7733293ba44c4d1fee",
+      "mcp_cloud_rotations": 20,
+      "round": 15,
+      "started_at": "2026-12-31T18:01:37Z"
     }
   ],
   "schema_version": 1
