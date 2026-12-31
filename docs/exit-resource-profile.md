@@ -2483,8 +2483,32 @@ PYTHONPATH=scripts python3 -B docs/experiments/compare-tls-read-floors.py \
 Filter the CSV to `stock` and either candidate before running
 `scripts/compare_auth_resources.py` for that pair of builds. Use
 `--pairs 6 --workers 1 --case 32 16384 512 --case 64 1024 512`.
-Compare the small workload's p99 and open heap across all three arms.
-The physical release comparison is pending.
+The [36 physical Mac release runs](tls-read-floor-samples.csv)
+verified all 884,736 exchanges. The [host record and binary
+hashes](tls-read-floor-host.txt) identify the three pinned arms.
+The two-CPU reservation used a host load of 4.65 at the start and
+2.17 at the end.
+
+| Workload | Read floor | Instructions/exchange | Kernel switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | Stock | 666,815 | 0.784 | 2,542 | 240 | 16,705 | 2.03 |
+| 32 × 16 KiB | 1.5 KiB | 645,094 | 0.766 | 2,384 | 240 | 17,413 | 1.69 |
+| 32 × 16 KiB | 3 KiB | 647,123 | 0.773 | 2,450 | 240 | 17,263 | 1.70 |
+| 64 × 1 KiB | Stock | 177,537 | 0.963 | 3,134 | 240 | 29,046 | 2.07 |
+| 64 × 1 KiB | 1.5 KiB | 176,328 | 0.947 | 2,904 | 240 | 28,966 | 2.05 |
+| 64 × 1 KiB | 3 KiB | 177,576 | 0.951 | 3,078 | 240 | 29,223 | 2.04 |
+
+The 1.5 KiB floor lowered open heap in all six blocks at each
+workload, by median reductions of 6.2% and 7.3%. At 32 streams
+it also lowered instructions in all six blocks, by 3.3% at the
+median. At 64 streams its p99 was lower than stock in four of
+six blocks. Earlier comparisons saw higher median p99 with this
+floor. At each workload the 3 KiB floor had a lower p99 than the
+1.5 KiB floor in three of six blocks. Carry the 1.5 KiB floor
+forward for correctness and dedicated latency qualification.
+All three arms measured 240 KiB of touched stack. This comparison
+uses stock `146843b7a` as its control. The clean-baseline gate
+requires a separate matched comparison.
 
 ### Shared exit writer and replay storage
 
