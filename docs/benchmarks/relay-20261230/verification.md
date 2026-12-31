@@ -195,3 +195,11 @@ Redis. The fix at `13f0bb6e7` updates all three affected consumer roots
 and passed locked offline graph checks for 14 product and 14 mesh profiles
 locally. The [hosted compile rerun](https://github.com/andymac4182/agentuplink/actions/runs/52985333489)
 is pending.
+
+The [Linux workspace job at `e8e933c05`](https://github.com/andymac4182/agentuplink/actions/runs/52994400209/job/164084781755)
+passed strict Clippy, the independent consumer compilation and the locked
+all-target suite. It recorded 7,338 tests passed, 487 ignored and zero
+failures across 273 suites. The Linux run exercised both the asymmetric
+TCP healing and stalled replica cancellation regressions. The
+[separate three-relay acceptance job](https://github.com/andymac4182/agentuplink/actions/runs/52994400209/job/164084781890)
+tracks M7 recovery.
