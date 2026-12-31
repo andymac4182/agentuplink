@@ -58,9 +58,13 @@ authorize a peer or trust a caller-supplied identity header.
 Group mounts normally return a refusal immediately if the verified group
 has no online member or an owner's membership cannot be established.
 `with_owner_discovery_wait` opts into a bounded wait during initial group
-selection. Choose a positive duration up to 15 seconds. Leave time for both
+selection. Choose a positive duration up to 30 seconds. Leave time for both
 discovery and origin work in the client deadline. The operation timeout
-also bounds discovery.
+also bounds discovery. Allow for the exit's reconnect delay after the leave
+window. With `rolling-update` and `exit_group_move`, a group member that has
+claimed ownership but explicitly refuses an OPEN while its data connection
+recovers can use the rest of the two-second move budget. A transport failure
+after dispatch does not qualify.
 
 The relay takes a bounded peer waiting place and releases its general
 permit between reads. Without a peer runtime or a free waiting place it

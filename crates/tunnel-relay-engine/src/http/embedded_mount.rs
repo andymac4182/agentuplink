@@ -193,7 +193,7 @@ impl EmbeddedHttpMount {
     /// grant and route are checked again after waiting.
     ///
     /// # Errors
-    /// Requires a group mount and a positive duration of at most 15 seconds.
+    /// Requires a group mount and a positive duration of at most 30 seconds.
     /// Without a cluster or a free waiting place the original refusal stands.
     pub fn with_owner_discovery_wait(
         mut self,
@@ -201,9 +201,10 @@ impl EmbeddedHttpMount {
     ) -> Result<Self, &'static str> {
         if self.exit_node_group_id.is_none()
             || limit.is_zero()
-            || limit > std::time::Duration::from_secs(15)
+            || limit
+                > std::time::Duration::from_secs(tunnel_cluster_runtime::config::MAX_LEAVE_SECONDS)
         {
-            return Err("owner discovery requires a group and a wait in (0, 15s]");
+            return Err("owner discovery requires a group and a wait in (0, 30s]");
         }
         self.mount.owner_discovery = limit;
         Ok(self)
@@ -550,7 +551,7 @@ mod tests {
         assert!(
             mount
                 .clone()
-                .with_owner_discovery_wait(Duration::from_secs(16))
+                .with_owner_discovery_wait(Duration::from_secs(31))
                 .is_err()
         );
         let direct = EmbeddedHttpMount::new_with_caller_auth(
@@ -566,9 +567,9 @@ mod tests {
                 .is_err()
         );
         let mount = mount
-            .with_owner_discovery_wait(Duration::from_secs(15))
+            .with_owner_discovery_wait(Duration::from_secs(30))
             .unwrap();
-        assert_eq!(mount.mount.owner_discovery, Duration::from_secs(15));
+        assert_eq!(mount.mount.owner_discovery, Duration::from_secs(30));
         assert_eq!(mount.exit_node_group_id, Some(group_id));
         assert_eq!(mount.mount.service_id(), service_id);
         assert!(

@@ -420,12 +420,32 @@ pub(super) struct Refused {
 }
 
 /// A queued caller keeps the deadline it had while waiting for a slot.
-/// A call following an exit has a shorter cap until it sees a move.
+/// A call following an exit has a shorter cap until it sees a move or
+/// a group member explicitly reports that its data connection is recovering.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum OwnerWait {
     Slot,
     Unchanged,
     Changed,
+    GroupRecovery,
+}
+
+impl OwnerWait {
+    fn present(new: bool, group_move: bool, refusal: &OpenRefusal) -> Self {
+        if new {
+            Self::Changed
+        } else if crate::relay_beacon::ROLLING_UPDATE
+            && group_move
+            && refusal.not_ready() == Some(NotReady::Recovery)
+        {
+            // The ownership record can arrive before the data socket. The
+            // typed refusal proves no request was dispatched. Keep the same
+            // absolute move deadline across every subsequent lookup.
+            Self::GroupRecovery
+        } else {
+            Self::Unchanged
+        }
+    }
 }
 
 /// The initial authorization and owner lookup after a slot wait share its
@@ -650,7 +670,7 @@ impl Retry {
         self.delay = (delay * 2).min(LONGEST_DELAY);
         let until = match kind {
             OwnerWait::Unchanged => deadline.min(self.began + LONGEST_LETTING_GO),
-            OwnerWait::Changed | OwnerWait::Slot => deadline,
+            OwnerWait::Changed | OwnerWait::GroupRecovery | OwnerWait::Slot => deadline,
         };
         if crate::relay_beacon::ROLLING_UPDATE {
             self.until = Some(until);
@@ -740,11 +760,11 @@ impl Retry {
                     matches!(came, Ok(Ok(_)))
                 }
                 Ok(Whereabouts::Here { new }) => {
-                    let kind = if new {
-                        OwnerWait::Changed
-                    } else {
-                        OwnerWait::Unchanged
-                    };
+                    let kind = OwnerWait::present(
+                        new,
+                        state.limits.exit_group_move && target.group.is_some(),
+                        &refusal,
+                    );
                     let Some(at) = self.next_owner_try(Instant::now(), kind, &refusal, deadline)
                     else {
                         return false;
@@ -923,6 +943,45 @@ mod tests {
                 .get::<OfferExpired>()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn recovering_group_members_can_use_the_original_move_deadline() {
+        let began = Instant::now();
+        let now = began + Duration::from_millis(600);
+        let deadline = began + MAX_MOVE_WAIT;
+        for refusal in [
+            OpenRefusal::Local(RelayError::OwnerNotReady),
+            OpenRefusal::Peer(PeerRuntimeError::OwnerNotReady {
+                retry_after_ms: OWNER_NOT_READY_RETRY_AFTER_MS,
+            }),
+        ] {
+            for enabled in [false, true] {
+                let mut retry = Retry::new(Some(began));
+                let kind = OwnerWait::present(false, enabled, &refusal);
+                let at = retry.next_owner_try(now, kind, &refusal, deadline);
+                if enabled && crate::relay_beacon::ROLLING_UPDATE {
+                    assert!(at.is_some_and(|at| now < at && at < deadline));
+                    assert_eq!(retry.until(), Some(deadline));
+                } else {
+                    assert!(at.is_none());
+                }
+                assert!(
+                    retry
+                        .next_owner_try(deadline, kind, &refusal, deadline)
+                        .is_none()
+                );
+                assert!(OwnerWait::present(true, enabled, &refusal) == OwnerWait::Changed);
+            }
+        }
+        for refusal in [
+            OpenRefusal::Local(RelayError::RotationFreeze),
+            OpenRefusal::LocalTimeout,
+            OpenRefusal::Peer(PeerRuntimeError::Transport(PeerTransportError::Timeout)),
+        ] {
+            assert!(OwnerWait::present(false, true, &refusal) == OwnerWait::Unchanged);
+            assert!(!refusal.while_moving());
+        }
     }
 
     #[test]
