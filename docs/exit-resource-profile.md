@@ -3113,8 +3113,17 @@ partition and primary failover checks. The
 [Windows Rust job](https://github.com/andymac4182/agentuplink/actions/runs/53002299222/job/164111244600)
 passed format, lint, tests and example validation on that commit.
 These jobs used the default helper-off configuration of the original
-prototype. The enabled multiplexed helper still needs the
-[dedicated hosted Mac run](https://github.com/andymac4182/agentuplink/actions/runs/53004597859).
+prototype. Two Linux jobs failed at the same revision. The
+[M7 job](https://github.com/andymac4182/agentuplink/actions/runs/53002299222/job/164111244497)
+passed the committed-write and Redis-restart cases. C243 then exited
+101 in `actual-recovery-drill` after reporting `actual-cli-recovery`.
+The [workspace test job](https://github.com/andymac4182/agentuplink/actions/runs/53002299222/job/164111244553)
+failed `tunnel-sealed-app --test phone` because
+`another_key_in_the_machines_place_stops_the_app` received an open
+response. The cause of each failure remains undetermined.
+The [dedicated hosted Mac run](https://github.com/andymac4182/agentuplink/actions/runs/53004597859)
+for the enabled multiplexed helper has started its build. The matched
+measurements and acceptance on the enabled path remain pending.
 
 The [multiplexed helper follow-up](experiments/multiplexed-tls-stack.patch)
 removes the single-handshake wait. Apply it after the isolated
