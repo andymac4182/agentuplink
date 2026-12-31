@@ -86,9 +86,14 @@ landed revision identifies the staging change on main.
 
 ## Agent Uplink runtime consumers
 
-The locked normal dependency graph at `4d844fb59` for the relay, exit node
-and both Node bindings resolves the shared crates from this workspace.
-Published registry builds give external consumers the same package APIs.
+Locked default-feature dependency trees at `d7dd10cf0` show one version
+and source of each shared crate per entry point. The relay, exit node and both
+Node bindings use workspace `meshmallow-cache` 0.1.1 and `meshmallow-http`
+0.2.0. The relay and its Node binding also use workspace `mesh-transport`
+0.2.0. The registry's `meshmallow-transport` is a release of that source
+with the feature scope described below. To inspect the normal dependency
+tree, run `cargo tree --locked -e normal -p` with `tunnel-relay`,
+`tunnel-exit-node`, `relay-napi` or `client-napi`.
 
 | Shared crate | Agent Uplink use |
 | --- | --- |
@@ -98,12 +103,13 @@ Published registry builds give external consumers the same package APIs.
 | `ninep-wire` | Primitive binary readers and writers used by `tunnel-fs-ninep`. The tunnel adapter owns message, service and session policy. |
 | `redis-transport` | The catalog can opt its maintenance and authorization lanes into the shared transport. Catalog scripts and ownership rules remain in `tunnel-catalog`. |
 
-The same runtime graph includes `redis` 1.8.6. The general and owner catalog
-lanes still use it, the public store opens its own connection manager, and
-T3 Connect uses its command and reply types. The catalog setting defaults to
-`off`. See [the transport switch design](redis-transport-switch.md) for the
-migration boundary. `redis-twin` remains a separate comparison implementation
-outside these runtime graphs.
+The relay and its Node binding still resolve two Redis client
+implementations, vendored redis-rs (`redis` 1.8.6) and workspace
+`redis-transport` 0.2.0. The general and owner catalog lanes use redis-rs,
+the public store opens its own redis-rs connection manager, and T3 Connect
+uses its command and reply types. The catalog transport setting defaults to
+`off`. The separate `redis-twin` comparison crate appears in none of these
+four normal graphs. [Transport switch design](redis-transport-switch.md).
 
 Distributed cache and coordination run in the optional transport
 qualification example. The normal relay and exit graph has neither crate.
