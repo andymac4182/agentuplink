@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tomllib
 
 FEATURE = "compact-quic-events"
 SAMPLER = Path(__file__).with_name("peer-connection-cost.py")
@@ -41,12 +42,24 @@ def build_info(messages, compact, forwarding_targets=("tunnel_masque",)):
     return binaries[0], graph
 
 
-def build(compact, root=None):
+def build_command(compact, root):
+    manifest = root / "crates/tunnel-transport/Cargo.toml"
+    with manifest.open("rb") as stream:
+        tests = tomllib.load(stream).get("test", [])
+    peer = next((test for test in tests if test["name"] == "peer_stalls"), {})
+    features = [f"tunnel-transport/{feature}" for feature in peer.get("required-features", [])]
+    if compact:
+        features.append(f"tunnel-masque/{FEATURE}")
     command = ["cargo", "test", "--locked", "--release", "--no-run",
                "-p", "tunnel-transport", "-p", "tunnel-masque", "--test", "peer_stalls",
                "--message-format=json-render-diagnostics"]
-    if compact:
-        command += ["--features", f"tunnel-masque/{FEATURE}"]
+    if features:
+        command += ["--features", ",".join(features)]
+    return command
+
+
+def build(compact, root=None):
+    command = build_command(compact, root or Path.cwd())
     env = os.environ.copy()
     if root is not None and root != Path.cwd():
         # Keep the caller's target override exclusive to its own checkout.

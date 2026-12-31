@@ -193,6 +193,26 @@ events = runpy.run_path(str(Path(__file__).with_name('peer_event_cost.py')))
 
 
 class PeerEventCostTests(unittest.TestCase):
+    def test_peer_build_enables_features_required_by_each_checkout(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = root / "crates/tunnel-transport/Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('[package]\nname = "tunnel-transport"\n')
+            build = events["build_command"]
+            self.assertNotIn("--features", build(False, root))
+            self.assertEqual(build(True, root)[-2:], ["--features", "tunnel-masque/compact-quic-events"])
+
+            with manifest.open("a") as stream:
+                stream.write('\n[[test]]\nname = "peer_stalls"\nrequired-features = ["http3"]\n')
+            self.assertEqual(build(False, root)[-2:], ["--features", "tunnel-transport/http3"])
+            self.assertEqual(
+                build(True, root)[-2:],
+                ["--features", "tunnel-transport/http3,tunnel-masque/compact-quic-events"],
+            )
+
     def event_rows(self):
         archive = Path(__file__).resolve().parents[1] / "docs/benchmarks/peer-events-20261230.jsonl"
         # This archive predates setup timing. Its synthetic setup values make

@@ -151,7 +151,7 @@ jobs:
               < "$RUNNER_TEMP/http-load/peer-fleet.jsonl"
             exit 0
           fi
-          cargo test --release --locked -p tunnel-transport --test peer_stalls --no-run \
+          cargo test --release --locked -p tunnel-transport --features http3 --test peer_stalls --no-run \
             --message-format=json-render-diagnostics > "$RUNNER_TEMP/peer-build.jsonl"
           binary=$(python3 -I -c 'import json,sys
           paths = [item["executable"] for line in sys.stdin if (item := json.loads(line)).get("executable")
@@ -214,7 +214,7 @@ jobs:
           set -euo pipefail
           features=()
           if [[ $SUITE == transports ]]; then
-            features=(--features tunnel-relay/http3,tunnel-exit-node/masque)
+            features=(--features "tunnel-relay/http3,tunnel-exit-node/masque")
           fi
           cargo build --locked --release --bins -p tunnel-relay -p tunnel-exit-node "${features[@]}"
       - name: Compare WebSocket and both direct MASQUE carriers
