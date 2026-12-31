@@ -59,10 +59,10 @@ pub struct RuntimeConfig {
     pub reconnect: ReconnectConfig,
     /// The local supervisor status IPC endpoint (M6-06).
     pub supervisor: SupervisorConfig,
-    /// `[connection]`: how the device proves its key and whether it dials
-    /// through an HTTP proxy (task row E1-06).  The default is the mTLS
-    /// profile with a direct connection, and is not written to a serialized
-    /// profile.
+    /// `[connection]`: how the device proves its key, optional origin-bound
+    /// WebSocket gateway credentials, and whether it dials through an HTTP
+    /// proxy (task row E1-06). The default is the mTLS profile with a direct
+    /// connection, and is not written to a serialized profile.
     #[serde(skip_serializing_if = "ConnectionConfig::is_default")]
     pub connection: ConnectionConfig,
 }
@@ -142,6 +142,14 @@ impl RuntimeConfig {
 
         self.credentials.validate()?;
         self.connection.proxy_address()?;
+        self.connection
+            .validate_gateway_options()
+            .map_err(|error| match error {
+                SessionConfigError::Invalid(message) => RuntimeConfigError::Invalid(message),
+                SessionConfigError::Rotation(_) => {
+                    RuntimeConfigError::Invalid("connection gateway settings are invalid")
+                }
+            })?;
         if self.connection.masque_congestion != MasqueCongestion::Cubic
             && !matches!(
                 self.connection.transport,
@@ -411,15 +419,22 @@ impl RuntimeConfig {
     #[must_use]
     pub fn resolve_relative_to(&self, base: impl AsRef<Path>) -> Self {
         let base = base.as_ref();
-        let mut resolved = self.clone();
-        resolved.credentials = self.credentials.resolve_relative_to(base);
-        resolved.supervisor.ipc_path = self.supervisor.ipc_path.as_ref().map(|path| {
+        let resolve = |path: &Path| {
             if path.is_absolute() {
-                path.clone()
+                path.to_owned()
             } else {
                 base.join(path)
             }
-        });
+        };
+        let mut resolved = self.clone();
+        resolved.credentials = self.credentials.resolve_relative_to(base);
+        resolved.connection.tls_client_certificate = self
+            .connection
+            .tls_client_certificate
+            .as_deref()
+            .map(resolve);
+        resolved.connection.tls_client_key = self.connection.tls_client_key.as_deref().map(resolve);
+        resolved.supervisor.ipc_path = self.supervisor.ipc_path.as_ref().map(|path| resolve(path));
         resolved
     }
 
@@ -1205,6 +1220,69 @@ device_canary = "fixture-one"
             config.exports["echo"].device_canary.as_deref(),
             Some("fixture-one")
         );
+    }
+
+    #[test]
+    fn viewer_tls_paths_and_ticket_header_parse_independently() {
+        let config = RuntimeConfig::parse(&format!(
+            "{}\n[connection]\ndevice_auth = \"key-proof\"\ntls_client_certificate = \"viewer.pem\"\ntls_client_key = \"viewer-key.pem\"\n",
+            valid_toml()
+        ))
+        .expect("separate viewer TLS identity");
+        assert_eq!(
+            config.connection.tls_client_certificate.as_deref(),
+            Some(Path::new("viewer.pem"))
+        );
+        assert_eq!(
+            config.connection.tls_client_key.as_deref(),
+            Some(Path::new("viewer-key.pem"))
+        );
+
+        let config = RuntimeConfig::parse(&format!(
+            "{}\n[connection]\nattachment_ticket_header = \"x-session-ticket\"\n",
+            valid_toml()
+        ))
+        .expect("a custom ticket header does not require a companion certificate");
+        assert_eq!(
+            config.connection.attachment_ticket_header.as_deref(),
+            Some("x-session-ticket")
+        );
+
+        let resolved = RuntimeConfig::parse(&format!(
+            "{}\n[connection]\ndevice_auth = \"key-proof\"\ntls_client_certificate = \"viewer.pem\"\ntls_client_key = \"viewer-key.pem\"\n",
+            valid_toml()
+        ))
+        .expect("profile")
+        .resolve_relative_to("/profiles");
+        assert_eq!(
+            resolved.connection.tls_client_certificate.as_deref(),
+            Some(Path::new("/profiles/viewer.pem"))
+        );
+        assert_eq!(
+            resolved.connection.tls_client_key.as_deref(),
+            Some(Path::new("/profiles/viewer-key.pem"))
+        );
+    }
+
+    #[test]
+    fn invalid_viewer_tls_pairs_and_ticket_headers_are_refused_during_parse() {
+        for connection in [
+            "tls_client_certificate = \"viewer.pem\"\n",
+            "tls_client_key = \"viewer-key.pem\"\n",
+            "device_auth = \"key-proof\"\ntls_client_certificate = \"viewer.pem\"\ntls_client_key = \"viewer.pem\"\n",
+            "tls_client_certificate = \"viewer.pem\"\ntls_client_key = \"viewer-key.pem\"\n",
+            "attachment_ticket_header = \"authorization\"\n",
+            "attachment_ticket_header = \"x-forwarded-host\"\n",
+            "attachment_ticket_header = \"x-real-ip\"\n",
+            "attachment_ticket_header = \"x-original-uri\"\n",
+            "attachment_ticket_header = \"x-authorization\"\n",
+        ] {
+            let source = format!("{}\n[connection]\n{connection}", valid_toml());
+            assert!(
+                RuntimeConfig::parse(&source).is_err(),
+                "accepted invalid connection settings: {connection}"
+            );
+        }
     }
 
     #[test]

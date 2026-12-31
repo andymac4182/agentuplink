@@ -1,5 +1,9 @@
 # Reusable Agent Uplink crates
 
+Rust hosts can customize [caller authentication](caller-authentication.md),
+[trusted ingress](embedded-ingress-policy.md), [fixed HTTP mounts](embedded-http-mounts.md)
+and [Redis catalog partitions](redis-partitions.md).
+
 **The default WebSocket client works without the relay’s HTTP/3 stack
 or Cargo patches.** Enabling the [MASQUE client](device-transports.md)
 or embedding a relay requires [three root overrides](#distribution). To build a smaller endpoint, start with

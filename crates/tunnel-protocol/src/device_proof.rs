@@ -23,6 +23,44 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// Validate an optional private field name for the data WebSocket ticket.
+/// Both ends must select the same field. Use a dedicated name that the
+/// gateway preserves, redacts from logs and never interprets as identity.
+#[must_use]
+pub fn valid_attachment_ticket_header(name: &str) -> bool {
+    if name.len() > 128 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return false;
+    }
+    let header = name.to_ascii_lowercase();
+    let Some(suffix) = header.strip_prefix("x-") else {
+        return false;
+    };
+    if suffix.is_empty() || suffix.starts_with('-') || suffix.ends_with('-') {
+        return false;
+    }
+    ![
+        "forwarded",
+        "original",
+        "proxy",
+        "remote",
+        "real",
+        "client",
+        "auth",
+        "authorization",
+        "api-key",
+        "exit-node",
+        "service-id",
+        "destination",
+        "http-method",
+        "request-id",
+        "trace",
+        "ssl",
+        "user",
+    ]
+    .iter()
+    .any(|key| suffix == *key || suffix.strip_prefix(key).is_some_and(|s| s.starts_with('-')))
+}
+
 /// WebSocket subprotocol a device offers to run the key proof on a control
 /// socket.
 pub const CONTROL_KEY_PROOF_SUBPROTOCOL: &str = "agent-tunnel.control.v1+keyproof";

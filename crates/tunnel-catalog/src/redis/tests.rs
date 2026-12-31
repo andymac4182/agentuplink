@@ -234,6 +234,62 @@ fn redis_namespace_rule_accepts_only_bounded_unambiguous_key_prefixes() {
     }
 }
 
+#[test]
+fn redis_partition_prefix_is_exactly_one_namespace_hash_tag() {
+    let namespace = "shared.catalog_1";
+    let prefix = super::redis_partition_prefix(namespace).expect("valid partition namespace");
+    assert_eq!(prefix, "tunnel-catalog:{shared.catalog_1}:");
+
+    for suffix in [
+        "tenant:00000000-0000-0000-0000-000000000001",
+        "idx:tenants",
+        "meta:active_incarnation",
+        "coord:owner:incarnation:tenant:device",
+    ] {
+        let key = format!("{prefix}{suffix}");
+        let tag = key
+            .split_once('{')
+            .and_then(|(_, tagged)| tagged.split_once('}'))
+            .map(|(tag, _)| tag);
+        assert_eq!(
+            tag,
+            Some(namespace),
+            "key must hash on the namespace: {key}"
+        );
+    }
+
+    assert!(super::redis_partition_prefix("contains{brace").is_err());
+}
+
+#[tokio::test]
+async fn redis_partition_connectors_require_verified_tls_before_dialing() {
+    let first_activation = RedisCatalog::connect_partition_for_first_activation(
+        "redis://127.0.0.1:1/0",
+        "partition-test",
+        "incarnation-test",
+        RedisTlsOptions::default(),
+    )
+    .await
+    .expect_err("partition construction must refuse plaintext before dialing");
+    assert!(matches!(
+        first_activation,
+        super::CatalogError::InvalidInput("Redis TLS connection requires a verified rediss:// URL")
+    ));
+
+    let reconnect = RedisCatalog::reconnect_partition(
+        "redis://127.0.0.1:1/0",
+        "partition-test",
+        "incarnation-test",
+        RedisTlsOptions::default(),
+    )
+    .await
+    .expect_err("partition reconnect must refuse plaintext before dialing");
+    assert!(matches!(
+        reconnect,
+        super::CatalogError::InvalidInput("Redis TLS connection requires a verified rediss:// URL")
+    ));
+}
+
 /// The namespace is refused before the catalog opens a socket, so a
 /// configuration validator mirroring the rule loses no fidelity.
 #[tokio::test]

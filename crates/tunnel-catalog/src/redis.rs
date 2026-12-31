@@ -67,11 +67,11 @@ use crud::{SeedOperations, seed_reply, seed_script};
 pub use crud::{validate_device_addition, validate_service_addition, validate_user_addition};
 #[cfg(test)]
 use keys::key_component;
-pub use keys::validate_redis_namespace;
 use keys::{
     bool_string, datetime_micros, indexed_group_id, is_fixture_namespace, optional_datetime,
     parse_datetime_micros, parse_u64_decimal, parse_uuid, validate_identifier,
 };
+pub use keys::{redis_partition_prefix, validate_redis_namespace};
 use lane::{AuthorityLane, LaneGroup, RebindScope};
 pub(crate) use lane::{
     CONTINUITY_MISMATCH, NAMESPACE_UNBOUND, PERSISTENCE_UNSOUND, RUN_BINDING_CHANGED,
@@ -273,7 +273,10 @@ const MAX_REDIS_TLS_PEM_BYTES: usize = 1024 * 1024;
 /// connection only for a later command, and only to a primary whose `run_id`
 /// is the one the catalog is bound to, or a new run the namespace itself
 /// allows (see `lane.rs`, task row M6-C65); a Redis that came back empty or
-/// from an older snapshot remains a fail-closed recovery event.
+/// from an older snapshot remains a fail-closed recovery event. The explicit
+/// partition constructors accept a caller-selected TLS primary and use
+/// [`redis_partition_prefix`] for a single-slot namespace; they do not perform
+/// topology discovery or automatic promotion.
 #[derive(Clone)]
 pub struct RedisCatalog {
     client: redis::Client,

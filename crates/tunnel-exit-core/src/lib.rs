@@ -81,7 +81,10 @@ pub use config::{
     SessionConfig, SessionConfigError, TcpStartState,
 };
 pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
-pub use device_transport::{DeviceTransport, KeyProofMaterial};
+pub use device_transport::{
+    DeviceTransport, GatewayCredentialCallback, GatewayHandshakeRole, KeyProofMaterial,
+    ViewerTlsIdentity,
+};
 pub use http_forward::{
     DefaultStatusProjection, DeviceHttpDiagnostics, DeviceHttpExchangeRecord, HttpBody, HttpExport,
     HttpHandler, HttpHandlerError, HttpHandlerFuture, MAX_DEVICE_HTTP_RECORDS,
@@ -1070,6 +1073,42 @@ fn map_masque_error(error: tunnel_masque::Error) -> CoreError {
     }
 }
 
+fn handshake_credentials(
+    headers: &mut http::HeaderMap,
+    transport: &DeviceTransport,
+    url: &Url,
+    ticket: Option<&str>,
+    base_subprotocol: &str,
+) -> Result<(), CoreError> {
+    if let Some(ticket) = ticket {
+        let value = format!("Bearer {ticket}");
+        let mut header = HeaderValue::from_str(&value).map_err(|_| {
+            CoreError::Protocol("attachment ticket is not a valid header value".to_owned())
+        })?;
+        header.set_sensitive(true);
+        headers.insert(transport.attachment_ticket_header().clone(), header);
+    }
+    if let Some((name, value)) = transport.gateway_credential(url, base_subprotocol) {
+        let name = config::validated_attachment_ticket_header(&name).map_err(CoreError::Config)?;
+        if headers.contains_key(&name) || name == transport.attachment_ticket_header() {
+            return Err(CoreError::Invalid(
+                "gateway credential header conflicts with another handshake credential",
+            ));
+        }
+        if value.is_empty() || value.len() > 8192 {
+            return Err(CoreError::Invalid(
+                "gateway credential must contain 1 to 8192 bytes",
+            ));
+        }
+        let mut value = HeaderValue::from_str(&value).map_err(|_| {
+            CoreError::Invalid("gateway credential callback returned an invalid header value")
+        })?;
+        value.set_sensitive(true);
+        headers.insert(name, value);
+    }
+    Ok(())
+}
+
 async fn open_socket_noting_refusal(
     url: &Url,
     transport: impl Into<DeviceTransport>,
@@ -1120,13 +1159,13 @@ async fn open_socket_noting_refusal(
             scope: "websocket request",
             detail: sanitize_error(&error.to_string()),
         })?;
-    if let Some(ticket) = ticket {
-        let value = format!("Bearer {ticket}");
-        let header = HeaderValue::from_str(&value).map_err(|_| {
-            CoreError::Protocol("attachment ticket is not a valid header value".to_owned())
-        })?;
-        request.headers_mut().insert("authorization", header);
-    }
+    handshake_credentials(
+        request.headers_mut(),
+        &transport,
+        url,
+        ticket,
+        base_subprotocol,
+    )?;
     let subprotocol_header = HeaderValue::from_static(subprotocol);
     request
         .headers_mut()
@@ -3508,5 +3547,98 @@ mod open_refusal_source_tests {
             total, 2,
             "Rejected::new call sites changed; route new refusals through the table"
         );
+    }
+}
+
+#[cfg(test)]
+mod ticket_header_tests {
+    use super::{
+        DATA_SUBPROTOCOL, DeviceTransport, GatewayHandshakeRole, SessionConfig,
+        handshake_credentials,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn ticket_headers(custom: Option<&str>) -> http::HeaderMap {
+        let tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+        let mut config = SessionConfig::default();
+        config.connection.attachment_ticket_header = custom.map(str::to_owned);
+        let transport = DeviceTransport::from_session_config(&config, tls, None)
+            .expect("valid device transport");
+        let url = url::Url::parse("wss://relay.example.invalid/v1/tunnel/data").unwrap();
+        let mut headers = http::HeaderMap::new();
+        handshake_credentials(
+            &mut headers,
+            &transport,
+            &url,
+            Some("synthetic-ticket"),
+            DATA_SUBPROTOCOL,
+        )
+        .unwrap();
+        headers
+    }
+
+    #[test]
+    fn default_ticket_header_remains_sensitive_authorization() {
+        let headers = ticket_headers(None);
+        let value = headers
+            .get(http::header::AUTHORIZATION)
+            .expect("authorization ticket");
+        assert_eq!(value, "Bearer synthetic-ticket");
+        assert!(value.is_sensitive());
+    }
+
+    #[test]
+    fn configured_ticket_header_replaces_authorization_for_data_upgrades() {
+        let headers = ticket_headers(Some("x-session-ticket"));
+        let value = headers
+            .get("x-session-ticket")
+            .expect("custom ticket header");
+        assert_eq!(value, "Bearer synthetic-ticket");
+        assert!(value.is_sensitive());
+        assert!(!headers.contains_key(http::header::AUTHORIZATION));
+    }
+
+    #[test]
+    fn gateway_credential_callback_runs_per_handshake_only_on_the_configured_origin() {
+        let tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        );
+        let config = SessionConfig::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_calls = Arc::clone(&calls);
+        let transport = DeviceTransport::from_session_config(&config, tls, None)
+            .expect("transport")
+            .with_gateway_credential_callback(Arc::new(move |_, role| {
+                assert_eq!(role, GatewayHandshakeRole::Data);
+                callback_calls.fetch_add(1, Ordering::Relaxed);
+                Some(("x-gateway-token".to_owned(), "short-lived".to_owned()))
+            }));
+        let data = url::Url::parse("wss://relay.example.invalid/v1/tunnel/data").expect("data");
+        for _ in 0..2 {
+            assert_eq!(
+                transport.gateway_credential(&data, DATA_SUBPROTOCOL),
+                Some(("x-gateway-token".to_owned(), "short-lived".to_owned()))
+            );
+        }
+        let other = url::Url::parse("wss://other.example.invalid/v1/tunnel/data").expect("other");
+        assert_eq!(transport.gateway_credential(&other, DATA_SUBPROTOCOL), None);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

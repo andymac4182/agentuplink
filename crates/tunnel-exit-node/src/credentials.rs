@@ -5,7 +5,7 @@
 //! accepts only a certificate whose public key matches that pending key and a
 //! separately supplied server CA bundle.
 
-use crate::config::{CredentialConfig, DeviceKeyPolicy, RuntimeConfig};
+use crate::config::{ConnectionConfig, CredentialConfig, DeviceKeyPolicy, RuntimeConfig};
 use rcgen::{CertificateParams, DnType, KeyPair, SignatureAlgorithm};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::sign::{CertifiedKey, SigningKey};
@@ -668,6 +668,39 @@ pub fn load_embedded_key_proof_client_config(
         &[b"http/1.1"],
     )
     .map_err(|error| CredentialError::Tls(error.to_string()))
+}
+
+/// Build a separate client TLS configuration for a WebSocket gateway identity.
+/// The caller supplies the server trust bundle independently from this
+/// identity; this configuration is selected only for the configured origin.
+pub(crate) fn load_viewer_tls_client_config(
+    connection: &ConnectionConfig,
+    server_ca_pem: &[u8],
+) -> Result<Option<std::sync::Arc<rustls::ClientConfig>>, CredentialError> {
+    let (Some(certificate_path), Some(key_path)) = (
+        connection.tls_client_certificate.as_deref(),
+        connection.tls_client_key.as_deref(),
+    ) else {
+        return Ok(None);
+    };
+    let certificate_pem = read_bounded(
+        certificate_path,
+        MAX_CERTIFICATE_PEM_BYTES,
+        "viewer certificate PEM",
+    )?;
+    let private_key_pem = zeroize::Zeroizing::new(read_bounded(
+        key_path,
+        MAX_PRIVATE_KEY_BYTES,
+        "viewer private key",
+    )?);
+    let client_tls = tunnel_identity::load_client_config_from_pem_with_alpn(
+        &certificate_pem,
+        &private_key_pem,
+        server_ca_pem,
+        &[b"http/1.1"],
+    )
+    .map_err(|error| CredentialError::Tls(error.to_string()))?;
+    Ok(Some(client_tls))
 }
 
 /// Build the direct key-proof TLS configuration selected by a complete

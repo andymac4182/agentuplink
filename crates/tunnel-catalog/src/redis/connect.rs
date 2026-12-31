@@ -17,7 +17,7 @@ use super::{
     RUN_BINDING_CHANGED, RebindScope, RedisCatalog, RedisTransportDiagnostics, RestartWitness,
     SCRIPT_ACTIVATE_FIRST_INCARNATION, SCRIPT_ACTIVATE_INCARNATION, SCRIPT_ADVANCE_CONTINUITY,
     SCRIPT_CLEAR_CONTINUITY, SCRIPT_ENSURE_INCARNATION, SCRIPT_OPERATOR_REBIND_RUN, bound_run_id,
-    lane, renewals, validate_identifier, validate_redis_namespace,
+    lane, redis_partition_prefix, renewals, validate_identifier, validate_redis_namespace,
 };
 use crate::{
     CatalogError,
@@ -144,6 +144,89 @@ impl RedisTlsOptions {
 }
 
 impl RedisCatalog {
+    /// Open a TLS connection to the caller-selected primary for a new,
+    /// hash-tagged catalog partition. This only connects and configures the
+    /// local incarnation; it performs no Redis writes. The caller must check
+    /// its topology and then explicitly call
+    /// [`Self::activate_first_deployment_incarnation`].
+    ///
+    /// Every key in this catalog uses the exact prefix
+    /// `tunnel-catalog:{<namespace>}:`, placing multi-key Lua operations in
+    /// one Redis Cluster slot. This constructor does not discover primaries,
+    /// follow redirects, or promote a replica. If the selected primary does
+    /// not own the partition slot, Redis refuses the first keyed operation.
+    pub async fn connect_partition_for_first_activation(
+        redis_url: &str,
+        namespace: &str,
+        deployment_incarnation: &str,
+        tls: RedisTlsOptions,
+    ) -> Result<Self, CatalogError> {
+        let mut catalog = Self::connect_inner(redis_url, namespace, Some(tls))
+            .await
+            .map_err(CatalogConnectionError::into_catalog_error)?;
+        catalog.prefix = redis_partition_prefix(namespace)?;
+        catalog.configure_deployment_incarnation(deployment_incarnation)?;
+        Ok(catalog)
+    }
+
+    /// Reconnect to an existing partition through the caller-selected TLS
+    /// primary. The new catalog is returned only after the configured
+    /// incarnation and the primary's run ID match the partition's authority
+    /// metadata. Construct it before replacing a live catalog; commands that
+    /// lost their reply on the old catalog are never replayed.
+    ///
+    /// Repeating this call against a different primary is not failover
+    /// authorization. A changed run ID, missing authority, or a node that
+    /// does not own the key slot fails closed. An approved primary promotion
+    /// still requires the existing explicit recovery workflow.
+    pub async fn connect_partition(
+        redis_url: &str,
+        namespace: &str,
+        deployment_incarnation: &str,
+        tls: RedisTlsOptions,
+    ) -> Result<Self, CatalogError> {
+        let catalog = Self::connect_partition_for_first_activation(
+            redis_url,
+            namespace,
+            deployment_incarnation,
+            tls,
+        )
+        .await?;
+        catalog.ensure_active_incarnation().await?;
+        Ok(catalog)
+    }
+
+    /// Explicit spelling of [`Self::connect_partition`] for reconnect paths.
+    /// Open this replacement catalog through the caller-selected primary,
+    /// then swap it into service only after the active incarnation check
+    /// succeeds. No state from the failed connection is replayed.
+    pub async fn reconnect_partition(
+        redis_url: &str,
+        namespace: &str,
+        deployment_incarnation: &str,
+        tls: RedisTlsOptions,
+    ) -> Result<Self, CatalogError> {
+        Self::connect_partition(redis_url, namespace, deployment_incarnation, tls).await
+    }
+
+    /// Connect to a partition for an externally approved recovery transition.
+    /// The method performs no Redis writes and leaves activation to the
+    /// caller's reviewed recovery sequence.
+    pub async fn connect_partition_for_recovery(
+        redis_url: &str,
+        namespace: &str,
+        deployment_incarnation: &str,
+        tls: RedisTlsOptions,
+    ) -> Result<Self, CatalogError> {
+        Self::connect_partition_for_first_activation(
+            redis_url,
+            namespace,
+            deployment_incarnation,
+            tls,
+        )
+        .await
+    }
+
     /// Connect to one explicitly selected Redis primary and namespace.
     /// `namespace` is durable identity state and must not be changed when a
     /// deployment incarnation changes after an uncertain Redis restore.

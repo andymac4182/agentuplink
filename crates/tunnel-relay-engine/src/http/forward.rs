@@ -96,6 +96,8 @@ mod remote;
 mod rewind;
 mod websocket;
 
+pub use super::embedded_mount::EmbeddedHttpMount;
+
 #[allow(unused_imports)]
 use actor_carrier::*;
 #[allow(unused_imports)]

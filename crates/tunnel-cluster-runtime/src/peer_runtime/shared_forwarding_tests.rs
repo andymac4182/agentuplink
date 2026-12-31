@@ -882,3 +882,27 @@ async fn fallback_sockets() -> (TcpListener, UdpSocket) {
     }
     panic!("could not reserve a common HTTP/2 and HTTP/3 port");
 }
+
+#[tokio::test]
+async fn local_caller_handle_never_enters_a_forwarded_bearer() {
+    let owner = OwnerToken {
+        deployment_incarnation: INCARNATION.to_owned(),
+        tenant_id: uuid::Uuid::from_u128(1),
+        device_id: uuid::Uuid::from_u128(2),
+        node_id: OWNER_NODE.to_owned(),
+        boot_id: OWNER_BOOT.to_owned(),
+        session_id: "local-caller-session".to_owned(),
+        epoch: 7,
+    };
+    assert!(super::forwarded_consumer_bearer("portable", owner.clone()).is_ok());
+    let (credentials, _) = tunnel_catalog::RequestCredentials::new("host", "relay").unwrap();
+    let caller =
+        tunnel_catalog::VerifiedCaller::new("caller", [], Utc::now() + ChronoDuration::seconds(30));
+    credentials
+        .dispatch(caller, |authorization| async move {
+            let token = authorization.strip_prefix("Bearer ").unwrap();
+            assert!(super::forwarded_consumer_bearer(token, owner).is_err());
+        })
+        .await
+        .unwrap();
+}

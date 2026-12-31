@@ -2,14 +2,16 @@
 //!
 //! Unlike `tunnel-exit-node`'s operator profile (`RuntimeConfig`), this module
 //! carries only what the M2 device runtime needs to connect, negotiate, and
-//! enforce local stream/queue/service policy — with zero dependency on
-//! concrete adapter command lines, credential files, or supervisor IPC.
+//! enforce local stream/queue/service policy — without loading credential
+//! files or depending on concrete adapter command lines or supervisor IPC.
 
+use http::header::HeaderName;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     error::Error,
     fmt,
+    path::PathBuf,
     sync::{Arc, OnceLock},
 };
 use tunnel_core::{ConfigError as CoreConfigError, RotationConfig};
@@ -205,7 +207,8 @@ pub enum ConnectionTransport {
     Auto,
 }
 
-/// `[connection]`: the device's authentication profile and optional proxy.
+/// `[connection]`: device authentication, transport, proxy, and optional
+/// origin-bound WebSocket gateway settings.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ConnectionConfig {
@@ -243,6 +246,18 @@ pub struct ConnectionConfig {
     /// authentication is not supported, and no environment variable is read:
     /// the proxy is used only when it is named here.
     pub proxy: Option<String>,
+    /// Optional TLS client certificate for a WebSocket key-proof connection
+    /// to the configured relay origin. This identity is independent of the
+    /// device key proved inside each WebSocket.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_client_certificate: Option<PathBuf>,
+    /// Private key paired with `tls_client_certificate`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls_client_key: Option<PathBuf>,
+    /// Optional custom header for data attachment tickets. When absent,
+    /// tickets continue to use `Authorization: Bearer ...`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attachment_ticket_header: Option<String>,
 }
 
 fn is_cubic(value: &MasqueCongestion) -> bool {
@@ -255,6 +270,23 @@ fn is_system_congestion(value: &TcpCongestion) -> bool {
 
 fn is_system(value: &Mode) -> bool {
     *value == Mode::System
+}
+
+/// Parse the optional ticket header after keeping it inside a safe custom
+/// header namespace. Routing and caller identity headers are not credentials
+/// for this purpose and cannot be selected here.
+pub(crate) fn validated_attachment_ticket_header(
+    name: &str,
+) -> Result<HeaderName, SessionConfigError> {
+    let invalid = || {
+        SessionConfigError::Invalid(
+            "connection.attachment_ticket_header must be a safe custom x- header",
+        )
+    };
+    if !tunnel_protocol::device_proof::valid_attachment_ticket_header(name) {
+        return Err(invalid());
+    }
+    HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())
 }
 
 /// Lets the clones of one profile share one set of counters, so they last
@@ -283,6 +315,50 @@ impl ConnectionConfig {
     #[must_use]
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Validate the opt-in WebSocket gateway settings without reading files.
+    pub fn validate_gateway_options(&self) -> Result<(), SessionConfigError> {
+        match (
+            self.tls_client_certificate.as_ref(),
+            self.tls_client_key.as_ref(),
+        ) {
+            (Some(certificate), Some(key)) => {
+                if certificate.as_os_str().is_empty() || key.as_os_str().is_empty() {
+                    return Err(SessionConfigError::Invalid(
+                        "connection TLS client certificate and key paths must not be empty",
+                    ));
+                }
+                if certificate == key {
+                    return Err(SessionConfigError::Invalid(
+                        "connection TLS client certificate and key must use separate files",
+                    ));
+                }
+                if self.device_auth != DeviceAuth::KeyProof
+                    || self.transport != ConnectionTransport::WebSocket
+                {
+                    return Err(SessionConfigError::Invalid(
+                        "connection TLS client certificate requires WebSocket device_auth = \"key-proof\"",
+                    ));
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(SessionConfigError::Invalid(
+                    "connection.tls_client_certificate and connection.tls_client_key must be configured together",
+                ));
+            }
+            (None, None) => {}
+        }
+
+        if let Some(name) = &self.attachment_ticket_header {
+            if self.transport != ConnectionTransport::WebSocket {
+                return Err(SessionConfigError::Invalid(
+                    "connection.attachment_ticket_header requires connection.transport = \"websocket\"",
+                ));
+            }
+            validated_attachment_ticket_header(name)?;
+        }
+        Ok(())
     }
 
     /// What wraps this exit's TCP sockets to the relay. With `"until-loss"`
@@ -546,6 +622,7 @@ impl SessionConfig {
         }
 
         self.connection.proxy_address()?;
+        self.connection.validate_gateway_options()?;
         if self.connection.masque_congestion != MasqueCongestion::Cubic
             && !matches!(
                 self.connection.transport,
@@ -661,5 +738,80 @@ impl Error for SessionConfigError {
             Self::Rotation(error) => Some(error),
             Self::Invalid(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod gateway_option_tests {
+    use super::{ConnectionConfig, ConnectionTransport, DeviceAuth, SessionConfigError};
+    use std::path::PathBuf;
+
+    fn invalid(connection: &ConnectionConfig) -> &'static str {
+        match connection.validate_gateway_options() {
+            Ok(()) => panic!("gateway option should be invalid"),
+            Err(SessionConfigError::Invalid(message)) => message,
+            Err(SessionConfigError::Rotation(_)) => panic!("unexpected rotation error"),
+        }
+    }
+
+    #[test]
+    fn viewer_tls_paths_are_a_separate_key_proof_identity() {
+        let mut connection = ConnectionConfig {
+            tls_client_certificate: Some(PathBuf::from("viewer-cert.pem")),
+            tls_client_key: Some(PathBuf::from("viewer-key.pem")),
+            device_auth: DeviceAuth::KeyProof,
+            ..ConnectionConfig::default()
+        };
+        assert!(connection.validate_gateway_options().is_ok());
+
+        connection.device_auth = DeviceAuth::Mtls;
+        assert!(invalid(&connection).contains("key-proof"));
+        connection.device_auth = DeviceAuth::KeyProof;
+        connection.transport = ConnectionTransport::Masque;
+        assert!(invalid(&connection).contains("WebSocket"));
+    }
+
+    #[test]
+    fn viewer_tls_paths_must_be_paired_nonempty_and_separate() {
+        let mut connection = ConnectionConfig {
+            tls_client_certificate: Some(PathBuf::from("viewer-cert.pem")),
+            ..ConnectionConfig::default()
+        };
+        assert!(invalid(&connection).contains("configured together"));
+        connection.tls_client_key = Some(PathBuf::from("viewer-cert.pem"));
+        assert!(invalid(&connection).contains("separate files"));
+        connection.tls_client_key = Some(PathBuf::from("viewer-key.pem"));
+        connection.tls_client_certificate = Some(PathBuf::new());
+        assert!(invalid(&connection).contains("must not be empty"));
+    }
+
+    #[test]
+    fn custom_ticket_header_is_independent_and_rejects_routing_names() {
+        let mut connection = ConnectionConfig {
+            attachment_ticket_header: Some("x-session-ticket".to_owned()),
+            ..ConnectionConfig::default()
+        };
+        assert!(connection.validate_gateway_options().is_ok());
+
+        for name in [
+            "authorization",
+            "x-forwarded-host",
+            "x-real-ip",
+            "x-original-uri",
+            "x-authorization",
+            "x-proxy-route",
+            "x-",
+            "x ticket",
+        ] {
+            connection.attachment_ticket_header = Some(name.to_owned());
+            assert!(
+                invalid(&connection).contains("safe custom x- header"),
+                "{name}"
+            );
+        }
+
+        connection.attachment_ticket_header = Some("x-session-ticket".to_owned());
+        connection.transport = ConnectionTransport::Masque;
+        assert!(invalid(&connection).contains("websocket"));
     }
 }

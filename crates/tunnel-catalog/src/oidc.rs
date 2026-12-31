@@ -189,6 +189,7 @@ struct OidcKeySnapshot {
 
 #[derive(Clone)]
 enum OidcKeySource {
+    Provider(Arc<dyn crate::CallerAuthenticator>),
     Static(Arc<OidcKeySnapshot>),
     Refreshable(watch::Receiver<Arc<OidcKeySnapshot>>),
 }
@@ -300,6 +301,36 @@ impl fmt::Debug for OidcVerifier {
 }
 
 impl OidcVerifier {
+    /// Bind one host verifier to an issuer namespace and audience. This
+    /// path never tries JWT validation or cached JWT claims on failure.
+    /// No signing keys are needed. The catalog still checks membership,
+    /// service grants, tenant selection, scope and expiry.
+    pub fn from_authenticator(
+        issuer: impl Into<String>,
+        audience: impl Into<String>,
+        authenticator: impl crate::CallerAuthenticator,
+    ) -> Result<Self, OidcError> {
+        let issuer = issuer.into();
+        let audience = audience.into();
+        if !crate::types::valid_principal_identity(&issuer, &audience)
+            || issuer.trim() != issuer
+            || audience.trim() != audience
+        {
+            return Err(OidcError::InvalidConfiguration);
+        }
+        Ok(Self {
+            config: Arc::new(OidcConfig {
+                issuer,
+                audiences: vec![audience],
+                approved_keys: Vec::new(),
+                required_scopes: BTreeSet::new(),
+                leeway_seconds: 0,
+                max_token_bytes: 32 * 1024,
+            }),
+            key_source: OidcKeySource::Provider(Arc::new(authenticator)),
+        })
+    }
+
     pub fn new(config: OidcConfig) -> Result<Self, OidcError> {
         validate_config(&config)?;
         let snapshot = Arc::new(OidcKeySnapshot {
@@ -398,6 +429,17 @@ impl OidcVerifier {
     fn validate_token_claims(&self, token: &str) -> Result<ValidatedClaims, OidcError> {
         if token.is_empty() || token.len() > self.config.max_token_bytes {
             return Err(OidcError::InvalidToken);
+        }
+        if let OidcKeySource::Provider(provider) = &self.key_source {
+            // A combined header, whitespace or a second scheme must never
+            // be interpreted as an opaque credential by a permissive host.
+            if !token.bytes().all(|b| b.is_ascii_graphic() && b != b',') {
+                return Err(OidcError::InvalidToken);
+            }
+            return provider
+                .verify(token, &self.config.issuer, &self.config.audiences[0])
+                .ok_or(OidcError::InvalidToken)?
+                .claims(&self.config.issuer);
         }
         let Ok(snapshot) = self.current_key_snapshot() else {
             // Name a malformed token before the missing keys.
@@ -738,6 +780,7 @@ impl OidcKeySnapshot {
 impl OidcVerifier {
     fn current_key_snapshot(&self) -> Result<Arc<OidcKeySnapshot>, OidcError> {
         let snapshot = match &self.key_source {
+            OidcKeySource::Provider(_) => return Err(OidcError::UnknownKey),
             OidcKeySource::Static(snapshot) => Arc::clone(snapshot),
             OidcKeySource::Refreshable(receiver) => receiver.borrow().clone(),
         };

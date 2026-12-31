@@ -807,6 +807,9 @@ fn key_proof() -> ConnectionConfig {
         transport: Default::default(),
         device_auth: DeviceAuth::KeyProof,
         proxy: None,
+        tls_client_certificate: None,
+        tls_client_key: None,
+        attachment_ticket_header: None,
     }
 }
 
@@ -1352,6 +1355,9 @@ async fn the_client_dials_through_a_connect_proxy_when_one_is_configured() {
             transport: Default::default(),
             device_auth: DeviceAuth::KeyProof,
             proxy: Some(format!("http://{proxy_address}")),
+            tls_client_certificate: None,
+            tls_client_key: None,
+            attachment_ticket_header: None,
         }))),
     )
     .await
@@ -1393,6 +1399,9 @@ async fn a_proxy_that_refuses_connect_is_a_retryable_transport_error() {
             transport: Default::default(),
             device_auth: DeviceAuth::KeyProof,
             proxy: Some(format!("http://{proxy_address}")),
+            tls_client_certificate: None,
+            tls_client_key: None,
+            attachment_ticket_header: None,
         }))),
     )
     .await
@@ -1433,6 +1442,9 @@ async fn a_proxy_that_requires_authentication_is_a_terminal_configuration_error(
             transport: Default::default(),
             device_auth: DeviceAuth::KeyProof,
             proxy: Some(format!("http://{proxy_address}")),
+            tls_client_certificate: None,
+            tls_client_key: None,
+            attachment_ticket_header: None,
         }))),
     )
     .await
@@ -1499,6 +1511,9 @@ async fn a_terminator_without_tls_1_3_is_named_and_retryable_under_key_proof_onl
             transport: Default::default(),
             device_auth,
             proxy: None,
+            tls_client_certificate: None,
+            tls_client_key: None,
+            attachment_ticket_header: None,
         });
         config.relay_url = format!(
             "wss://localhost:{}{PREFIX}/v1/tunnel/control",

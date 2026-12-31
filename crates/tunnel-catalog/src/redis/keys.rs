@@ -242,6 +242,14 @@ pub fn validate_redis_namespace(namespace: &str) -> Result<(), CatalogError> {
     Ok(())
 }
 
+/// Return the exact key prefix used by a Redis Cluster catalog partition.
+/// The namespace is placed inside one hash tag so all catalog keys land in
+/// the same slot.
+pub fn redis_partition_prefix(namespace: &str) -> Result<String, CatalogError> {
+    validate_redis_namespace(namespace)?;
+    Ok(format!("tunnel-catalog:{{{namespace}}}:"))
+}
+
 pub(super) fn is_fixture_namespace(namespace: &str) -> bool {
     namespace.starts_with("test-")
         || namespace.starts_with("fixture-")

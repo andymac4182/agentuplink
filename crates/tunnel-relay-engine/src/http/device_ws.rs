@@ -114,8 +114,10 @@ pub(super) async fn data(
         Ok(authentication) => authentication,
         Err(response) => return *response,
     };
-    let ticket = headers
-        .get(header::AUTHORIZATION)
+    let mut tickets = headers.get_all(header::AUTHORIZATION).iter();
+    let ticket = tickets
+        .next()
+        .filter(|_| tickets.next().is_none())
         .and_then(|value| value.to_str().ok())
         .and_then(|value| {
             value
@@ -124,7 +126,10 @@ pub(super) async fn data(
         })
         .unwrap_or("")
         .to_owned();
-    if ticket.is_empty() || ticket.len() > MAX_CONTROL_BYTES.saturating_sub(7) {
+    if ticket.is_empty()
+        || ticket.len() > MAX_CONTROL_BYTES.saturating_sub(7)
+        || !ticket.bytes().all(|b| b.is_ascii_graphic() && b != b',')
+    {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "DATA_TICKET_REQUIRED",

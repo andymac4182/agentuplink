@@ -62,6 +62,7 @@ pub const MAX_PROFILE_ID_LEN: usize = 64;
 #[derive(Clone, Default)]
 pub struct HttpForwardExports {
     exports: std::collections::BTreeMap<String, HttpForwardExport>,
+    embedded_http_mounts: Vec<EmbeddedHttpMount>,
     pub(super) interposer: Option<Arc<dyn HttpRelayInterposer>>,
     /// M3-11: the public origin protected-resource identifiers are built
     /// from.  Absent, a request's own authority is used.
@@ -76,6 +77,14 @@ impl core::fmt::Debug for HttpForwardExports {
         formatter
             .debug_struct("HttpForwardExports")
             .field("profiles", &self.exports.keys().collect::<Vec<_>>())
+            .field(
+                "embedded_http_mounts",
+                &self
+                    .embedded_http_mounts
+                    .iter()
+                    .map(EmbeddedHttpMount::path)
+                    .collect::<Vec<_>>(),
+            )
             .field("interposer", &self.interposer.is_some())
             .field("public_url", &self.public_url)
             .field("mount_prefix", &self.mount_prefix)
@@ -114,6 +123,32 @@ impl HttpForwardExports {
     pub fn with_public_url(mut self, url: &str) -> Result<Self, &'static str> {
         self.public_url = Some(authorization::validate_public_url(url)?);
         Ok(self)
+    }
+
+    /// Opt in to a disjoint set of literal fixed-target HTTP mounts for an
+    /// embedded relay. Every mount has its own OIDC verifier and fixed device
+    /// and service identifiers. This option is accepted only for embedded
+    /// relays and only when `http-proxy-v1` is the sole served profile.
+    ///
+    /// # Errors
+    /// The mount set is empty, overlaps a reserved relay path, overlaps
+    /// another mount, or was already configured.
+    pub fn with_embedded_http_mounts(
+        mut self,
+        mounts: Vec<EmbeddedHttpMount>,
+    ) -> Result<Self, &'static str> {
+        if !self.embedded_http_mounts.is_empty() {
+            return Err("embedded HTTP mounts are already configured");
+        }
+        crate::http::embedded_mount::validate_mounts(&mounts)?;
+        self.embedded_http_mounts = mounts;
+        Ok(self)
+    }
+
+    /// The fixed-target mounts configured for an embedded relay.
+    #[must_use]
+    pub fn embedded_http_mounts(&self) -> &[EmbeddedHttpMount] {
+        &self.embedded_http_mounts
     }
 
     /// The configured public origin, if any.

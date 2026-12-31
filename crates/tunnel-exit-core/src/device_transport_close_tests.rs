@@ -188,6 +188,11 @@ fn key_proof_transport() -> super::DeviceTransport {
     .with_no_client_auth();
     super::DeviceTransport {
         tls: std::sync::Arc::new(tls),
+        viewer_tls: None,
+        client_auth_origin: None,
+        gateway_origin: None,
+        gateway_credential_callback: None,
+        attachment_ticket_header: http::header::HeaderName::from_static("authorization"),
         key_proof: Some(std::sync::Arc::new(super::KeyProofIdentity {
             connector_id: "00000000-0000-4000-8000-000000000001".to_owned(),
             relay_hostname: "relay.example.test".to_owned(),

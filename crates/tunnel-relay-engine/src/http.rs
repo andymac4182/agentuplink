@@ -968,7 +968,7 @@ impl From<HttpStateFields> for HttpState {
 }
 
 // Calls copy the handle; only a test makes a second state of these.
-#[cfg_attr(test, derive(Clone))]
+#[derive(Clone)]
 pub(crate) struct HttpStateFields {
     /// Shared, so that a socket's task holds one pointer to it.
     pub(crate) handle: Arc<RelayHandle>,
@@ -1122,10 +1122,15 @@ pub fn consumer_router_with_peer_and_barriers(
         http_forward: http_forward.map(Arc::new),
         device_key_proof: None,
     });
-    let proxy_only = state
+    let embedded_http_mounts = state
         .http_forward
         .as_ref()
-        .is_some_and(|exports| crate::http::forward::is_http_proxy_only(exports));
+        .map_or(&[][..], |exports| exports.embedded_http_mounts());
+    let proxy_only = embedded_http_mounts.is_empty()
+        && state
+            .http_forward
+            .as_ref()
+            .is_some_and(|exports| crate::http::forward::is_http_proxy_only(exports));
     // `/version` rides with the health routes: wherever a relay answers
     // `/readyz` it also says which code it is.
     let health = health::router::<HttpState>(state.peer.clone(), readiness)
@@ -1145,7 +1150,7 @@ pub fn consumer_router_with_peer_and_barriers(
             .with_state(state)
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
     } else {
-        Router::new()
+        let router = Router::new()
             .merge(health)
             .route("/v1/devices", get(list_devices))
             .route("/v1/devices/{device}/services", get(list_services))
@@ -1154,16 +1159,6 @@ pub fn consumer_router_with_peer_and_barriers(
                 "/v1/devices/{device}/services/{service}/stream",
                 get(echo_stream),
             )
-            .route(
-                "/v1/devices/{device}/services/{service}/http/{*path}",
-                axum::routing::any(crate::http::forward::http_forward_route),
-            )
-            // M3-11: RFC 9728 protected-resource metadata for every
-            // `http-forward` route, at the path-inserted well-known location.
-            .route(
-                "/.well-known/oauth-protected-resource/v1/devices/{device}/services/{service}/http/{*path}",
-                get(crate::http::forward::authorization::protected_resource_metadata_route),
-            )
             // One URL for the descriptor and the upgrade, registered for every
             // method so the 405 is this route's own typed answer rather than the
             // router's fallback: the contract requires the filesystem error body
@@ -1171,11 +1166,29 @@ pub fn consumer_router_with_peer_and_barriers(
             .route(
                 "/v1/devices/{device}/services/{service}/fs",
                 axum::routing::any(crate::http::fs::fs_route),
-            )
+            );
+        let router = if embedded_http_mounts.is_empty() {
+            router
+                .route(
+                    "/v1/devices/{device}/services/{service}/http/{*path}",
+                    axum::routing::any(crate::http::forward::http_forward_route),
+                )
+                // M3-11: RFC 9728 protected-resource metadata for every
+                // `http-forward` route, at the path-inserted well-known location.
+                .route(
+                    "/.well-known/oauth-protected-resource/v1/devices/{device}/services/{service}/http/{*path}",
+                    get(crate::http::forward::authorization::protected_resource_metadata_route),
+                )
+        } else {
+            // A mounted proxy must not expose a second, dynamic HTTP target.
+            router
+        };
+        let router = router
             // A known path with an unserved method is a typed not-dispatched
             // rejection, so a GET/HEAD/OPTIONS shape at the POST-only echo route
             // is proven never to select, reselect or dispatch to an owner.
-            .method_not_allowed_fallback(method_not_allowed)
+            .method_not_allowed_fallback(method_not_allowed);
+        crate::http::embedded_mount::add_routes(router, &state, embedded_http_mounts)
             .with_state(state)
             .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
     }
@@ -1370,6 +1383,7 @@ fn device_routes_and_state(
 mod consumer;
 mod device_ws;
 mod discovery;
+pub(crate) mod embedded_mount;
 mod errors;
 mod peer_ingress;
 

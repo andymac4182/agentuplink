@@ -87,8 +87,9 @@ pub mod composition {
 }
 
 pub use actor::{
-    EmbeddedIngress, EmbeddedOptions, EmbeddedRequest, EmbeddedServeError, ListenerSocketOptions,
-    OwnershipSurrenderCheck, PeerListenerConfig, Relay, RelayError, RelayHandle, RunningRelay,
+    EmbeddedIngress, EmbeddedOptions, EmbeddedRequest, EmbeddedServeError,
+    EmbeddedViewerCertificateError, ListenerSocketOptions, OwnershipSurrenderCheck,
+    PeerListenerConfig, Relay, RelayError, RelayHandle, RunningRelay,
 };
 pub use cloudfront::CloudFrontOptions;
 pub use config::{
@@ -104,9 +105,9 @@ pub use consumer_write_diagnostics::{
 pub use extension::{MetricsText, NoExtension, RelayExtension};
 pub use health::RelayReadiness;
 pub use http::forward::{
-    HOP_AGGREGATE_BYTES, HTTP_FORWARD_PROFILE_CAPABILITY, HttpForwardExport, HttpForwardExports,
-    HttpRelayHoldPoint, HttpRelayInterposer, MAX_PROFILE_ID_LEN, PEER_HOP_WINDOW_BYTES,
-    PEER_HOP_WINDOW_RECORDS,
+    EmbeddedHttpMount, HOP_AGGREGATE_BYTES, HTTP_FORWARD_PROFILE_CAPABILITY, HttpForwardExport,
+    HttpForwardExports, HttpRelayHoldPoint, HttpRelayInterposer, MAX_PROFILE_ID_LEN,
+    PEER_HOP_WINDOW_BYTES, PEER_HOP_WINDOW_RECORDS,
 };
 #[cfg(feature = "test-hooks")]
 pub use http::fs::FS_PUMP_LOG_TARGET;

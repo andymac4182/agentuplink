@@ -24,6 +24,7 @@
 use std::sync::{Arc, OnceLock};
 
 use futures_util::{SinkExt, StreamExt};
+use http::header::HeaderName;
 use rustls::pki_types::CertificateDer;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -45,7 +46,10 @@ use url::Url;
 
 use crate::{
     CONTROL_SUBPROTOCOL, ClientError, ClientWebSocket, DATA_SUBPROTOCOL, PROTOCOL_MAJOR,
-    config::{ConnectionTransport, DeviceAuth, SessionConfig, SessionConfigError},
+    config::{
+        ConnectionTransport, DeviceAuth, SessionConfig, SessionConfigError,
+        validated_attachment_ticket_header,
+    },
     sanitize_error,
 };
 
@@ -71,11 +75,72 @@ pub struct KeyProofMaterial {
     pub signer: tunnel_identity::KeyProofSigner,
 }
 
+/// A separate TLS client identity for the WebSocket viewer connection.
+///
+/// This identity authenticates only the TLS connection to the configured
+/// relay origin. It does not replace the device's protocol key proof.
+#[derive(Clone)]
+pub struct ViewerTlsIdentity {
+    client_tls: Arc<rustls::ClientConfig>,
+}
+
+impl ViewerTlsIdentity {
+    /// Build an identity from a rustls client configuration with client
+    /// authentication configured.
+    #[must_use]
+    pub fn new(client_tls: Arc<rustls::ClientConfig>) -> Self {
+        Self { client_tls }
+    }
+}
+
+impl std::fmt::Debug for ViewerTlsIdentity {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ViewerTlsIdentity")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Which WebSocket upgrade is requesting an optional gateway credential.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GatewayHandshakeRole {
+    Control,
+    Data,
+}
+
+/// Synchronous credential provider called once for each WebSocket handshake
+/// on the configured relay origin. It returns a safe custom header name and
+/// value, or `None` when the handshake needs no gateway credential.
+pub type GatewayCredentialCallback =
+    Arc<dyn Fn(&Url, GatewayHandshakeRole) -> Option<(String, String)> + Send + Sync>;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct WebSocketOrigin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl WebSocketOrigin {
+    fn from_url(url: &Url) -> Option<Self> {
+        Some(Self {
+            scheme: url.scheme().to_owned(),
+            host: url.host_str()?.to_ascii_lowercase(),
+            port: url.port_or_known_default()?,
+        })
+    }
+}
+
 /// Everything `open_socket` needs besides the URL: the TLS configuration,
 /// the key-proof identity when that profile is in use, and the proxy.
 #[derive(Clone)]
 pub struct DeviceTransport {
     tls: Arc<rustls::ClientConfig>,
+    viewer_tls: Option<Arc<rustls::ClientConfig>>,
+    client_auth_origin: Option<WebSocketOrigin>,
+    gateway_origin: Option<WebSocketOrigin>,
+    gateway_credential_callback: Option<GatewayCredentialCallback>,
+    attachment_ticket_header: HeaderName,
     key_proof: Option<Arc<KeyProofIdentity>>,
     proxy: Option<(String, u16)>,
     transport: ConnectionTransport,
@@ -97,6 +162,11 @@ impl std::fmt::Debug for DeviceTransport {
             .debug_struct("DeviceTransport")
             .field("transport", &self.transport)
             .field("has_key_proof", &self.key_proof.is_some())
+            .field("has_viewer_tls_identity", &self.viewer_tls.is_some())
+            .field(
+                "has_gateway_credential_callback",
+                &self.gateway_credential_callback.is_some(),
+            )
             .field("has_proxy", &self.proxy.is_some())
             .finish_non_exhaustive()
     }
@@ -117,6 +187,11 @@ impl From<Arc<rustls::ClientConfig>> for DeviceTransport {
     fn from(tls: Arc<rustls::ClientConfig>) -> Self {
         Self {
             tls,
+            viewer_tls: None,
+            client_auth_origin: None,
+            gateway_origin: None,
+            gateway_credential_callback: None,
+            attachment_ticket_header: HeaderName::from_static("authorization"),
             key_proof: None,
             proxy: None,
             transport: ConnectionTransport::WebSocket,
@@ -142,6 +217,58 @@ impl DeviceTransport {
         tls: Arc<rustls::ClientConfig>,
         key_proof: Option<KeyProofMaterial>,
     ) -> Result<Self, ClientError> {
+        Self::from_session_config_with_viewer_identity(config, tls, key_proof, None)
+    }
+
+    /// Build a transport with a separate client identity for WebSocket TLS.
+    /// The viewer identity is sent only to the origin of `config.relay_url`;
+    /// the device key proof remains a separate, post-upgrade exchange.
+    pub fn from_session_config_with_viewer_identity(
+        config: &SessionConfig,
+        tls: Arc<rustls::ClientConfig>,
+        key_proof: Option<KeyProofMaterial>,
+        viewer_identity: Option<ViewerTlsIdentity>,
+    ) -> Result<Self, ClientError> {
+        config
+            .connection
+            .validate_gateway_options()
+            .map_err(ClientError::Config)?;
+        if config.connection.tls_client_certificate.is_some() && viewer_identity.is_none() {
+            return Err(ClientError::Config(SessionConfigError::Invalid(
+                "configured connection TLS client certificate has no loaded identity",
+            )));
+        }
+        if viewer_identity.is_some()
+            && (config.connection.transport != ConnectionTransport::WebSocket
+                || config.connection.device_auth != DeviceAuth::KeyProof)
+        {
+            return Err(ClientError::Config(SessionConfigError::Invalid(
+                "a viewer TLS identity requires WebSocket device_auth = \"key-proof\"",
+            )));
+        }
+        let client_auth_origin = viewer_identity
+            .as_ref()
+            .map(|_| {
+                Url::parse(&config.relay_url)
+                    .ok()
+                    .and_then(|url| WebSocketOrigin::from_url(&url))
+                    .ok_or(ClientError::Invalid(
+                        "relay_url has no usable origin for its TLS client certificate",
+                    ))
+            })
+            .transpose()?;
+        let gateway_origin = Url::parse(&config.relay_url)
+            .ok()
+            .and_then(|url| WebSocketOrigin::from_url(&url));
+        let viewer_tls = viewer_identity.map(|identity| identity.client_tls);
+        let attachment_ticket_header = config
+            .connection
+            .attachment_ticket_header
+            .as_deref()
+            .map(validated_attachment_ticket_header)
+            .transpose()
+            .map_err(ClientError::Config)?
+            .unwrap_or_else(|| HeaderName::from_static("authorization"));
         if config.connection.transport != ConnectionTransport::WebSocket {
             if config.connection.device_auth != DeviceAuth::Mtls {
                 return Err(ClientError::Config(SessionConfigError::Invalid(
@@ -165,6 +292,11 @@ impl DeviceTransport {
         match config.connection.device_auth {
             DeviceAuth::Mtls => Ok(Self {
                 tls,
+                viewer_tls,
+                client_auth_origin,
+                gateway_origin,
+                gateway_credential_callback: None,
+                attachment_ticket_header,
                 key_proof: None,
                 proxy,
                 transport: config.connection.transport,
@@ -201,6 +333,11 @@ impl DeviceTransport {
                     ))?;
                 Ok(Self {
                     tls,
+                    viewer_tls,
+                    client_auth_origin,
+                    gateway_origin,
+                    gateway_credential_callback: None,
+                    attachment_ticket_header,
                     key_proof: Some(Arc::new(KeyProofIdentity {
                         connector_id: config.device_id.clone(),
                         relay_hostname,
@@ -229,6 +366,60 @@ impl DeviceTransport {
 
     pub(crate) fn tls(&self) -> Arc<rustls::ClientConfig> {
         Arc::clone(&self.tls)
+    }
+
+    /// TLS configuration for this URL. The viewer identity is used only for
+    /// the exact configured WebSocket origin, including its effective port.
+    pub(crate) fn tls_for_url(&self, url: &Url) -> Arc<rustls::ClientConfig> {
+        if self.is_allowed_client_auth_origin(url)
+            && let Some(tls) = &self.viewer_tls
+        {
+            return Arc::clone(tls);
+        }
+        self.tls()
+    }
+
+    /// Whether this URL is the one origin allowed to receive the viewer
+    /// client certificate configured for the device transport.
+    pub(crate) fn is_allowed_client_auth_origin(&self, url: &Url) -> bool {
+        self.client_auth_origin
+            .as_ref()
+            .is_some_and(|origin| WebSocketOrigin::from_url(url).as_ref() == Some(origin))
+    }
+
+    /// Header used to carry a data attachment ticket on a WebSocket upgrade.
+    pub(crate) fn attachment_ticket_header(&self) -> &HeaderName {
+        &self.attachment_ticket_header
+    }
+
+    /// Add a per-handshake gateway credential provider. Its credentials are
+    /// requested only for the configured relay origin and are never reused
+    /// across control, data, or replacement socket handshakes.
+    #[must_use]
+    pub fn with_gateway_credential_callback(mut self, callback: GatewayCredentialCallback) -> Self {
+        self.gateway_credential_callback = Some(callback);
+        self
+    }
+
+    pub(crate) fn gateway_credential(
+        &self,
+        url: &Url,
+        base_subprotocol: &str,
+    ) -> Option<(String, String)> {
+        let origin = self.gateway_origin.as_ref()?;
+        if url.scheme() != "wss" || &WebSocketOrigin::from_url(url)? != origin {
+            return None;
+        }
+        let role = if base_subprotocol == CONTROL_SUBPROTOCOL {
+            GatewayHandshakeRole::Control
+        } else if base_subprotocol == DATA_SUBPROTOCOL {
+            GatewayHandshakeRole::Data
+        } else {
+            return None;
+        };
+        self.gateway_credential_callback
+            .as_ref()
+            .and_then(|callback| callback(url, role))
     }
 
     #[cfg(all(test, feature = "masque"))]
@@ -492,7 +683,10 @@ fn proxy_status(head: &[u8]) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DeviceTransport, proxy_status};
+    use super::{
+        Arc, DATA_SUBPROTOCOL, DeviceTransport, KeyProofIdentity, Url, WebSocketOrigin,
+        proxy_status,
+    };
     use futures_util::{SinkExt as _, StreamExt as _};
     use tokio::{io::AsyncReadExt as _, io::AsyncWriteExt as _, net::TcpListener};
     use tokio_tungstenite::tungstenite::{self, Message};
@@ -535,6 +729,60 @@ mod tests {
             .await
             .expect("answer");
         let _ = tokio::io::copy_bidirectional(&mut client, &mut relay).await;
+    }
+
+    fn empty_client_tls() -> Arc<rustls::ClientConfig> {
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        )
+    }
+
+    #[test]
+    fn viewer_tls_is_origin_bound_and_keeps_the_device_key_proof() {
+        use tunnel_protocol::device_proof::DATA_KEY_PROOF_SUBPROTOCOL;
+
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_65).expect("device key");
+        let der = rustls::pki_types::PrivateKeyDer::Pkcs8(key.serialize_der().into());
+        let mut transport = DeviceTransport::from(empty_client_tls());
+        transport.key_proof = Some(Arc::new(KeyProofIdentity {
+            connector_id: "device-test".to_owned(),
+            relay_hostname: "relay.example.test".to_owned(),
+            chain: vec![vec![0x30, 0x00]],
+            signer: tunnel_identity::KeyProofSigner::new(&der).expect("device signer"),
+        }));
+        let viewer_tls = empty_client_tls();
+        transport.viewer_tls = Some(Arc::clone(&viewer_tls));
+        transport.client_auth_origin = WebSocketOrigin::from_url(
+            &Url::parse("wss://relay.example.test/v1/tunnel/control").expect("origin"),
+        );
+
+        let data = Url::parse("wss://relay.example.test/v1/tunnel/data").expect("data URL");
+        let other_port =
+            Url::parse("wss://relay.example.test:4431/v1/tunnel/data").expect("other port URL");
+        let other_host =
+            Url::parse("wss://other.example.test/v1/tunnel/data").expect("other host URL");
+        let other_scheme =
+            Url::parse("ws://relay.example.test/v1/tunnel/data").expect("other scheme URL");
+
+        assert!(transport.is_allowed_client_auth_origin(&data));
+        assert!(Arc::ptr_eq(&transport.tls_for_url(&data), &viewer_tls));
+        assert!(!transport.is_allowed_client_auth_origin(&other_port));
+        assert!(!transport.is_allowed_client_auth_origin(&other_host));
+        assert!(!transport.is_allowed_client_auth_origin(&other_scheme));
+        assert!(Arc::ptr_eq(
+            &transport.tls_for_url(&other_port),
+            &transport.tls
+        ));
+        assert_eq!(
+            transport.subprotocol(DATA_SUBPROTOCOL),
+            DATA_KEY_PROOF_SUBPROTOCOL
+        );
     }
 
     /// M6-C846: a socket dialled directly or through a proxy is watched only

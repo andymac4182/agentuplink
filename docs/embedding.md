@@ -1,5 +1,11 @@
 # Embedding the relay in Node and the client in Electron
 
+Rust hosts can also use [caller verification](caller-authentication.md),
+[ingress policy](embedded-ingress-policy.md) and [fixed HTTP mounts](embedded-http-mounts.md).
+The [gateway client options](exit-gateway.md) let an exit present a separate
+viewer identity while keeping its device proof. These Rust APIs do not
+change the Node addon's default authentication.
+
 Status: the E1 task rows in [tasks.md](tasks.md) say what is implemented,
 verified and still open. Dated run identifiers in this document are historical
 evidence and do not imply current hosted verification. The current checkout is

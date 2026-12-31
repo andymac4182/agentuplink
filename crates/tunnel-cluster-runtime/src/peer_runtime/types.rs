@@ -1220,6 +1220,11 @@ pub fn forwarded_consumer_bearer(
     bearer: &str,
     owner: OwnerToken,
 ) -> Result<ForwardedConsumerBearer, PeerRuntimeError> {
+    if tunnel_catalog::is_request_credential(bearer) {
+        return Err(PeerRuntimeError::Membership(
+            "request-local caller requires a local owner".into(),
+        ));
+    }
     ForwardedConsumerBearer::new(bearer, owner)
         .map_err(|error| PeerRuntimeError::Membership(error.to_string()))
 }

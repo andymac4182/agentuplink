@@ -8,7 +8,7 @@
 //! same ticket can be presented again. This stage is apart from the request
 //! so that a caller can tell the two.
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
@@ -113,7 +113,7 @@ async fn connect(
         Host::Ipv4(address) => ServerName::from(std::net::IpAddr::from(address)),
         Host::Ipv6(address) => ServerName::from(std::net::IpAddr::from(address)),
     };
-    let connector = tokio_rustls::TlsConnector::from(Arc::clone(&transport.tls()));
+    let connector = tokio_rustls::TlsConnector::from(transport.tls_for_url(url));
     Ok(connector
         .connect(name, tcp)
         .await
@@ -124,6 +124,7 @@ async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
     use tokio::{
         io::{AsyncReadExt as _, AsyncWriteExt as _},
         net::TcpListener,

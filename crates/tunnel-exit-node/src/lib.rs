@@ -44,7 +44,7 @@ pub use config::FsExportSettings;
 use config::{ExportKind, RuntimeConfig};
 use credentials::{
     CredentialError, load_client_config_for_profile, load_embedded_key_proof_client_config,
-    pinned_or_read,
+    load_viewer_tls_client_config, pinned_or_read,
 };
 pub use http_proxy::HttpProxyConfig;
 use std::{error::Error, fmt, sync::atomic::AtomicBool, time::Duration};
@@ -178,14 +178,19 @@ fn build_device_transport(
             let signer = credentials
                 .direct_key_proof_signer()
                 .map_err(ClientError::Credential)?;
+            let viewer_tls =
+                load_viewer_tls_client_config(&config.connection, credentials.server_ca_pem())
+                    .map_err(ClientError::Credential)?
+                    .map(tunnel_exit_core::ViewerTlsIdentity::new);
             let mut pinned = config.credentials.clone();
             pinned.pinned = Some(credentials);
             let tls =
                 load_embedded_key_proof_client_config(&pinned).map_err(ClientError::Credential)?;
-            tunnel_exit_core::DeviceTransport::from_session_config(
+            tunnel_exit_core::DeviceTransport::from_session_config_with_viewer_identity(
                 session_config,
                 tls,
                 Some(tunnel_exit_core::KeyProofMaterial { chain, signer }),
+                viewer_tls,
             )
             .map_err(ClientError::from)
         }

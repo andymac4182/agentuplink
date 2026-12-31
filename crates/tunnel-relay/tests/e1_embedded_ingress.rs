@@ -536,7 +536,15 @@ async fn start_http_forward(profile: &str, drop_request_headers: &[&str]) -> For
         &jsonwebtoken::EncodingKey::from_ed_der(signing.serialized_der()),
     )
     .expect("consumer token");
+    start_http_forward_with_verifier(profile, drop_request_headers, verifier, token).await
+}
 
+async fn start_http_forward_with_verifier(
+    profile: &str,
+    drop_request_headers: &[&str],
+    verifier: Arc<OidcVerifier>,
+    token: String,
+) -> ForwardFixture {
     let (device, device_key_proof) = device_and_proof_config();
     let service_id = Uuid::new_v4();
     let now = Utc::now();
@@ -1599,4 +1607,160 @@ async fn key_proof_cost() {
         started.elapsed(),
         summary(all)
     );
+}
+
+#[tokio::test]
+async fn verified_host_context_uses_the_real_http_admission_path() {
+    use tunnel_catalog::{RequestCredentials, VerifiedCaller};
+
+    // Only the host can install this extension after verifying its peer.
+    #[derive(Clone)]
+    struct Peer(&'static str);
+    let (credentials, verifier) =
+        RequestCredentials::new(FORWARD_ISSUER, FORWARD_AUDIENCE).unwrap();
+    let forward =
+        start_http_forward_with_verifier("mcp-2026-07-28", &[], Arc::new(verifier), String::new())
+            .await;
+    let router = ingress(&forward.fixture)
+        .with_caller_context(credentials, |mut head| async move {
+            let Peer(scope) = head
+                .extensions
+                .remove::<Peer>()
+                .ok_or(StatusCode::UNAUTHORIZED)?;
+            Ok((
+                head,
+                Some(VerifiedCaller::new(
+                    FORWARD_SUBJECT,
+                    [scope.to_owned()],
+                    Utc::now() + ChronoDuration::seconds(30),
+                )),
+            ))
+        })
+        .router();
+    let send = async |scope: Option<&'static str>, extra: &[(&str, &str)]| {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(format!("{}/mcp", forward.route))
+            .header("host", HOSTNAME)
+            .header("content-type", "application/json")
+            .header("accept", "application/json, text/event-stream")
+            .header("mcp-protocol-version", "2026-07-28")
+            .header("mcp-method", "tools/list")
+            .header("content-length", "2");
+        if let Some(scope) = scope {
+            request = request.extension(Peer(scope));
+        }
+        for (name, value) in extra {
+            request = request.header(*name, *value);
+        }
+        timeout(
+            BUDGET,
+            router
+                .clone()
+                .oneshot(request.body(Body::from("{}")).unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .status()
+    };
+    let allowed = Some(tunnel_relay::HTTP_FORWARD_OPERATION);
+    assert_eq!(
+        send(None, &[("x-user", FORWARD_SUBJECT)]).await,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(send(Some("devices:read"), &[]).await, StatusCode::FORBIDDEN);
+    for name in ["authorization", "proxy-authorization", "cookie"] {
+        assert_eq!(
+            send(allowed, &[(name, "unexpected")]).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        send(
+            allowed,
+            &[("authorization", "one"), ("authorization", "two")]
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+    // The request passed the admission and profile gates. No exit is attached.
+    assert_eq!(send(allowed, &[]).await, StatusCode::SERVICE_UNAVAILABLE);
+    forward.fixture.running.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn custom_ticket_field_is_exclusive_and_only_for_the_data_upgrade() {
+    let fixture = start(Some(PREFIX), 8).await;
+    for reserved in [
+        "authorization",
+        "cookie",
+        "x-forwarded-for",
+        "X-Real-IP",
+        "x-user",
+        "x-other\n",
+    ] {
+        assert!(
+            ingress(&fixture)
+                .with_attachment_ticket_header(reserved)
+                .is_err()
+        );
+    }
+    const FIELD: &str = "x-example-attachment";
+    // An identity installed by the host transport must not select
+    // direct mTLS or bypass key proof on either embedded socket.
+    let peer = tunnel_transport::leaf_identity_from_der(fixture.device.der.as_ref()).unwrap();
+    let ingress = ingress(&fixture)
+        .with_attachment_ticket_header(FIELD)
+        .unwrap()
+        .with_request_filter(move |head| {
+            head.extensions.insert(peer.clone());
+            Ok(())
+        });
+    let (io, _served) = hand_in(&ingress);
+    let mut control = upgrade(io, "/tunnel/v1/tunnel/control").await.unwrap();
+    let welcome = prove_and_register(&mut control, &fixture.device).await;
+    let ticket = HeaderValue::from_str(&format!("Bearer {}", welcome.attachment_ticket)).unwrap();
+    let connect = async |names: &[&'static str]| {
+        let (io, _served) = hand_in(&ingress);
+        let mut request = format!("ws://{HOSTNAME}/tunnel/v1/tunnel/data")
+            .into_client_request()
+            .unwrap();
+        request.headers_mut().insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static(DATA_KEY_PROOF_SUBPROTOCOL),
+        );
+        for name in names {
+            request.headers_mut().append(*name, ticket.clone());
+        }
+        timeout(BUDGET, client_async(request, io)).await.unwrap()
+    };
+    for names in [
+        &[][..],
+        &["authorization"],
+        &[FIELD, FIELD],
+        &[FIELD, "authorization"],
+    ] {
+        assert_eq!(refused_status(connect(names).await.unwrap_err()), 401);
+    }
+    let response = ingress
+        .router()
+        .oneshot(
+            Request::builder()
+                .uri("/tunnel/livez")
+                .header(FIELD, "unexpected")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let (mut data, _) = connect(&[FIELD]).await.unwrap();
+    prove(
+        &mut data,
+        &fixture.device,
+        DeviceProofRole::Data,
+        Some(&welcome.attachment_ticket),
+    )
+    .await;
 }

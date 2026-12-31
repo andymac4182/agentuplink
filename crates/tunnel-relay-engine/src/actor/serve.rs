@@ -34,13 +34,15 @@ pub(super) fn drop_embedded_request_headers(router: Router, names: &[String]) ->
         .iter()
         .filter_map(|name| axum::http::HeaderName::from_bytes(name.as_bytes()).ok())
         .collect();
-    if names.is_empty() {
-        return router;
-    }
     router.layer(axum::middleware::map_request(
         move |mut request: axum::extract::Request| {
             let names = Arc::clone(&names);
             async move {
+                // An outer transport can attach its own peer identity. It is
+                // never the embedded device's proof of possession.
+                request
+                    .extensions_mut()
+                    .remove::<tunnel_transport::TlsIdentity>();
                 for name in names.iter() {
                     request.headers_mut().remove(name);
                 }
@@ -247,6 +249,31 @@ pub enum EmbeddedServeError {
     Transport(tunnel_transport::TransportError),
 }
 
+/// Why the RFC 9440 viewer-certificate fields on an embedded request could
+/// not be parsed as one bounded leaf-first certificate chain.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum EmbeddedViewerCertificateError {
+    /// No `Client-Cert` field was present.
+    MissingLeaf,
+    /// More than one `Client-Cert` field was present.
+    DuplicateLeaf,
+    /// A field was not a strict RFC 9440 byte sequence or byte-sequence list.
+    MalformedField,
+    /// The field values exceeded the encoded or decoded byte budget.
+    TooLarge,
+    /// The chain had more certificates than the protocol accepts.
+    TooManyCertificates,
+}
+
+impl std::fmt::Display for EmbeddedViewerCertificateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "invalid viewer certificate fields ({self:?})")
+    }
+}
+
+impl std::error::Error for EmbeddedViewerCertificateError {}
+
 impl std::fmt::Display for EmbeddedServeError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -277,6 +304,79 @@ impl EmbeddedRequest {
 }
 
 impl EmbeddedIngress {
+    /// Add a synchronous request policy before the relay's route handlers.
+    ///
+    /// The policy sees request metadata and extensions, but not the body. A
+    /// refusal returns the supplied status without dispatching the request.
+    /// This hook is intended for fast checks and sanitization; it must not
+    /// block. It is applied to both plain requests and requests served through
+    /// [`Self::serve_io`]. It does not add or replace device key proof.
+    /// For an embedded relay, this hook runs before the configured header-drop
+    /// layer; remove any fields it consumes before returning `Ok(())`.
+    ///
+    /// A host may insert its own typed origin-authentication extension before
+    /// dispatching into this router, then check that extension here. Raw
+    /// headers, including RFC 9440 certificate fields, do not authenticate a
+    /// hop or a device by themselves.
+    #[must_use]
+    pub fn with_request_filter<F>(mut self, filter: F) -> Self
+    where
+        F: Fn(&mut axum::http::request::Parts) -> Result<(), axum::http::StatusCode>
+            + Clone
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.router = self.router.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let filter = filter.clone();
+                async move {
+                    use axum::response::IntoResponse as _;
+
+                    let (mut parts, body) = request.into_parts();
+                    let method = parts.method.clone();
+                    let uri = parts.uri.clone();
+                    if let Err(status) = filter(&mut parts) {
+                        if status.is_client_error() || status.is_server_error() {
+                            return status.into_response();
+                        }
+                        return axum::http::StatusCode::FORBIDDEN.into_response();
+                    }
+                    if parts.method != method || parts.uri != uri {
+                        return axum::http::StatusCode::BAD_REQUEST.into_response();
+                    }
+                    next.run(axum::extract::Request::from_parts(parts, body))
+                        .await
+                }
+            },
+        ));
+        self
+    }
+
+    /// Parse the standard RFC 9440 `Client-Cert` and `Client-Cert-Chain`
+    /// fields into a bounded, leaf-first DER chain.
+    ///
+    /// Parsing does not authenticate the origin hop, verify the certificate
+    /// chain, establish device identity, or replace the embedded device key
+    /// proof. Call this only after the host's own origin-authentication check,
+    /// verify the returned chain against the intended CA, match the verified
+    /// identity to deployment policy, and remove the raw fields before any
+    /// downstream handler can observe them. Malformed or oversized input is
+    /// an error and must fail closed.
+    pub fn parse_rfc9440_viewer_certificate_chain(
+        headers: &axum::http::HeaderMap,
+    ) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, EmbeddedViewerCertificateError>
+    {
+        crate::http::cloudfront::parse_rfc9440_certificate_chain(headers)
+    }
+
+    /// Remove the standard RFC 9440 viewer-certificate fields from a request
+    /// after the host has parsed, verified and authorized them.
+    pub fn remove_rfc9440_viewer_certificate_headers(headers: &mut axum::http::HeaderMap) {
+        headers.remove("client-cert");
+        headers.remove("client-cert-chain");
+    }
+
     /// The path prefix every route of [`Self::router`] is mounted under
     /// (`embedded.path_prefix`), for example `/tunnel`; empty when the relay
     /// is mounted at the root.  It never ends with `/`, so
@@ -1019,15 +1119,17 @@ impl Relay {
             }
             // Library callers can supply an export set without ServeConfig.
             // Refuse an ambiguous catch-all before taking an owner fence.
-            if exports
+            let embedded = matches!(&listeners, PublicListeners::Embedded(_));
+            let has_embedded_http_mounts = !exports.embedded_http_mounts().is_empty();
+            let has_proxy_profile = exports
                 .profile_ids()
-                .any(|id| id == tunnel_http_forward::proxy::PROFILE_ID)
-                && (!http::forward::is_http_proxy_only(exports)
-                    || matches!(&listeners, PublicListeners::Embedded(_)))
+                .any(|id| id == tunnel_http_forward::proxy::PROFILE_ID);
+            let proxy_only = http::forward::is_http_proxy_only(exports);
+            if (has_proxy_profile && (!proxy_only || embedded != has_embedded_http_mounts))
+                || (has_embedded_http_mounts && (!embedded || !proxy_only))
             {
                 return Err(RelayError::Config(
-                    "http-proxy-v1 requires a dedicated consumer listener with no other profiles"
-                        .into(),
+                    "http-proxy-v1 requires a dedicated listener, and fixed HTTP mounts require an embedded relay with no other profiles".into(),
                 ));
             }
         }
@@ -1509,5 +1611,57 @@ impl Relay {
         limits: RelayLimits,
     ) -> Router {
         http::router(handle, catalog, oidc, limits)
+    }
+}
+
+#[cfg(test)]
+mod embedded_ingress_policy_tests {
+    use super::*;
+    use axum::{body::Body, http::Request, routing::get};
+    use tower::ServiceExt as _;
+
+    fn ingress() -> EmbeddedIngress {
+        EmbeddedIngress {
+            router: Router::new().route("/test", get(|| async { "reached" })),
+            path_prefix: Arc::from(""),
+            cancel: CancellationToken::new(),
+            connections: Arc::new(tokio::sync::Semaphore::new(2)),
+            timeouts: tunnel_transport::ListenerTimeouts::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn request_filter_refuses_before_the_relay_route() {
+        let ingress = ingress().with_request_filter(|parts| {
+            if parts.headers.contains_key("x-deny") {
+                Err(axum::http::StatusCode::FORBIDDEN)
+            } else {
+                Ok(())
+            }
+        });
+        let request = Request::builder()
+            .uri("/test")
+            .header("x-deny", "present")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = ingress.router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn request_filter_allows_a_request_after_sanitizing_parts() {
+        let ingress = ingress().with_request_filter(|parts| {
+            parts.headers.remove("x-untrusted");
+            Ok(())
+        });
+        let request = Request::builder()
+            .uri("/test")
+            .header("x-untrusted", "ignored")
+            .body(Body::empty())
+            .unwrap();
+
+        let response = ingress.router().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
     }
 }

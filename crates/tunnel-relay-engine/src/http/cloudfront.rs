@@ -29,10 +29,128 @@ const CLIENT_CERT_CHAIN: &str = "client-cert-chain";
 /// The CloudFront passthrough limit is four certificates including the leaf.
 const MAX_CHAIN_CERTIFICATES: usize = tunnel_transport::MAX_KEY_PROOF_CHAIN;
 
+/// Keep the public RFC 9440 parser within the same aggregate DER budget as
+/// the device key-proof verifier (the transport crate does not export it).
+const MAX_DECODED_CERTIFICATE_BYTES: usize = 16 * 1024;
+
 /// Bound all raw certificate-header bytes before decoding any value.  This is
 /// deliberately below the listener header-list limits and keeps one request's
 /// temporary DER and base64 buffers bounded even when a proxy is misconfigured.
 const MAX_ENCODED_CERTIFICATE_BYTES: usize = 32 * 1024;
+
+/// Parse RFC 9440's standard structured-field certificate headers without
+/// applying any provider-specific escaping or trust assumptions.
+pub(crate) fn parse_rfc9440_certificate_chain(
+    headers: &HeaderMap,
+) -> Result<Vec<CertificateDer<'static>>, crate::actor::EmbeddedViewerCertificateError> {
+    use crate::actor::EmbeddedViewerCertificateError as Error;
+
+    let mut leaves = headers.get_all(CLIENT_CERT).iter();
+    let leaf = leaves.next().ok_or(Error::MissingLeaf)?;
+    if leaves.next().is_some() {
+        return Err(Error::DuplicateLeaf);
+    }
+
+    let mut encoded_total = 0usize;
+    let mut decoded_total = 0usize;
+    add_rfc9440_encoded_bytes(&mut encoded_total, leaf.as_bytes())?;
+    let leaf_der = decode_rfc9440_byte_sequence(trim_ows(leaf.as_bytes()))?;
+    add_rfc9440_decoded_bytes(&mut decoded_total, leaf_der.len())?;
+
+    let mut chain = Vec::with_capacity(MAX_CHAIN_CERTIFICATES);
+    chain.push(CertificateDer::from(leaf_der));
+    for value in headers.get_all(CLIENT_CERT_CHAIN).iter() {
+        add_rfc9440_encoded_bytes(&mut encoded_total, value.as_bytes())?;
+        for_each_rfc9440_chain_item(value.as_bytes(), |item| {
+            if chain.len() == MAX_CHAIN_CERTIFICATES {
+                return Err(Error::TooManyCertificates);
+            }
+            let der = decode_rfc9440_byte_sequence(item)?;
+            add_rfc9440_decoded_bytes(&mut decoded_total, der.len())?;
+            chain.push(CertificateDer::from(der));
+            Ok(())
+        })?;
+    }
+    Ok(chain)
+}
+
+fn add_rfc9440_encoded_bytes(
+    total: &mut usize,
+    bytes: &[u8],
+) -> Result<(), crate::actor::EmbeddedViewerCertificateError> {
+    use crate::actor::EmbeddedViewerCertificateError as Error;
+
+    *total = total.checked_add(bytes.len()).ok_or(Error::TooLarge)?;
+    if *total > MAX_ENCODED_CERTIFICATE_BYTES {
+        Err(Error::TooLarge)
+    } else {
+        Ok(())
+    }
+}
+
+fn add_rfc9440_decoded_bytes(
+    total: &mut usize,
+    bytes: usize,
+) -> Result<(), crate::actor::EmbeddedViewerCertificateError> {
+    use crate::actor::EmbeddedViewerCertificateError as Error;
+
+    *total = total.checked_add(bytes).ok_or(Error::TooLarge)?;
+    if *total > MAX_DECODED_CERTIFICATE_BYTES {
+        Err(Error::TooLarge)
+    } else {
+        Ok(())
+    }
+}
+
+fn for_each_rfc9440_chain_item(
+    value: &[u8],
+    mut visit: impl FnMut(&[u8]) -> Result<(), crate::actor::EmbeddedViewerCertificateError>,
+) -> Result<(), crate::actor::EmbeddedViewerCertificateError> {
+    use crate::actor::EmbeddedViewerCertificateError as Error;
+
+    if trim_ows(value).is_empty() {
+        // RFC 8941 permits an empty structured list. That represents an
+        // absent intermediate chain and leaves the leaf in Client-Cert.
+        return Ok(());
+    }
+    let mut start = 0usize;
+    loop {
+        let end = start
+            + value[start..]
+                .iter()
+                .position(|byte| *byte == b',')
+                .unwrap_or(value.len() - start);
+        let item = trim_ows(&value[start..end]);
+        if item.is_empty() {
+            return Err(Error::MalformedField);
+        }
+        visit(item)?;
+        if end == value.len() {
+            return Ok(());
+        }
+        start = end + 1;
+        if start == value.len() {
+            return Err(Error::MalformedField);
+        }
+    }
+}
+
+fn decode_rfc9440_byte_sequence(
+    value: &[u8],
+) -> Result<Vec<u8>, crate::actor::EmbeddedViewerCertificateError> {
+    use crate::actor::EmbeddedViewerCertificateError as Error;
+
+    if value.len() < 3 || value[0] != b':' || value[value.len() - 1] != b':' {
+        return Err(Error::MalformedField);
+    }
+    let encoded = &value[1..value.len() - 1];
+    if encoded.is_empty() {
+        return Err(Error::MalformedField);
+    }
+    // RFC 8941 byte sequences use standard padded base64. In particular,
+    // this path does not URL-decode or accept provider-specific escapes.
+    STANDARD.decode(encoded).map_err(|_| Error::MalformedField)
+}
 
 /// Add the viewer-certificate middleware to a router.
 ///
@@ -305,5 +423,95 @@ mod tests {
             HeaderValue::try_from(oversized).unwrap(),
         );
         assert!(certificate_chain(&headers).is_err());
+    }
+
+    #[test]
+    fn generic_rfc9440_parser_accepts_split_chain_fields_in_order() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CLIENT_CERT, HeaderValue::from_static(":MAA=:"));
+        headers.append(CLIENT_CERT_CHAIN, HeaderValue::from_static(":T0s=:"));
+        headers.append(CLIENT_CERT_CHAIN, HeaderValue::from_static(" :Q0E=:"));
+
+        let chain = parse_rfc9440_certificate_chain(&headers).unwrap();
+        assert_eq!(chain.len(), 3);
+        assert_eq!(chain[0].as_ref(), &[0x30, 0]);
+        assert_eq!(chain[1].as_ref(), b"OK");
+        assert_eq!(chain[2].as_ref(), b"CA");
+    }
+
+    #[test]
+    fn generic_rfc9440_parser_accepts_an_empty_optional_chain_list() {
+        let mut headers = HeaderMap::new();
+        headers.insert(CLIENT_CERT, HeaderValue::from_static(":MAA=:"));
+        headers.insert(CLIENT_CERT_CHAIN, HeaderValue::from_static(""));
+
+        let chain = parse_rfc9440_certificate_chain(&headers).unwrap();
+        assert_eq!(chain.len(), 1);
+        assert_eq!(chain[0].as_ref(), &[0x30, 0]);
+    }
+
+    #[test]
+    fn generic_rfc9440_parser_fails_closed_on_malformed_or_ambiguous_fields() {
+        use crate::actor::EmbeddedViewerCertificateError as Error;
+
+        let mut headers = HeaderMap::new();
+        assert!(matches!(
+            parse_rfc9440_certificate_chain(&headers),
+            Err(Error::MissingLeaf)
+        ));
+
+        headers.insert(CLIENT_CERT, HeaderValue::from_static(":MAA=:"));
+        headers.append(CLIENT_CERT, HeaderValue::from_static(":MAA=:"));
+        assert!(matches!(
+            parse_rfc9440_certificate_chain(&headers),
+            Err(Error::DuplicateLeaf)
+        ));
+
+        for invalid in [":MAA:", ":MAA=;foo:", ":MAA%3D:", "::", ":MAA=:,"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(CLIENT_CERT, HeaderValue::from_static(":MAA=:"));
+            headers.insert(CLIENT_CERT_CHAIN, HeaderValue::try_from(invalid).unwrap());
+            assert!(
+                parse_rfc9440_certificate_chain(&headers).is_err(),
+                "{invalid}"
+            );
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CLIENT_CERT, HeaderValue::from_static(":MAA=:"));
+        headers.insert(
+            CLIENT_CERT_CHAIN,
+            HeaderValue::from_static(":MAA=:, :MAA=:, :MAA=:, :MAA=:"),
+        );
+        assert!(matches!(
+            parse_rfc9440_certificate_chain(&headers),
+            Err(Error::TooManyCertificates)
+        ));
+    }
+
+    #[test]
+    fn generic_rfc9440_parser_bounds_encoded_and_decoded_chain_bytes() {
+        use crate::actor::EmbeddedViewerCertificateError as Error;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(CLIENT_CERT, HeaderValue::from_static(":MAA=:"));
+        let oversized = ":".to_owned() + &"A".repeat(MAX_ENCODED_CERTIFICATE_BYTES) + ":";
+        headers.insert(CLIENT_CERT_CHAIN, HeaderValue::try_from(oversized).unwrap());
+        assert!(matches!(
+            parse_rfc9440_certificate_chain(&headers),
+            Err(Error::TooLarge)
+        ));
+
+        let oversized_der = vec![b'a'; MAX_DECODED_CERTIFICATE_BYTES + 1];
+        let encoded = STANDARD.encode(oversized_der);
+        headers.insert(
+            CLIENT_CERT,
+            HeaderValue::try_from(format!(":{encoded}:")).unwrap(),
+        );
+        headers.remove(CLIENT_CERT_CHAIN);
+        assert!(matches!(
+            parse_rfc9440_certificate_chain(&headers),
+            Err(Error::TooLarge)
+        ));
     }
 }

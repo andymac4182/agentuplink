@@ -237,6 +237,9 @@ impl Deployment {
                 transport: Default::default(),
                 device_auth: DeviceAuth::KeyProof,
                 proxy: None,
+                tls_client_certificate: None,
+                tls_client_key: None,
+                attachment_ticket_header: None,
             },
             reconnect: ReconnectConfig {
                 enabled: true,

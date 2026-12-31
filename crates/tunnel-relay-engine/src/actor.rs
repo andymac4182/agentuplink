@@ -234,6 +234,7 @@ async fn queue_maintenance_tick(tx: &mpsc::Sender<Command>, pending: &AtomicBool
     true
 }
 
+mod caller_context;
 mod completion;
 mod dispatch;
 mod handle;
@@ -245,6 +246,7 @@ mod serve;
 mod session;
 mod supervisor;
 mod teardown;
+mod ticket_header;
 
 use self::completion::*;
 pub(crate) use self::handle::*;
@@ -256,8 +258,9 @@ use self::teardown::*;
 
 pub use self::handle::RelayHandle;
 pub use self::serve::{
-    EmbeddedIngress, EmbeddedOptions, EmbeddedRequest, EmbeddedServeError, ListenerSocketOptions,
-    PeerListenerConfig, PublicListeners, Relay, RunningRelay,
+    EmbeddedIngress, EmbeddedOptions, EmbeddedRequest, EmbeddedServeError,
+    EmbeddedViewerCertificateError, ListenerSocketOptions, PeerListenerConfig, PublicListeners,
+    Relay, RunningRelay,
 };
 pub use self::session::{RelayError, scheduled_rotations_preparing};
 

@@ -446,10 +446,14 @@ pub(super) fn refused_consumer_token_response(message: &'static str) -> Response
 }
 
 pub(super) fn bearer(headers: &HeaderMap) -> &str {
-    headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return "";
+    };
+    if values.next().is_some() {
+        return "";
+    }
+    value.to_str().unwrap_or("")
 }
 
 // Called after OIDC validation; peer envelopes carry the raw token and the
