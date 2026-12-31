@@ -9,12 +9,14 @@ diagnostics, never the private fixture, raw RDB, ACL or signed approval contents
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import selectors
+import shutil
 import signal
 import socket
 import subprocess
@@ -172,16 +174,30 @@ def cargo_binary(raw: bytes, name: str, *, test: bool) -> Path:
     return paths[0]
 
 
-def build(runner: Runner) -> dict:
+def pin_binary(source: Path, directory: Path) -> Path:
+    # The build manager may collect an inactive target while recovery waits
+    # for quiescence. Keep these executables through the last process spawn.
+    destination = directory / source.name
+    try:
+        os.link(source, destination)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        shutil.copy2(source, destination)
+    return destination
+
+
+def build(runner: Runner, directory: Path) -> dict:
     _, bins = runner.run(["cargo", "build", "--locked", "-p", "tunnel-authority", "-p",
                           "tunnel-relay", "--bins", "--message-format=json"],
                          timeout=900, label="build-shipped-binaries")
+    authority = pin_binary(cargo_binary(bins, "tunnel-authority", test=False), directory)
+    relay = pin_binary(cargo_binary(bins, "tunnel-relay", test=False), directory)
     _, tests = runner.run(["cargo", "test", "--locked", "-p", "tunnel-test-harness", "--test",
                            "m6_online_authority", "--no-run", "--message-format=json"],
                           timeout=900, label="build-recovery-harness")
-    return {"harness": cargo_binary(tests, "m6_online_authority", test=True),
-            "authority": cargo_binary(bins, "tunnel-authority", test=False),
-            "relay": cargo_binary(bins, "tunnel-relay", test=False)}
+    harness = pin_binary(cargo_binary(tests, "m6_online_authority", test=True), directory)
+    return {"harness": harness, "authority": authority, "relay": relay}
 
 
 def free_port() -> int:
@@ -239,6 +255,7 @@ def main() -> int:
     runner = Runner(output)
     owner = uuid.uuid4().hex
     containers = []
+    binary_directory = None
     image = ""
     port = 0
     result = {"owner": owner, "status": "failed", "scope": "local synthetic three-relay recovery; device uses production library", "cleanup": []}
@@ -251,7 +268,10 @@ def main() -> int:
     try:
         if os.name != "posix" or not hasattr(signal, "pthread_sigmask"):
             raise GateError("this Unix authority process drill requires POSIX signal cleanup")
-        binaries = overridden_binaries(os.environ) or build(runner)
+        binaries = overridden_binaries(os.environ)
+        if binaries is None:
+            binary_directory = tempfile.TemporaryDirectory(prefix="binaries-", dir=output)
+            binaries = build(runner, Path(binary_directory.name))
         result["binaries"] = {
             role: {"path": str(path), "sha256": file_hash(path)}
             for role, path in binaries.items()
@@ -346,6 +366,12 @@ def main() -> int:
             except (GateError, OSError, ValueError, subprocess.SubprocessError) as error:
                 result["status"] = "failed"
                 result["cleanup"].append({"id": container["id"], "removed": False, "error": str(error)})
+        if binary_directory is not None:
+            try:
+                binary_directory.cleanup()
+            except OSError as error:
+                result["status"] = "failed"
+                result["binary_cleanup_error"] = str(error)
         result["elapsed_seconds"] = round(time.monotonic() - started, 3)
         (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     print(f"C243 {result['status']}; retained evidence: {output}", flush=True)

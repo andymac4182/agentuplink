@@ -12,6 +12,25 @@ SPEC.loader.exec_module(GATE)
 
 
 class ArtifactTests(unittest.TestCase):
+    def test_pinned_binary_survives_target_collection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build = root / "target"
+            staged = root / "staged"
+            build.mkdir()
+            staged.mkdir()
+            artifact = build / "tunnel-authority"
+            artifact.write_bytes(b"synthetic artifact: never executed")
+            artifact.chmod(0o700)
+
+            pinned = GATE.pin_binary(artifact, staged)
+            artifact.unlink()
+            build.rmdir()
+
+            self.assertEqual(pinned, staged / artifact.name)
+            self.assertEqual(pinned.read_bytes(), b"synthetic artifact: never executed")
+            self.assertTrue(os.access(pinned, os.X_OK))
+
     def test_uses_cargo_paths_instead_of_a_hard_coded_profile_layout(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
