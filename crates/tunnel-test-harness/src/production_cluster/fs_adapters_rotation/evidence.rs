@@ -15,6 +15,7 @@ pub(super) struct StreamProof {
     pub adapter: String,
     pub role: String,
     pub stream_id: u64,
+    pub operation_id: String,
     pub probe: Probe,
     pub received_before_freeze: u64,
     pub request_emitted: u64,
@@ -26,6 +27,18 @@ pub struct FsAdaptersRotationEvidence {
     pub(super) handshake_seconds: u64,
     pub(super) overlap_seconds: u64,
     pub(super) token_seconds: u64,
+    /// Explicit owner-local or peer ingress used by the main adapter workload.
+    pub(super) ingress_mode: String,
+    /// Redis owner identity checked against the observed owner session.
+    pub(super) owner_node: String,
+    /// Relay whose public filesystem endpoint the framework drivers used.
+    pub(super) ingress_node: String,
+    /// Authenticated owner-side peer chunks observed while the eight streams opened.
+    pub(super) peer_chunk_reads: u64,
+    /// Whether the selected ingress itself held the device owner session.
+    pub(super) ingress_owns_session: bool,
+    /// Owner snapshots retained every selected stream and operation identity after rotation.
+    pub(super) stable_stream_identities: bool,
     pub(super) creation_bracket_ms: u64,
     pub(super) scheduled_start_lower_ms: u64,
     pub(super) host_checked_at_ms: u64,
@@ -117,6 +130,27 @@ pub fn validate_fs_adapters_rotation_evidence(e: &FsAdaptersRotationEvidence) ->
         "pinned Node and real framework packages",
     )?;
     require(
+        !e.owner_node.is_empty() && !e.ingress_node.is_empty(),
+        "positive owner and ingress node identities",
+    )?;
+    match e.ingress_mode.as_str() {
+        "owner" => require(
+            e.owner_node == e.ingress_node && e.ingress_owns_session,
+            "owner-local workload used the owner relay",
+        )?,
+        "peer" => require(
+            e.owner_node != e.ingress_node
+                && !e.ingress_owns_session
+                && e.peer_chunk_reads > 0,
+            "non-owner workload reached the positive owner peer route",
+        )?,
+        _ => return Err(fail("unknown selected ingress mode")),
+    }
+    require(
+        e.stable_stream_identities,
+        "owner stream and operation identities survived rotation",
+    )?;
+    require(
         e.held_streams.len() == 8,
         "eight separately identified held streams",
     )?;
@@ -125,12 +159,21 @@ pub fn validate_fs_adapters_rotation_evidence(e: &FsAdaptersRotationEvidence) ->
         .iter()
         .map(|s| (s.adapter.as_str(), s.role.as_str()))
         .collect();
+    let operation_ids: BTreeSet<_> = e
+        .held_streams
+        .iter()
+        .map(|stream| stream.operation_id.as_str())
+        .collect();
     let expected: BTreeSet<_> = ADAPTERS
         .into_iter()
         .flat_map(|adapter| ["read", "write"].map(|role| (adapter, role)))
         .collect();
     require(
         identities == expected
+            && e.held_streams
+                .iter()
+                .all(|stream| !stream.operation_id.is_empty())
+            && operation_ids.len() == 8
             && e.held_streams
                 .iter()
                 .map(|s| s.stream_id)
@@ -403,6 +446,12 @@ mod tests {
             generation_before: 1,
             generation_after: 2,
             stable_session_epoch: true,
+            ingress_mode: "peer".into(),
+            owner_node: "relay-a".into(),
+            ingress_node: "relay-b".into(),
+            peer_chunk_reads: 8,
+            ingress_owns_session: false,
+            stable_stream_identities: true,
             resumed_in_ms: 80,
             frozen_sockets: 3,
             final_sockets: 2,
@@ -450,6 +499,7 @@ mod tests {
                     adapter: adapter.into(),
                     role: role.into(),
                     stream_id: e.held_streams.len() as u64 + 1,
+                    operation_id: format!("operation-{}", e.held_streams.len() + 1),
                     probe: probe.clone(),
                     received_before_freeze: 4,
                     request_emitted: 6,
@@ -532,6 +582,16 @@ mod tests {
     }
 
     #[test]
+    fn fs_adapters_rotation_accepts_the_owner_local_selection() {
+        let mut evidence = valid();
+        evidence.ingress_mode = "owner".into();
+        evidence.ingress_node = evidence.owner_node.clone();
+        evidence.peer_chunk_reads = 0;
+        evidence.ingress_owns_session = true;
+        validate_fs_adapters_rotation_evidence(&evidence).unwrap();
+    }
+
+    #[test]
     fn fs_adapters_rotation_rejects_missing_or_counterfeit_proof() {
         type Corrupt = fn(&mut FsAdaptersRotationEvidence);
         let cases: &[(&str, Corrupt)] = &[
@@ -542,6 +602,22 @@ mod tests {
             }),
             ("late host observation", |e| e.host_checked_at_ms = 300_000),
             ("no host effect", |e| e.host_before_freeze = false),
+            ("unknown ingress selector", |e| e.ingress_mode = "local".into()),
+            ("peer route selected the owner", |e| {
+                e.ingress_node = e.owner_node.clone()
+            }),
+            ("peer route did not reach the owner", |e| e.peer_chunk_reads = 0),
+            ("peer ingress owns the device session", |e| e.ingress_owns_session = true),
+            ("stream identity changed after rotation", |e| {
+                e.stable_stream_identities = false
+            }),
+            ("missing stream operation identity", |e| {
+                e.held_streams[0].operation_id.clear()
+            }),
+            ("duplicate stream operation identity", |e| {
+                let operation_id = e.held_streams[0].operation_id.clone();
+                e.held_streams[1].operation_id = operation_id;
+            }),
             ("missing adapter", |e| {
                 e.held_streams.pop();
             }),

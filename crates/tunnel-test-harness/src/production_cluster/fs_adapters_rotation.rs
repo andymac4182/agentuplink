@@ -1,7 +1,8 @@
 //! M4-68: installed framework reads/writes across the first actual 300 s
 //! scheduled rotation. Host effects precede the earliest possible freeze;
 //! immutable per-stream fences, rather than elapsed time, prove overlap.
-//! Non-owner filesystem admission is exercised through the ingress relay.
+//! Non-owner filesystem admission is exercised through the ingress relay;
+//! the complete adapter workload can also be selected to enter there.
 
 mod driver;
 mod evidence;
@@ -36,10 +37,44 @@ pub use evidence::{FsAdaptersRotationEvidence, validate_fs_adapters_rotation_evi
 use evidence::{StreamProof, expected_versions};
 
 const ADAPTERS: [&str; 4] = ["files", "mastra", "ai", "bash"];
+/// Unset preserves the original owner-local rotation gate; `peer` routes its
+/// four installed framework workloads through a second relay.
+const INGRESS_MODE_ENV: &str = "TUNNEL_TEST_FS_ADAPTERS_ROTATION_INGRESS";
 const SCENARIO: Duration = Duration::from_secs(480);
 const WAIT: Duration = Duration::from_secs(20);
 const POLL: Duration = Duration::from_millis(25);
 const SUBPROTOCOL: &str = tunnel_fs_core::TRANSPORT_SUBPROTOCOL;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IngressMode {
+    Owner,
+    Peer,
+}
+
+impl IngressMode {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Peer => "peer",
+        }
+    }
+}
+
+fn parse_ingress_mode(value: Option<&str>) -> Result<IngressMode> {
+    match value {
+        None | Some("owner") => Ok(IngressMode::Owner),
+        Some("peer") => Ok(IngressMode::Peer),
+        Some(_) => Err(fail("invalid ingress selector")),
+    }
+}
+
+fn ingress_mode_from_env() -> Result<IngressMode> {
+    match std::env::var(INGRESS_MODE_ENV) {
+        Ok(value) => parse_ingress_mode(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_ingress_mode(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(fail("invalid ingress selector")),
+    }
+}
 
 fn fail(message: &str) -> HarnessError {
     HarnessError::Process(format!("fs adapters rotation: {message}"))
@@ -102,6 +137,7 @@ pub async fn verify() -> Result<FsAdaptersRotationEvidence> {
             "default rotation policy no longer matches the declared gate",
         ));
     }
+    let ingress_mode = ingress_mode_from_env()?;
     let options = HarnessOptions::from_env()?
         .fs_services(true)
         .rotation(RotationConfig::default());
@@ -122,7 +158,7 @@ pub async fn verify() -> Result<FsAdaptersRotationEvidence> {
             return finish_scenario_with_cleanup(Err(error), errors);
         }
     };
-    let scenario = run(&mut cluster, &harness).await;
+    let scenario = run(&mut cluster, &harness, ingress_mode).await;
     let mut errors = Vec::new();
     push_cleanup_error(
         &mut errors,
@@ -195,6 +231,7 @@ async fn observe_creation(cluster: &ProductionCluster, device: Uuid) -> Result<C
 async fn run(
     cluster: &mut ProductionCluster,
     harness: &RunningHarness,
+    ingress_mode: IngressMode,
 ) -> Result<FsAdaptersRotationEvidence> {
     cluster.start_membership_resigning().await?;
     let device = harness
@@ -327,6 +364,7 @@ async fn run(
                 profiles.path(),
                 service,
                 control_service,
+                ingress_mode,
                 &bracket,
                 &mut drivers,
                 &mut control,
@@ -396,13 +434,36 @@ async fn exercise(
     private: &Path,
     service: Uuid,
     control_service: Uuid,
+    ingress_mode: IngressMode,
     bracket: &CreationBracket,
     drivers: &mut Vec<Driver>,
     control: &mut Option<NinepClient>,
 ) -> Result<FsAdaptersRotationEvidence> {
     let device = &harness.topology.devices_a[0];
     let principal = &harness.topology.consumers_a[0];
-    let owner_addr = cluster.relay("relay-a")?.consumer_addr()?;
+    let owner_relay = cluster.relay("relay-a")?;
+    let catalog_owner = cluster
+        .catalog
+        .current_owner(device.tenant_id, device.id, chrono::Utc::now())
+        .await
+        .map_err(|_| fail("owner catalog lookup failed"))?
+        .ok_or_else(|| fail("owner catalog record missing"))?;
+    if catalog_owner.token.node_id != owner_relay.node_id
+        || catalog_owner.token.session_id != bracket.session.session_id
+        || catalog_owner.token.epoch != bracket.session.epoch
+    {
+        return Err(fail("catalog owner did not match the observed owner session"));
+    }
+    let owner_node = catalog_owner.token.node_id.clone();
+    let ingress_node = match ingress_mode {
+        IngressMode::Owner => owner_node.clone(),
+        IngressMode::Peer => cluster.relay("relay-b")?.node_id.clone(),
+    };
+    if ingress_mode == IngressMode::Peer && ingress_node == owner_node {
+        return Err(fail("peer ingress selected the owner relay"));
+    }
+    let owner_addr = owner_relay.consumer_addr()?;
+    let ingress_addr = cluster.relay(&ingress_node)?.consumer_addr()?;
     let ca = &harness.pki.server_ca.certificate_der;
     let token = harness.oidc.issue_with(
         &principal.name,
@@ -413,7 +474,7 @@ async fn exercise(
         },
     )?;
     let target = Target {
-        consumer_addr: owner_addr,
+        consumer_addr: ingress_addr,
         device_id: device.id,
         service: service.to_string(),
     };
@@ -430,14 +491,19 @@ async fn exercise(
         creation_bracket_ms: millis(bracket.upper.duration_since(bracket.lower)),
         generation_before: bracket.session.active_generation,
         rotations_before: bracket.session.rotations_completed,
+        ingress_mode: ingress_mode.label().into(),
+        owner_node: owner_node.clone(),
+        ingress_node: ingress_node.clone(),
+        ingress_owns_session: false,
         ..FsAdaptersRotationEvidence::default()
     };
     if client.status_snapshot().fs.exchanges != 0 || client.status_snapshot().fs.bytes_written != 0
     {
         return Err(fail("filesystem ledger was not initially empty"));
     }
+    let non_owner_addr = cluster.relay("relay-b")?.consumer_addr()?;
     let non_owner = Target {
-        consumer_addr: cluster.relay("relay-b")?.consumer_addr()?,
+        consumer_addr: non_owner_addr,
         device_id: device.id,
         service: service.to_string(),
     };
@@ -456,14 +522,19 @@ async fn exercise(
     std::fs::write(&ca_path, &harness.pki.server_ca.certificate_pem).map_err(HarnessError::Io)?;
     let non_owner_endpoint = format!(
         "https://127.0.0.1:{}/v1/devices/{}/services/{service}/fs",
-        non_owner.consumer_addr.port(),
+        non_owner_addr.port(),
+        device.id
+    );
+    let workload_endpoint = format!(
+        "https://127.0.0.1:{}/v1/devices/{}/services/{service}/fs",
+        ingress_addr.port(),
         device.id
     );
     for adapter in ADAPTERS {
         let plan = private.join(format!("{adapter}.json"));
         write_private(&plan, &serde_json::to_vec(&serde_json::json!({
             "adapter": adapter, "token": token,
-            "endpoint": format!("https://127.0.0.1:{}/v1/devices/{}/services/{service}/fs", owner_addr.port(), device.id),
+            "endpoint": workload_endpoint,
             "nonOwnerEndpoint": non_owner_endpoint,
         })).map_err(HarnessError::Json)?)?;
         let mut driver = Driver::start(adapter, &plan, &ca_path).await?;
@@ -507,16 +578,35 @@ async fn exercise(
     if ingress.exchanges != 5 || ingress.bytes_written != 4096 {
         return Err(fail("unexpected non-owner exchange or upload count"));
     }
+    let owner_route_before = owner_relay.snapshot().await?;
+    let peer_chunks_before = owner_route_before.lifetime_consumer_chunk_reads;
     for driver in drivers.iter_mut() {
         for role in ["read", "write"] {
-            let id = open_one(cluster, bracket, driver, role).await?;
+            let (id, operation_id) = open_one(cluster, bracket, driver, role).await?;
             e.held_streams.push(StreamProof {
                 adapter: driver.adapter.into(),
                 role: role.into(),
                 stream_id: id,
+                operation_id,
                 ..StreamProof::default()
             });
         }
+    }
+    let owner_route_after = owner_relay.snapshot().await?;
+    e.peer_chunk_reads = owner_route_after
+        .lifetime_consumer_chunk_reads
+        .checked_sub(peer_chunks_before)
+        .ok_or_else(|| fail("owner peer chunk counter moved backwards"))?;
+    let ingress_snapshot = cluster.relay(&ingress_node)?.snapshot().await?;
+    e.ingress_owns_session = ingress_snapshot.sessions.iter().any(|session| {
+        session.device_id == device.id.to_string()
+            && session.session_id == bracket.session.session_id
+            && session.epoch == bracket.session.epoch
+    });
+    if e.ingress_owns_session != (ingress_mode == IngressMode::Owner)
+        || (ingress_mode == IngressMode::Peer && e.peer_chunk_reads == 0)
+    {
+        return Err(fail("selected ingress did not match positive owner peer evidence"));
     }
     // Verify each preparation independently before the five-minute wait.
     for role in ["probe", "read"] {
@@ -605,6 +695,9 @@ async fn exercise(
             .iter()
             .find(|s| s.stream_id == proof.stream_id)
             .ok_or_else(|| fail("held stream disappeared"))?;
+        if stream.operation_id != proof.operation_id {
+            return Err(fail("held operation identity changed before rotation"));
+        }
         proof.request_emitted = stream.last_emitted_relay_to_connector;
     }
     let frozen = await_freeze(
@@ -626,6 +719,9 @@ async fn exercise(
             .iter()
             .find(|s| s.stream_id == proof.stream_id)
             .ok_or_else(|| fail("frozen stream missing"))?;
+        if stream.operation_id != proof.operation_id {
+            return Err(fail("held operation identity changed at freeze"));
+        }
         proof.received_before_freeze = stream.recv_contiguous_connector_to_relay;
     }
     e.freeze = frozen.rotation_diagnostics;
@@ -668,6 +764,14 @@ async fn exercise(
         e.native_rotation
     );
     let completed = await_complete(cluster, bracket, pause_at + Duration::from_secs(29)).await?;
+    e.stable_stream_identities = e.held_streams.iter().all(|proof| {
+        completed.streams.iter().any(|stream| {
+            stream.stream_id == proof.stream_id && stream.operation_id == proof.operation_id
+        })
+    });
+    if !e.stable_stream_identities {
+        return Err(fail("owner stream identities changed across rotation"));
+    }
     e.rotations_after = completed.rotations_completed;
     e.generation_after = completed.active_generation;
     e.stable_session_epoch = completed.session_id == bracket.session.session_id
@@ -692,7 +796,7 @@ async fn exercise(
 
     let mut last_revoked_stream_id = 0;
     for driver in drivers.iter_mut() {
-        last_revoked_stream_id = open_one(cluster, bracket, driver, "revoked").await?;
+        last_revoked_stream_id = open_one(cluster, bracket, driver, "revoked").await?.0;
     }
     all(
         drivers,
@@ -846,7 +950,7 @@ async fn open_one(
     bracket: &CreationBracket,
     driver: &mut Driver,
     role: &str,
-) -> Result<u64> {
+) -> Result<(u64, String)> {
     let before: BTreeSet<_> = owner(cluster, bracket)
         .await?
         .streams
@@ -866,7 +970,10 @@ async fn open_one(
         .filter(|s| !before.contains(&s.stream_id))
         .collect();
     if let [stream] = added.as_slice() {
-        Ok(stream.stream_id)
+        if stream.operation_id.is_empty() {
+            return Err(fail("owner omitted the native operation identity"));
+        }
+        Ok((stream.stream_id, stream.operation_id.clone()))
     } else {
         Err(fail("native session stream mapping was not unique"))
     }
@@ -1328,6 +1435,19 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fs_adapters_rotation_ingress_selector_is_explicit_and_closed() {
+        assert_eq!(parse_ingress_mode(None).unwrap(), IngressMode::Owner);
+        assert_eq!(parse_ingress_mode(Some("owner")).unwrap(), IngressMode::Owner);
+        assert_eq!(parse_ingress_mode(Some("peer")).unwrap(), IngressMode::Peer);
+        for invalid in ["", "OWNER", "non-owner", "relay-b"] {
+            assert!(
+                parse_ingress_mode(Some(invalid)).is_err(),
+                "accepted ingress selector {invalid}"
+            );
+        }
+    }
 
     #[test]
     fn fs_adapters_rotation_connector_cleanup_diagnostics_are_closed_labels() {
