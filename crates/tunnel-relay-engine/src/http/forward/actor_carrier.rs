@@ -90,6 +90,7 @@ impl ActorWriter {
                     tracing::warn!(
                         target: "tunnel_relay::http_forward_exchange",
                         stream_id,
+                        operation_id = self.operation_id,
                         code,
                         phase = "http_forward_actor_write_refused",
                     );
@@ -168,6 +169,16 @@ impl CarrierWriter for ActorWriter {
         let stream_id = self.stream_id;
         let operation_id = self.operation_id.clone();
         async move {
+            if crate::http_forward_diagnostics::exchange_log_enabled() {
+                tracing::warn!(
+                    target: "tunnel_relay::http_forward_exchange",
+                    stream_id,
+                    operation_id,
+                    code = detail.code.as_str(),
+                    execution = detail.execution.as_str(),
+                    phase = "http_forward_actor_carrier_reset",
+                );
+            }
             let _ = handle
                 .reset_http_stream(key, stream_id, operation_id, reset_reason_for(detail))
                 .await;

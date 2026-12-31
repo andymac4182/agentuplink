@@ -51,6 +51,7 @@ gate "M3-09 stdio export process-tree residue: two escaping descendants, the in-
 
 # The harness unit tests use a different Cargo feature graph. Run them
 # after all process gates to keep their workspace build separate.
+AGENT_TUNNEL_HTTP_EXCHANGE_LOG="${AGENT_TUNNEL_HTTP_EXCHANGE_LOG:-1}" \
 gate "M3 negotiated HTTP credit, mixed peers, saturation, recovery and rotation" \
   cargo test --locked -p tunnel-test-harness --lib negotiated_http_window_ -- --ignored --test-threads=1 --nocapture
 

@@ -50,7 +50,10 @@ HARNESS
         "$TUNNEL_DEADMAN_BIN"
         echo residue >> "$M3_WITNESS"
         ;;
-      *" negotiated_http_window_ "*) echo credit >> "$M3_WITNESS" ;;
+      *" negotiated_http_window_ "*)
+        test "$AGENT_TUNNEL_HTTP_EXCHANGE_LOG" = 1
+        echo credit >> "$M3_WITNESS"
+        ;;
       *) exit 93 ;;
     esac
     ;;
@@ -60,6 +63,7 @@ STUB
 chmod +x "$root/bin/cargo"
 
 cd "$repo"
+unset AGENT_TUNNEL_HTTP_EXCHANGE_LOG
 export TEST_REDIS_URL=redis://synthetic.invalid/0
 sh scripts/m3-harness-verify.sh > "$root/ok.log" 2>&1 || { cat "$root/ok.log" >&2; exit 1; }
 printf 'respawn\nisolation\nresidue\ncredit\n' > "$root/expected"

@@ -2448,6 +2448,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore = "requires TEST_REDIS_URL and real three-relay rotation and fault injection"]
     async fn negotiated_http_window_survives_rotation_withheld_credit_and_lost_ack() {
+        if tunnel_relay::http_forward_diagnostics::exchange_log_enabled() {
+            // The test drives in-process relays on Tokio workers, so the
+            // harness binary's subscriber is not available to this gate.
+            let _ = tracing_subscriber::fmt()
+                .json()
+                .with_writer(std::io::stderr)
+                .with_env_filter("tunnel_relay::http_forward_exchange=warn,tunnel_relay::http_forward_stream=warn")
+                .try_init();
+        }
         let window = HttpWindow::MiB1;
         let evidence = verify_with_window(window)
             .await
