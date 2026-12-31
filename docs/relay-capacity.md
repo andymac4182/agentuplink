@@ -570,6 +570,28 @@ For each completed call the relay used 850 µs of CPU, the exit workers
 These totals include background work and the cost of running both sides
 on the runner. They describe this saturated workload only.
 
+### Repeat on a four-vCPU runner
+
+The [repeat at `f09b03ebf`](https://github.com/andymac4182/agentuplink/actions/runs/52891512013/job/163744394286)
+kept all 20,000 authenticated exits ready without reconnects. The measured
+minute contained 143,012 verified replies, averaging 2,383.53/s with a
+minimum of 1,781/s. All 840,000 scheduled calls eventually succeeded, with
+673,225 replies after the schedule. The whole workload used 3.79 CPU cores.
+Relay RSS was 18.16 KiB per exit idle and 45.27 KiB per exit during load.
+The runner missed the 10,000/s capacity floor again.
+
+The [HTTP/3 peer run at the same revision](https://github.com/andymac4182/agentuplink/actions/runs/52891506276/job/163744372475)
+verified a separate workload of 1 KiB echoes through 20,000 peer connections.
+Its slowest second delivered 11,986 replies, with zero errors and a p99 of
+2.664 ms. RSS was 120.12 KiB per connection pair idle and 133.64 KiB active.
+CPU per reply was 113.81 µs, including both endpoints and the harness.
+
+The [later HTTP/3 run at `eabd4b33`](https://github.com/andymac4182/agentuplink/actions/runs/52901131854)
+verified 719,987 replies in 60 seconds, with all 20,000 peers represented.
+Its minimum was 11,935/s and p99 was 4.863 ms. One offer went unsent,
+12 responses arrived after the window and zero failed. RSS measured
+120.18 KiB idle and 133.72 KiB active per pair.
+
 ### Measure several independent relays on one host
 
 For deployments partitioned by client population, add `--host-relays 4`
