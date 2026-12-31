@@ -1426,8 +1426,11 @@ considering retention.
 The [hosted macOS comparison](https://github.com/andymac4182/agentuplink/actions/runs/53011034506)
 builds control `dac6de249` and the patched relay on the same runner.
 It shares one exit and fixture binary between arms, records their
-hashes, and runs four alternating pairs on both workloads. This
-isolates the consumer change against its parent source. An
+hashes and started the authenticated control workload. Both
+builds succeeded, but the virtual Mac's retired-instruction counter
+did not advance. The profiler rejected the first control trial
+and the uploaded CSV has no rows. This leaves the candidate's
+release effect unmeasured. An
 [earlier release screen](#direct-local-consumer-write-selection)
 at `dfcb42dcb` measured higher whole open heap and p99 with the
 same local write change. The new run retests those measurements on
@@ -3337,11 +3340,14 @@ was absent at authenticated readiness. The steady open relay
 saved 48 KiB and the exit held at 64 KiB, reducing combined open
 stack 17.6% against the same binary with the helper off.
 
-This result establishes physical stack accounting in the hosted
-fixture. The matched production release gate still requires a
-physical Mac run for instruction and context-switch counts, open
-heap, and touched stack against clean `1b1c6975b`. Verify overload,
-rotation and recovery on the enabled path before retention.
+The physical Mac comparison uses the exact helper source from
+`79835633d`, one relay binary for both arms and the published
+`146843b7a` exit and fixture. Enable the helper through the
+candidate launcher only. Run the process counter preflight followed
+by four alternating pairs at each workload. This build and run
+are queued for the released physical Mac slot. Any retained
+candidate still needs the matched clean `1b1c6975b` comparison
+and overload, rotation and recovery acceptance.
 
 The [multiplexed helper follow-up](experiments/multiplexed-tls-stack.patch)
 removes the single-handshake wait. Apply it after the isolated
