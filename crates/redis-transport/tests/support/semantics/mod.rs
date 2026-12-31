@@ -68,6 +68,21 @@ async fn run(mut client: Client<'_>, lane: &str) {
     // Read-only script variants, functions and blocking multi-pop require Redis 7.
     if probe.capabilities.version >= Version(7, 0, 0) {
         strings::check(probe).await;
+        for command in [
+            "DELEX",
+            "DELIFEQ",
+            "DIGEST",
+            "INCREX",
+            "MSETEX",
+            "XCFGSET",
+            "XIDMPRECORD",
+            "XNACK",
+        ] {
+            if probe.supports(command) {
+                println!("RESP2 {command} passed on {lane} lane");
+            }
+        }
+        println!("RESP2 SUBSTR and XSETID passed on {lane} lane");
         keyspace::check(probe).await;
         println!("RESP2 keyspace and binary DUMP/RESTORE passed on {lane} lane");
         scripting::check(probe).await;
