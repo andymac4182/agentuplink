@@ -305,6 +305,22 @@ address across a host restart, and unlinking passed in both fixtures. The
 CloudFront stand-in also matched 45 operations in the pinned fork's contract.
 [Standard T3 Connect parity](#standard-t3-connect-parity) remains open.
 
+### December 31 replacing a machine link
+
+Agent Uplink `de3042e66` passed all 14 checks in each of two local runs
+with T3 Code `6140f856e3`, Node 26.15.1 and disposable Redis. One used the
+OpenID provider and one used a software passkey behind the CloudFront
+stand-in. Both checked 45 operations, signed in, connected over WebSocket,
+paired an app, restarted the relay and host, then removed the link.
+
+In each run a signed-in user approved the same host again. The test kept
+the timestamp from the first link, sent a conditional delete with that
+value and required the relay to return `ok: false`. The client listed the
+replacement with the new timestamp and made another call to the host.
+A separate control exercised both matching and stale timestamps.
+These results cover the fork and the local fixtures. They do not establish
+hosted edge behavior or parity with every T3 Code release.
+
 ## The released files on a Mac
 
 On 26 December 2026 the connector of `v0.1.0-main.51887027534.fd4de2bdaca8` for

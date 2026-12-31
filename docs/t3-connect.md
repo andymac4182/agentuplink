@@ -381,7 +381,9 @@ It checks that:
 6. an app adds the host by its tunnel address and a pairing code;
 7. the host comes back under the same name after the relay restarts and after
    its own restart, and is gone after it is unlinked;
-8. `t3 connect --for` files a request that a signed-in person approves.
+8. a signed-in user approves `t3 connect --for` for that same host. The new link has a different `linkedAt`. Unlinking with the old timestamp returns `{ "ok": false }` and the new host remains reachable.
+
+[Local results for both sign-in methods](t3-connect-acceptance.md#december-31-replacing-a-machine-link) cover this last check.
 
 `.github/workflows/t3-code.yml` runs it against a pinned commit of our fork for
 each change, and against the fork's newest one every day.
