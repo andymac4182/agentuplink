@@ -72,6 +72,8 @@ their current ticket format and request headers.
 
 ## Embed a client in a Rust application
 
+For interactive user sign-in see [OAuth device authorization](device-authorization.md).
+
 Use [`ClientExtensions`](../crates/tunnel-exit-node/src/extensions.rs) with
 `tunnel_exit_node::connect_with_extensions` for a single session or
 `tunnel_exit_node::supervisor::run_with_extensions` for managed reconnects.

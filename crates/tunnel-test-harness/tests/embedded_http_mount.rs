@@ -5,6 +5,9 @@
 //! while the host requires the companion viewer certificate at TLS. Consumers
 //! use a custom bearer verifier at the mount.
 
+#[path = "embedded_http_mount/oauth.rs"]
+mod oauth;
+
 use std::{
     collections::BTreeSet,
     fs,
@@ -39,6 +42,7 @@ use tunnel_catalog::{
     MembershipRecord, MembershipRole, MemoryCatalog, OidcVerifier, PermissionSet,
     PrincipalIdentity, ServiceSpec, TenantRecord, UserRecord, VerifiedCaller,
 };
+use tunnel_exit_node::oauth::AccessTokenProvider;
 use tunnel_exit_node::{
     ClientExtensions, ConnectConfig, ConnectOptions, GatewayHandshakeRole, ViewerTlsIdentity,
 };
@@ -439,6 +443,7 @@ async fn exercise_mount(programmatic: bool) {
         ForwardedViewerCertificate(viewer_field),
         inject_forwarded_viewer_certificate,
     ));
+    let host_router = host_router.merge(oauth::issuer());
     let host_tls = tunnel_transport::load_server_config_from_pem_with_alpn(
         host.certificate_pem.as_bytes(),
         host.private_key_pem.as_bytes(),
@@ -598,6 +603,20 @@ upstream = "http://{}"
         .expect("exit client becomes ready")
         .expect("control and data sockets attach using separate device proof");
 
+    let resource = format!("https://localhost:{}", host_address.port());
+    let mut session = if programmatic {
+        Some(
+            timeout(
+                Duration::from_secs(25),
+                oauth::sign_in(&resource, client_tls.clone()),
+            )
+            .await
+            .expect("bounded device flow"),
+        )
+    } else {
+        None
+    };
+
     // The TLS client cert is pinned by the host, and the exit only becomes
     // ready after the separate protocol-level device proof succeeds.
     let stream = tokio::net::TcpStream::connect(host_address)
@@ -629,11 +648,36 @@ upstream = "http://{}"
     .await;
     assert_eq!(status, StatusCode::OK);
 
+    let access = if let Some(auth) = session.as_mut() {
+        let first = auth.access_token(&resource, false).await.unwrap();
+        let (status, _) = send(
+            &mut sender,
+            Method::GET,
+            "/tunnel/fixed/read?fixture=one",
+            Some(first.expose()),
+            false,
+            None,
+            b"",
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(origin.requests.load(Ordering::SeqCst), 0);
+        Some(
+            auth.access_token(&resource, true)
+                .await
+                .expect("refresh on rejection"),
+        )
+    } else {
+        None
+    };
+    let caller = access
+        .as_ref()
+        .map_or(CALLER_TOKEN, |access| access.expose());
     let (status, body) = send(
         &mut sender,
         Method::GET,
         "/tunnel/fixed/read?fixture=one",
-        Some(CALLER_TOKEN),
+        Some(caller),
         true,
         None,
         b"",
@@ -657,7 +701,7 @@ upstream = "http://{}"
         &mut sender,
         Method::POST,
         "/tunnel/fixed/write",
-        Some(CALLER_TOKEN),
+        Some(caller),
         false,
         None,
         &post_body,
@@ -700,7 +744,7 @@ upstream = "http://{}"
             &mut sender,
             Method::GET,
             "/tunnel/fixed/denied",
-            Some(CALLER_TOKEN),
+            Some(caller),
             false,
             Some((name, value)),
             b"",
@@ -713,7 +757,7 @@ upstream = "http://{}"
         &mut sender,
         Method::GET,
         "/tunnel/fixed/denied",
-        Some(CALLER_TOKEN),
+        Some(caller),
         false,
         Some(("x-destination-host", "attacker.example.test")),
         b"",
@@ -730,7 +774,7 @@ upstream = "http://{}"
             &mut sender,
             Method::GET,
             path,
-            Some(CALLER_TOKEN),
+            Some(caller),
             false,
             None,
             b"",
@@ -742,7 +786,7 @@ upstream = "http://{}"
         &mut sender,
         Method::GET,
         "/tunnel/other",
-        Some(CALLER_TOKEN),
+        Some(caller),
         false,
         None,
         b"",
@@ -771,7 +815,7 @@ upstream = "http://{}"
         &mut sender,
         Method::GET,
         "/tunnel/fixed/revoked",
-        Some(CALLER_TOKEN),
+        Some(caller),
         false,
         None,
         b"",
@@ -783,6 +827,9 @@ upstream = "http://{}"
     assert_eq!(origin.requests.load(Ordering::SeqCst), 2);
     assert!(!origin.leaked.load(Ordering::SeqCst));
 
+    if let Some(session) = session {
+        oauth::invalid_grant(&resource, session).await;
+    }
     exit.shutdown().await.expect("stop real exit client");
     connection_task.abort();
     host_cancel.cancel();

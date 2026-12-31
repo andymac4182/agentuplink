@@ -1,6 +1,7 @@
 # Reusable Agent Uplink crates
 
-Rust hosts can customize [caller authentication](caller-authentication.md),
+Rust hosts can use [OAuth device authorization](device-authorization.md)
+and customize [caller authentication](caller-authentication.md),
 [trusted ingress](embedded-ingress-policy.md), [fixed HTTP mounts](embedded-http-mounts.md)
 and [Redis catalog partitions](redis-partitions.md).
 

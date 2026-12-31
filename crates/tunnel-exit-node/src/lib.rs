@@ -18,6 +18,7 @@ mod config;
 mod connect;
 /// A device that joined its relay with a connector token.
 pub mod connector;
+pub use connector::oauth;
 pub mod credentials;
 /// The device half of a `computer.v1` (CUA) export (M5 Lane B). Present only
 /// in a build with the non-default `cua` feature.
