@@ -41,6 +41,12 @@ use uuid::Uuid;
 
 use crate::actor::scheduled_rotations_preparing;
 
+/// The device identity a trusted embedded host requires a socket to prove.
+/// This is request-scoped policy, not identity: the socket still has to
+/// complete a fresh key proof against the configured device CA.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ExpectedDeviceId(pub(crate) Uuid);
+
 /// How many device sockets one relay holds in their key proof at once: the
 /// budget for sockets that have been upgraded and have not yet proved a key.
 ///
@@ -180,6 +186,7 @@ impl PendingProof {
         role: DeviceProofRole,
         attachment_ticket: Option<&str>,
         viewer: Option<&TlsIdentity>,
+        expected_device: Option<ExpectedDeviceId>,
     ) -> Option<(TlsIdentity, OwnedSemaphorePermit)> {
         prove_device(
             socket,
@@ -187,6 +194,7 @@ impl PendingProof {
             role,
             attachment_ticket,
             viewer,
+            expected_device,
             (&self.admission, self.overlap),
         )
         .await
@@ -514,6 +522,7 @@ async fn prove_device(
     role: DeviceProofRole,
     attachment_ticket: Option<&str>,
     viewer: Option<&TlsIdentity>,
+    expected_device: Option<ExpectedDeviceId>,
     (admission, overlap): (&Arc<Semaphore>, usize),
 ) -> Option<(TlsIdentity, OwnedSemaphorePermit)> {
     let stage = match role {
@@ -535,7 +544,9 @@ async fn prove_device(
             // or consuming an attachment ticket. A valid key for another
             // certificate (even for the same device ID) is insufficient.
             .and_then(|identity| {
-                if viewer.is_some_and(|expected| expected != &identity) {
+                if !identity_matches_expected_device(&identity, expected_device)
+                    || viewer.is_some_and(|expected| expected != &identity)
+                {
                     Err(ProofRefusal::DeviceMismatch)
                 } else {
                     Ok(identity)
@@ -576,6 +587,15 @@ async fn prove_device(
             None
         }
     }
+}
+
+/// Match a verified certificate to a target identity selected by trusted
+/// request policy. An absent target leaves the existing proof policy alone.
+pub(crate) fn identity_matches_expected_device(
+    identity: &TlsIdentity,
+    expected_device: Option<ExpectedDeviceId>,
+) -> bool {
+    expected_device.is_none_or(|expected| identity.role_id() == expected.0.to_string())
 }
 
 /// Take an authenticated device permit from one aggregate socket pool. Data can

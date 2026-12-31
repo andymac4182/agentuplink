@@ -57,8 +57,8 @@ fn device_permit(
 }
 
 use super::{
-    DeviceKeyProofConfig, IssuedChallenge, MAX_PENDING_DEVICE_PROOFS, ProofRefusal,
-    try_device_socket_permit,
+    DeviceKeyProofConfig, ExpectedDeviceId, IssuedChallenge, MAX_PENDING_DEVICE_PROOFS,
+    ProofRefusal, identity_matches_expected_device, try_device_socket_permit,
 };
 use crate::{
     actor::RelayHandle,
@@ -244,6 +244,37 @@ fn a_truthful_control_proof_yields_the_device_identity() {
         identity,
         tunnel_transport::leaf_identity_from_der(device.der.as_ref()).expect("leaf identity")
     );
+}
+
+#[test]
+fn an_expected_device_id_binds_the_proof_without_requiring_the_viewer_key() {
+    let authority = Authority::new();
+    let expected_device_id = device_id();
+    let device = authority.issue(expected_device_id);
+    let viewer = authority.issue(device_id());
+    assert_ne!(device.spki(), viewer.spki());
+
+    let challenge = issued();
+    let proof = device.prove(&truthful(&challenge, DeviceProofRole::Control));
+    let identity = challenge
+        .verify(
+            &authority.config(),
+            DeviceProofRole::Control,
+            None,
+            &proof,
+            SystemTime::now(),
+        )
+        .expect("truthful device proof");
+
+    assert!(identity_matches_expected_device(
+        &identity,
+        Some(ExpectedDeviceId(expected_device_id)),
+    ));
+    assert!(!identity_matches_expected_device(
+        &identity,
+        Some(ExpectedDeviceId(device_id())),
+    ));
+    assert!(identity_matches_expected_device(&identity, None));
 }
 
 #[test]
@@ -596,8 +627,35 @@ async fn start(key_proof: bool, tls_identity: bool) -> Relay {
 }
 
 async fn start_with(key_proof: bool, tls_identity: bool, limits: RelayLimits) -> Relay {
+    start_with_expected_device(key_proof, tls_identity, limits, None, None).await
+}
+
+async fn start_with_device_policy(
+    key_proof: bool,
+    tls_identity: bool,
+    limits: RelayLimits,
+    device_id: Uuid,
+    expected_device_id: Uuid,
+) -> Relay {
+    start_with_expected_device(
+        key_proof,
+        tls_identity,
+        limits,
+        Some(device_id),
+        Some(expected_device_id),
+    )
+    .await
+}
+
+async fn start_with_expected_device(
+    key_proof: bool,
+    tls_identity: bool,
+    limits: RelayLimits,
+    fixture_device_id: Option<Uuid>,
+    expected_device_id: Option<Uuid>,
+) -> Relay {
     let authority = Authority::new();
-    let device = authority.issue(device_id());
+    let device = authority.issue(fixture_device_id.unwrap_or_else(device_id));
     let now = Utc::now();
     let catalog = Arc::new(MemoryCatalog::new());
     catalog
@@ -657,6 +715,9 @@ async fn start_with(key_proof: bool, tls_identity: bool, limits: RelayLimits) ->
         router = router.layer(Extension(
             tunnel_transport::leaf_identity_from_der(device.der.as_ref()).expect("leaf identity"),
         ));
+    }
+    if let Some(expected_device_id) = expected_device_id {
+        router = router.layer(Extension(ExpectedDeviceId(expected_device_id)));
     }
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let address = listener.local_addr().expect("address");
@@ -959,6 +1020,75 @@ async fn a_proven_control_socket_registers_without_a_tls_identity() {
     let (_socket, welcome) = registered(&relay).await;
     assert_eq!(welcome.reply_to, "hello-1");
     assert!(!welcome.attachment_ticket.is_empty());
+}
+
+#[tokio::test]
+async fn expected_device_policy_rejects_another_control_proof_before_acceptance() {
+    let device_id = device_id();
+    let relay = start_with_device_policy(
+        true,
+        false,
+        RelayLimits::default(),
+        device_id,
+        Uuid::new_v4(),
+    )
+    .await;
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/control",
+        CONTROL_KEY_PROOF_SUBPROTOCOL,
+        None,
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut socket).await;
+    send_proof(
+        &mut socket,
+        relay
+            .device
+            .prove(&answer(&issued, DeviceProofRole::Control, None)),
+    )
+    .await;
+    assert_close(
+        next(&mut socket).await,
+        DEVICE_PROOF_REJECTED_CLOSE_CODE,
+        DEVICE_PROOF_REJECTED_CLOSE_REASON,
+    );
+}
+
+#[tokio::test]
+async fn expected_device_policy_rejects_another_data_proof_before_acceptance() {
+    const TICKET: &str = "request-scoped-data-ticket";
+    let device_id = device_id();
+    let relay = start_with_device_policy(
+        true,
+        false,
+        RelayLimits::default(),
+        device_id,
+        Uuid::new_v4(),
+    )
+    .await;
+    let mut socket = open(
+        &relay,
+        "/v1/tunnel/data",
+        DATA_KEY_PROOF_SUBPROTOCOL,
+        Some(TICKET),
+    )
+    .await
+    .expect("upgrade");
+    let issued = challenge(&mut socket).await;
+    send_proof(
+        &mut socket,
+        relay
+            .device
+            .prove(&answer(&issued, DeviceProofRole::Data, Some(TICKET))),
+    )
+    .await;
+    assert_close(
+        next(&mut socket).await,
+        DEVICE_PROOF_REJECTED_CLOSE_CODE,
+        DEVICE_PROOF_REJECTED_CLOSE_REASON,
+    );
 }
 
 #[tokio::test]

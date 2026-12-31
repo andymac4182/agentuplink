@@ -294,13 +294,44 @@ impl EmbeddedRequest {
 }
 
 impl EmbeddedIngress {
+    /// Require a fresh device key proof for `device_id` on this request.
+    ///
+    /// A trusted host request filter can call this after it has authenticated
+    /// its own caller and resolved the intended device. The inserted typed
+    /// extension is only an expected identity: the device route still
+    /// requires the `+keyproof` WebSocket subprotocol, verifies the proof
+    /// against the configured device CA, and compares the proven certificate
+    /// role ID with this value before accepting the socket. It never treats a
+    /// TLS identity or a request header as a substitute for that proof.
+    ///
+    /// Requiring a different device ID on the same request is refused so a
+    /// later filter cannot silently replace an earlier policy decision.
+    pub fn require_device_key_proof_for(
+        parts: &mut axum::http::request::Parts,
+        device_id: uuid::Uuid,
+    ) -> Result<(), axum::http::StatusCode> {
+        use crate::http::device_proof::ExpectedDeviceId;
+
+        if parts
+            .extensions
+            .get::<ExpectedDeviceId>()
+            .is_some_and(|expected| expected.0 != device_id)
+        {
+            return Err(axum::http::StatusCode::FORBIDDEN);
+        }
+        parts.extensions.insert(ExpectedDeviceId(device_id));
+        Ok(())
+    }
+
     /// Add a synchronous request policy before the relay's route handlers.
     ///
     /// The policy sees request metadata and extensions, but not the body. A
     /// refusal returns the supplied status without dispatching the request.
     /// This hook is intended for fast checks and sanitization; it must not
     /// block. It is applied to both plain requests and requests served through
-    /// [`Self::serve_io`]. It does not add or replace device key proof.
+    /// [`Self::serve_io`]. It does not establish device identity or replace
+    /// the device key proof; a host can require a fresh proof for one target
+    /// by calling [`Self::require_device_key_proof_for`].
     /// For an embedded relay, this hook runs before the configured header-drop
     /// layer; remove any fields it consumes before returning `Ok(())`.
     ///
@@ -1816,5 +1847,27 @@ mod embedded_ingress_policy_tests {
 
         let response = ingress.router().oneshot(request).await.unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::OK);
+    }
+
+    #[test]
+    fn expected_device_key_proof_policy_is_typed_and_cannot_be_rebound() {
+        use crate::http::device_proof::ExpectedDeviceId;
+
+        let device_id = uuid::Uuid::new_v4();
+        let request = Request::builder().uri("/test").body(Body::empty()).unwrap();
+        let (mut parts, _) = request.into_parts();
+
+        EmbeddedIngress::require_device_key_proof_for(&mut parts, device_id)
+            .expect("initial expected device policy");
+        assert_eq!(
+            parts.extensions.get::<ExpectedDeviceId>(),
+            Some(&ExpectedDeviceId(device_id)),
+        );
+        EmbeddedIngress::require_device_key_proof_for(&mut parts, device_id)
+            .expect("same expected device policy is idempotent");
+        assert_eq!(
+            EmbeddedIngress::require_device_key_proof_for(&mut parts, uuid::Uuid::new_v4()),
+            Err(axum::http::StatusCode::FORBIDDEN),
+        );
     }
 }

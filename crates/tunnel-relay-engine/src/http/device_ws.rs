@@ -23,11 +23,16 @@ pub(super) fn run_device_socket<P: Send>(
     }
 }
 
+type ViewerConstraints = (
+    Option<Extension<VerifiedViewerBinding>>,
+    Option<Extension<VerifiedOrigin>>,
+    Option<Extension<device_proof::ExpectedDeviceId>>,
+);
+
 pub(super) async fn control(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
-    viewer_binding: Option<Extension<VerifiedViewerBinding>>,
-    origin: Option<Extension<VerifiedOrigin>>,
+    (viewer_binding, origin, expected_device): ViewerConstraints,
     proven: Option<Extension<OnKeyProven>>,
     upgrade: WebSocketUpgrade,
     OwnedHeaders(headers): OwnedHeaders,
@@ -40,6 +45,7 @@ pub(super) async fn control(
         identity,
         viewer_binding,
         origin,
+        expected_device.map(|Extension(expected)| expected),
         &headers,
         DeviceProofRole::Control,
     ) {
@@ -85,8 +91,7 @@ pub(super) async fn control(
 pub(super) async fn data(
     State(state): State<HttpState>,
     identity: Option<Extension<TlsIdentity>>,
-    viewer_binding: Option<Extension<VerifiedViewerBinding>>,
-    origin: Option<Extension<VerifiedOrigin>>,
+    (viewer_binding, origin, expected_device): ViewerConstraints,
     proven: Option<Extension<OnKeyProven>>,
     upgrade: WebSocketUpgrade,
     OwnedHeaders(headers): OwnedHeaders,
@@ -112,6 +117,7 @@ pub(super) async fn data(
         identity,
         viewer_binding,
         origin,
+        expected_device.map(|Extension(expected)| expected),
         &headers,
         DeviceProofRole::Data,
     ) {
@@ -186,7 +192,11 @@ pub(super) enum DeviceAuthentication {
     Tls(TlsIdentity),
     /// A socket must complete a key proof after the upgrade. A protected
     /// proxy can also require it to match the verified viewer credential.
-    KeyProof(device_proof::DeviceKeyProof, Option<TlsIdentity>),
+    KeyProof(
+        device_proof::DeviceKeyProof,
+        Option<TlsIdentity>,
+        Option<device_proof::ExpectedDeviceId>,
+    ),
 }
 
 /// Local to one relay handle. Track short overlaps even when both socket
@@ -246,6 +256,7 @@ pub(super) enum DeviceSocketAdmission {
         device_proof::PendingProof,
         Arc<DeviceIngressCounts>,
         Option<TlsIdentity>,
+        Option<device_proof::ExpectedDeviceId>,
     ),
 }
 
@@ -265,9 +276,9 @@ impl DeviceSocketAdmission {
                     .map(|permit| Self::Tls(identity, DeviceIngressPermit::new(permit, held)))
                     .ok_or("device socket capacity exhausted")
             }
-            DeviceAuthentication::KeyProof(key_proof, viewer) => key_proof
+            DeviceAuthentication::KeyProof(key_proof, viewer, expected_device) => key_proof
                 .try_begin()
-                .map(|pending| Self::KeyProof(pending, held, viewer))
+                .map(|pending| Self::KeyProof(pending, held, viewer, expected_device))
                 .ok_or("device key proof capacity exhausted"),
         };
         reserved.map_err(|message| {
@@ -295,8 +306,14 @@ impl DeviceSocketAdmission {
     ) -> Option<(TlsIdentity, DeviceIngressPermit)> {
         match self {
             Self::Tls(identity, permit) => Some((identity, permit)),
-            Self::KeyProof(pending, held, viewer) => pending
-                .prove(socket, role, attachment_ticket, viewer.as_ref())
+            Self::KeyProof(pending, held, viewer, expected_device) => pending
+                .prove(
+                    socket,
+                    role,
+                    attachment_ticket,
+                    viewer.as_ref(),
+                    expected_device,
+                )
                 .await
                 .map(|(identity, permit)| (identity, DeviceIngressPermit::new(permit, held))),
         }
@@ -314,6 +331,7 @@ fn device_authentication(
     identity: Option<Extension<TlsIdentity>>,
     viewer_binding: Option<Extension<VerifiedViewerBinding>>,
     origin: Option<Extension<VerifiedOrigin>>,
+    expected_device: Option<device_proof::ExpectedDeviceId>,
     headers: &HeaderMap,
     role: DeviceProofRole,
 ) -> Result<(DeviceAuthentication, &'static str), Box<Response>> {
@@ -337,6 +355,40 @@ fn device_authentication(
             "not_dispatched",
         ))
     };
+
+    // A trusted embedded host can bind this request to a target device. This
+    // is a separate proof policy from VerifiedViewerBinding: that existing
+    // policy still requires the viewer and proof leaf to have the same SPKI
+    // whenever its typed binding is present. The separate target-bound path
+    // also requires the device's proof to match the target role ID, and no
+    // TLS identity can bypass that proof.
+    if let Some(expected_device) = expected_device {
+        let viewer_identity = match (&identity, &viewer_binding, &origin) {
+            (Some(Extension(identity)), Some(Extension(binding)), Some(Extension(origin)))
+                if binding.matches(identity, origin) =>
+            {
+                Some(identity.clone())
+            }
+            (Some(_), None, None) | (None, None, None) => None,
+            _ => return Err(Box::new(StatusCode::FORBIDDEN.into_response())),
+        };
+        let Some(proof) = &state.device_key_proof else {
+            return Err(Box::new(error_response(
+                StatusCode::UNAUTHORIZED,
+                "DEVICE_MTLS_REQUIRED",
+                "device key proof required",
+                "not_dispatched",
+            )));
+        };
+        if !subprotocol_offered(headers, key_proof_subprotocol) {
+            return Err(subprotocol_refusal());
+        }
+        return Ok((
+            DeviceAuthentication::KeyProof(proof.clone(), viewer_identity, Some(expected_device)),
+            key_proof_subprotocol,
+        ));
+    }
+
     match identity {
         Some(Extension(identity)) => {
             match (viewer_binding, origin) {
@@ -348,7 +400,7 @@ fn device_authentication(
                             return Err(subprotocol_refusal());
                         }
                         return Ok((
-                            DeviceAuthentication::KeyProof(proof.clone(), Some(identity)),
+                            DeviceAuthentication::KeyProof(proof.clone(), Some(identity), None),
                             key_proof_subprotocol,
                         ));
                     }
@@ -374,7 +426,7 @@ fn device_authentication(
             }
             match (&state.device_key_proof, offered_key_proof) {
                 (Some(key_proof), true) => Ok((
-                    DeviceAuthentication::KeyProof(key_proof.clone(), None),
+                    DeviceAuthentication::KeyProof(key_proof.clone(), None, None),
                     key_proof_subprotocol,
                 )),
                 _ => Err(Box::new(error_response(
