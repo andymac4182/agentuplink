@@ -2942,6 +2942,26 @@ handshake runtimes starved later connection work under load. Measure
 the unchanged two-socket steady state, bounded rotation and the
 standard authenticated resource pair before making a retention decision.
 
+The [isolated handoff patch](experiments/transient-tls-worker.patch)
+adds an opt-in probe for admitted TCP handshakes on the public
+and device listeners. Set `AGENTUPLINK_PROFILE_TLS_HELPER=1` in the relay
+only. One handshake at a time can poll on a short-lived helper thread
+using the listener runtime's I/O driver. The listener deadline includes
+the wait for the helper. If the listener cancels or times out, the
+closed reply cancels the helper future. A successful handshake returns
+the stream to the original listener, which still performs its existing
+identity and request admission checks. No production defaults change.
+
+The patch preserves the roaming or shutting-down listener's existing
+outer cancellation and leaves over-capacity refusal handling on its
+current path. This gives the first comparison a narrow question:
+whether ordinary admitted TLS can release its transient stack without
+moving steady-state traffic to another runtime. The prototype includes
+a focused test that aborts the waiting task, observes the helper's
+future drop, and starts a following handshake. The patch applies and
+passes formatting. The Rust test, the authenticated stack samples,
+and overload and rotation acceptance remain pending.
+
 #### Direct local consumer write selection
 
 On `dfcb42dcb`, the experiment polls closure, deadline and actor write
