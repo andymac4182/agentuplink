@@ -1179,7 +1179,8 @@ impl ServerHandler for FixtureServer {
                     requested_schema: ElicitationSchema::builder()
                         .required_string("label")
                         .required_string("answer")
-                        .build(),
+                        .build()
+                        .map_err(|reason| ErrorData::internal_error(reason, None))?,
                 };
                 // The pinned rmcp SDK gates its convenience method behind the
                 // optional `elicitation` feature.  This typed peer request uses
