@@ -170,6 +170,21 @@ pub fn attempt_order(carrier_count: usize, preferred: usize) -> Vec<usize> {
         .collect()
 }
 
+/// Delay before the next approved carrier gets a chance to connect.
+///
+/// `waiting` counts candidates after the current attempt. Budget an equal
+/// share of the remaining setup time for each, capped by the caller's
+/// preferred head start. Round down to keep later candidates inside the
+/// same deadline. An unrepresentable candidate count gets no head start.
+/// The caller still owns admission and cancellation of every dial.
+#[must_use]
+pub fn carrier_head_start(remaining: Duration, waiting: usize, maximum: Duration) -> Duration {
+    let Some(attempts) = waiting.checked_add(1).and_then(|n| u32::try_from(n).ok()) else {
+        return Duration::ZERO;
+    };
+    (remaining / attempts).min(maximum)
+}
+
 /// Double a retry wait, capped at twenty times its initial value.
 #[must_use]
 pub fn next_carrier_backoff(current: Duration, initial: Duration) -> Duration {
@@ -196,6 +211,27 @@ pub fn recovered_carrier_backoff(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_head_start_never_borrows_setup_time_from_the_next_candidate() {
+        let cap = Duration::from_secs(1);
+        let ms = Duration::from_millis;
+        assert_eq!(carrier_head_start(ms(250), 1, cap), ms(125));
+        assert_eq!(carrier_head_start(ms(900), 2, cap), ms(300));
+        assert_eq!(carrier_head_start(ms(4000), 1, cap), cap);
+        assert_eq!(carrier_head_start(ms(25), 0, cap), ms(25));
+        assert_eq!(carrier_head_start(Duration::MAX, 1, cap), cap);
+        assert_eq!(
+            carrier_head_start(Duration::MAX, usize::MAX, cap),
+            Duration::ZERO
+        );
+        assert_eq!(carrier_head_start(Duration::ZERO, 1, cap), Duration::ZERO);
+        assert_eq!(carrier_head_start(ms(1), 1, Duration::ZERO), Duration::ZERO);
+        assert_eq!(
+            carrier_head_start(Duration::from_nanos(5), 2, cap),
+            Duration::from_nanos(1)
+        );
+    }
 
     const WAIT: Duration = Duration::from_secs(30);
 

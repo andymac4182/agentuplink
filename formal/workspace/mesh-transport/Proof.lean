@@ -44,6 +44,29 @@ theorem followup_must_outlast_both_answer_bounds
 
 end PeerSilence
 
+namespace CarrierSetup
+
+/-- Duration in integral ticks with a caller-supplied maximum. -/
+def headStart (remaining waiting maximum : Nat) : Nat :=
+  min (remaining / (waiting + 1)) maximum
+
+theorem head_start_capped (remaining waiting maximum : Nat) :
+    headStart remaining waiting maximum ≤ maximum := by
+  exact Nat.min_le_right _ _
+
+theorem later_carriers_keep_their_share (remaining waiting maximum : Nat) :
+    headStart remaining waiting maximum * (waiting + 1) ≤ remaining := by
+  have limit := Nat.div_mul_le_self remaining (waiting + 1)
+  exact Nat.le_trans (Nat.mul_le_mul_right _ (Nat.min_le_left _ _)) limit
+
+theorem fallback_precedes_deadline (remaining waiting maximum : Nat)
+    (time : 0 < remaining) (pending : 0 < waiting) :
+    headStart remaining waiting maximum < remaining := by
+  have h := Nat.div_lt_self time (show 1 < waiting + 1 by omega)
+  exact Nat.lt_of_le_of_lt (Nat.min_le_left _ _) h
+
+end CarrierSetup
+
 namespace CarrierBackoff
 
 def cap (initial : Nat) : Nat := initial * 20

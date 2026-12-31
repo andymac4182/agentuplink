@@ -6,6 +6,9 @@ theorems = [
     "PeerIsolation.acquired_slots_return_without_leaking",
     "PeerIsolation.class_limits_preserve_shared_bound",
     "PeerIsolation.bulk_saturation_preserves_rpc_capacity",
+    "CarrierSetup.head_start_capped",
+    "CarrierSetup.later_carriers_keep_their_share",
+    "CarrierSetup.fallback_precedes_deadline",
     "CarrierBackoff.next_wait_is_capped",
     "CarrierBackoff.next_wait_does_not_shrink",
     "CarrierBackoff.long_recovery_resets",
@@ -32,6 +35,7 @@ theorems = [
 
 [harnesses]
 peer_then_global_rolls_back_only_its_own_charge = 5
+staggered_carrier_setup_respects_the_remaining_budget = 4
 carrier_retry_backoff_is_capped_and_does_not_shrink = 2
 recovered_carrier_failure_resets_only_after_the_cap = 2
 initial_suspicion_waits_for_notice_and_round_trips = 2

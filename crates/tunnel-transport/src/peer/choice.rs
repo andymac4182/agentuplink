@@ -15,11 +15,11 @@
 use std::{collections::VecDeque, future::Future, sync::Arc, time::Duration};
 
 use futures_util::{FutureExt as _, StreamExt as _, stream::FuturesUnordered};
-use tokio::time::{Instant, sleep};
+use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
 
 use mesh_transport::{
-    carrier::{CarrierChoices, CarrierUpdate, attempt_order},
+    carrier::{CarrierChoices, CarrierUpdate, attempt_order, carrier_head_start},
     pool::{LinkUsage, PoolAdapter},
 };
 
@@ -30,8 +30,7 @@ use super::{
 };
 use crate::peer_silence::LastLook;
 
-/// How long a carrier may take before the next one is tried beside it. A
-/// handshake between continents takes less.
+/// Upper bound on the delay before trying another approved carrier.
 const HEAD_START: Duration = Duration::from_secs(1);
 
 /// A stalled handshake must leave setup time for another approved carrier
@@ -55,10 +54,13 @@ pub(super) fn attempt_deadline(
     if has_room {
         return deadline;
     }
+    next_carrier_start(deadline, remaining)
+}
+
+fn next_carrier_start(deadline: Instant, waiting: usize) -> Instant {
     let now = Instant::now();
-    let attempts = u32::try_from(remaining + 1).unwrap_or(u32::MAX);
-    let slice = deadline.saturating_duration_since(now) / attempts;
-    deadline.min(now + slice.min(HEAD_START))
+    let remaining = deadline.saturating_duration_since(now);
+    deadline.min(now + carrier_head_start(remaining, waiting, HEAD_START))
 }
 
 /// How a client reaches a peer over one carrier.
@@ -170,6 +172,7 @@ pub(super) fn order(carriers: usize, begin_with: usize) -> Vec<usize> {
 pub(super) async fn first_to_connect<T, F>(
     dialers: &[Dialer],
     order: &[usize],
+    deadline: Instant,
     mut reach: impl FnMut(usize) -> F,
 ) -> Result<T, PeerTransportError>
 where
@@ -190,6 +193,14 @@ where
             trying.push(async move { (carrier, reached.await) });
         }
         again = false;
+        // A fixed stagger can consume a short checkout deadline even with
+        // spare connection permits. Share time among untried carriers only.
+        // Retries of a failed candidate keep the ordinary backoff.
+        let wake = if waiting.len() > 0 {
+            next_carrier_start(deadline, waiting.len())
+        } else {
+            Instant::now() + HEAD_START
+        };
         tokio::select! {
             biased;
             reached = trying.next() => match reached {
@@ -218,7 +229,7 @@ where
                     return Err(PeerTransportError::InvalidLimits);
                 }
             },
-            () = sleep(HEAD_START), if waiting.len() > 0 || !failed.is_empty() => again = true,
+            () = sleep_until(wake), if waiting.len() > 0 || (!failed.is_empty() && wake < deadline) => again = true,
         }
     }
 }
@@ -447,7 +458,8 @@ mod tests {
         let dialers = [Dialer::Quic, Dialer::Quic];
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = cancelled.clone();
-        let reached = first_to_connect(&dialers, &[0, 1], move |carrier| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let reached = first_to_connect(&dialers, &[0, 1], deadline, move |carrier| {
             let flag = flag.clone();
             async move {
                 if carrier == 0 {
@@ -462,6 +474,30 @@ mod tests {
         .expect("the second carrier connects");
         assert_eq!(reached, 1);
         assert!(cancelled.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_short_setup_budget_staggers_all_approved_carriers_before_the_deadline() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(240);
+        let dialers = [Dialer::Quic, Dialer::Quic, Dialer::Quic];
+        let mut starts = Vec::new();
+        let winner = first_to_connect(&dialers, &[2, 0, 1], deadline, |id| {
+            starts.push((id, start.elapsed().as_millis()));
+            async move {
+                if id != 1 {
+                    sleep_until(deadline).await;
+                    Err(PeerTransportError::Timeout)
+                } else {
+                    Ok(id)
+                }
+            }
+        })
+        .await
+        .expect("the third carrier can still use its share");
+        assert_eq!(winner, 1);
+        assert_eq!(starts, [(2, 0), (0, 80), (1, 160)]);
+        assert!(Instant::now() < deadline);
     }
 
     struct Candidate {
@@ -482,7 +518,8 @@ mod tests {
         let cancelled = Arc::new([AtomicBool::new(false), AtomicBool::new(false)]);
         let gate = started.clone();
         let flags = cancelled.clone();
-        let reached = first_to_connect(&dialers, &[0, 1], move |carrier| {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let reached = first_to_connect(&dialers, &[0, 1], deadline, move |carrier| {
             let gate = gate.clone();
             let cancelled = flags.clone();
             async move {
@@ -529,25 +566,26 @@ mod tests {
             let start = Instant::now();
             let deadline = start + Duration::from_millis(800);
             let order = [1, 0];
-            let (winner, carrier) = first_to_connect(&[Dialer::Quic, Dialer::Quic], &order, |id| {
-                let initial = first.take();
-                let budget = budget.clone();
-                async move {
-                    let permit =
-                        PeerClient::reserve_carrier_attempt(&budget, initial, deadline).await?;
-                    let until = attempt_deadline(&budget, &order, id, deadline);
-                    if id == 1 {
-                        assert_eq!(until, start + Duration::from_millis(400));
-                        tokio::time::sleep_until(until).await;
-                        Err(PeerTransportError::Timeout)
-                    } else {
-                        assert_eq!(until, deadline);
-                        Ok((permit, id))
+            let (winner, carrier) =
+                first_to_connect(&[Dialer::Quic, Dialer::Quic], &order, deadline, |id| {
+                    let initial = first.take();
+                    let budget = budget.clone();
+                    async move {
+                        let permit =
+                            PeerClient::reserve_carrier_attempt(&budget, initial, deadline).await?;
+                        let until = attempt_deadline(&budget, &order, id, deadline);
+                        if id == 1 {
+                            assert_eq!(until, start + Duration::from_millis(400));
+                            tokio::time::sleep_until(until).await;
+                            Err(PeerTransportError::Timeout)
+                        } else {
+                            assert_eq!(until, deadline);
+                            Ok((permit, id))
+                        }
                     }
-                }
-            })
-            .await
-            .unwrap();
+                })
+                .await
+                .unwrap();
             assert_eq!(carrier, 0);
             assert!(Instant::now() < deadline);
             for scope in [budget.usage().peer, budget.usage().global] {
@@ -581,24 +619,25 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(3);
         let dialers = [Dialer::Quic, Dialer::Quic];
 
-        let (winner_admission, carrier) = first_to_connect(&dialers, &[0, 1], |carrier| {
-            let initial = first.take();
-            let budget = attempt_budget.clone();
-            async move {
-                let admission =
-                    PeerClient::reserve_carrier_attempt(&budget, initial, deadline).await?;
-                if carrier == 0 {
-                    std::future::pending::<
-                        Result<(AdmissionReservation, usize), PeerTransportError>,
-                    >()
-                    .await
-                } else {
-                    Ok((admission, carrier))
+        let (winner_admission, carrier) =
+            first_to_connect(&dialers, &[0, 1], deadline, |carrier| {
+                let initial = first.take();
+                let budget = attempt_budget.clone();
+                async move {
+                    let admission =
+                        PeerClient::reserve_carrier_attempt(&budget, initial, deadline).await?;
+                    if carrier == 0 {
+                        std::future::pending::<
+                            Result<(AdmissionReservation, usize), PeerTransportError>,
+                        >()
+                        .await
+                    } else {
+                        Ok((admission, carrier))
+                    }
                 }
-            }
-        })
-        .await
-        .expect("the second carrier reaches first");
+            })
+            .await
+            .expect("the second carrier reaches first");
 
         assert_eq!(carrier, 1);
         assert_eq!(budget.usage().peer.connections.high_water, 2);

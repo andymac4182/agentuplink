@@ -20,6 +20,17 @@ and checks that accepted reservations are nonzero, do not overflow and never
 exceed the configured maximum. Rejected cases cover zero requests, overflow
 and over-limit sums.
 
+## Time to start another carrier
+
+Lean models a head start as the lesser of the caller's cap and an equal
+share of the remaining ticks. With a positive budget and a waiting carrier,
+the delay is strictly less than that budget. Kani checks the production
+`carrier_head_start` for every 32-bit nanosecond budget, one or two waiting
+carriers and the relay's one-second cap. This includes the 250 ms regression,
+a delay rounded to zero and both capped and uncapped waits. The relay's
+paused-clock tests cover the scheduler. Socket tests still decide whether a
+connection can finish in the time left.
+
 ## Carrier preference backoff
 
 The Lean source states that the retry interval never exceeds twenty times its

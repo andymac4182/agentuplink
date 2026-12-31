@@ -403,7 +403,7 @@ impl PeerClient {
         let attempt_budget = connection_admission.budget().clone();
         let mut first_admission = Some(connection_admission);
         let (reached, connection_admission) =
-            choice::first_to_connect(&self.dialers, order, |carrier| {
+            choice::first_to_connect(&self.dialers, order, deadline, |carrier| {
                 let initial = first_admission.take();
                 let budget = attempt_budget.clone();
                 let destination = destination.clone();

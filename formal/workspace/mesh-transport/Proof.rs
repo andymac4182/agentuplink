@@ -121,6 +121,24 @@ fn admission_capacity_arithmetic_never_exceeds_the_limit() {
 
 #[kani::proof]
 #[kani::unwind(4)]
+fn staggered_carrier_setup_respects_the_remaining_budget() {
+    let nanos: u32 = kani::any();
+    let remaining = Duration::from_nanos(u64::from(nanos));
+    let waiting = if kani::any::<bool>() { 1 } else { 2 };
+    let cap = Duration::from_secs(1);
+    let delay = carrier::carrier_head_start(remaining, waiting, cap);
+    let share = if waiting == 1 { nanos / 2 } else { nanos / 3 };
+    assert_eq!(delay, Duration::from_nanos(u64::from(share)).min(cap));
+    assert!(delay <= cap);
+    assert!(nanos == 0 || delay < remaining);
+    kani::cover!(delay == cap);
+    kani::cover!(waiting == 1 && nanos == 250_000_000 && delay == Duration::from_millis(125));
+    kani::cover!(waiting == 2 && delay > Duration::ZERO && delay < cap);
+    kani::cover!(nanos > 0 && delay == Duration::ZERO);
+}
+
+#[kani::proof]
+#[kani::unwind(4)]
 fn carrier_retry_backoff_is_capped_and_does_not_shrink() {
     let current_secs: u64 = kani::any();
     let initial_secs: u64 = kani::any();
