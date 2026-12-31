@@ -463,3 +463,20 @@ Enable the `rolling-update` feature in both relay and client builds. Use
 distinct node IDs and verify healthy replacement capacity before moving
 traffic. A released connection does not establish that its last operation
 completed. Never retry an ambiguous side effect.
+
+## Bounded host measurements
+
+Both Rust libraries re-export the same `observation` module. Pass
+`observation::Recorder(record)` as the observer to `managed::serve`, or
+pass a mutable reference to it to `supervisor::run_with_extensions`.
+The synchronous `record` callback receives one `Measurement`. Record event
+durations and bytes with the static operation and outcome names. Replace
+the last active counts on each sample. A drain report carries idle and
+forced counts even if it timed out. Check its completion flag separately.
+
+The relay recorder also emits lifecycle spans and peer and drain diagnostics
+at the `tunnel_relay` tracing target. Supply your own observer instead to
+choose spans or inspect individual supervisor transitions. Use
+`ClientExtensions::with_http_observer` for per-exchange exit spans and
+byte counts. The host owns subscriber installation, export and bounded
+shutdown. Do not attach identity or request data to metric labels.

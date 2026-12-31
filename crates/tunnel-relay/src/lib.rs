@@ -34,3 +34,6 @@ pub use config::{
 };
 pub use protected_proxy::ProtectedProxyConfig;
 pub use tunnel_relay_engine::*;
+
+/// Shared, bounded host measurements.
+pub use tunnel_core::observation;

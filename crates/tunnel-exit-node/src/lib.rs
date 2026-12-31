@@ -638,3 +638,6 @@ mod facade_tests {
         assert!(!error.retryable);
     }
 }
+
+/// Shared, bounded host measurements.
+pub use tunnel_core::observation;

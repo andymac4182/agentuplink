@@ -24,6 +24,7 @@ use crate::{
     EmbeddedIngress, ExitDrainProgress, ExitDrainReport, RunningRelay, startup::ClusterRelay,
 };
 
+mod observe;
 mod relay;
 mod server;
 #[cfg(test)]

@@ -40,6 +40,7 @@ use crate::{
     supervisor_ipc::{SupervisorStatus, refreshed},
 };
 
+mod observe;
 mod options;
 mod phase;
 mod signals;
