@@ -2979,6 +2979,29 @@ both arms to isolate the exit-side effect. Retention still
 requires live transport and rotation checks and the clean
 `1b1c6975b` comparison.
 
+#### Matched comparison of the exit writer alone
+
+The [16 exit-only trials](exit-record-budget-resource-samples.csv)
+share the published `146843b7a` relay and MCP fixture in both arms.
+The candidate exit is the same pinned executable from the combined
+writer comparison. Four alternating pairs per workload verified
+all 393,216 exchanges. The
+[host record and hashes](exit-record-budget-resource-host.txt)
+pin the physical Mac and confirm matching relay and fixture binaries.
+
+| Workload | Instructions/exchange | Kernel switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 678,435 → 683,746 | 0.758 → 0.722 | 2,541.3 → 2,509.4 | 240 → 240 | 16,626 → 16,496 | 1.84 → 1.93 |
+| 64 × 1 KiB | 181,344 → 180,251 | 0.962 → 0.955 | 3,137.9 → 3,137.2 | 240 → 240 | 28,220 → 28,228 | 2.14 → 2.18 |
+
+The exit-only change lowered bulk open heap in all four pairs and
+switches in three. Bulk instructions rose in every pair and the
+median bulk p99 no longer improved. The open-heap reduction was
+31.9 KiB in the bulk median, with little difference at 64 streams.
+The patch remains experimental. Any retained version still needs
+the live transport and rotation checks and a matched clean-baseline
+comparison.
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)
