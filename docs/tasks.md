@@ -7317,3 +7317,5 @@ evidence for verified events; a baseline is an observed count, not a completion.
 | 2026-12-31T16:26:43+10:00 | E1-105 | new scope | Keep TCP-only and QUIC-enabled engine and transport test support buildable. |
 | 2026-12-31T16:32:01+10:00 | E1-105 | new scope | Constrain discovered primary names and ports without expanding seed trust. |
 | 2026-12-31T16:38:28+10:00 | E1-105 | new scope | Validate cluster configuration endpoints against their actual namespace routing policy. |
+
+| 2026-12-31T16:42:01+10:00 | AU-SHARD-AWS-07, AU-SHARD-AWS-08 | partial verification | Three c7g.xlarge relays passed the complete 360-second repeat at 1,250/s and three 60-second windows at 1,875/s. A 2,000/s repeat missed the mean. The first long run had a missing sample. [Evidence](shard-valkey-four-20261231.json). |

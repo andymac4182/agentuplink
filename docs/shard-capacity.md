@@ -155,6 +155,37 @@ limit or justify raising the bounded rotation queue.
 
 [Per-second results and resource samples](shard-valkey-solid-20261231.json)
 
+### Four-vCPU managed Valkey result
+
+Three c7g.xlarge relays running d3acb1d5b used the same four
+cache.m7g.large nodes and distributed membership. Worst p99 was
+40.522 ms across 60,000 wake calls. The first 360-second run at
+1,250/s completed all calls but one of 4,320 metrics samples returned
+HTTP 503 on C. We excluded that run and repeated the full window.
+
+The repeat held 20,000 exits on every relay for all 360 seconds.
+Every call verified, including warmup and drain. Worst p99 was
+29.141 ms, CPU averaged 1.56–1.61 of four cores, and peak RSS was
+under 990 MiB. All three relays exceeded 40,000 device sockets
+during the run, consistent with overlapping rotations.
+
+| Offered per relay | Windows | Lowest second | Highest second | Worst p99 (ms) | Sizing result |
+| ---: | --- | ---: | ---: | ---: | --- |
+| 1,250 | 1 × 360 s | 1,198 | 1,284 | 29.141 | Pass |
+| 1,750 | 3 × 60 s | 1,710 | 1,795 | 40.348 | Pass |
+| 1,875 | 3 × 60 s | 1,824 | 1,928 | 45.453 | Pass |
+| 2,000 | 2 × 60 s | 1,804 | 2,135 | 1,744.420 | First passed, repeat missed the mean |
+| 2,250 | 1 × 60 s | 1,810 | 2,095 | 10,135.052 | Missed the mean |
+
+The highest repeatable offer in this sweep was 1,875/s per relay.
+It is a lower bound for the tested system. At 2,250/s each worker
+finished over 19,000 calls after the window, and p99 scheduling delay
+reached 9.93 seconds. The 2,135 peak is a catch-up second. These
+results do not isolate a relay-only maximum. This is a source build,
+with owner-direct traffic and no managed failover test.
+
+[Per-second results and resource samples](shard-valkey-four-20261231.json)
+
 ## Published ARM64 release with 90-second parking
 
 For the lazy WebSocket profile merge the [capacity settings](../deploy/aws/relay-capacity.toml)
