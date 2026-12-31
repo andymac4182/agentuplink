@@ -3815,6 +3815,25 @@ Median throughput fell from 16,894 to 16,827 exchanges/s at 32 streams
 and from 28,854 to 28,198 at 64. This comparison provides no basis
 for changing the default Redis transport to improve open heap.
 
+For heap attribution, subtract the control value from the
+authorization value for each process within each pair, then take
+the median. Negative values mean the authorization arm used less
+heap. These differences are separate from the combined medians above.
+
+| Workload | Process | Ready difference KiB | Open difference KiB | After-close difference KiB |
+| --- | --- | ---: | ---: | ---: |
+| 32 × 16 KiB | Relay | −132.1 | +7.8 | −134.6 |
+| 32 × 16 KiB | Exit | 0.0 | −2.0 | −2.8 |
+| 64 × 1 KiB | Relay | −132.2 | +7.9 | −131.2 |
+| 64 × 1 KiB | Exit | 0.0 | +0.4 | +0.9 |
+
+The ready-state savings return after the clients close. The loss
+of those savings while clients are open comes mainly from the
+relay. To find the associated allocation sites, compare ready,
+open and after-close relay traces in fresh fixtures for both
+transports using the existing no-content malloc history probe.
+Keep those instrumented traces separate from release timing.
+
 #### Compact Redis batch queue slots
 
 The [isolated patch](experiments/redis-compact-batch-queue.patch)
