@@ -53,7 +53,7 @@ def counters(lib, pid):
 def delta(before, after):
     instructions, switches, threads, mach, unix = after
     if instructions <= before[0]:
-        raise RuntimeError("invalid process sample")
+        raise RuntimeError(f"retired instructions did not advance: {before[0]} → {instructions}")
     return dict(instructions=instructions - before[0], threads=threads,
                 switches=(switches - before[1]) % 2**32,
                 mach_calls=(mach - before[3]) % 2**32,
@@ -84,8 +84,8 @@ def libproc():
     return lib
 
 
-async def run(stack, args):
-    lib = libproc()
+async def run(stack, args, *, measure_counters=True):
+    lib = libproc() if measure_counters else None
     processes = {"relay": stack.relay, "exit": stack.devices["a"]["proc"]}
 
     def read():
@@ -110,26 +110,38 @@ async def run(stack, args):
         await asyncio.sleep(.45)
         settled(stack, args.streams)
         samples = []
-        before = read()
-        start = time.perf_counter_ns()
+        checked = 0
+        if measure_counters:
+            before = read()
+            start = time.perf_counter_ns()
         for seq in range(8, 8 + args.rounds):
-            samples.extend(b - a for a, b in await batch(seq))
-        elapsed = time.perf_counter_ns() - start
-        after = read()
+            replies = await batch(seq)
+            checked += len(replies)
+            if measure_counters:
+                samples.extend(b - a for a, b in replies)
+        if measure_counters:
+            elapsed = time.perf_counter_ns() - start
+            after = read()
         await asyncio.sleep(.45)
         settled(stack, args.streams)
-        samples.sort()
         count = args.rounds * args.streams
-        if len(samples) != count:
+        if checked != count:
             raise RuntimeError("incomplete exchange count")
-        result = dict(streams=args.streams, size=args.size, count=count, elapsed_ns=elapsed,
-                      workers=os.environ.get("TOKIO_WORKER_THREADS", "default"),
-                      p50_ns=samples[math.ceil(count * .50) - 1],
-                      p99_ns=samples[math.ceil(count * .99) - 1])
+        result = dict(streams=args.streams, size=args.size, count=count,
+                      workers=os.environ.get("TOKIO_WORKER_THREADS", "default"))
+        if measure_counters:
+            samples.sort()
+            result.update(elapsed_ns=elapsed, p50_ns=samples[math.ceil(count * .50) - 1],
+                          p99_ns=samples[math.ceil(count * .99) - 1])
         for name, process in processes.items():
             if process.poll() is not None:
                 raise RuntimeError("server exited during sample")
-            entry = delta(before[name], after[name])
+            entry = {}
+            if measure_counters:
+                try:
+                    entry = delta(before[name], after[name])
+                except RuntimeError as error:
+                    raise RuntimeError(f"{name}: {error}") from error
             if before_open is not None:
                 entry["before_open"] = before_open[name]
             if not args.timing_only:
