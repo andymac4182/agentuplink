@@ -73,3 +73,13 @@ pair,build,streams,bytes,phase,verified,relay_stack_kib,relay_thread_zero_kib,re
 3,candidate,64,1024,closed,1024,176.0,160.0,16.0,64.0,64.0,0
 1,control,64,1024,before_canary,1024,176.0,160.0,16.0,64.0,64.0,0
 1,candidate,64,1024,before_canary,1024,176.0,160.0,16.0,64.0,64.0,0
+device-tls,control,64,1024,listening,1024,144.0,128.0,16.0,,,
+device-tls,control,64,1024,tls_only,1024,176.0,160.0,16.0,,,
+device-tls,control,64,1024,tls_and_http,1024,176.0,160.0,16.0,,,
+device-tls,control,64,1024,before_canary,1024,176.0,160.0,16.0,64.0,64.0,0
+device-tls,control,64,1024,authenticated_ready,1024,176.0,160.0,16.0,64.0,64.0,0
+device-tls,candidate,64,1024,listening,1024,80.0,64.0,16.0,,,
+device-tls,candidate,64,1024,tls_only,1024,176.0,160.0,16.0,,,
+device-tls,candidate,64,1024,tls_and_http,1024,176.0,160.0,16.0,,,
+device-tls,candidate,64,1024,before_canary,1024,176.0,160.0,16.0,64.0,64.0,0
+device-tls,candidate,64,1024,authenticated_ready,1024,176.0,160.0,16.0,64.0,64.0,0

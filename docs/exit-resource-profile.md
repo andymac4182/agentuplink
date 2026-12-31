@@ -2798,6 +2798,15 @@ a consumer. Both relays already touched 176 KiB at that point. The
 open-stack score stayed at 240 KiB, so the startup-only handoff was
 set aside.
 
+A follow-up pair sampled after a verified device mTLS handshake, before
+sending any HTTP request. The TLS 1.3 client used the fixture's device
+identity and verified the relay certificate and loopback IP. The relay
+already touched 176 KiB in both arms at this point, with 160 KiB on its
+process thread. Sending the first HTTP request and attaching the regular
+exit produced the same relay stack counts. The follow-up verified 2,048
+exchanges at 64 streams × 1 KiB. The phase snapshots localize the stack
+growth to the device handshake.
+
 #### Direct local consumer write selection
 
 On `dfcb42dcb`, the experiment polls closure, deadline and actor write
