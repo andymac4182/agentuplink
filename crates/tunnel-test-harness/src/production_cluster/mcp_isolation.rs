@@ -27,9 +27,10 @@
 //!   standalone GET stream receives only its own server notifications.
 //! * `correlation`: many in-flight calls with deliberately colliding
 //!   JSON-RPC IDs and progress tokens — reused across sessions and across
-//!   principals, in both the sessionless 2026 profile and the 2025 session
-//!   profile — are each answered to the right caller with exact results,
-//!   while a genuine duplicate on one session is refused.
+//!   principals, in the sessionless 2026 profile, the 2025 stdio profile and
+//!   the 2025 Streamable HTTP profile backed by one shared process — are each
+//!   answered to the right caller with exact results and updates, while a
+//!   genuine duplicate on one stdio session is refused.
 //! * `revocation`: a third principal's grant is revoked mid-call and then
 //!   mid-session; the in-flight exchange ends with a typed error, nothing is
 //!   dispatched afterwards, and the recorded blast radius is compared with
@@ -102,7 +103,8 @@ pub const MCP_ISOLATION_CASES: [&str; 8] = [
     "unknown-outcome",
 ];
 /// Concurrent calls per principal in the correlation case.  Each principal
-/// uses the same JSON-RPC IDs and the same progress tokens as the other.
+/// uses the same JSON-RPC IDs and the same progress tokens as the other on
+/// both the stdio and shared Streamable HTTP backends.
 pub const CORRELATION_CALLS: usize = 6;
 /// The JSON-RPC IDs both principals reuse.  The first is deliberately past
 /// 2^53, which is where a JSON number implementation that reads IDs as
@@ -189,11 +191,10 @@ pub const REVOKED_SESSION_END_BOUND: Duration = Duration::from_secs(5);
 const MEMBERSHIP_RESIGN_SPACING: Duration = Duration::from_secs(15);
 
 /// What this gate does not prove.  Recorded rather than faked.
-pub const NOT_COVERED: [&str; 4] = [
+pub const NOT_COVERED: [&str; 3] = [
     "server-to-client JSON-RPC requests (sampling/createMessage, elicitation/create, MRTR input): the pinned fixture issues none, so colliding server-to-client request IDs are unproven (M3-13)",
     "Origin validation and the MCP authorization profile, including token audience checks at the export (M3-11)",
     "Last-Event-ID resume across the cluster: by decision the stdio export offers none, and the Streamable HTTP export forwards the header to its backend; both are pinned by tunnel-mcp-fixture tests, not by this gate (M3-10)",
-    "concurrent colliding request IDs through one shared backend process: the streamable-binding case drives the shared Streamable HTTP backend for session separation, but the correlation case's colliding IDs and progress tokens are driven on the stdio exports only (M3-13)",
 ];
 
 // ---- evidence ---------------------------------------------------------------
@@ -339,6 +340,24 @@ pub struct CorrelationEvidence {
     /// Answers observed in total, and how many carried a wrong ID or result.
     pub answers: usize,
     pub misrouted: usize,
+    /// The two authenticated principals each opened their own session on the
+    /// Streamable HTTP export, and the same one backend process served the
+    /// correlation case from before the first session through the last call.
+    pub streamable_http_sessions_distinct: bool,
+    pub streamable_http_backend_process_stable: bool,
+    /// Colliding echo-call counts and exact result checks in [alice, bob]
+    /// order. Each call had the same request IDs and progress-token values at
+    /// both principals.
+    pub streamable_http_calls_by_principal: [usize; 2],
+    pub streamable_http_results_exact: [bool; 2],
+    /// Each principal's response stream carried exactly its own progress
+    /// token, sequence and total, despite the token and request ID collision.
+    pub streamable_http_progress_exact: [bool; 2],
+    /// Includes every shared-backend echo and progress response.
+    pub streamable_http_answers: usize,
+    pub streamable_http_misrouted: usize,
+    /// Both sessions were ended and confirmed unusable after correlation.
+    pub streamable_http_sessions_ended: usize,
 }
 
 /// `revocation`.
@@ -526,7 +545,7 @@ pub fn validate_mcp_isolation_evidence(evidence: &McpIsolationEvidence) -> Resul
             && (500..=599).contains(&outcome.status)
     };
     let forgery = &evidence.forgery;
-    let checks: [(&str, bool); 47] = [
+    let checks = [
         ("three relays ran", evidence.relay_count == 3),
         (
             "the ingress was not the owner",
@@ -665,6 +684,29 @@ pub fn validate_mcp_isolation_evidence(evidence: &McpIsolationEvidence) -> Resul
         (
             "every concurrent call was answered and none was misrouted",
             correlation.answers == CORRELATION_CALLS * 4 && correlation.misrouted == 0,
+        ),
+        (
+            "the shared Streamable HTTP correlation used two principal sessions and one stable backend process",
+            correlation.streamable_http_sessions_distinct
+                && correlation.streamable_http_backend_process_stable,
+        ),
+        (
+            "both principals made every shared-backend colliding echo call and received exact results",
+            correlation.streamable_http_calls_by_principal == [CORRELATION_CALLS; 2]
+                && correlation.streamable_http_results_exact == [true; 2],
+        ),
+        (
+            "each shared-backend progress stream received its principal's exact updates",
+            correlation.streamable_http_progress_exact == [true; 2],
+        ),
+        (
+            "every shared-backend answer was counted and none was misrouted",
+            correlation.streamable_http_answers == CORRELATION_CALLS * 2 + 2
+                && correlation.streamable_http_misrouted == 0,
+        ),
+        (
+            "both shared-backend sessions were ended and confirmed unusable",
+            correlation.streamable_http_sessions_ended == 2,
         ),
         (
             "the revoked principal was served before revocation",
@@ -1255,6 +1297,69 @@ fn echo_matches(message: &Value, arguments: &Value) -> bool {
         .and_then(|block| block["text"].as_str())
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
         .is_some_and(|echoed| echoed["arguments"] == *arguments)
+}
+
+/// The shared Streamable HTTP correlation case also requires the backend to
+/// echo the colliding progress token with the caller's own arguments.
+fn echo_matches_with_progress_token(
+    message: &Value,
+    arguments: &Value,
+    progress_token: &str,
+) -> bool {
+    if message["jsonrpc"] != "2.0"
+        || message.get("method").is_some()
+        || message.get("error").is_some()
+        || !echo_matches(message, arguments)
+    {
+        return false;
+    }
+    message["result"]["content"]
+        .as_array()
+        .and_then(|blocks| blocks.first())
+        .and_then(|block| block["text"].as_str())
+        .and_then(|text| serde_json::from_str::<Value>(text).ok())
+        .is_some_and(|echoed| echoed["meta"]["progressToken"].as_str() == Some(progress_token))
+}
+
+/// Validate every progress update and the final response in one principal's
+/// Streamable HTTP POST stream. The two principals intentionally share both
+/// the JSON-RPC ID and token, while different step counts make crossed update
+/// streams observable.
+fn progress_stream_matches(
+    answer: &Answer,
+    id: &str,
+    progress_token: &str,
+    steps: usize,
+) -> bool {
+    if answer.status != 200 {
+        return false;
+    }
+    let messages = answer.messages();
+    if messages.len() != steps + 1 {
+        return false;
+    }
+    let updates_match = messages
+        .iter()
+        .take(steps)
+        .enumerate()
+        .all(|(index, message)| {
+            message["jsonrpc"] == "2.0"
+                && message.get("id").is_none()
+                && message["method"] == "notifications/progress"
+                && message.get("result").is_none()
+                && message.get("error").is_none()
+                && message["params"]["progressToken"].as_str() == Some(progress_token)
+                && message["params"]["progress"].as_f64() == Some((index + 1) as f64)
+                && message["params"]["total"].as_f64() == Some(steps as f64)
+        });
+    let final_matches = messages.last().is_some_and(|message| {
+        message["jsonrpc"] == "2.0"
+            && message.get("method").is_none()
+            && id_matches(message, id)
+            && message.get("error").is_none()
+            && message["result"]["content"][0]["text"] == "done"
+    });
+    updates_match && final_matches
 }
 
 /// Compare a JSON-RPC ID with the literal token the request carried.
@@ -2329,7 +2434,153 @@ impl Gate<'_> {
         let bob_progress = bob_progress?;
         evidence.progress_exact = progress_ok(&alice_progress) && progress_ok(&bob_progress);
 
-        // (d) A genuine duplicate on one session is refused while the first
+        // (d) Repeat the colliding IDs and tokens through the legacy
+        // Streamable HTTP export. Its two principal-bound sessions share the
+        // one backend process started by `run`; no stdio child can isolate
+        // these requests on their behalf.
+        let streamable_uri = self.uri(SERVICE_HTTP_2025);
+        let streamable_alice_session = self.open_session(alice, &streamable_uri).await?;
+        let streamable_bob_session = self.open_session(bob, &streamable_uri).await?;
+        evidence.streamable_http_sessions_distinct =
+            streamable_alice_session != streamable_bob_session;
+
+        let mut tasks = Vec::with_capacity(CORRELATION_CALLS * 2);
+        let mut calls_by_principal = [0_usize; 2];
+        for (principal, consumer, session, who) in [
+            (0, alice, streamable_alice_session.as_str(), "alice"),
+            (1, bob, streamable_bob_session.as_str(), "bob"),
+        ] {
+            for id in COLLIDING_IDS {
+                let arguments = json!({"who": who, "id": id});
+                let progress_token = format!("streamable-{id}");
+                let body = call_body(
+                    id,
+                    "echo",
+                    &arguments,
+                    Some(json!({"progressToken": progress_token.clone()})),
+                );
+                let consumer = consumer.clone();
+                let uri = streamable_uri.clone();
+                let session = session.to_owned();
+                let progress_token = progress_token.clone();
+                calls_by_principal[principal] += 1;
+                tasks.push(tokio::spawn(async move {
+                    let answer = consumer
+                        .send(
+                            "POST",
+                            &uri,
+                            &legacy_headers(Some(&session)),
+                            body_stream(body),
+                        )
+                        .await;
+                    (principal, id, arguments, progress_token, answer)
+                }));
+            }
+        }
+        evidence.streamable_http_calls_by_principal = calls_by_principal;
+        let mut result_exact = [true; 2];
+        for task in tasks {
+            let (principal, id, arguments, progress_token, answer) = task
+                .await
+                .map_err(|error| HarnessError::Process(format!("shared HTTP join: {error}")))?;
+            let answer = answer?;
+            evidence.streamable_http_answers += 1;
+            let exact = answer.status == 200
+                && answer.messages().len() == 1
+                && answer.final_message().is_some_and(|message| {
+                    id_matches(&message, id)
+                        && echo_matches_with_progress_token(
+                            &message,
+                            &arguments,
+                            &progress_token,
+                        )
+                });
+            if !exact {
+                result_exact[principal] = false;
+                evidence.streamable_http_misrouted += 1;
+            }
+        }
+        evidence.streamable_http_results_exact = result_exact;
+
+        // Both requests carry the same ID and progress token at once. Their
+        // different totals let the evidence identify which principal's
+        // updates arrived on each POST stream.
+        const SHARED_HTTP_PROGRESS_TOKEN: &str = "shared-streamable-progress-token";
+        let mut progress_tasks = Vec::with_capacity(2);
+        for (principal, consumer, session, who, steps) in [
+            (0, alice, streamable_alice_session.as_str(), "alice", 2_usize),
+            (1, bob, streamable_bob_session.as_str(), "bob", 3_usize),
+        ] {
+            let progress_token = SHARED_HTTP_PROGRESS_TOKEN.to_owned();
+            let body = call_body(
+                "77",
+                "progress",
+                &json!({"steps": steps, "who": who}),
+                Some(json!({"progressToken": progress_token.clone()})),
+            );
+            let consumer = consumer.clone();
+            let uri = streamable_uri.clone();
+            let session = session.to_owned();
+            progress_tasks.push(tokio::spawn(async move {
+                let answer = consumer
+                    .send(
+                        "POST",
+                        &uri,
+                        &legacy_headers(Some(&session)),
+                        body_stream(body),
+                    )
+                    .await;
+                (principal, steps, progress_token, answer)
+            }));
+        }
+        let mut progress_exact = [true; 2];
+        for task in progress_tasks {
+            let (principal, steps, progress_token, answer) = task
+                .await
+                .map_err(|error| {
+                    HarnessError::Process(format!("shared HTTP progress join: {error}"))
+                })?;
+            let answer = answer?;
+            evidence.streamable_http_answers += 1;
+            if !progress_stream_matches(&answer, "77", &progress_token, steps) {
+                progress_exact[principal] = false;
+                evidence.streamable_http_misrouted += 1;
+            }
+        }
+        evidence.streamable_http_progress_exact = progress_exact;
+
+        // End both shared-backend sessions and confirm that each one is no
+        // longer usable before the stdio duplicate probes continue.
+        for (consumer, session) in [
+            (alice, streamable_alice_session.as_str()),
+            (bob, streamable_bob_session.as_str()),
+        ] {
+            let delete_headers = [
+                ("mcp-protocol-version", "2025-11-25"),
+                (tunnel_mcp::headers::MCP_SESSION_ID, session),
+            ];
+            let deleted = consumer
+                .send("DELETE", &streamable_uri, &delete_headers, empty())
+                .await?;
+            let after_delete = consumer
+                .send(
+                    "POST",
+                    &streamable_uri,
+                    &legacy_headers(Some(session)),
+                    body_stream(call_body(
+                        "98",
+                        "echo",
+                        &json!({"phase": "after-delete"}),
+                        None,
+                    )),
+                )
+                .await?;
+            if (200..300).contains(&deleted.status) && after_delete.status == 404 {
+                evidence.streamable_http_sessions_ended += 1;
+            }
+        }
+
+        // (e) A genuine duplicate on one stdio session is refused while the first
         // is in flight: the same ID, and separately the same progress token.
         let held = call_body(
             "\"held\"",
@@ -3048,6 +3299,8 @@ async fn run(
         .cloned()
         .ok_or_else(|| HarnessError::InvalidInput("HTTP marker directory missing".into()))?;
     let mut http_backend = HttpBackend::start(&fixture, &http_marker_dir, true).await?;
+    let http_backend_starts_at_setup = http_backend.starts;
+    let http_backend_pids_at_setup = http_backend.pids.clone();
     let base = std::fs::read_to_string(&device_profile.config_path).map_err(HarnessError::Io)?;
     let text = device_config_text(&base, &wanted, &fixture, &marker_dirs, &http_backend)?;
     let mut config = tunnel_exit_node::ConnectConfig::parse(&text)
@@ -3206,6 +3459,11 @@ async fn run(
         evidence.correlation = gate
             .correlation(&alice, &bob, &alice_session, &bob_session)
             .await?;
+        evidence.correlation.streamable_http_backend_process_stable =
+            http_backend_starts_at_setup == 1
+                && http_backend_pids_at_setup.len() == 1
+                && http_backend.starts == http_backend_starts_at_setup
+                && http_backend.pids == http_backend_pids_at_setup;
 
         eprintln!(
             "MCP isolation gate: revocation at {} ms",
@@ -3451,6 +3709,14 @@ mod tests {
                 duplicate_token_status: 400,
                 answers: CORRELATION_CALLS * 4,
                 misrouted: 0,
+                streamable_http_sessions_distinct: true,
+                streamable_http_backend_process_stable: true,
+                streamable_http_calls_by_principal: [CORRELATION_CALLS; 2],
+                streamable_http_results_exact: [true; 2],
+                streamable_http_progress_exact: [true; 2],
+                streamable_http_answers: CORRELATION_CALLS * 2 + 2,
+                streamable_http_misrouted: 0,
+                streamable_http_sessions_ended: 2,
             },
             revocation: RevocationEvidence {
                 baseline_status: 200,
@@ -3626,6 +3892,39 @@ mod tests {
             }),
             ("missing answers", |e| e.correlation.answers -= 1),
             ("misrouted", |e| e.correlation.misrouted = 1),
+            ("shared HTTP sessions not distinct", |e| {
+                e.correlation.streamable_http_sessions_distinct = false;
+            }),
+            ("shared HTTP backend process changed", |e| {
+                e.correlation.streamable_http_backend_process_stable = false;
+            }),
+            ("shared HTTP Alice calls missing", |e| {
+                e.correlation.streamable_http_calls_by_principal[0] -= 1;
+            }),
+            ("shared HTTP Bob calls missing", |e| {
+                e.correlation.streamable_http_calls_by_principal[1] -= 1;
+            }),
+            ("shared HTTP Bob result misrouted", |e| {
+                e.correlation.streamable_http_results_exact[1] = false;
+            }),
+            ("shared HTTP Alice result misrouted", |e| {
+                e.correlation.streamable_http_results_exact[0] = false;
+            }),
+            ("shared HTTP Bob progress crossed", |e| {
+                e.correlation.streamable_http_progress_exact[1] = false;
+            }),
+            ("shared HTTP Alice progress crossed", |e| {
+                e.correlation.streamable_http_progress_exact[0] = false;
+            }),
+            ("shared HTTP answer missing", |e| {
+                e.correlation.streamable_http_answers -= 1;
+            }),
+            ("shared HTTP response misrouted", |e| {
+                e.correlation.streamable_http_misrouted = 1;
+            }),
+            ("shared HTTP session not ended", |e| {
+                e.correlation.streamable_http_sessions_ended = 1;
+            }),
             ("revocation baseline", |e| {
                 e.revocation.baseline_status = 403;
             }),
