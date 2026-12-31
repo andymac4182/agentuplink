@@ -278,6 +278,10 @@ class MixedLoadReportTests(unittest.TestCase):
             record["measurement"]["operation_class"] = (
                 "actual_peer_rpc" if name == "call" else "actual_peer_bulk"
             )
+            if name == "bulk":
+                load.update(latency_samples=done, warmup_completions=0, drained_completions=0)
+                record["load"]["payload_bytes"] = settings["bulk_bytes"]
+                record["measurement"]["useful_bytes"] = done * settings["bulk_bytes"]
         return row, phase, match, settings
 
     def validate(self, row, phase, match):
@@ -310,6 +314,43 @@ class MixedLoadReportTests(unittest.TestCase):
                 self.assertEqual(values["bulk"]["peak_charged_bytes"], 262144)
                 rows.append(row)
         self.assertEqual(mesh.validate_peer_pairs(rows), [])
+
+    def test_peer_bulk_drain_is_verified_but_earns_no_throughput(self):
+        for profile in ("mixed-up", "mixed-down-paused"):
+            row, phase, match, settings = self.valid_peer_row("candidate", profile=profile)
+            bulk = row["loads"][1]
+            record = bulk["measurement"]
+            cohort = 4 + settings["bulk_k"]
+            bulk.update(latency_samples=cohort, verified_operations=cohort,
+                        drained_completions=settings["bulk_k"])
+            record["load"].update(offered=cohort, completed=cohort)
+            record["success_count"] = cohort
+            record["measurement"].update(verified_operations=cohort,
+                                         useful_bytes=cohort * settings["bulk_bytes"])
+            latency = record["measurement"]["latency"]
+            latency["sample_count"] = cohort
+            latency["samples_ns"] *= 2
+            values = self.validate_peer(row, phase, match, settings)["bulk"]
+            self.assertEqual(values["done"], 4)
+            self.assertEqual(values["useful_bytes"], 4 * settings["bulk_bytes"])
+            self.assertEqual(values["bytes_per_second"],
+                             4 * settings["bulk_bytes"] / settings["duration_s"])
+            for mutate in (
+                lambda b: b.update(drained_completions=settings["bulk_k"] + 1),
+                lambda b: b.update(drained_completions=0),
+                lambda b: b.update(warmup_completions=1),
+                lambda b: b.update(bytes=cohort * settings["bulk_bytes"]),
+                lambda b: b.update(latency_samples=4),
+                lambda b: b["measurement"]["load"].update(completed=4),
+                lambda b: b["measurement"].update(success_count=4),
+                lambda b: b["measurement"]["measurement"].update(useful_bytes=b["bytes"]),
+                lambda b: b["measurement"]["measurement"]["latency"]["samples_ns"].pop(),
+            ):
+                with self.subTest(profile=profile, mutate=mutate):
+                    bad = copy.deepcopy(row)
+                    mutate(bad["loads"][1])
+                    with self.assertRaises(mesh.ReportError):
+                        self.validate_peer(bad, phase, match, settings)
 
     def test_peer_measure_rejects_missing_or_false_policy_evidence(self):
         mutations = (

@@ -233,6 +233,19 @@ def load_metric(row: dict[str, Any], load: dict[str, Any], name: str) -> float |
     return finite_number(value, f"{load.get('load', 'load')}.{name}")
 
 
+def _verified_latencies(latency: Any, verified: int | None, minimum: int) -> list[int] | None:
+    """Require one raw latency per verified submission, including drained work."""
+    if not isinstance(latency, dict) or latency.get("status") != "sufficient":
+        return None
+    samples = latency.get("samples_ns")
+    if (not isinstance(samples, list) or len(samples) != verified or len(samples) < minimum
+            or integer_or_none(latency.get("sample_count")) != verified
+            or integer_or_none(latency.get("minimum_sample_count")) != minimum
+            or any(type(v) is not int or v < 0 for v in samples)):
+        return None
+    return samples
+
+
 def _inspect_standard_native_row(row: dict[str, Any], *, mode: str, profile: str, side: str,
                                  revision: str, match: str, expected_phase: str,
                                  settings: dict[str, Any],
@@ -401,14 +414,8 @@ def _inspect_standard_native_row(row: dict[str, Any], *, mode: str, profile: str
                     if not isinstance(latency, dict):
                         errors.append(f"{label}.call: missing raw latency samples")
                     else:
-                        samples_ns = latency.get("samples_ns")
-                        valid_samples = (isinstance(samples_ns, list)
-                                         and all(type(value) is int and value >= 0 for value in samples_ns))
-                        minimum = integer_or_none(latency.get("minimum_sample_count"))
-                        if (not valid_samples or len(samples_ns) != verified
-                                or latency.get("sample_count") != verified
-                                or minimum != settings["min_samples"] or len(samples_ns) < minimum
-                                or latency.get("status") != "sufficient"):
+                        samples_ns = _verified_latencies(latency, verified, settings["min_samples"])
+                        if samples_ns is None:
                             errors.append(f"{label}.call: raw latency sample count/status is invalid")
                         elif samples_ns:
                             ordered = sorted(samples_ns)
@@ -670,9 +677,26 @@ def _peer_measure_errors(row: dict[str, Any], *, mode: str, profile: str, side: 
                 any(integer_or_none(details.get(field)) != 0 for field in
                     ("timeouts", "rejections", "refusals", "errors"))):
             errors.append(f"{label}.{name}: measurement did not verify every peer operation")
-        expected_verified = integer_or_none(load.get("latency_samples")) if name == "call" else done
-        if expected_verified is None or verified != expected_verified:
-            errors.append(f"{label}.{name}: useful payload work differs from verified operations")
+        # Both peer classes use the closed-loop recorder. Latencies cover
+        # submissions through drain. Only completions inside the window earn
+        # throughput credit in _inspect_standard_native_row. There is no warmup.
+        drained = integer_or_none(load.get("drained_completions"))
+        if (integer_or_none(load.get("warmup_completions")) != 0
+                or drained is None or not 0 <= drained <= int(concurrency)
+                or done + drained != verified):
+            errors.append(f"{label}.{name}: invalid in-window and drained operation counts")
+        if any(integer_or_none(count) != verified for count in (
+                load.get("latency_samples"), plan.get("offered"), plan.get("completed"),
+                record.get("success_count"))):
+            errors.append(f"{label}.{name}: submitted cohort differs from verified operations")
+        if name == "bulk":
+            payload = int(params["bytes"])
+            latency = details.get("latency")
+            if (integer_or_none(plan.get("payload_bytes")) != payload
+                    or integer_or_none(details.get("useful_bytes")) != verified * payload):
+                errors.append(f"{label}.bulk: measured bytes differ from the verified cohort")
+            if _verified_latencies(latency, verified, settings["min_samples"]) is None:
+                errors.append(f"{label}.bulk: invalid raw latency samples for the verified cohort")
 
         if isolation:
             class_name = "rpc_queue" if name == "call" else "bulk_queue"
