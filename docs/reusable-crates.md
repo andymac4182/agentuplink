@@ -565,6 +565,16 @@ h3-quinn = { path = "../agentuplink/vendor/h3-quinn" }
 quinn-proto = { path = "../agentuplink/vendor/quinn-proto" }
 ```
 
+For the relay, relay engine, or cluster runtime, also add these entries
+to the same table. These consumers reach the patched Redis client
+through `tunnel-catalog` and the patched WebSocket implementation through
+the transport listener. Keep both directories at the same checkout revision.
+
+```toml
+redis = { path = "../agentuplink/vendor/redis" }
+tungstenite = { path = "../agentuplink/vendor/tungstenite" }
+```
+
 Check the resolved sources as well as compilation. The patches cover
 [H3 GOAWAY and rejection](../vendor/h3/UPSTREAM_PATCH.md),
 [cancellation](../vendor/h3-quinn/UPSTREAM_PATCH.md) and

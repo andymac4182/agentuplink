@@ -45,6 +45,8 @@ VENDOR = ROOT / "vendor"
 PATCHES = {"h3": "0.0.9", "h3-quinn": "0.0.12", "quinn-proto": "0.11.19"}
 # A relay's WebSocket. `tokio-tungstenite` 0.30 brings its own beside it.
 WEBSOCKET_PATCH = {"tungstenite": "0.29.0"}
+# Relay and cluster-runtime consumers reach the patched Redis client via tunnel-catalog.
+RELAY_PATCHES = PATCHES | WEBSOCKET_PATCH | {"redis": "1.8.6"}
 TREE_LINE = re.compile(r"^(\d+)([A-Za-z0-9_-]+) v\S+")
 TARGET_CONTEXT = ".check-crate-boundaries-context.json"
 TARGET_LOCK = ".check-crate-boundaries.lock"
@@ -402,7 +404,7 @@ FIXTURES = (
         {"tunnel-relay": names("tunnel-relay-engine", "tunnel-transport")},
         {"tunnel-relay": names("tunnel-fs-ninep", "tunnel-masque", *PATCHES)},
         {"tunnel-relay": names("tunnel-fs-provider", "tunnel-fs-host", "tunnel-device-key")},
-        patches=PATCHES | WEBSOCKET_PATCH,
+        patches=RELAY_PATCHES,
         features={"tunnel-relay": ("http3",)},
     ),
     Fixture(
@@ -468,7 +470,7 @@ FIXTURES = (
         # `WEBSOCKET_PATCH` enter transitively only because `tunnel-transport`
         # still bundles its public listener alongside the HTTP/3 peer driver.
         forbidden_direct={"tunnel-cluster-runtime": names("axum")},
-        patches=PATCHES | WEBSOCKET_PATCH,
+        patches=RELAY_PATCHES,
         features={"tunnel-cluster-runtime": ("http3",)},
     ),
     Fixture(
@@ -507,7 +509,7 @@ FIXTURES = (
                 "tunnel-fs-host",
             ),
         },
-        patches=PATCHES | WEBSOCKET_PATCH,
+        patches=RELAY_PATCHES,
         features={"tunnel-relay-engine": ("http3",)},
     ),
     *MESH_TRANSPORT_BASELINE_FIXTURES,
