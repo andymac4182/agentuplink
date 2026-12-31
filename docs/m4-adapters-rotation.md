@@ -256,3 +256,6 @@ revoked. Each run recorded zero replayed frames and joined cleanup.
 | --- | --- | ---: | ---: | ---: |
 | relay-a (owner) | relay-a | 0 | 300348 | 41 |
 | relay-b (peer) | relay-a | 20 | 300214 | 54 |
+
+Both registered ingress modes also passed in the hosted Linux M4 job at
+`8f2772c36`. [Linux M4 results](https://github.com/andymac4182/agentuplink/actions/runs/52978550885/job/164031742230)

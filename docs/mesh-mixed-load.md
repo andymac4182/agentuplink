@@ -16,7 +16,8 @@ was fixed before the holdout began. The
 [holdout report](evidence/mesh-mixed/same-binary-2c4eee0a9.report.json) and
 [sanitized trials](evidence/mesh-mixed/same-binary-2c4eee0a9.trials.jsonl.gz)
 record **19 of 48 bulk throughput floors missed** and **zero of 32 RPC
-latency limits missed**. Both classes progressed in all 48 mixed windows.
+latency limits missed**. RPC p99 was lower with isolation in all 24 mixed
+workload pairs. Both classes progressed in all 48 mixed windows.
 The runs verified 1,006,253 RPCs and 2,925,184 bulk operations without
 errors, refusals or timeouts.
 
