@@ -780,6 +780,14 @@ binary `DUMP`/`RESTORE`, including the duplicate-target error and replacement.
 All five servers exercised `ZRANDMEMBER`. Redis 8.10.3 also exercised
 `SDIFFCARD` and `SUNIONCARD`, including a limit and an answered type error.
 
+[Conditional string and stream cases](evidence/mesh/resp2-semantics-9b47a7c9b.json)
+at `9b47a7c9b` passed all 190 Linux arm64 tests and five cleanup checks.
+The matrix records the commands exercised on each version and connection.
+The probes check atomic conditional writes, bounded integer and floating
+increments, stream metadata, idempotent append after producer registration,
+and release and reclaim of a pending entry. Every server also exercised
+`SUBSTR` on binary data and `XSETID` with stream metadata.
+
 The real server supplies the top-level and nested `COMMAND` inventory.
 The routing test classifies each entry alone and in a pipeline. For
 every shared and leased entry the [framing fixture](../crates/redis-transport/tests/support/resp2_inventory.rs)
