@@ -2518,9 +2518,12 @@ workspace formatting, strict locked Clippy across all targets, and
 the locked workspace test suite on arm64 macOS. The suite reported
 7,279 passed, zero failed, and 479 ignored across 308 test groups.
 The isolated worktree changes only Cargo's local source override
-and its lockfile source entry. Live Redis acceptance is in progress.
-The matched clean-baseline comparison and the production integration
-decision remain open.
+and its lockfile source entry. M1 authenticated echo and Redis AOF
+restart passed. Accelerated M2 passed all three rotations and all
+seven fault cases. Default M2 passed three 300-second rotations
+with 97,515 records emitted and received and zero replayed
+frames. M7, the matched clean-baseline comparison, and the
+production integration decision remain open.
 
 ### Shared exit writer and replay storage
 
