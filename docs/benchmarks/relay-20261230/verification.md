@@ -182,3 +182,16 @@ Rust 1.100.1. All 20 workspace doctests passed across 52 suites using
 `cargo test --workspace --doc --locked --no-fail-fast`. The
 [manual hosted qualification](https://github.com/andymac4182/agentuplink/actions/runs/52978550885)
 at `8f2772c36` uses a separate concurrency group from ordinary pushes.
+
+## Workspace repeat with vendored Redis
+
+On macOS arm64 with Rust 1.100.1, `c061e2094` passed the locked
+workspace build, 7,327 all-target tests across 273 suites with 479
+ignored, and 20 doctests across 52 suites. There were zero failures.
+The [Linux job for the same revision](https://github.com/andymac4182/agentuplink/actions/runs/52982960557/job/164046382168)
+passed formatting and strict workspace and standalone lints. It failed
+the independent consumer gate because the relay fixture selected registry
+Redis. The fix at `13f0bb6e7` updates all three affected consumer roots
+and passed locked offline graph checks for 14 product and 14 mesh profiles
+locally. The [hosted compile rerun](https://github.com/andymac4182/agentuplink/actions/runs/52985333489)
+is pending.
