@@ -15,7 +15,7 @@ use super::{
 use crate::{CatalogError, cluster};
 
 /// Maximum number of simultaneous live peer registrations in one catalog
-/// namespace and deployment incarnation.
+/// namespace, deployment incarnation and peer discovery scope.
 pub const MAX_PEER_LEASES: usize = 32;
 /// Peer leases are short lived and must be renewed by a live relay.
 pub const MAX_PEER_LEASE_TTL: Duration = Duration::from_secs(60);
@@ -303,6 +303,25 @@ impl PeerLease {
 }
 
 impl RedisCatalog {
+    /// Limit Redis peer discovery to one mutually reachable set of relays.
+    ///
+    /// Use the same scope for every member of a private network during an
+    /// isolated blue/green cutover. Only the expiring peer leases and their
+    /// index are scoped. Owner fences, grants, the revision counter and the
+    /// deployment incarnation remain shared. Keep node IDs unique across
+    /// networks. An owner outside the local roster cannot be forwarded to.
+    /// This is routing configuration, not an authorization boundary.
+    ///
+    /// Omit this call for the original, unscoped key layout.
+    ///
+    /// # Errors
+    /// The scope must satisfy [`super::validate_redis_namespace`].
+    pub fn with_peer_lease_scope(mut self, scope: &str) -> Result<Self, CatalogError> {
+        super::validate_redis_namespace(scope)?;
+        self.peer_lease_scope = Some(scope.into());
+        Ok(self)
+    }
+
     /// Claim an absent or expired node lease. Repeating the exact same claim
     /// for a still-live boot is idempotent; a different live boot or changed
     /// endpoint, name or certificate is refused. The returned version comes
@@ -719,6 +738,42 @@ mod tests {
             .activate_first_deployment_incarnation()
             .await
             .expect("activate empty namespace");
+
+        let blue = catalog.clone().with_peer_lease_scope("blue").unwrap();
+        let green = catalog.clone().with_peer_lease_scope("green").unwrap();
+        for invalid in ["", " ", "blue:green", "{slot}", &"x".repeat(97)] {
+            assert!(catalog.clone().with_peer_lease_scope(invalid).is_err());
+        }
+        let tenant = Uuid::new_v4();
+        let device = Uuid::new_v4();
+        for scoped in [&blue, &green] {
+            assert_eq!(
+                scoped.owner_key(&incarnation, tenant, device),
+                catalog.owner_key(&incarnation, tenant, device)
+            );
+            assert_eq!(
+                scoped.owner_epoch_key(tenant, device),
+                catalog.owner_epoch_key(tenant, device)
+            );
+            assert_eq!(
+                scoped.peer_lease_revision_key(),
+                catalog.peer_lease_revision_key()
+            );
+        }
+        let left = lease_for("relay-blue", "boot-blue", 51);
+        let right = lease_for("relay-green", "boot-green", 52);
+        let ttl = Duration::from_secs(10);
+        let a = blue.claim_peer_lease(&left, ttl).await.unwrap();
+        let b = green.claim_peer_lease(&right, ttl).await.unwrap();
+        assert!(b.version > a.version);
+        assert!(green.renew_peer_lease(&left, ttl).await.is_err());
+        assert!(!blue.release_peer_lease(&right).await.unwrap());
+        assert!(catalog.live_peer_leases().await.unwrap().is_empty());
+        assert_eq!(blue.live_peer_leases().await.unwrap(), [a]);
+        assert_eq!(green.live_peer_leases().await.unwrap(), [b]);
+        assert!(blue.release_peer_lease(&left).await.unwrap());
+        green.renew_peer_lease(&right, ttl).await.unwrap();
+        assert!(green.release_peer_lease(&right).await.unwrap());
 
         let old = lease_for("relay-a", "boot-old", 41);
         let first = catalog

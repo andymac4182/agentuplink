@@ -280,9 +280,42 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
     )
     .await?;
 
+    // A replacement fleet has a separate private network and port policy.
+    // Both fleets use the same partition and incarnation throughout.
+    let other_ports = free_peer_ports(3).await?;
+    let other_catalog = Arc::new((*catalog_queries).clone().with_peer_lease_scope("green")?);
+    let mut replacements = Vec::new();
+    for (name, port) in ["relay-d", "relay-e", "relay-f"]
+        .into_iter()
+        .zip(&other_ports)
+    {
+        let config = relay_config(
+            name,
+            *port,
+            &other_ports,
+            &redis.owner_url,
+            &namespace,
+            &incarnation,
+            &device_ca_file,
+        )?;
+        let (relay, _) = start_relay(
+            &config,
+            Arc::clone(&other_catalog),
+            Arc::clone(&caller_verifier),
+            device_id,
+            service_id,
+            group_id,
+        )
+        .await?;
+        replacements.push(relay);
+    }
+
     // Local readiness alone can be true before membership converges.
     // Require both other peers on every node before dispatching any request.
-    for relay in [&relay_a, &relay_b, &relay_c] {
+    for relay in [&relay_a, &relay_b, &relay_c]
+        .into_iter()
+        .chain(&replacements)
+    {
         let peers = relay.running.peer_runtime().ok_or("missing peer runtime")?;
         let evidence = peers.peer_readiness().ok_or("missing peer readiness")?;
         timeout(DEADLINE, async {
@@ -302,7 +335,9 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
         .await
         .map_err(|_| format!("peer routes did not converge: {:?}", evidence.snapshot()))?;
     }
-    println!("All six directed private peer routes are reachable");
+    assert_eq!(catalog_queries.live_peer_leases().await?.len(), 3);
+    assert_eq!(other_catalog.live_peer_leases().await?.len(), 3);
+    println!("All six directed private peer routes are reachable in each isolated network");
 
     let viewer_verifier = Arc::new(KeyProofVerifier::from_client_ca_pem(
         viewer_ca.certificate.pem().as_bytes(),
@@ -375,6 +410,12 @@ pub(super) async fn run() -> Result<(), Box<dyn Error + Send + Sync>> {
 
     let mut exit = start_exit(cli_path, &exit_config).await?;
     wait_for_owner(&*catalog_queries, tenant_id, device_id, "relay-a").await?;
+    wait_for_owner(&*other_catalog, tenant_id, device_id, "relay-a").await?;
+    for relay in replacements {
+        relay.shutdown().await?;
+    }
+    assert!(other_catalog.live_peer_leases().await?.is_empty());
+    assert_eq!(catalog_queries.live_peer_leases().await?.len(), 3);
 
     let viewer_tls = tunnel_transport::load_client_config_from_pem_with_alpn(
         viewer.certificate.pem().as_bytes(),

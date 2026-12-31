@@ -130,6 +130,12 @@ impl RedisCatalog {
     }
 
     pub(super) fn peer_lease_index_key(&self, incarnation: &str) -> String {
+        if let Some(scope) = self.peer_lease_scope.as_deref() {
+            return self.key(
+                "coord:peer-leases",
+                &[Escaped(incarnation), Escaped(scope), Literal("index")],
+            );
+        }
         self.key(
             "coord:peer-leases",
             &[Escaped(incarnation), Literal("index")],
@@ -137,6 +143,12 @@ impl RedisCatalog {
     }
 
     pub(super) fn peer_lease_key(&self, incarnation: &str, node_id: &str) -> String {
+        if let Some(scope) = self.peer_lease_scope.as_deref() {
+            return self.key(
+                "coord:peer-lease",
+                &[Escaped(incarnation), Escaped(scope), Escaped(node_id)],
+            );
+        }
         self.key(
             "coord:peer-lease",
             &[Escaped(incarnation), Escaped(node_id)],

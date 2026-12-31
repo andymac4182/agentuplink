@@ -231,6 +231,25 @@ verified, admissions fail closed. The revision history in this mode lasts
 for the process lifetime. After a rollback of Redis state, reconcile the
 catalog and use a new deployment incarnation before serving again.
 
+### Isolated private networks during a cutover
+
+An embedded host can use `catalog.with_peer_lease_scope("green")?` before
+sharing the catalog with its relays. Set the scope from trusted deployment
+configuration. Give each mutually reachable network one stable, distinct
+scope, including on restart. Omission preserves the original keys. Each
+scope has its own expiring index and up to 32 peer leases. It does not
+change the hash slot, catalog, incarnation, ownership fences, grants, peer
+revision sequence or authority checks. Node IDs must remain unique across
+the whole catalog. A scope does not isolate Redis writers.
+
+This is for a full cutover between networks. Keep the new fleet closed to
+requests until its own routes are ready. Switch ingress, withdraw the old
+fleet and let its exits reconnect. An owner in another scope is unreachable
+until the old session releases and reconnects. Expect a gap in availability
+for that device. Do not split traffic across isolated networks or replay
+an operation whose outcome is unknown. Use one scope when cross-network
+forwarding is required and connectivity exists.
+
 ## Relay trust bootstrap and Redis key distribution
 
 In the default operator-managed profile, a public key in Redis is insufficient evidence that a machine belongs to this deployment or that Redis is the authority root. Redis distributes signed records whose authority was established elsewhere; the operator-installed root/checkpoint must already be trusted before any Redis key is accepted. TLS identity verification still uses normal certificate validation and proof of possession; never accept an arbitrary key merely because a Redis key exists.

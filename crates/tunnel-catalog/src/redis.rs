@@ -290,6 +290,7 @@ pub struct RedisCatalog {
     shared: Arc<CatalogResources>,
     prefix: Arc<str>,
     deployment_incarnation: Option<Arc<str>>,
+    peer_lease_scope: Option<Arc<str>>,
     max_list_items: usize,
     fleet_recovery: bool,
     unpublished_group_index: bool,

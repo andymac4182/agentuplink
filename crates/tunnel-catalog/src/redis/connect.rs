@@ -469,6 +469,7 @@ impl RedisCatalog {
             shared,
             prefix,
             deployment_incarnation: None,
+            peer_lease_scope: None,
             max_list_items: DEFAULT_MAX_LIST_ITEMS,
             fleet_recovery: false,
             unpublished_group_index: false,
