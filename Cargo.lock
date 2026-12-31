@@ -4924,7 +4924,10 @@ name = "tunnel-rush"
 version = "0.1.0"
 dependencies = [
  "meshmallow-cache",
+ "rcgen",
+ "rustls",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

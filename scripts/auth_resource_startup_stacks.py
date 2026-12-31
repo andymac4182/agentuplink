@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import select
+import socket
 import subprocess
 import sys
 import time
@@ -97,7 +98,16 @@ def device_tls_snapshots(stack, name, lib):
     return {"tls_only": {"relay": after_tls}, "tls_and_http": {"relay": after_http}}
 
 
-def collect(binary_dir, workload, extra_idle, device_tls=False):
+def consumer_tls_snapshot(stack, lib):
+    context = profile.echo.soak.client_ctx(stack)
+    with socket.create_connection(("127.0.0.1", stack.consumer_port), timeout=5) as tcp:
+        with context.wrap_socket(tcp, server_hostname="localhost") as secure:
+            if secure.version() != "TLSv1.3":
+                raise RuntimeError("fixture consumer did not negotiate TLS 1.3")
+            return {"relay": stack_sample(lib, stack.relay)}
+
+
+def collect(binary_dir, workload, extra_idle, device_tls=False, consumer_tls=False):
     original = profile.echo.soak.Stack.start_device
     stages = {}
     lib = profile.libproc()
@@ -108,6 +118,8 @@ def collect(binary_dir, workload, extra_idle, device_tls=False):
         if any(metrics["tunnel_relay_" + key] for key in keys):
             raise RuntimeError("the relay had live device or consumer state before its first device")
         stages["listening"] = {"relay": stack_sample(lib, stack.relay)}
+        if consumer_tls:
+            stages["consumer_tls_only"] = consumer_tls_snapshot(stack, lib)
         if device_tls:
             stages.update(device_tls_snapshots(stack, name, lib))
         original(stack, name)
@@ -150,6 +162,10 @@ def main():
         "--device-tls", action="store_true",
         help="sample a fixture-only device TLS handshake before attaching the regular exit",
     )
+    args.add_argument(
+        "--consumer-tls", action="store_true",
+        help="sample a verified public TLS handshake before the first device attaches",
+    )
     options = args.parse_args()
     if sys.platform != "darwin":
         args.error("requires macOS")
@@ -168,7 +184,8 @@ def main():
     for pair in range(1, options.pairs + 1):
         for label, directory in binaries[::1 if pair % 2 else -1]:
             stages, exchanges = collect(
-                directory.resolve(), workload, options.extra_idle, options.device_tls
+                directory.resolve(), workload, options.extra_idle,
+                options.device_tls, options.consumer_tls,
             )
             print(json.dumps({
                 "pair": pair, "build": label, "streams": workload.streams,

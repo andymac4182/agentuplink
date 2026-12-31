@@ -12,7 +12,10 @@ mesh-cache = { package = "meshmallow-cache", path = "../mesh-cache", default-fea
 tokio = { version = "1.55.1", features = ["macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { version = "1.55.1", features = ["macros", "rt", "test-util"] }
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+tokio = { version = "1.55.1", features = ["io-util", "macros", "rt", "test-util"] }
 
 [lints]
 workspace = true
