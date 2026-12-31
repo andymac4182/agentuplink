@@ -2961,9 +2961,11 @@ current path. This gives the first comparison a narrow question:
 whether ordinary admitted TLS can release its transient stack without
 moving steady-state traffic to another runtime. The prototype includes
 a focused test that aborts the waiting task, observes the helper's
-future drop, and starts a following handshake. The patch applies and
-passes formatting. The Rust test, the authenticated stack samples,
-and overload and rotation acceptance remain pending.
+future drop, and starts a following handshake. At `c88c88fed`, the
+focused cancellation test passed. Locked offline checks compiled
+`tunnel-public` and `tunnel-transport` on arm64 macOS, and workspace
+formatting passed. The authenticated stack samples and overload and
+rotation acceptance remain pending.
 
 For isolated same-binary attribution, use the same pinned release
 relay, exit, and fixture in both directories. In the candidate
