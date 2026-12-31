@@ -432,6 +432,18 @@ claim is still unclaimed.
   `scripts/guard_outcomes.py` allow list, so anything but `RED`, `REFUSED BY
   COMPILER` or `DOCUMENTED GREEN` fails closed.
 
+#### Current guard case registry (source counts only)
+
+The table below counts entries in the current `SUITES` registry in
+`scripts/acp-guard-deletion.py`. It is a source count, not a new guard run.
+The `17 of 17` result above remains tied to `1e9b746`; later registry entries
+do not inherit that result.
+
+| Suite | Registered cases |
+|---|---:|
+| `m8c3` | 19 |
+| `m8c3-relay` | 2 |
+
   **Two rules were exempted from that in the first draft, and both exemptions
   were wrong.** The 202 rule was called unmeasurable "because nothing here
   terminates on a status"; the mutation that matters is not `202 → 200` but a
@@ -1063,6 +1075,26 @@ connection and started a child.
   three sets. Nothing is broken: the rule is `the owner-to-device segment must
   have carried measured load`, which every one of those thirty-seven meets.
 
+  **The `180,510` reading is recurring, but it is not a stable second mode.**
+  It appeared once in the nine-run `e40a33a` series (the ninth run, already
+  recorded on M8-C20) and once in the fourteen-run `85941c9` series. It then
+  appeared once in eight runs at `135ef8c`, once in eleven at `1e9b746`, once
+  in fourteen at `343fd3fd`, and once in the forty-run merged-head re-test at
+  `b649fcca` and `0df4dc25`. The same series recorded `180,844` at `1e9b746`,
+  `180,527` at `343fd3fd` and again in the merged-head re-test, and `195,935`
+  once in that re-test. Those distinct values disprove the earlier description
+  of a bimodal result. No recorded mechanism explains the readings below
+  `195,933`. `owner_device_upload_attempts` was one in every run, so the
+  documented upload-retry path was not taken. Rotation-freeze refusals were
+  neither necessary nor sufficient: a deviant reading appeared with no
+  refusals, and an ordinary `195,933` reading appeared with two correlated
+  refusals and retries.
+
+  The load-bearing rule is the enforced threshold: the request direction of
+  the ingress-to-owner peer hop must exceed half of its 196,608-byte credit
+  window. Every recorded reading above clears that threshold. `195,933` is an
+  observation, not a fixed value or a construction guarantee.
+
   **Read every interval on this page as the observed spread of one sample, not
   as a bound.** The m8c8 pass re-measured the whole group over fourteen fresh
   runs and landed outside the quoted interval on four further axes —
@@ -1071,6 +1103,14 @@ connection and started a child.
   `max_membership_age_at_case_end_ms` (15,618-15,739 against 15,637-15,733).
   None of those crosses a rule and nothing is misbehaving; quoting a fourteen-run
   min-max as though it bounded the property is the habit M8-C23 records.
+
+  The later eight-run series at `135ef8c` observed owner-to-device high-water
+  of 145,682-230,248, `from_device` 180-384, 810-1,057 samples, and 155-169 ms
+  transfer duration. The eleven-run series at `1e9b746` observed 145,610-213,728,
+  180-556, and 503-958 samples; `to_device` was 16,384 once and 308 in the
+  other ten runs. These are also observed spreads or per-run readings, not
+  bounds. The later fourteen- and forty-run sweeps record request-direction
+  values by run and do not establish a third interval for the other metrics.
 
   The saturating upload's own `stopReason` is read off the wire before the live
   probe is sent, for two reasons. It shares a session with the probe, and
