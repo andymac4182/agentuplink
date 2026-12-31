@@ -28,6 +28,7 @@
 #   M5_CUA_CONTROLLERS=1   check two more synthetic callers on this fresh guest
 #   M5_CUA_CLUSTER_MODE=1  route two runs through relay-b to the relay-a owner
 #   M5_CUA_CLUSTER_LEASE_REVOCATION=1  opt into the no-input M5-C05 subcase
+#   M5_CUA_CLUSTER_LOST_ANSWER=1  drop one successful answer in the fresh guest
 #   KEEP_VM=1          do not delete the clone (for debugging only)
 #
 # Prerequisite: OpenSSL >= 3.5 with ML-DSA-65 support. The direct device
@@ -61,6 +62,7 @@ NAMESPACE="m5-cua-demo-${NONCE}"
 DEMO_TEXT="agentuplink-demo"
 CLUSTER_MODE="${M5_CUA_CLUSTER_MODE:-0}"
 CLUSTER_LEASE_REVOCATION="${M5_CUA_CLUSTER_LEASE_REVOCATION:-0}"
+CLUSTER_LOST_ANSWER="${M5_CUA_CLUSTER_LOST_ANSWER:-0}"
 HARNESS_BIN="${M5_CUA_CLUSTER_HARNESS_BIN:-${ROOT}/target/debug/tunnel-test-harness}"
 if [ "${CLUSTER_MODE}" = 1 ]; then RELAY_HOST="localhost"; fi
 
@@ -77,6 +79,19 @@ esac
 case "${CLUSTER_LEASE_REVOCATION}" in
   0|1) ;;
   *) die "M5_CUA_CLUSTER_LEASE_REVOCATION must be 0 or 1" ;;
+esac
+case "${CLUSTER_LOST_ANSWER}" in
+  0) ;;
+  1)
+    [ "${CLUSTER_MODE}" = 1 ] || die "lost-answer testing requires a fresh cluster guest"
+    [ "${CLUSTER_LEASE_REVOCATION}" = 0 ] || die "lost-answer and lease revocation require separate runs"
+    [ "${M5_C23_RECOVERY}" = 0 ] || die "lost-answer and M5-C23 recovery require separate runs"
+    # shellcheck source=scripts/m5-cua-lost-answer.sh
+    source "${ROOT}/scripts/m5-cua-lost-answer.sh"
+    export M5_CUA_CLUSTER_LOST_ANSWER=1
+    M5_CUA_RESIDUE_PROBE=0
+    ;;
+  *) die "M5_CUA_CLUSTER_LOST_ANSWER must be 0 or 1" ;;
 esac
 if [ "${CLUSTER_MODE}" = 1 ]; then M5_CUA_CONTROLLERS=1; fi
 if [ "${CLUSTER_LEASE_REVOCATION}" = 1 ]; then
@@ -320,6 +335,9 @@ log "installing the device binaries and the backend wrapper in the guest"
 COPYFILE_DISABLE=1 tar -C "${GUEST_BIN_DIR}" -cf - tunnel-exit-node tunnel-deadman \
   | gexec_in sudo bash -c 'mkdir -p /opt/agentuplink/bin && tar -C /opt/agentuplink/bin -xf - && chmod 0755 /opt/agentuplink/bin/*'
 gexec_in sudo install -m 0755 /dev/stdin /opt/cua-fixture/cua-backend-supervised.sh <"${ROOT}/tests/cua-fixture/cua-backend-supervised.sh"
+if [ "${CLUSTER_LOST_ANSWER}" = 1 ]; then
+  gexec_in sudo install -m 0755 /dev/stdin /opt/cua-fixture/cua-lost-answer.py <"${ROOT}/tests/cua-fixture/cua-lost-answer.py"
+fi
 # The relay's name, pinned in the disposable clone only.
 echo "127.0.0.1 ${RELAY_HOST}" | gexec_in sudo tee -a /etc/hosts >/dev/null
 # The guest reaches the relay's device listener through an SSH REVERSE forward
@@ -352,6 +370,8 @@ if "${CLUSTER_MODE}" == "1":
 start = text.index("[exports.")
 end = text.index("\n\n", start)
 backend_args = ', "native", "--m5-c23-test-nonce", "${NONCE}"' if "${M5_C23_RECOVERY}" == "1" else ""
+if "${CLUSTER_LOST_ANSWER}" == "1":
+    backend_args = ', "native", "--m5-lost-answer-nonce", "${NONCE}"'
 export = '''[exports."${SERVICE}"]
 type = "http-forward"
 
@@ -540,6 +560,12 @@ if [ "${CLUSTER_MODE}" = 1 ]; then
   set -e
   consumer_exit="${consumer_exit_second}"
   gexec cat /tmp/cua-fixture/state.json >"${OUT}/fixture-state-after.json"
+  final_args=()
+  if [ "${CLUSTER_LOST_ANSWER}" = 1 ]; then
+    [ "${consumer_exit_second}" -eq 0 ] || die "second consumer failed before lost-answer test"
+    run_m5_lost_answer
+    final_args+=(--lost-answer)
+  fi
   if [ "${CLUSTER_LEASE_REVOCATION}" = 1 ]; then
     capture_cua_backend_witness "${OUT}/cluster-backend-before.json"
     python3 "${TOOLS}" lease-revocation \
@@ -566,7 +592,10 @@ if [ "${CLUSTER_MODE}" = 1 ]; then
   [ "${cluster_exit}" -eq 0 ] || die "M5 cluster fixture failed: $(tail -8 "${WORK}/cluster.log")"
   python3 "${ROOT}/scripts/m5-cua-cluster.py" validate-final "${CLUSTER_FINAL_PATH}" \
     --rotation-proof "${CLUSTER_ROTATION_PATH}" --run-id "${NONCE}" \
-    --run-start-ms "${RUN_STARTED_MS}" >"${OUT}/cluster-final-validation.json"
+    --run-start-ms "${RUN_STARTED_MS}" ${final_args[@]+"${final_args[@]}"} >"${OUT}/cluster-final-validation.json"
+  if [ "${CLUSTER_LOST_ANSWER}" = 1 ]; then
+    verify_m5_lost_answer
+  fi
 else
   python3 "${TOOLS}" token "${S}/issuer-key.pem" "${ISSUER}" "${AUDIENCE}" "${SUBJECT}" >"${S}/token"
   chmod 600 "${S}/token"
@@ -630,7 +659,7 @@ print(json.dumps({"button1_down": bool(mask & X.Button1Mask), "shift_mask": bool
 fi
 
 # ---- the verdict, from the application's own state file --------------------------
-python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" "${M5_CUA_CONTROLLERS:-0}" "${CLUSTER_MODE}" "${consumer_exit_first:-${consumer_exit}}" "${CLUSTER_LEASE_REVOCATION}" <<'EOF'
+python3 - "${OUT}" "${DEMO_TEXT}" "${consumer_exit}" "${C23_VERDICT_PATH:-}" "${M5_CUA_CONTROLLERS:-0}" "${CLUSTER_MODE}" "${consumer_exit_first:-${consumer_exit}}" "${CLUSTER_LEASE_REVOCATION}" "${CLUSTER_LOST_ANSWER}" <<'EOF'
 import hashlib, json, sys
 out, text, consumer_exit = sys.argv[1], sys.argv[2], int(sys.argv[3])
 cluster_mode = sys.argv[6] == "1"
@@ -723,6 +752,11 @@ if cluster_mode:
     proof = json.load(open(f"{out}/cluster-final-validation.json"))
     verdict["cluster_proof"] = proof
     verdict["ok"] = verdict["ok"] and proof.get("ok") is True
+    if sys.argv[9] == "1":
+        lost = json.load(open(f"{out}/lost-answer/validation.json"))
+        verdict["lost_answer"] = lost
+        verdict["ok"] = (verdict["ok"] and lost.get("ok") is True
+                         and bool(proof.get("lost_answer_request_id")))
     if lease_revocation_mode:
         lease_revocation = json.load(open(f"{out}/cluster-lease-revocation-validation.json"))
         after_revocation = json.load(open(f"{out}/fixture-state-after-revocation.json"))

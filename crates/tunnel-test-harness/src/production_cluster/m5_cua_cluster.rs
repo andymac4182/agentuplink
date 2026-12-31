@@ -27,6 +27,8 @@ use tunnel_core::RotationConfig;
 use tunnel_relay::{HttpForwardExports, HttpForwardServeConfig, RelaySnapshot};
 use uuid::Uuid;
 
+mod lost_answer;
+
 const RUN_TIMEOUT: Duration = Duration::from_secs(600);
 const CERTIFICATE_WAIT: Duration = Duration::from_secs(240);
 const LEASE_REVOCATION_SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -50,6 +52,7 @@ struct FixturePaths {
     final_path: PathBuf,
     lease_revocation_request_path: Option<PathBuf>,
     lease_revocation_signal_path: Option<PathBuf>,
+    lost_answer_paths: Option<lost_answer::Paths>,
     stop_path: PathBuf,
     device_ca_path: PathBuf,
     device_cert_path: PathBuf,
@@ -106,15 +109,34 @@ impl FixturePaths {
                 ));
             }
         };
+        let lost_answer_enabled = match std::env::var("M5_CUA_CLUSTER_LOST_ANSWER")
+            .unwrap_or_else(|_| "0".into())
+            .as_str()
+        {
+            "0" => false,
+            "1" => true,
+            _ => {
+                return Err(HarnessError::InvalidInput(
+                    "M5_CUA_CLUSTER_LOST_ANSWER must be 0 or 1".into(),
+                ));
+            }
+        };
+        if lease_revocation_enabled && lost_answer_enabled {
+            return Err(HarnessError::InvalidInput(
+                "M5_CUA_CLUSTER_LOST_ANSWER cannot be combined with M5_CUA_CLUSTER_LEASE_REVOCATION"
+                    .into(),
+            ));
+        }
         let run_id = get("M5_CUA_CLUSTER_RUN_ID")?;
         if run_id.len() != 12 || !run_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(HarnessError::InvalidInput(
                 "M5_CUA_CLUSTER_RUN_ID must be 12 hexadecimal characters".into(),
             ));
         }
+        let output_dir = PathBuf::from(get("M5_CUA_CLUSTER_DIR")?);
         Ok(Self {
             run_id,
-            output_dir: PathBuf::from(get("M5_CUA_CLUSTER_DIR")?),
+            output_dir: output_dir.clone(),
             setup_path: PathBuf::from(get("M5_CUA_CLUSTER_SETUP_PATH")?),
             ready_path: PathBuf::from(get("M5_CUA_CLUSTER_READY_PATH")?),
             rotation_path: PathBuf::from(get("M5_CUA_CLUSTER_ROTATION_PATH")?),
@@ -127,6 +149,8 @@ impl FixturePaths {
                 .then(|| get("M5_CUA_CLUSTER_LEASE_REVOCATION_SIGNAL_PATH"))
                 .transpose()?
                 .map(PathBuf::from),
+            lost_answer_paths: lost_answer_enabled
+                .then(|| lost_answer::Paths::in_output_dir(&output_dir)),
             stop_path: PathBuf::from(get("M5_CUA_CLUSTER_STOP_PATH")?),
             device_ca_path: PathBuf::from(get("M5_CUA_CLUSTER_DEVICE_CA_PATH")?),
             device_cert_path: PathBuf::from(get("M5_CUA_CLUSTER_DEVICE_CERT_PATH")?),
@@ -145,6 +169,9 @@ impl FixturePaths {
         ];
         paths.extend(self.lease_revocation_request_path.iter());
         paths.extend(self.lease_revocation_signal_path.iter());
+        if let Some(lost_answer_paths) = &self.lost_answer_paths {
+            paths.extend(lost_answer_paths.coordination_paths());
+        }
         for path in paths {
             if path.exists() {
                 return Err(HarnessError::InvalidInput(format!(
@@ -504,6 +531,7 @@ async fn run_live_cluster(
     let mut generation_before_rotation = None;
     let mut rotation_proof: Option<RotationProof> = None;
     let mut lease_revocation_signal: Option<Value> = None;
+    let mut lost_answer = lost_answer::Protocol::default();
     let mut pre_rotation_request_ids = BTreeSet::new();
     let mut last_progress = None;
     loop {
@@ -514,6 +542,19 @@ async fn run_live_cluster(
         }
         if paths.stop_path.exists() {
             break;
+        }
+        // Order the consumer's checkpoint before BOTH snapshots. A poll
+        // that started earlier cannot certify its own stale baseline.
+        let checkpoint = paths
+            .lost_answer_paths
+            .as_ref()
+            .map(|paths_for_run| paths_for_run.requested(&paths.run_id))
+            .transpose()?
+            .flatten();
+        if checkpoint.is_some() && rotation_proof.is_none() {
+            return Err(HarnessError::Process(
+                "M5 checkpoint preceded the committed rotation".into(),
+            ));
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(HarnessError::Timeout(
@@ -626,6 +667,24 @@ async fn run_live_cluster(
             write_json_new(signal_path, &signal)?;
             lease_revocation_signal = Some(signal);
         }
+        if let (Some(files), Some(phase), Some(rotation)) =
+            (&paths.lost_answer_paths, checkpoint, &rotation_proof)
+        {
+            if !rotation.covers(
+                &owner.token.session_id,
+                owner.token.epoch,
+                session.active_generation,
+                session.rotations_completed,
+            ) {
+                return Err(HarnessError::Process(
+                    "M5 lost-answer rotation regressed".into(),
+                ));
+            }
+            let pair = lost_answer::Pair::read(&ingress_snapshot, &owner_snapshot)?;
+            if let Some(ready) = lost_answer.step(phase, &pre_rotation_request_ids, pair)? {
+                files.acknowledge(ready, &paths.run_id)?;
+            }
+        }
         sleep(Duration::from_millis(100)).await;
     }
 
@@ -682,7 +741,7 @@ async fn run_live_cluster(
             "no post-rotation CUA request has matching ingress and owner evidence".into(),
         ));
     }
-    let final_proof = json!({
+    let mut final_proof = json!({
         "schema": "agentuplink.m5-cua-cluster-proof.v1",
         "run_id": paths.run_id,
         "observed_at_ms": unix_time_ms(),
@@ -699,6 +758,19 @@ async fn run_live_cluster(
         "post_rotation_request_ids": post_rotation_request_ids,
         "matched_request_ids": correlated,
     });
+    if paths.lost_answer_paths.is_some() {
+        let pair = lost_answer::Pair::read(&ingress_snapshot, &owner_snapshot)?;
+        let request_id = lost_answer.finish(pair)?;
+        if !post_rotation_request_ids.iter().any(|id| id == request_id)
+            || !correlated.contains(request_id)
+        {
+            return Err(HarnessError::Process(
+                "lost-answer request ID is missing from the final correlated post-rotation set"
+                    .into(),
+            ));
+        }
+        final_proof["lost_answer_request_id"] = json!(request_id);
+    }
     write_json_new(&paths.final_path, &final_proof)?;
     Ok(())
 }
@@ -1062,10 +1134,11 @@ fn write_private_new(path: &Path, bytes: &[u8]) -> Result<()> {
         return Err(HarnessError::Io(error));
     }
     drop(file);
-    if let Err(error) = fs::rename(&temporary_path, path) {
+    if let Err(error) = fs::hard_link(&temporary_path, path) {
         let _ = fs::remove_file(&temporary_path);
         return Err(HarnessError::Io(error));
     }
+    fs::remove_file(&temporary_path).map_err(HarnessError::Io)?;
     Ok(())
 }
 

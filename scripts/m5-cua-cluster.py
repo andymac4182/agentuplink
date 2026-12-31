@@ -104,7 +104,7 @@ def validate_rotation(path, *, run_id, run_started_ms, now_ms=None):
     }
 
 
-def validate_final(path, rotation_path, *, run_id, run_started_ms, now_ms=None):
+def validate_final(path, rotation_path, *, run_id, run_started_ms, now_ms=None, lost_answer=False):
     rotation = _read_fresh(
         rotation_path,
         run_id=run_id,
@@ -151,7 +151,15 @@ def validate_final(path, rotation_path, *, run_id, run_started_ms, now_ms=None):
         or set(before).intersection(post)
     ):
         raise ProofError("post-rotation requests lack matching ingress and owner evidence")
-    return {
+    click_id = proof.get("lost_answer_request_id")
+    if lost_answer:
+        if (not isinstance(click_id, str) or not click_id
+                or post.count(click_id) != 1 or matched.count(click_id) != 1
+                or click_id in before or click_id in rotation["matched_request_ids"]):
+            raise ProofError("lost answer lacks one new correlated post-rotation request")
+    elif click_id is not None:
+        raise ProofError("unexpected lost-answer request in ordinary cluster proof")
+    result = {
         "ok": True,
         "owner_node": proof["owner_node"],
         "ingress_node": proof["ingress_node"],
@@ -160,6 +168,9 @@ def validate_final(path, rotation_path, *, run_id, run_started_ms, now_ms=None):
         "pre_rotation_requests": len(proof["pre_rotation_request_ids"]),
         "post_rotation_requests": len(post),
     }
+    if lost_answer:
+        result["lost_answer_request_id"] = click_id
+    return result
 
 
 def _valid_sha256(value):
@@ -323,6 +334,7 @@ def main(argv=None):
         command.add_argument("--run-start-ms", required=True, type=int)
         if name == "validate-final":
             command.add_argument("--rotation-proof", type=Path, required=True)
+            command.add_argument("--lost-answer", action="store_true")
     revocation = subparsers.add_parser("validate-revocation")
     revocation.add_argument("signal", type=Path)
     revocation.add_argument("consumer", type=Path)
@@ -342,6 +354,7 @@ def main(argv=None):
                 args.rotation_proof,
                 run_id=args.run_id,
                 run_started_ms=args.run_start_ms,
+                lost_answer=args.lost_answer,
             )
         else:
             result = validate_revocation(

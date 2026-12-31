@@ -56,17 +56,13 @@ def is_left_click_request(method: str, path: str, body: bytes) -> bool:
 
 def backend_click_succeeded(status: int, body: bytes) -> bool:
     """Validate one complete pinned `/cmd` result, not its HTTP status alone."""
-    if status != 200:
+    if status != 200 or not body.endswith(b"\n\n"):
         return False
     try:
-        text = body.decode("utf-8")
-        events = [frame for frame in text.split("\n\n") if frame]
-        if len(events) != 1:
+        frame = body[:-2].decode("utf-8")
+        if not frame.startswith("data: ") or "\n" in frame or "\r" in frame:
             return False
-        lines = events[0].splitlines()
-        if len(lines) != 1 or not lines[0].startswith("data: "):
-            return False
-        result = json.loads(lines[0][len("data: "):])
+        result = json.loads(frame[len("data: "):])
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return False
     return isinstance(result, dict) and result.get("success") is True
@@ -166,6 +162,7 @@ class FaultState:
     def _write_evidence(self) -> None:
         document = {
             "run_id": self.run_id,
+            "nonce": self.nonce,
             "armed_click_dispatches": self.armed_click_dispatches,
             "replies_dropped": self.replies_dropped,
             "backend_succeeded": self.backend_succeeded,
@@ -294,9 +291,13 @@ class AdapterHandler(http.server.BaseHTTPRequestHandler):
             connection.request(method, path, body=body if method == "POST" else None,
                                headers=headers)
             response = connection.getresponse()
+            expected_length = response.length
             response_body = response.read(MAX_RESPONSE_BYTES + 1)
             if len(response_body) > MAX_RESPONSE_BYTES:
                 self._respond(502, b"backend response too large\n", "text/plain")
+                return
+            if expected_length is not None and len(response_body) != expected_length:
+                self._respond(502, b"incomplete backend response\n", "text/plain")
                 return
             status = response.status
             content_type = response.getheader("Content-Type") or "application/octet-stream"

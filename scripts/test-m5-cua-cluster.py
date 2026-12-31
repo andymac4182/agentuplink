@@ -187,13 +187,14 @@ class ProofControls(unittest.TestCase):
             now_ms=self.now if now_ms is None else now_ms,
         )
 
-    def final_check(self, path, rotation_path):
+    def final_check(self, path, rotation_path, *, lost_answer=False):
         return cluster.validate_final(
             path,
             rotation_path,
             run_id=self.run_id,
             run_started_ms=self.run_started,
             now_ms=self.now,
+            lost_answer=lost_answer,
         )
 
     def revocation_check(self, signal=None, consumer=None, before=None, after=None):
@@ -224,6 +225,33 @@ class ProofControls(unittest.TestCase):
         result = self.final_check(final, rotation)
         self.assertTrue(result["ok"])
         self.assertEqual(result["post_rotation_requests"], 1)
+
+    def test_lost_answer_must_be_a_single_new_matched_request(self):
+        rotation = self.write("rotation.json", self.rotation())
+        proof = dict(self.final(), lost_answer_request_id="request-after")
+        final = self.write("final.json", proof)
+        result = self.final_check(final, rotation, lost_answer=True)
+        self.assertEqual(result["lost_answer_request_id"], "request-after")
+        with self.assertRaises(cluster.ProofError):
+            self.final_check(final, rotation)
+        for changes in [
+            {"lost_answer_request_id": value}
+            for value in (None, "", False, "unknown", "request-before")
+        ] + [
+            {"matched_request_ids": ["request-before", "request-after", "request-after"]},
+            {"post_rotation_request_ids": ["request-after", "request-after"]},
+            {"matched_request_ids": ["request-before"]},
+            {"pre_rotation_request_ids": ["request-after"]},
+        ]:
+            with self.subTest(changes=changes), self.assertRaises(cluster.ProofError):
+                final = self.write("final.json", dict(proof, **changes))
+                self.final_check(final, rotation, lost_answer=True)
+
+        ambiguous = self.rotation()
+        ambiguous["matched_request_ids"].append("request-after")
+        rotation = self.write("rotation.json", ambiguous)
+        with self.assertRaises(cluster.ProofError):
+            self.final_check(self.write("final.json", proof), rotation, lost_answer=True)
 
     def test_accepts_controlled_revocation_and_same_target_transfer(self):
         result = self.revocation_check()
