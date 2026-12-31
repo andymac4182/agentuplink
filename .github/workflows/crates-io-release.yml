@@ -16,26 +16,39 @@ on:
           - ninep-wire
           - redis-transport
           - agentuplink-acp
+          - agentuplink-acp-export
           - agentuplink-authority-core
           - agentuplink-catalog
+          - agentuplink-child-process
           - agentuplink-cluster
           - agentuplink-cluster-runtime
           - agentuplink-connect
           - agentuplink-connector
           - agentuplink-core
           - agentuplink-cua
+          - agentuplink-cua-device
+          - agentuplink-cua-export
+          - agentuplink-deadman
+          - agentuplink-device-key
+          - agentuplink-exit-core
+          - agentuplink-exit-node
           - agentuplink-fs-core
+          - agentuplink-fs-host
           - agentuplink-fs-ninep
+          - agentuplink-fs-provider
           - agentuplink-http-bridge
           - agentuplink-http-forward
           - agentuplink-identity
           - agentuplink-masque
           - agentuplink-mcp
+          - agentuplink-mcp-export
           - agentuplink-protocol
           - agentuplink-public
           - agentuplink-relay
+          - agentuplink-relay-family
           - agentuplink-relay-engine
           - agentuplink-rush
+          - agentuplink-sealed
           - agentuplink-t3-connect
           - agentuplink-tcp-start
           - agentuplink-transport
@@ -78,7 +91,11 @@ jobs:
               ;;
             agentuplink-*)
               stage="$RUNNER_TEMP/agentuplink-registry"
-              python3 scripts/stage-agentuplink-relay.py "$stage"
+              stage_options=()
+              if [[ "$CRATE" == agentuplink-relay-family ]]; then
+                stage_options+=(--relay-only)
+              fi
+              python3 scripts/stage-agentuplink-relay.py "$stage" "${stage_options[@]}"
               ;;
           esac
           if [[ -n "${stage:-}" ]]; then
@@ -89,9 +106,13 @@ jobs:
       - name: Validate selected crate
         run: |
           if [[ "$CRATE" == agentuplink-* ]]; then
-            cargo +"$RELEASE_TOOLCHAIN" check --locked --manifest-path "$RELEASE_MANIFEST" -p agentuplink-relay
-            cargo +"$RELEASE_TOOLCHAIN" check --locked --manifest-path "$RELEASE_MANIFEST" -p agentuplink-relay --no-default-features
-            cargo +"$RELEASE_TOOLCHAIN" tree --locked --manifest-path "$RELEASE_MANIFEST" -p agentuplink-relay -e normal,build > "$RUNNER_TEMP/agentuplink-registry-tree.txt"
+            roots=(-p agentuplink-relay)
+            if [[ "$CRATE" != agentuplink-relay-family ]]; then
+              roots+=(-p agentuplink-exit-node)
+            fi
+            cargo +"$RELEASE_TOOLCHAIN" check --locked --manifest-path "$RELEASE_MANIFEST" "${roots[@]}"
+            cargo +"$RELEASE_TOOLCHAIN" check --locked --manifest-path "$RELEASE_MANIFEST" "${roots[@]}" --no-default-features
+            cargo +"$RELEASE_TOOLCHAIN" tree --locked --manifest-path "$RELEASE_MANIFEST" "${roots[@]}" -e normal,build > "$RUNNER_TEMP/agentuplink-registry-tree.txt"
             if grep -E '(^|[[:space:]])(h3(-quinn)?|quinn(-proto)?) v' "$RUNNER_TEMP/agentuplink-registry-tree.txt"; then
               echo "Unexpected HTTP/3 dependency in the Agent Uplink registry graph"
               exit 1
@@ -112,7 +133,7 @@ jobs:
           cargo +1.95.0 package --locked --manifest-path "$RELEASE_MANIFEST" --package "$CRATE"
 
   publish:
-    if: github.ref == 'refs/heads/main' && (inputs.mode == 'authenticate' || inputs.mode == 'publish')
+    if: github.ref == 'refs/heads/main' && (inputs.mode == 'publish' || (inputs.mode == 'authenticate' && inputs.package != 'agentuplink-relay-family'))
     needs: verify
     runs-on: ubuntu-latest
     environment: crates-io
@@ -144,7 +165,11 @@ jobs:
               ;;
             agentuplink-*)
               stage="$RUNNER_TEMP/agentuplink-registry"
-              python3 scripts/stage-agentuplink-relay.py "$stage"
+              stage_options=()
+              if [[ "$CRATE" == agentuplink-relay-family ]]; then
+                stage_options+=(--relay-only)
+              fi
+              python3 scripts/stage-agentuplink-relay.py "$stage" "${stage_options[@]}"
               ;;
           esac
           if [[ -n "${stage:-}" ]]; then
@@ -159,4 +184,9 @@ jobs:
         if: inputs.mode == 'publish'
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io.outputs.token }}
-        run: cargo +"$RELEASE_TOOLCHAIN" publish --locked --manifest-path "$RELEASE_MANIFEST" --package "$CRATE" --registry crates-io
+        run: |
+          packages=(--package "$CRATE")
+          if [[ "$CRATE" == agentuplink-relay-family ]]; then
+            packages=(--workspace --no-verify)
+          fi
+          cargo +"$RELEASE_TOOLCHAIN" publish --locked --manifest-path "$RELEASE_MANIFEST" "${packages[@]}" --registry crates-io

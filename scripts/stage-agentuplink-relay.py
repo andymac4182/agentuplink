@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the Agent Uplink relay libraries for a registry-only HTTP/2 release."""
+"""Stage the Agent Uplink relay and exit libraries for a registry-only release."""
 
 import argparse
 import json
@@ -18,10 +18,11 @@ REGISTRY = {
     "redis-transport": ("redis-transport", "0.2.0"),
 }
 QUIC_FEATURES = {"http3", "compact-quic-events", "peer-compat-fixture"}
+EXIT_LIBRARIES = {"tunnel-exit-core", "tunnel-exit-node"}
 VENDORED_QUIC = {"h3", "h3-quinn", "quinn", "quinn-proto"}
 REMOVED_CFG = {
     "level": "warn",
-    "check-cfg": ['cfg(feature, values("http3", "compact-quic-events", "peer-compat-fixture"))'],
+    "check-cfg": ['cfg(feature, values("http3", "compact-quic-events", "peer-compat-fixture", "masque"))'],
 }
 
 
@@ -52,7 +53,7 @@ def package_name(directory: str) -> str:
     return "agentuplink-" + directory.removeprefix("tunnel-")
 
 
-def stage(destination: Path, allow_dirty: bool) -> None:
+def stage(destination: Path, allow_dirty: bool, relay_only: bool = False) -> None:
     def git(*args: str) -> str:
         return subprocess.check_output(["git", *args], cwd=ROOT, text=True).strip()
 
@@ -67,7 +68,8 @@ def stage(destination: Path, allow_dirty: bool) -> None:
     workspace_package = workspace["package"]
     workspace_dependencies = workspace["dependencies"]
 
-    pending = {"tunnel-relay"}
+    version = workspace["metadata"]["release"]["registry-library-version"]
+    pending = {"tunnel-relay"} if relay_only else {"tunnel-relay", "tunnel-exit-node"}
     packages = {}
     while pending:
         directory = min(pending)
@@ -83,6 +85,7 @@ def stage(destination: Path, allow_dirty: bool) -> None:
                 package[key] = workspace_package[key]
         package.update(
             name=package_name(directory),
+            version=version,
             publish=["crates-io"],
             repository="https://github.com/andymac4182/agentuplink",
             autobins=False,
@@ -92,23 +95,30 @@ def stage(destination: Path, allow_dirty: bool) -> None:
         )
         # Publish the libraries. The source checkout owns the CLI binaries and
         # tests that use workspace fixtures.
+        package.pop("default-run", None)
         for kind in ("bin", "example", "test", "bench"):
-            manifest.pop(kind, None)
-        manifest.setdefault("lib", {}).update(test=False, doctest=False, bench=False)
+            if kind != "bin" or directory != "tunnel-deadman":
+                manifest.pop(kind, None)
+        library = manifest.setdefault("lib", {})
+        library.update(test=False, doctest=False, bench=False)
+        if directory == "tunnel-deadman":
+            # Its installed sentinel keeps the same library import and binary name.
+            library["name"] = "tunnel_deadman"
         if directory == "tunnel-relay":
             # The binary initializes its own logging subscriber. Hosts supply theirs.
             manifest["dependencies"].pop("tracing-subscriber", None)
         if manifest.get("lints", {}).get("workspace") is not True:
             manifest.setdefault("lints", {}).setdefault("rust", {})["unexpected_cfgs"] = REMOVED_CFG
         features = manifest.get("features", {})
+        omitted_features = QUIC_FEATURES | {"masque"} if directory in EXIT_LIBRARIES else QUIC_FEATURES
         removed_dependencies = {
             member.removeprefix("dep:")
-            for feature in QUIC_FEATURES
+            for feature in omitted_features
             for member in features.pop(feature, [])
             if member.startswith("dep:")
         }
         for feature, members in features.items():
-            features[feature] = [member for member in members if member not in QUIC_FEATURES]
+            features[feature] = [member for member in members if member not in omitted_features]
             removed_dependencies.difference_update(
                 member.removeprefix("dep:").split("/", 1)[0].removesuffix("?")
                 for member in members
@@ -150,9 +160,6 @@ def stage(destination: Path, allow_dirty: bool) -> None:
                         del spec["path"]
                         spec["features"] = [f for f in spec.get("features", []) if f not in QUIC_FEATURES]
                         continue
-                    version = read_manifest(target / "Cargo.toml")["package"]["version"]
-                    if version == {"workspace": True}:
-                        version = workspace_package["version"]
                     spec.update(package=package_name(member), version=version, path=f"../{member}")
                     pending.add(member)
 
@@ -166,7 +173,9 @@ def stage(destination: Path, allow_dirty: bool) -> None:
         _, directory, *relative = file.parts
         if directory not in packages or not relative:
             continue
-        if relative[0] in {"src", "build.rs", "README.md"}:
+        if relative[0] in {"src", "build.rs", "README.md"} or (
+            directory == "tunnel-device-key" and relative == ["macos.swift"]
+        ):
             original = ROOT / file
             target = destination / file
             if original.is_symlink() or not original.is_file():
@@ -195,8 +204,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--allow-dirty", action="store_true", help="stage an uncommitted local test")
+    parser.add_argument("--relay-only", action="store_true", help="stage the existing relay package family")
     args = parser.parse_args()
     try:
-        stage(args.destination, args.allow_dirty)
+        stage(args.destination, args.allow_dirty, args.relay_only)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")

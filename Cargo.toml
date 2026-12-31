@@ -107,6 +107,7 @@ resolver = "3"
 # set determines what `deny.toml`'s `[graph] targets` may narrow to, what M6-03's
 # platform matrix enumerates, and what M6-01 must ship a passing bundle for.
 [workspace.metadata.release]
+registry-library-version = "0.2.0"
 # `x86_64-pc-windows-msvc` is a client-only, locked-checks target (task row
 # M1-04, owner decision 2026-09-25): its bundle ships `tunnel-exit-node` and
 # `tunnel-deadman` only, and the M1 real-socket acceptance runs on the Unix

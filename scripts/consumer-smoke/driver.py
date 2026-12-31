@@ -33,13 +33,8 @@ def load_toml(path: Path) -> dict:
         return tomllib.load(handle)
 
 
-def package_version(checkout: Path, package_name: str) -> str:
-    manifest = checkout / FIRST_PARTY[package_name]
-    package = load_toml(manifest)["package"]
-    version = package.get("version")
-    if version == {"workspace": True} or version is None:
-        return str(load_toml(checkout / "Cargo.toml")["workspace"]["package"]["version"])
-    return str(version)
+def registry_version(checkout: Path) -> str:
+    return load_toml(checkout / "Cargo.toml")["workspace"]["metadata"]["release"]["registry-library-version"]
 
 
 def registry_package(name: str) -> str:
@@ -55,8 +50,8 @@ def quote_toml(value: str) -> str:
 
 
 def dependency_value(checkout: Path, package_name: str, mode: str) -> str:
-    version = package_version(checkout, package_name)
     if mode == "published":
+        version = registry_version(checkout)
         return (
             f"package = {quote_toml(registry_package(package_name))}, "
             f"version = {quote_toml('=' + version)}"
@@ -164,7 +159,7 @@ def verify_metadata(metadata: dict, checkout: Path, mode: str) -> None:
             expected = (checkout / FIRST_PARTY[package_name]).resolve()
             if Path(package["manifest_path"]).resolve() != expected:
                 raise RuntimeError(f"{package_name} did not resolve from this checkout")
-        elif package["version"] != package_version(checkout, package_name):
+        elif package["version"] != registry_version(checkout):
             raise RuntimeError(f"unexpected registry version for {expected_name}")
 
     resolve = metadata.get("resolve") or {}

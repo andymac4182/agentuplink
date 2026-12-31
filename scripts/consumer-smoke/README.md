@@ -34,6 +34,6 @@ Checkout mode carries the workspace's vendored h3, h3-quinn, quinn-proto
 and tungstenite overrides in the disposable manifest. It never modifies
 upstream sources. To test the exact registry versions without paths or
 patches, use `--mode published`. The driver resolves the staged
-`agentuplink-*` package names at the exact versions from this checkout.
+`agentuplink-*` package names at the version declared by `workspace.metadata.release.registry-library-version`.
 The manual registry job fails if any package is unavailable. It generates
 a lockfile, rejects non-registry dependencies and builds with `--locked`.
