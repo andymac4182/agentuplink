@@ -1,6 +1,9 @@
 #[path = "../../../crates/redis-transport/src/request/arity.rs"]
 mod arity;
 
+#[path = "../../../crates/redis-transport/src/request/placement.rs"]
+mod placement;
+
 #[path = "../../../crates/redis-transport/src/reply/allowance.rs"]
 mod allowance;
 
@@ -370,6 +373,105 @@ fn measuring_again_does_not_add_array_header_bytes() {
     kani::cover!(boundary == 3);
 }
 
+fn arbitrary_request_place() -> placement::Place {
+    use placement::Place;
+
+    match kani::any::<u8>() % 4 {
+        0 => Place::Shared,
+        1 => Place::Leased,
+        2 => Place::Setup,
+        _ => Place::Refused,
+    }
+}
+
+#[kani::proof]
+fn request_placement_composition_is_monotone_under_concatenation() {
+    use placement::Place;
+
+    let weaker = arbitrary_request_place();
+    let stronger = arbitrary_request_place();
+    let prefix = arbitrary_request_place();
+    let suffix = arbitrary_request_place();
+    kani::assume(weaker <= stronger);
+
+    assert!(weaker.combine(suffix) <= stronger.combine(suffix));
+    assert!(prefix.combine(weaker) <= prefix.combine(stronger));
+    let rank = |place| match place {
+        Place::Shared => 0,
+        Place::Leased => 1,
+        Place::Setup => 2,
+        Place::Refused => 3,
+    };
+    assert_eq!(rank(weaker.combine(suffix)), rank(weaker).max(rank(suffix)));
+
+    kani::cover!(weaker == Place::Shared && stronger == Place::Leased);
+    kani::cover!(weaker == Place::Leased && stronger == Place::Setup);
+    kani::cover!(stronger == Place::Refused && prefix == Place::Refused);
+}
+
+#[kani::proof]
+#[kani::unwind(16)]
+fn stream_reads_block_only_before_streams() {
+    use placement::{Place, place_of};
+
+    let group = kani::any::<bool>();
+    let block_before_streams = kani::any::<bool>();
+    let group_name = if kani::any::<bool>() {
+        b"BLOCK".as_slice()
+    } else {
+        b"STREAMS".as_slice()
+    };
+    let consumer_name = if kani::any::<bool>() {
+        b"BLOCK".as_slice()
+    } else {
+        b"STREAMS".as_slice()
+    };
+    let option = if block_before_streams {
+        b"BLOCK".as_slice()
+    } else {
+        b"COUNT".as_slice()
+    };
+    let place = if group {
+        place_of(
+            [
+                b"XREADGROUP".as_slice(),
+                b"GROUP",
+                group_name,
+                consumer_name,
+                option,
+                b"0",
+                b"STREAMS",
+                b"BLOCK",
+                b"0",
+            ]
+            .into_iter(),
+        )
+    } else {
+        place_of(
+            [
+                b"XREAD".as_slice(),
+                option,
+                b"0",
+                b"STREAMS",
+                b"BLOCK",
+                b"0",
+            ]
+            .into_iter(),
+        )
+    };
+    let expected = if block_before_streams {
+        Place::Leased
+    } else {
+        Place::Shared
+    };
+    assert_eq!(place, expected);
+
+    kani::cover!(group && block_before_streams && place == Place::Leased);
+    kani::cover!(group && !block_before_streams && place == Place::Shared);
+    kani::cover!(!group && block_before_streams && place == Place::Leased);
+    kani::cover!(!group && !block_before_streams && place == Place::Shared);
+}
+
 fn arbitrary_monitor_state() -> monitor_state::State {
     use monitor_state::State;
 
@@ -486,7 +588,7 @@ fn reply_mode_transitions_require_ack_or_retire_after_replyless_writes() {
 }
 
 #[path = "../../../crates/redis-transport/src/mode_contract.rs"]
-mod asking_mode_contract;
+mod mode_contract;
 
 #[kani::proof]
 fn hello_accepts_only_current_or_explicit_resp2() {
@@ -494,7 +596,7 @@ fn hello_accepts_only_current_or_explicit_resp2() {
     let length: usize = kani::any();
     kani::assume(length <= 3);
     let protocol = bytes.get(..length);
-    let accepted = asking_mode_contract::hello_keeps_resp2(protocol);
+    let accepted = mode_contract::hello_keeps_resp2(protocol);
     assert_eq!(accepted, length == 3 || (length == 1 && bytes[0] == 50));
     kani::cover!(protocol.is_none() && accepted);
     kani::cover!(length == 1 && accepted);
@@ -503,7 +605,7 @@ fn hello_accepts_only_current_or_explicit_resp2() {
     kani::cover!(length == 2 && !accepted);
 }
 
-use asking_mode_contract::{
+use mode_contract::{
     AskingEvent, AskingPhase, ClientMode, ClientSetting, advance_asking, asking_target_is_single,
     client_command,
 };
@@ -1050,7 +1152,7 @@ fn replication_ack_delivery_never_crosses_signed_offset_limit() {
 
 #[kani::proof]
 fn shutdown_connection_loss_never_confirms_an_abort() {
-    use asking_mode_contract::{
+    use mode_contract::{
         Shutdown, ShutdownOutcome, ShutdownSave, ShutdownSignal, shutdown_outcome,
     };
     let abort: bool = kani::any();

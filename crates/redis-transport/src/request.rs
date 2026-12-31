@@ -5,11 +5,15 @@
 //! thread, so a command on a warm thread allocates nothing.
 
 mod arity;
+mod placement;
 
 use arity::{digits, finish_count};
+use placement::{place_by_name, place_of};
 use std::{cell::RefCell, io::Write, sync::Arc};
 
 use tokio::time::Instant;
+
+pub use placement::Place;
 
 use crate::{
     error::Error,
@@ -346,21 +350,6 @@ pub struct Request {
     short_get: bool,
 }
 
-/// Where a command may run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Place {
-    /// On any connection, beside the commands of others.
-    Shared,
-    /// On a connection its caller has alone: it blocks, or it belongs to a
-    /// transaction or to the writes that went before it on that connection.
-    Leased,
-    /// Only while a connection is being set up.  Afterwards it would change
-    /// what the connection is for everybody who uses it later.
-    Setup,
-    /// Nowhere: it changes how replies come, which this crate relies on.
-    Refused,
-}
-
 impl Request {
     /// A command by its name, for example `GET`.
     #[must_use]
@@ -499,7 +488,7 @@ impl Request {
         };
         dest.bytes.extend_from_slice(&other_bytes);
         dest.commands = dest.commands.saturating_add(other_commands);
-        self.place = self.place.max(other_place);
+        self.place = self.place.combine(other_place);
         self.look |= other_look;
         self.short_get = false;
         true
@@ -507,7 +496,7 @@ impl Request {
 
     fn begin(&mut self, name: &str) {
         match place_by_name(name.as_bytes()) {
-            Some(place) => self.place = self.place.max(place),
+            Some(place) => self.place = self.place.combine(place),
             None => self.look = true,
         }
         self.arguments = 0;
@@ -657,10 +646,26 @@ impl Request {
                     Value::Bulk(word) => Some(word),
                     _ => None,
                 });
-                place = place.max(place_of(words));
+                place = place.combine(place_of(words));
             }
         }
         place
+    }
+}
+
+/// The bulk strings of one command that this module wrote.
+struct Arguments<'a>(&'a [u8]);
+
+impl<'a> Iterator for Arguments<'a> {
+    type Item = &'a [u8];
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let mut values = Values::new(self.0, 1);
+        let Some(Value::Bulk(argument)) = values.next() else {
+            return None;
+        };
+        self.0 = &self.0[digits(argument.len()) + argument.len() + 5..];
+        Some(argument)
     }
 }
 
@@ -683,117 +688,6 @@ impl std::fmt::Debug for Request {
             .field("commands", &parcel.map_or(0, |parcel| parcel.commands))
             .field("bytes", &parcel.map_or(0, |parcel| parcel.bytes.len()))
             .finish()
-    }
-}
-
-/// The bulk strings of one command that this module wrote.
-struct Arguments<'a>(&'a [u8]);
-
-impl<'a> Iterator for Arguments<'a> {
-    type Item = &'a [u8];
-
-    fn next(&mut self) -> Option<&'a [u8]> {
-        let mut values = Values::new(self.0, 1);
-        let Some(Value::Bulk(argument)) = values.next() else {
-            return None;
-        };
-        self.0 = &self.0[digits(argument.len()) + argument.len() + 5..];
-        Some(argument)
-    }
-}
-
-/// Where a command may run whatever its arguments are.  `None` if they matter.
-#[inline]
-fn place_by_name(name: &[u8]) -> Option<Place> {
-    // The most common ones need no more than this.
-    let first = name.first().map_or(b'_', u8::to_ascii_lowercase);
-    match (first, name.len()) {
-        (b'e', 5..) | (b'f' | b'g' | b'i' | b'l' | b't' | b'z', _) => Some(Place::Shared),
-        (b'h' | b'm', ..=4) | (b's', ..=3) => Some(Place::Shared),
-        (b'c' | b'h' | b's' | b'x', 5..) => None,
-        _ => Some(place_of(std::iter::once(name))),
-    }
-}
-
-fn place_of<'a>(mut arguments: impl Iterator<Item = &'a [u8]>) -> Place {
-    let Some(name) = arguments.next() else {
-        return Place::Refused;
-    };
-    let mut upper = [0; 12];
-    let Some(short) = upper.get_mut(..name.len()) else {
-        // The longest names below have 12 letters.
-        return Place::Shared;
-    };
-    short.copy_from_slice(name);
-    short.make_ascii_uppercase();
-    let next_is = |arguments: &mut dyn Iterator<Item = &'a [u8]>, words: &[&str]| {
-        let next = arguments.next().unwrap_or_default();
-        words
-            .iter()
-            .any(|word| next.eq_ignore_ascii_case(word.as_bytes()))
-    };
-    match &*short {
-        b"BLMOVE" | b"BLMOVEM" | b"BLMPOP" | b"BLPOP" | b"BRPOP" | b"BRPOPLPUSH" | b"BZMPOP"
-        | b"BZMOVE" | b"BZPOPMAX" | b"BZPOPMIN" | b"DISCARD" | b"EXEC" | b"MULTI" | b"UNWATCH"
-        | b"WAIT" | b"WAITAOF" | b"WATCH" => Place::Leased,
-        b"XREAD" | b"XREADGROUP" => {
-            while let Some(option) = arguments.next() {
-                if option.eq_ignore_ascii_case(b"STREAMS") {
-                    break;
-                }
-                if option.eq_ignore_ascii_case(b"BLOCK") {
-                    return Place::Leased;
-                }
-                if short == b"XREADGROUP" && option.eq_ignore_ascii_case(b"GROUP") {
-                    // Group and consumer are opaque, even when either is
-                    // named STREAMS or BLOCK. Other option values are numeric.
-                    let _ = arguments.nth(1);
-                }
-            }
-            Place::Shared
-        }
-        b"AUTH" | b"SELECT" => Place::Setup,
-        b"HELLO" => {
-            if crate::mode_contract::hello_keeps_resp2(arguments.next()) {
-                Place::Setup
-            } else {
-                Place::Refused
-            }
-        }
-        b"ASKING" | b"MONITOR" | b"PSUBSCRIBE" | b"PSYNC" | b"PUNSUBSCRIBE" | b"QUIT"
-        | b"READONLY" | b"READWRITE" | b"REPLCONF" | b"RESET" | b"SHUTDOWN" | b"SSUBSCRIBE"
-        | b"SUBSCRIBE" | b"SUNSUBSCRIBE" | b"SYNC" | b"UNSUBSCRIBE" => Place::Refused,
-        b"SCRIPT" if next_is(&mut arguments, &["DEBUG"]) => Place::Refused,
-        b"CLIENT" => {
-            let part = arguments.next().unwrap_or_default();
-            let is = |words: &[&str]| {
-                words
-                    .iter()
-                    .any(|word| part.eq_ignore_ascii_case(word.as_bytes()))
-            };
-            // What says something, or acts on another connection.
-            if is(&[
-                "GETNAME",
-                "GETREDIR",
-                "HELP",
-                "ID",
-                "INFO",
-                "KILL",
-                "LIST",
-                "PAUSE",
-                "TRACKINGINFO",
-                "UNBLOCK",
-                "UNPAUSE",
-            ]) {
-                Place::Shared
-            } else if is(&["SETINFO", "SETNAME"]) {
-                Place::Setup
-            } else {
-                // Persistent and reply-shaping modes use caller-owned APIs.
-                Place::Refused
-            }
-        }
-        _ => Place::Shared,
     }
 }
 

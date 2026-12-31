@@ -40,6 +40,19 @@ the 9-to-10 and 99-to-100 transitions and checks repeat measurement. Rust
 unit tests exercise the full buffer path, command classification after
 measurement, retry copies and pipelining.
 
+The placement harnesses import the production [request rules](../../../crates/redis-transport/src/request/placement.rs).
+Kani checks the four lane ranks, monotonicity under a common pipeline prefix
+or suffix, and the placement of bounded `XREAD` and `XREADGROUP` commands.
+Each fixture has at most nine words, with a 16-step unwind bound. Group and
+consumer names may be `BLOCK` or `STREAMS`. Lean proves that a pair of group
+operands leaves the classification unchanged and that `BLOCK` matters only
+before the stream-name boundary for any list of ordinary and blocking
+options. These checks cover the selection rule. They do not prove that every
+wire request conforms to the Redis grammar.
+
+The combined local run passed 63 Lean theorems, 42 Kani harnesses and
+155 reached covers including these placement checks.
+
 The prior RESP2 base passed 19 Lean theorems and 15 Kani harnesses with 48
 covers. The mixed-family Pub/Sub source and its new Lean/Kani inventory are a
 later source-only delta and have not been run; the added synthetic and

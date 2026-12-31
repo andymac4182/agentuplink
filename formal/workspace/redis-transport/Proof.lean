@@ -740,3 +740,63 @@ theorem failure_preserves_mode_and_terminal_phase :
   exact ⟨rfl, rfl⟩
 
 end RedisScriptDebug
+
+namespace RedisRequestPlacement
+
+inductive Place where
+  | shared
+  | leased
+  | setup
+  | refused
+  deriving DecidableEq
+
+def rank : Place → Nat
+  | .shared => 0
+  | .leased => 1
+  | .setup => 2
+  | .refused => 3
+
+def combine (left right : Place) : Place :=
+  if rank left ≤ rank right then right else left
+
+theorem combine_has_maximum_rank (left right : Place) :
+    rank (combine left right) = max (rank left) (rank right) := by
+  cases left <;> cases right <;> rfl
+
+theorem appending_a_command_preserves_placement_order
+    (weaker stronger appended : Place)
+    (ordered : rank weaker ≤ rank stronger) :
+    rank (combine weaker appended) ≤ rank (combine stronger appended) := by
+  cases weaker <;> cases stronger <;> cases appended <;>
+    simp_all [combine, rank]
+
+/-- GROUP denotes the two-operand option of XREADGROUP. Only arguments
+in option position are interpreted. The remaining words are opaque. -/
+inductive Word where
+  | block | streams | group | other
+
+def streamReadPlace : List Word → Place
+  | [] => .shared
+  | .streams :: _ => .shared
+  | .block :: _ => .leased
+  | .group :: _ :: _ :: rest => streamReadPlace rest
+  | _ :: rest => streamReadPlace rest
+
+theorem group_names_do_not_affect_placement (groupName consumer : Word) (rest : List Word) :
+    streamReadPlace (.group :: groupName :: consumer :: rest) = streamReadPlace rest := by
+  rfl
+
+/-- Each bit represents an ordinary option or BLOCK. The suffix can contain
+arbitrary stream names, including BLOCK, STREAMS or GROUP. -/
+def optionWord (blocking : Bool) : Word := if blocking then .block else .other
+
+theorem stream_reads_block_only_before_streams (options : List Bool) (suffix : List Word) :
+    streamReadPlace (options.map optionWord ++ .streams :: suffix) = .leased ↔
+      true ∈ options := by
+  induction options with
+  | nil => simp [streamReadPlace]
+  | cons head tail ih =>
+    cases head <;> simp [optionWord, streamReadPlace] at ih ⊢
+    exact ih
+
+end RedisRequestPlacement

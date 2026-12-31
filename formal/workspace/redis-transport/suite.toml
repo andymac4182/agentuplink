@@ -1,6 +1,10 @@
 theorems = [
     "RedisRequestArity.refinishing_keeps_the_body_offset",
     "RedisRequestArity.growing_the_count_moves_only_the_body",
+    "RedisRequestPlacement.combine_has_maximum_rank",
+    "RedisRequestPlacement.appending_a_command_preserves_placement_order",
+    "RedisRequestPlacement.group_names_do_not_affect_placement",
+    "RedisRequestPlacement.stream_reads_block_only_before_streams",
     "RedisReplyAllowance.declared_items_require_their_full_wire_budget",
     "RedisReplyAllowance.later_replies_require_bytes_and_values",
     "RedisReplyAllowance.final_reply_can_exhaust_both_budgets",
@@ -78,6 +82,8 @@ pubsub_subscription_admission_checks_the_sum_across_all_families = 4
 pubsub_transition_serializes_acknowledgements_and_rejects_wrong_order = 2
 pubsub_command_names_follow_the_selected_family_and_action = 6
 measuring_again_does_not_add_array_header_bytes = 4
+request_placement_composition_is_monotone_under_concatenation = 3
+stream_reads_block_only_before_streams = 4
 monitor_state_requires_one_owned_operation_at_a_time = 6
 reply_mode_transitions_require_ack_or_retire_after_replyless_writes = 12
 asking_requires_exactly_one_target_command = 3
