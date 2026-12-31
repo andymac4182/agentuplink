@@ -3359,14 +3359,29 @@ was absent at authenticated readiness. The steady open relay
 saved 48 KiB and the exit held at 64 KiB, reducing combined open
 stack 17.6% against the same binary with the helper off.
 
-The physical Mac comparison uses the exact helper source from
-`79835633d`, one relay binary for both arms and the published
-`146843b7a` exit and fixture. Enable the helper through the
-candidate launcher only. Run the process counter preflight followed
-by four alternating pairs at each workload. This build and run
-are queued for the released physical Mac slot. Any retained
-candidate still needs the matched clean `1b1c6975b` comparison
-and overload, rotation and recovery acceptance.
+#### Physical Mac release comparison of the TLS helper
+
+The [16 matched release trials](physical-tls-helper-resource-samples.csv)
+used relay source `79835633d` and the published `146843b7a` exit
+and fixture. The candidate launcher enables the helper before
+executing the same relay binary used by the control. The
+[host record and hashes](physical-tls-helper-resource-host.txt)
+include the positive process-counter preflight. Four alternating
+pairs at each workload verified all 393,216 exchanges on the
+physical arm64 macOS 27.0 host at one worker per server.
+
+| Workload | Instructions/exchange | Kernel switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 665,031 → 667,876 | 0.764 → 0.780 | 2,553.1 → 2,538.7 | 272 → 224 | 17,062 → 16,707 | 1.69 → 2.04 |
+| 64 × 1 KiB | 176,775 → 177,147 | 0.997 → 0.973 | 3,140.1 → 3,146.8 | 272 → 224 | 27,958 → 28,622 | 2.42 → 2.14 |
+
+The helper saved 48 KiB of open stack in every pair, confirming the
+hosted screen. Median authenticated-ready stack fell from 272 KiB
+to 208 KiB in both workloads. Bulk instructions rose in all four
+pairs, and median throughput fell while p99 rose. Investigate
+that cost before retaining the helper. The overload, rotation and
+recovery gates on the enabled path and the matched `1b1c6975b`
+fivefold comparison remain open.
 
 The [multiplexed helper follow-up](experiments/multiplexed-tls-stack.patch)
 removes the single-handshake wait. Apply it after the isolated
