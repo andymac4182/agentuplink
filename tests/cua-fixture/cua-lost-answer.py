@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""Fixed loopback CUA adapter for the opted-in M5 lost-answer guest test.
+
+The only trigger is ADDRESS_FILE.m5-lost-NONCE.arm. No HTTP request can arm
+the fault. This process accepts only the pinned CUA health, discovery and
+command routes, and forwards them only to the wrapper's loopback backend.
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.client
+import http.server
+import json
+import os
+import re
+import secrets
+import socket
+import stat
+import sys
+import tempfile
+from pathlib import Path
+
+
+NONCE_PATTERN = re.compile(r"\A[0-9a-f]{12}\Z")
+RUN_ID_PATTERN = re.compile(r"\A[0-9a-f]{32}\Z")
+MAX_REQUEST_BYTES = 64 * 1024
+MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+BACKEND_TIMEOUT_SECONDS = 30
+HANDLER_TIMEOUT_SECONDS = 35
+DISCOVERY_PATH = "/commands"
+HEALTH_PATH = "/status"
+COMMAND_PATH = "/cmd"
+
+
+def valid_nonce(value: str) -> bool:
+    return isinstance(value, str) and NONCE_PATTERN.fullmatch(value) is not None
+
+
+def fixed_route(method: str, path: str) -> bool:
+    """Return true only for the three pinned CUA routes and their methods."""
+    return (method == "GET" and path in (DISCOVERY_PATH, HEALTH_PATH)) or (
+        method == "POST" and path == COMMAND_PATH
+    )
+
+
+def is_left_click_request(method: str, path: str, body: bytes) -> bool:
+    if method != "POST" or path != COMMAND_PATH:
+        return False
+    try:
+        command = json.loads(body)
+    except (UnicodeDecodeError, json.JSONDecodeError, TypeError, RecursionError):
+        return False
+    return isinstance(command, dict) and command.get("command") == "left_click"
+
+
+def backend_click_succeeded(status: int, body: bytes) -> bool:
+    """Validate one complete pinned `/cmd` result, not its HTTP status alone."""
+    if status != 200:
+        return False
+    try:
+        text = body.decode("utf-8")
+        events = [frame for frame in text.split("\n\n") if frame]
+        if len(events) != 1:
+            return False
+        lines = events[0].splitlines()
+        if len(lines) != 1 or not lines[0].startswith("data: "):
+            return False
+        result = json.loads(lines[0][len("data: "):])
+    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        return False
+    return isinstance(result, dict) and result.get("success") is True
+
+
+def _read_arm(path: Path, nonce: str) -> bool:
+    """Read a regular, non-symlink arm file without blocking on special files."""
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except OSError:
+        return False
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode):
+            return False
+        chunks = []
+        remaining = 128
+        while remaining:
+            chunk = os.read(descriptor, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        value = b"".join(chunks)
+        if value != nonce.encode("ascii") + b"\n":
+            return False
+        try:
+            current = os.stat(path, follow_symlinks=False)
+            if (current.st_dev, current.st_ino) != (metadata.st_dev, metadata.st_ino):
+                return False
+            os.unlink(path)
+        except OSError:
+            return False
+        return True
+    finally:
+        os.close(descriptor)
+
+
+def evidence_paths(address_file: str | os.PathLike[str], nonce: str) -> tuple[Path, Path]:
+    base = os.fspath(address_file)
+    return (Path(base + f".m5-lost-{nonce}.arm"),
+            Path(base + f".m5-lost-{nonce}.json"))
+
+
+class FaultState:
+    """Nonce-scoped one-shot state with payload-free atomic evidence."""
+
+    def __init__(self, address_file: str | os.PathLike[str], nonce: str,
+                 *, run_id: str | None = None):
+        if not valid_nonce(nonce):
+            raise ValueError("invalid M5 lost-answer nonce")
+        self.arm_path, self.evidence_path = evidence_paths(address_file, nonce)
+        if os.path.lexists(self.arm_path) or os.path.lexists(self.evidence_path):
+            raise FileExistsError("stale M5 lost-answer arm or evidence exists")
+        if run_id is not None and RUN_ID_PATTERN.fullmatch(run_id) is None:
+            raise ValueError("invalid M5 lost-answer run id")
+        self.nonce = nonce
+        self.run_id = run_id or secrets.token_hex(16)
+        self.armed = False
+        self.armed_click_dispatches = 0
+        self.replies_dropped = 0
+        self.backend_succeeded = False
+
+    def begin_left_click_dispatch(self) -> bool:
+        """Consume the local arm and persist the next dispatch count first."""
+        if not self.armed and _read_arm(self.arm_path, self.nonce):
+            self.armed = True
+        if not self.armed:
+            return False
+        previous = self.armed_click_dispatches
+        self.armed_click_dispatches += 1
+        try:
+            self._write_evidence()
+        except OSError:
+            self.armed_click_dispatches = previous
+            raise
+        return True
+
+    def should_drop_successful_reply(self, backend_succeeded: bool) -> bool:
+        """Drop only the first full, validated successful result after arming."""
+        if not self.armed or not backend_succeeded or self.replies_dropped != 0:
+            return False
+        self.replies_dropped = 1
+        self.backend_succeeded = True
+        try:
+            self._write_evidence()
+        except OSError:
+            self.replies_dropped = 0
+            self.backend_succeeded = False
+            return False
+        return True
+
+    def _write_evidence(self) -> None:
+        document = {
+            "run_id": self.run_id,
+            "armed_click_dispatches": self.armed_click_dispatches,
+            "replies_dropped": self.replies_dropped,
+            "backend_succeeded": self.backend_succeeded,
+        }
+        directory = self.evidence_path.parent
+        descriptor, temporary = tempfile.mkstemp(
+            prefix=f".{self.evidence_path.name}.tmp-", dir=directory
+        )
+        try:
+            os.fchmod(descriptor, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+                descriptor = -1
+                output.write(json.dumps(document, sort_keys=True, separators=(",", ":")))
+                output.write("\n")
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, self.evidence_path)
+            temporary = ""
+            if hasattr(os, "O_DIRECTORY"):
+                try:
+                    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                    try:
+                        os.fsync(directory_fd)
+                    finally:
+                        os.close(directory_fd)
+                except OSError:
+                    # The atomic rename already published a complete 0600 file.
+                    # A directory-fsync failure cannot undo that publication.
+                    pass
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+            if temporary:
+                try:
+                    os.unlink(temporary)
+                except FileNotFoundError:
+                    pass
+
+
+class AdapterServer(http.server.HTTPServer):
+    request_queue_size = 8
+
+    def __init__(self, bind_port: int, backend_port: int, state: FaultState):
+        self.backend_port = backend_port
+        self.fault_state = state
+        super().__init__(("127.0.0.1", bind_port), AdapterHandler)
+
+    def handle_error(self, _request, _client_address):
+        # Never print request bytes, response bytes, headers, or exception data.
+        return
+
+
+class AdapterHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "cua-test-adapter"
+    sys_version = ""
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(HANDLER_TIMEOUT_SECONDS)
+
+    def log_message(self, _format, *_args):
+        return
+
+    def do_GET(self):
+        if not fixed_route("GET", self.path):
+            self._respond(404, b"not found\n", "text/plain")
+            return
+        if self.headers.get("Transfer-Encoding") or self._content_length() not in (0, None):
+            self._respond(400, b"invalid request\n", "text/plain")
+            return
+        self._proxy("GET", self.path, b"")
+
+    def do_POST(self):
+        if not fixed_route("POST", self.path):
+            self._respond(404, b"not found\n", "text/plain")
+            return
+        if self.headers.get("Transfer-Encoding"):
+            self._respond(400, b"invalid request\n", "text/plain")
+            return
+        if self.headers.get_content_type() != "application/json":
+            self._respond(415, b"unsupported media type\n", "text/plain")
+            return
+        content_length = self._content_length()
+        if content_length is None or content_length < 1:
+            self._respond(411, b"content length required\n", "text/plain")
+            return
+        if content_length > MAX_REQUEST_BYTES:
+            self._respond(413, b"request too large\n", "text/plain")
+            return
+        body = self.rfile.read(content_length)
+        if len(body) != content_length:
+            self._respond(400, b"incomplete request\n", "text/plain")
+            return
+        self._proxy("POST", COMMAND_PATH, body)
+
+    def _content_length(self) -> int | None:
+        values = self.headers.get_all("Content-Length", [])
+        if not values:
+            return None
+        if len(values) != 1:
+            return -1
+        try:
+            value = int(values[0], 10)
+        except ValueError:
+            return -1
+        return value if value >= 0 else -1
+
+    def _proxy(self, method: str, path: str, body: bytes):
+        left_click = is_left_click_request(method, path, body)
+        armed_dispatch = False
+        if left_click:
+            try:
+                armed_dispatch = self.server.fault_state.begin_left_click_dispatch()
+            except OSError:
+                self._respond(503, b"test evidence unavailable\n", "text/plain")
+                return
+
+        connection = http.client.HTTPConnection(
+            "127.0.0.1", self.server.backend_port, timeout=BACKEND_TIMEOUT_SECONDS
+        )
+        try:
+            headers = {"Host": f"127.0.0.1:{self.server.backend_port}"}
+            if method == "POST":
+                headers["Content-Type"] = "application/json"
+            connection.request(method, path, body=body if method == "POST" else None,
+                               headers=headers)
+            response = connection.getresponse()
+            response_body = response.read(MAX_RESPONSE_BYTES + 1)
+            if len(response_body) > MAX_RESPONSE_BYTES:
+                self._respond(502, b"backend response too large\n", "text/plain")
+                return
+            status = response.status
+            content_type = response.getheader("Content-Type") or "application/octet-stream"
+            if (len(content_type) > 256
+                    or any(ord(character) < 32 or ord(character) > 126
+                           for character in content_type)):
+                content_type = "application/octet-stream"
+        except (http.client.HTTPException, OSError, TimeoutError):
+            self._respond(502, b"backend unavailable\n", "text/plain")
+            return
+        finally:
+            connection.close()
+
+        if left_click and armed_dispatch:
+            successful = backend_click_succeeded(status, response_body)
+            if self.server.fault_state.should_drop_successful_reply(successful):
+                self._close_without_response()
+                return
+        self._respond(status, response_body, content_type)
+
+    def _respond(self, status: int, body: bytes, content_type: str):
+        self.close_connection = True
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            self.close_connection = True
+
+    def _close_without_response(self):
+        self.close_connection = True
+        try:
+            self.connection.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.connection.close()
+        except OSError:
+            pass
+
+
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--address-file", required=True)
+    parser.add_argument("--nonce", required=True)
+    parser.add_argument("--backend-port", required=True, type=int)
+    parser.add_argument("--bind-port", required=True, type=int)
+    args = parser.parse_args(argv)
+    if not valid_nonce(args.nonce):
+        parser.error("nonce must be exactly 12 lowercase hexadecimal characters")
+    if not 1 <= args.backend_port <= 65535 or not 1 <= args.bind_port <= 65535:
+        parser.error("ports must be in 1..65535")
+    if args.backend_port == args.bind_port:
+        parser.error("adapter and backend ports must differ")
+    return args
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(argv)
+    try:
+        state = FaultState(args.address_file, args.nonce)
+        server = AdapterServer(args.bind_port, args.backend_port, state)
+    except (FileExistsError, OSError, ValueError):
+        print("cua-lost-answer: refusing stale evidence or unavailable loopback port",
+              file=sys.stderr)
+        return 2
+    try:
+        server.serve_forever(poll_interval=0.25)
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
