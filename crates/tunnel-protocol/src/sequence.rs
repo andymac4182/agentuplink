@@ -13,7 +13,7 @@
 use core::fmt;
 use std::{
     borrow::Cow,
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     hash::{BuildHasher, RandomState},
     sync::LazyLock,
 };
@@ -309,6 +309,8 @@ struct ReorderedFrame {
     fingerprint: FrameFingerprint,
 }
 
+const RECEIVE_HISTORY_LIMIT: usize = 128;
+
 /// A bounded view of one direction's sequence, credit, and retained-frame
 /// state.
 #[derive(Clone, Debug)]
@@ -326,9 +328,12 @@ pub struct DirectionState {
     send_terminal_sequence: Option<u64>,
     receive_terminal: Option<Terminal>,
     receive_terminal_sequence: Option<u64>,
-    /// Fingerprints of recently received logical frames. Payload bytes are
-    /// never retained in this map.
-    fingerprints: BTreeMap<u64, FrameFingerprint>,
+    /// Fingerprints of the most recent contiguous receive suffix. Payload
+    /// bytes are never retained here.
+    fingerprints: RecentFrames,
+    /// The high ACK word is zero for common short streams. Keep it in a
+    /// separate table so regular DATA history stores only its full hash.
+    upper_acks: Option<Box<[u32; RECEIVE_HISTORY_LIMIT]>>,
     /// Unacknowledged frames retained for recovery replay.
     replay: BTreeMap<u64, Frame>,
     replay_bytes: usize,
@@ -345,9 +350,9 @@ pub struct DirectionState {
 
 impl DirectionState {
     /// Maximum duplicate metadata retained per direction. Retaining a bounded
-    /// digest map detects changed immediate/recent duplicates without
+    /// digest history detects changed immediate/recent duplicates without
     /// retaining application payloads.
-    pub const MAX_RETAINED_FINGERPRINTS: usize = 128;
+    pub const MAX_RETAINED_FINGERPRINTS: usize = RECEIVE_HISTORY_LIMIT;
 
     fn new(send_credit: u64, receive_credit: u64, limits: SequenceLimits) -> Self {
         Self {
@@ -364,7 +369,8 @@ impl DirectionState {
             send_terminal_sequence: None,
             receive_terminal: None,
             receive_terminal_sequence: None,
-            fingerprints: BTreeMap::new(),
+            fingerprints: RecentFrames::new(),
+            upper_acks: None,
             replay: BTreeMap::new(),
             replay_bytes: 0,
             reorder: BTreeMap::new(),
@@ -705,7 +711,7 @@ impl DirectionState {
 
     /// Validate the complete contiguous promotion before mutating any
     /// metadata or retaining payload bytes. This keeps receive atomic without
-    /// cloning the bounded history maps on every frame.
+    /// cloning the bounded fingerprint history on every frame.
     fn preflight_receive(
         &self,
         frame: &Frame,
@@ -713,8 +719,9 @@ impl DirectionState {
         omitted: bool,
     ) -> Result<ReceiveDisposition, SequenceError> {
         if frame.sequence <= self.recv_contiguous {
-            if let Some(previous) = self.fingerprints.get(&frame.sequence)
-                && previous != digest
+            if let Some(previous) = self.fingerprints.get(self.recv_contiguous, frame.sequence)
+                && (previous != digest.recent()
+                    || self.upper_ack(frame.sequence) != digest.upper_ack())
             {
                 return Err(SequenceError::DuplicateConflict {
                     sequence: frame.sequence,
@@ -920,13 +927,19 @@ impl DirectionState {
     }
 
     fn retain_fingerprint(&mut self, sequence: u64, fingerprint: FrameFingerprint) {
-        self.fingerprints.insert(sequence, fingerprint);
-        while self.fingerprints.len() > Self::MAX_RETAINED_FINGERPRINTS {
-            let Some(oldest) = self.fingerprints.keys().next().copied() else {
-                break;
-            };
-            self.fingerprints.remove(&oldest);
+        if fingerprint.upper_ack() != 0 || self.upper_acks.is_some() {
+            let upper_acks = self
+                .upper_acks
+                .get_or_insert_with(|| Box::new([0; RECEIVE_HISTORY_LIMIT]));
+            upper_acks[(sequence - 1) as usize % RECEIVE_HISTORY_LIMIT] = fingerprint.upper_ack();
         }
+        self.fingerprints.push(sequence, fingerprint.recent());
+    }
+
+    fn upper_ack(&self, sequence: u64) -> u32 {
+        self.upper_acks.as_ref().map_or(0, |upper_acks| {
+            upper_acks[(sequence - 1) as usize % RECEIVE_HISTORY_LIMIT]
+        })
     }
 
     fn mark_delivered(&mut self, through: u64) -> Result<(), SequenceError> {
@@ -2152,6 +2165,136 @@ impl std::error::Error for SequenceError {}
 static FINGERPRINT_SEED: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one(0_u8));
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RecentFrame {
+    kind: FrameKind,
+    flags: u16,
+    lower_ack: u32,
+    window: u64,
+    payload_len: usize,
+    payload_hash: u128,
+}
+
+/// A regular DATA suffix keeps only its 128-bit hashes per slot and stores
+/// the invariant header and low-ACK offset once. Mixed traffic promotes the
+/// bounded suffix to explicit fingerprints and remains mixed thereafter.
+#[derive(Clone, Debug)]
+enum RecentFrames {
+    Data {
+        payload_hashes: Vec<u128>,
+        flags: u16,
+        window: u64,
+        payload_len: usize,
+        ack_offset: u32,
+    },
+    Mixed(VecDeque<RecentFrame>),
+}
+
+impl RecentFrames {
+    fn new() -> Self {
+        Self::Data {
+            payload_hashes: Vec::new(),
+            flags: 0,
+            window: 0,
+            payload_len: 0,
+            ack_offset: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Data { payload_hashes, .. } => payload_hashes.len(),
+            Self::Mixed(frames) => frames.len(),
+        }
+    }
+
+    fn get(&self, latest: u64, sequence: u64) -> Option<RecentFrame> {
+        let age = usize::try_from(latest.checked_sub(sequence)?).ok()?;
+        if age >= self.len() {
+            return None;
+        }
+        match self {
+            Self::Data {
+                payload_hashes,
+                flags,
+                window,
+                payload_len,
+                ack_offset,
+            } => {
+                let slot = (sequence - 1) as usize % RECEIVE_HISTORY_LIMIT;
+                Some(RecentFrame {
+                    kind: FrameKind::Data,
+                    flags: *flags,
+                    lower_ack: (sequence as u32).wrapping_add(*ack_offset),
+                    window: *window,
+                    payload_len: *payload_len,
+                    payload_hash: payload_hashes[slot],
+                })
+            }
+            Self::Mixed(frames) => frames.get(frames.len() - 1 - age).copied(),
+        }
+    }
+
+    fn push(&mut self, sequence: u64, frame: RecentFrame) {
+        const LIMIT: usize = RECEIVE_HISTORY_LIMIT;
+        if let Self::Data {
+            payload_hashes,
+            flags,
+            window,
+            payload_len,
+            ack_offset,
+        } = self
+        {
+            let delta = frame.lower_ack.wrapping_sub(sequence as u32);
+            if payload_hashes.is_empty() && frame.kind == FrameKind::Data {
+                *flags = frame.flags;
+                *window = frame.window;
+                *payload_len = frame.payload_len;
+                *ack_offset = delta;
+            }
+            if frame.kind == FrameKind::Data
+                && frame.flags == *flags
+                && frame.window == *window
+                && frame.payload_len == *payload_len
+                && delta == *ack_offset
+            {
+                if payload_hashes.len() < LIMIT {
+                    if payload_hashes.len() == payload_hashes.capacity()
+                        && payload_hashes.len() > LIMIT / 2
+                    {
+                        payload_hashes.reserve_exact(LIMIT - payload_hashes.len());
+                    }
+                    payload_hashes.push(frame.payload_hash);
+                } else {
+                    payload_hashes[(sequence - 1) as usize % LIMIT] = frame.payload_hash;
+                }
+                return;
+            }
+
+            // Keep the prior suffix that survives this push, oldest first.
+            let keep = payload_hashes.len().min(LIMIT - 1);
+            let mut mixed = VecDeque::with_capacity((keep + 1).next_power_of_two().max(4));
+            for retained in sequence - keep as u64..sequence {
+                mixed.push_back(
+                    self.get(sequence - 1, retained)
+                        .expect("retained receive fingerprint exists"),
+                );
+            }
+            *self = Self::Mixed(mixed);
+        }
+
+        let Self::Mixed(frames) = self else {
+            unreachable!("history is mixed after a non-regular frame")
+        };
+        if frames.len() == LIMIT {
+            frames.pop_front();
+        } else if frames.len() == frames.capacity() && frames.len() > LIMIT / 2 {
+            frames.reserve_exact(LIMIT - frames.len());
+        }
+        frames.push_back(frame);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct FrameFingerprint {
     kind: FrameKind,
     flags: u16,
@@ -2162,6 +2305,21 @@ struct FrameFingerprint {
 }
 
 impl FrameFingerprint {
+    fn recent(self) -> RecentFrame {
+        RecentFrame {
+            kind: self.kind,
+            flags: self.flags,
+            lower_ack: self.ack as u32,
+            window: self.window,
+            payload_len: self.payload_len,
+            payload_hash: self.payload_hash,
+        }
+    }
+
+    fn upper_ack(self) -> u32 {
+        (self.ack >> 32) as u32
+    }
+
     fn of(frame: &Frame) -> Self {
         // The hash only spares keeping application bytes to tell a repeated
         // frame from a changed one.  It authenticates nothing: whichever
@@ -2653,6 +2811,167 @@ mod tests {
             state.receive_frame(Direction::RelayToConnector, &data(1, 9)),
             Err(SequenceError::DuplicateConflict { sequence: 1 })
         ));
+    }
+
+    #[test]
+    fn compact_receive_history_matches_explicit_entries_across_wrap_and_expansion() {
+        const LIMIT: usize = DirectionState::MAX_RETAINED_FINGERPRINTS;
+        for change in [1, 3, 64, 128, 129, 194, 384] {
+            for field in 0..3 {
+                // The first DATA establishes the regular length and ACK offset.
+                let expansion = if change == 1 && field != 2 { 2 } else { change };
+                let mut history = RecentFrames::new();
+                let mut reference = VecDeque::new();
+                for sequence in 1..=change + 130 {
+                    let mut frame = data(sequence, sequence as u8);
+                    frame.ack = sequence - 1;
+                    if sequence == change {
+                        match field {
+                            0 => frame.ack += 1,
+                            1 => frame.payload.push(7),
+                            _ => frame = Frame::fin(EPOCH, GENERATION, 7, sequence, frame.ack),
+                        }
+                    }
+                    let recent = FrameFingerprint::of(&frame).recent();
+                    history.push(sequence, recent);
+                    if sequence == 97 {
+                        history = history.clone();
+                    }
+                    reference.push_back(recent);
+                    if reference.len() > LIMIT {
+                        reference.pop_front();
+                    }
+                    match &history {
+                        RecentFrames::Data { payload_hashes, .. } => {
+                            assert!(sequence < expansion);
+                            assert!(payload_hashes.capacity() <= LIMIT);
+                        }
+                        RecentFrames::Mixed(frames) => {
+                            assert!(sequence >= expansion);
+                            assert!(frames.capacity() <= LIMIT);
+                        }
+                    }
+                    for (age, expected) in reference.iter().rev().enumerate() {
+                        assert_eq!(
+                            history.get(sequence, sequence - age as u64),
+                            Some(*expected)
+                        );
+                    }
+                    assert_eq!(
+                        history.get(sequence, sequence - reference.len() as u64),
+                        None
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_history_preserves_full_ack_header_and_payload_conflicts() {
+        let mut direction = DirectionState::new(u64::MAX, u64::MAX, SequenceLimits::default());
+        for sequence in 1..=300 {
+            let mut frame = data(sequence, sequence as u8);
+            frame.ack = u64::from(u32::MAX) - 15 + sequence;
+            direction.recv_contiguous = sequence;
+            direction.retain_fingerprint(sequence, FrameFingerprint::of(&frame));
+        }
+        assert!(matches!(&direction.fingerprints, RecentFrames::Data { .. }));
+        assert!(direction.upper_acks.is_some());
+
+        for sequence in 173..=300 {
+            let mut frame = data(sequence, sequence as u8);
+            frame.ack = u64::from(u32::MAX) - 15 + sequence;
+            let check = |frame: &Frame| {
+                direction.preflight_receive(frame, &FrameFingerprint::of(frame), false)
+            };
+            assert_eq!(check(&frame), Ok(ReceiveDisposition::Duplicate));
+            for bit in [0, 31, 32, 63] {
+                frame.ack ^= 1 << bit;
+                assert_eq!(
+                    check(&frame),
+                    Err(SequenceError::DuplicateConflict { sequence })
+                );
+                frame.ack ^= 1 << bit;
+            }
+            frame.payload[0] ^= 1;
+            assert_eq!(
+                check(&frame),
+                Err(SequenceError::DuplicateConflict { sequence })
+            );
+
+            let mut changed_flags = data(sequence, sequence as u8);
+            changed_flags.ack = u64::from(u32::MAX) - 15 + sequence;
+            changed_flags.flags = 1;
+            assert_eq!(
+                direction.preflight_receive(
+                    &changed_flags,
+                    &FrameFingerprint::of(&changed_flags),
+                    false,
+                ),
+                Err(SequenceError::DuplicateConflict { sequence })
+            );
+            changed_flags.flags = 0;
+            changed_flags.window = 1;
+            assert_eq!(
+                direction.preflight_receive(
+                    &changed_flags,
+                    &FrameFingerprint::of(&changed_flags),
+                    false,
+                ),
+                Err(SequenceError::DuplicateConflict { sequence })
+            );
+        }
+
+        let mut advanced = direction.clone();
+        for sequence in 301..=428 {
+            let mut frame = data(sequence, sequence as u8);
+            frame.ack = u64::from(u32::MAX) - 15 + sequence;
+            advanced.recv_contiguous = sequence;
+            advanced.retain_fingerprint(sequence, FrameFingerprint::of(&frame));
+        }
+        // The original byte was 300 truncated to 44. Change it before testing expiry.
+        let mut expired = data(300, 45);
+        expired.ack = u64::from(u32::MAX) - 15 + 300;
+        assert_eq!(
+            direction.preflight_receive(&expired, &FrameFingerprint::of(&expired), false),
+            Err(SequenceError::DuplicateConflict { sequence: 300 })
+        );
+        assert_eq!(
+            advanced.preflight_receive(&expired, &FrameFingerprint::of(&expired), false),
+            Ok(ReceiveDisposition::Duplicate)
+        );
+    }
+
+    #[test]
+    fn recent_ack_words_stay_exact_across_mixed_history_wraparound() {
+        let mut direction = DirectionState::new(u64::MAX, u64::MAX, SequenceLimits::default());
+        let ack = |sequence| match sequence {
+            128 | 129 | 256 => u64::MAX,
+            130 | 385 => 1 << 32,
+            _ => u64::from(u32::MAX),
+        };
+        for sequence in 1..=512 {
+            let mut frame = data(sequence, 1);
+            frame.ack = ack(sequence);
+            direction.recv_contiguous = sequence;
+            direction.retain_fingerprint(sequence, FrameFingerprint::of(&frame));
+            assert_eq!(direction.upper_acks.is_some(), sequence >= 128);
+            for tested in [sequence, sequence.saturating_sub(127).max(1)] {
+                frame.sequence = tested;
+                frame.ack = ack(tested);
+                assert_eq!(
+                    direction.preflight_receive(&frame, &FrameFingerprint::of(&frame), false),
+                    Ok(ReceiveDisposition::Duplicate)
+                );
+                for bit in [0, 31, 32, 63] {
+                    frame.ack = ack(tested) ^ (1 << bit);
+                    assert_eq!(
+                        direction.preflight_receive(&frame, &FrameFingerprint::of(&frame), false),
+                        Err(SequenceError::DuplicateConflict { sequence: tested })
+                    );
+                }
+            }
+        }
     }
 
     #[test]
