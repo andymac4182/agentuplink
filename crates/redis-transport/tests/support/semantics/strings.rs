@@ -12,6 +12,7 @@ pub(super) async fn check(p: &mut Probe<'_>) {
     check_values(p).await;
     check_counters(p).await;
     check_ranges(p).await;
+    check_common_subsequence(p).await;
     check_bitmaps(p).await;
 }
 
@@ -52,6 +53,21 @@ fn integers(value: Value<'_>, expected: &[Option<i64>], command: &str) {
 }
 
 async fn check_values(p: &mut Probe<'_>) {
+    let legacy = "semantics:strings:legacy";
+    p.integer(&["SETNX", legacy, "one"], 1).await;
+    p.integer(&["SETNX", legacy, "ignored"], 0).await;
+    p.bulk(&["GETSET", legacy, "two"], "one").await;
+    p.bulk(&["GET", legacy], "two").await;
+    for (command, ttl) in [("SETEX", "600"), ("PSETEX", "600000")] {
+        p.status(&[command, legacy, ttl, command], "OK").await;
+        p.bulk(&["GET", legacy], command).await;
+        assert!(matches!(
+            p.run(&["PTTL", legacy]).await.value(),
+            Value::Integer(1..=600000)
+        ));
+        p.integer(&["PERSIST", legacy], 1).await;
+    }
+
     p.status(
         &["MSET", VALUE, "one", "semantics:strings:second", "two"],
         "OK",
@@ -233,6 +249,50 @@ async fn check_ranges(p: &mut Probe<'_>) {
         .run(&["GETRANGE", "semantics:strings:missing-range", "0", "8"])
         .await;
     bulk(reply.value(), b"", "GETRANGE missing key");
+}
+
+async fn check_common_subsequence(p: &mut Probe<'_>) {
+    let left = "semantics:strings:lcs-left";
+    let right = "semantics:strings:lcs-right";
+    p.status(&["MSET", left, "ab\0cd", right, "ab\0Zcd"], "OK")
+        .await;
+    p.bulk(&["LCS", left, right], "ab\0cd").await;
+    p.integer(&["LCS", left, right, "LEN"], 5).await;
+    // The shorter "cd" run disappears from the match list, but counts
+    // toward the total length. Ranges are inclusive byte offsets.
+    let reply = p
+        .run(&[
+            "LCS",
+            left,
+            right,
+            "IDX",
+            "MINMATCHLEN",
+            "3",
+            "WITHMATCHLEN",
+        ])
+        .await;
+    let fields = array(reply.value(), "LCS IDX");
+    assert!(matches!(
+        fields.as_slice(),
+        [
+            Value::Bulk(b"matches"),
+            Value::Array(_),
+            Value::Bulk(b"len"),
+            Value::Integer(5)
+        ]
+    ));
+    let matches = array(fields[1], "LCS matches");
+    assert_eq!(matches.len(), 1);
+    let found = array(matches[0], "LCS match");
+    assert_eq!(found.len(), 3);
+    for span in &found[..2] {
+        integers(*span, &[Some(0), Some(2)], "LCS span");
+    }
+    integer(found[2], 3, "LCS match length");
+    p.server_error(&["LCS", left, right, "IDX", "LEN"], "ERR")
+        .await;
+    p.bulk(&["LCS", left, "semantics:strings:lcs-absent"], "")
+        .await;
 }
 
 async fn check_bitmaps(p: &mut Probe<'_>) {

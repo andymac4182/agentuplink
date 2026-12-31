@@ -207,8 +207,18 @@ async fn exercise_expiry(
     assert_ttl_between(p, key, kind, 9_000, 12_000).await;
     assert_eq!(expire(p, command, key, kind, now, 3_600, "LT").await, 1);
     assert_ttl_between(p, key, kind, 3_000, 5_000).await;
+    match kind {
+        ExpiryKind::AbsoluteSeconds => p.integer(&["EXPIRETIME", key], now.seconds + 3_600).await,
+        ExpiryKind::AbsoluteMilliseconds => {
+            p.integer(&["PEXPIRETIME", key], now.milliseconds + 3_600_000)
+                .await
+        }
+        _ => {}
+    }
 
     p.integer(&["PERSIST", key], 1).await;
+    p.integer(&["EXPIRETIME", key], -1).await;
+    p.integer(&["PEXPIRETIME", key], -1).await;
     p.integer(&["TTL", key], -1).await;
     p.integer(&["PTTL", key], -1).await;
     p.integer(&["PERSIST", key], 0).await;
