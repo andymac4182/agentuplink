@@ -278,6 +278,64 @@ struct Outcome {
     verified_request_bytes: u64,
     measurement_operations: Vec<LogicalOperation>,
     peak_in_flight: u64,
+    post_open: Option<PostOpenTotals>,
+}
+
+/// Aggregated phase timings for successful operations submitted in the
+/// measurement window. Durations are sums, so reporting stays bounded by one
+/// fixed-size record per load rather than retaining per-operation samples.
+#[derive(Default)]
+struct PostOpenTotals {
+    successful_started_in_window: u64,
+    configured_pause_ns: u128,
+    head_upload_finish_total_ns: u128,
+    reader_pause_actual_total_ns: u128,
+    response_drain_verify_total_ns: u128,
+}
+
+impl PostOpenTotals {
+    fn new(configured_pause_ns: u128) -> Self {
+        Self {
+            configured_pause_ns,
+            ..Self::default()
+        }
+    }
+
+    fn record(&mut self, sample: PostOpenSample) {
+        self.successful_started_in_window = self.successful_started_in_window.saturating_add(1);
+        self.head_upload_finish_total_ns = self
+            .head_upload_finish_total_ns
+            .saturating_add(sample.head_upload_finish_ns);
+        self.reader_pause_actual_total_ns = self
+            .reader_pause_actual_total_ns
+            .saturating_add(sample.reader_pause_actual_ns);
+        self.response_drain_verify_total_ns = self
+            .response_drain_verify_total_ns
+            .saturating_add(sample.response_drain_verify_ns);
+    }
+
+    fn merge(&mut self, other: Self) {
+        debug_assert_eq!(self.configured_pause_ns, other.configured_pause_ns);
+        self.successful_started_in_window = self
+            .successful_started_in_window
+            .saturating_add(other.successful_started_in_window);
+        self.head_upload_finish_total_ns = self
+            .head_upload_finish_total_ns
+            .saturating_add(other.head_upload_finish_total_ns);
+        self.reader_pause_actual_total_ns = self
+            .reader_pause_actual_total_ns
+            .saturating_add(other.reader_pause_actual_total_ns);
+        self.response_drain_verify_total_ns = self
+            .response_drain_verify_total_ns
+            .saturating_add(other.response_drain_verify_total_ns);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PostOpenSample {
+    head_upload_finish_ns: u128,
+    reader_pause_actual_ns: u128,
+    response_drain_verify_ns: u128,
 }
 
 impl Outcome {
@@ -308,6 +366,13 @@ impl Outcome {
         self.measurement_operations
             .extend(other.measurement_operations);
         self.peak_in_flight = self.peak_in_flight.max(other.peak_in_flight);
+        if let Some(other_post_open) = other.post_open {
+            if let Some(post_open) = &mut self.post_open {
+                post_open.merge(other_post_open);
+            } else {
+                self.post_open = Some(other_post_open);
+            }
+        }
         if self.first_error.is_none() {
             self.first_error = other.first_error;
         }
@@ -394,6 +459,26 @@ impl Outcome {
         }
         if let Some(fields) = self.admission_json {
             text.push_str(&fields);
+        }
+        if let Some(phases) = self.post_open {
+            let _ = write!(
+                text,
+                ",\"post_open_phases\":{{\"successful_started_in_window\":{},\
+                 \"configured_pause_per_operation_ns\":{},\
+                 \"head_upload_finish_total_ns\":{},\"reader_pause_actual_total_ns\":{},\
+                 \"reader_pause_oversleep_total_ns\":{},\
+                 \"response_drain_verify_total_ns\":{}}}",
+                phases.successful_started_in_window,
+                phases.configured_pause_ns,
+                phases.head_upload_finish_total_ns,
+                phases.reader_pause_actual_total_ns,
+                phases.reader_pause_actual_total_ns.saturating_sub(
+                    phases
+                        .configured_pause_ns
+                        .saturating_mul(u128::from(phases.successful_started_in_window)),
+                ),
+                phases.response_drain_verify_total_ns,
+            );
         }
         if let Some(measurement) = measurement {
             let _ = write!(
@@ -761,10 +846,14 @@ async fn call<const VERIFY_PAYLOAD: bool>(
         output,
         wait_for_head,
         Duration::ZERO,
+        None,
     )
     .await
+    .map(|(bytes, _)| bytes)
 }
 
+/// Run the existing exchange sequence, optionally timing its three post-open
+/// spans. With no timestamp, this path performs no diagnostic clock reads.
 async fn exchange_body<const VERIFY_PAYLOAD: bool>(
     mut exchange: Exchange,
     bodies: &Bodies,
@@ -772,7 +861,9 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
     output: u64,
     wait_for_head: bool,
     pause: Duration,
-) -> Result<u64, Error> {
+    opened_at: Option<Instant>,
+) -> Result<(u64, Option<PostOpenSample>), Error> {
+    let mut sample = opened_at.map(|_| PostOpenSample::default());
     exchange.send.send(bodies.envelope.clone()).await?;
     if wait_for_head {
         exchange.receive.head().await?;
@@ -787,9 +878,17 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
     if !wait_for_head {
         exchange.receive.head().await?;
     }
-    if !pause.is_zero() {
-        sleep(pause).await;
+    if let (Some(opened_at), Some(sample)) = (opened_at, sample.as_mut()) {
+        sample.head_upload_finish_ns = opened_at.elapsed().as_nanos();
     }
+    if !pause.is_zero() {
+        let pause_started = opened_at.map(|_| Instant::now());
+        sleep(pause).await;
+        if let (Some(pause_started), Some(sample)) = (pause_started, sample.as_mut()) {
+            sample.reader_pause_actual_ns = pause_started.elapsed().as_nanos();
+        }
+    }
+    let drain_started = opened_at.map(|_| Instant::now());
     let mut received = 0;
     while let Some(part) = exchange.receive.receive().await? {
         if VERIFY_PAYLOAD {
@@ -797,7 +896,11 @@ async fn exchange_body<const VERIFY_PAYLOAD: bool>(
         }
         received += part.len() as u64;
     }
-    payload_bytes(input, output, received)
+    if let (Some(drain_started), Some(sample)) = (drain_started, sample.as_mut()) {
+        sample.response_drain_verify_ns = drain_started.elapsed().as_nanos();
+    }
+    let bytes = payload_bytes(input, output, received)?;
+    Ok((bytes, sample))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -1147,6 +1250,14 @@ pub(super) async fn run(
         1 => true,
         _ => return Err("--measure must be 0 or 1".into()),
     };
+    let post_open_diagnostic = match options.number("post-open-diagnostic", 0) {
+        0 => false,
+        1 => true,
+        _ => return Err("--post-open-diagnostic must be 0 or 1".into()),
+    };
+    if post_open_diagnostic && (!measure || peer_measure.is_none()) {
+        return Err("--post-open-diagnostic requires --measure 1 and --peer-measure 1".into());
+    }
     let bodies = Arc::new(Bodies {
         envelope: Bytes::from(vec![0x61_u8; ENVELOPE]),
         record: Bytes::from_static(&[0x62_u8; record_bytes()]),
@@ -1243,6 +1354,7 @@ pub(super) async fn run(
                             route,
                             &values,
                             pause,
+                            post_open_diagnostic,
                             measurement.recorder.clone(),
                         )?
                     } else {

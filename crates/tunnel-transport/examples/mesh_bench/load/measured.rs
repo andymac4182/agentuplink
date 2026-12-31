@@ -13,8 +13,8 @@ use tokio::{
 };
 
 use super::{
-    Bodies, CallRecorder, Client, Error, MAX_MEASURED_CALL_TIMEOUT, Outcome, ReplyMismatch, Window,
-    admitted, exchange_body, number,
+    Bodies, CallRecorder, Client, Error, MAX_MEASURED_CALL_TIMEOUT, Outcome, PostOpenSample,
+    ReplyMismatch, Window, admitted, exchange_body, number,
 };
 
 pub(super) struct Measured {
@@ -28,6 +28,7 @@ pub(super) struct Measured {
     path: String,
     admission: Option<Arc<admitted::Phase>>,
     peer_classified: bool,
+    post_open_diagnostic: bool,
     recorder: Arc<CallRecorder>,
 }
 
@@ -36,6 +37,7 @@ struct Attempt {
     outcome: OperationOutcome,
     queue_delay: Option<Duration>,
     attempts: u32,
+    post_open: Option<PostOpenSample>,
 }
 
 impl Measured {
@@ -57,6 +59,7 @@ impl Measured {
             pause,
             admission,
             peer_classified: false,
+            post_open_diagnostic: false,
             recorder,
             charge: admitted::charge(input, output)?,
             wait: number(values, "wait", 1) == 1,
@@ -69,10 +72,12 @@ impl Measured {
         route: &str,
         values: &HashMap<String, String>,
         pause: Duration,
+        post_open_diagnostic: bool,
         recorder: Arc<CallRecorder>,
     ) -> Result<Self, Error> {
         let mut measured = Self::new(class, route, values, pause, None, recorder)?;
         measured.peer_classified = true;
+        measured.post_open_diagnostic = post_open_diagnostic;
         Ok(measured)
     }
 
@@ -97,18 +102,20 @@ impl Measured {
                         result: Err(error.into()),
                         queue_delay: Some(submitted.elapsed()),
                         attempts: 0,
+                        post_open: None,
                     };
                 }
             }
         };
         let mut queue_delay = permit.as_ref().and_then(|permit| permit.queued);
         let response = timeout_at(deadline, async {
-            let exchange = if self.peer_classified {
+            let (exchange, opened_at) = if self.peer_classified {
                 let opened = client.open_classified(&self.path, self.class).await;
+                let opened_at = self.post_open_diagnostic.then(Instant::now);
                 queue_delay = Some(submitted.elapsed());
-                opened?
+                (opened?, opened_at)
             } else {
-                client.open(&self.path).await?
+                (client.open(&self.path).await?, None)
             };
             exchange_body::<true>(
                 exchange,
@@ -117,16 +124,17 @@ impl Measured {
                 self.output,
                 self.wait,
                 self.pause,
+                opened_at,
             )
             .await
         })
         .await;
         drop(permit);
         let queue_delay = queue_delay.or_else(|| self.peer_classified.then(|| submitted.elapsed()));
-        let (result, outcome) = match response {
-            Ok(Ok(bytes)) => (Ok(bytes), OperationOutcome::Verified),
+        let (result, outcome, post_open) = match response {
+            Ok(Ok((bytes, phases))) => (Ok(bytes), OperationOutcome::Verified, phases),
             Ok(Err(error)) if error.as_ref().downcast_ref::<ReplyMismatch>().is_some() => {
-                (Err(error), OperationOutcome::CorruptResponse)
+                (Err(error), OperationOutcome::CorruptResponse, None)
             }
             Ok(Err(error)) => {
                 let outcome = if self.peer_classified {
@@ -137,11 +145,12 @@ impl Measured {
                 } else {
                     OperationOutcome::Error
                 };
-                (Err(error), outcome)
+                (Err(error), outcome, None)
             }
             Err(_) => (
                 Err("measured operation exceeded its deadline".into()),
                 OperationOutcome::TimedOut,
+                None,
             ),
         };
         Attempt {
@@ -149,11 +158,15 @@ impl Measured {
             outcome,
             queue_delay,
             attempts: 1,
+            post_open,
         }
     }
 
     async fn worker(&self, client: &Client, bodies: &Bodies, window: Window) -> Outcome {
         let mut outcome = Outcome::default();
+        if self.post_open_diagnostic {
+            outcome.post_open = Some(super::PostOpenTotals::new(self.pause.as_nanos()));
+        }
         if self.peer_classified && Instant::now() < window.start {
             tokio::time::sleep_until(window.start).await;
         }
@@ -174,6 +187,12 @@ impl Measured {
             let completed_at = Instant::now();
             let useful_bytes = match &attempt.result {
                 Ok(bytes) => {
+                    if id.is_some()
+                        && let (Some(totals), Some(sample)) =
+                            (&mut outcome.post_open, attempt.post_open)
+                    {
+                        totals.record(sample);
+                    }
                     if window.holds(completed_at) {
                         outcome.verified_call(self.input, self.output);
                         outcome.call_completions += 1;

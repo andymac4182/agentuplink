@@ -71,6 +71,14 @@ leaves approximately 28.4–28.6 ms after opening in both arms. The sample
 cohort includes requests submitted inside the window and verified
 during drain. Throughput still credits only in-window completions.
 
+For a separate diagnostic run, add `--post-open-diagnostic 1` to the
+`mesh_bench client` invocation with `--measure 1 --peer-measure 1`.
+It reports the time from open through response head and finished upload,
+the actual reader pause, and body drain with byte verification. The
+phase sums cover verified operations submitted in the measurement
+window, including those that finish while draining. Throughput keeps
+using in-window completions. Benchmark runs leave the option off.
+
 ## Eight-stream holdout
 
 The split pool missed **1 of 32 latency limits** and
