@@ -1,18 +1,19 @@
 //! Broker-file source for short-lived gateway WebSocket credentials.
 
-use std::{
-    fmt,
-    path::PathBuf,
-    time::{Duration, UNIX_EPOCH},
-};
+#[cfg(unix)]
+use std::time::{Duration, UNIX_EPOCH};
+use std::{fmt, path::PathBuf};
 
+#[cfg(any(unix, test))]
 use serde::Deserialize;
+#[cfg(unix)]
 use tokio::io::AsyncReadExt;
 use tunnel_exit_core::gateway_credential::{
     GatewayCredential, GatewayCredentialError, GatewayCredentialFuture, GatewayCredentialProvider,
     GatewayHandshakeRequest,
 };
 
+#[cfg(unix)]
 const MAX_BROKER_FILE_BYTES: usize = 8 * 1024;
 
 /// Reads a broker-managed, owner-only JSON file afresh for each handshake.
@@ -26,6 +27,8 @@ pub struct FileGatewayCredentialProvider {
 impl FileGatewayCredentialProvider {
     /// Create a source for an absolute path. The file itself must be a
     /// regular file readable only by its owner (for example mode `0600`).
+    /// This source requires Unix file permissions. Use a host-provided
+    /// credential source on other platforms.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
         Self { path: path.into() }
@@ -44,6 +47,7 @@ impl FileGatewayCredentialProvider {
         }
         #[cfg(not(unix))]
         {
+            let _ = expected_origin;
             Err(GatewayCredentialError::Invalid)
         }
     }
@@ -118,6 +122,7 @@ impl GatewayCredentialProvider for FileGatewayCredentialProvider {
     }
 }
 
+#[cfg(any(unix, test))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BrokerValue {
@@ -159,7 +164,9 @@ mod tests {
         fs,
         time::{SystemTime, UNIX_EPOCH},
     };
-    use tunnel_exit_core::gateway_credential::{GATEWAY_CREDENTIAL_HEADER, GatewaySocketRole};
+    #[cfg(unix)]
+    use tunnel_exit_core::gateway_credential::GATEWAY_CREDENTIAL_HEADER;
+    use tunnel_exit_core::gateway_credential::GatewaySocketRole;
 
     #[test]
     fn documented_broker_targets_the_example_profile() {
@@ -176,6 +183,8 @@ mod tests {
         let broker: BrokerValue = serde_json::from_str(json).expect("strict broker file");
         assert_eq!(broker.origin, relay.origin().ascii_serialization());
         assert_eq!(relay.path(), "/v1/tunnel/control");
+        assert!(!broker.value.is_empty());
+        assert!(broker.expires_at_unix_seconds > 0);
     }
 
     fn request() -> GatewayHandshakeRequest {
@@ -188,6 +197,31 @@ mod tests {
             "/v1/device/control".to_owned(),
             GatewaySocketRole::Control,
         )
+    }
+
+    #[cfg(not(unix))]
+    #[tokio::test]
+    async fn broker_file_refuses_platforms_without_unix_permissions() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("gateway.json");
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            + 60;
+        let broker = serde_json::json!({
+            "origin": request().origin(),
+            "value": "Bearer synthetic-token",
+            "expires_at_unix_seconds": expires,
+        });
+        fs::write(&path, serde_json::to_vec(&broker).expect("broker JSON")).expect("broker file");
+        assert_eq!(
+            FileGatewayCredentialProvider::new(path)
+                .issue(request())
+                .await
+                .unwrap_err(),
+            GatewayCredentialError::Invalid
+        );
     }
 
     #[cfg(unix)]
