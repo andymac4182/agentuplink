@@ -567,6 +567,26 @@ python3.11 -P scripts/check-crate-boundaries.py --mesh-msrv --compile \
 
 ### HTTP/2 adapter qualification
 
+On macOS arm64 at `d56cbcc21`, Rust 1.95.0 passed 145 library tests and
+all eight authenticated loopback cases with only `http2` enabled. The two
+ignored library tests measure host-scale timings. Strict all-target Clippy
+passed. The normal dependency graph had 43 distinct package names including
+`mesh-transport` itself, with no QUIC or HTTP/3 packages. The
+[`authenticated_http2` example](../crates/mesh-transport/examples/authenticated_http2.rs)
+verified the caller's mTLS policy and a bounded echo. Cancelling a write
+after the server applied it left the outcome unknown to the client and
+triggered no automatic replay.
+
+Reproduce from the workspace root with the pinned lockfile.
+
+```sh
+set -- --locked -p mesh-transport --no-default-features --features http2
+cargo +1.95.0 tree "$@" --edges normal
+cargo +1.95.0 test "$@"
+cargo +1.95.0 clippy "$@" --all-targets -- -D warnings
+cargo +1.95.0 run "$@" --example authenticated_http2
+```
+
 At `85df3cdd5f1ed62a0c1d5e82d26b5435224618b2` on macOS arm64,
 Rust 1.95.0 passed the 80 library tests and five authenticated loopback
 tests with only the `http2` feature enabled. The same profile passed

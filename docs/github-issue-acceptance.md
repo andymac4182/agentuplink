@@ -6,7 +6,9 @@ hosted run, and any remaining criteria on the issue before closing it.
 The repository task tracker records local follow-ups and proof coverage.
 
 The links preserve the original baseline, subsequent scope and completed
-issues. For current status use the closure receipts below and the
+issues. On 2026-12-31 the open issues were #3–9, #344, #371–372,
+#379–389, #403–409 and #411–412. For current status use the closure
+receipts below and the
 [live GitHub backlog](https://github.com/andymac4182/agentuplink/issues?q=is%3Aissue%20is%3Aopen).
 
 ## Workspace-wide acceptance
@@ -47,6 +49,8 @@ issues. For current status use the closure receipts below and the
 - [#407 Refresh gateway credentials on every device WebSocket handshake](https://github.com/andymac4182/agentuplink/issues/407)
 - [#408 Carry viewer mTLS through multiple trusted hops](https://github.com/andymac4182/agentuplink/issues/408)
 - [#409 Route the catalog over sharded Redis Cluster or cluster-mode Valkey](https://github.com/andymac4182/agentuplink/issues/409)
+- [#411 Bind viewer mTLS to the origin of each device WebSocket](https://github.com/andymac4182/agentuplink/issues/411)
+- [#412 Mount fixed-origin HTTP proxy routes beside embedded device sockets and health probes](https://github.com/andymac4182/agentuplink/issues/412)
 
 ## Peer transport
 

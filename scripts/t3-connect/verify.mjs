@@ -162,15 +162,25 @@ try {
     return await connects();
   });
 
-  await step("an unlinked host is gone", async () => {
-    const id = host.environmentId;
+  const conditionalUnlink = async (id, linkedAt) => {
     const route = new URL(`/v1/client/environment-links/${encodeURIComponent(id)}`, stack.relayUrl);
-    route.searchParams.set("linkedAt", "1970-01-01T00:00:00.000Z");
-    const stale = await stack.browser().send(route.href, "DELETE", {
+    route.searchParams.set("linkedAt", linkedAt);
+    const reply = await stack.browser().send(route.href, "DELETE", {
       authorization: `Bearer ${host.session}`,
     });
-    assert.equal(stale.status, 200);
-    assert.deepEqual(JSON.parse(stale.body), { ok: false });
+    assert.equal(reply.status, 200);
+    return JSON.parse(reply.body);
+  };
+  const id = host.environmentId;
+  const currentLink = async () => {
+    const row = (await client("list")).find((link) => link.environmentId === id);
+    assert.equal(typeof row?.linkedAt, "string");
+    assert.equal(row.endpoint.httpBaseUrl, host.endpoint);
+    return row.linkedAt;
+  };
+  const original = await currentLink();
+  await step("an unlinked host is gone", async () => {
+    assert.deepEqual(await conditionalUnlink(id, "1970-01-01T00:00:00.000Z"), { ok: false });
     assert.ok((await client("list")).some((link) => link.environmentId === id));
     await client("unlink", host.environmentId);
     assert.deepEqual(await client("list"), []);
@@ -193,6 +203,17 @@ try {
     await api("POST", `${route}/${requestId}/approve`, JSON.stringify({ hostKeyThumbprint }));
     await host.online();
     return await connects();
+  });
+
+  await step("the old link cannot unlink the same host after approval", async () => {
+    const replacement = await currentLink();
+    assert.notEqual(replacement, original);
+    assert.deepEqual(await conditionalUnlink(id, original), { ok: false });
+    assert.equal(await currentLink(), replacement);
+    await connects();
+    assert.deepEqual(await conditionalUnlink(id, replacement), { ok: true });
+    assert.deepEqual(await client("list"), []);
+    await assert.rejects(client("connect", id));
   });
 } catch (error) {
   failed = true;
