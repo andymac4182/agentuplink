@@ -1,0 +1,40 @@
+{
+  "campaign_receipts_sha256": "57a5af7bce5a4b44130d3b46eca8253a87764631ce3b2f805009b2d0b6cad76c",
+  "early_response_case_intervals": 40,
+  "owner_phase_counts": [
+    {
+      "code": "HTTP_CANCELLED",
+      "count": 186,
+      "execution": "dispatched",
+      "phase": "http_forward_actor_carrier_reset"
+    },
+    {
+      "code": "HTTP_CANCELLED",
+      "count": 3,
+      "execution": "unknown",
+      "phase": "http_forward_actor_carrier_reset"
+    },
+    {
+      "code": "HTTP_DEADLINE_EXCEEDED",
+      "count": 2,
+      "execution": "dispatched",
+      "phase": "http_forward_actor_carrier_reset"
+    },
+    {
+      "code": "HTTP_STREAM_INTERRUPTED",
+      "count": 3,
+      "execution": "dispatched",
+      "phase": "http_forward_actor_carrier_reset"
+    },
+    {
+      "code": "HTTP_STREAM_INTERRUPTED",
+      "count": 26,
+      "execution": "unknown",
+      "phase": "http_forward_actor_carrier_reset"
+    }
+  ],
+  "owner_phase_events_in_early_response_intervals": 0,
+  "revision": "6f894b99935f5e3e343fbf9e62a991b4f9356465",
+  "rounds": 20,
+  "schema_version": 1
+}
