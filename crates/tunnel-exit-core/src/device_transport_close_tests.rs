@@ -189,6 +189,7 @@ fn key_proof_transport() -> super::DeviceTransport {
     super::DeviceTransport {
         tls: std::sync::Arc::new(tls),
         viewer_tls: None,
+        viewer_tls_provider: None,
         client_auth_origin: None,
         gateway_origin: None,
         gateway_credential_callback: None,

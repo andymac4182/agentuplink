@@ -51,7 +51,7 @@ use credentials::{
     CredentialError, load_client_config_for_profile, load_embedded_key_proof_client_config,
     load_viewer_tls_client_config, pinned_or_read,
 };
-pub use extensions::ClientExtensions;
+pub use extensions::{ClientExtensions, DeviceCredentialProvider};
 pub use http_proxy::HttpProxyConfig;
 use std::{
     error::Error,
@@ -63,7 +63,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 pub use tunnel_exit_core::{
     GatewayCredentialCallback, GatewayHandshakeRole, HttpExchangeSummary, HttpHandlerFuture,
-    HttpObservation, HttpObserver, ViewerTlsIdentity,
+    HttpObservation, HttpObserver, ViewerTlsIdentity, ViewerTlsIdentityProvider,
 };
 
 pub use config::{
@@ -201,8 +201,19 @@ fn build_device_transport(
                 .map_err(ClientError::from)
         }
         DeviceAuth::KeyProof | DeviceAuth::MtlsAndKeyProof => {
-            let credentials =
-                pinned_or_read(&config.credentials).map_err(ClientError::Credential)?;
+            let credentials = if let Some(provider) = &extensions.device_credentials {
+                let Some(snapshot) = provider() else {
+                    return Err(ClientError::Transport {
+                        scope: "device credential provider",
+                        detail: "credentials unavailable".to_owned(),
+                    });
+                };
+                let mut provided = config.credentials.clone();
+                provided.pinned = Some(snapshot);
+                pinned_or_read(&provided).map_err(ClientError::Credential)?
+            } else {
+                pinned_or_read(&config.credentials).map_err(ClientError::Credential)?
+            };
             let chain = credentials
                 .certificate_chain()
                 .map_err(ClientError::Credential)?;
@@ -222,13 +233,20 @@ fn build_device_transport(
                 load_embedded_key_proof_client_config(&pinned)
             }
             .map_err(ClientError::Credential)?;
-            tunnel_exit_core::DeviceTransport::from_session_config_with_viewer_identity(
-                session_config,
-                tls,
-                Some(tunnel_exit_core::KeyProofMaterial { chain, signer }),
-                viewer_tls,
-            )
-            .map_err(ClientError::from)
+            let mut transport =
+                tunnel_exit_core::DeviceTransport::from_session_config_with_viewer_identity(
+                    session_config,
+                    tls,
+                    Some(tunnel_exit_core::KeyProofMaterial { chain, signer }),
+                    viewer_tls,
+                )
+                .map_err(ClientError::from)?;
+            if let Some(provider) = &extensions.viewer_provider {
+                transport = transport
+                    .with_viewer_identity_provider(provider.clone())
+                    .map_err(ClientError::from)?;
+            }
+            Ok(transport)
         }
     }
 }

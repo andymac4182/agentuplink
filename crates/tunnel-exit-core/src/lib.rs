@@ -84,7 +84,7 @@ pub use config::{
 pub use device_liveness::DEVICE_SOCKET_RECEIVE_TIMEOUT;
 pub use device_transport::{
     DeviceTransport, GatewayCredentialCallback, GatewayHandshakeRole, KeyProofMaterial,
-    ViewerTlsIdentity,
+    ViewerTlsIdentity, ViewerTlsIdentityProvider,
 };
 pub use gateway_credential::{
     GATEWAY_CREDENTIAL_DENIAL_HEADER, GATEWAY_CREDENTIAL_DENIAL_VALUE, GATEWAY_CREDENTIAL_HEADER,
@@ -1122,6 +1122,11 @@ async fn open_socket_noting_refusal(
     dial: &mut reach::Dial,
 ) -> Result<ClientWebSocket, CoreError> {
     let transport = transport.into();
+    let handshake_role = match base_subprotocol {
+        CONTROL_SUBPROTOCOL => GatewayHandshakeRole::Control,
+        DATA_SUBPROTOCOL => GatewayHandshakeRole::Data,
+        _ => return Err(CoreError::Invalid("invalid WebSocket handshake role")),
+    };
     let auto_deadline = (transport.transport() == ConnectionTransport::Auto)
         .then(|| tokio::time::Instant::now() + HANDSHAKE_TIMEOUT);
     let handshake_deadline =
@@ -1185,7 +1190,7 @@ async fn open_socket_noting_refusal(
     config.max_frame_size = Some(max_message_size + 16);
     config.accept_unmasked_frames = false;
     let handshake = tokio::time::timeout_at(handshake_deadline, async {
-        let stream = match reach::reach(url, &transport, dial).await? {
+        let stream = match reach::reach(url, &transport, handshake_role, dial).await? {
             Ok(stream) => stream,
             Err(error) => return Ok::<_, CoreError>(Err(error)),
         };

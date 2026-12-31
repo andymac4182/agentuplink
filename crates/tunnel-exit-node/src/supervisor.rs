@@ -102,14 +102,21 @@ struct SessionInputs<'a> {
 }
 
 /// Run the same supervisor as [`run`] with host-provided client extensions.
-/// Handler factories run once per attempt. Credentials are requested on each
-/// WebSocket handshake, including replacement data sockets.
+/// Handler factories and device credential providers run once per attempt.
+/// Viewer TLS and gateway credential providers run on each WebSocket
+/// handshake, including replacement data sockets.
 pub async fn run_with_extensions<S: StopSource, O: Observer>(
     options: SupervisorOptions,
     extensions: crate::ClientExtensions,
     stop: &mut S,
     observer: &mut O,
 ) -> Result<(), SupervisorError> {
+    if extensions.device_credentials.is_some() || extensions.viewer_provider.is_some() {
+        options
+            .config
+            .validate()
+            .map_err(|error| SupervisorError::from_client(ClientError::Config(error)))?;
+    }
     extensions
         .validate(&options.config)
         .map_err(SupervisorError::from_client)?;
@@ -129,25 +136,29 @@ pub async fn run_with_extensions<S: StopSource, O: Observer>(
         disconnect: publisher.disconnect.take(),
     };
     // M0-07: after the profile lock, before the first attempt.
-    let pinned = pin_credentials(&mut config, observer).and_then(|()| {
-        config
-            .viewer_mtls
-            .as_ref()
-            .map(|_| ())
-            .or_else(|| {
-                (config.connection.tls_client_certificate.is_some()
-                    || config.connection.tls_client_key.is_some())
-                .then_some(())
-            })
-            .map(|_| {
-                config
-                    .validate()
-                    .map_err(|error| SupervisorError::from_client(ClientError::Config(error)))?;
-                crate::build_device_transport(&config, &config.to_session_config(), &extensions)
-                    .map_err(SupervisorError::from_client)
-            })
-            .transpose()
-    });
+    let pinned = if extensions.device_credentials.is_some() {
+        Ok(None)
+    } else {
+        pin_credentials(&mut config, observer).and_then(|()| {
+            config
+                .viewer_mtls
+                .as_ref()
+                .map(|_| ())
+                .or_else(|| {
+                    (config.connection.tls_client_certificate.is_some()
+                        || config.connection.tls_client_key.is_some())
+                    .then_some(())
+                })
+                .map(|_| {
+                    config.validate().map_err(|error| {
+                        SupervisorError::from_client(ClientError::Config(error))
+                    })?;
+                    crate::build_device_transport(&config, &config.to_session_config(), &extensions)
+                        .map_err(SupervisorError::from_client)
+                })
+                .transpose()
+        })
+    };
     let result = match pinned {
         Ok(viewer_transport) => {
             run_supervised(
@@ -1603,6 +1614,33 @@ fn pin_credentials<O: Observer>(
     }
 }
 
+/// Pin a provider's fresh key-proof snapshot for exactly one supervised
+/// attempt, then remove the callback before transport construction so the
+/// control, data and replacement proofs all use that same snapshot.
+fn prepare_attempt_credentials(
+    config: &ConnectConfig,
+    extensions: &crate::ClientExtensions,
+) -> Result<(ConnectConfig, crate::ClientExtensions), ClientError> {
+    let mut attempt_config = config.clone();
+    if let Some(provider) = &extensions.device_credentials {
+        if config.connection.device_auth != crate::DeviceAuth::KeyProof {
+            return Err(ClientError::Invalid(
+                "a device credential provider requires key-proof authentication",
+            ));
+        }
+        let snapshot = provider().ok_or(ClientError::Transport {
+            scope: "device credential provider",
+            detail: "credentials unavailable".to_owned(),
+        })?;
+        attempt_config.credentials.pinned = Some(snapshot);
+        return Ok((
+            attempt_config,
+            extensions.without_device_credential_provider(),
+        ));
+    }
+    Ok((attempt_config, extensions.clone()))
+}
+
 async fn run_supervised<S: StopSource, O: Observer>(
     config: &ConnectConfig,
     stop: &mut Stops<'_, S>,
@@ -1625,17 +1663,46 @@ async fn run_supervised<S: StopSource, O: Observer>(
         publisher.advance(SupervisorEvent::ConnectStarted);
         let follows = config.connection.follow_network;
         let before = follows.then(tunnel_protocol::network::here);
-        let end = run_one_session(
-            &config,
-            stop,
-            stop_bound,
-            inputs,
-            (policy.failure_policy(), offline_stop),
-            (retry, &state),
-            publisher,
-            observer,
-        )
-        .await?;
+        let end = if inputs.extensions.device_credentials.is_none() {
+            run_one_session(
+                &config,
+                stop,
+                stop_bound,
+                inputs,
+                (policy.failure_policy(), offline_stop),
+                (retry, &state),
+                publisher,
+                observer,
+            )
+            .await?
+        } else {
+            match prepare_attempt_credentials(&config, inputs.extensions) {
+                Ok((attempt_config, attempt_extensions)) => {
+                    let attempt_services = SessionInputs {
+                        viewer_transport: None,
+                        cua_opt_in: inputs.cua_opt_in,
+                        extensions: &attempt_extensions,
+                    };
+                    run_one_session(
+                        &attempt_config,
+                        stop,
+                        stop_bound,
+                        &attempt_services,
+                        (policy.failure_policy(), offline_stop),
+                        (retry, &state),
+                        publisher,
+                        observer,
+                    )
+                    .await?
+                }
+                Err(error) => SessionEnd::Failed {
+                    error: attempt_error(error, &config, unix_now()),
+                    ready: None,
+                    retry_after: None,
+                    hello_sent: false,
+                },
+            }
+        };
         let (error, ready, retry_after) = match end {
             SessionEnd::Stopped => return Ok(()),
             SessionEnd::Failed {

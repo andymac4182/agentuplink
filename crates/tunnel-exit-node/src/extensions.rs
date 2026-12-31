@@ -4,15 +4,25 @@ use std::{collections::BTreeMap, fmt, sync::Arc};
 
 use crate::{
     ClientError, ConnectConfig, ConnectionTransport, DeviceAuth, GatewayCredentialCallback,
-    LocalExportKind, ViewerTlsIdentity,
+    GatewayHandshakeRole, LocalExportKind, ViewerTlsIdentity, ViewerTlsIdentityProvider,
+    credentials::PinnedCredentials,
     http_forward::{HttpExport, HttpHandlers},
 };
+use url::Url;
+
+/// Host callback that returns a validated device credential snapshot for one
+/// supervised session attempt. The snapshot remains pinned through every
+/// control, data and replacement proof in that session.
+pub type DeviceCredentialProvider = Arc<dyn Fn() -> Option<PinnedCredentials> + Send + Sync>;
 
 /// Optional host integrations for a single connection or a supervised client.
 ///
 /// A default value preserves the file-based client. None of these callbacks
 /// are serialized. Keep them bounded and nonblocking. Refresh credentials
-/// asynchronously outside the callback if necessary.
+/// asynchronously outside a callback if necessary. A device credential
+/// provider is called once for each new supervised attempt; its snapshot is
+/// kept for the whole session. A viewer identity provider is called for each
+/// exact-origin WebSocket handshake, including replacement data sockets.
 ///
 /// ```no_run
 /// use tunnel_exit_node::{ClientExtensions, GatewayCredentialCallback, ViewerTlsIdentity};
@@ -38,6 +48,8 @@ pub struct ClientExtensions {
     pub(crate) gateway: Option<GatewayCredentialCallback>,
     pub(crate) gateway_provider: Option<Arc<dyn crate::GatewayCredentialProvider>>,
     pub(crate) viewer: Option<ViewerTlsIdentity>,
+    pub(crate) viewer_provider: Option<ViewerTlsIdentityProvider>,
+    pub(crate) device_credentials: Option<DeviceCredentialProvider>,
     http_observer: Option<crate::HttpObserver>,
     exports: BTreeMap<String, Arc<dyn Fn() -> Option<HttpExport> + Send + Sync>>,
 }
@@ -50,6 +62,8 @@ impl fmt::Debug for ClientExtensions {
                 &(self.gateway.is_some() || self.gateway_provider.is_some()),
             )
             .field("viewer", &self.viewer.is_some())
+            .field("viewer_provider", &self.viewer_provider.is_some())
+            .field("device_credentials", &self.device_credentials.is_some())
             .field("http_observer", &self.http_observer.is_some())
             .field("export_count", &self.exports.len())
             .finish()
@@ -63,6 +77,35 @@ impl ClientExtensions {
     #[must_use]
     pub fn with_viewer_identity(mut self, identity: ViewerTlsIdentity) -> Self {
         self.viewer = Some(identity);
+        self
+    }
+
+    /// Supply a fresh viewer TLS identity for each exact-origin WebSocket
+    /// handshake, including data socket replacements. Returning `None`
+    /// refuses that handshake. The callback is synchronous and must return
+    /// promptly; perform network refreshes before entering the callback.
+    #[must_use]
+    pub fn with_viewer_identity_provider(
+        mut self,
+        provider: impl Fn(&Url, GatewayHandshakeRole) -> Option<ViewerTlsIdentity>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.viewer_provider = Some(Arc::new(provider));
+        self
+    }
+
+    /// Supply one pinned device credential snapshot for each fresh session
+    /// attempt. A missing snapshot is treated as a retryable, redacted
+    /// provider failure; retries remain subject to the supervisor's normal
+    /// backoff and attempt budget.
+    #[must_use]
+    pub fn with_device_credential_provider(
+        mut self,
+        provider: impl Fn() -> Option<PinnedCredentials> + Send + Sync + 'static,
+    ) -> Self {
+        self.device_credentials = Some(Arc::new(provider));
         self
     }
 
@@ -127,21 +170,43 @@ impl ClientExtensions {
                 "configure one gateway credential source: callback or gateway_credential_file",
             )));
         }
-        if (has_host_gateway || self.viewer.is_some())
+        if (has_host_gateway || self.viewer.is_some() || self.viewer_provider.is_some())
             && connection.transport != ConnectionTransport::WebSocket
         {
             return Err(ClientError::Invalid(
                 "gateway extensions require WebSocket transport",
             ));
         }
-        if self.viewer.is_some()
+        if self.viewer_provider.is_some() && self.viewer.is_some() {
+            return Err(ClientError::Invalid(
+                "static and dynamic viewer TLS identities cannot be combined",
+            ));
+        }
+        if (self.viewer.is_some() || self.viewer_provider.is_some())
             && (connection.device_auth != DeviceAuth::KeyProof
                 || config.viewer_mtls.is_some()
                 || connection.tls_client_certificate.is_some()
                 || connection.tls_client_key.is_some())
         {
             return Err(ClientError::Invalid(
-                "in-memory viewer TLS requires key proof without viewer credential files",
+                "viewer TLS extensions require key proof without viewer credential files",
+            ));
+        }
+        if self.device_credentials.is_some()
+            && (config.viewer_mtls.is_some()
+                || connection.tls_client_certificate.is_some()
+                || connection.tls_client_key.is_some())
+        {
+            return Err(ClientError::Invalid(
+                "use a host viewer identity when rotating device credentials",
+            ));
+        }
+        if self.device_credentials.is_some()
+            && (connection.device_auth != DeviceAuth::KeyProof
+                || connection.transport != ConnectionTransport::WebSocket)
+        {
+            return Err(ClientError::Invalid(
+                "a device credential provider requires key-proof authentication over WebSocket",
             ));
         }
         for id in self.exports.keys() {
@@ -165,6 +230,12 @@ impl ClientExtensions {
         Ok(())
     }
 
+    pub(crate) fn without_device_credential_provider(&self) -> Self {
+        let mut extensions = self.clone();
+        extensions.device_credentials = None;
+        extensions
+    }
+
     pub(crate) fn handlers(&self, mut handlers: HttpHandlers) -> Result<HttpHandlers, ClientError> {
         if let Some(observer) = &self.http_observer {
             handlers = handlers.with_http_observer(observer.clone());
@@ -177,5 +248,53 @@ impl ClientExtensions {
             handlers = handlers.with_export(id, export);
         }
         Ok(handlers)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key_proof_config() -> ConnectConfig {
+        let mut config = ConnectConfig::default();
+        config.connection.device_auth = DeviceAuth::KeyProof;
+        config
+    }
+
+    #[test]
+    fn dynamic_device_credentials_require_key_proof() {
+        let extensions = ClientExtensions::default().with_device_credential_provider(|| None);
+        let error = extensions
+            .validate(&ConnectConfig::default())
+            .expect_err("device provider must not override mTLS identity");
+        assert!(matches!(error, ClientError::Invalid(_)));
+        extensions
+            .validate(&key_proof_config())
+            .expect("provider is valid for key proof");
+    }
+
+    #[test]
+    fn dynamic_viewer_identity_rejects_static_or_file_identity_sources() {
+        let config = key_proof_config();
+        let identity = ViewerTlsIdentity::new(Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("versions")
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
+        ));
+        let static_and_dynamic = ClientExtensions::default()
+            .with_viewer_identity(identity)
+            .with_viewer_identity_provider(|_, _| None);
+        assert!(static_and_dynamic.validate(&config).is_err());
+
+        let dynamic = ClientExtensions::default().with_viewer_identity_provider(|_, _| None);
+        assert!(dynamic.validate(&ConnectConfig::default()).is_err());
+        let mut file_config = config;
+        file_config.connection.tls_client_certificate = Some("viewer.pem".into());
+        file_config.connection.tls_client_key = Some("viewer-key.pem".into());
+        assert!(dynamic.validate(&file_config).is_err());
     }
 }

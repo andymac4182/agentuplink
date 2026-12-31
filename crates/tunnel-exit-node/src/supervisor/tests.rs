@@ -1,5 +1,66 @@
 use super::*;
 
+fn synthetic_pinned_device_snapshot() -> crate::credentials::PinnedCredentials {
+    let key = rcgen::KeyPair::generate().expect("synthetic device key");
+    let certificate = rcgen::CertificateParams::default()
+        .self_signed(&key)
+        .expect("synthetic device certificate");
+    let certificate_pem = certificate.pem();
+    crate::credentials::PinnedCredentials::from_pem(
+        certificate_pem.as_bytes(),
+        key.serialize_pem().as_bytes(),
+        certificate_pem.as_bytes(),
+    )
+    .expect("pin synthetic device snapshot")
+}
+
+#[test]
+fn provider_credentials_are_fresh_per_attempt_and_pinned_before_transport() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let extensions =
+        crate::ClientExtensions::default().with_device_credential_provider(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Some(synthetic_pinned_device_snapshot())
+        });
+    let mut config = ConnectConfig::default();
+    config.connection.device_auth = crate::DeviceAuth::KeyProof;
+
+    let (first, first_extensions) =
+        prepare_attempt_credentials(&config, &extensions).expect("first provider snapshot");
+    let (second, second_extensions) =
+        prepare_attempt_credentials(&config, &extensions).expect("rotated provider snapshot");
+    let first = first.credentials.pinned.expect("first snapshot pinned");
+    let second = second.credentials.pinned.expect("second snapshot pinned");
+
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_ne!(
+        first, second,
+        "each fresh attempt must pin its provider result"
+    );
+    assert!(first_extensions.device_credentials.is_none());
+    assert!(second_extensions.device_credentials.is_none());
+}
+
+#[test]
+fn missing_provider_credentials_are_redacted_and_retryable() {
+    let extensions = crate::ClientExtensions::default().with_device_credential_provider(|| None);
+    let mut config = ConnectConfig::default();
+    config.connection.device_auth = crate::DeviceAuth::KeyProof;
+    let error = prepare_attempt_credentials(&config, &extensions)
+        .expect_err("a missing snapshot fails the attempt closed");
+    assert!(error.retryable());
+    let message = error.to_string();
+    assert!(message.contains("device credential provider"));
+    assert!(!message.contains("credentials unavailable"));
+    assert!(!message.contains("BEGIN PRIVATE KEY"));
+}
+
 /// E1-65: `abandon()` is both requests in one message, so no schedule
 /// of the supervisor's thread can see the first without the second.
 #[tokio::test]

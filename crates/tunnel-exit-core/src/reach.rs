@@ -16,7 +16,9 @@ use tokio_tungstenite::{MaybeTlsStream, tungstenite::Error as WsError};
 use tunnel_tcp_start::StartStream;
 use url::{Host, Url};
 
-use crate::{ClientError, device_transport::DeviceTransport, m2_runtime::NotOpened};
+use crate::{
+    ClientError, GatewayHandshakeRole, device_transport::DeviceTransport, m2_runtime::NotOpened,
+};
 
 /// What a dial may take to reach the relay, and what became of it.
 #[derive(Debug, Default)]
@@ -35,9 +37,10 @@ pub(crate) struct Dial {
 pub(crate) async fn reach(
     url: &Url,
     transport: &DeviceTransport,
+    role: GatewayHandshakeRole,
     dial: &mut Dial,
 ) -> Result<Result<MaybeTlsStream<StartStream>, WsError>, ClientError> {
-    let connecting = connect(url, transport);
+    let connecting = connect(url, transport, role);
     let reached = match dial.reach_within {
         Some(limit) => tokio::time::timeout(limit, connecting)
             .await
@@ -70,6 +73,7 @@ fn is_silence(error: &WsError) -> bool {
 async fn connect(
     url: &Url,
     transport: &DeviceTransport,
+    role: GatewayHandshakeRole,
 ) -> Result<Result<MaybeTlsStream<StartStream>, WsError>, ClientError> {
     let host = url
         .host()
@@ -113,7 +117,7 @@ async fn connect(
         Host::Ipv4(address) => ServerName::from(std::net::IpAddr::from(address)),
         Host::Ipv6(address) => ServerName::from(std::net::IpAddr::from(address)),
     };
-    let connector = tokio_rustls::TlsConnector::from(transport.tls_for_url(url));
+    let connector = tokio_rustls::TlsConnector::from(transport.tls_for_url(url, role)?);
     Ok(connector
         .connect(name, tcp)
         .await
@@ -278,7 +282,13 @@ mod tests {
             }
             let mut transport = DeviceTransport::from(client());
             transport.tcp_congestion = choice;
-            let reached = reach(&url, &transport, &mut Dial::default()).await;
+            let reached = reach(
+                &url,
+                &transport,
+                GatewayHandshakeRole::Control,
+                &mut Dial::default(),
+            )
+            .await;
             let Ok(Ok(MaybeTlsStream::Plain(stream))) = reached else {
                 panic!("a listener that accepts is reached");
             };
