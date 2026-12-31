@@ -498,10 +498,14 @@ impl Connector {
                 return done.cancelled().await;
             };
             sealed
-                .report_door(&done, async |door| {
-                    join::tell_door(&self.token, door, self.tls.clone(), through.clone())
-                        .await
-                        .is_ok()
+                .report_door(&done, |door| {
+                    let proxy = through.clone();
+                    async move {
+                        join::tell_door(&self.token, &door, self.tls.clone(), proxy)
+                            .await
+                            .ok()
+                            .map(|()| door)
+                    }
                 })
                 .await;
         };

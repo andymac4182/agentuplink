@@ -149,12 +149,12 @@ impl Sealed {
     }
 
     /// Report changes in which tickets the relay should accept.
-    pub(super) async fn report_door(
+    pub(super) async fn report_door<T: Future<Output = Option<Door>>>(
         &self,
         done: &CancellationToken,
-        tell: impl AsyncFn(&Door) -> bool,
+        tell: impl Fn(Door) -> T,
     ) {
-        reporting::run(done, async || self.machine.door().await, tell).await;
+        reporting::run(done, || self.machine.door(), tell).await;
     }
 
     /// An address on this machine that takes sealed connections, for the HTTP

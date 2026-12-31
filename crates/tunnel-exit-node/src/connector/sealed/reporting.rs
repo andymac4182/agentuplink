@@ -9,11 +9,14 @@ const CHECK_DOOR: Duration = Duration::from_secs(5);
 const TELL_AGAIN: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const TRY_AGAIN: Duration = Duration::from_secs(60);
 
-pub(super) async fn run(
+pub(super) async fn run<L, T>(
     done: &CancellationToken,
-    load: impl AsyncFn() -> std::io::Result<Door>,
-    tell: impl AsyncFn(&Door) -> bool,
-) {
+    load: impl Fn() -> L,
+    tell: impl Fn(Door) -> T,
+) where
+    L: Future<Output = std::io::Result<Door>>,
+    T: Future<Output = Option<Door>>,
+{
     let mut told: Option<(Door, Instant)> = None;
     while !done.is_cancelled() {
         // Loading may create keys on a blocking thread. Finish that operation
@@ -24,12 +27,12 @@ pub(super) async fn run(
                     .as_ref()
                     .is_none_or(|(known, at)| *known != door || at.elapsed() >= TELL_AGAIN) =>
             {
-                match done.run_until_cancelled(tell(&door)).await {
-                    Some(true) => {
+                match done.run_until_cancelled(tell(door)).await {
+                    Some(Some(door)) => {
                         told = Some((door, Instant::now()));
                         continue;
                     }
-                    Some(false) => TRY_AGAIN,
+                    Some(None) => TRY_AGAIN,
                     None => return,
                 }
             }
@@ -61,11 +64,11 @@ mod tests {
     async fn stop_waits_for_the_started_key_operation_without_publishing_it() {
         let done = CancellationToken::new();
         let release = tokio::sync::Notify::new();
-        let load = async || {
+        let load = || async {
             release.notified().await;
             door()
         };
-        let reporting = run(&done, load, async |_| panic!("reported after shutdown"));
+        let reporting = run(&done, load, |_| async { panic!("reported after shutdown") });
         tokio::pin!(reporting);
         assert!(futures_util::poll!(&mut reporting).is_pending());
         done.cancel();
@@ -80,12 +83,12 @@ mod tests {
             let done = CancellationToken::new();
             let reporting = run(
                 &done,
-                async || door(),
-                async |_| {
+                || async { door() },
+                |_| async {
                     if stalled {
                         std::future::pending().await
                     } else {
-                        false
+                        None
                     }
                 },
             );
