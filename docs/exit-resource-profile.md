@@ -2875,6 +2875,32 @@ in-memory tests. Compare both authenticated workloads on a quiet
 Mac to check the trade-off between TLS records, flushes and observed
 switches. Real-socket and rotation checks remain pending.
 
+The [masked emission example](experiments/masked-websocket-tls-emission.patch)
+uses the exit's locked tungstenite 0.30 codec in client mode. It
+counts TLS records from both batching rules and verifies every
+received WebSocket payload at the peer in order. The fixture uses
+synthetic credentials and in-memory TLS. It measures record and
+flush counts, without timing or kernel observations.
+
+| Ready 1,092-byte frames | Flushes, payload → wire | TLS records, payload → wire |
+| ---: | ---: | ---: |
+| 14 | 1 → 1 | 1 → 1 |
+| 15 | 1 → 2 | 2 → 2 |
+| 16 | 1 → 2 | 3 → 2 |
+| 32 | 2 → 3 | 6 → 3 |
+| 64 | 4 → 5 | 12 → 5 |
+
+Every 16,452-byte frame still used two records. The
+[32 samples](masked-websocket-tls-emission-samples.csv) confirmed
+the same record counts as the unmasked relay example for these
+bursts. They demonstrate the effect under ready bursts. The
+frequency of such bursts at the exit and the end-to-end effect of
+the additional flushes remain unmeasured.
+
+Apply the example patch to a detached worktree at `8033e5afa` and
+run `cargo run -p tunnel-exit-core --example masked_websocket_tls_emission
+--locked --offline` through MBX.
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)
