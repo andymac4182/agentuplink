@@ -52,6 +52,10 @@ calculated per trial before taking the median.
 | Drained live heap | 26.39 | 4.06 | 6.51× |
 | Retained growth | 22.414 | 0.716 | 31.28× |
 
+The candidate's median idle RSS during the heap runs was 39.55 MiB.
+A tenfold reduction in the measured 120.72 MiB peak would require a peak
+of 12.07 MiB.
+
 With a 4 MiB queue, the baseline closed without a status in all six
 trials at 32 and 64 streams. The candidate completed all six. At the
 deliberately undersized 256 KiB queue, the candidate returned
@@ -543,6 +547,12 @@ Compare each variant only with its own control. All figures here are
 medians. Times are milliseconds, memory fields are bytes and the requested
 bytes in these samples are totals over the run. The memory tests use
 64 streams of 64 KiB with a 16 MiB queue unless indicated.
+
+- **Runtime worker count.** Two pairs at each setting delivered 4,096
+  verified 64 KiB echoes per build with 64 streams. With one, two and
+  four Tokio workers, median peak physical footprint on the revised
+  working tree was 37.77, 34.83 and 35.73 MiB. The spread was under 3 MiB
+  across these settings.
 
 - **Allocator.** Three 128-round runs per allocator gave 55.72 MiB peak
   RSS with the system allocator (`tuned`), 76.97 with jemalloc and 75.98
