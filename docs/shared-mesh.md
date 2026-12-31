@@ -62,6 +62,33 @@ failback retries. The caller keeps one setup deadline, cancels losing dials,
 and decides whether application work may be retried. Carrier selection never
 replays a request or turns a lost response into proof of non-execution.
 
+## Agent Uplink runtime consumers
+
+The locked normal dependency graph at `4d844fb59` for the relay, exit node
+and both Node bindings resolves the shared crates from this workspace.
+Published registry builds give external consumers the same package APIs.
+
+| Shared crate | Agent Uplink use |
+| --- | --- |
+| Meshmallow Cache | Byte admission in `tunnel-caller` and expiry hints in `tunnel-rush`. |
+| Meshmallow HTTP | Body collection in `tunnel-http-bridge`, header filtering in `tunnel-public`, and peer body budgets in `tunnel-transport` and `tunnel-cluster-runtime`. |
+| `mesh-transport` | Peer admission, link pooling, carrier selection, and HTTP/2 and HTTP/3 primitives. `tunnel-transport` supplies Agent Uplink routing and identity integration. |
+| `ninep-wire` | Primitive binary readers and writers used by `tunnel-fs-ninep`. The tunnel adapter owns message, service and session policy. |
+| `redis-transport` | The catalog can opt its maintenance and authorization lanes into the shared transport. Catalog scripts and ownership rules remain in `tunnel-catalog`. |
+
+The same runtime graph includes `redis` 1.8.6. The general and owner catalog
+lanes still use it, the public store opens its own connection manager, and
+T3 Connect uses its command and reply types. The catalog setting defaults to
+`off`. See [the transport switch design](redis-transport-switch.md) for the
+migration boundary. `redis-twin` remains a separate comparison implementation
+outside these runtime graphs.
+
+Distributed cache and coordination run in the optional transport
+qualification example. The normal relay and exit graph has neither crate.
+The relay catalog remains responsible for its own tenant authorization,
+owner fencing and recovery. Those rules are separate from the generic
+coordination crate's fill leases.
+
 ## Cache composition
 
 Use immutable, versioned keys and a separate namespace for each trust
