@@ -124,6 +124,27 @@ another partition or convert standalone state. A changed primary requires
 the existing recovery and incarnation approval procedure. A publisher
 cannot activate a catalog or approve a newly discovered primary.
 
+### ElastiCache for Valkey permissions observed in AWS
+
+On Valkey 8.1 the directory publication script declares three keys.
+A publisher with write access to the directory, read access to both
+authority keys and a general `+eval` grant received `NOPERM` at script
+admission. Read-only access to a declared key did not admit `EVAL`.
+Use a separate ACL selector limited to `+eval` and the three exact key
+names. Keep the normal command grants separate. For example, with
+namespace `acme` and partition `east`, the additional selector is
+
+```text
+(+eval ~tunnel-catalog:acme:{acme:east}:membership:operator:directory ~tunnel-catalog:acme:{acme:east}:meta:active_incarnation ~tunnel-catalog:acme:{acme:east}:meta:redis_run_id)
+```
+
+The publisher still needs its directory hash and expiry commands and
+read access to the authority keys. Keep write commands on those keys
+disabled. The relay catalog user also needs `+time` for the owner lookup
+and lease scripts. Test a real exit handshake. The relay readiness endpoint
+alone was healthy while the owner lookup failed. Check propagation on
+all primaries after an ACL update before running load.
+
 ## Provisioning a new realm
 
 1. Provision the Redis Cluster/Valkey topology, TLS certificates, ACL, durable
