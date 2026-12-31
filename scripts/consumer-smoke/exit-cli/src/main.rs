@@ -1,5 +1,12 @@
-use std::error::Error;
+use std::{
+    error::Error,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 use tokio::io::{AsyncBufReadExt, BufReader};
+use tunnel_exit_node::observation::{Measurement, Operation, Outcome, Recorder};
 use tunnel_exit_node::{
     ClientExtensions, ConnectCancellation, ConnectConfig,
     supervisor::{self, Event, Observer, SupervisorIpcMode, SupervisorOptions, TokenStop},
@@ -30,10 +37,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let cancellation = ConnectCancellation::new();
     let stop = TokenStop::new(cancellation.clone());
     let mut sessions = Sessions::default();
+    let exchanged = Arc::new(AtomicBool::new(false));
+    let observed = Arc::clone(&exchanged);
+    let extensions = ClientExtensions::default().with_http_measurements(Recorder(move |sample| {
+        if matches!(sample, Measurement::Event(Operation::Http, Outcome::Success, _, bytes) if bytes > 0) {
+            observed.store(true, Ordering::Relaxed);
+        }
+    }));
     {
         let run = supervisor::run_managed(
             options,
-            ClientExtensions::default(),
+            extensions,
             stop,
             std::time::Duration::from_secs(10),
             &mut sessions,
@@ -55,6 +69,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         cancellation.cancel();
         run.await?;
+    }
+    if !exchanged.load(Ordering::Relaxed) {
+        return Err("no successful exit HTTP measurement".into());
     }
     if sessions.0 < 2 {
         return Err("no supervised reconnection".into());

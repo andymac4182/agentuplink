@@ -7,4 +7,4 @@ publish = false
 
 [dependencies]
 tokio = { version = "1.55.1", features = ["full"] }
-tunnel-exit-node = { @TUNNEL_EXIT_NODE_DEP@, default-features = false, features = ["rolling-update"] }
+tunnel-exit-node = { @TUNNEL_EXIT_NODE_DEP@, default-features = false, features = ["rolling-update", "http-observation"] }

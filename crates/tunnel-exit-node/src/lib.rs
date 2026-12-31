@@ -45,6 +45,8 @@ pub(crate) use tunnel_exit_core::LET_GO_SPREAD;
 pub(crate) use tunnel_exit_core::stream_body;
 
 mod extensions;
+#[cfg(feature = "http-observation")]
+mod http_measurements;
 pub use config::FsExportSettings;
 use config::{ExportKind, RuntimeConfig};
 use credentials::{

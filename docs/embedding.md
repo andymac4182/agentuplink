@@ -529,3 +529,12 @@ connected namespace cluster. `startup::start_embedded_cluster` accepts fixed
 HTTP exports and an optional trusted in-memory device CA. Omitting the CA
 uses the configured file. For a checked group use
 `ProvisioningGroup::require_creator_role` before composition to pin the role.
+
+## Observing HTTP at the exit
+
+Enable `http-observation` on the exit crate to pass a bounded
+`Recorder` to `ClientExtensions::with_http_measurements`. The exit
+creates a root span per exchange and emits elapsed time and transferred
+bytes even if the operation fails. Handler cancellation or an incomplete
+body takes precedence over a successful HTTP status. Choose this adapter
+or the custom `with_http_observer` callback. Each replaces the other.

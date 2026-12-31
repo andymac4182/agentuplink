@@ -19,6 +19,7 @@ doc = false
 
 [dependencies]
 tunnel-core.workspace = true
+tracing = { version = "0.1.45", optional = true }
 tunnel-connector = { path = "../tunnel-connector" }
 tunnel-exit-core = { path = "../tunnel-exit-core" }
 tunnel-protocol = { path = "../tunnel-protocol", features = ["network"] }
@@ -124,6 +125,7 @@ base64 = "0.23.1"
 rustix = { version = "1.1.7", default-features = false, features = ["net", "std"] }
 
 [features]
+http-observation = ["dep:tracing"]
 fleet-loopback = ["tunnel-exit-core/fleet-loopback"]
 default = []
 # Opt in to shortened reconnect delays after an explicit relay stop.
