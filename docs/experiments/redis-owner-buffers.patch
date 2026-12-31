@@ -1,0 +1,115 @@
+diff --git a/crates/tunnel-catalog/src/redis/connect.rs b/crates/tunnel-catalog/src/redis/connect.rs
+index eb1f9bf2a..1c227f69a 100644
+--- a/crates/tunnel-catalog/src/redis/connect.rs
++++ b/crates/tunnel-catalog/src/redis/connect.rs
+@@ -391,7 +391,8 @@ impl RedisCatalog {
+         ));
+         // Lanes are numbered 1..=LANE_CONNECTIONS in opening order so a
+         // failure after the primary connection names the lane that failed.
+-        let open_lanes = async |first: usize,
++        let open_lanes = async |connector: &Connector,
++                                first: usize,
+                                 count: usize|
+                -> Result<Vec<AuthorityLane>, CatalogConnectionError> {
+             let mut lanes = Vec::with_capacity(count);
+@@ -421,12 +422,28 @@ impl RedisCatalog {
+             }
+             Ok(lanes)
+         };
+-        let authorization_connections = open_lanes(1, AUTHORIZATION_CONNECTIONS).await?;
+-        let maintenance_connections =
+-            open_lanes(1 + AUTHORIZATION_CONNECTIONS, MAINTENANCE_CONNECTIONS).await?;
++        let authorization_connections =
++            open_lanes(&connector, 1, AUTHORIZATION_CONNECTIONS).await?;
++        let maintenance_connections = open_lanes(
++            &connector,
++            1 + AUTHORIZATION_CONNECTIONS,
++            MAINTENANCE_CONNECTIONS,
++        )
++        .await?;
+         let maintenance_connections = Arc::new(maintenance_connections);
+         let first_owner = 1 + AUTHORIZATION_CONNECTIONS + MAINTENANCE_CONNECTIONS;
+-        let owner_connections = open_lanes(first_owner, OWNER_CONNECTIONS).await?;
++        let owner_connector = if cluster_router.is_none()
++            && std::env::var("AGENTUPLINK_PROFILE_REDIS_OWNER_BUFFERS").as_deref() == Ok("1")
++        {
++            Connector::redis_rs(
++                client.clone(),
++                connection_config(REDIS_CONNECT_TIMEOUT).set_initial_codec_capacity(1024),
++            )
++        } else {
++            connector.clone()
++        };
++        let owner_connections =
++            open_lanes(&owner_connector, first_owner, OWNER_CONNECTIONS).await?;
+         let maintenance_next = Arc::new(AtomicUsize::new(0));
+         let renewals = renewals::Renewals::start(
+             Arc::clone(&maintenance_connections),
+diff --git a/vendor/redis/src/aio/multiplexed_connection.rs b/vendor/redis/src/aio/multiplexed_connection.rs
+index 59dad4b8f..9f26baa68 100644
+--- a/vendor/redis/src/aio/multiplexed_connection.rs
++++ b/vendor/redis/src/aio/multiplexed_connection.rs
+@@ -776,6 +776,10 @@ impl MultiplexedConnection {
+         C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
+     {
+         let mut codec = ValueCodec::default().framed(stream);
++        if let Some(capacity) = config.initial_codec_capacity {
++            *codec.read_buffer_mut() = bytes::BytesMut::with_capacity(capacity);
++            *codec.write_buffer_mut() = bytes::BytesMut::with_capacity(capacity);
++        }
+         if let Some(boundary) = config.write_backpressure_boundary {
+             codec.set_backpressure_boundary(boundary);
+         }
+diff --git a/vendor/redis/src/client.rs b/vendor/redis/src/client.rs
+index 8067de578..4b4323286 100644
+--- a/vendor/redis/src/client.rs
++++ b/vendor/redis/src/client.rs
+@@ -199,6 +199,7 @@ pub struct AsyncConnectionConfig {
+     pub(crate) concurrency_limit: Option<usize>,
+     /// Flush threshold for the outbound write buffer; see [`AsyncConnectionConfig::set_write_backpressure_boundary`].
+     pub(crate) write_backpressure_boundary: Option<usize>,
++    pub(crate) initial_codec_capacity: Option<usize>,
+     /// A tracker of the connection's confirmed subscriptions, shared with the connection.
+     pub(crate) subscription_tracker:
+         Option<std::sync::Arc<std::sync::Mutex<crate::subscription_tracker::SubscriptionTracker>>>,
+@@ -220,6 +221,7 @@ impl std::fmt::Debug for AsyncConnectionConfig {
+             pipeline_buffer_size,
+             concurrency_limit,
+             write_backpressure_boundary,
++            initial_codec_capacity,
+             subscription_tracker,
+             #[cfg(feature = "token-based-authentication")]
+             credentials_provider,
+@@ -231,6 +233,7 @@ impl std::fmt::Debug for AsyncConnectionConfig {
+             .field("pipeline_buffer_size", pipeline_buffer_size)
+             .field("concurrency_limit", concurrency_limit)
+             .field("write_backpressure_boundary", write_backpressure_boundary)
++            .field("initial_codec_capacity", initial_codec_capacity)
+             .field("push_sender", &set_or_unset(push_sender))
+             .field("subscription_tracker", &set_or_unset(subscription_tracker))
+             .field("dns_resolver", &set_or_unset(dns_resolver));
+@@ -258,6 +261,7 @@ impl Default for AsyncConnectionConfig {
+             pipeline_buffer_size: None,
+             concurrency_limit: None,
+             write_backpressure_boundary: None,
++            initial_codec_capacity: None,
+             subscription_tracker: None,
+             #[cfg(feature = "token-based-authentication")]
+             credentials_provider: None,
+@@ -429,6 +433,16 @@ impl AsyncConnectionConfig {
+         self
+     }
+ 
++    /// Set the initial storage allocation for the empty read and write buffers.
++    ///
++    /// Each buffer can grow as needed. This does not set the write
++    /// backpressure threshold.
++    #[doc(hidden)]
++    pub fn set_initial_codec_capacity(mut self, capacity: usize) -> Self {
++        self.initial_codec_capacity = Some(capacity);
++        self
++    }
++
+     /// Sets a credentials provider for dynamic authentication (e.g., token-based authentication).
+     ///
+     /// This is useful for authentication mechanisms that require periodic credential refresh,

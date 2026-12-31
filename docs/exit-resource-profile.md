@@ -3375,6 +3375,25 @@ screen is still needed to establish a repeatable open-heap effect.
 python3 -IB docs/experiments/redis-lane-heap-snapshot.py scripts PINNED_BINARIES
 ```
 
+#### Smaller initial buffers for owner lanes
+
+The [owner-lane experiment](experiments/redis-owner-buffers.patch) is
+separate from the alternate transport. On standalone Redis it sets
+only the four owner lanes' initial codec read and write allocations
+to 1 KiB. Those lanes still have independent connections and apply
+the same command, write-backpressure, deadline and run-ID checks.
+The authorization, maintenance and general lanes keep their initial
+buffer sizing. Redis Cluster keeps its existing connector. This
+isolates a maximum of 56 KiB of nominal initial capacity before any
+buffer grows, based on two 8 KiB buffers per owner lane.
+
+Apply the patch to `c78d25842`. A one-job locked offline MBX check of
+`tunnel-catalog --lib` passed. For a same-binary comparison, set
+`AGENTUPLINK_PROFILE_REDIS_OWNER_BUFFERS=1` only in the candidate
+relay. Use the standard resource runner and check owner claim, release,
+reconnect and Redis restart before considering retention. No release
+resource or recovery runs have been made with this patch.
+
 The earlier resumption-only allocation trace attributed 49,152 bytes
 to the Mio event collection in each process. The
 [current-thread I/O event experiment](experiments/current-thread-io-events.patch)
