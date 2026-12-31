@@ -2577,7 +2577,10 @@ SIGTERM in 13 ms. The pinned Redis container passed the AOF restart
 gate. Accelerated M2 verified three rotations and 1,353 records,
 with matching relay counts and zero replayed frames. The M2 fault
 suite passed all seven injected faults with four recoveries and
-three ended sessions. The default-duration rotation is running.
+three ended sessions. The default M2 run passed three actual 300-second
+rotations. The relay emitted and received 114,196 records, with no
+replayed frames. The workspace suite is being retried without debug
+symbols to reduce the build's disk use.
 
 ### Checking the fivefold goal
 
