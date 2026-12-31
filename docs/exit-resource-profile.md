@@ -2531,6 +2531,34 @@ the published 32-stream workload. The estimate describes the compiled
 kernel with that iteration count. It excludes setup, tails, framing and
 copies. The matched authenticated run measures the end-to-end result.
 
+#### Verifying borrowed plaintext and comparing two enabled suites
+
+The next isolated release probe compared copying each decrypted chunk
+to a reply buffer with verifying the same bytes from the borrowed
+record. Both modes used the unbuffered rustls API, the same certificate
+validation and TLS 1.3 suite, and exact payload verification on all
+three transfers. The suite comparison kept the borrowed path and the
+same AWS-LC provider and server configuration. Only the suite offered
+by the test client varied between two suites the server already
+enabled.
+
+The [receive comparison](tls-record-borrowed-samples.csv) and the
+[suite comparison](tls-record-suite-samples.csv) each verified 65,536
+iterations across four alternating pairs per workload. Each iteration
+performed three seals and three opens. These are medians of retired
+instructions per iteration in the in-memory probe.
+
+| Payload | AES-256-GCM, copy | AES-256-GCM, borrowed | ChaCha20-Poly1305, borrowed |
+| --- | ---: | ---: | ---: |
+| 1 KiB | 33,506.5 | 32,829.5 | 62,893.3 |
+| 16 KiB | 336,411.0 | 327,196.6 | 751,023.6 |
+
+Borrowed verification saved 2.0% at 1 KiB and 2.7% at 16 KiB, with
+lower instruction counts in every pair. The paired suite control
+used 32,859.9 instructions at 1 KiB and 327,136.9 at 16 KiB.
+ChaCha20-Poly1305 used more instructions in every suite pair.
+Both experiments leave the production suite preferences unchanged.
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)
@@ -2738,6 +2766,37 @@ in all three phases. The relay had 160 KiB on its main thread and
 16 KiB on its second thread. The candidate was discarded after the
 stack screen. Its focused CLI and startup tests passed 16 cases
 and the four longer shutdown cases were ignored.
+
+#### Moving the relay runtime after listener startup
+
+The isolated candidate starts the single-worker relay runtime on a
+temporary thread. After the configured listeners are serving, the
+bootstrap thread hands the current-thread runtime and its pinned
+command future to the process thread. Both arms use `a3d01b6fc` as
+the source base and keep the same exit and fixture binaries.
+
+The [phase snapshots](relay-runtime-handoff-stack-samples.csv) cover
+three alternating pairs for each workload, with 16 timed rounds per
+stream inside the attribution fixture. All 9,216 exchanges were
+verified. The table reports median dirty plus swapped stack in KiB.
+The listening snapshot is relay only. Subsequent rows sum both servers.
+
+| Phase | Control | Runtime handoff |
+| --- | ---: | ---: |
+| Relay listening | 144 | 80 |
+| After the first authenticated canary | 240 | 240 |
+| After 12 seconds idle | 240 | 240 |
+| After consumer upgrades, before workload traffic | 240 | 240 |
+| After exchanges with streams still open | 240 | 240 |
+| After all consumer streams close | 240 | 240 |
+
+The same counts appeared in every arm of both workloads. The handoff
+saved 64 KiB at listening, and the gain was gone by the first
+authenticated canary. A separate pair at 64 streams verified another 2,048 exchanges and
+sampled once the device had two authenticated sockets, before opening
+a consumer. Both relays already touched 176 KiB at that point. The
+open-stack score stayed at 240 KiB, so the startup-only handoff was
+set aside.
 
 #### Direct local consumer write selection
 
