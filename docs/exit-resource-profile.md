@@ -2297,6 +2297,44 @@ median workloads. At 64 streams, switches rose in three of four pairs.
 The worker-local variant stays out of production pending a way to
 preserve its heap savings without increasing switches.
 
+#### Adaptive buffered reads on 146843b7a
+
+This [rustls 0.23.49 patch](experiments/rustls-0.23.49-adaptive-deframer.patch)
+preserves buffered record processing. It starts steady-state reads at
+1,536 bytes, grows the buffer using the existing record-header parser
+when it needs more capacity, and releases excess empty storage on
+`WouldBlock`. Handshake reads and record size limits are unchanged.
+The patched rustls library passed 263 tests.
+
+The [16 authenticated release runs](buffered-tls-resource-samples.csv)
+vary only the relay binary. The control is `146843b7a`. The candidate
+uses that same checkout with the local rustls override, and uses the
+control's exit and MCP fixture binaries. Four alternating pairs on
+each workload verified all 393,216 exchanges, with one worker per
+server and an MBX reservation of two CPUs. The one-minute host load
+fell from 37.75 to 3.22 during the comparison.
+
+| Workload | Instructions/exchange | Switches/exchange | Open heap KiB | Touched stack KiB | Exchanges/s | p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 × 16 KiB | 666,360 → 646,914 | 0.782 → 0.778 | 2,538 → 2,381 | 240 → 240 | 16,840 → 17,206 | 1.95 → 2.07 |
+| 64 × 1 KiB | 177,479 → 176,912 | 0.969 → 0.973 | 3,144 → 2,900 | 240 → 240 | 29,008 → 28,615 | 2.16 → 2.26 |
+
+Open heap fell in every pair, with median savings of 6.2% at 32 streams
+and 7.8% at 64. Instructions fell in all four 32-stream pairs, with a
+2.9% median reduction. Switches were within 0.5% in both workloads, and
+the touched stack was 240 KiB in every run. Median p99 latency rose on
+both workloads. The patch remains experimental pending a repeat on a
+quiet host and full workspace and transport acceptance.
+
+To reproduce, apply the patch to the unpacked rustls 0.23.49 package.
+Use `146843b7a` for both relay builds. In the candidate worktree, set
+`patch.crates-io.rustls.path` to the patched package directory, update
+the candidate lockfile for the local source, and build through MBX.
+Use the same pinned exit and MCP fixture for both arms and run
+`scripts/auth_resource_pair.py CONTROL CANDIDATE --pairs 4`. The
+same [resource checker](#checking-the-fivefold-goal) checks the complete
+matrix against either a local control or the clean goal baseline.
+
 ### Shared exit writer and replay storage
 
 The rebased prototype gives the exit carrier queue and sequence
