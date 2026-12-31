@@ -47,5 +47,27 @@
     ],
     "held_rotations": 3,
     "children_after_stop": 0
+  },
+  "registered_suite": {
+    "outcome": "failed",
+    "process_residue": {
+      "passed": 9,
+      "ignored": 1
+    },
+    "no_workspace_binary_refresh": true,
+    "negotiated_credit": {
+      "passed": 2,
+      "failed": 1,
+      "case": "early-response",
+      "stream_reset": 4004,
+      "reset_name": "ADAPTER_FAILURE",
+      "device_error": "StreamInterrupted",
+      "session_rotations_completed": 11,
+      "same_binary_isolated_rerun": {
+        "passed": 1,
+        "failed": 0,
+        "sha256": "ccdc979f212ce514be4c64e43208b5e0a1d9945458c33817e7fec6f48f70a293"
+      }
+    }
   }
 }

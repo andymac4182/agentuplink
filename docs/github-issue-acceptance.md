@@ -298,9 +298,10 @@ receipts below and the
   profiles. One live HTTP backend returned twelve overlapping echoes and
   two progress streams to the correct sessions while request IDs and
   tokens overlapped. It refused seven cross-tenant probes and kept one
-  invocation through each of two unknown outcomes. The registered
-  whole-suite rerun and hosted checks at the integrated revision remain
-  separate.
+  invocation through each of two unknown outcomes. The staged process-residue gate also passed. The registered suite still
+  has an intermittent early-response adapter reset in its negotiated-credit
+  gate. The same compiled test passed in isolation. See M3-56 in the
+  [task tracker](tasks.md#m3--mcp-service-adapter).
 
 - [#4](https://github.com/andymac4182/agentuplink/issues/4) passed the actual
   four-framework rotation at `28e191d9`, including eight held exchanges.
