@@ -1,0 +1,7 @@
+pair,variant,relay_ready_kib,relay_open_kib,relay_closed_kib,exit_ready_kib,exit_open_kib,exit_closed_kib
+1,control,176.0,176.0,176.0,64.0,64.0,64.0
+1,candidate,176.0,176.0,176.0,64.0,64.0,64.0
+2,candidate,176.0,176.0,176.0,64.0,64.0,64.0
+2,control,176.0,176.0,176.0,64.0,64.0,64.0
+3,control,176.0,176.0,176.0,64.0,64.0,64.0
+3,candidate,176.0,176.0,176.0,64.0,64.0,64.0

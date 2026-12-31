@@ -2660,6 +2660,25 @@ All three fixtures showed two relay threads at one second and one at
 thread exited. The relay total stayed at 176 KiB and the exit stayed at
 64 KiB. These idle probes are separate from the matched workload runs.
 
+#### Relay startup polling on a temporary thread
+
+The candidate polls the relay's startup future through the existing
+Tokio handle on a temporary OS thread. The main thread still drives
+I/O and spawned runtime tasks. The candidate joins the temporary
+thread and returns the serving handles to the main thread. It
+preserves startup error sources and routes a stop that races completed
+startup through the normal serving shutdown path.
+
+The [six release screens](published-relay-startup-poller-screen.csv)
+vary only the relay binary relative to `dfcb42dcb`. Use three alternating
+pairs at 64 × 1 KiB with one worker and 16 rounds, collecting
+`--stack-details --after-close`. All 6,144 authenticated exchanges
+passed. Every run measured 176 KiB on the relay and 64 KiB on the exit
+in all three phases. The relay had 160 KiB on its main thread and
+16 KiB on its second thread. The candidate was discarded after the
+stack screen. Its focused CLI and startup tests passed 16 cases
+and the four longer shutdown cases were ignored.
+
 ### Checking the fivefold goal
 
 Use the same MCP fixture executable in both release binary directories.
