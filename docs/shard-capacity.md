@@ -83,6 +83,23 @@ after initially keeping up. Catalog lookup, lease and node refresh errors
 appeared. The peak second does not establish sustainable capacity or
 identify the limiting component.
 
+### Small burstable cache with signed membership
+
+With the same build and topology as the micro trial, cache.t4g.small
+completed all 60,000 wake calls with a worst p99 of 693 ms. At 1,250/s
+per relay the minimum seconds were 1,113, 1,126 and 1,114. All three
+held 20,000 exits and completed every request. Worst p99 was 174 ms.
+Two relays missed the stricter 1,125/s sizing threshold.
+
+At 1,750/s the three minimum seconds fell to 780, 751 and 776.
+Mean throughput was 1,152–1,164/s and the fastest second reached 1,536.
+The relays held 20,000 sessions each for the minute but lost sessions
+during drain. Shutdown interrupted outstanding work. The windows were
+85 seconds apart with a 90-second park threshold, so the later window
+may include wakes. Treat this as an overload observation only.
+
+[Per-second results and resource samples](shard-valkey-compact-20261231.json)
+
 ## Published ARM64 release with 90-second parking
 
 For the lazy WebSocket profile merge the [capacity settings](../deploy/aws/relay-capacity.toml)
