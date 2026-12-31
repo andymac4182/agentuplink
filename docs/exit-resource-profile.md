@@ -2735,6 +2735,32 @@ with the same fixture checkout and optimized binary used for the
 backend screen. The driver captures instruction counts only in its
 CSV.
 
+#### Fit a relay WebSocket batch within the TLS plaintext limit
+
+The current relay writer batches ready device frames to approximately
+16 KiB. It counts protocol bytes and can feed the next frame before
+noticing that the batch crossed that size. The WebSocket header bytes
+are added below this layer. For example, 15 unmasked frames of 1,092
+payload bytes fit under the payload-only budget, but their WebSocket
+encoding occupies 16,440 bytes. That exceeds one 16 KiB TLS plaintext
+record.
+
+The [record budget experiment](experiments/websocket-tls-record-budget.patch)
+counts the existing WebSocket headers and stops before accepting a
+frame that would cross the limit. The unfed frame keeps its own
+queue charge and becomes the first item after the flush. The first
+frame always sends immediately, including when it needs multiple
+TLS records. Cancellation, barriers and MASQUE still use their
+existing paths. This isolates avoidable TLS fragments on the relay
+WebSocket path. Fewer fragments may come with more flushes, which
+both workload measurements must check.
+
+The patch applies to `4f96e8f75` and passes formatting and source diff
+checks. The focused writer tests cover the prefetched frame's order
+and charge, and the oversized first frame. Running those tests,
+the matched release comparison, and the transport and rotation gates
+remains pending.
+
 ### Retained startup change versus clean baseline
 
 The [16 fresh paired samples](combined-startup-resource-samples.csv)
