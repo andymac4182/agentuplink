@@ -9,7 +9,7 @@ Five checks cover the following release requirements.
                 allowlist, provenance (`sources`), and `bans`.  A *list* of
                 licences is not evidence; a policy that rejects an unknown one
                 is.
-  `provenance`  The lockfile and the five patched crates under `vendor/`.
+  `provenance`  The lockfile and the patched crates under `vendor/`.
                 A registry crate's provenance is its checksum in `Cargo.lock`;
                 a vendored crate's is its `.cargo_vcs_info.json` commit and
                 the licence text actually sitting in the directory.
@@ -132,10 +132,10 @@ OFFLINE: list[str] = ["--offline"]
 CRATES_FLOOR = 300
 HISTORY_BLOBS_FLOOR = 1500
 
-# The five patched crates. `[patch.crates-io]` in Cargo.toml redirects these
+# `[patch.crates-io]` in Cargo.toml redirects these crates
 # to `vendor/`, so their provenance is a vendored directory rather than a
 # registry checksum and has to be checked by hand.
-VENDORED = ("eventsource-stream", "h3", "h3-quinn", "quinn-proto", "tungstenite")
+VENDORED = ("eventsource-stream", "h3", "h3-quinn", "quinn-proto", "redis", "tungstenite")
 VENDORED_PATHS = {"tungstenite": "", "eventsource-stream": ""}
 
 # Size cap for a single blob, and exceeding it is a **FAIL**, not a skip.

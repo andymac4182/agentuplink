@@ -2902,10 +2902,31 @@ sample before taking the median.
 
 Open heap fell in all eight pairs. Switches at 1 KiB fell in all four
 pairs, with an 18.1% median reduction. Instructions changed by less than
-0.6% at either median. This selects the resumption-only variant for
-integration and acceptance testing. The comparison is against the
-contemporary stock release. The clean-baseline fivefold gate and the
-repository checks and acceptance gates remain separate.
+0.6% at either median. The comparison uses the contemporary stock
+release as its control.
+
+#### Production dependency validation
+
+The production patch vendors pinned Redis 1.8.6. Compared with the
+checksum-pinned crate archive, the 74 vendored Rust source paths differ
+only in the Tokio connector. Each new TLS config is used for one dial,
+so it disables resumption storage for that config. The separate
+`redis-transport` connector reuses its config across dials and retains
+its cache. Both paths keep the existing TLS verification settings.
+
+Local validation used the dependency patch on `3c9e03ba7de9` in Git tree
+`e2c2aa730890a68459de57793d55c66436747c58`. Workspace formatting and
+strict Clippy passed. The locked workspace suite reported 7,269 passed,
+0 failed and 479 ignored. Dependency, provenance, packaging and secret
+checks passed. Live acceptance passed M1 authenticated echo and Redis
+AOF restart, all seven M2 fault cases, accelerated M2, and three default
+300-second rotations. The default run matched all 116,640 records with
+zero replay. All 92 M7 gates passed, including Redis TLS, the signed
+recovery drill across three relays and both diagnostics gates.
+
+The dependency patch applies byte-for-byte to the publication base.
+The local acceptance counts describe the tested tree above. The
+clean-baseline comparison remains open.
 
 ### Checking the fivefold goal
 

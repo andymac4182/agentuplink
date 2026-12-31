@@ -1,6 +1,6 @@
 [workspace]
 # Run the patched protocol tests independently of the product feature graph.
-exclude = ["vendor/eventsource-stream", "vendor/quinn-proto", "vendor/h3"]
+exclude = ["vendor/eventsource-stream", "vendor/quinn-proto", "vendor/h3", "vendor/redis"]
 members = [
     "crates/mesh-cache",
     "crates/mesh-cache-distributed",
@@ -204,6 +204,8 @@ eventsource-stream = { path = "vendor/eventsource-stream" }
 h3 = { path = "vendor/h3" }
 h3-quinn = { path = "vendor/h3-quinn" }
 quinn-proto = { path = "vendor/quinn-proto" }
+# The Redis Tokio client builds a fresh TLS configuration for every dial.
+redis = { path = "vendor/redis" }
 # Our patch: a WebSocket on which nothing moves keeps no buffers.
 tungstenite = { path = "vendor/tungstenite" }
 
