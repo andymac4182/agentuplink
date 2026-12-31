@@ -1352,9 +1352,9 @@ FREEZE_HOLD_CASES: list[Case] = [
         [
             (
                 FREEZE_HOLD,
-                "                        self.freeze_hold.counters.refused_after_bound += 1;\n"
-                "                        held.refuse(HoldRefusal::RotationFreeze);\n",
-                "                        self.freeze_hold.counters.refused_after_bound += 1;\n",
+                "                self.freeze_hold.counters.refused_after_bound += 1;\n"
+                "                held.refuse(HoldRefusal::RotationFreeze);\n",
+                "                self.freeze_hold.counters.refused_after_bound += 1;\n",
             )
         ],
         frozenset({HOLD + "an_open_held_past_the_bound_is_refused_with_rotation_freeze"}),
@@ -1483,9 +1483,8 @@ FREEZE_HOLD_CASES: list[Case] = [
         [
             (
                 FREEZE_HOLD,
-                "                .get(scope)\n"
-                "                .filter(|session| session.key == held.key);",
-                "                .get(scope);",
+                "session.is_none_or(|current| current.key != held.key)",
+                "session.is_none()",
             )
         ],
         frozenset({HOLD + "a_successor_session_never_inherits_a_held_open"}),
@@ -2354,7 +2353,9 @@ OWNER_WATCH_CASES: list[Case] = [
                 "                wire::principal_sessions_end(\n"
                 "                    &key.session_id,\n"
                 "                    key.epoch,\n"
-                "                    &service_id.to_string(),\n"
+                "                    service_id\n"
+                "                        .hyphenated()\n"
+                "                        .encode_lower(&mut Uuid::encode_buffer()),\n"
                 "                    &binding,\n"
                 "                    PRINCIPAL_SESSIONS_END_REASON,\n"
                 "                ),\n"
@@ -2436,7 +2437,7 @@ STREAM_OBSERVATIONS_CASES: list[Case] = [
         [
             (
                 ACTOR_HTTP_STREAM,
-                "    http.remember_observation(observation.clone());\n",
+                "    http.remember_observation(observation);\n",
                 "",
             )
         ],

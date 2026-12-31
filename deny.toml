@@ -23,6 +23,8 @@
 # case in this workspace into an unscanned one.
 targets = []
 all-features = false
+# Include the optional ACP client and its vendored SSE parser.
+features = ["tunnel-acp-fixture/interop"]
 no-default-features = false
 
 [output]

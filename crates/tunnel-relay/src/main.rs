@@ -1094,6 +1094,7 @@ async fn serve(path: &Path, status_socket: Option<&Path>) -> Result<(), Box<dyn 
                             None => std::future::pending().await,
                         }
                     } => {
+                        #[cfg(unix)]
                         drop(status);
                         if let Some(continuity) = continuity {
                             continuity.stop();
@@ -1112,6 +1113,7 @@ async fn serve(path: &Path, status_socket: Option<&Path>) -> Result<(), Box<dyn 
                     ) => {}
                 }
             };
+            #[cfg(unix)]
             drop(status);
             eprintln!("tunnel-relay stopping: signal={}", signal.name());
             if let Some(continuity) = continuity {
@@ -2148,6 +2150,7 @@ impl ClusterServing {
                 ) => {},
             }
         };
+        #[cfg(unix)]
         drop(status);
         let first = match &requested {
             Some(Ok(signal)) => {

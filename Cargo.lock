@@ -1120,7 +1120,6 @@ dependencies = [
 [[package]]
 name = "eventsource-stream"
 version = "0.2.3"
-source = "git+https://github.com/BrianHung/eventsource-stream.git?rev=665393df292ced43b7932b67d54c79a68bebe301#665393df292ced43b7932b67d54c79a68bebe301"
 dependencies = [
  "futures-core",
  "nom",

@@ -9,7 +9,7 @@ Five checks cover the following release requirements.
                 allowlist, provenance (`sources`), and `bans`.  A *list* of
                 licences is not evidence; a policy that rejects an unknown one
                 is.
-  `provenance`  The lockfile and the four patched crates under `vendor/`.
+  `provenance`  The lockfile and the five patched crates under `vendor/`.
                 A registry crate's provenance is its checksum in `Cargo.lock`;
                 a vendored crate's is its `.cargo_vcs_info.json` commit and
                 the licence text actually sitting in the directory.
@@ -132,11 +132,11 @@ OFFLINE: list[str] = ["--offline"]
 CRATES_FLOOR = 300
 HISTORY_BLOBS_FLOOR = 1500
 
-# The four patched crates. `[patch.crates-io]` in Cargo.toml redirects these
+# The five patched crates. `[patch.crates-io]` in Cargo.toml redirects these
 # to `vendor/`, so their provenance is a vendored directory rather than a
 # registry checksum and has to be checked by hand.
-VENDORED = ("h3", "h3-quinn", "quinn-proto", "tungstenite")
-VENDORED_PATHS = {"tungstenite": ""}
+VENDORED = ("eventsource-stream", "h3", "h3-quinn", "quinn-proto", "tungstenite")
+VENDORED_PATHS = {"tungstenite": "", "eventsource-stream": ""}
 
 # Size cap for a single blob, and exceeding it is a **FAIL**, not a skip.
 #
@@ -1110,11 +1110,13 @@ def advisory_db_status() -> str:
 
 
 def workspace_members() -> list[str]:
-    text = (REPO / "Cargo.toml").read_text(encoding="utf-8")
-    block = re.search(r"members\s*=\s*\[(.*?)\]", text, re.S)
-    if not block:
-        return []
-    return [Path(m).name for m in re.findall(r'"([^"]+)"', block.group(1))]
+    # The mesh crates retain their original directory names after publishing
+    # under a new package name. Compare Cargo's identities, not directory names.
+    workspace = tomllib.loads((REPO / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]
+    return [
+        tomllib.loads((REPO / member / "Cargo.toml").read_text(encoding="utf-8"))["package"]["name"]
+        for member in workspace["members"]
+    ]
 
 
 # --------------------------------------------------------------------------
@@ -3149,7 +3151,7 @@ def control_provenance_requires_every_upstream_commit() -> tuple[bool, str]:
         for crate in VENDORED:
             vcs = root / "vendor" / crate / ".cargo_vcs_info.json"
             original = vcs.read_bytes()
-            sibling = next(c for c in VENDORED if c != crate)
+            sibling = next(c for c in VENDORED if VENDORED_PATHS.get(c, c) != VENDORED_PATHS.get(crate, crate))
             cases = (
                 ("deleted", None),
                 ("sha replaced", original.replace(b'"sha1": "', b'"sha1": "not-a-commit-')),

@@ -450,7 +450,7 @@ CASES: list[Case] = [
         "SIGTERM reaches the orderly stop path",
         [
             (
-                MAIN,
+                CLIENT / "src" / "supervisor" / "signals.rs",
                 "                terminate: signal(SignalKind::terminate()).map_err(signal_error)?,",
                 "                terminate: signal(SignalKind::user_defined2()).map_err(signal_error)?,",
             )
@@ -473,7 +473,7 @@ CASES: list[Case] = [
         "SIGINT reaches the orderly stop path",
         [
             (
-                MAIN,
+                CLIENT / "src" / "supervisor" / "signals.rs",
                 "                interrupt: signal(SignalKind::interrupt()).map_err(signal_error)?,",
                 "                interrupt: signal(SignalKind::user_defined1()).map_err(signal_error)?,",
             )
