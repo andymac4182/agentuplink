@@ -4576,15 +4576,19 @@ boundaries at most every 15 s (defect M7-C80).
   session must still answer exactly afterwards. Tenant separation for the echo
   path is M7 admission evidence; this drives it for an MCP export, where a
   session ID is an extra handle a foreign tenant could try.
-* **correlation.** Both principals issue the six colliding JSON-RPC IDs of
-  `COLLIDING_IDS` at once — including `9007199254740993` and
-  `9007199254740994`, which a JSON implementation reading IDs as doubles would
-  collapse into one — first against the sessionless `mcp-2026-07-28` export
-  and then on their own `mcp-2025-11-25` sessions, where they also reuse the
-  same progress-token values across sessions and principals. All 24 answers
-  must carry their own caller's ID and echo their own caller's arguments; none
-  may be misrouted. A `progress` call on each session with one shared token
-  must see its own 1, 2, 3. A genuine duplicate — the same ID, and separately
+* **correlation.** Each principal sends six concurrent calls using the
+  same `COLLIDING_IDS`. These include `9007199254740993` and `9007199254740992`,
+  which round to the same binary64 number. First the gate runs both stdio
+  profiles, with a separate burst for each. All 24 echoes must preserve
+  their caller's ID, arguments and applicable progress token. Next the two
+  principals open distinct legacy sessions on one Streamable HTTP backend.
+  The original backend process must remain live throughout. All twelve
+  echoes and two progress calls must reach their own callers. After both
+  DELETEs, each session must return 404 on another call.
+  On each legacy export the two progress calls share an ID and token.
+  One must receive exactly 1, 2 and the other exactly 1, 2, 3. That difference
+  makes crossed notifications observable. A duplicate on one stdio session —
+  the same ID, and separately
   the same progress token, while the first is still in flight on one session —
   must be refused with 400. This hold, the revocation hold and the
   rotation-span call are each raced against their own answer while the gate
@@ -4637,9 +4641,9 @@ boundaries at most every 15 s (defect M7-C80).
   device session a replay would need is gone with it. Each round records which
   event it settled on, and the validator requires the expected one.
 
-**Known failure, about 1 in 6 runs on `main`.** This gate is not reliably green
-and must not be read as a pass/fail signal for an unrelated change. The failure
-is always the `unknown-outcome` case: the consumer's POST is answered
+**Historical failure during the M7-C86 comparison.** Two of twelve runs
+without the proposed change failed in the `unknown-outcome` case. Use the
+fault evidence to attribute a recurrence. In those runs the consumer's POST is answered
 `503 PEER_UNAVAILABLE` with `execution="not_dispatched"` about 14 ms after it
 was issued, the ingress relay carries exactly one
 `ingress/pool_connect/transport_pins_unavailable` fault tuple, **no** relay
@@ -4647,9 +4651,10 @@ carries an owner-role tuple, and the run carries exactly one
 `membership pin publication failed closed` warning. That is a membership
 re-sign racing the periodic reconcile, which leaves the runtime briefly unready
 and withdraws the whole transport pin set, so a fresh dial to the owner is
-refused before any I/O. The fix is known and is held back as **M7-C86** because
-it regresses `verify-m7-trust-expiry`; with it applied this gate is 12 of 12,
-without it 10 of 12. See the M3-04 and M7-C86 rows in [tasks.md](tasks.md).
+refused before any I/O. The proposed retention change passed this gate in
+twelve of twelve runs but regressed `verify-m7-trust-expiry`. See the
+[historical M3-04 results](m3-historical-summaries.md#m3-04) and M7-C86 in
+[tasks.md](tasks.md).
 
 Evidence is validated by `validate_mcp_isolation_evidence`
 (`production_cluster/mcp_isolation.rs`), re-run at the command boundary; its
@@ -4663,13 +4668,11 @@ signal that the session's standalone stream is registered), and each unknown
 outcome is counted at the settle event above. Sleeps appear only as the poll
 interval of bounded waits on those signals. The OPEN journal peak is
 sampled continuously from the connector's status watch and must stay within a
-bound derived from the case concurrency — the correlation case issues two
-adjacent bursts of `CORRELATION_CALLS * 2` streams and the second can begin
-while the first's `STREAM_FORGET`s are still in flight, so both may be
-unreclaimed at once: `CORRELATION_CALLS * 4` = 24 — not from the roughly
-seventy streams the run serves on that one session; observed 12 to 18 across
-six runs. The gate ends
-every session it can with DELETE; exactly two cannot be ended (the revoked
+bound derived from the case concurrency. The second twelve-stream burst can
+start before the first burst's `STREAM_FORGET`s arrive. The journal may hold
+two bursts at once (`CORRELATION_CALLS * 4` = 24). The third burst follows
+progress checks and new HTTP sessions. The same bound still applies.
+The gate ends every session it can with DELETE. Exactly two cannot be ended (the revoked
 principal's, whose DELETE the relay refuses along with everything else it
 sends, and the one whose owner relay was killed), and **no** export child may
 be left running once the connector stops, because dropping the connector's

@@ -357,10 +357,10 @@ the device who anyone is.
   with byte-identical answers to an unknown session; both sessions keep
   working; and each principal's standalone GET stream carries only its own
   server notifications.
-- Twenty-four concurrent calls whose JSON-RPC IDs and progress tokens collide
-  deliberately across sessions and principals, in both profiles, each answered
-  to its own caller with exact results; a genuine duplicate on one session is
-  refused with 400.
+- Two bursts of twelve concurrent stdio calls, one per profile. The
+  principals reuse JSON-RPC IDs and legacy progress tokens across sessions.
+  Every answer must match its caller. A duplicate ID or token within one
+  active legacy session receives 400.
 - Revocation of a consumer grant: refused in about 10 ms with
   `404 SERVICE_NOT_FOUND` `not_dispatched`, the admitted exchange withdrawn in
   about 500 ms with `502 HTTP_STREAM_INTERRUPTED` and `execution: unknown`,
@@ -384,6 +384,16 @@ by nothing else. A consumer authorized in **another tenant** is driven by the
 refused before dispatch on every route, indistinguishably from one naming a
 session that never existed.
 
+The `correlation` case also runs six simultaneous calls per principal on
+two distinct 2025 sessions in one Streamable HTTP backend. The gate checks
+that the original backend process is still running, matches all twelve
+echoes and checks two progress streams with the same ID and token. One
+caller expects two events and the other expects three, so a swapped stream
+fails the gate. Both sessions must reject another call after DELETE.
+
+The `revocation` case requires the revoked principal's device-side session
+to end within five seconds. See [M3-16](#revocation-ends-the-session-m3-16).
+
 ### Not proven by M3-04
 
 - **Server→client JSON-RPC requests.** M3-04 checks progress tokens and
@@ -393,17 +403,6 @@ session that never existed.
 - Browser `Origin` handling, OAuth protected-resource discovery and audience
   checks at the export (M3-11).
 - `Last-Event-ID` resume of an interrupted legacy stream (M3-10).
-- **Concurrent colliding request IDs through one shared backend process.** The
-  cluster gate's `streamable-binding` case now drives the Streamable HTTP
-  export, where every session shares one backend, for *session* separation;
-  but the colliding JSON-RPC IDs and progress tokens of the `correlation` case
-  still run on the stdio exports only, where each session has its own child.
-  Shared-process client request and progress-token correlation remains a separate M3-04 check.
-- ~~**Ending a device-side session on revocation.**~~ Closed by M3-16 on
-  branch `feat-mcp-demo` (applied by default pending owner confirmation,
-  2026-09-25): see [Revocation ends the session (M3-16)](#revocation-ends-the-session-m3-16).
-  The gate's `revocation` case now also requires the revoked principal's
-  device-side session to end within 5 s.
 
 ## Off-the-shelf clients (M3-17)
 
