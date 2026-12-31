@@ -2594,6 +2594,19 @@ instruction count needs a further 76% reduction in both workloads.
 The local-source candidate passed split M7 acceptance. Validation
 of the vendored integration is in progress.
 
+#### Hosted vendored candidate checks
+
+The [hosted CI run at `72154f695`](https://github.com/andymac4182/agentuplink/actions/runs/53046423182)
+passed Linux M7, macOS and Windows Rust workspace checks, and the
+dependency, licence, and secret gate. The Ubuntu Rust job failed
+the crypto-provider check because the vendored archive included
+rustls's separate development lockfile. That standalone graph
+selects Ring when all features are enabled. The corrected
+integration omits the auxiliary lockfile and retains the application
+workspace lock. Its crypto-provider check, formatting, and strict
+Clippy passed on the physical Mac. The locked workspace suite is
+in progress on the rebased, corrected commit.
+
 ### Shared exit writer and replay storage
 
 The rebased prototype gives the exit carrier queue and sequence
