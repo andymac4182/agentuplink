@@ -2967,6 +2967,23 @@ focused cancellation test passed. Locked offline checks compiled
 formatting passed. The authenticated stack samples and overload and
 rotation acceptance remain pending.
 
+The [multiplexed helper follow-up](experiments/multiplexed-tls-stack.patch)
+removes the single-handshake wait. Apply it after the isolated
+handoff patch or on `c88c88fed`. It uses one stack helper for the
+single-thread runtime, caps the helper at 64 active and 64 queued
+futures, and ends the helper when it has been idle for 250 ms.
+Pending TLS I/O can coexist with another handshake. The caller's
+existing timeout still includes its wait to submit, and a closed
+reply cancels that caller's handoff. Multi-worker runtimes keep the
+ordinary handshake path.
+
+All nine locked `tunnel-rush` tests passed on the arm64 Mac. The new
+test holds one future pending, verifies another completes on the
+same native helper, then cancels the first and observes its future
+drop. These simulated futures verify progress and cancellation.
+The stack effect and fairness with real authenticated sockets,
+including connection turnover, remain to be measured.
+
 For isolated same-binary attribution, use the same pinned release
 relay, exit, and fixture in both directories. In the candidate
 directory, wrap only the relay with a launcher that exports
