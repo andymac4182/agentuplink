@@ -1325,12 +1325,7 @@ fn echo_matches_with_progress_token(
 /// Streamable HTTP POST stream. The two principals intentionally share both
 /// the JSON-RPC ID and token, while different step counts make crossed update
 /// streams observable.
-fn progress_stream_matches(
-    answer: &Answer,
-    id: &str,
-    progress_token: &str,
-    steps: usize,
-) -> bool {
+fn progress_stream_matches(answer: &Answer, id: &str, progress_token: &str, steps: usize) -> bool {
     if answer.status != 200 {
         return false;
     }
@@ -2489,11 +2484,7 @@ impl Gate<'_> {
                 && answer.messages().len() == 1
                 && answer.final_message().is_some_and(|message| {
                     id_matches(&message, id)
-                        && echo_matches_with_progress_token(
-                            &message,
-                            &arguments,
-                            &progress_token,
-                        )
+                        && echo_matches_with_progress_token(&message, &arguments, &progress_token)
                 });
             if !exact {
                 result_exact[principal] = false;
@@ -2508,7 +2499,13 @@ impl Gate<'_> {
         const SHARED_HTTP_PROGRESS_TOKEN: &str = "shared-streamable-progress-token";
         let mut progress_tasks = Vec::with_capacity(2);
         for (principal, consumer, session, who, steps) in [
-            (0, alice, streamable_alice_session.as_str(), "alice", 2_usize),
+            (
+                0,
+                alice,
+                streamable_alice_session.as_str(),
+                "alice",
+                2_usize,
+            ),
             (1, bob, streamable_bob_session.as_str(), "bob", 3_usize),
         ] {
             let progress_token = SHARED_HTTP_PROGRESS_TOKEN.to_owned();
@@ -2535,11 +2532,9 @@ impl Gate<'_> {
         }
         let mut progress_exact = [true; 2];
         for task in progress_tasks {
-            let (principal, steps, progress_token, answer) = task
-                .await
-                .map_err(|error| {
-                    HarnessError::Process(format!("shared HTTP progress join: {error}"))
-                })?;
+            let (principal, steps, progress_token, answer) = task.await.map_err(|error| {
+                HarnessError::Process(format!("shared HTTP progress join: {error}"))
+            })?;
             let answer = answer?;
             evidence.streamable_http_answers += 1;
             if !progress_stream_matches(&answer, "77", &progress_token, steps) {
