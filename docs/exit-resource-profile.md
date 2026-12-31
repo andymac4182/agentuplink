@@ -2552,9 +2552,11 @@ code zero when dropped before it observes stream completion. The
 fixture drops that half after responding without reading request
 completion, so the reset can race the client's FIN. This case uses
 rustls's QUIC handshake API. The buffer patch applies to the separate
-buffered TLS read path. A fixture-only change to await request
-completion is under validation. The transport gate and remaining
-50 gates still need observed passes.
+buffered TLS read path. The fixture now reads the empty request to
+completion before replying. With that change, three runs of the
+same pinned harness passed transport acceptance, including exact
+response verification after restoring the UDP path. The remaining
+50 registered gates are still open.
 
 #### Matched 1.5 KiB release versus clean baseline
 

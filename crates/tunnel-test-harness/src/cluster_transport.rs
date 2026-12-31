@@ -1576,7 +1576,14 @@ async fn run_udp_blackhole_case(
         let done = handler_done.clone();
         async move {
             let result = async {
-                let (mut send, _recv) = stream.split();
+                let (mut send, mut recv) = stream.split();
+                // These requests have no body. Wait for FIN before replying so
+                // dropping the receive half cannot stop the client's finish.
+                if recv.recv_chunk().await?.is_some() {
+                    return Err(PeerTransportError::H3(
+                        "unexpected body on the M7 UDP blackhole request".to_owned(),
+                    ));
+                }
                 let response = Response::builder()
                     .status(StatusCode::OK)
                     .body(())
